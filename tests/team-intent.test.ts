@@ -409,6 +409,34 @@ test("failures are bounded", () => {
   assert.equal(stateOf(second.holder).status, "skipped");
 });
 
+test("a clean handoff keeps the plan held when both isolated intent checks fail, including after recovery", () => {
+  const { host, intent } = hostAndIntent();
+  intent.goals = goalPort(goalRecord(goalFixture(), AT, "created") as ObjectiveRecord);
+  const { id, successCriteria, allowedPaths, evidence, nonGoals } = goalFixture();
+  const holder = holderOf(runOf({ relayApplied: true, goal: {
+    id, successCriteria, allowedPaths, evidence, nonGoals, revision: 1, cycle: 3,
+    previousWork: [], deadlineAt: AT, maxMembers: 5, parentRunId: randomUUID(),
+  } }));
+  const plan = planOf(holder);
+  assert.ok(intent.hold(holder, plan));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.ok(intent.step(holder));
+    const member = host.prepared[attempt]!.member;
+    member.status = "stopped";
+    assert.ok(intent.failed(holder, member));
+  }
+  assert.equal(stateOf(holder).reason, "checker-failed");
+  assert.ok(host.blocks.some(error => error instanceof TeamError && error.code === "relay-intent-required"));
+  const restored = clone(holder);
+  const recovered = hostAndIntent();
+  recovered.intent.goals = intent.goals;
+  assert.ok(recovered.intent.step(restored));
+  assert.ok(recovered.intent.hold(restored, restored.run.members[0]!));
+  assert.equal(recovered.host.prepared.length, 0);
+  assert.equal(recovered.host.consumed.length, 0);
+  assert.ok(recovered.host.blocks.some(error => error instanceof TeamError && error.code === "relay-intent-required"));
+});
+
 test("a checker that changes its workspace counts a failure", async () => {
   const repo = makeRepo();
   try {

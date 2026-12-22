@@ -368,6 +368,28 @@ answer was lost, run the same command with `--request-id ID`; the host returns
 the first result rather than acting twice. `on` and `off` need an owner device.
 See [Halt](teams.md#halt).
 
+## Search and goal relays
+
+Use a direct owner connection to inspect the project and its goals. These commands start no work and change no settings.
+
+```sh
+infinite search status PROJECT_ID --json
+infinite goal relay GOAL_ID
+infinite goal relay CALIBRATION_GOAL_ID --evaluator measure.mjs --json
+```
+
+The project reports `appliedStartsNeeded` for search and `relayReadiness.blockedBy` for clean handoffs. A shadow routing decision never opens a search slot. A goal can use a clean handoff only at a scheduled cycle boundary. The goal view distinguishes a pending decision from a started cycle.
+
+Use a separate calibration goal with the same owner metric, bound, evaluator and protected inputs. Supply the evaluator's repository path. The last two reviewed cycles must measure the same commit in the same Sprite environment. A response with `reason: "observed"` provides the following inputs for the [profile](../packages/host/src/goal-relay-policy.ts).
+
+1. Copy the properties of `fields` into the profile. Put `baseline` and `teamIds` inside its `calibration` object.
+2. In `calibration`, record the owner's `tolerance` in the reported unit, `deterministic` flag and UTC `frozenAt` time after both measurements and before the new goal. Only a verified deterministic metric allows zero tolerance. Two equal values alone cannot establish that.
+3. For automatic use, record the digest of the owner's independent held-out approval in `heldOutApproval`. The host expects 64 lowercase hexadecimal characters. The preview supplies no approval.
+
+The owner can save `team.optimizationRelay.profile` through the existing single-tenant enrollment API. Read `GET /api/projects/:id/team` and use its current `revision`, a fresh `requestId` and the complete updated `team` in `PUT /api/projects/:id/team`. Preserve the project's other settings. Recheck the enrollment if the revision changes. The CLI's `--optimization-relay` option selects the mode and preserves an existing profile.
+
+Only new goals pin the updated policy. The host checks the original receipts again. Changes to the evaluator, inputs, bound or runner environment require fresh evidence.
+
 ## Team CLI
 
 Initialize a project from a clean Git checkout, then start and control teams from that directory:

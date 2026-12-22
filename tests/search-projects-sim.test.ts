@@ -76,6 +76,7 @@ test("one pending search reserves the last share slot across competing runs and 
   assert.equal(db.policy.admit(run(4), facts(4)).admitted, false);
   assert.equal(db.policy.admit(run(3), { ...facts(3), id: "duplicate" }).admitted, false);
   assert.equal(db.policy.status(projectId).pending, 1);
+  assert.deepEqual([db.policy.status(projectId, 0.25).appliedStartsNeeded, db.policy.status(projectId, 0.01).appliedStartsNeeded], [4, null]);
   assert.equal(db.policy.status("another").pending, 0);
   db.store.write(tx => settleStart(tx, decisionKey(run(3).id, revision, tx.index("task", "parse"), "start", 1), "m", "different"));
   assert.equal(db.policy.admit(run(4), facts(4)).admitted, true);
@@ -118,12 +119,18 @@ test("readiness releases the oldest live start exactly when it falls out of the 
   for (let n = 0; n < 103; n++) {
     routed(db.store, n);
     if (n === 3 || n === 7) assert.ok(db.policy.admit(run(n), facts(n)).admitted);
-    if (n === 101) assert.equal(db.policy.status(projectId, 0.02).shareAvailable, false);
+    if (n === 101) {
+      const state = db.policy.status(projectId, 0.02);
+      assert.equal(state.shareAvailable, false);
+      assert.equal(state.appliedStartsNeeded, 1);
+    }
     if (n === 102) {
       const state = db.policy.status(projectId, 0.02);
       assert.equal(state.of, 100);
       assert.equal(state.live, 2);
       assert.equal(state.shareAvailable, true);
+      assert.equal(state.appliedStartsNeeded, 0);
+      assert.equal(db.policy.status(projectId, 0).appliedStartsNeeded, null);
     }
   }
 });

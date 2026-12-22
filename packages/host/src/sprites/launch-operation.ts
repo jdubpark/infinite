@@ -1,7 +1,7 @@
 import { retrySprite, SpritesHttpError } from "./api.js";
 import { GoldenBuildError } from "./golden-recipe.js";
 import { memberCommands, SpriteLockdownError, unlockFork } from "./guest-boot.js";
-import { forkMember, MEMBER_SERVICE, runnerFailure, SpriteSetupError, startMember, writeLaunch } from "./launch-guest.js";
+import { forkMember, MEMBER_SERVICE, runnerFailure, SpriteConnectorHeld, SpriteSetupError, startMember, writeLaunch, type BeforeStart } from "./launch-guest.js";
 import { SPRITE_PATH, type SpriteStarted } from "./launch-spec.js";
 import {
   launchId, launchRequestSchema, type LaunchOperation, type LaunchOwner, type LaunchRequest, type PendingLaunch,
@@ -15,6 +15,7 @@ import { SpriteExecError, type SpriteHoldCause } from "./types.js";
 export interface LaunchOptions {
   assertRuntime?: (source: string) => Promise<void>;
   openSeed?: OpenSeed;
+  beforeStart?: BeforeStart;
   onReserved?: (owner: LaunchOwner, name: string) => Promise<void>;
   onLockdownFailure?: (owner: LaunchOwner, name: string) => void;
   startedTimeoutMs?: number;
@@ -22,7 +23,7 @@ export interface LaunchOptions {
 }
 
 export type LaunchResult =
-  | { status: "held"; cause: SpriteHoldCause; reason: string }
+  | { status: "held"; cause: SpriteHoldCause | "connector"; reason: string }
   | { status: "started"; name: string; record: SpriteStarted }
   | { status: "failed"; name: string; reason: string };
 
@@ -134,6 +135,7 @@ export class SpriteLaunches {
           operation = await this.advance(current);
           fresh = true;
         } catch (error) {
+          if (current.phase === "written" && error instanceof SpriteConnectorHeld) return { status: "held", cause: "connector", reason: error.reason };
           const service = current.phase === "written";
           const safe = error instanceof SpritesHttpError || error instanceof SpriteOwnershipError || error instanceof SpriteLockdownError
             || error instanceof SpriteSetupError || error instanceof SpriteExecError || error instanceof GoldenBuildError;
@@ -191,7 +193,7 @@ export class SpriteLaunches {
         await writeLaunch(memberCommands(api, name, op.spec.user), op);
         return { ...op, phase: "written" };
       case "written": {
-        const started = await startMember(api, op, this.options.startedTimeoutMs ?? 60_000);
+        const started = await startMember(api, op, this.options.startedTimeoutMs ?? 60_000, this.options.beforeStart);
         if (!started) return failed(op, await runnerFailure(api, name), "service");
         if (started.k === "failed") return failed(op, started.reason, "service");
         return { phase: "started", owner, name, record: started };

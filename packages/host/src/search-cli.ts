@@ -11,7 +11,8 @@ interface SearchStatus {
   policy: SearchPolicy;
   backend?: "local" | "sprite" | "unavailable";
   routing: "auto" | "off" | "shadow";
-  routingPeriod?: { endsAt: string | null; endedAt: string | null };
+  routingConfiguredMode?: "auto" | "off" | "shadow" | null;
+  routingPeriod?: { endsAt: string | null; endedAt: string | null; decisions?: number; capped?: boolean; targetDays?: number; targetDecisions?: number };
   requiredMinutes?: number | null;
   ready: boolean;
   blockedBy: string[];
@@ -21,8 +22,10 @@ interface SearchStatus {
   of: number;
   live: number;
   pending: number;
+  appliedStartsNeeded?: number | null;
   results: unknown[];
   relay: { mode: RelayMode; profile: boolean };
+  relayReadiness?: { staticEligible: boolean; blockedBy: string[]; goalEvidence: "required" };
 }
 
 export const PILOT_OPTIONS = ["--search", "--search-start", "--search-share", "--optimization-relay"];
@@ -31,6 +34,7 @@ const USAGE = "Usage: infinite search status PROJECT [--json] | infinite search 
 const clean = (value: string) => value.replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
 
 export function assertPilotOptionScope(command: string, subcommand: string | undefined, options: Options): void {
+  if (options["--evaluator"] !== undefined && (command !== "goal" || subcommand !== "relay")) throw new Error("--evaluator applies to infinite goal relay.");
   if (command === "repo" && subcommand === "init") return;
   const flag = PILOT_OPTIONS.find(name => options[name] !== undefined);
   if (flag) throw new Error(`${flag} applies to infinite repo init.`);
@@ -78,6 +82,29 @@ export function enrollmentTeamSummary(team: (PilotSettings & Record<string, unkn
   return { ...team, optimizationRelay: { mode: team.optimizationRelay.mode } };
 }
 
+const relayReasons = new Map([
+  ["profile-unavailable", "The project needs an owner-pinned metric profile."],
+  ["approval-unavailable", "The owner has not approved the held-out results."],
+  ["metric-check-unavailable", "The metric must match exactly one configured check."],
+  ["objective-record", "The project needs objective prompts."],
+  ["objective-register", "The project needs the objective register."],
+  ["no-lineup", "The project has no configured team lineup."],
+  ["author-conflict", "The host cannot confirm an independent strong reviewer."],
+  ["project-context", "The host cannot separate the project context from prior work."],
+  ["blackboard-history", "New teams have blackboard access. A relay requires prior cycles without that access."],
+  ["coordinator-isolation", "The coordinator needs an isolated Sprite."],
+  ["integrator-isolation", "The integrator needs an isolated Sprite."],
+  ["worker-isolation", "The host cannot place an eligible worker pool in Sprites."],
+  ["reviewer-isolation", "The approved reviewer needs an isolated Sprite."],
+  ["intent-check-isolation", "The plan needs an independent intent checker in a Sprite."],
+  ["checks-isolation", "The project checks must run in disposable Sprites."],
+  ["setup-isolation", "The host cannot verify the project setup in a disposable Sprite."],
+  ["evaluator-isolation", "The current evaluator cannot run in isolation."],
+  ["delivery-isolation", "The relay cannot preserve the configured delivery workflow."],
+  ["permission-isolation", "The relay cannot preserve the configured permission workflow."],
+  ["isolation-unavailable", "The host could not verify worker isolation."],
+]);
+
 function statusLines(status: SearchStatus): string[] {
   const { policy } = status;
   const lines = [`${clean(status.projectId)} · Search Mode ${policy.mode} · routing ${status.routing}`];
@@ -90,15 +117,37 @@ function statusLines(status: SearchStatus): string[] {
   else if (status.blockedBy.length) lines.push(`Blocked by ${status.blockedBy.map(clean).join(", ")}.`);
   else if (!status.ready) lines.push("Search is waiting for prerequisites.");
   lines.push(`Start ${policy.start} · max share ${policy.share * 100}% · attempts ${policy.attempts} · gate ${policy.gateMinutes} min · wait ${policy.waitMinutes} min`);
-  if (status.routing === "shadow" && status.routingPeriod?.endsAt && !status.routingPeriod.endedAt)
-    lines.push(`Routing observation ends at ${clean(status.routingPeriod.endsAt)}.`);
+  const period = status.routingPeriod;
+  if (status.routing === "shadow" && status.routingConfiguredMode === "shadow") lines.push("The saved routing policy keeps routing in shadow.");
+  if (status.routing === "shadow" && period) {
+    if (period.decisions !== undefined && period.targetDecisions !== undefined && !period.endedAt) {
+      const remaining = Math.max(0, period.targetDecisions - period.decisions);
+      lines.push(`Routing observation has ${period.decisions}${period.capped ? "+" : ""} shadow decisions (target ${period.targetDecisions}, ${remaining} remaining).`);
+    }
+    if (period.endsAt && !period.endedAt) lines.push(`Routing observation ends at ${clean(period.endsAt)}.`);
+    else if (!period.endedAt && period.targetDays !== undefined) lines.push(`Routing observation requires at least ${period.targetDays} days and the target number of decisions.`);
+  }
   if (status.requiredMinutes != null)
     lines.push(`A goal with a deadline needs at least ${status.requiredMinutes} minutes remaining for live search.`);
-  lines.push(`Recorded starts ${status.of} · live ${status.live} · pending ${status.pending}`);
+  lines.push(`Applied starts (last 100) ${status.of} · live ${status.live} · pending live ${status.pending}`);
+  if (policy.mode === "live" && status.appliedStartsNeeded !== undefined) {
+    if (status.appliedStartsNeeded === null) lines.push("More ordinary applied starts alone cannot open a live search share slot under the current share and pending reservations.");
+    else if (!status.appliedStartsNeeded) lines.push("The current share permits a live search.");
+    else lines.push(`The next live search share slot needs ${status.appliedStartsNeeded} more ordinary applied start${status.appliedStartsNeeded === 1 ? "" : "s"} with current pending reservations.`);
+  }
+  if (policy.mode !== "off") lines.push("Admission also needs an eligible goal task with an owner-pinned command check, available run capacity, and ordinary auto routing.");
   lines.push(`Widened ${status.widened.length} · rescued ${status.widened.filter(result => result === "rescued").length} · results ${status.results.length}`);
   lines.push(`Optimization relay ${status.relay.mode} · profile ${status.relay.profile ? "configured" : "missing"}`);
   if (status.relay.mode === "shadow") lines.push("Shadow records decisions without changing goal handoffs.");
-  if (status.relay.mode === "auto") lines.push("Auto relay requires an eligible new goal, a calibrated profile, and held-out approval.");
+  if (status.relay.mode === "auto") {
+    const readiness = status.relayReadiness;
+    if (readiness?.staticEligible) lines.push("The project settings allow a relay. The host checks each goal separately.");
+    else if (readiness?.blockedBy.length) {
+      lines.push("The host will keep the ordinary handoff.");
+      for (const reason of readiness.blockedBy) lines.push(`  ${relayReasons.get(reason) ?? clean(reason)}`);
+    }
+    lines.push("Auto relay requires an eligible new goal, verified calibration, held-out approval, and reviewed goal history.");
+  }
   return lines;
 }
 

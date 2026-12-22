@@ -4,9 +4,12 @@ import test, { type TestContext } from "node:test";
 import {
   advanceDeliveryReviewLineage, deliveryReviewLineageAtBase, inheritDeliveryReviewLineage, workspaceContributorFamilies,
 } from "../packages/host/src/delivery-review.js";
-import { goalRelayIsolation } from "../packages/host/src/goal-relay-isolation.js";
+import { relayPlacement, relayReadiness } from "../packages/host/src/goal-relay-placement.js";
+import { assertRelayLaunch, goalRelayIsolation } from "../packages/host/src/goal-relay-isolation.js";
+import { SpriteLaunches } from "../packages/host/src/sprites/launch-operation.js";
+import { SpriteLaunchStore } from "../packages/host/src/sprites/launch-store.js";
 import { SPRITE_MEMBER_ROLES } from "../packages/host/src/sprites/member-types.js";
-import { teamContext, teamPrompt } from "../packages/host/src/team-prompts.js";
+import { setStoredMemberPrompt, teamContext, teamPrompt, teamPromptSpec } from "../packages/host/src/team-prompts.js";
 import type { TeamGoalContext, TeamLineup, TeamMember, TeamModelProfile, TeamRun } from "../packages/host/src/team-types.js";
 import { launcherFixture, projectId } from "./fixtures/sprite-launcher.js";
 
@@ -58,10 +61,13 @@ async function setup(t: TestContext) {
   sprites.config.members = { projects: [projectId], roles: [...SPRITE_MEMBER_ROLES] };
   sprites.config.golden!.agy = { version: "1.0.0", installer: ["installer", "{version}"] };
   const history = chain();
-  const input = { config, projectContexts: slots.projectContexts, sprites: { config: sprites.config, agy: { ready: () => true } },
+  const agy = { ready: () => true };
+  Object.assign(sprites, { agy });
+  const input = { config, projectContexts: slots.projectContexts, sprites,
     history, projectId, lineup };
   const run = stored.run;
-  Object.assign(run, { lineup, relayApplied: true, goal: { ...goal, parentRunId: history[1].run.id }, steering: [], round: 0 });
+  stored.relayIsolationDigest = relayPlacement(input).isolationDigest;
+  Object.assign(run, { lineup, intentCheck: "off", relayApplied: true, goal: { ...goal, parentRunId: history[1].run.id }, steering: [], round: 0 });
   stored.deliveryReviewLineage = inheritDeliveryReviewLineage(history[1].deliveryReviewLineage, history[1].checkHead);
   run.headCommit = run.baseCommit = member.baseCommit = stored.deliveryReviewLineage.headCommit;
   member.modelProfile = author;
@@ -69,7 +75,7 @@ async function setup(t: TestContext) {
   member.taskId = "change";
   run.tasks.push({ id: "change", title: "Reduce latency", instructions: "Keep the wire contract", paths: ["src"], dependsOn: [],
     revision: 1, memberId: member.memberId, status: "running" });
-  return { ...fixture, input, run };
+  return { ...fixture, input, run, agy };
 }
 
 test("the guest receives only the approved goal and current assignment after a launch retry", async t => {
@@ -169,6 +175,80 @@ test("a treated run never falls back to the local provider, including after rese
   assert.deepEqual(state.hosts, []);
 });
 
+test("a cold Antigravity refresher blocks new handoffs while an admitted Claude member keeps its Sprite", async t => {
+  const { agy, input, launch, state, member, sprites } = await setup(t);
+  input.config.teams = { workspaceDir: "work", lineup };
+  agy.ready = () => false;
+  assert.equal(goalRelayIsolation(input).isolatedProvider, false);
+  assert.deepEqual(relayReadiness(input), { ready: false, reasons: ["reviewer-isolation"] });
+  const connectors = { ...sprites.config.connectors };
+  delete sprites.config.connectors.agyUserInfo;
+  await assert.rejects(launch, /isolated/);
+  sprites.config.connectors = connectors;
+  await launch();
+  assert.equal(member.status, "running");
+  assert.ok(member.sprite?.name);
+  assert.deepEqual(state.hosts, []);
+});
+
+test("a queued Antigravity relay waits before reservation and resumes its written Sprite after a cold restart", async t => {
+  const { agy, member, stored, launch, state, sprites, options, f } = await setup(t);
+  member.role = "reviewer";
+  member.provider = reviewer.provider;
+  member.modelProfile = reviewer;
+  stored.checkHead = member.baseCommit;
+  const owner = { kind: "team-member", runId: member.runId, memberId: member.memberId } as const;
+  const puts = () => f.calls.filter(call => call.method === "PUT" && call.url.includes("/services/"));
+  let ready = false;
+  agy.ready = () => ready;
+  await launch();
+  assert.equal(member.status, "queued");
+  assert.match(stored.run.reason ?? "", /Antigravity/);
+  assert.equal(sprites.operations.store.get(owner), undefined);
+  ready = true;
+  f.state.onFork = () => { ready = false; };
+  await launch();
+  assert.equal(member.status, "queued");
+  assert.equal(sprites.operations.store.get(owner)?.phase, "written");
+  const name = member.sprite?.name;
+  assert.ok(name);
+  const restarted = f.reopen();
+  sprites.operations = new SpriteLaunches(restarted, new SpriteLaunchStore(f.dir, f.key), options);
+  await sprites.operations.recover();
+  assert.equal(restarted.launches.recovered, true);
+  assert.equal(restarted.ledger.get(name)?.state, "live");
+  await launch();
+  assert.equal(member.status, "queued");
+  assert.equal(sprites.operations.store.get(owner)?.phase, "written");
+  assert.equal(puts().length, 0);
+  assert.deepEqual(state.sessions, []);
+  ready = true;
+  await launch();
+  assert.equal(member.status, "running");
+  assert.equal(state.sessions.length, 1);
+  assert.equal(state.sessions[0].sprite?.name, name);
+  assert.equal(state.sessions[0].spritePlan?.provider, "antigravity");
+  assert.equal(f.calls.filter(call => call.url.endsWith("/fork")).length, 1);
+  assert.equal(puts().length, 1);
+  assert.deepEqual(state.hosts, []);
+});
+
+test("a rejected relay fallback leaves the queued worker and its prompt unchanged", async t => {
+  const { launch, state, stored, member, run } = await setup(t);
+  const worker = { ...author, id: "primary", limitFallback: reviewer.id };
+  run.lineup = { ...lineup, implementers: [worker] };
+  member.modelProfile = worker;
+  setStoredMemberPrompt(stored, member, teamPromptSpec(run, member.role, run.tasks[0], undefined, worker.provider, worker));
+  const original = structuredClone(member);
+  state.limits.push({ provider: worker.provider, detectedAt: at, expiresAt: new Date(Date.now() + 600_000).toISOString(),
+    sessionId: "limited", confidence: "corroborated" });
+  await assert.rejects(launch, /isolated/);
+  assert.deepEqual(member, original);
+  assert.deepEqual(run.events, []);
+  assert.deepEqual(state.sessions, []);
+  assert.deepEqual(state.hosts, []);
+});
+
 test("a replacement on a new checkout retains every possible contributor to the relayed task", () => {
   const { run } = chain()[0];
   run.relayApplied = true;
@@ -177,4 +257,95 @@ test("a replacement on a new checkout retains every possible contributor to the 
   run.members.push(next);
   assert.deepEqual(workspaceContributorFamilies(run, next), ["gpt", "claude"]);
   assert.deepEqual(workspaceContributorFamilies({ ...run, relayApplied: undefined }, next), ["claude"]);
+});
+
+test("owner readiness distinguishes incompatible roles and preserves the default intent requirement", async t => {
+  const { input } = await setup(t);
+  const { config, sprites } = input;
+  config.teams = { workspaceDir: "work", lineup };
+  const project = config.projects[0];
+  assert.deepEqual(relayReadiness(input), { ready: true, reasons: [] });
+  config.teams.blackboard = { tools: true };
+  assert.deepEqual(relayReadiness({ ...input, entries: { available: () => true } }),
+    { ready: false, reasons: ["blackboard-history"] });
+  assert.deepEqual(relayReadiness({ ...input, entries: { available: () => false } }), { ready: true, reasons: [] });
+  delete config.teams.blackboard;
+  project.autonomy = "autonomous";
+  project.team = { checks };
+  assert.deepEqual(relayReadiness(input), { ready: false, reasons: ["intent-check-isolation"] });
+  sprites.config.members!.roles.push("intent-checker");
+  assert.deepEqual(relayReadiness(input), { ready: true, reasons: [] });
+  const astra = { ...prior, id: "review", model: "gpt-6.3-astra", effort: "xhigh" } as const;
+  config.teams.lineup = { ...lineup, reviewer: astra, implementers: [author, { ...prior, tier: "light" }] };
+  project.team = { checks, objective: { register: "on" }, delivery: { mode: "merge", repository: "example/engine",
+    baseBranch: "main", mergeMethod: "squash" }, permissions: { mode: "coordinator", scope: "Inspect only", maxDecisions: 3 } };
+  sprites.config.members!.roles = ["project-manager", "implementer", "scout", "integrator"];
+  assert.ok(relayReadiness(input).reasons.includes("project-context"), "changing the delivery repository invalidates the saved context");
+  input.projectContexts.setContext(projectId, "", 2);
+  const blocked = relayReadiness(input);
+  assert.equal(blocked.ready, false);
+  assert.deepEqual(blocked.reasons.sort(), ["delivery-isolation", "intent-check-isolation", "permission-isolation", "reviewer-isolation"]);
+  const before = structuredClone(config);
+  const { reasons } = relayReadiness({ ...input, projectContexts: { snapshot: () => { throw new Error("missing binding"); } } });
+  assert.ok(reasons.includes("project-context"));
+  assert.deepEqual(config, before);
+  project.team.setup = { command: "sh", args: ["-ec", "npm ci --ignore-scripts && echo unexpected"] };
+  assert.ok(relayReadiness(input).reasons.includes("setup-isolation"));
+  config.teams.lineup = { ...lineup, implementers: [prior] };
+  assert.ok(relayReadiness(input).reasons.includes("worker-isolation"));
+  config.teams.lineup = { ...lineup, integrator: reviewer };
+  assert.ok(relayReadiness(input).reasons.includes("author-conflict"));
+});
+
+test("a held relay refuses a changed check, setup or unapproved writer without a host launch", async t => {
+  const { member, launch, state, hostConfig, sprites } = await setup(t);
+  state.ready = false;
+  await launch();
+  assert.ok(member.sprite);
+  state.ready = true;
+  const team = hostConfig.projects[0].team!;
+  team.checks = [{ command: "node", args: ["other.js"] }];
+  await assert.rejects(launch, /isolated/);
+  team.checks = checks;
+  sprites.config.members!.setup = { [projectId]: { command: "npm", args: ["ci", "--ignore-scripts"] } };
+  await assert.rejects(launch, /isolated/);
+  delete sprites.config.members!.setup;
+  member.modelProfile = { ...author, model: "claude-haiku" };
+  await assert.rejects(launch, /role assignment/);
+  assert.deepEqual(state.sessions, []);
+  assert.deepEqual(state.hosts, []);
+});
+
+test("an admitted Sprite cannot start a provider after its project binding changes", async t => {
+  const { launch, f, slots, state } = await setup(t);
+  f.state.onFork = () => slots.projectContexts.setContext(projectId, "Additional owner instructions", 2);
+  await assert.rejects(launch, /isolated assignment changed/);
+  assert.equal(f.calls.some(call => call.method === "PUT" && call.url.includes("/services/")), false);
+  assert.deepEqual(state.sessions, []);
+  assert.deepEqual(state.hosts, []);
+});
+
+test("a restored intent check still requires the current plan and an independent checker", async t => {
+  const { input, run, member, stored } = await setup(t);
+  const { config, sprites } = input;
+  sprites.config.members!.roles.push("intent-checker");
+  config.projects[0].team = { checks, objective: { intentCheck: "on" } };
+  stored.relayIsolationDigest = relayPlacement(input).isolationDigest;
+  run.intentCheck = "on";
+  const plan: TeamMember = { ...member, memberId: "manager", role: "project-manager",
+    report: { kind: "plan", summary: "Tune the engine", tasks: [] } };
+  run.members.push(plan);
+  member.role = "intent-checker";
+  member.provider = reviewer.provider;
+  member.modelProfile = reviewer;
+  stored.intentCheck = { status: "checking", planMemberId: plan.memberId, checkerMemberId: member.memberId, revision: run.revision, failures: 0 };
+  const launch = () => assertRelayLaunch(structuredClone(stored), member, config, sprites);
+  launch();
+  plan.provider = reviewer.provider;
+  plan.modelProfile = reviewer;
+  assert.throws(launch, /independent/);
+  plan.provider = author.provider;
+  plan.modelProfile = author;
+  plan.revision++;
+  assert.throws(launch, /independent/);
 });

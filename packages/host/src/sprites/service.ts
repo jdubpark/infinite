@@ -64,7 +64,8 @@ export class SpritesService {
     this.feed = new SpriteAlertFeed(this.gate, this.agy, this.operations.store);
   }
 
-  bindMembers(sources: Required<Pick<LaunchOptions, "onReserved" | "openSeed" | "onLockdownFailure">>) {
+  bindMembers(sources: Required<Pick<LaunchOptions, "onReserved" | "openSeed" | "onLockdownFailure" | "beforeStart">>) {
+    this.launchOptions.beforeStart = sources.beforeStart;
     this.launchOptions.onReserved ??= sources.onReserved;
     this.launchOptions.openSeed ??= sources.openSeed;
     this.launchOptions.onLockdownFailure ??= sources.onLockdownFailure;

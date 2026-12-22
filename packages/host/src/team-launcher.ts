@@ -1,4 +1,4 @@
-import { runnerDirectory } from "./sprites/launch-guest.js";
+import { runnerDirectory, SpriteConnectorHeld } from "./sprites/launch-guest.js";
 import { SPRITE_WORK } from "./sprites/launch-spec.js";
 import { SPRITE_MEMBER_PROVIDERS, SPRITE_SCRATCH } from "./sprites/member-types.js";
 import { memberSeed, memberSources, type SpriteWorkerPlan } from "./sprites/member-source.js";
@@ -54,7 +54,8 @@ import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import { assertTeamExecutionIdentity } from "./team-creator.js";
 import type { StartInProject, Stored, TeamServiceOptions } from "./teams.js";
 import { plannerMemoryForRun } from "./memory/planner-context.js";
-import { assertRelayLaunch, separableProjectContext } from "./goal-relay-isolation.js";
+import { assertRelayLaunch, relayStartGuard } from "./goal-relay-isolation.js";
+import { relayImageSetupMatches, relayWorkspaceSetup, separableProjectContext } from "./goal-relay-placement.js";
 
 export type LimitSwitch = LimitObservation & { at: string; seq: number };
 const stopRefused = (error: unknown) => error instanceof TeamStopRefused ||
@@ -149,7 +150,7 @@ export class TeamLauncher {
   private readonly startingWorkers = new Set<string>();
   private readonly launchStarts = new Map<string, () => void>();
   constructor(private readonly host: LauncherHost) {
-    queueMicrotask(() => this.host.options?.sprites?.bindMembers(memberSources(this.host)));
+    queueMicrotask(() => this.host.options?.sprites?.bindMembers({ ...memberSources(this.host), beforeStart: relayStartGuard(this.host) }));
   }
   private permissionHistory(run: TeamRun) {
     return run.relayApplied ? [] : this.host.permissionRecoveryHistory(run);
@@ -521,8 +522,8 @@ export class TeamLauncher {
     const setup = role === "permission-coordinator" || role === "scout" || role === "intent-checker" || role === "evaluator" || role === "judge" ? undefined : run.establishChecks
       ? role === "reviewer" ? run.verification?.setup : undefined
       : this.host.config.projects.find(project => project.id === run.projectId)!.team!.setup;
-    if (setup) {
-      if (run.relayApplied) throw new TeamError(409, "relay-isolation-required", "The configured setup cannot run in an isolated worker home.");
+    if (setup && run.relayApplied) await relayWorkspaceSetup(this.host, stored, cwd, member.baseCommit, setup, signal);
+    else if (setup) {
       if (challengerOperation && signal.aborted) return { cwd, pins };
       const setupCommand = this.host.replays.setupFor(run, this.host.config.teams?.commandPrefix);
       const setupSignal = setupCommand.prefix && challengerOperation ? challengerOperation : signal;
@@ -718,18 +719,17 @@ export class TeamLauncher {
       this.host.save(stored);
     }
   }
-
   private planSprite(stored: Stored, member: TeamMember, context: object, firstLaunch: boolean, note: (text: string) => void) {
     const { run } = stored, { manager, config } = this.host;
-    const sprites = this.host.options?.sprites;
+    const sprites = this.host.options?.sprites, agyReady = sprites?.agy?.ready() === true;
     const placement = searchPlacement(this.host, run, member);
-    if (placement === "waiting") throw new LaunchHeldError("Waiting for the Sprite Antigravity connector.");
+    if (placement === "waiting" || run.relayApplied && (member.provider ?? run.provider) === "antigravity" && !agyReady) throw new SpriteConnectorHeld();
     const required = placement === "sprite";
     if (required && !firstLaunch && !member.sprite)
       throw new TeamError(409, "sprite-launch-failed", "The search member lost its Sprite placement.");
     if (!firstLaunch && (!member.sprite || member.sprite.name)) return;
     const inherited = Boolean(predecessor(run, member)?.sprite);
-    if ((firstLaunch || inherited) && !spritePlacement(sprites?.config, sprites?.agy?.ready() === true, run, member, inherited)) {
+    if ((firstLaunch || inherited) && !spritePlacement(sprites?.config, agyReady, run, member, inherited)) {
       if (required) throw new TeamError(409, "sprite-launch-failed", "The search member's Sprite connector is unavailable.");
       if (inherited) {
         delete member.sprite;
@@ -740,10 +740,10 @@ export class TeamLauncher {
     if (!sprites) return;
     if (run.replay || member.runId !== run.id) throw new Error("Invalid Sprite assignment");
     const projectContext = manager.projectContexts.snapshot(run.projectId);
-    if (run.relayApplied && !separableProjectContext(projectContext, run.projectId))
+    if (run.relayApplied && !separableProjectContext(projectContext, run.projectId, config.projects.find(p => p.id === run.projectId)!.path))
       throw new TeamError(409, "relay-isolation-required", "The isolated assignment cannot accept shared project context.");
     const plan = spritePlan(config, run, member, assignment(member), projectContext, context, manager.headlessChannel);
-    if (run.relayApplied && (!plan || plan.setup))
+    if (run.relayApplied && (!plan || !relayImageSetupMatches(config, run.projectId, member.role, plan.setup)))
       throw new TeamError(409, "relay-isolation-required", "The assignment cannot run in an isolated Sprite.");
     if (!plan) {
       if (required) throw new TeamError(409, "sprite-launch-failed", "The search member's Sprite cannot use a private host path.");
@@ -759,8 +759,7 @@ export class TeamLauncher {
     const { run } = stored;
     const sprites = this.host.options?.sprites;
     if (!member.sprite || !sprites || run.replay || member.runId !== run.id) throw new Error("The assigned Sprite runtime is unavailable");
-    const owner = spriteOwner(member);
-    const existing = sprites.operations.store.get(owner);
+    const owner = spriteOwner(member), existing = sprites.operations.store.get(owner);
     if (member.sprite.name && member.sprite.name !== existing?.name) throw new Error("Missing or conflicting Sprite operation");
     if (existing?.phase === "failed") {
       sprites.plans.remove(owner);
@@ -773,12 +772,13 @@ export class TeamLauncher {
       result = { status: "started", name: existing.name, record: existing.record };
     } else if (existing) {
       const { source, seed, spec, context } = existing;
+      if (run.relayApplied && existing.phase === "written" && spec.provider === "antigravity" && !sprites.agy?.ready()) throw new SpriteConnectorHeld();
       result = await sprites.operations.launch({ owner, source, seed, spec, context });
     } else {
       if (this.host.hasLaunch(member)) throw new Error("Missing Sprite operation for an existing session");
       if (!prepared) throw new Error("The Sprite launch has no plan or golden image");
       const { launch, image } = prepared;
-      if (launch.provider === "antigravity" && !sprites.agy?.ready()) throw new LaunchHeldError("Waiting for the Sprite Antigravity connector.");
+      if (launch.provider === "antigravity" && !sprites.agy?.ready()) throw new SpriteConnectorHeld();
       const spec = memberSpec(launch, image.user, sprites.config.connectors);
       const prior = predecessor(run, member);
       const seed = prior ? await memberSeed(member, this.host.prefixFor(run), prior.sprite) : { baseCommit: member.baseCommit };
@@ -787,7 +787,7 @@ export class TeamLauncher {
       plan = launch;
       result = await sprites.operations.launch({ owner, source: image.name, seed, ...spec });
     }
-    if (result.status !== "started") sprites.plans.remove(owner);
+    if (result.status === "failed" || result.status === "held" && result.cause !== "connector") sprites.plans.remove(owner);
     if (result.status === "held") throw new LaunchHeldError(result.reason);
     if (result.status === "failed") throw new Error(result.reason);
     if (member.sprite.name !== result.name) throw new Error("The Sprite reservation was not saved");
@@ -798,8 +798,7 @@ export class TeamLauncher {
     assertTeamExecutionIdentity(this.host.config, stored.run, member.provider);
     if (member.entryTools === true) this.host.entryQueue.add(stored.run.id, member.memberId);
     if (this.host.publicationGate(stored, member.role)) return;
-    const run = stored.run;
-    const sprites = this.host.options?.sprites;
+    const run = stored.run, sprites = this.host.options?.sprites;
     const operation = member.sprite ? sprites?.operations.store.get(spriteOwner(member)) : undefined;
     const attaching = operation?.phase === "started";
     if (member.role === "delivery" && run.pullRequest && !pullRequestBranch(run) && !this.host.reviewFeedback.ensureLegacyPullRequestBranch(stored)) return;
@@ -859,6 +858,8 @@ export class TeamLauncher {
       this.host.save(stored);
     }
     const firstLaunch = !member.sprite && !member.scratchDirectory && !member.startedAt && !this.host.hasLaunch(member);
+    const proposed = run.relayApplied && pendingSwitch ? { ...member, provider: pendingSwitch.fallback.provider, modelProfile: pendingSwitch.fallback } : member;
+    assertRelayLaunch(stored, proposed, this.host.config, sprites);
     const rollback = pendingSwitch ? commitProviderLimitSwitch(run, member, pendingSwitch, text => this.host.event(stored, text), stored) : () => false;
     const notes: RunEvent[] = [], note = (text: string) => { notes.push(...eventsAppendedBy(run, () => this.host.event(stored, text))); };
     const undoSwitch = () => {
@@ -867,8 +868,7 @@ export class TeamLauncher {
       return true;
     };
     let prepared: { launch: SpritePlan; image: Image } | undefined;
-    assertTeamExecutionIdentity(this.host.config, run, member.provider);
-    assertRelayLaunch(stored, member, sprites);
+    if (!run.relayApplied) assertTeamExecutionIdentity(this.host.config, run, member.provider);
     if (!operation && !this.host.hasLaunch(member) && !pendingSwitch) {
       const taskTrack = member.role === "implementer" ? run.tasks.find(task => task.id === member.taskId)?.track : undefined;
       if (refreshMemberPromptForLaunch(stored, member, run.provider, taskTrack ?? run.brief?.track)) this.host.save(stored);

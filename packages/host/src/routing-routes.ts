@@ -4,7 +4,9 @@ import { startMode } from "./evaluator-profiles.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import { EvidenceError } from "./evidence/types.js";
 import { memberCodeModeExpected } from "./launch.js";
-import { objectivePromptFor, objectivePromptsOn } from "./objective-digest.js";
+import { objectivePromptFor, objectivePromptsOn, objectiveRegisterOn } from "./objective-digest.js";
+import { commandDigest } from "./objective-input.js";
+import { optimizationRelaySchema } from "./goal-relay-policy.js";
 import type { ProviderLimit, ProviderLimitEvent } from "./provider-limits.js";
 import type { ProviderHeadroomCache } from "./routing-headroom.js";
 import { routingExplain, routingStatus } from "./routing-reads.js";
@@ -25,11 +27,20 @@ export type RoutingRouteDeps = {
   teams: {
     revokeRouting(id: string, input: unknown): Promise<unknown>;
     searchRuntime?: { readonly searchProjects?: SearchProjects; backendFor?(run: { projectId: string }): SearchBackend };
+    relayReadiness?(projectId: string): { ready: boolean; reasons: string[] };
     providerLimits?: () => ProviderLimit[];
     providerLimitHistory?: () => ProviderLimitEvent[];
   };
   headroomCache?: ProviderHeadroomCache;
 };
+
+function relayIsolation(teams: RoutingRouteDeps["teams"], projectId: string) {
+  try {
+    const status = teams.relayReadiness?.(projectId);
+    if (status && (status.ready || status.reasons.length)) return status.reasons;
+  } catch {}
+  return ["isolation-unavailable"];
+}
 
 export function routingRoutes(app: express.Express, deps: RoutingRouteDeps, guard: express.RequestHandler, ownerGuard: express.RequestHandler): void {
   const unavailable = (error: unknown, res: express.Response) => {
@@ -111,9 +122,22 @@ export function routingRoutes(app: express.Express, deps: RoutingRouteDeps, guar
         policy.mode === "live" && !state.shareAvailable && "share",
       ].filter(Boolean);
       const relay = project.team?.optimizationRelay;
-      res.json({ projectId: project.id, policy, ...state, backend, routing: routing.mode, routingPeriod: routing.period,
+      const parsedRelay = optimizationRelaySchema.safeParse(relay);
+      const profile = parsedRelay.success ? parsedRelay.data.profile : undefined;
+      const relayBlockedBy = [
+        relay?.mode !== "auto" && "relay-" + (relay?.mode ?? "off"),
+        !profile && "profile-unavailable",
+        !objectivePromptsOn(project) && "objective-record",
+        !objectiveRegisterOn(project) && "objective-register",
+        profile && !profile.heldOutApproval && "approval-unavailable",
+        profile && project.team?.checks.filter(check => commandDigest(check) === profile.command).length !== 1 && "metric-check-unavailable",
+        ...(relay?.mode === "auto" ? relayIsolation(deps.teams, project.id) : []),
+      ].filter((reason): reason is string => Boolean(reason));
+      res.json({ projectId: project.id, policy, ...state, backend, routing: routing.mode, routingPeriod: routing.period, routingConfiguredMode: project.team?.routing?.mode ?? null,
         requiredMinutes: policy.mode === "live" ? allowanceMinutes(policy, true) : null,
-        ready: blockedBy.length === 0, blockedBy, relay: { mode: relay?.mode ?? "off", profile: Boolean(relay?.profile) } });
+        ready: blockedBy.length === 0, blockedBy, relay: { mode: relay?.mode ?? "off", profile: Boolean(relay?.profile) },
+        relayReadiness: { staticEligible: relayBlockedBy.length === 0,
+          blockedBy: [...new Set(relayBlockedBy)], goalEvidence: "required" } });
     } catch (error) { unavailable(error, res); }
   };
   app.get("/api/search/projects/:id", guard, search());

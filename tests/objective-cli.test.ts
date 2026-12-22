@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CORRECTION_FILE_BYTES, GOAL_RECORD_USAGE, handleGoalClientCommand, objectiveRecordLines, readCorrectionFile } from "../packages/host/src/objective-cli.js";
-import { clientCommandCandidate, parseClientArgs } from "../packages/host/src/client.js";
+import { clientCommandCandidate, handleClientCommand, parseClientArgs } from "../packages/host/src/client.js";
 import type { ObjectiveRecordView } from "../packages/host/src/objective-record.js";
 
 const G = "5f0c2a6e-1b7d-4c3a-9e8f-2d4b6a8c0e12";
@@ -418,4 +419,120 @@ test("goal verdicts prints the labels", async () => {
   const printed = JSON.parse(jsonLogs.join("\n")) as typeof response;
   assert.equal(printed.verdicts.length, 1);
   assert.equal(printed.verdicts[0].criteria[2].note, "SECRET-NOTE");
+});
+
+test("goal relay inspection issues only owner GET requests and keeps private evidence in JSON", () => withTempDir(async dir => {
+  const root = `/api/goals/${G}/relay`;
+  const evaluator = "protected/a b&c#%.mjs";
+  const calibrationPath = `${root}/calibration?evaluator=protected%2Fa%20b%26c%23%25.mjs`;
+  const decision = { goalId: G, requestId: R, version: 1, revision: 1, mode: "auto", profileDigest: "a".repeat(64) };
+  const journal = {
+    mode: "auto", version: 1, profileDigest: decision.profileDigest, eligibleBoundaries: 2, applied: 1, simulatedUses: 1,
+    recent: [
+      { ...decision, cycle: 1, started: true, proposed: "ordinary", effective: "ordinary", reason: "progress" },
+      { ...decision, cycle: 2, started: true, mode: "shadow", proposed: "clean", effective: "ordinary", reason: "eligible", use: "simulated" },
+      { ...decision, cycle: 3, revision: 2, started: true, proposed: "clean", effective: "clean", reason: "eligible", use: "applied" },
+    ],
+    pending: { ...decision, cycle: 4, revision: 3, proposed: "clean", effective: "clean", reason: "eligible" },
+  };
+  const observed = {
+    reason: "observed", fields: { evaluator, inputs: ["protected/private-input"], command: "b".repeat(64), unit: "ms", name: "private-metric" },
+    baseline: "c".repeat(40), teamIds: [G, R], measurements: [{ checkId: G, value: 100 }, { checkId: R, value: 103 }], observedDifference: 3,
+  };
+  let response: unknown = journal;
+  let status = 200;
+  const requests: { method: string | undefined; url: string | undefined; authorization: string | undefined; body: string }[] = [];
+  const token = "x".repeat(32);
+  const server = createServer((req, res) => {
+    let body = "";
+    req.setEncoding("utf8");
+    req.on("data", chunk => body += chunk);
+    req.on("end", () => {
+      requests.push({ method: req.method, url: req.url, authorization: req.headers.authorization, body });
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(response));
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const config = join(dir, "client.json");
+    const origin = `http://127.0.0.1:${address.port}`;
+    writeFileSync(config, JSON.stringify({ origin, token }), { mode: 0o600 });
+    const invoke = (...args: string[]) => captureLogs(() => handleClientCommand(["--client-config", config, "goal", "relay", G, ...args]));
+    const human = (await invoke()).join("\n");
+    assert.match(human, /Recorded optimization relay mode auto/);
+    assert.match(human, /applied 1 · simulated 1/);
+    assert.match(human, /Cycle 1 · ordinary handoff · Metric has made progress/);
+    assert.match(human, /Cycle 2 · ordinary handoff \(clean handoff simulated\)/);
+    assert.match(human, /Cycle 3 · clean handoff applied/);
+    assert.match(human, /Pending cycle 4 · auto · proposed clean · planned clean handoff/);
+    for (const secret of [G, R, decision.profileDigest]) assert.ok(!human.includes(secret));
+    assert.deepEqual(JSON.parse((await invoke("--json")).join("\n")), journal);
+
+    response = observed;
+    const calibration = (await invoke("--evaluator", evaluator)).join("\n");
+    assert.match(calibration, /observed two measurements/);
+    assert.match(calibration, /The owner sets the tolerance/);
+    assert.match(calibration, /Baseline measurements 100 ms, 103 ms · observed difference 3 ms/);
+    for (const secret of [G, R, evaluator, observed.fields.inputs[0], observed.fields.command, observed.fields.name, observed.baseline]) assert.ok(!calibration.includes(secret));
+    assert.deepEqual(JSON.parse((await invoke("--evaluator", evaluator, "--json")).join("\n")), observed);
+
+    response = { ...observed, fields: { ...observed.fields, unit: "PRIVATE-UNIT\n" } };
+    const invalidUnit = (await invoke("--evaluator", evaluator)).join("\n");
+    assert.match(invalidUnit, /Calibration unavailable.*unit is invalid/);
+    assert.doesNotMatch(invalidUnit, /PRIVATE-UNIT/);
+    response = { reason: "baseline-changed" };
+    assert.match((await invoke("--evaluator", evaluator)).join("\n"), /Calibration unavailable.*Baseline changed/);
+    response = { mode: "off" };
+    assert.match((await invoke()).join("\n"), /relay is off/);
+    assert.deepEqual(requests, [root, root, calibrationPath, calibrationPath, calibrationPath, calibrationPath, root].map(url => ({
+      method: "GET", url, authorization: `Bearer ${token}`, body: "",
+    })));
+
+    const errors: string[] = [];
+    const originalError = console.error, originalExit = process.exitCode;
+    console.error = (...values: unknown[]) => errors.push(values.join(" "));
+    try {
+      const cases = [
+        { status: 403, reply: { error: "PRIVATE-DETAIL" }, args: [] as string[], expected: /owner device key/ },
+        { status: 404, reply: { code: "route-not-found" }, args: ["--evaluator", evaluator], expected: /Upgrade the host/ },
+        { status: 404, reply: { code: "goal-not-found" }, args: [], expected: /No goal has this ID/ },
+      ];
+      for (const entry of cases) {
+        status = entry.status;
+        response = entry.reply;
+        assert.deepEqual(await invoke(...entry.args), []);
+        assert.equal(process.exitCode, 1);
+        assert.match(errors.at(-1)!, entry.expected);
+        assert.doesNotMatch(errors.at(-1)!, /PRIVATE-DETAIL/);
+      }
+      assert.deepEqual(requests.slice(7), [root, calibrationPath, root].map(url => ({ method: "GET", url, authorization: `Bearer ${token}`, body: "" })));
+      writeFileSync(config, JSON.stringify({ origin, token, relay: { machineId: G } }), { mode: 0o600 });
+      assert.deepEqual(await invoke(), []);
+      assert.equal(process.exitCode, 1);
+      assert.match(errors.at(-1)!, /direct connection/);
+      assert.equal(requests.length, 10);
+    } finally { console.error = originalError; process.exitCode = originalExit; }
+  } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
+}));
+
+test("goal relay rejects invalid paths, flags and arguments before calling the host", async () => {
+  const { api, calls } = fakeApi();
+  const invalidPaths = ["", ".", "../evaluator", "/evaluator", "a/../b", "a//b", "a/.git/b", "a\\b", "a/*", "a?b", "a:b", "a\nb", "a\0b", "a".repeat(301), "--json"];
+  for (const evaluator of invalidPaths) {
+    const parsed = parseClientArgs(["goal", "relay", G, "--evaluator", evaluator]);
+    await assert.rejects(handleGoalClientCommand(parsed.args, parsed.options, api), /repository-relative path/);
+  }
+  for (const flag of ["--file", "--request-id", "--version", "--project"]) {
+    const parsed = parseClientArgs(["goal", "relay", G, flag, "value"]);
+    await assert.rejects(handleGoalClientCommand(parsed.args, parsed.options, api), /Usage: infinite goal relay/);
+  }
+  for (const args of [["relay"], ["relay", ".."], ["relay", G, "apply"]]) {
+    await assert.rejects(handleGoalClientCommand(args, {}, api), /Usage: infinite goal relay/);
+  }
+  assert.throws(() => parseClientArgs(["goal", "relay", G, "--evaluator"]), /incomplete Infinite option/);
+  assert.throws(() => parseClientArgs(["goal", "record", G, "--evaluator", "check.mjs"]), /applies to infinite goal relay/);
+  assert.deepEqual(calls, []);
 });

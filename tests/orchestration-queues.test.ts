@@ -665,7 +665,7 @@ test("TeamService deletion purges entry ingest queue, blocks rateTask, and does 
   const sealedPath = join(f.config.stateDir, "teams", `${f.run.id}.sealed`);
   try {
     internal.retention.removingRuns.add(f.run.id);
-    const rated = teams.rateTask(f.run.id, "a", { requestId: randomUUID(), score: 4 });
+    const rated = teams.rateTask(f.run.id, "a", { requestId: randomUUID(), score: 4, expectedRevision: teams.get(f.run.id).tasks.find(t => t.id === "a")!.revision });
     assert.equal(rated.ownerRating?.score, 4, "background workspace cleanup (removingRuns) must not block rateTask");
     await internal.ingestEntriesAsync();
     assert.equal(entries.list(f.run.id).entries.length, 1, "background workspace cleanup (removingRuns) must not drop entry ingestion");

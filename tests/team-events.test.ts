@@ -1489,7 +1489,7 @@ test("a rating records the score once per request", async () => {
     f.writeTeam();
     const teams = f.openTeam({ events: new EventOutbox(store) });
     const requestId = randomUUID();
-    teams.rateTask(f.run.id, "a", { requestId, score: 4, note: "Useful" });
+    teams.rateTask(f.run.id, "a", { requestId, score: 4, note: "Useful", expectedRevision: f.run.revision });
     teams.rateTask(f.run.id, "a", { requestId, score: 4, note: "Useful" });
     await teams.idle();
     const rated = eventsOfKind(store, f.run.id, "rating.recorded");
@@ -1497,7 +1497,7 @@ test("a rating records the score once per request", async () => {
     assert.equal(rated[0]!.taskId, "a");
     assert.equal(rated[0]!.memberId, memberId);
     assert.deepEqual(rated[0]!.data, { v: 1, score: 4 });
-    teams.rateTask(f.run.id, "a", { requestId: randomUUID(), score: 2 });
+    teams.rateTask(f.run.id, "a", { requestId: randomUUID(), score: 2, expectedRevision: f.run.revision });
     await teams.idle();
     assert.equal(eventsOfKind(store, f.run.id, "rating.recorded").length, 2, "a new request is a new fact");
     assert.equal(JSON.stringify(allEvents(store, f.run.id)).includes("Useful"), false, "a rating note is never stored");

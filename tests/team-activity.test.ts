@@ -165,7 +165,7 @@ test("real changes on a settled run update and persist updatedAt and lastActivit
     assert.equal(teams.get(f.run.id).lastActivityAt, "2026-10-18T05:00:00.000Z");
 
     t.mock.timers.tick(600_000);
-    teams.rateTask(f.run.id, "t1", { requestId: randomUUID(), score: 5 });
+    teams.rateTask(f.run.id, "t1", { requestId: randomUUID(), score: 5, expectedRevision: teams.get(f.run.id).tasks.find(t => t.id === "t1")!.revision });
     assert.equal(teams.get(f.run.id).updatedAt, "2026-10-18T05:10:00.000Z");
     assert.equal(teams.get(f.run.id).lastActivityAt, "2026-10-18T05:10:00.000Z");
 
@@ -652,7 +652,7 @@ async function runActivitySimulator(t: TestContext, seed: number, mutant?: Activ
           expectedLastActivityAt = now;
         } else if (op === "rate-task") {
           const score = (1 + (step % 5)) as 1 | 2 | 3 | 4 | 5;
-          teams.rateTask(f.run.id, "t1", { requestId: randomUUID(), score });
+          teams.rateTask(f.run.id, "t1", { requestId: randomUUID(), score, expectedRevision: teams.get(f.run.id).tasks.find(t => t.id === "t1")!.revision });
           expectedEvents++;
           expectedUpdatedAt = now;
           expectedLastActivityAt = now;

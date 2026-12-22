@@ -375,8 +375,8 @@ test("read-pool scouts verify citations, record owner ratings, and link to later
     assert.deepEqual(goodRow?.payload.finding, { cited: 1, citations: 1, checked: 1, failed: 0, used: null });
     assert.deepEqual(badRow?.payload.finding, { cited: 0, citations: 1, checked: 1, failed: 1, used: null });
 
-    const rateByStepId = teams.rateTask(ctx.f.run.id, "inspect-good", { requestId: randomUUID(), score: 5, note: "Accurate" });
-    const rateByTaskId = teams.rateTask(ctx.f.run.id, badTaskId, { requestId: randomUUID(), score: 1, note: "Hallucinated file" });
+    const rateByStepId = teams.rateTask(ctx.f.run.id, "inspect-good", { requestId: randomUUID(), score: 5, note: "Accurate", expectedRevision: stored.run.revision });
+    const rateByTaskId = teams.rateTask(ctx.f.run.id, badTaskId, { requestId: randomUUID(), score: 1, note: "Hallucinated file", expectedRevision: stored.run.revision });
     assert.equal(rateByStepId.ownerRating?.score, 5);
     assert.equal(rateByTaskId.ownerRating?.score, 1);
 
@@ -586,7 +586,7 @@ test("owner rating on discovery scouts maps onto scout outcome rows, cells, and 
     teams = opened.teams;
     const stored = opened.scheduler.record(ctx.f.run.id);
     const requestId = randomUUID();
-    const rated = teams.rateTask(ctx.f.run.id, "s-rate", { requestId, score: 5, note: "Pinpoint finding" });
+    const rated = teams.rateTask(ctx.f.run.id, "s-rate", { requestId, score: 5, note: "Pinpoint finding", expectedRevision: stored.run.revision });
     assert.equal(rated.ownerRating?.score, 5);
     assert.equal("ownerRating" in stored.run.discovery!.tasks[0]!, false, "discovery ratings stay off TeamRun so member prompts never see them");
     const prompt = teamPromptSpec(stored.run, "reviewer", undefined, undefined, "demo");
@@ -690,7 +690,7 @@ test("the owner rating route resolves an explicit scout handle through task name
     writeSealed(join(config.stateDir, "teams", `${f.run.id}.sealed`), readFileSync(config.keyFile), `team:${f.run.id}`, { run: f.run, prepared: true, fingerprint: "fixture", receipts: {} });
   } });
   try {
-    const rate = (handle: string) => host.fetchApi(`/teams/${f.run.id}/tasks/${encodeURIComponent(handle)}/rating`, "owner", { requestId: randomUUID(), score: 4 });
+    const rate = async (handle: string) => host.fetchApi(`/teams/${f.run.id}/tasks/${encodeURIComponent(handle)}/rating`, "owner", { requestId: randomUUID(), score: 4, expectedRevision: (await host.fetchApi(`/teams/${f.run.id}`, "owner")).body.revision });
     const result = await rate("scout:shared");
     assert.equal(result.status, 200);
     assert.equal(result.body.memberId, scoutId);
@@ -824,15 +824,15 @@ test("unsettled findings refuse ratings without consuming requestId, ambiguous r
     assert.throws(() => teams!.rateTask(ctx.f.run.id, "dup", { requestId: reqId, score: 5 }), /canonical read task ID/);
     const reqA = randomUUID();
     const reqB = randomUUID();
-    assert.equal(teams.rateTask(ctx.f.run.id, canonicalA, { requestId: reqA, score: 5, note: "First" }).ownerRating?.score, 5);
-    assert.equal(teams.rateTask(ctx.f.run.id, canonicalA, { requestId: reqB, score: 1, note: "Second" }).ownerRating?.score, 1);
+    assert.equal(teams.rateTask(ctx.f.run.id, canonicalA, { requestId: reqA, score: 5, note: "First", expectedRevision: stored.run.revision }).ownerRating?.score, 5);
+    assert.equal(teams.rateTask(ctx.f.run.id, canonicalA, { requestId: reqB, score: 1, note: "Second", expectedRevision: stored.run.revision }).ownerRating?.score, 1);
     const replayA = teams.rateTask(ctx.f.run.id, canonicalA, { requestId: reqA, score: 5, note: "First" });
     assert.equal(replayA.ownerRating?.score, 5, "retrying request A returns A's recorded rating");
     assert.equal(replayA.ownerRating?.note, "First");
     stored.run.tasks = [{ id: "shared", title: "Impl", instructions: "Edit", paths: ["fifteen.ts"], dependsOn: [], revision: 1, reviewRounds: 0, status: "integrated", memberId: randomUUID() }];
     const sharedScoutMember = randomUUID();
     stored.run.discovery = { revision: 1, summary: "D", tasks: [{ id: "shared", title: "Scout", instructions: "Read", status: "complete", memberId: sharedScoutMember }] };
-    assert.equal(teams.rateTask(ctx.f.run.id, "scout-shared", { requestId: randomUUID(), score: 4 }).ownerRating?.score, 4);
+    assert.equal(teams.rateTask(ctx.f.run.id, "scout-shared", { requestId: randomUUID(), score: 4, expectedRevision: stored.run.revision }).ownerRating?.score, 4);
     assert.equal(stored.run.tasks[0]!.ownerRating, undefined, "scout-shared targets the discovery scout rather than the implementer task");
     stored.run.goal = { id: randomUUID(), cycle: 1, statement: "Goal", successCriteria: "Done", nonGoals: [], allowedPaths: ["."], evidence: [], previousWork: [], deadlineAt: at(50), maxMembers: 10 };
     assert.deepEqual(resolveTaskFindingRefs(stored.run, ["dup", "private.ts", "future-scout", `${stored.run.id}:${randomUUID()}`]), []);

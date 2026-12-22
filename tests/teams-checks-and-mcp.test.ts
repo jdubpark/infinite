@@ -151,7 +151,7 @@ test("review rubrics drop self-grading, integration records docs/tests, and owne
     assert.ok(finished.events.some(event => /rubric for task a was dropped/.test(event.text)));
 
     const path = `/teams/${finished.id}/tasks/a/rating`, requestId = randomUUID();
-    const input = { requestId, score: 4, note: "Useful result" };
+    const input = { requestId, score: 4, note: "Useful result", expectedRevision: taskA.revision };
     assert.equal((await f.host.fetchApi(path, "viewer", input)).status, 403);
     const first = await f.host.fetchApi(path, "owner", input);
     assert.equal(first.status, 200);

@@ -30,6 +30,7 @@ import {
   type SearchState,
   type TeamSearch,
 } from "./search-engine.js";
+import { taskRisk } from "./task-features.js";
 import { coversPoint, eligibleImplementers, profileSupportsTrack, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamRun, type TeamTask } from "./team-types.js";
 import { teamPathAllowed } from "./team-workspace.js";
 import type { Config, Provider } from "./types.js";
@@ -190,6 +191,11 @@ export class TeamSearchRuntime {
     return { criterion, recordDigest: record.digest, shared, owned };
   }
 
+  private risk(run: TeamRun, task: TeamTask) {
+    const team = run.handoff?.project ?? this.host.config.projects.find(project => project.id === run.projectId)?.team;
+    return taskRisk(task.paths, team?.features, task.risk);
+  }
+
   async prepareSearchPins(holder: SearchHolder, member: TeamMember, task: TeamTask, prefix: TeamCommand | undefined, signal: AbortSignal) {
     if (!this.isEnabled(holder.run) || holder.run.replay || this.unsupported(holder.run)) return;
     const target = this.resolveTaskCriterion(holder, task);
@@ -229,7 +235,7 @@ export class TeamSearchRuntime {
       },
       task: {
         role: member.role,
-        risk: task.risk ?? "normal",
+        risk: this.risk(run, task),
         firstAttempt,
         ...(criterion ? { criterionId: criterion.id } : {}),
         criterionShared: target?.shared ?? false,
@@ -464,7 +470,7 @@ export class TeamSearchRuntime {
   }
 
   challengerProfiles(run: TeamRun, task: TeamTask): TeamModelProfile[] {
-    if (run.routingRevokedAt !== undefined || !coversPoint(run, "start", undefined, task.track)) return [];
+    if (run.routingRevokedAt !== undefined || !coversPoint(run, "start", undefined, task.track) || this.risk(run, task) !== "normal") return [];
     const limited = this.host.limited();
     const eligible = eligibleImplementers(run).filter(profile => profileSupportsTrack(profile, task.track) && !limited.has(profile.provider));
     return this.host.startCandidateIds(run, task).flatMap(id => eligible.filter(profile => profile.id === id));
@@ -474,7 +480,7 @@ export class TeamSearchRuntime {
     const { run } = holder;
     const primary = run.members.find(member => member.memberId === task.memberId);
     if (run.replay || run.stopReason || this.hasPausedBrake(run.projectId) || this.currentTask(run, search) !== task ||
-        task.status !== "running" || task.risk === "elevated" || !primary || primary.role !== "implementer" || primary.runId !== run.id ||
+        task.status !== "running" || this.risk(run, task) !== "normal" || !primary || primary.role !== "implementer" || primary.runId !== run.id ||
         primary.memberId !== search.contestants[0]?.memberId || primary.modelProfile?.id !== search.contestants[0]?.profileId ||
         primary.baseCommit !== search.baseCommit || search.contestants.length !== 1 || search.base?.result !== "fail-check") return [];
     const target = this.resolveTaskCriterion(holder, task);

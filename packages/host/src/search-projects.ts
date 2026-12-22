@@ -71,6 +71,7 @@ export class SearchProjects {
       if (!row || row.mode !== "auto" || row.projectRef !== ref || row.chosenProfileId !== facts.champion.profileId ||
           (row.state !== "pending" && !(row.state === "applied" && row.memberId === facts.champion.memberId)))
         return { admitted: false, condition: 1 };
+      if (row.risk !== "normal") return { admitted: false, condition: 2 };
       if (row.explore) return { admitted: false, condition: 5 };
       const { applied, pending } = starts(tx, ref, key);
       const paused = controlOf(tx, ref).paused !== null;

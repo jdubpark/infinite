@@ -86,6 +86,22 @@ test("one pending search reserves the last share slot across competing runs and 
   assert.equal(db.policy.admit({ ...run(19), projectId: "another" }, facts(19)).admitted, false);
 });
 
+test("readiness releases the oldest live start exactly when it falls out of the next share window", t => {
+  const db = database();
+  t.after(() => db.close());
+  for (let n = 0; n < 103; n++) {
+    routed(db.store, n);
+    if (n === 3 || n === 7) assert.ok(db.policy.admit(run(n), facts(n)).admitted);
+    if (n === 101) assert.equal(db.policy.status(projectId, 0.02).shareAvailable, false);
+    if (n === 102) {
+      const state = db.policy.status(projectId, 0.02);
+      assert.equal(state.of, 100);
+      assert.equal(state.live, 2);
+      assert.equal(state.shareAvailable, true);
+    }
+  }
+});
+
 type Fault = "share" | "brake" | "receipts";
 function simulate(seed: number, mutate?: Fault) {
   let state = seed;

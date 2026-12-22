@@ -367,8 +367,9 @@ test("the guards make exploratory picks greedy in a real store, and the payload 
 
   const rec = recorder(store);
   const starts: { run: TeamRun; row: ReturnType<typeof rowsOf>[number] }[] = [];
-  const start = (index: number) => {
+  const start = (index: number, relay = false) => {
     const run = runOf(mixedLineup, routing, `run-${index}`);
+    if (relay) run.relayApplied = true;
     const task = taskOf("task-a", { agentProfileId: "spark-high" });
     run.tasks.push(task);
     const before = store.read(db => shareWindow(db, "rehearsal", routing.knobs.exploreWindow, NOW));
@@ -386,6 +387,9 @@ test("the guards make exploratory picks greedy in a real store, and the payload 
     assert.ok(shareAllows(before, routing.knobs.maxExploreShare), "the share held at that start");
   }
   for (const { row } of unpaused) assert.equal(row.payload?.guards?.pausedAt, null);
+  const relays = Array.from({ length: 50 }, (_, index) => start(200 + index, true));
+  assert.ok(relays.every(({ row }) => !row.explore && row.chosenProfileId === row.greedyProfileId));
+  assert.ok(relays.some(({ row }) => row.basis === "greedy-paused"));
 
   store.write(tx => { setExplorePause(tx, "rehearsal", NOW, NOW); });
   const paused = Array.from({ length: 50 }, (_, index) => start(100 + index));

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { writeSealed, unseal } from "./vault.js";
-import { autonomyOf, type AutonomyMode } from "./autonomy.js";
+import { autonomyOf } from "./autonomy.js";
 import { autonomyStartEvent, startMode } from "./evaluator-profiles.js";
 import { TeamService, TeamError } from "./teams.js";
 import { deliverControl, holdForStoppedCommand, supersedeWaiting } from "./goal-waiting-control.js";

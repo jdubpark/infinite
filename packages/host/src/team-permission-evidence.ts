@@ -36,11 +36,13 @@ export interface CollectPermissionEvidenceInput {
   requestedPaths?: string[];
   root?: string;
   reviewerAuthDir?: string;
+  decisionKeyDir?: string;
 }
 
 interface EvidenceFiles {
   byPath: Map<string, PermissionEvidenceFile>;
   reviewerAuthDir?: string;
+  decisionKeyDir?: string;
 }
 
 export function collectPermissionEvidence(input: CollectPermissionEvidenceInput): PermissionEvidenceSnapshot {
@@ -48,6 +50,7 @@ export function collectPermissionEvidence(input: CollectPermissionEvidenceInput)
   const files: EvidenceFiles = {
     byPath: new Map(),
     reviewerAuthDir: input.reviewerAuthDir && (realHostPath(input.reviewerAuthDir) ?? resolve(input.reviewerAuthDir)),
+    decisionKeyDir: input.decisionKeyDir && (realHostPath(input.decisionKeyDir) ?? resolve(input.decisionKeyDir)),
   };
   let root: string;
   if (input.root !== undefined) {
@@ -602,7 +605,7 @@ function approvedScratchRoots(input: string[], cwd: string, limitations: string[
 function addFile(candidate: string, root: string, cwd: string, scratchRoots: string[], files: EvidenceFiles, limitations: string[]): PermissionEvidenceFile | undefined {
   if (candidate.startsWith("-") || candidate.includes("\0")) { limitations.push("A source path is not a literal filesystem path."); return; }
   const resolved = isAbsolute(candidate) ? resolve(candidate) : resolve(cwd, candidate);
-  if (files.reviewerAuthDir && within(files.reviewerAuthDir, resolved)) {
+  if ((files.reviewerAuthDir && within(files.reviewerAuthDir, resolved)) || (files.decisionKeyDir && within(files.decisionKeyDir, resolved))) {
     limitations.push("The reviewer login directory is excluded from source evidence.");
     return;
   }

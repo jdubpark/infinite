@@ -109,10 +109,10 @@ import { HostPermissionPipeline, PermissionOwnerControls, closeRejectsOnDirectio
 import { registerPermissionControlRoutes } from "./permission-control-routes.js";
 import { permissionRateFlags, registerPermissionReviewRoutes } from "./permission-review-routes.js";
 import { PermissionMeasurements, permissionMeasurementsModule } from "./evidence/permission-measurements.js";
-import { hostProtectedPaths, permissionAgentSettings } from "./permission-agent-config.js";
+import { hostReviewers } from "./permission-host-reviewers.js";
 import { createPermissionAgentCore } from "./permission-core.js";
 import { realHostPath } from "./permission-shell.js";
-import { createCliTurnLauncher, reviewerPathFacts, type PermissionTurnGate } from "./permission-reviewer.js";
+import type { PermissionTurnGate } from "./permission-reviewer.js";
 import { PermissionReplayJobs } from "./permission-replay.js";
 import { permissionWriteFence, type PermissionFence } from "./permission-write-fence.js";
 import { PERMISSION_REPLAY_PATH, permissionAgentStatus, registerPermissionAgentRoutes } from "./permission-agent-routes.js";
@@ -337,21 +337,19 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     permissionMeasurements = new PermissionMeasurements(evidence);
   } catch { permissionMeasurements = undefined; }
   const permissionTurnGate: { hold?: PermissionTurnGate } = {};
+  const noSavedGrants = () => permissionDelegation?.statusFor("owner").savedProjectGrants === 0;
   const permissionCoreOptions = {
-    settings: () => permissionAgentSettings(config),
-    launcher: createCliTurnLauncher({ agents: config.agents, teams: config.teams, nanocode: config.permissionAgent?.nanocode, isolation: config.permissionAgent?.isolation, gate: turn => permissionTurnGate.hold?.(turn) ?? true, onUsage: usage => permissionMeasurements?.recordUsage(usage) }),
+    ...hostReviewers(config, options.configFile, turn => {
+      if (config.permissionAgent?.decisionReview && turn.purpose === "replay" && !noSavedGrants()) return false;
+      return permissionTurnGate.hold?.(turn) ?? true;
+    }, usage => permissionMeasurements?.recordUsage(usage)),
     results: permissionMeasurements,
-    facts: {
-      protectedPaths: hostProtectedPaths(config, fileURLToPath(new URL("../../../", import.meta.url)), options.configFile ? [options.configFile] : []),
-      ...reviewerPathFacts(config.permissionAgent?.nanocode),
-      releaseCommands: config.permissionAgent?.releaseCommands ?? [],
-    },
   };
   void permissionCoreOptions.launcher.prepare();
   const permissionCore = createPermissionAgentCore({ ...permissionCoreOptions, resolvePath: realHostPath });
   permissionAgent.core = permissionCore;
   const permissionReplays = permissionMeasurements
-    ? new PermissionReplayJobs({ core: () => createPermissionAgentCore({ ...permissionCoreOptions, purpose: "replay" }), measurements: permissionMeasurements,
+    ? new PermissionReplayJobs({ core: () => createPermissionAgentCore({ ...permissionCoreOptions, purpose: "replay" }), measurements: permissionMeasurements, noSavedGrants,
       onSettled: () => { void teams.permissionAuthorityChanged().catch(() => {}); } })
     : undefined;
   const permissionState = permissionJournal ? openPermissionPipelineState(evidence) : undefined;
@@ -411,7 +409,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     backfillOutcomes(); syncCosts();
   };
   let outboxTimer: NodeJS.Timeout | undefined;
-  const closeEvidence = () => { baseScanner?.close(); clearInterval(evidenceSweep); clearInterval(outboxTimer); fuse.stop(); evalHost.close(); evidence.close(); };
+  const closeEvidence = () => { permissionCoreOptions.decisions?.transport.close(); baseScanner?.close(); clearInterval(evidenceSweep); clearInterval(outboxTimer); fuse.stop(); evalHost.close(); evidence.close(); };
   missions.useUsage(usage);
   usage.useResolvers({
     goalOfRun: runId => { const goal = goals.list().find(value => value.cycles.some(cycle => cycle.teamId === runId)); return goal ? { id: goal.id, title: goal.title } : undefined; },

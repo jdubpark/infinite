@@ -131,6 +131,7 @@ export interface RequestReading {
 }
 
 export interface HostRuleFacts {
+  decisionKeyDir?: string;
   protectedPaths?: readonly string[];
   reviewerAuthDir?: string;
   reviewerBinary?: string;
@@ -144,6 +145,7 @@ export function classRulesDigest(facts: HostRuleFacts = {}): string {
     protectedPaths: [...(facts.protectedPaths ?? [])].sort(),
     ...(facts.reviewerBinary ? { reviewerBinary: facts.reviewerBinary } : {}),
     ...(facts.reviewerAuthDir ? { reviewerAuthDir: facts.reviewerAuthDir } : {}),
+    ...(facts.decisionKeyDir ? { decisionKeyDir: facts.decisionKeyDir } : {}),
     releaseCommands: (facts.releaseCommands ?? []).map(words => [...words]),
   })).digest("hex");
 }
@@ -411,6 +413,7 @@ const CLASS_RULES: readonly ClassRule[] = [
     name: "class:credential-store", interruptClass: "credentials",
     test: (request, reading, facts) => reading.targets.some(target =>
       (facts.reviewerAuthDir !== undefined && within(facts.reviewerAuthDir, target.path))
+      || (facts.decisionKeyDir !== undefined && within(facts.decisionKeyDir, target.path))
       || (!insideSession(request, target.path) && PERMISSION_CLASS_LISTS.credentialPaths.some(sequence => hasSegments(target.path, sequence)))),
   },
   {

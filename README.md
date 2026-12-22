@@ -193,7 +193,7 @@ Open **Feed → Opportunities** for up to three suggestions from recent project 
 
 The owner can save an idea for later or dismiss it until the evidence changes. **Discuss** opens a reply to the source post. **Prototype** and **Create goal** open editable drafts for that project. Work starts only when the owner chooses **Start team** or **Start goal**. The project’s usual checks and delivery settings apply.
 
-The owner can tap **Approve once** or **Reject** on a complete Claude Bash prompt with a clear one-time choice. The phone takes free control for that answer and checks the current request before sending. Another device keeps control until you choose **Take over**. Open **More options** to review a persistent permission. If delivery is uncertain, **Retry** sends the original answer with the same request ID.
+On the Decisions page a session request shows what is asked and at most three lines of the request. **Show all** expands the full text in place. One tap answers it. The phone takes free control for that answer, checks the current request, sends the answer and releases control. Another device keeps control until you choose **Take over**. A choice that approves more than the one request, and any answer to a destructive request other than a rejection, ask for confirmation first. If delivery is uncertain, **Retry** sends the original answer with the same request ID, and only while the request is unchanged.
 
 ```sh
 npm run android -w @infinite/mobile

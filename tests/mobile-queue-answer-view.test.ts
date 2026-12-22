@@ -6,7 +6,7 @@ import { chromium, type Browser, type Page } from "playwright";
 import type { Prompt } from "@infinite/attention";
 import type { ControlLease } from "../apps/mobile/src/api/client.ts";
 import { prompt, sessionId, since } from "./fixtures/mobile-queue-answer-data.ts";
-import { permissionChoices } from "../apps/mobile/src/features/queue/permissionChoices.ts";
+import { answerConfirmation, permissionChoices, samePrompt } from "../apps/mobile/src/features/queue/permissionChoices.ts";
 
 const executablePath = process.env.PLAYWRIGHT_CHROMIUM_PATH || chromium.executablePath();
 const harness = fileURLToPath(new URL("./fixtures/mobile-queue-answer-harness.tsx", import.meta.url));
@@ -52,20 +52,75 @@ function actions(machine: Host) {
 }
 const action = (page: Page, label: string) => page.getByRole("button", { name: label, exact: true });
 const closed = (page: Page) => page.getByLabel("Closed decisions");
+async function alertText(page: Page) {
+  return (await page.waitForFunction(() => (window as unknown as { openAlert?: { text: string } }).openAlert?.text)).jsonValue();
+}
+const pressAlert = (page: Page, accept: boolean) => page.evaluate(value => {
+  (window as unknown as { openAlert: { press(accept: boolean): void } }).openAlert.press(value);
+}, accept);
+const [yes, always, no] = prompt.options;
+const reordered: Prompt = { ...prompt, detail: prompt.detail!.replace("Check the report", "Check the other report"),
+  options: [yes, { ...no, index: 1 }, { ...always, index: 2 }] };
 
 
-test("quick actions require an unambiguous, current one-time choice and a plain rejection", () => {
-  const [yes, always, no] = prompt.options;
-  assert.deepEqual(permissionChoices({ ...prompt, options: [no, { ...always, role: "accept-always" }, yes] }), { approve: 0, reject: 2 });
+const tallDetail = ["elif isinstance(o,list):", "for i,v in enumerate(o[:30]):", "if isinstance(v,dict):", "print(k)",
+  "╌".repeat(40), "This command requires approval"].join("\n");
+const tallPrompt: Prompt = { ...prompt, pinned: false, commandPanel: undefined, detail: tallDetail, hash: "prompt-tall" };
+
+test("the two main actions are the one plain approval and the one plain rejection of a permission request", () => {
+  const edits = { index: 1, label: "Yes, allow all edits during this session (shift+tab)", role: "accept" as const };
+  assert.deepEqual(permissionChoices({ ...prompt, options: [no, always, yes] }), { approve: 0, reject: 2 });
+  for (const variant of [
+    { pinned: false }, { commandPanel: undefined }, { detail: "… +11 lines" }, { detail: "git reset --hard" },
+    { destructive: { pattern: "git-reset-hard" } }, { title: "Trust this workspace?" }, { options: [yes, edits, no] },
+  ]) assert.deepEqual(permissionChoices({ ...prompt, ...variant }), { approve: 0, reject: 2 });
   for (const variant of [
     { options: [always, no] }, { options: [yes, always, { ...no, index: yes.index }] },
-    { options: [yes, { ...always, label: "Yes, for this project" }, no] },
     { options: [yes, { ...no, role: "reject-with-feedback" as const }] },
-    { kind: "question" as const }, { hash: undefined }, { pinned: false }, { multiSelect: true }, { commandPanel: undefined },
-    { detail: "… +11 lines" }, { options: [yes, { ...always, role: "accept" as const }, no] },
-    { detail: "x… [+12 chars]" }, { detail: "[truncated]" }, { detail: "git reset --hard" },
-    { destructive: { pattern: "git-reset-hard" } }, { title: "Trust this workspace?" },
+    { options: [yes, { ...yes, index: 1 }, no] },
+    { options: [{ ...yes, label: "Yes, proceed" }, no] },
+    { kind: "question" as const }, { hash: undefined }, { multiSelect: true },
   ]) assert.equal(permissionChoices({ ...prompt, ...variant }), undefined);
+});
+
+test("an answer asks for confirmation when it approves more than this one request or the request is destructive", () => {
+  const option = (index: number, label: string, role: Prompt["options"][number]["role"]) => ({ index, label, role });
+  assert.equal(answerConfirmation(prompt, yes.index), undefined);
+  assert.equal(answerConfirmation(prompt, no.index), undefined);
+  assert.equal(answerConfirmation(prompt, undefined, "Use the other file"), undefined);
+  assert.deepEqual(answerConfirmation(prompt, always.index),
+    { title: "Allow without asking again?", message: "Yes, and don’t ask again for: python3 *", action: "Allow" });
+
+  const edits = { ...prompt, options: [yes, option(1, "Yes, allow all edits during this session (shift+tab)", "accept"), no] };
+  assert.equal(answerConfirmation(edits, 1)?.title, "Allow without asking again?");
+  const plan = { ...prompt, options: [option(0, "Yes, and auto-accept edits", "accept"),
+    option(1, "Yes, and manually approve edits", "accept"), option(2, "No, keep planning", "reject")] };
+  assert.deepEqual([0, 1, 2].map(index => answerConfirmation(plan, index)?.title), ["Approve with this option?", "Approve with this option?", undefined]);
+  const codex = { ...prompt, options: [option(0, "Yes, proceed (y)", "accept"),
+    option(1, "Yes, and don't ask again for commands that start with … (p)", "accept-always"),
+    option(2, "No, and tell Codex what to do differently (esc)", "reject-with-feedback")] };
+  assert.deepEqual([0, 1, 2].map(index => answerConfirmation(codex, index)?.action), [undefined, "Allow", undefined]);
+  const plain = { ...prompt, options: [option(0, "Allow", "other"), option(1, "Always allow", "other"), option(2, "Deny", "other")] };
+  assert.deepEqual([0, 1, 2].map(index => answerConfirmation(plain, index)?.action), [undefined, "Allow", undefined]);
+
+  const destructive = { ...prompt, detail: "Bash command\nReset the tree\n\ngit reset --hard\n\nThis command requires approval" };
+  assert.deepEqual(answerConfirmation(destructive, 0), { title: "Approve a destructive command?", message: "git reset hard", action: "Approve" });
+  assert.equal(answerConfirmation(destructive, 1)?.message, "Yes, and don’t ask again for: python3 *\nDestructive: git reset hard");
+  assert.equal(answerConfirmation(destructive, 2), undefined);
+  assert.deepEqual(answerConfirmation(destructive, undefined, "Yes, run it"),
+    { title: "Send this reply to a destructive request?", message: "Yes, run it\nDestructive: git reset hard", action: "Send" });
+  assert.equal(answerConfirmation({ ...destructive, kind: "menu", options: [option(0, "Run it", "other")] }, 0)?.action, "Send");
+});
+
+test("a request is the same only when its identity, text and every option match", () => {
+  assert.equal(samePrompt(prompt, structuredClone(prompt)), true);
+  assert.equal(samePrompt(prompt, undefined), false);
+  for (const change of [
+    { id: prompt.id + 1 }, { hash: "other" }, { kind: "menu" as const }, { title: "Proceed?" }, { detail: "python3 other.py" },
+    { source: "hook" as const }, { options: [yes, no] }, { options: reordered.options },
+    { options: [yes, { ...always, label: "Yes, and don’t ask again for: rm *" }, no] },
+    { options: [yes, { ...always, role: "accept" as const }, no] },
+  ]) assert.equal(samePrompt(prompt, { ...prompt, ...change }), false, JSON.stringify(change));
 });
 
 describe("phone queue permission answers", () => {
@@ -133,7 +188,7 @@ describe("phone queue permission answers", () => {
     });
     await page.goto(`${origin}/view${queue ? "#queue" : ""}`);
     await page.addScriptTag({ content: script });
-    if (!queue) await page.getByText(prompt.title, { exact: true }).waitFor();
+    if (!queue) await page.getByText("Check the report", { exact: true }).waitFor();
     return { page, errors };
   }
 
@@ -175,7 +230,7 @@ describe("phone queue permission answers", () => {
     machine.loseAnswerReply = true;
     const { page, errors } = await open(machine, true);
     try {
-      await action(page, "Take control").click();
+      assert.equal(await action(page, "Take control").count(), 0);
       await action(page, "Yes").click();
       const retry = action(page, "Retry");
       await retry.waitFor();
@@ -237,18 +292,93 @@ describe("phone queue permission answers", () => {
     } finally { await page.close(); }
   });
 
-  test("revealing a persistent choice cannot claim control or send it", async () => {
+  test("a standing permission is offered at once and sends only after its confirmation", async () => {
     const machine = host();
-    const { page } = await open(machine);
+    const { page, errors } = await open(machine);
     try {
       const persistent = page.getByRole("button", { name: /don’t ask again/ });
-      assert.equal(await persistent.count(), 0);
-      await action(page, "More options").click();
-      assert.equal(await persistent.isDisabled(), true);
+      assert.equal(await action(page, "More options").count(), 0);
+      await persistent.click();
+      assert.equal(await alertText(page), "Allow without asking again?\nYes, and don’t ask again for: python3 *");
+      await pressAlert(page, false);
+      await persistent.click();
+      await alertText(page);
       assert.deepEqual(machine.writes, []);
-      await action(page, "Take control for more options").click();
-      await persistent.click({ trial: true });
-      assert.deepEqual(actions(machine), ["claim"]);
+      await pressAlert(page, true);
+      await waitForWrite(machine, 3);
+      assert.deepEqual(actions(machine), ["claim", "answer", "release"]);
+      assert.equal(machine.writes[1].body.option, 1);
+      await page.getByText("1", { exact: true }).waitFor();
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
+
+  test("a confirmation given after the request changed sends nothing", async () => {
+    const machine = host();
+    const { page, errors } = await open(machine, true);
+    try {
+      await page.getByRole("button", { name: /don’t ask again/ }).click();
+      await alertText(page);
+      machine.prompt = reordered;
+      await page.getByText("Check the other report", { exact: true }).waitFor();
+      await pressAlert(page, true);
+      await page.getByText("The request changed while you confirmed. No answer was sent.").waitFor();
+      assert.deepEqual(machine.writes, []);
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
+
+  test("a retry is refused when the request changed after the unconfirmed answer", async () => {
+    const machine = host();
+    machine.loseAnswerReply = true;
+    const { page, errors } = await open(machine, true);
+    try {
+      await action(page, "Reject").click();
+      const retry = action(page, "Retry");
+      await retry.waitFor();
+      await waitForWrite(machine, 3);
+      machine.prompt = reordered;
+      await page.getByText("Check the other report", { exact: true }).waitFor();
+      await retry.click();
+      await page.getByText("The request changed after your answer. Open the session to answer it.").waitFor();
+      assert.deepEqual(actions(machine), ["claim", "answer", "release"]);
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
+
+  test("a request taller than the terminal shows three lines and is answered with one tap", async () => {
+    const machine = host();
+    machine.prompt = tallPrompt;
+    const { page, errors } = await open(machine, true);
+    try {
+      assert.equal(await page.getByText("elif isinstance(o,list):").getAttribute("data-lines"), "3");
+      assert.equal(await page.getByText("print(k)").count(), 0);
+      assert.equal(await page.getByText("╌".repeat(40)).count(), 0);
+      assert.equal(await action(page, "Take control").count(), 0);
+      await action(page, "Show all").click();
+      await page.getByText("print(k)").waitFor();
+      await action(page, "Show less").click({ trial: true });
+      await action(page, "Approve once").click();
+      await page.getByText("Older team").waitFor();
+      assert.deepEqual(actions(machine), ["claim", "answer", "release"]);
+      assert.equal(machine.writes[1].body.option, 0);
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
+
+  test("approving a destructive command asks first, and rejecting it does not", async () => {
+    const machine = host();
+    machine.prompt = { ...prompt, hash: "prompt-d", detail: "Bash command\nReset the tree\n\ngit reset --hard\n\nThis command requires approval" };
+    const { page, errors } = await open(machine, true);
+    try {
+      await action(page, "Approve once").click();
+      assert.equal(await alertText(page), "Approve a destructive command?\ngit reset hard");
+      await pressAlert(page, false);
+      await action(page, "Reject").click();
+      await page.getByText("Older team").waitFor();
+      assert.deepEqual(actions(machine), ["claim", "answer", "release"]);
+      assert.equal(machine.writes[1].body.option, 2);
+      assert.deepEqual(errors, []);
     } finally { await page.close(); }
   });
 
@@ -353,26 +483,23 @@ describe("phone queue permission answers", () => {
     }
   });
 
-  test("a persistent retry after control expires needs a separate explicit claim", async () => {
+  test("an unconfirmed standing permission retries with one tap, the same request ID and no second confirmation", async () => {
     const machine = host();
     machine.loseAnswerReply = true;
     const { page, errors } = await open(machine);
     try {
-      await action(page, "More options").click();
-      await action(page, "Take control for more options").click();
       await page.getByRole("button", { name: /don’t ask again/ }).click();
+      await alertText(page);
+      await pressAlert(page, true);
       const retry = action(page, "Retry");
       await retry.waitFor();
-      machine.holder = null;
-      await action(page, "Take control").waitFor();
-      assert.equal(await retry.isDisabled(), true);
-      assert.deepEqual(actions(machine), ["claim", "answer"]);
-      await action(page, "Take control").click();
+      await waitForWrite(machine, 3);
       await retry.click();
-      await waitForWrite(machine, 5);
-      assert.deepEqual(actions(machine), ["claim", "answer", "claim", "answer", "release"]);
+      await waitForWrite(machine, 6);
+      assert.deepEqual(actions(machine), ["claim", "answer", "release", "claim", "answer", "release"]);
       assert.equal(machine.writes[1].body.option, 1);
-      assert.deepEqual(machine.writes[1].body, machine.writes[3].body);
+      assert.deepEqual(machine.writes[1].body, machine.writes[4].body);
+      assert.equal(await page.evaluate(() => (window as unknown as { openAlert?: unknown }).openAlert), undefined);
       assert.deepEqual(errors, []);
     } finally { await page.close(); }
   });

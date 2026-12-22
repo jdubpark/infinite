@@ -97,10 +97,13 @@ export type AnswerGate =
   | { kind: "answer" }
   | { kind: "blocked"; note: string; terminal: boolean };
 
+export function destructivePattern(prompt: Prompt): string | undefined {
+  return prompt.destructive?.pattern || matchDestructive([prompt.title, prompt.detail].join("\n")) ||
+    prompt.options.map(option => matchDestructive(option.label)).find(Boolean) || undefined;
+}
+
 export function ownerPrompt(prompt: Prompt): boolean {
-  return prompt.kind === "permission" || Boolean(prompt.destructive) ||
-    Boolean(matchDestructive([prompt.title, prompt.detail].join("\n"))) ||
-    prompt.options.some(option => Boolean(matchDestructive(option.label)));
+  return prompt.kind === "permission" || destructivePattern(prompt) !== undefined;
 }
 
 export function answerGate(input: {

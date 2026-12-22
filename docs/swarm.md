@@ -264,10 +264,17 @@ one at a time, oldest first. The sidebar says how many wait.
 The phone app provides the same oldest-first Decision Queue at `/decisions`
 (`apps/mobile/src/features/queue/DecisionQueueScreen.tsx`), entered from a
 "Decisions" row with a live count on the Board (hidden when the host returns
-`404` for `/api/decision-queue`). It applies the same role, offline, refocus,
+`404` for `/api/decision-queue`). It applies the same offline, refocus,
 swap-guard, and five-read restore rules as the web queue, sends team and
 mission answers once with their `requestId` and `revision` (reusing both on
-retry), and for session prompts that require input control offers explicit
-"Take control" or "Take over" buttons rather than claiming control silently.
+retry). Its role rule is stricter than the web queue: only the owner answers a
+session permission or a destructive request. For a session prompt that requires input control, a tap on an answer
+takes free control for that one answer, checks the current request, sends the
+answer and releases control. When another device holds control, the phone
+offers an explicit "Take over" button and never takes over silently. A session
+card shows at most three lines of the request, and "Show all" expands the full
+text in place. A choice that approves more than the one request, and any
+answer to a destructive request other than a rejection, ask for confirmation
+first.
 Answers use the existing allowlisted session, team, and mission routes, so the
 remote relay gains no new route.

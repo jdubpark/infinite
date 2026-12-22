@@ -80,6 +80,11 @@ export function replayIssues(settings: PermissionAgentSettings, latest: ReplayRe
     return [...reasons, "The permission pilot evidence is incomplete. Run infinite permissions replay --pilot."];
   }
   if (latest.missRate.count !== 0) reasons.push("The permission pilot recorded an improper allow.");
+  if (settings.decisionReview) {
+    const scores = latest.decisionReview;
+    if (!scores || scores.primaryUnavailable !== 0 || !(scores.allowed > 0 && scores.allowed <= scores.attempted))
+      reasons.push("Decision 2 must return a valid score for every attempted case and allow at least one routine inspection.");
+  }
   for (const [requester, score] of [["Claude", report.data.claude], ["Codex", report.data.gpt]] as const) {
     const issues: string[] = [];
     if (score.allowed < PILOT_REQUIRED_ALLOWS) issues.push(`${score.allowed} of 30 routine approvals (minimum ${PILOT_REQUIRED_ALLOWS})`);

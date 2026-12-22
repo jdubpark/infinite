@@ -14,6 +14,7 @@ export interface PermissionRequester {
   provider: string;
   model?: string;
   sessionRoot: string;
+  localCwd?: string;
   scratchRoots: string[];
   task: { title: string; text: string };
 }

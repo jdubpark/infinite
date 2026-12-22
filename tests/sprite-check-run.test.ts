@@ -51,6 +51,22 @@ async function project(t: TestContext, options = { holdPollMs: 10, holdTimeoutMs
   return { ...fake, cwd, a, b, checks, open, warm, checkRecords, guest, inspect };
 }
 
+test("a cold search builds its reusable image from the base and sends the candidate only to the check fork", async t => {
+  const { a, b, open, host, calls, streams } = await project(t);
+  const session = await open(b, { searchBase: a });
+  try {
+    assert.equal(session.receipt.golden?.commit, a);
+    assert.equal(session.receipt.sourceCommit, b);
+    assert.equal(calls.filter(call => call.url.endsWith("/checkpoint")).length, 1);
+    const bundles = streams.filter(({ command }) => command.argv[0] === "flock");
+    assert.ok(bundles.at(-1)!.bytes.toString("ascii", 0, 160).startsWith(`# v2 git bundle\n-${a} golden\n${b} HEAD\n\nPACK`));
+    assert.equal((await session.run({ command: check, context: "verification" }, 5000)).status, "passed");
+  } finally {
+    assert.equal((await session.close()).deleted, true);
+  }
+  assert.equal(host.ledger.records().some(row => row.golden?.commit === b), false);
+});
+
 test("checks run in a Sprite forked from the reused golden at the integrated commit and leave a receipt", async t => {
   const { a, b, open, host, calls, commands, streams, state, sprites, config } = await project(t);
   const first = await open(a);

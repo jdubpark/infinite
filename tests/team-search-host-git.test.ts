@@ -788,7 +788,7 @@ async function challengerFixture(t: TestContext, fault?: "failure" | "edit" | "w
     assert.equal(of + pending, 4);
     assert.equal(live + pending, 1);
   };
-  return { f, teams, runtime, stored, run, task, primary, base, start, search, settle, marker, release };
+  return { f, teams, runtime, stored, run, task, primary, base, start, admit, search, settle, marker, release };
 }
 
 test("a challenger uses the primary base, configured prefix, setup and exact graph before launch", async t => {
@@ -899,12 +899,17 @@ for (const change of ["revision", "cancel", "reserve", "worker", "session", "loa
 
 for (const reason of ["reserve", "sprite"] as const) {
   test(`a ${reason} restriction prevents challenger setup`, async t => {
-    const { f, run, start, settle, marker } = await challengerFixture(t);
-    if (reason === "reserve") run.goal!.maxMembers = run.members.length + 7;
-    else f.config.sprites = spritesConfigSchema.parse({ tokenPath: join(f.config.stateDir, "token"), members: { projects: [run.projectId] },
-      pricing: { cpuPerHour: 1, ramPerGibHour: 1, hotStoragePerGibHour: 1, coldStoragePerGibHour: 1 } });
-    start();
-    await settle();
+    const { f, run, start, admit, settle, marker } = await challengerFixture(t);
+    if (reason === "reserve") {
+      run.goal!.maxMembers = run.members.length + 7;
+      start();
+      await settle();
+    } else {
+      f.config.sprites = spritesConfigSchema.parse({ tokenPath: join(f.config.stateDir, "token"), members: { projects: [run.projectId] },
+        pricing: { cpuPerHour: 1, ramPerGibHour: 1, hotStoragePerGibHour: 1, coldStoragePerGibHour: 1 } });
+      assert.equal(admit(), undefined);
+      assert.equal(run.searches, undefined);
+    }
     assert.equal(existsSync(marker), false);
     assert.equal(run.members.length, 1);
   });

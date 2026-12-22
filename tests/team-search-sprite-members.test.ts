@@ -148,7 +148,7 @@ test("a queued Sprite contestant cannot move to the host when the project drops 
 
 test("a private path releases the primary before the ordinary launcher chooses its placement", async t => {
   const { launcher, state, stored, primary, run, slots, projectId, hostConfig } = await contest(t, "claude");
-  slots.projectContexts.setContext(projectId, `Read ${hostConfig.stateDir}/private`, 1);
+  slots.projectContexts.setContext(projectId, `Read ${hostConfig.stateDir}/private`, 1, slots.projectContexts.context(projectId).bindingId!);
   await launcher.launch(stored, primary);
   assert.equal(run.searches![0]!.state, "abandoned");
   assert.equal(primary.status, "queued");
@@ -250,7 +250,7 @@ test("a private host path after a golden hold cannot redirect a search challenge
   await launcher.launch(stored, guest);
   assert.equal(guest.status, "queued");
   assert.ok(guest.sprite);
-  slots.projectContexts.setContext(projectId, `Read ${hostConfig.stateDir}/private`, 1);
+  slots.projectContexts.setContext(projectId, `Read ${hostConfig.stateDir}/private`, 1, slots.projectContexts.context(projectId).bindingId!);
   state.ready = true;
   await assert.rejects(launcher.launch(stored, guest), /Sprite/);
   assert.equal(state.sessions.length, 0);

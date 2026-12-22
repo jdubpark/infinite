@@ -27,9 +27,9 @@ test("the relay accepts only the final reviewed pair under the owner's frozen ca
   sprites.config.members!.roles = roles.filter(role => role !== "reviewer");
   assert.equal(withIsolation(isolation), "isolation");
   sprites.config.members!.roles = roles;
-  projectContexts.setContext(projectId, "An earlier team's strategy", 0);
+  projectContexts.setContext(projectId, "An earlier team's strategy", 0, projectContexts.context(projectId).bindingId!);
   assert.equal(withIsolation(isolation), "context");
-  projectContexts.setContext(projectId, "", 1);
+  projectContexts.setContext(projectId, "", 1, projectContexts.context(projectId).bindingId!);
   assert.equal(withIsolation(isolation), "eligible");
   assert.deepEqual(result.receiptIds, [older, current].map(item => item.register!.pass!.receipts![0]!.handle));
   assert.equal(result.criterionDigest, definitionDigest(owner.objectiveRecord.criteria[1]!));

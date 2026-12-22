@@ -95,10 +95,17 @@ test(
         403,
         "phone cannot create sessions",
       );
+      const { bindingId } = (
+        await fetchApi("/projects/rehearsal/context", "owner")
+      ).body;
       const context = await fetchApi(
         "/projects/rehearsal/context",
         "owner",
-        { text: "shared-confidential-marker", expectedVersion: 0 },
+        {
+          text: "shared-confidential-marker",
+          expectedVersion: 0,
+          expectedBindingId: bindingId,
+        },
         {},
         "PUT",
       );
@@ -108,7 +115,11 @@ test(
           await fetchApi(
             "/projects/rehearsal/context",
             "owner",
-            { text: "stale overwrite", expectedVersion: 0 },
+            {
+              text: "stale overwrite",
+              expectedVersion: 0,
+              expectedBindingId: bindingId,
+            },
             {},
             "PUT",
           )

@@ -164,7 +164,8 @@ test("shared context, Code Mode, egress identity, and GitHub grants follow execu
   const r = rig({ eval: true, codeMode: "all", egressKeyPath: keyPath });
   installHostEgress(r.config);
   try {
-    new ProjectContexts(r.config, r.key).setContext("fixture", "Owner rule: keep the release notes current", 0);
+    const contexts = new ProjectContexts(r.config, r.key);
+    contexts.setContext("fixture", "Owner rule: keep the release notes current", 0, contexts.context("fixture").bindingId!);
     const evalReplay = await launch(r, { purpose: "replay", executionIdentity: "eval" });
     await until(() => r.marks().length === 1);
     const evalJudge = await launch(r, { purpose: "duel", executionIdentity: "eval" });

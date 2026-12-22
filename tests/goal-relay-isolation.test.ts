@@ -53,7 +53,7 @@ function chain() {
 async function setup(t: TestContext) {
   const fixture = await launcherFixture(t);
   const { hostConfig: config, slots, sprites, member, stored } = fixture;
-  slots.projectContexts.setContext(projectId, "", 1);
+  slots.projectContexts.setContext(projectId, "", 1, slots.projectContexts.context(projectId).bindingId!);
   config.projects[0].team = { checks, objective: { intentCheck: "off" } };
   sprites.config.members = { projects: [projectId], roles: [...SPRITE_MEMBER_ROLES] };
   sprites.config.golden!.agy = { version: "1.0.0", installer: ["installer", "{version}"] };
@@ -144,7 +144,7 @@ test("a handoff requires a complete contributor chain, independent review and se
   assert.equal(goalRelayIsolation({ ...input, lineup: { ...lineup, escalations: [prior] } }).isolatedProvider, false);
   input.sprites.config.members!.roles = ["implementer"];
   assert.equal(goalRelayIsolation(input).isolatedProvider, false);
-  input.projectContexts.setContext(projectId, "Do not omit this instruction. Earlier strategy.", 2);
+  input.projectContexts.setContext(projectId, "Do not omit this instruction. Earlier strategy.", 2, input.projectContexts.context(projectId).bindingId!);
   assert.equal(goalRelayIsolation(input).separableContext, false);
 });
 
@@ -153,9 +153,9 @@ test("a treated run never falls back to the local provider, including after rese
   member.prompt = "Read " + hostConfig.stateDir;
   await assert.rejects(launch, /isolat/i);
   member.prompt = "Read the project";
-  slots.projectContexts.setContext(projectId, "Prior state", 2);
+  slots.projectContexts.setContext(projectId, "Prior state", 2, slots.projectContexts.context(projectId).bindingId!);
   await assert.rejects(launch, /isolat/i);
-  slots.projectContexts.setContext(projectId, "", 3);
+  slots.projectContexts.setContext(projectId, "", 3, slots.projectContexts.context(projectId).bindingId!);
   member.role = "reviewer";
   stored.checkHead = member.baseCommit;
   await assert.rejects(launch, /independent/i);

@@ -80,7 +80,6 @@ export interface TeamSearchServiceAdapter {
     sourceWorkspace?: "member" | "integration",
     search?: SearchOperation,
   ): void;
-  pauseRun(holder: SearchHolder, reason: string): void;
   prepareChallengers(holder: SearchHolder, launch: ChallengerLaunch): void;
   recordIntegrated(
     holder: SearchHolder,
@@ -606,10 +605,6 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
         adapter.onReleaseResult(holder, member);
       };
       release();
-    },
-
-    pauseForBrake(holder, reason) {
-      adapter.pauseRun(holder, reason);
     },
   };
 }

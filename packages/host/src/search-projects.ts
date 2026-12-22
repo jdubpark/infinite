@@ -1,8 +1,7 @@
 import type { EvidenceStore } from "./evidence/store.js";
 import { EvidenceError, type EvidenceDb, type EvidenceModule } from "./evidence/types.js";
-import { SHARE_EPSILON } from "./routing-guards.js";
 import { decisionKey, readDecision, ROUTING_MODULE } from "./routing-store.js";
-import { admit, brakeEngaged, isOpen, type Admission, type AdmissionFacts, type SearchClass, type SearchState } from "./search-engine.js";
+import { admit, brakeEngaged, isOpen, shareFits, type Admission, type AdmissionFacts, type SearchClass, type SearchState } from "./search-engine.js";
 import type { TeamRun, TeamTask } from "./team-types.js";
 
 const MODULE = "search";
@@ -77,8 +76,7 @@ export class SearchProjects {
       const paused = controlOf(tx, ref).paused !== null;
       const result = admit({ ...facts, project: { starts: applied, paused } });
       if (!result.admitted) return result;
-      const prior = applied.slice(-99);
-      if (facts.policy.mode === "live" && prior.filter(Boolean).length + pending + 1 > (prior.length + 1) * facts.policy.share + SHARE_EPSILON)
+      if (facts.policy.mode === "live" && !shareFits(applied, facts.policy.share, pending))
         return { admitted: false, condition: 7 };
       const write = tx.run("INSERT INTO search_starts(decision_key, search_id, project_ref, mode) VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
         key, facts.id, ref, result.search.mode);
@@ -126,7 +124,7 @@ export class SearchProjects {
     });
   }
 
-  status(projectId: string) {
+  status(projectId: string, share?: number) {
     const window = this.window(projectId);
     return this.store.read(db => {
       const ref = db.index("project", projectId);
@@ -134,7 +132,8 @@ export class SearchProjects {
       const results = db.all<{ mode: string; state: string | null; base: string | null; firstResult: string | null; count: number; gateMs: number | null }>(
         "SELECT mode, state, base, primary_result AS firstResult, count(*) AS count, sum(gate_ms) AS gateMs "
         + "FROM search_starts WHERE project_ref=? GROUP BY mode, state, base, primary_result ORDER BY mode, state, base, primary_result", ref);
-      return { ...window, of: applied.length, live: applied.filter(Boolean).length, pending, results };
+      return { ...window, of: applied.length, live: applied.filter(Boolean).length, pending, results,
+        ...(share !== undefined && { shareAvailable: shareFits(applied, share, pending) }) };
     });
   }
 }

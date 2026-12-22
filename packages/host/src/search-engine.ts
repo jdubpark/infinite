@@ -189,9 +189,9 @@ export function admit(f: AdmissionFacts): Admission {
   return { admitted: true, search, decisions: live ? [{ kind: "base-run", commit: task.baseCommit }] : [] };
 }
 
-function shareFits(starts: readonly boolean[], share: number): boolean {
+export function shareFits(starts: readonly boolean[], share: number, reserved = 0): boolean {
   const tail = starts.slice(-(SHARE_WINDOW - 1));
-  return tail.filter(Boolean).length + 1 <= share * (tail.length + 1) + SHARE_EPSILON;
+  return tail.filter(Boolean).length + reserved + 1 <= share * (tail.length + 1) + SHARE_EPSILON;
 }
 
 export function brakeEngaged(widened: readonly SearchClass[]): boolean {

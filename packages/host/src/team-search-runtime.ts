@@ -62,7 +62,6 @@ export interface SearchHost {
   stopOperations(holder: SearchHolder, search: SearchState): void;
   integrateWinner(holder: SearchHolder, search: SearchState, member: TeamMember, task: TeamTask): void;
   releaseChampion(holder: SearchHolder, search: SearchState, member: TeamMember, task: TeamTask, state: "exhausted" | "abandoned", reason: string): void;
-  pauseForBrake(holder: SearchHolder, reason: string): void;
   isExploratoryStart?(run: TeamRun, task: TeamTask): boolean;
   close?(): void;
 }
@@ -80,7 +79,8 @@ export class TeamSearchRuntime {
   private projects?: SearchProjects;
 
   useEvidence(store: EvidenceStore, runs: Iterable<SearchHolder>) {
-    store.register(searchModule());
+    const module = searchModule();
+    if (!store.status().modules[module.name]) store.register(module);
     this.projects = new SearchProjects(store);
     for (const holder of runs) {
       for (const search of holder.run.searches ?? []) {

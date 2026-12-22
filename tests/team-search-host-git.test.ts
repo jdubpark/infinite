@@ -90,7 +90,7 @@ async function fixture(t: TestContext, mode: SearchState["mode"] = "live", integ
     config, memberWork: new SpriteMemberWork(), closed: false, nowMs, prefixFor: () => config.teams?.commandPrefix,
     manager: f.manager,
     currentDate: () => new Date(), limited: () => new Set(), startCandidateIds: () => [],
-    stopped: unexpected, pauseRun: unexpected, prepareChallengers: unexpected,
+    stopped: unexpected, prepareChallengers: unexpected,
     operation: (_holder, _kind, perform, complete, _member, _workspace, intent) => {
       assert.equal(operation.pending, false);
       operation.pending = true;

@@ -13,7 +13,6 @@ import { fixedRuleFailure, teamActionSchema } from "./team-types.js";
 import { familyOf } from "./permission-families.js";
 import { searchPolicy } from "./search-engine.js";
 import { SearchProjects } from "./search-projects.js";
-import { SHARE_EPSILON } from "./routing-guards.js";
 import { spriteChecksEnabled } from "./sprites/check-run.js";
 import type { Config } from "./types.js";
 
@@ -96,7 +95,7 @@ export function routingRoutes(app: express.Express, deps: RoutingRouteDeps, guar
       const families = new Set(lineup?.implementers.filter(profile => !fixedRuleFailure(lineup,
         { allowContributor: routing.knobs?.allowContributor ?? false }, profile)).map(familyOf).filter(Boolean));
       if (pause !== undefined) policies.control(project.id, pause);
-      const state = policies.status(project.id);
+      const state = policies.status(project.id, policy.share);
       const blockedBy = [
         policy.mode === "off" && "disabled",
         state.paused && "paused",
@@ -106,7 +105,7 @@ export function routingRoutes(app: express.Express, deps: RoutingRouteDeps, guar
         !project.team?.checks.length && "checks-unavailable",
         spriteChecksEnabled(config.sprites, { projectId: project.id }) && "sprite-checks",
         policy.mode === "live" && families.size < 2 && "family-unavailable",
-        policy.mode === "live" && state.live + state.pending + 1 > Math.min(100, state.of + 1) * policy.share + SHARE_EPSILON && "share",
+        policy.mode === "live" && !state.shareAvailable && "share",
       ].filter(Boolean);
       const relay = project.team?.optimizationRelay;
       res.json({ projectId: project.id, policy, ...state, routing: routing.mode, routingPeriod: routing.period,

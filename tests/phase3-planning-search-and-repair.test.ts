@@ -216,7 +216,6 @@ test("team-search-runtime validates project config, gates on mode, and drives li
   const challengerLaunches: { launch: number; profiles: string[]; baseCommit: string }[] = [];
   const integrations: string[] = [];
   const stops: string[] = [];
-  const pauses: string[] = [];
 
   const createHarness = (mode: "off" | "measure" | "live") => {
     const config = baseConfig({ search: { mode, start: "after-fail", share: 0.25, attempts: 3 } });
@@ -241,7 +240,6 @@ test("team-search-runtime validates project config, gates on mode, and drives li
       stopOperations: () => {},
       integrateWinner: (_h, _s, member) => { integrations.push(member.memberId); },
       releaseChampion: () => {},
-      pauseForBrake: (_h, reason) => { pauses.push(reason); },
     };
     return new TeamSearchRuntime(host);
   };
@@ -407,7 +405,7 @@ test("team-search-runtime validates project config, gates on mode, and drives li
   assert.equal(liveRuntime.widenedHistory("alpha").at(-1), "rescued");
   assert.ok(events.some(line => line.includes("Admitted live search")));
   assert.deepEqual(stops, [chal2Id], "losing running contestant stops when challenger rescues");
-  assert.equal(pauses.length, 0);
+  assert.equal(liveRuntime.hasPausedBrake("alpha"), false);
 
   const measureRuntime = createHarness("measure");
   const measureCase = makeRunAndTask();
@@ -630,7 +628,6 @@ test("TeamConsumer ignores losing search contestant late results and handles rea
     stopOperations: () => {},
     integrateWinner: () => {},
     releaseChampion: () => {},
-    pauseForBrake: () => {},
   });
   const consumer = new TeamConsumer(host);
 
@@ -769,7 +766,7 @@ test("live and resumed searches keep the recorded start removals and recheck a q
     requiredChecks: () => [TEST_CHECK], freeSessionSlots: () => 4, activeWorkerCount: () => 1,
     save: () => {}, event: () => {}, runCheckCommand: () => {}, captureCandidate: () => {},
     startChallengers: (_h, _s, _t, _launch, profiles) => { launches.push(profiles.map(profile => profile.id)); },
-    cancelChallengerLaunch: () => {}, stopMember: () => {}, stopOperations: () => {}, integrateWinner: () => {}, releaseChampion: () => {}, pauseForBrake: () => {},
+    cancelChallengerLaunch: () => {}, stopMember: () => {}, stopOperations: () => {}, integrateWinner: () => {}, releaseChampion: () => {},
   });
   const champId = randomUUID();
   const run = baseRun({

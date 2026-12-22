@@ -40,7 +40,7 @@ import { TeamError, assertTeamPath, ensureDefaultTeamRoot, ensureHostDirectory }
 import { CommandFence, commandStopReasons } from "./team-command-fence.js";
 import type { VolumeUsage } from "./storage.js";
 import type { PermissionAgentServices } from "./permission-agent-types.js";
-import { activeMember, activeTeamRun, assignment, digest, timestamp } from "./team-kernel.js";
+import { activeMember, activeTeamRun, assignment, damagedReadStateReason, digest, timestamp } from "./team-kernel.js";
 import type { PermissionHost } from "./team-permission-agent.js";
 import { TeamPermissionReview } from "./team-permission-review.js";
 import { teamRetentionState, TeamRetention, type RetentionHost } from "./team-retention.js";
@@ -136,6 +136,7 @@ export type Stored = {
   ledgerReplaces?: Record<string, { memberId: string; cause: ReplacementCause }>;
   objectiveRecord?: unknown; objectiveNotice?: ObjectiveUnavailable; intentCheck?: IntentCheckState; register?: RegisterState;
   verdict?: VerdictState; reviewIntake?: ReviewIntake; memberPromptSections?: Record<string, StoredMemberPromptSections>; readFindings?: Record<string, ReadStepFinding>; readSpecs?: Record<string, Record<string, ReadStepSpec>>;
+  damagedReads?: { planRevision?: number; error: string; value: unknown };
 };
 export const providerInputReason = PROVIDER_INPUT_REASON;
 const permissionReviewReason = PERMISSION_REVIEW_REASON;
@@ -157,7 +158,7 @@ export function blockedTeamCanResume(input: {
   verificationRecovery?: boolean;
 }): boolean {
   return input.status === "blocked"
-    && (input.verificationRecovery === true || input.reason === memberStallReason || input.reason === memberTimeLimitReason || input.reason === checkTimeoutReason || input.reason === checkSpriteFailedReason || input.reason === reconciledLiveGateReason || input.reason === teamExecutionIdentityRequiredReason || commandStopReasons.has(input.reason ?? ""))
+    && (input.verificationRecovery === true || input.reason === memberStallReason || input.reason === memberTimeLimitReason || input.reason === checkTimeoutReason || input.reason === checkSpriteFailedReason || input.reason === reconciledLiveGateReason || input.reason === damagedReadStateReason || input.reason === teamExecutionIdentityRequiredReason || commandStopReasons.has(input.reason ?? ""))
     && input.prepared
     && !input.pending
     && !input.deliveryAttempt

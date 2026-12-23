@@ -5,7 +5,7 @@
 
 ## Context
 
-Repository tooling spans experimental Codex handoff builds and qualification, macOS desktop packaging, a C `kqueue` filesystem guard (`scripts/native/workspace-watch.c`), an incremental Graphify snapshot builder (`scripts/repository_graph.py`), instance template rendering, downward file-size ratchets, the test runner, and the Playwright live-verification harness. Non-obvious OS, toolchain, and isolation invariants from these tools are consolidated here.
+Repository tooling spans experimental Codex handoff builds and qualification, macOS desktop packaging, a C `kqueue` filesystem guard (`scripts/native/workspace-watch.c`), an incremental Graphify snapshot builder (`scripts/repository_graph.py`), instance template rendering, downward file-size ratchets, the test runner, and the live-verification harness, which drives a disposable host through its API. Non-obvious OS, toolchain, and isolation invariants from these tools are consolidated here.
 
 ## Decisions
 
@@ -33,12 +33,11 @@ Repository tooling spans experimental Codex handoff builds and qualification, ma
 - `run-tests.mjs` runs suites with tight deadlines (`fuse-callers`, `sprite-worker-resume`, `sync-service`, `worker-output-flush`) serially after the parallel phase and, in non-TTY output (CI/host checks), reprints failed test names after each phase so early failures are visible in truncated logs.
 - `run-tests.mjs` puts test files in a `/dev/shm` directory on Linux. The host makes each record durable with `fsync`, and all test processes on a runner share one disk journal. On 2026-12-23 a durable write took about 40 ms on the runner disk during a full check, and tests that wait a few seconds failed at random. The run removes its directory when it ends, and the next run removes directories whose process is gone. When memory is short the tests use the disk, and the log line `TEST TEMP` says which one was used.
 
-### 6. Live browser verification harness (`.agents/skills/verify-infinite/scripts/`)
+### 6. Live verification harness (`.agents/skills/verify-infinite/scripts/`)
 - **Isolation and port reservation**: `launch-profile.sh` and `drive.mjs` never use port `4780` (reserved for host tunnels), require an `ownership.json` claim receipt and `/tmp/iv-` run directory (keeping Unix socket paths within OS limits), enforce that every configured agent is a `tests/fixtures` script, and pre-create `release-first-plan` for goals journeys unless `VERIFY_HOLD_FIRST_PLAN` is set. Device keys are redacted from all logs and evidence files.
-- **Target and process-identity guards**: Every API call and browser sign-in verifies via `lsof` and `ps` that the claimed API PID still owns the instance config and port. Process cleanup matches `(lstart, args)` to prevent adopting reused PIDs (subject to `lstart`'s 1-second resolution), discovers detached worker trees via `lsof -U` sockets under the run directory (still visible after directory removal), and shuts down goals before standalone teams (goal cancellation cascades to cycles; team cancel returns `409` on goal-owned runs).
-- **Journey assertions**: Browser journeys verify `httpOnly` cookie scoping under `/api`, read authoritative lease state from the host API, explicitly release control before ending (a held lease blocks stops with `409`), and verify that a `ready-for-review` goal has an approved cycle review rather than merely hitting its cycle limit.
+- **Target and process-identity guards**: Every API call verifies via `lsof` and `ps` that the claimed API PID still owns the instance config and port. Process cleanup matches `(lstart, args)` to prevent adopting reused PIDs (subject to `lstart`'s 1-second resolution), discovers detached worker trees via `lsof -U` sockets under the run directory (still visible after directory removal), and shuts down goals before standalone teams (goal cancellation cascades to cycles; team cancel returns `409` on goal-owned runs).
 
 ## Consequences
 
 - Native watcher, incremental Graphify, Codex handoff, and verification-harness constraints are preserved centrally without inline comments.
-- All 14 files in `scripts/` and all 3 script files under `.agents/skills/` carry zero prose comments under `scripts/check-comments.mjs`.
+- Every file in `scripts/` and every script file under `.agents/skills/` carries zero prose comments under `scripts/check-comments.mjs`.

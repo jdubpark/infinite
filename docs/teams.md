@@ -2463,16 +2463,16 @@ A cycle pins the digest it launched with. Every member of that run reads the sam
 
 The sealed eval capsule of a run copies the goal context. Once a cycle pins the digest, the eval capture holds the owner's criteria text.
 
-Owner text lives in the sealed goal record, the pinned digest, the prompts and context files of later cycles, and the team views of a goal cycle, which show its pinned digest beside its success text. The reviewer's notes are sealed, and only the owner reads them in the permission decision log. The host never writes owner text to a log line, an event, or an error body. A statement that looks like a secret is refused with `400` and `objective-secret`, and the refusal does not repeat it.
+Owner text lives in the sealed goal record, the pinned digest, the prompts and context files of later cycles, and the team views of a goal cycle, which show its pinned digest beside its success text. The permission reviewer's notes are sealed, and only the owner reads them in the permission decision log. The host never writes owner text to a log line, an event, or an error body. A statement that looks like a secret is refused with `400` and `objective-secret`, and the refusal does not repeat it.
 
 Creation criteria go in `criteria` on `POST /api/goals`: one to seven criteria, each with a statement, a check, and a threshold. Routine goals never take criteria. A create that carries criteria is refused with `409` and `objective-source-invalid` when its goal fields cannot build a record, and nothing is stored. A create without criteria still works without a record, as before. A goal created over the relay can carry criteria, as it already carries the success text and steering, because the create route is owner-only. The relay also carries team views, so a relay client can read a cycle's pinned digest there, as it already reads the success text. The relay also carries the record read and an owner's corrections on `/api/goals/:id/record`.
 
 `POST /api/goals/:id/record` takes `{ requestId, version, ops }` from an owner device. A controller or viewer gets `403`. Four criterion ops are available; the two register ops are in [Assumption register](#assumption-register):
 
 - `criterion.add` takes a `criterion` with a statement, a check, a threshold, and an optional producer.
-- `criterion.edit` takes an `id` and at least one of `statement`, `check`, or `threshold`.
+- `criterion.edit` takes an `id` and at least one of `statement`, `check`, `threshold`, or `pins`.
 - `criterion.retire` takes an `id`.
-- `criterion.confirm` takes an `id`. Only a derived criterion can be confirmed. No criterion is derived yet, so every confirm answers `409` with `objective-op-target` for now.
+- `criterion.confirm` takes an `id`. It turns an active derived criterion, one that the intent check added, into an owner criterion. Any other id answers `409` with `objective-op-target`.
 
 Limits:
 
@@ -3874,8 +3874,8 @@ policy. An enrollment whose saved scope is exactly an earlier host default pins
 the current default scope on new runs, and a saved limit of ten (the earlier
 default) becomes the current default limit with it; the host cannot tell an
 explicit ten from the old default. Any other saved scope or limit is kept as
-saved. Re-enroll with `--permission-scope` or `--permission-limit` to pin an
-explicit policy.
+saved. Re-enroll with `--permissions coordinator` and
+`--permission-scope` or `--permission-limit` to pin an explicit policy.
 
 While a run's coordinator can still decide a member's prompt, the phone is not
 pushed for it. The push arrives only when the request becomes the owner's: the
@@ -4089,7 +4089,7 @@ An `auto` run applies these rules to its profiles:
 2. A profile on the reviewer's model is never used for an implementer's start, or for an implementer's limit fallback, escalated or not. The same model through another provider or under another spelling of its id counts, by the evaluator's same-model rule in [Verdicts](#verdicts). A profile the host chooses for an escalation or a scout is checked against this rule; a profile a member names is not.
 3. A profile outside the owner's lineup is never used.
 
-When the router cannot choose a profile at a start, the task starts on the coordinator's profile if it passes rules 1 and 2, and otherwise on the first implementer in lineup order that passes them. The run's events then hold one line for that task and revision: `Host routing could not choose a profile for task ID; it is assigned LABEL.` A provider-limit fallback passes over a profile that fails its member's rules: rules 1 and 2 for an implementer, escalated or not, rules 1 and 2 for a scout of a run that covers `scout`, and rule 1 for any other scout. A saved `auto` whose lineup has no implementer that passes rules 1 and 2 is refused with 409 `routing-no-eligible-profile` when a run is created. The autonomous default never refuses a run: it stays in shadow and logs once per host process that no implementer profile passes the rules.
+When the router cannot choose a profile at a start, the task starts on the coordinator's profile if it passes rules 1 and 2, and otherwise on the first implementer in lineup order that passes them. The run's events then hold one line for that task and revision: `Host routing could not choose a profile for task ID; it is assigned LABEL.` A provider-limit fallback passes over a profile that fails its member's rules: rules 1 and 2 for an implementer, escalated or not, rules 1 and 2 for a scout of a run that covers `scout`, and rule 1 for any other scout. After the shadow period ends, a saved `auto` whose lineup has no implementer that passes rules 1 and 2 is refused with 409 `routing-no-eligible-profile` when a run is created. The autonomous default never refuses a run: it stays in shadow and logs once per host process that no implementer profile passes the rules.
 
 ### Exploration guards
 
@@ -4207,7 +4207,7 @@ The host logs one line for each reason, once per host process. The run continues
 `infinite routing status` prints one line per project:
 
 - `ID · routing auto (saved)` or `ID · routing auto (autonomous default)` when a new run would pin `auto`;
-- `ID · routing shadow (saved) · requested auto: auto starts after the shadow period` when `auto` is saved, an implementer passes the fixed rules, and the period has not ended; without such an implementer, `ID · routing shadow (saved) · requested auto`, and new runs are refused;
+- `ID · routing shadow (saved) · requested auto: auto starts after the shadow period` when `auto` is saved, an implementer passes the fixed rules, and the period has not ended; without such an implementer, `ID · routing shadow (saved) · requested auto`, and new runs are refused once the period ends;
 - `ID · routing shadow (autonomous default) · auto starts after the shadow period` during the autonomous default's period, while an implementer passes the fixed rules;
 - `Shadow period: ended TIME. Auto routing needs --routing auto.` when the period has ended and `--routing shadow` is saved.
 
@@ -4334,7 +4334,7 @@ Before turning the setting on, run the project's checks by hand at main's head, 
 
 Each new run gets a folder named from its UTC creation date, a slug of its
 title, and the first eight characters of its ID, such as
-`2026-01-15-add-export-3f2a9c1d/`, holding the `integration/` checkout and the
+`2026-01-15-add-export-3f2a9c1d/` in a teamwork folder, holding the `integration/` checkout and the
 `members/` copies. Its branch is `infinite/team-<slug>-<id8>`. The run ID remains its
 identity in the API, receipts, and Linear. Runs go under
 `teams.workspaceDir/<project-id>-<YYYY-MM-DD>-<slug>-<id8>/` unless the project has a teamwork folder, in which case it is `<teamworkDir>/<YYYY-MM-DD>-<slug>-<id8>/`.
@@ -4424,13 +4424,15 @@ source into a fresh safe sibling with
 run from the team's recovery directory, then runs `remote remove origin`,
 `cat-file -t BASE`,
 `check-ref-format --branch BRANCH`, `checkout -B BRANCH BASE`, and
-`status --porcelain=v1 -z --untracked-files=all` only inside that clone. Only
+`status --porcelain=v1 -z --untracked-files=all --ignore-submodules=none` only inside that clone. Only
 the pinned base fetch, `rev-parse`, and the five base scan forms listed below run
 in the source mirror. Verification
 copies use `checkout --detach COMMIT` in their destination. Recovery uses
-`checkout -B BRANCH COMMIT` only in its fresh recovery clone. Read-only inspection uses
-`status --porcelain=v1 -z --untracked-files=all` in both team and project
-copies. Preserve the launcher's existing path, identity, branch, and commit
+`checkout -B BRANCH COMMIT` only in its fresh recovery clone. Read-only inspection of a
+team copy uses `status --porcelain=v1 -z --untracked-files=all --ignore-submodules=none`.
+The
+checks of a project directory omit `-z`, and the enrollment check also omits
+`--ignore-submodules=none`. Preserve the launcher's existing path, identity, branch, and commit
 restrictions when allowing these forms; verify them under the deployed Unix
 identities before activating a host update.
 
@@ -4750,8 +4752,10 @@ artifact retention are explicit operator responsibilities.
 ## API
 
 Clients and automation share these authenticated APIs. The encrypted
-remote transport permits them, with device roles enforced by the host. Every
-mutation returns the current Goal or Team record.
+remote transport permits the ones on its allowlist, with device roles enforced by
+the host (see [security](security.md#remote-machine-transport)). A goal or team
+lifecycle change returns the current Goal or Team record. Ratings, halts, and
+signals return their own result.
 
 ### Goals
 
@@ -4760,13 +4764,14 @@ mutation returns the current Goal or Team record.
 | `GET /api/goals` | None; returns `{goals}` | Any paired device |
 | `GET /api/goals/:id` | None; returns the goal, cycles, limits, and assessments | Any paired device |
 | `GET /api/goals/:id/record[?version=N]` | Optional `version` (a positive integer); returns the objective record at that version, with its log | Owner, controller, or viewer |
-| `POST /api/goals/:id/record` | `requestId`, `version`, objective record corrections (criteria, assumptions, rules, non-goals) | Owner |
+| `POST /api/goals/:id/record` | `requestId`, `version`, `ops`; each op changes a criterion, sets an assumption's status, records a rating, or promotes the record's schema | Owner |
 | `POST /api/goals` | Creation fields below | Owner |
 | `POST /api/goals/:id/steer` | `requestId`, `revision`, `text` | Owner/controller |
 | `POST /api/goals/:id/pause`, `/resume`, `/cancel` | `requestId`, `revision` | Owner |
 | `POST /api/goals/:id/extend` | `requestId`, `revision`, `minutes` (5–1,440) | Owner |
 | `GET /api/goals/:id/verdicts` | None; returns each cycle's provisional verdict with its criteria; the relay admits it | Owner, controller, or viewer |
 | `GET /api/goals/:id/metrics` | None; returns the curve of numbers the goal's checks reported (see [Reported numbers](#reported-numbers)); the relay allows it, and the read carries each point's metric-criterion bounds | Owner, controller, or viewer |
+| `GET /api/goals/:id/relay`, `GET /api/goals/:id/relay/calibration?evaluator=PATH` | None; returns the goal relay's state, or the evaluator's calibration (see [Search and goal relays](cli.md#search-and-goal-relays)); not over the remote transport | Owner |
 | `POST /api/goals/:id/outcome` | `requestId`, `revision`, `result`, `summary`, `evidence`; optional `verdictId` and `continue` (see [Verdicts](#verdicts)) | Owner/controller |
 
 Creation requires `requestId` (UUID), `projectId`, `title` (up to 100 characters),
@@ -4789,7 +4794,7 @@ adds `reasonCode` (`supervised-mode`, `repeated-failures`, or
 computed `nextCycleAt`. A paused goal, also one the owner's halt paused, has no
 `nextCycleAt` until it resumes. Its cycles add `class`, `settledAt`, `lineup`,
 `deadlineStop`, and `wake`.
-The host also limits the combined creation request to 40 KiB. On a mapped
+The host also limits the combined creation request to 40,000 bytes of JSON. On a mapped
 project, optional `linearIssueId` accepts an existing issue UUID or identifier
 (up to 100 characters); omitting it creates a new parent issue.
 
@@ -4831,11 +4836,12 @@ Each cycle's PM selects capacity for its work, and no goal endpoint changes it.
 | `DELETE /api/teams/:id` | None; removes a settled cancelled, merged, or no-change run and its workspace | Owner |
 | `POST /api/teams/:id/tasks/:taskId/rating` | `requestId`, `score` (1–5), optional `note` (≤1,000 characters) | Owner |
 | `GET /api/teams/:id/entries`, `GET /api/teams/:id/entries/:entryId`, `POST /api/teams/:id/entries/:entryId/withdraw` | List/read blackboard entries (`?kind=`, `?task=`, `?since=`); withdraw hides an entry from members | Reads: any paired device; `withdraw`: Owner |
-| `GET /api/teams/:id/context-usage` | None; returns recorded launch and blackboard read sizes per member (`member_scopes`) | Any paired device |
+| `GET /api/teams/:id/context-usage` | None; returns `{members}` with the recorded launch and blackboard read sizes per member | Any paired device |
 | `GET /api/teams/:id/routing/:taskId` | None; explains the shadow or auto routing decision for a task | Any paired device, not over the relay |
 | `POST /api/teams/:id/reconcile-delivery`, `/reconcile-verification` | `requestId`, `revision`, reconciliation attestation fields (standalone runs) | Owner |
 | `POST /api/teams/:id/processes-ended` | `requestId` (UUID); states that a stopped command's or leftover processes have ended when the census reports `unknown` (not on the remote relay allowlist) | Owner |
 | `GET /api/teams/:id/members/:memberId/runtime`, `POST /api/teams/:id/members/:memberId/retire` | Inspect live process census or retire a member runtime tree (`SIGSTOP` -> `SIGKILL`) | Owner |
+| `POST /api/teams/:id/members/:memberId/retire-sprite` | `revision`, `sessionId`, `discardUncollectedWork: true`; discards a Sprite member's uncollected work (see [Sprite members](sprite-members.md)) | Owner |
 | `POST /api/teams/:id/permissions/revoke`, `/routing/revoke` | `requestId`, `revision`; revokes active permission delegation or auto routing for the run | Owner |
 | `GET /api/teams/:id/bundle` | None; downloads the run's inspection bundle | Owner |
 

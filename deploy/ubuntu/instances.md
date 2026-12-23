@@ -32,7 +32,8 @@ from it:
 | Data root | `/srv/infinite-data/` | `/srv/infinite-data/instances/work/` |
 
 The data root holds `control`, `control-home`, `agent-home`, `workspaces`,
-`team-workspaces`, `tmp/control`, `tmp/agent`, and `agents` (the provider tools
+`team-workspaces`, `source-mirrors`, `repository-graphs`, `github-app`,
+`github-app-tokens`, `tmp/control`, `tmp/agent`, and `agents` (the provider tools
 prefix). The first instance's accounts belong to none of the new groups, and
 the new accounts belong to none of the first instance's groups. The name limit
 keeps socket paths below the Unix socket path limit.
@@ -107,19 +108,11 @@ sudo setfacl -d -m g::rwx,m::rwx "/srv/infinite-data/instances/$NAME/source-mirr
 `source-mirrors` sits beside the team workspace root; the host keeps one bare
 mirror there for each GitHub-tracked project.
 
-After a write, the host's blob store syncs every directory from its store up
-to the filesystem root, and it opens each one for reading. Mode `0711` lets the
-host account pass through `/srv/infinite-data/instances` but not open it, so
-every source upload fails and the client reports only `sync-failed`. Grant
-read access on that one directory to this instance's host account, and to no
-other account:
-
-```sh
-sudo setfacl -m "u:infinite-$NAME-host:r-x" /srv/infinite-data/instances
-```
-
-Confirm that the agent account and the other instance's accounts still cannot
-list the directory.
+After a write, the host's blob store syncs each directory from its store upward
+and stops at the first one it cannot open. Mode `0711` on
+`/srv/infinite-data/instances` stops it there, and the upload succeeds. A release
+from before 2026-12-09 fails every source upload at that directory with
+`sync-failed`. Upgrade such a release instead of widening the directory's access.
 
 Project directories are owned by the host account, so the agent account must
 trust repositories beneath this instance's workspace directory. Without the

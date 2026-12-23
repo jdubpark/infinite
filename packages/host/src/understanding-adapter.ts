@@ -14,6 +14,7 @@ import type { Config } from "./types.js";
 
 const MAX_STDOUT = 1024 * 1024;
 const STOP_GRACE_MS = 500;
+const PROCESS_CANCELLED = "understanding-process-cancelled";
 
 const hash = (value: unknown) => createHash("sha1").update(JSON.stringify(value)).digest("hex");
 const citationSchema = z.object({ source: z.string().min(1).max(1024), line: z.number().int().positive() }).strict();
@@ -69,20 +70,24 @@ export function validateBrief(value: unknown, root: string, context: RepoContext
   };
 }
 
-async function withGithubCli<T>(read: (cliEnvironment: () => NodeJS.ProcessEnv) => Promise<T>): Promise<T> {
+async function withGithubCli<T>(signal: AbortSignal, read: (cliEnvironment: () => NodeJS.ProcessEnv) => Promise<T>): Promise<T> {
   let folder: string | undefined;
   const cliEnvironment = () => {
     folder ??= mkdtempSync(join(resolve(tmpdir()), "infinite-gh-"));
     return { ...process.env, GH_TELEMETRY: "false", XDG_STATE_HOME: join(folder, "state"), XDG_CACHE_HOME: join(folder, "cache"), XDG_DATA_HOME: join(folder, "data") };
   };
-  try { return await read(cliEnvironment); }
-  finally {
+  try {
+    const observed = await read(cliEnvironment);
+    if (signal.aborted) throw new Error(PROCESS_CANCELLED);
+    return observed;
+  } finally {
     try { if (folder) rmSync(folder, { recursive: true, force: true }); }
     catch { console.warn("[Infinite] Understanding could not remove the GitHub CLI's temporary folder."); }
   }
 }
 
 function run(command: string, args: string[], options: UnderstandingAdapterOptions & { cwd: string; timeoutMs?: number; maxBytes?: number; env?: NodeJS.ProcessEnv }): Promise<string> {
+  if (options.signal.aborted) return Promise.reject(new Error(PROCESS_CANCELLED));
   return new Promise((resolvePromise, rejectPromise) => {
     let child: ChildProcess;
     try { child = spawnGroup(command, args, { cwd: options.cwd, env: options.env ?? agentModelClientEnvironment(), stdio: ["ignore", "pipe", "pipe"] }, STOP_GRACE_MS); }
@@ -115,7 +120,7 @@ function run(command: string, args: string[], options: UnderstandingAdapterOptio
     };
     const timer = setTimeout(() => stop("understanding-process-timeout"), options.timeoutMs);
     timer.unref();
-    const abort = () => stop("understanding-process-cancelled");
+    const abort = () => stop(PROCESS_CANCELLED);
     options.signal.addEventListener("abort", abort, { once: true });
     child.stdout!.on("data", (chunk: Buffer) => {
       if (reason || settled) return;
@@ -274,7 +279,7 @@ export function createUnderstandingAdapter(config: Config): UnderstandingAdapter
       };
       return output;
     } } : {}),
-    delivery: (input, options) => withGithubCli(async cliEnvironment => {
+    delivery: (input, options) => withGithubCli(options.signal, async cliEnvironment => {
       const identity = githubRepository(config, input.repositoryId, input.root);
       if (!identity) return unavailableDelivery(input.repositoryId, ["Read-only GitHub observations require an enrolled GitHub source bound to this exact checkout."]);
       const common = ["--repo", `${identity.owner}/${identity.repo}`];

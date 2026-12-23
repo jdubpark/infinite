@@ -82,6 +82,7 @@ struct PromptCard: View {
     private var screenOnly: Bool { prompt["multiSelect"].bool || prompt["hash"].string.isEmpty || options.isEmpty }
     private var acceptsText: Bool { prompt["acceptsText"].bool && prompt["kind"].string != "yes-no" }
     private var canAnswer: Bool { model.canAnswerPrompt }
+    private var revision: String? { if case .string(let value) = prompt["revision"] { return value }; return nil }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -101,14 +102,14 @@ struct PromptCard: View {
             } else {
                 HStack(spacing: 8) {
                     ForEach(Array(options.enumerated()), id: \.offset) { _, option in
-                        Button(option["label"].string) { Task { await model.answer(option: option["index"].int) } }
+                        Button(option["label"].string) { let id = prompt["id"].int, seen = revision, index = option["index"].int; Task { await model.answer(promptID: id, revision: seen, option: index) } }
                             .controlSize(.regular).disabled(!canAnswer)
                     }
                 }
                 if acceptsText {
                     HStack {
                         TextField("Reply instead…", text: $reply).textFieldStyle(.roundedBorder).disabled(!canAnswer)
-                        Button("Send reply") { let text = reply; reply = ""; Task { await model.answer(text: text) } }.disabled(!canAnswer || reply.trimmingCharacters(in: .whitespaces).isEmpty)
+                        Button("Send reply") { let text = reply, id = prompt["id"].int, seen = revision; reply = ""; Task { let delivered = await model.answer(promptID: id, revision: seen, text: text); if !delivered && reply.isEmpty { reply = text } } }.disabled(!canAnswer || reply.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                 }
             }

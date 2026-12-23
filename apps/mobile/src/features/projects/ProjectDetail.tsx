@@ -5,9 +5,9 @@ import * as Crypto from "expo-crypto";
 import { api, ApiError, type Connection, type Me, type ProjectGroup, type ProjectGroupCheckout, type ProjectGroupList, type ProjectGroupUpdateRequest } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import { Button } from "../../components/Button";
-import { Chip, LiveStatus, TopBar } from "../../components/Glass";
+import { LiveStatus, SheetRow, TopBar } from "../../components/Glass";
 import { Glyph } from "../../components/Icon";
-import { Section, t } from "../teams/parts";
+import { Disclosure, Section, t } from "../teams/parts";
 import { HaltBanner } from "../halt/HaltBanner";
 import { theme } from "../../theme";
 
@@ -113,26 +113,29 @@ export function ProjectDetail({ connection, id }: { connection: Connection; id: 
       {poll.stale ? <Text style={s.note}>Offline · last received project</Text> : null}
       {!owner ? <Text style={s.note}>View only</Text> : null}
       <HaltBanner connection={connection} place={{ projectIds: checkouts.map(checkout => checkout.projectId) }} names={id => checkouts.find(checkout => checkout.projectId === id)?.name} style={s.halt} />
-      {owner ? <Section title="Name">
-        <TextInput accessibilityLabel="Project name" value={name} onChangeText={setDraft} editable={owner && !busy} maxLength={100}
+      <Text style={s.note}>{group.repos.length} {group.repos.length === 1 ? "repository" : "repositories"} · {checkouts.length} {checkouts.length === 1 ? "checkout" : "checkouts"}</Text>
+      {owner ? <Disclosure title="Manage project">
+        <Text style={s.label}>Project name</Text>
+        <TextInput accessibilityLabel="Project name" value={name} onChangeText={setDraft} editable={!busy} maxLength={100}
           placeholderTextColor={theme.colors.placeholder} style={t.input} />
         <View style={s.actions}>
-          <Button compact secondary title="Save" disabled={!canSave} onPress={() => { void change({ name: trimmed }).then(saved => { if (saved) setDraft(null); }); }} />
+          <Button title="Save name" disabled={!canSave} onPress={() => { void change({ name: trimmed }).then(saved => { if (saved) setDraft(null); }); }} />
         </View>
-      </Section> : null}
+        <SheetRow glyph="folder" label={group.hidden ? "Show project" : "Hide project"} disabled={busy} onPress={() => void change({ hidden: !group.hidden })} />
+        {group.kind === "owner" ? <SheetRow destructive glyph="bin" label="Remove project…" disabled={busy} onPress={() => remove(group)} /> : null}
+      </Disclosure> : null}
+      {message ? <Text accessibilityLiveRegion="polite" style={s.message}>{message}</Text> : null}
 
       {group.repos.map(repo => <Section key={repo.projectId} title={group.repos.length > 1 || repo.name !== group.name ? repo.name : "Checkouts"}>
         {[...repo.checkouts].sort((a, b) => Number(b.primary) - Number(a.primary)).map(checkout => {
-          const movable = owner && (!checkout.primary || group.repos.reduce((count, item) => count + item.checkouts.length, 0) > 1);
+          const movable = owner && (!checkout.primary || checkouts.length > 1);
           const body = <>
             <View style={s.checkoutMain}>
-              <View style={s.checkoutHead}>
-                <Text style={s.checkoutName}>{checkout.name}</Text>
-                {checkout.primary ? <Chip label="Primary" /> : null}
-              </View>
-              <Text style={t.mono} selectable>{checkout.path}</Text>
+              <Text style={s.checkoutName}>{checkout.name}</Text>
+              {checkout.primary ? <Text style={s.primary}>Primary checkout</Text> : null}
+              <Text style={[t.mono, s.path]} selectable>{checkout.path}</Text>
             </View>
-            {movable ? <Glyph name="forward" size={12} color={theme.colors.mutedInk} /> : null}
+            {movable ? <Glyph name="more" size={18} color={theme.colors.secondaryInk} /> : null}
           </>;
           return movable
             ? <Pressable key={checkout.projectId} accessibilityRole="button" accessibilityLabel={`${checkout.name}${checkout.primary ? ", primary checkout" : ""}, ${checkout.path}, options`}
@@ -140,13 +143,6 @@ export function ProjectDetail({ connection, id }: { connection: Connection; id: 
             : <View key={checkout.projectId} style={s.checkout}>{body}</View>;
         })}
       </Section>)}
-
-      {owner ? <View style={s.actions}>
-        <Button secondary title={group.hidden ? "Show project" : "Hide project"} disabled={busy} onPress={() => void change({ hidden: !group.hidden })} />
-        {group.kind === "owner" ? <Button secondary destructive title="Remove project" disabled={busy} onPress={() => remove(group)} /> : null}
-      </View> : null}
-
-      {message ? <Text accessibilityLiveRegion="polite" style={s.message}>{message}</Text> : null}
     </ScrollView>
   </View>;
 }
@@ -157,12 +153,14 @@ const s = StyleSheet.create({
   halt: { marginTop: 8 },
   loading: { marginTop: 100 },
   empty: { alignItems: "center", gap: 8, padding: 24 },
-  actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "flex-end", gap: 8, marginTop: 12 },
+  actions: { alignItems: "flex-start", marginVertical: 4 },
+  label: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
   checkout: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   checkoutMain: { flex: 1, minWidth: 0, gap: 4 },
   pressed: { backgroundColor: theme.colors.secondarySurface },
-  checkoutHead: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 },
-  checkoutName: { flexShrink: 1, fontSize: 15, fontWeight: "600", color: theme.colors.ink },
+  checkoutName: { fontSize: 16, fontWeight: "600", color: theme.colors.ink },
+  primary: { fontSize: 13, lineHeight: 18, color: theme.colors.forest, fontWeight: "600" },
+  path: { fontSize: 13, lineHeight: 18 },
   note: { marginTop: 6, fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
-  message: { marginVertical: 8, fontSize: 12, lineHeight: 17, color: theme.colors.error },
+  message: { marginVertical: 8, fontSize: 13, lineHeight: 18, color: theme.colors.error },
 });

@@ -5,6 +5,7 @@ import { api, connectionKey, type Connection, type Me, type ProjectGroup, type P
 import { usePoll } from "../../api/usePoll";
 import { Button } from "../../components/Button";
 import { GroupHeader, LiveStatus, TopBar } from "../../components/Glass";
+import { SearchField } from "../../components/SearchField";
 import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
 import { CombineRow } from "./CombineRow";
@@ -14,6 +15,8 @@ export function ProjectsList({ connection }: { connection: Connection }) {
   const router = useRouter();
   const machine = connectionKey(connection);
   const [hiddenOpen, setHiddenOpen] = useState(false);
+  const [suggestionsOpen, setSuggestionsOpen] = useState(false);
+  const [query, setQuery] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const poll = usePoll(async () => {
     const [list, me] = await Promise.all([api<ProjectGroupList>(connection, "/project-groups"), api<Me>(connection, "/me")]);
@@ -22,6 +25,9 @@ export function ProjectsList({ connection }: { connection: Connection }) {
   const owner = poll.data?.me.role === "owner";
   const sections = projectSections(poll.data?.list ?? { groups: [], suggestions: [] });
   const everyGroup = [...sections.visible, ...sections.hidden];
+  const matches = (group: ProjectGroup) => group.name.toLowerCase().includes(query.trim().toLowerCase());
+  const visible = sections.visible.filter(matches);
+  const hidden = sections.hidden.filter(matches);
   const open = (group: ProjectGroup) => router.push({ pathname: "/projects/[id]", params: { id: group.id, machine } });
 
   return <View style={s.fill}>
@@ -37,17 +43,20 @@ export function ProjectsList({ connection }: { connection: Connection }) {
       </View> : null}
       {poll.stale && poll.data ? <Text style={s.note}>Offline · last received projects</Text> : null}
       {poll.data && !owner ? <Text style={s.note}>View only</Text> : null}
-      {sections.visible.map(group => <ProjectRow key={group.id} group={group} onPress={() => open(group)} />)}
-      {poll.data && !sections.visible.length ? <Text style={s.note}>{sections.hidden.length ? "No visible projects." : "No projects."}</Text> : null}
+      {everyGroup.length >= 8 || query ? <SearchField label="Search projects" value={query} onChange={setQuery} /> : null}
+      {visible.map(group => <ProjectRow key={group.id} group={group} onPress={() => open(group)} />)}
+      {poll.data && !visible.length ? <Text style={s.note}>{query.trim() ? "No matching visible projects." : sections.hidden.length ? "No visible projects." : "No projects."}</Text> : null}
       {owner && sections.suggestions.length ? <View>
-        <GroupHeader title="Suggestions" count={sections.suggestions.length} />
-        {sections.suggestions.map((suggestion: ProjectGroupSuggestion) => <CombineRow key={suggestion.groupIds.join("+")} connection={connection}
-          suggestion={suggestion} groups={everyGroup} onCombined={() => { setMessage(null); poll.refresh(); }}
-          onError={setMessage} />)}
+        <GroupHeader title="Combine suggestions" count={sections.suggestions.length} collapsed={!suggestionsOpen} onToggle={() => setSuggestionsOpen(value => !value)} />
+        <View style={!suggestionsOpen && s.closed}>
+          {sections.suggestions.map((suggestion: ProjectGroupSuggestion) => <CombineRow key={suggestion.groupIds.join("+")} connection={connection}
+            suggestion={suggestion} groups={everyGroup} onCombined={() => { setMessage(null); poll.refresh(); }}
+            onError={setMessage} />)}
+        </View>
       </View> : null}
-      {sections.hidden.length ? <View>
-        <GroupHeader title="Hidden" count={sections.hidden.length} collapsed={!hiddenOpen} onToggle={() => setHiddenOpen(value => !value)} />
-        {hiddenOpen ? sections.hidden.map(group => <ProjectRow key={group.id} group={group} onPress={() => open(group)} />) : null}
+      {hidden.length ? <View>
+        <GroupHeader title="Hidden projects" count={hidden.length} collapsed={!hiddenOpen} onToggle={() => setHiddenOpen(value => !value)} />
+        {hiddenOpen ? hidden.map(group => <ProjectRow key={group.id} group={group} onPress={() => open(group)} />) : null}
       </View> : null}
       {message ? <Text accessibilityLiveRegion="polite" style={s.message}>{message}</Text> : null}
     </ScrollView>
@@ -74,11 +83,12 @@ const s = StyleSheet.create({
   content: { paddingHorizontal: 16, paddingBottom: 24 },
   title: { fontSize: 28, lineHeight: 34, fontWeight: "700", color: theme.colors.ink, letterSpacing: -0.6, marginTop: 4, marginBottom: 8 },
   row: { minHeight: 60, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  closed: { display: "none" },
   pressed: { backgroundColor: theme.colors.secondarySurface },
   main: { flex: 1, minWidth: 0, gap: 3 },
-  rowTitle: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
+  rowTitle: { fontSize: 16, fontWeight: "600", color: theme.colors.ink },
   detail: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
   note: { marginVertical: 12, fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
   empty: { alignItems: "center", gap: 8, paddingVertical: 24 },
-  message: { marginVertical: 8, fontSize: 12, lineHeight: 17, color: theme.colors.error },
+  message: { marginVertical: 8, fontSize: 13, lineHeight: 18, color: theme.colors.error },
 });

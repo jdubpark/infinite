@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import type { WorkBrief, WorkNarrativeStatus } from "@infinite/remote";
-import { ApiError, api, connectionKey, type Connection, type Me } from "../../api/client";
+import { ApiError, type Connection, type Me } from "../../api/client";
+import { workspaceApi, workspaceScope } from "./WorkspaceAccess";
 import { usePoll } from "../../api/usePoll";
 
 export type WorkBriefResult =
@@ -16,8 +17,7 @@ function needsNarrative(narrative: WorkNarrativeStatus): boolean {
 }
 
 export function useWorkBrief(connection: Connection, workspaceId: string, workId: string) {
-  const key = `${connectionKey(connection)}|${connection.url}|${connection.relay?.machineId ?? "direct"}|${connection.token}|${connection.access?.clientId ?? ""}|${connection.access?.clientSecret ?? ""}`;
-  const scope = `${key}\u0000${workspaceId}\u0000${workId}`;
+  const scope = `${workspaceScope(connection, workspaceId)}\u0000${workId}`;
   const base = `/project-groups/${encodeURIComponent(workspaceId)}/understanding/work/${encodeURIComponent(workId)}`;
   const roleFor = useRef<{ scope: string; role: Me["role"] } | null>(null);
   const requestedFor = useRef("");
@@ -25,7 +25,7 @@ export function useWorkBrief(connection: Connection, workspaceId: string, workId
 
   const sendRefresh = async (): Promise<{ state: RefreshState; narrative?: WorkNarrativeStatus }> => {
     try {
-      const result = await api<{ narrative: WorkNarrativeStatus }>(connection, `${base}/refresh`, { method: "POST", body: {} });
+      const result = await workspaceApi<{ narrative: WorkNarrativeStatus }>(connection, workspaceId, `${base}/refresh`, { method: "POST", body: {} });
       return { state: "sent", narrative: result.narrative };
     } catch (error) {
       return { state: error instanceof ApiError && error.status === 403 ? "denied" : "failed" };
@@ -34,7 +34,7 @@ export function useWorkBrief(connection: Connection, workspaceId: string, workId
 
   const canRefreshFor = async (current: string): Promise<boolean> => {
     if (roleFor.current?.scope !== current) {
-      const me = await api<Me>(connection, "/me").catch(() => null);
+      const me = await workspaceApi<Me>(connection, workspaceId, "/me").catch(() => null);
       if (!me) return false;
       roleFor.current = { scope: current, role: me.role };
     }
@@ -45,7 +45,7 @@ export function useWorkBrief(connection: Connection, workspaceId: string, workId
     const fail = (state: "missing" | "upgrade" | "denied", error: string): WorkBriefResult => ({ scope, state, error });
     let brief: WorkBrief;
     try {
-      brief = await api<WorkBrief>(connection, base);
+      brief = await workspaceApi<WorkBrief>(connection, workspaceId, base);
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) {
         return error.code === "understanding-work"

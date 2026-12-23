@@ -13,7 +13,7 @@ import { theme } from "../../theme";
 import { DictationNotice, MicButton } from "../../dictation/DictationControls";
 import { useDictation } from "../../dictation/useDictation";
 import { teamReady, type TeamView } from "./model";
-import { Choices, Disclosure, EvaluatorOverlapNotice, LineupView, providerName, t } from "./parts";
+import { ChoicePicker, Disclosure, EvaluatorOverlapNotice, LineupView, providerName, t } from "./parts";
 
 const inFlight = new Set<string>();
 
@@ -67,45 +67,44 @@ export function TeamCreate({ connection }: { connection: Connection }) {
     } finally { inFlight.delete(request.requestId); if (mounted.current) setSending(false); }
   }
   return <View style={[s.fill, s.overlayRoot, { paddingBottom: keyboardPadding }]}>
-    <TopBar backLabel="Teams" onBack={() => router.canGoBack() ? router.back() : router.replace({ pathname: "/", params: { machine, view: "teams" } })} right={<Text style={t.note} numberOfLines={1}>{connection.label || "Selected machine"}</Text>} />
+    <TopBar backLabel="Teams" onBack={() => router.canGoBack() ? router.back() : router.replace({ pathname: "/(tabs)/sessions", params: { machine, view: "teams" } })} right={<Text style={t.note} numberOfLines={1}>{connection.label || "Selected machine"}</Text>} />
     <FloatingNotice position="top" offset={58} message={stale ? me ? "Waiting for a fresh machine connection." : "Can't reach this machine." : null} actions={stale ? <Button compact title="Refresh" secondary onPress={refresh} /> : null} />
     <DictationNotice dictation={dictation} position="top" offset={110} />
     <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled">
       <Text style={s.title} accessibilityRole="header">New team</Text>
-      <Text style={t.note}>A coordinator plans the work, implementers build it in isolated copies, and a reviewer checks the result.</Text>
+      <Text style={t.note}>A coordinator assigns the work. A reviewer checks the result.</Text>
       {me && me.role !== "owner" ? <Text style={t.warning}>An owner key is required to start a team.</Text> : null}
       {me && !me.teams?.enabled ? <Text style={t.warning}>Teams need host setup: enable teams and give a workspace its required checks.</Text> : null}
       {creation.result ? <View style={s.section}><Text style={t.note}>Team started.</Text><Button title="Open team" onPress={() => router.replace({ pathname: "/team/[id]", params: { id: creation.result!.id, machine } })} /></View> : null}
       <View style={s.labelRow}>
-        <Text style={[t.label, s.labelText]}>Feature request or PRD</Text>
-        <MicButton dictation={dictation} size={36} disabled={locked} />
+        <Text style={[t.label, s.labelText]}>Team objective</Text>
+        <MicButton dictation={dictation} size={48} disabled={locked} />
       </View>
-      <TextInput accessibilityLabel="Feature request or PRD" value={objective} onChangeText={setObjective} editable={!locked} multiline maxLength={24000}
-        placeholder="Describe the outcome, who it is for, and what should happen…" placeholderTextColor={theme.colors.placeholder} style={[t.input, s.objective]} />
-      <Text style={t.label}>Team name (optional)</Text>
-      <TextInput accessibilityLabel="Team name" value={title} onChangeText={setTitle} editable={!locked} maxLength={100}
-        placeholder="Uses the first line of your request" placeholderTextColor={theme.colors.placeholder} style={t.input} />
-      <Text style={t.label}>Workspace</Text>
-      <Choices values={projects.map(value => value.id)} selected={projectId} disabled={locked} onSelect={setProject}
+      <TextInput accessibilityLabel="Team objective" value={objective} onChangeText={setObjective} editable={!locked} multiline maxLength={24000}
+        placeholder="What should the team build?" placeholderTextColor={theme.colors.placeholder} style={[t.input, s.objective]} />
+      <Disclosure title={title ? `Team name · ${title}` : "Team name (optional)"}>
+        <TextInput accessibilityLabel="Team name" value={title} onChangeText={setTitle} editable={!locked} maxLength={100}
+          placeholder="Uses the first line of your request" placeholderTextColor={theme.colors.placeholder} style={t.input} />
+      </Disclosure>
+      <ChoicePicker title="Workspace" values={projects.map(value => value.id)} selected={projectId} disabled={locked} onSelect={setProject}
         label={(_, index) => { const item = projects[index]; return teamReady(item) ? item.name : `${item.name} · setup required`; }} />
       {selectedProject && !teamReady(selectedProject) ? <Text style={t.warning}>This workspace needs required team checks in the host configuration.</Text> : null}
       {selectedProject?.team?.establishChecks ? <Text style={t.note}>The coordinator will define build and test commands before implementation. The host must run them successfully before review.</Text> : null}
       {selectedProject?.team?.checks.length ? <Disclosure title="Required workspace checks">
         {selectedProject.team.checks.map((check, index) => <Text key={index} style={t.mono}>{[check.command, ...check.args].join(" ")}</Text>)}
       </Disclosure> : null}
-      {selectedProject?.linear?.enabled ? <Text style={t.note}>This workspace tracks team work in Linear. Starting the team creates an issue; its workflow state stays under your control.</Text> : null}
-      <Text style={t.label}>Agents</Text>
-      {lineup ? <Choices values={["lineup", "single"] as const} selected={lineupSelected ? "lineup" : "single"} disabled={locked}
+      {selectedProject?.linear?.enabled ? <Text style={t.note}>Starting the team creates a Linear issue. You control its workflow state.</Text> : null}
+      {lineup ? <ChoicePicker title="Agents" values={["lineup", "single"] as const} selected={lineupSelected ? "lineup" : "single"} disabled={locked}
         label={value => value === "lineup" ? "Configured lineup" : "Single provider"} onSelect={value => setUseLineup(value === "lineup")} /> : null}
       {lineupSelected && lineup ? <EvaluatorOverlapNotice ids={me?.teams?.evaluatorOverlaps} /> : null}
-      {lineupSelected ? lineup ? <Disclosure title="Configured lineup">
-        <Text style={t.note}>The coordinator assigns each task to a profile from the implementer pool. These are requested model settings; provider policy may override them.</Text>
+      {lineupSelected ? lineup ? <Disclosure title="Agent roles and models">
+        <Text style={t.note}>The coordinator chooses an implementer for each task. Provider policy can override these settings.</Text>
         <LineupView lineup={lineup} />
       </Disclosure> : <Text style={t.warning}>The host’s lineup is unavailable. Retrying keeps the original request.</Text>
-        : <><Choices values={providers} selected={singleProvider} disabled={locked} label={providerName} onSelect={setProvider} />
+        : <><ChoicePicker title="Provider" values={providers} selected={singleProvider} disabled={locked} label={providerName} onSelect={setProvider} />
           <Text style={t.note}>All roles use this provider with its host settings.</Text></>}
       {!lineupSelected && singleProvider === "demo" ? <Text style={t.warning}>Rehearsal uses a local test process. It does not call an AI model or implement a real feature.</Text> : null}
-      <Text style={t.note}>Work runs on {me?.machine?.label || connection.label || "this machine"} in isolated workspaces with the provider permissions already configured there. A refused tool can stop a member; inspect its session before continuing.</Text>
+      <Text style={t.note}>Agents use isolated workspaces on {me?.machine?.label || connection.label || "this machine"}. Existing permissions apply. If a tool is refused, check the agent’s session.</Text>
       {creation.message ? <Text accessibilityRole="alert" style={t.warning}>{creation.message}</Text> : null}
       <View style={s.section}><Button busy={busy} title={pending && (!busy || retrying) ? "Retry same request" : "Start team"} disabled={busy || !allowed} onPress={() => void submit()} /></View>
     </ScrollView>

@@ -82,7 +82,7 @@ function MachineLog({ connection }: { connection: Connection }) {
   const workspaces = workspaceChoices(permissionStatus?.workspaces, learned, filters.workspace);
   const workspaceLabel = filters.workspace ? workspaces.find(item => item.workspaceId === filters.workspace)?.name ?? filters.workspace : "All workspaces";
   const open = (id: string) => router.push({ pathname: "/permissions/[id]", params: { id, machine } });
-  function back() { if (router.canGoBack()) router.back(); else router.replace({ pathname: "/", params: { machine } }); }
+  function back() { if (router.canGoBack()) router.back(); else router.replace({ pathname: "/(tabs)/sessions", params: { machine } }); }
   async function showOlder() {
     if (!next || loadingOlder) return;
     const epoch = olderEpoch.current;
@@ -103,14 +103,14 @@ function MachineLog({ connection }: { connection: Connection }) {
       if (olderEpoch.current === epoch) setOlderLoad(null);
     }
   }
-  const top = <TopBar backLabel="Home" onBack={back} right={<LiveStatus online={log.online} loading={log.loading} seen={log.seen} stale={log.stale} />} />;
+  const top = <TopBar backLabel="Sessions" onBack={back} right={<LiveStatus online={log.online} loading={log.loading} seen={log.seen} stale={log.stale} />} />;
   return <View style={s.fill}>
     {top}
     {log.stale && current ? <Text style={t.banner}>Offline · last received decisions.</Text> : null}
-    <ScrollView style={s.fill} contentContainerStyle={s.body} stickyHeaderIndices={[1]}
+    <ScrollView style={s.fill} contentContainerStyle={s.body}
       refreshControl={<RefreshControl refreshing={log.refreshing || status.refreshing} onRefresh={() => { log.refresh(); candidates.refresh(); status.refresh(); }} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       <Text style={s.title} accessibilityRole="header">Permission decisions</Text>
-      <View style={s.sticky}>
+      <View style={s.filterGroup}>
         <View style={s.filters} accessibilityRole="toolbar" accessibilityLabel="Filter decision verdicts">
           <FilterChip label="All" selected={!filters.rejected && !filters.raised} onPress={() => setFilters(allVerdicts)} />
           <FilterChip label="Rejected" selected={filters.rejected} onPress={() => setFilters(previous => toggleFilter(previous, "rejected"))} />
@@ -130,11 +130,6 @@ function MachineLog({ connection }: { connection: Connection }) {
         </View>)}
         <Text style={t.note}>{FLAG_RULE}</Text>
       </Section> : null}
-      {candidates.data?.candidates.length ? <Section title="Offered as replay cases" count={candidates.data.candidates.length}>
-        {candidates.data.candidates.map(candidate => <DecisionRow key={candidate.decisionId} entry={candidate.decision} onPress={() => open(candidate.decisionId)}
-          detail={`${candidate.sources.map(source => source === "reopened" ? "reopened" : "marked wrong").join(" and ")} · labelled ${candidate.label}`} />)}
-        <Text style={t.note}>You accept or drop each one in the replay set; nothing is added without you.</Text>
-      </Section> : null}
       <Section title="Decisions" count={rows.length || undefined}>
         {rows.map(entry => <DecisionRow key={entry.id} entry={entry} onPress={() => open(entry.id)}
           detail={[entry.workspaceName ?? entry.workspaceId, ago(entry.at), entry.marks.length ? "marked wrong" : "", aboveUsualRate(flags, entry) ? "above usual rate" : ""].filter(Boolean).join(" · ")} />)}
@@ -145,6 +140,11 @@ function MachineLog({ connection }: { connection: Connection }) {
           {paginationError ? <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={t.error}>{paginationError}</Text> : null}
         </View> : null}
       </Section>
+      {candidates.data?.candidates.length ? <Section title="Offered as replay cases" count={candidates.data.candidates.length}>
+        {candidates.data.candidates.map(candidate => <DecisionRow key={candidate.decisionId} entry={candidate.decision} onPress={() => open(candidate.decisionId)}
+          detail={`${candidate.sources.map(source => source === "reopened" ? "reopened" : "marked wrong").join(" and ")} · labelled ${candidate.label}`} />)}
+        <Text style={t.note}>You choose which decisions to add to the replay set.</Text>
+      </Section> : null}
     </ScrollView>
     <Sheet visible={picker === "workspace"} onClose={() => setPicker(null)} title="Workspace">
       <ScrollView style={s.sheetList}>
@@ -212,9 +212,9 @@ const s = StyleSheet.create({
   fill: { flex: 1 },
   body: { paddingHorizontal: 16, paddingBottom: 28 },
   title: { fontSize: 28, lineHeight: 34, fontWeight: "700", letterSpacing: -0.6, color: theme.colors.ink, marginTop: 4 },
-  sticky: { backgroundColor: theme.colors.paper, paddingVertical: 8, gap: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  filterGroup: { backgroundColor: theme.colors.paper, paddingVertical: 8, gap: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   filters: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  chip: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 48, minWidth: 48, maxWidth: "100%", paddingHorizontal: 14, borderRadius: theme.radius.capsule, backgroundColor: theme.colors.secondarySurface },
+  chip: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 48, minWidth: 48, maxWidth: "100%", paddingHorizontal: 14, borderRadius: theme.radius.control, backgroundColor: theme.colors.secondarySurface },
   chipOn: { backgroundColor: theme.colors.forest },
   chipText: { flexShrink: 1, fontSize: 13, fontWeight: "600", color: theme.colors.secondaryInk },
   chipTextOn: { color: theme.colors.white },

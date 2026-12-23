@@ -6,7 +6,7 @@ import { usePoll } from "../../api/usePoll";
 import { Button } from "../../components/Button";
 import { LiveStatus, Segmented, TopBar } from "../../components/Glass";
 import { theme } from "../../theme";
-import { Choices, Section, t } from "../teams/parts";
+import { ChoicePicker, Section, t } from "../teams/parts";
 import { StackedBars } from "./charts";
 import { accountColors, accountName, delta, ROLE_LABELS, ROLE_OPTIONS } from "./model";
 import { AccountCard, DayCaption, Hero, Legend, ModelCard, ProjectRow, SuggestionCard } from "./parts";
@@ -35,7 +35,7 @@ function MachineCost({ connection }: { connection: Connection }) {
   const shown = dailyAccounts;
   const colors = accountColors([...new Set([...dailyAccounts, ...accounts.map(account => account.id)])]);
   const selectedDay = days.find(day => day.date === selected);
-  function back() { if (router.canGoBack()) router.back(); else router.replace({ pathname: "/", params: { machine } }); }
+  function back() { if (router.canGoBack()) router.back(); else router.replace({ pathname: "/(tabs)/sessions", params: { machine } }); }
   const refresh = () => { overview.refresh(); daily.refresh(); projects.refresh(); me.refresh(); models.refresh(); repairs.refresh(); };
   async function refreshBalances() {
     setBalances("busy");
@@ -47,7 +47,7 @@ function MachineCost({ connection }: { connection: Connection }) {
     overview.refresh();
   }
   const owner = me.data?.role === "owner";
-  const top = <TopBar backLabel="Home" onBack={back} right={<LiveStatus online={overview.online} loading={overview.loading} seen={overview.seen} stale={overview.stale} />} />;
+  const top = <TopBar backLabel="Sessions" onBack={back} right={<LiveStatus online={overview.online} loading={overview.loading} seen={overview.seen} stale={overview.stale} />} />;
   if (!overview.data) return <View style={s.fill}>{top}<View style={s.empty}>
     {overview.loading ? <ActivityIndicator color={theme.colors.forest} /> : <Text style={t.note}>{overview.online ? "This host reports no usage." : "Could not load usage."}</Text>}
   </View></View>;
@@ -85,7 +85,7 @@ function MachineCost({ connection }: { connection: Connection }) {
         <RepairLoops load={repairs} />
         <Text style={s.qualifier}>This host only · metered spend · plans as fixed fees</Text>
       </View> : <View style={s.stack}>
-        <Choices values={ROLE_OPTIONS} selected={role} label={value => ROLE_LABELS[value]} onSelect={setRole} />
+        <ChoicePicker title="Agent role" values={ROLE_OPTIONS} selected={role} label={value => ROLE_LABELS[value]} onSelect={setRole} />
         {models.data ? <>
           {rows.length ? rows.map(row => <ModelCard key={row.profileId} row={row} minAttempts={models.data!.minAttempts} />) : <Text style={t.note}>No attempts recorded for this role.</Text>}
           <Section title="Suggestions" count={models.data.suggestions.length}>

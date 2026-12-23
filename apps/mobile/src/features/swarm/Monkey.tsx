@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
+import { Pressable, ScrollView, Text, useWindowDimensions, View } from "react-native";
 import type { AgentState } from "@infinite/attention/swarm";
 import { Glyph } from "../../components/Icon";
 import { Sheet, SheetRow } from "../../components/Glass";
@@ -16,15 +16,15 @@ export function AgentIcon({ state }: { state: AgentState }) {
   return <SwarmIcon name={state} color={tint} />;
 }
 
-function Seat({ monkey, span, onPress }: { monkey: Monkey; span: number; onPress: (monkey: Monkey) => void }) {
+function Seat({ monkey, span, fontScale, onPress }: { monkey: Monkey; span: number; fontScale: number; onPress: (monkey: Monkey) => void }) {
   const { s } = useSwarmTheme();
   const { agent } = monkey;
   const hot = agent.state === "needs-you" || agent.state === "fault";
   return <Pressable accessibilityRole="button" accessibilityLabel={monkeyLabel(monkey)} onPress={() => onPress(monkey)}
     style={({ pressed }) => [s.seat, { width: span }, pressed && s.pressed]}>
     <AgentIcon state={agent.state} />
-    <Text style={[s.seatName, agent.earlier && s.earlier, hot && s.hotText]} numberOfLines={1}>
-      {seatName(monkey, span - 18 - SEAT.gap - SEAT.pad)}
+    <Text style={[s.seatName, agent.earlier && s.earlier, hot && s.hotText]} numberOfLines={2}>
+      {seatName(monkey, (span - 18 - SEAT.gap - SEAT.pad) / fontScale)}
     </Text>
   </Pressable>;
 }
@@ -32,14 +32,16 @@ function Seat({ monkey, span, onPress }: { monkey: Monkey; span: number; onPress
 export function Roster({ monkeys, width, onPress }: { monkeys: readonly Monkey[]; width: number; onPress: (monkey: Monkey) => void }) {
   const { palette, s } = useSwarmTheme();
   const [open, setOpen] = useState(false);
+  const { fontScale } = useWindowDimensions();
   if (!monkeys.length) return null;
   const { seats, folded } = seating(monkeys);
   const items: (Monkey | Folded)[] = folded ? [...seats, folded, ...(open ? folded.monkeys : [])] : seats;
-  const span = seatSpan(width);
+  const scaledWidth = width / Math.max(1, fontScale);
+  const span = seatSpan(scaledWidth) * Math.max(1, fontScale);
   return <View>
-    {seatRows(items, width).map((row, index) => <View key={index} style={s.seatRow}>
+    {seatRows(items, scaledWidth).map((row, index) => <View key={index} style={s.seatRow}>
       {row.map(item => "agent" in item
-        ? <Seat key={item.key} monkey={item} span={span} onPress={onPress} />
+        ? <Seat key={item.key} monkey={item} span={span} fontScale={Math.max(1, fontScale)} onPress={onPress} />
         : <Pressable key="folded" accessibilityRole="button" accessibilityState={{ expanded: open }} accessibilityLabel={foldedLabel(item, open)}
           onPress={() => setOpen(value => !value)} style={({ pressed }) => [s.seat, { width: span }, pressed && s.pressed]}>
           <Text style={s.foldedText}>{open ? "Less" : `+${item.count}`}</Text>

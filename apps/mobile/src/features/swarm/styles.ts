@@ -1,6 +1,6 @@
 import { StyleSheet, useColorScheme } from "react-native";
 import { theme } from "../../theme";
-import { SEAT, mix, swarmPalette, type Scheme, type SwarmPalette } from "./look";
+import { SEAT, swarmPalette, type Scheme, type SwarmPalette } from "./look";
 
 function sheet(palette: SwarmPalette) {
   const rule = { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: palette.rule };
@@ -13,18 +13,19 @@ function sheet(palette: SwarmPalette) {
     status: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 30, paddingVertical: 4, maxWidth: 170, paddingHorizontal: 11, borderRadius: theme.radius.capsule,
       backgroundColor: palette.cardHot, borderWidth: StyleSheet.hairlineWidth, borderColor: palette.rule },
     statusDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: palette.hot },
-    statusText: { flexShrink: 1, fontSize: 12, fontWeight: "600", color: palette.hot },
+    statusText: { flexShrink: 1, fontSize: 13, fontWeight: "600", color: palette.hot },
     content: { paddingHorizontal: 16, paddingBottom: 28 },
     toolbar: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" },
     inline: { flexDirection: "row", alignItems: "center", gap: 6 },
     iconButton: { width: 48, height: 48, justifyContent: "center", alignItems: "center" },
     summary: { gap: 4, marginTop: 4 },
+    summaryText: { flexGrow: 1, flexBasis: 160 },
     title: { fontSize: 28, lineHeight: 34, fontWeight: "700", color: palette.ink, letterSpacing: -0.5 },
     boardTitle: { fontSize: 22, lineHeight: 27, fontWeight: "700", color: palette.ink, letterSpacing: -0.3 },
-    subtitle: { fontSize: 14, lineHeight: 19, color: palette.mutedInk, flexShrink: 1 },
+    subtitle: { fontSize: 15, lineHeight: 21, color: palette.mutedInk, flexShrink: 1 },
     banner: { marginTop: 8 },
-    queue: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 6 },
-    queueText: { fontSize: 14, fontWeight: "600", color: palette.ink },
+    queue: { minHeight: 48, minWidth: 48, flexShrink: 1, flexDirection: "row", alignItems: "center", gap: 6 },
+    queueText: { fontSize: 15, fontWeight: "600", color: palette.ink, flexShrink: 1 },
     hotText: { color: palette.hot, fontWeight: "600" },
     liveText: { color: palette.reached },
     heading: { flexDirection: "row", alignItems: "baseline", gap: 8, paddingTop: 20, paddingBottom: 6, minHeight: 44 },
@@ -45,22 +46,21 @@ function sheet(palette: SwarmPalette) {
     teamLink: { minHeight: 48, justifyContent: "center" },
     sectionLine: { flexDirection: "row", alignItems: "center", gap: 8 },
     sectionEnd: { marginLeft: "auto" },
-    sectionTitle: { flexShrink: 1, fontSize: 13, fontWeight: "600", color: palette.ink },
-    sectionStatus: { flexShrink: 1, fontSize: 12, color: palette.mutedInk },
+    sectionTitle: { flexShrink: 1, fontSize: 15, lineHeight: 21, fontWeight: "600", color: palette.ink },
+    sectionStatus: { flexShrink: 1, fontSize: 13, color: palette.mutedInk },
     seatRow: { flexDirection: "row" },
     seat: { flexDirection: "row", alignItems: "center", gap: SEAT.gap, minHeight: 48, paddingRight: SEAT.pad },
-    seatName: { flexShrink: 1, fontSize: 14, lineHeight: 19, fontWeight: "500", color: palette.ink },
+    seatName: { flexShrink: 1, fontSize: 15, lineHeight: 21, fontWeight: "500", color: palette.ink },
     earlier: { color: palette.mutedInk },
     foldedText: { flexShrink: 1, fontSize: 14, lineHeight: 19, color: palette.mutedInk },
     machineLine: { flexDirection: "row", flexWrap: "wrap", columnGap: 10, rowGap: 2, marginTop: 8 },
     machinePart: { fontSize: 13, lineHeight: 18, color: palette.mutedInk, fontVariant: ["tabular-nums"] },
-    switchTrack: { flexDirection: "row" },
-    switchItem: { width: 48, height: 48, alignItems: "center", justifyContent: "center", borderRadius: theme.radius.control },
-    switchOn: { backgroundColor: mix(palette.canvas, palette.reached, 0.12) },
+    viewChoice: { minHeight: 48, minWidth: 48, flexShrink: 1, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 8 },
+    viewLabel: { flexShrink: 1, fontSize: 15, fontWeight: "600", color: palette.ink },
     stops: { flexDirection: "row", flexGrow: 1, gap: 4, paddingVertical: 8, ...rule },
     stop: { minWidth: 48, minHeight: 48, paddingHorizontal: 4, flexGrow: 1, alignItems: "center", justifyContent: "center", gap: 3 },
     stopEmpty: { opacity: 0.55 },
-    stopLabel: { fontSize: 12, lineHeight: 16, color: palette.mutedInk },
+    stopLabel: { fontSize: 13, lineHeight: 18, color: palette.mutedInk },
     stopCount: { fontSize: 15, lineHeight: 19, fontWeight: "600", color: palette.ink, fontVariant: ["tabular-nums"] },
     lane: { paddingVertical: 10, gap: 4, ...rule },
     dots: { flexDirection: "row", alignItems: "center", gap: 3 },
@@ -82,12 +82,12 @@ function sheet(palette: SwarmPalette) {
     rowDetail: { fontSize: 13, lineHeight: 18, color: palette.mutedInk },
     empty: { paddingVertical: 36, fontSize: 14, lineHeight: 20, color: palette.mutedInk, textAlign: "center" },
     aside: { marginTop: 12, fontSize: 13, lineHeight: 18, color: palette.mutedInk },
-    behind: { marginTop: 12, marginBottom: 6, fontSize: 12, lineHeight: 17, fontWeight: "600", color: palette.hot },
-    body: { fontSize: 13, lineHeight: 19, color: palette.ink },
+    behind: { marginTop: 12, marginBottom: 6, fontSize: 13, lineHeight: 18, fontWeight: "600", color: palette.hot },
+    body: { fontSize: 15, lineHeight: 22, color: palette.ink },
     task: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 6 },
     taskMain: { flex: 1, minWidth: 0, gap: 2 },
     taskTitle: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: palette.ink },
-    taskOwner: { fontSize: 12, lineHeight: 17, color: palette.mutedInk, flexShrink: 1, maxWidth: "36%" },
+    taskOwner: { fontSize: 13, lineHeight: 18, color: palette.mutedInk },
     post: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8, ...rule },
     postSelected: { borderBottomWidth: 0 },
     postMain: { flex: 1, minWidth: 0, gap: 2 },
@@ -95,8 +95,8 @@ function sheet(palette: SwarmPalette) {
     postText: { fontSize: 15, lineHeight: 21, color: palette.ink },
     struck: { textDecorationLine: "line-through", color: palette.mutedInk },
     message: { gap: 8, paddingBottom: 16, ...rule },
-    messageLabel: { fontSize: 11, lineHeight: 15, fontWeight: "700", color: palette.mutedInk },
-    output: { fontFamily: theme.mono, fontSize: 11, lineHeight: 16, color: palette.ink },
+    messageLabel: { fontSize: 13, lineHeight: 18, fontWeight: "600", color: palette.mutedInk },
+    output: { fontFamily: theme.mono, fontSize: 13, lineHeight: 19, color: palette.ink },
   });
 }
 
@@ -114,9 +114,9 @@ export function useSwarmTheme(): SwarmTheme {
 }
 
 export const sheetStyles = StyleSheet.create({
-  fact: { flexDirection: "row", gap: 12, paddingHorizontal: 20, paddingVertical: 7 },
-  factLabel: { width: 92, fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
-  factValue: { flex: 1, fontSize: 13, lineHeight: 18, fontWeight: "600", color: theme.colors.ink },
-  section: { paddingHorizontal: 20, paddingTop: 14, paddingBottom: 4, fontSize: 12, lineHeight: 16, fontWeight: "700", color: theme.colors.mutedInk },
+  fact: { gap: 3, paddingHorizontal: 20, paddingVertical: 7 },
+  factLabel: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
+  factValue: { fontSize: 15, lineHeight: 21, fontWeight: "500", color: theme.colors.ink },
+  section: { paddingHorizontal: 20, paddingTop: 14, paddingBottom: 4, fontSize: 13, lineHeight: 18, fontWeight: "600", color: theme.colors.mutedInk },
   scroll: { flexGrow: 0 },
 });

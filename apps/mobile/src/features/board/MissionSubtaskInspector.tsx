@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ActivityIndicator, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
 import {
   api, connectionKey, getMissionProgress,
@@ -8,8 +8,8 @@ import {
 import { usePoll } from "../../api/usePoll";
 import { Button } from "../../components/Button";
 import { FloatingNotice } from "../../components/FloatingNotice";
-import { Chip, LiveStatus, Segmented, TopBar } from "../../components/Glass";
-import { StatusIcon } from "../../components/Icon";
+import { LiveStatus, Segmented, TopBar } from "../../components/Glass";
+import { Glyph, StatusIcon } from "../../components/Icon";
 import type { StatusKind } from "../../status";
 import { theme } from "../../theme";
 import { ROLE_NAMES, shortDate, TEAM_LABELS } from "../teams/model";
@@ -79,12 +79,19 @@ export function MissionSubtaskInspector({ connection, missionId, subtaskId }: { 
       <View style={s.head}>
         <Text style={t.title} accessibilityRole="header">{subtask.title}</Text>
         <Text style={s.crumb} numberOfLines={2}>{mission.title}</Text>
-        <View style={s.chips}>
-          <Chip kind={SUBTASK_KIND[subtask.status]} label={label} tone={subtask.status === "blocked" ? "error" : undefined} accessibilityLabel={`Subtask state: ${label}`} />
-          {resolved.kind === "linked" ? <Chip label={`Team ${TEAM_LABELS[resolved.child.status] ?? resolved.child.status}`} /> : null}
+        <View style={s.statusLine}>
+          <StatusIcon kind={SUBTASK_KIND[subtask.status]} size={18} />
+          <Text accessibilityLabel={`Subtask state: ${label}`} style={[s.statusText, subtask.status === "blocked" && s.error]}>{label}</Text>
         </View>
-        <Text style={t.note}>{subtaskMetaLine(subtask, repoName(subtask.repoProjectId), titleOf)}</Text>
-        {teamId ? <Button compact secondary glyph="forward" title="Open team" onPress={openTeam} /> : null}
+        <Text style={s.note}>{subtaskMetaLine(subtask, repoName(subtask.repoProjectId), titleOf)}</Text>
+        {teamId && resolved.kind === "linked" ? <Pressable accessibilityRole="button" onPress={openTeam} style={({ pressed }) => [s.openTeam, pressed && s.pressed]}>
+          <Glyph name="people" size={18} color={theme.colors.forest} />
+          <View style={s.fill}>
+            <Text style={s.itemTitle}>Open team</Text>
+            <Text style={s.note}>{TEAM_LABELS[resolved.child.status] ?? resolved.child.status}</Text>
+          </View>
+          <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
+        </Pressable> : null}
       </View>
 
       {teamId ? <Segmented value={tab} onChange={setChosenTab} options={[
@@ -124,9 +131,11 @@ function LinkedChild({ child }: { child: MissionProgressLinkedChild }) {
       {active.length ? <View>
         {active.map(({ member, priorAttempts }, index) => <View key={member.memberId} style={[s.item, index > 0 && s.rule]}>
           <AssignmentLine member={member} />
-          {priorAttempts.map(prior => <Text key={prior.memberId} style={t.note}>
-            Earlier attempt · {prior.recordedStatus} · rev {prior.revision}{prior.exitConfirmedAt ? ` · exited ${shortDate(prior.exitConfirmedAt)}` : ""}
-          </Text>)}
+          {priorAttempts.length ? <Disclosure title={`Earlier attempts (${priorAttempts.length})`}>
+            {priorAttempts.map(prior => <Text key={prior.memberId} style={s.note}>
+              {prior.recordedStatus} · rev {prior.revision}{prior.exitConfirmedAt ? ` · exited ${shortDate(prior.exitConfirmedAt)}` : ""}
+            </Text>)}
+          </Disclosure> : null}
         </View>)}
       </View> : <Text style={t.note}>No active assignments on this revision.</Text>}
     </Section>
@@ -155,11 +164,11 @@ function AssignmentLine({ member }: { member: MissionProgressMember }) {
   const tone = workerTone(member.workerStatus);
   return <View style={s.assignment}>
     <Text style={s.itemTitle}>{ROLE_NAMES[member.role] ?? member.role}{member.taskId ? ` · ${member.taskId}` : ""}</Text>
-    <View style={s.chips}>
-      <Chip label={`recorded ${recordedLabel(member)}`} tone={recordedLabel(member) !== member.recordedStatus ? "attention" : undefined} />
-      <Chip kind={tone === "live" ? "progress" : undefined} label={`worker ${member.workerStatus}`} tone={tone === "error" ? "error" : tone === "attention" ? "attention" : undefined} />
-      <Chip label={`rev ${member.revision}`} />
-    </View>
+    <Text style={s.note}>
+      <Text style={recordedLabel(member) !== member.recordedStatus && s.attention}>Recorded {recordedLabel(member)}</Text>
+      {" · "}<Text style={tone === "error" ? s.error : tone === "attention" ? s.attention : tone === "live" ? s.live : undefined}>Worker {member.workerStatus}</Text>
+      {` · rev ${member.revision}`}
+    </Text>
   </View>;
 }
 
@@ -168,8 +177,15 @@ const s = StyleSheet.create({
   empty: { padding: 30, gap: 14, alignItems: "center" },
   body: { paddingHorizontal: 16, paddingBottom: 28, gap: 10 },
   head: { gap: 8, paddingBottom: 4 },
-  crumb: { fontSize: 12, color: theme.colors.mutedInk },
-  chips: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
+  crumb: { fontSize: 13, color: theme.colors.mutedInk },
+  statusLine: { flexDirection: "row", alignItems: "center", gap: 8 },
+  statusText: { flex: 1, fontSize: 16, fontWeight: "600", color: theme.colors.ink },
+  note: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
+  error: { color: theme.colors.error },
+  attention: { color: theme.colors.warningInk },
+  live: { color: theme.colors.forest },
+  openTeam: { minHeight: 52, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  pressed: { backgroundColor: theme.colors.secondarySurface },
   gapTop: { marginTop: 8, gap: 6 },
   loader: { paddingVertical: 10 },
   item: { gap: 6, paddingVertical: 10 },

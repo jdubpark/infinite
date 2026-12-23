@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import * as Crypto from "expo-crypto";
 import type { BehaviorCheckResult, BehaviorModel, BehaviorPropertyResult, BehaviorTraceStep, KnowledgeBehavior, KnowledgeComponent } from "@infinite/remote";
-import { ApiError, api, type Connection } from "../../api/client";
+import { ApiError, type Connection } from "../../api/client";
+import { workspaceApi } from "./WorkspaceAccess";
 import { Button } from "../../components/Button";
 import { Segmented, type SegmentOption } from "../../components/Glass";
 import { Glyph } from "../../components/Icon";
@@ -61,7 +62,7 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
     const sequence = ++readSequence.current;
     if (!quiet) { setLoading(true); setError(""); }
     try {
-      const value = await api<KnowledgeBehavior>(connection, `${base}/behaviors/${encodeURIComponent(id)}`);
+      const value = await workspaceApi<KnowledgeBehavior>(connection, workspaceId, `${base}/behaviors/${encodeURIComponent(id)}`);
       if (sequence !== readSequence.current || id !== activeId) return;
       if (value.id !== id || value.definition.componentId !== componentId) throw new Error("This host returned behavior outside the selected component.");
       acceptBehavior(value);
@@ -72,7 +73,7 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
       if (cause instanceof ApiError && [401, 403].includes(cause.status)) { setRemoteBehavior(null); onAccessDenied(); return; }
       setError(cause instanceof Error ? cause.message : "Behavior details could not be loaded.");
     } finally { if (!quiet && sequence === readSequence.current) setLoading(false); }
-  }, [acceptBehavior, activeId, base, componentId, connection, onAccessDenied]);
+  }, [acceptBehavior, activeId, base, componentId, connection, onAccessDenied, workspaceId]);
 
   useEffect(() => {
     if (!activeId) return;
@@ -134,7 +135,7 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
     if (!behavior || behavior.id !== request.behaviorId || busy) return;
     setBusy(true); setError("");
     try {
-      const value = await api<KnowledgeBehavior>(connection, `${base}/behaviors/${encodeURIComponent(request.behaviorId)}/run`, { method: "POST", body: { requestId: request.requestId, revision: request.revision } });
+      const value = await workspaceApi<KnowledgeBehavior>(connection, workspaceId, `${base}/behaviors/${encodeURIComponent(request.behaviorId)}/run`, { method: "POST", body: { requestId: request.requestId, revision: request.revision } });
       if (value.id !== request.behaviorId || value.definition.componentId !== componentId) throw new Error("The host returned a behavior outside the selected component.");
       acceptBehavior(value);
       setPendingRuns(existing => { const next = { ...existing }; delete next[request.behaviorId]; return next; });
@@ -170,7 +171,7 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
     void sendRun(request);
   };
 
-  if (!listed.length) return <View style={b.section}><Text style={b.heading}>Behavior checks</Text><Text style={b.note}>No behavior definition is linked to this component. Add a source-linked definition with the CLI, then reload component knowledge.</Text></View>;
+  if (!listed.length) return null;
   return <View style={b.section}>
     <View style={b.headingRow}><Text style={b.heading}>Behavior checks · {listed.length}</Text>{loading ? <ActivityIndicator color={theme.colors.forest} accessibilityLabel="Loading behavior" /> : null}</View>
     {listed.length > 1 ? <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={b.choices} accessibilityRole="tablist">
@@ -181,21 +182,24 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
     {behavior ? <>
       <View style={b.card}>
         <Text style={b.title}>{behavior.definition.title} · latest result {statusLabel(behavior.status)}</Text>
-        <Text style={b.meta}>Source snapshot freshness · {sourceFreshness} · current {currentSourceSnapshotId || "unavailable"}</Text>
-        <Text style={b.meta}>Behavior/check freshness · {behavior.freshness}</Text>
-        <Text style={b.meta}>Source snapshot {behavior.definition.sourceSnapshotId} · requirement revision {behavior.definition.requirementRevision}</Text>
-        <Text style={b.meta}>Plan revisions · {behavior.definition.planRevisions.map(item => `${item.id} r${item.revision}`).join(", ") || "none"}</Text>
-        <Pressable accessibilityRole="button" accessibilityState={{ expanded: sourcesExpanded }} onPress={() => setSourcesExpanded(value => !value)}>
-          <Text style={b.meta}>{sourcesExpanded ? "Hide" : "Show"} captured source fingerprints · {behavior.sources.length} files</Text>
+        <Text style={b.meta}>Source · {sourceFreshness} · Check · {behavior.freshness}</Text>
+        <Pressable accessibilityRole="button" accessibilityState={{ expanded: sourcesExpanded }} style={b.evidenceToggle} onPress={() => setSourcesExpanded(value => !value)}>
+          <Text style={b.label}>Source and plan revisions ({behavior.sources.length} files)</Text>
+          <Glyph name={sourcesExpanded ? "down" : "forward"} size={14} color={theme.colors.mutedInk} />
         </Pressable>
+        {sourcesExpanded ? <>
+          <Text style={b.meta}>Current source · {currentSourceSnapshotId || "unavailable"}</Text>
+          <Text style={b.meta}>Checked source · {behavior.definition.sourceSnapshotId} · requirement revision {behavior.definition.requirementRevision}</Text>
+          <Text style={b.meta}>Plan revisions · {behavior.definition.planRevisions.map(item => `${item.id} r${item.revision}`).join(", ") || "none"}</Text>
+        </> : null}
         {sourcesExpanded ? behavior.sources.map((source, i) => <Text selectable key={`${source.repositoryId}/${source.path}/${i}`} style={b.evidence}>Source · {source.repositoryId} / {source.path}:{source.lines} · fingerprint {source.hash}</Text>) : null}
         {behavior.definition.assumptions.map((item, i) => <Text key={`assumption-${i}`} style={b.note}>Assumption · {item}</Text>)}
         {behavior.definition.exclusions.map((item, i) => <Text key={`exclusion-${i}`} style={b.note}>Exclusion · {item}</Text>)}
         {sourceFreshness !== "current" ? <Text style={b.warning}>The behavior definition’s source snapshot does not match current component evidence.</Text> : null}
-        {stale ? <Text style={b.warning}>The host marks this behavior or its latest result stale or unavailable; review the selected run and captured plan revisions before running another check.</Text> : null}
+        {stale ? <Text style={b.warning}>The behavior or latest result is stale or unavailable. Review the run and plan revisions before another check.</Text> : null}
       </View>
       <Segmented options={sides.filter(option => option.value === "current" || behavior.definition.planned !== null || Boolean(selectedRun?.planned))} value={side} onChange={value => { setSide(value); setSelectedPropertyId(""); setTraceIndex(0); setFocusedState(""); setFocusedTransition(""); }} style={b.sides} />
-      <Text style={b.note}>{side === "current" ? "Current source model" : "Planned model"} · finite-state model evidence only; a passing result is not proof that code implements the model.</Text>
+      <Text style={b.note}>{side === "current" ? "Current source model" : "Planned model"}. A passing check covers the model only.</Text>
       <View style={b.actions}>
         {pendingRun ? <Button compact title={busy ? "Sending…" : "Retry same check request"} disabled={busy || !canRun} onPress={() => void sendRun(pendingRun)} /> : <Button compact title={busy ? "Starting…" : "Run check"} disabled={!canRun || busy || stale} onPress={run} />}
         {!canRun ? <Text style={b.meta}>Owner access and a verified connection are required to start a check.</Text> : null}
@@ -209,7 +213,7 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
             <Text style={[b.choiceText, selectedRun?.id === item.id && b.choiceTextSelected]}>Run {index + 1} · {item.state}</Text>
           </Pressable>)}
         </ScrollView>
-      </View> : <Text style={b.note}>Unchecked · no recorded model-check run. Run check is an explicit owner action.</Text>}
+      </View> : <Text style={b.note}>No runs recorded.</Text>}
       {selectedRun ? <View style={b.card}>
         <Text style={b.meta}>Selected run · {selectedRun.id} · definition revision {selectedRun.definitionRevision} · {selectedRun.startedAt}</Text>
         <Text selectable style={b.evidence}>Definition fingerprint · {selectedRun.definitionHash}</Text>

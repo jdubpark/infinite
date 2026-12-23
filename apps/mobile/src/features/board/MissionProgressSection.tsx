@@ -130,12 +130,12 @@ export function MissionProgressSection({
 
   return <Section title="Live progress" count={subtasks.length || undefined}>
     {state.resyncNotice ? <Card attention style={s.banner}>
-      <Text style={[t.warning, s.fill]}>{state.resyncNotice}</Text>
+      <Text style={[t.warning, s.bannerText]}>{state.resyncNotice}</Text>
       <Button compact secondary title="Dismiss" onPress={() => dispatch({ type: "dismissNotice" })} />
     </Card> : null}
 
     {isStale && snapshot ? <Card attention style={s.banner}>
-      <Text style={[t.warning, s.fill]}>
+      <Text style={[t.warning, s.bannerText]}>
         Progress may be stale{state.lastUpdatedAt ? ` · updated ${shortDate(state.lastUpdatedAt)}` : ""}.{activePollError ? ` ${activePollError}` : ""}
       </Text>
       <Button compact secondary title="Retry" onPress={poll.refresh} />
@@ -143,22 +143,20 @@ export function MissionProgressSection({
 
     {poll.loading && !snapshot ? <ActivityIndicator style={s.loader} color={theme.colors.forest} /> : null}
     {!poll.loading && !snapshot && (isStale || !poll.online) ? <View style={s.banner}>
-      <Text style={[t.warning, s.fill]}>Could not load mission progress.{activePollError ? ` ${activePollError}` : ""}</Text>
+      <Text style={[t.warning, s.bannerText]}>Could not load mission progress.{activePollError ? ` ${activePollError}` : ""}</Text>
       <Button compact secondary title="Retry" onPress={poll.refresh} />
     </View> : null}
     {!poll.loading && !snapshot && poll.online && !isStale ? <Text style={t.note}>Waiting for progress.</Text> : null}
 
-    {snapshot?.mission.coordinator ? <View style={s.coordinatorCard}>
-      <Text style={s.itemTitle}>Coordinator</Text>
-      <Text style={s.itemNote}>Recorded {snapshot.mission.coordinator.recordedStatus} · worker {snapshot.mission.coordinator.workerStatus}</Text>
-      <Button
-        compact
-        secondary
-        glyph="terminal"
-        title="Open coordinator session"
-        onPress={() => onOpenSession(snapshot.mission.coordinator!.sessionId)}
-      />
-    </View> : null}
+    {snapshot?.mission.coordinator ? <Pressable accessibilityRole="button" accessibilityLabel={`Open coordinator session, recorded ${snapshot.mission.coordinator.recordedStatus}, worker ${snapshot.mission.coordinator.workerStatus}`}
+      onPress={() => onOpenSession(snapshot.mission.coordinator!.sessionId)} style={({ pressed }) => [s.coordinatorRow, pressed && s.pressed]}>
+      <Glyph name="terminal" size={18} color={theme.colors.secondaryInk} />
+      <View style={s.fill}>
+        <Text style={s.itemTitle}>Coordinator</Text>
+        <Text style={s.itemNote}>Recorded {snapshot.mission.coordinator.recordedStatus} · worker {snapshot.mission.coordinator.workerStatus}</Text>
+      </View>
+      <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
+    </Pressable> : null}
 
     {active.length ? <View>
       {active.map(({ subtask, replacedBySubtaskId }, index) => {
@@ -179,15 +177,11 @@ export function MissionProgressSection({
             </View>
             <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
           </Pressable>
-          {subtask.status === "blocked" && replacement && replacementTeamId ? <View style={s.jumpWrap}>
-            <Button
-              compact
-              secondary
-              glyph="forward"
-              title="Jump to replacement"
-              onPress={() => onOpenTeam(replacementTeamId)}
-            />
-          </View> : null}
+          {subtask.status === "blocked" && replacement && replacementTeamId ? <Pressable accessibilityRole="button"
+            onPress={() => onOpenTeam(replacementTeamId)} style={({ pressed }) => [s.replacement, pressed && s.pressed]}>
+            <Text style={s.replacementLabel}>Jump to replacement</Text>
+            <Glyph name="forward" size={12} color={theme.colors.forest} />
+          </Pressable> : null}
         </View>;
       })}
     </View> : snapshot ? <Text style={t.note}>No active subtasks in snapshot.</Text> : null}
@@ -211,13 +205,11 @@ export function MissionProgressSection({
             </View>
             <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
           </Pressable>
-          {replacement && replacementTeamId ? <Button
-            compact
-            secondary
-            glyph="forward"
-            title="Jump to replacement"
-            onPress={() => onOpenTeam(replacementTeamId)}
-          /> : null}
+          {replacement && replacementTeamId ? <Pressable accessibilityRole="button"
+            onPress={() => onOpenTeam(replacementTeamId)} style={({ pressed }) => [s.replacement, pressed && s.pressed]}>
+            <Text style={s.replacementLabel}>Jump to replacement</Text>
+            <Glyph name="forward" size={12} color={theme.colors.forest} />
+          </Pressable> : null}
         </View>;
       })}
     </Disclosure> : null}
@@ -236,9 +228,10 @@ export function MissionProgressSection({
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
-  banner: { flexDirection: "row", alignItems: "center", gap: 10 },
+  banner: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10 },
+  bannerText: { flexGrow: 1, flexBasis: 160 },
   loader: { paddingVertical: 12 },
-  coordinatorCard: { gap: 8, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  coordinatorRow: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   itemWrap: { gap: 4 },
   rowRule: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule },
   itemRow: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10 },
@@ -246,8 +239,9 @@ const s = StyleSheet.create({
   pressed: { backgroundColor: theme.colors.secondarySurface },
   itemTitle: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
   itemNote: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
-  jumpWrap: { paddingBottom: 10 },
+  replacement: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 8, marginLeft: 25, paddingVertical: 8 },
+  replacementLabel: { flex: 1, fontSize: 15, fontWeight: "600", color: theme.colors.forest },
   finishedRow: { gap: 6, paddingVertical: 4, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
   obsRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 4 },
-  seq: { fontSize: 12, fontVariant: ["tabular-nums"], fontWeight: "600", color: theme.colors.secondaryInk },
+  seq: { fontSize: 13, fontVariant: ["tabular-nums"], fontWeight: "600", color: theme.colors.secondaryInk },
 });

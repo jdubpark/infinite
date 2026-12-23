@@ -46,18 +46,15 @@ export function NowCard({
       );
     case "working":
       return (
-        <Card state="working" heading="Working">
-          <Text style={s.body}>
-            {attention.now || `${PROVIDER_NAMES[provider]} is working`}
-          </Text>
-          <Text style={s.meta}>for {elapsed(attention.since)}</Text>
+        <Card state="working" heading="Working" time={elapsed(attention.since)}>
+          {attention.now ? <Text style={s.body}>{attention.now}</Text> : null}
         </Card>
       );
     case "turn-finished": {
       const message = attention.lastMessage?.trim() ?? "";
       const long = message.length > PREVIEW_CHARS;
       return (
-        <Card state="turn-finished" heading="Finished a turn">
+        <Card state="turn-finished" heading="Finished a turn" time={`${elapsed(attention.since)} ago`}>
           {pickedLine ? <Text selectable style={s.headline}>{pickedLine}</Text> : null}
           <Text selectable style={s.body}>
             {!message
@@ -78,15 +75,12 @@ export function NowCard({
               </Text>
             </Pressable>
           ) : null}
-          <Text style={s.meta}>{elapsed(attention.since)} ago</Text>
         </Card>
       );
     }
     case "idle":
       return (
-        <Card state="idle" heading="Idle">
-          <Text style={s.meta}>{elapsed(attention.since)}</Text>
-        </Card>
+        <Card state="idle" heading="Idle" time={elapsed(attention.since)} />
       );
     case "exited":
       return (
@@ -121,10 +115,12 @@ export function NowCard({
 function Card({
   state,
   heading,
+  time,
   children,
 }: {
   state: Attention["state"];
   heading: string;
+  time?: string;
   children?: ReactNode;
 }) {
   return (
@@ -132,6 +128,7 @@ function Card({
       <View style={s.head}>
         <StatusIcon kind={SESSION_KIND[state]} size={16} />
         <Text style={s.heading}>{heading}</Text>
+        {time ? <Text style={s.meta}>{time}</Text> : null}
       </View>
       {children}
     </View>
@@ -140,17 +137,17 @@ function Card({
 
 const s = StyleSheet.create({
   card: {
-    backgroundColor: theme.colors.screenSurface,
-    borderRadius: theme.radius.card,
-    padding: 14,
-    gap: 6,
+    paddingBottom: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderColor: theme.colors.rule,
+    gap: 5,
   },
-  head: { flexDirection: "row", alignItems: "center", gap: 8 },
+  head: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
   heading: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
   body: { fontSize: 14, lineHeight: 21, color: theme.colors.ink },
   headline: { fontSize: 15, lineHeight: 22, fontWeight: "600", color: theme.colors.ink },
-  meta: { fontSize: 12, lineHeight: 17, color: theme.colors.mutedInk },
-  toggle: { minHeight: 40, justifyContent: "center", alignSelf: "flex-start" },
+  meta: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
+  toggle: { minHeight: 48, justifyContent: "center", alignSelf: "flex-start" },
   pressed: { opacity: 0.6 },
   toggleText: { fontSize: 14, fontWeight: "600", color: theme.colors.forest },
 });

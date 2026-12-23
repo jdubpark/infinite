@@ -1,7 +1,9 @@
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import type { Stage } from "@infinite/attention/swarm";
 import { Glyph } from "../../components/Icon";
+import { Sheet, SheetRow } from "../../components/Glass";
+import { theme } from "../../theme";
 import { sectionLine, stopLabel, type LaneUnit, type Lanes } from "./lanes";
 import { Roster } from "./Monkey";
 import type { Monkey } from "./model";
@@ -15,15 +17,23 @@ const VIEWS: { value: SwarmViewName; label: string }[] = [{ value: "cards", labe
 
 export function ViewSwitch({ value, onChange }: { value: SwarmViewName; onChange: (value: SwarmViewName) => void }) {
   const { palette, s } = useSwarmTheme();
-  return <View accessibilityRole="tablist" style={s.switchTrack}>
-    {VIEWS.map(view => {
-      const selected = view.value === value;
-      return <Pressable key={view.value} accessibilityRole="tab" accessibilityState={{ selected }} accessibilityLabel={`${view.label} view`}
-        onPress={() => onChange(view.value)} style={({ pressed }) => [s.switchItem, selected && s.switchOn, pressed && s.pressed]}>
-        <SwarmIcon name={view.value} size={22} color={selected ? palette.ink : palette.mutedInk} />
-      </Pressable>;
-    })}
-  </View>;
+  const [open, setOpen] = useState(false);
+  const label = VIEWS.find(view => view.value === value)?.label;
+  return <>
+    <Pressable accessibilityRole="button" accessibilityLabel={`${label} view`} accessibilityHint="Change Swarm view"
+      accessibilityState={{ expanded: open }} onPress={() => setOpen(true)} style={({ pressed }) => [s.viewChoice, pressed && s.pressed]}>
+      <SwarmIcon name={value} size={20} color={palette.ink} />
+      <Text style={s.viewLabel}>{label}</Text>
+      <Glyph name="down" size={12} color={palette.mutedInk} />
+    </Pressable>
+    <Sheet visible={open} onClose={() => setOpen(false)} title="Swarm view">
+      <ScrollView>
+        {VIEWS.map(view => <SheetRow key={view.value} label={view.label} selected={view.value === value}
+          icon={<SwarmIcon name={view.value} size={22} color={theme.colors.ink} />}
+          onPress={() => { setOpen(false); onChange(view.value); }} />)}
+      </ScrollView>
+    </Sheet>
+  </>;
 }
 
 export function MachineLine({ resources }: { resources: MachineResources }) {
@@ -43,7 +53,7 @@ function LaneCard({ unit, width, onOpenTeam, onPressMonkey }: { unit: LaneUnit; 
     <Pressable accessibilityRole="button" accessibilityLabel={spoken} onPress={() => onOpenTeam(unit.teamId)} style={({ pressed }) => [s.headMain, pressed && s.pressed]}>
       <View style={s.titleRow}>
         <SwarmIcon name="team" size={20} color={palette.ink} />
-        <Text style={s.cardTitle} numberOfLines={1}>{unit.title}</Text>
+        <Text style={s.cardTitle} numberOfLines={2}>{unit.title}</Text>
         <WaitingCount count={unit.waiting} />
         <Glyph name="forward" size={12} color={palette.mutedInk} />
       </View>
@@ -102,7 +112,7 @@ export function LanesView({ lanes, width, onOpenTeam, onPressMonkey, onJump }: {
       </View>
       {lanes.ghosts.map(ghost => <View key={ghost.key} accessible accessibilityLabel={`${ghost.title}, ${ghost.detail}`} style={s.row}>
         <View style={s.rowMain}>
-          <Text style={s.rowTitle} numberOfLines={1}>{ghost.title}</Text>
+          <Text style={s.rowTitle} numberOfLines={2}>{ghost.title}</Text>
           <Text style={s.rowDetail} numberOfLines={2}>{ghost.detail}</Text>
         </View>
       </View>)}

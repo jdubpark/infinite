@@ -3,39 +3,44 @@ import { ActivityIndicator, Alert, Linking, Pressable, ScrollView, StyleSheet, T
 import * as Crypto from "expo-crypto";
 import type { GeneratedCatalogPage, GeneratedPlan, GeneratedProject, KnowledgeBehavior, KnowledgeCatalog, KnowledgeComponent, KnowledgeDelivery, KnowledgeFeature, KnowledgeFeatureInput, KnowledgeMaintenance, KnowledgePlan, KnowledgePlanInput, KnowledgePolicy, KnowledgeProject, KnowledgeProjectInput, KnowledgeRelationship, UnderstandingRepository, UnderstandingWork, WorkspaceKnowledge } from "@infinite/remote";
 import { useRouter } from "expo-router";
-import { ApiError, api, connectionKey, type Connection, type Me } from "../../api/client";
+import { ApiError, connectionKey, type Connection, type Me } from "../../api/client";
 import { Button } from "../../components/Button";
-import { Chip, type SegmentOption } from "../../components/Glass";
+import { Chip, Segmented, Sheet, SheetRow, type SegmentOption } from "../../components/Glass";
+import { SearchField } from "../../components/SearchField";
 import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
-import { clearUnderstandingSummary } from "./offline-cache";
+import { workspaceApi } from "./WorkspaceAccess";
+import { Clamp } from "../teams/parts";
 import { BehaviorPanel } from "./BehaviorPanel";
 
 type Area = "catalog" | "components" | "delivery" | "maintenance";
 type CatalogTab = "projects" | "features" | "plans";
+type Fields = Record<string, string>;
 type Mutation = { collection: string; id?: string; requestId: string; revision: number; action: "create" | "update" | "archive"; value?: unknown };
 type ComponentsIndex = { components: Pick<KnowledgeComponent, "id" | "name" | "description" | "repositoryIds" | "pinned" | "retired" | "redirectTo">[]; coverage: string[] };
-type ComponentDetail = { component: KnowledgeComponent; relationships: KnowledgeRelationship[]; coverage: string[]; behaviors?: KnowledgeBehavior[] };
+export type ComponentDetail = { component: KnowledgeComponent; relationships: KnowledgeRelationship[]; coverage: string[]; behaviors?: KnowledgeBehavior[] };
 type GeneratedFromWork = Pick<GeneratedCatalogPage, "projects" | "plans" | "coverage"> & { note?: string };
-type ComponentDisclosureState = { expanded: Record<string, boolean>; toggle: (id: string) => void };
 
-const areas: SegmentOption<Area>[] = [
-  { value: "catalog", label: "Plans & projects" },
-  { value: "components", label: "Components" },
-  { value: "delivery", label: "Delivery" },
-  { value: "maintenance", label: "Maintenance" },
-];
-
-export function KnowledgePanel({ connection, workspaceId, knowledge, readGeneration, defaultArea, openComponentId, openComponentNonce, repositories, work, offline, onComponentNavigate }: { connection: Connection; workspaceId: string; knowledge?: WorkspaceKnowledge; readGeneration: string; defaultArea: Area; openComponentId?: string; openComponentNonce?: number; repositories: UnderstandingRepository[]; work: UnderstandingWork[]; offline: boolean; onComponentNavigate?: () => void }) {
+export function KnowledgePanel({ connection, workspaceId, knowledge, readGeneration, area, detail, repositories, work, offline, suspended, onBeginEdit, navigateComponent }: {
+  connection: Connection;
+  workspaceId: string;
+  knowledge?: WorkspaceKnowledge;
+  readGeneration: string;
+  area: Area;
+  detail?: ComponentDetail;
+  repositories: UnderstandingRepository[];
+  work: UnderstandingWork[];
+  offline: boolean;
+  suspended: boolean;
+  onBeginEdit: () => void;
+  navigateComponent: (id: string) => void;
+}) {
   const router = useRouter();
-  const [area, setArea] = useState<Area>(defaultArea);
   const [catalog, setCatalog] = useState<KnowledgeCatalog | null>(knowledge?.catalog ?? null);
   const [maintenance, setMaintenance] = useState<KnowledgeMaintenance | null>(knowledge?.maintenance ?? null);
   const [index, setIndex] = useState<ComponentsIndex | null>(null);
   const [generated, setGenerated] = useState<GeneratedFromWork | null>(null);
   const [generatedError, setGeneratedError] = useState("");
-  const [detail, setDetail] = useState<ComponentDetail | null>(null);
-  const [detailGeneration, setDetailGeneration] = useState("");
   const [role, setRole] = useState<Me["role"] | null>(null);
   const [error, setError] = useState("");
   const [readError, setReadError] = useState("");
@@ -45,35 +50,32 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
   const [latestRevision, setLatestRevision] = useState<number | null>(null);
   const [catalogTab, setCatalogTab] = useState<CatalogTab>("projects");
   const [selectedProject, setSelectedProject] = useState("");
-  const [selectedComponent, setSelectedComponent] = useState("");
-  const pendingComponentNavigation = useRef<string | null>(null);
-  const [editor, setEditor] = useState<{ collection: string; id?: string; value?: unknown; baseRevision: number } | null>(null);
+  const [editor, setEditor] = useState<{ collection: string; id?: string; values: Fields; baseRevision: number } | null>(null);
   const readSequence = useRef(0);
   const invalidateReads = useCallback(() => { readSequence.current++; }, []);
 
   const base = `/project-groups/${encodeURIComponent(workspaceId)}/understanding`;
   const clearDeniedState = useCallback(() => {
     invalidateReads();
-    setCatalog(null); setIndex(null); setGenerated(null); setGeneratedError(""); setDetail(null); setDetailGeneration(""); setMaintenance(null); setRole(null);
+    setCatalog(null); setIndex(null); setGenerated(null); setGeneratedError(""); setMaintenance(null); setRole(null);
     setPending(null); setConflict(false); setLatestRevision(null); setEditor(null);
     setReadError("");
-    setError("This device no longer has access to workspace knowledge.");
-    void clearUnderstandingSummary(connection, workspaceId).catch(() => {});
-  }, [connection, invalidateReads, workspaceId]);
+    setError("This device cannot make that change. Pull to refresh access.");
+  }, [invalidateReads]);
   const refreshReads = useCallback(async () => {
     const sequence = ++readSequence.current;
     try {
       const [nextCatalog, nextIndex, me, nextGenerated] = await Promise.all([
-        api<KnowledgeCatalog>(connection, `${base}/catalog`),
-        api<ComponentsIndex>(connection, `${base}/components`),
-        api<Me>(connection, "/me"),
-        loadGenerated(connection, base),
+        workspaceApi<KnowledgeCatalog>(connection, workspaceId, `${base}/catalog`),
+        workspaceApi<ComponentsIndex>(connection, workspaceId, `${base}/components`),
+        workspaceApi<Me>(connection, workspaceId, "/me"),
+        area === "catalog" ? loadGenerated(connection, workspaceId, base) : null,
       ]);
       if (sequence !== readSequence.current) return;
       setCatalog(nextCatalog);
       setIndex(nextIndex);
-      if (nextGenerated.data) { setGenerated(nextGenerated.data); setGeneratedError(""); }
-      else setGeneratedError(`From work could not be refreshed: ${nextGenerated.error}`);
+      if (nextGenerated?.data) { setGenerated(nextGenerated.data); setGeneratedError(""); }
+      else if (nextGenerated) setGeneratedError(`From work could not be refreshed: ${nextGenerated.error}`);
       setRole(me.role);
       setReadError("");
       if (conflict) setLatestRevision(nextCatalog.revision);
@@ -82,15 +84,17 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
       if (cause instanceof ApiError && [401, 403].includes(cause.status)) clearDeniedState();
       else setReadError(cause instanceof Error ? cause.message : "Workspace knowledge could not be loaded.");
     }
-  }, [base, clearDeniedState, conflict, connection]);
+  }, [area, base, clearDeniedState, conflict, connection, workspaceId]);
 
   useEffect(() => {
     let current = true;
     void Promise.resolve().then(() => {
-      if (current) void refreshReads();
+      if (!current) return;
+      if (suspended) { setRole(null); setCatalog(null); setIndex(null); setGenerated(null); return; }
+      void refreshReads();
     });
     return () => { current = false; invalidateReads(); };
-  }, [invalidateReads, readGeneration, refreshReads]);
+  }, [invalidateReads, readGeneration, refreshReads, suspended]);
   useEffect(() => {
     let current = true;
     void Promise.resolve().then(() => {
@@ -98,29 +102,16 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
     });
     return () => { current = false; };
   }, [knowledge]);
-  useEffect(() => {
-    if (!selectedComponent) return;
-    let current = true;
-    api<ComponentDetail>(connection, `${base}/components/${encodeURIComponent(selectedComponent)}`).then(value => {
-      if (current) { setDetail(value); setDetailGeneration(readGeneration); }
-    }).catch(cause => {
-      if (!current) return;
-      if (cause instanceof ApiError && [401, 403].includes(cause.status)) clearDeniedState();
-      else setError(cause instanceof Error ? cause.message : "Component details are unavailable.");
-    });
-    return () => { current = false; };
-  }, [base, clearDeniedState, connection, readGeneration, selectedComponent]);
 
   const owner = role === "owner";
   const canEdit = owner && !busy && !pending && !offline;
-  const visibleDetail = detailGeneration === readGeneration && detail?.component.id === selectedComponent ? detail : null;
   const mutate = async (request: Mutation) => {
     if (busy) return;
     setBusy(true); setError(""); setConflict(false); setLatestRevision(null);
     try {
       const suffix = `${base}/catalog/${request.collection}${request.id ? `/${encodeURIComponent(request.id)}` : ""}`;
       const body = { requestId: request.requestId, revision: request.revision, action: request.action, ...(request.value === undefined ? {} : { value: request.value }) };
-      const next = await api<KnowledgeCatalog>(connection, suffix, { method: "POST", body });
+      const next = await workspaceApi<KnowledgeCatalog>(connection, workspaceId, suffix, { method: "POST", body });
       invalidateReads();
       setCatalog(next); setPending(null); setConflict(false); setLatestRevision(null); setEditor(null);
       await refreshReads();
@@ -135,7 +126,7 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
         setError("The workspace changed while this form was open. Your draft is kept. Review the latest catalog revision, then explicitly resubmit it.");
         const sequence = ++readSequence.current;
         try {
-          const latest = await api<KnowledgeCatalog>(connection, `${base}/catalog`);
+          const latest = await workspaceApi<KnowledgeCatalog>(connection, workspaceId, `${base}/catalog`);
           if (sequence !== readSequence.current) return;
           setCatalog(latest); setLatestRevision(latest.revision);
         } catch {
@@ -160,7 +151,7 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
     setBusy(true);
     const sequence = ++readSequence.current;
     try {
-      const latest = await api<KnowledgeCatalog>(connection, `${base}/catalog`);
+      const latest = await workspaceApi<KnowledgeCatalog>(connection, workspaceId, `${base}/catalog`);
       if (sequence !== readSequence.current) return;
       setCatalog(latest); setLatestRevision(latest.revision);
       setError("Latest catalog loaded. Review this revision before explicitly resubmitting your draft.");
@@ -176,7 +167,7 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
     if (!owner || busy || !catalog) return;
     setBusy(true); setError("");
     try {
-      setMaintenance(await api<KnowledgeMaintenance>(connection, `${base}/refresh`, { method: "POST", body: {} }));
+      setMaintenance(await workspaceApi<KnowledgeMaintenance>(connection, workspaceId, `${base}/refresh`, { method: "POST", body: {} }));
       await refreshReads();
     } catch (cause) {
       if (cause instanceof ApiError && [401, 403].includes(cause.status)) clearDeniedState();
@@ -185,22 +176,9 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
     finally { setBusy(false); }
   };
 
-  const openEditor = (collection: string, id?: string, value?: unknown) => setEditor({ collection, id, value, baseRevision: catalog?.revision ?? -1 });
-  const navigateComponent = (id: string) => {
-    pendingComponentNavigation.current = id && (id !== selectedComponent || area !== "components") ? id : null;
-    setSelectedComponent(id); setArea("components"); onComponentNavigate?.();
-  };
-  useEffect(() => {
-    if (!openComponentId) return;
-    let current = true;
-    void Promise.resolve().then(() => { if (current) navigateComponent(openComponentId); });
-    return () => { current = false; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openComponentId, openComponentNonce]);
-  const componentDetailDidLayout = (id: string) => {
-    if (pendingComponentNavigation.current !== id) return;
-    pendingComponentNavigation.current = null;
-    onComponentNavigate?.();
+  const openEditor = (collection: string, id?: string, value?: unknown) => {
+    setEditor({ collection, id, values: editorFields(collection, value), baseRevision: catalog?.revision ?? -1 });
+    onBeginEdit();
   };
   const submitEditor = (value: unknown) => {
     if (!editor) return;
@@ -210,16 +188,13 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
   const catalogOptions: SegmentOption<CatalogTab>[] = [
     { value: "projects", label: "Projects", count: (catalog?.projects.filter(item => !item.archived).length ?? 0) + (generated?.projects.length ?? 0) },
     { value: "features", label: "Features", count: catalog?.features.filter(item => !item.archived).length },
-    { value: "plans", label: "Component plans", count: (catalog?.plans.filter(item => !item.archived).length ?? 0) + (generated?.plans.length ?? 0) },
+    { value: "plans", label: "Plans", count: (catalog?.plans.filter(item => !item.archived).length ?? 0) + (generated?.plans.length ?? 0) },
   ];
 
+  if (suspended) return null;
   return <View style={k.wrap}>
-    <Text accessibilityRole="header" style={k.heading}>Knowledge</Text>
-    <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={k.areaTabs} accessibilityRole="tablist">
-      {areas.map(option => <Pressable key={option.value} accessibilityRole="tab" accessibilityState={{ selected: area === option.value }} onPress={() => setArea(option.value)} style={[k.areaTab, area === option.value && k.areaSelected]}><Text style={[k.areaText, area === option.value && k.areaTextSelected]}>{option.label}</Text></Pressable>)}
-    </ScrollView>
     {error || readError ? <View accessibilityRole="alert" style={k.error}><Text style={k.errorText}>{error || readError}</Text></View> : null}
-    {offline ? <Text style={k.note}>Offline observation · changes and refresh are disabled until the connection is verified.</Text> : !owner ? <Text style={k.note}>{role ? "Read-only · catalog changes and refresh requests are available to workspace owners." : "Checking workspace permissions… catalog controls are disabled."}</Text> : null}
+    {offline ? <Text style={k.note}>Offline · changes and refresh are disabled.</Text> : !owner ? <Text style={k.note}>{role ? "Read only · only the owner can edit or refresh." : "Checking access…"}</Text> : null}
     {pending ? <View style={k.pending}>
       <Text style={k.note}>{conflict ? "Conflict draft · choose to submit against the latest revision." : "Unconfirmed save · retry uses the same request."}</Text>
       {conflict ? <Text style={k.note}>Latest catalog revision: {latestRevision ?? "not loaded"} · draft revision: {pending.revision}</Text> : null}
@@ -229,30 +204,31 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
         <Button compact secondary title="Discard draft" disabled={busy} onPress={() => { setPending(null); setConflict(false); setLatestRevision(null); setEditor(null); setError(""); }} />
       </View>
     </View> : null}
+    {!editor || !owner ? <>
     {area === "catalog" ? <>
-      <Text style={k.intro}>Projects, features, and component plans are owner-maintained records. Feature status is an explicit owner assessment.</Text>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={k.areaTabs} accessibilityRole="tablist">
-        {catalogOptions.map(option => <Pressable key={option.value} accessibilityRole="tab" accessibilityState={{ selected: catalogTab === option.value }} onPress={() => setCatalogTab(option.value)} style={[k.areaTab, catalogTab === option.value && k.areaSelected]}><Text style={[k.areaText, catalogTab === option.value && k.areaTextSelected]}>{option.label}{option.count ? ` · ${option.count}` : ""}</Text></Pressable>)}
-      </ScrollView>
-      {catalogTab === "projects" ? <><GeneratedProjects note={generatedError || generated?.note} items={generated?.projects ?? []} plans={generated?.plans ?? []} repositories={repositories} /><Text style={k.heading}>Owner records</Text><ProjectList items={catalog?.projects ?? []} repositories={repositories} selected={selectedProject} canEdit={canEdit} onSelect={id => { setSelectedProject(id); setCatalogTab("features"); }} onCreate={() => openEditor("projects")} onEdit={item => openEditor("projects", item.id, item)} onArchive={item => confirmArchive(item.name, () => void submit("projects", "archive", item.id))} /></> : null}
+      <Segmented options={catalogOptions} value={catalogTab} onChange={setCatalogTab} />
+      {catalogTab === "features" ? <Text style={k.intro}>The owner assesses each feature’s status.</Text> : null}
+      {catalogTab === "projects" ? <><GeneratedProjects note={generatedError || generated?.note} items={generated?.projects ?? []} plans={generated?.plans ?? []} repositories={repositories} /><ProjectList items={catalog?.projects ?? []} repositories={repositories} canEdit={canEdit} onSelect={id => { setSelectedProject(id); setCatalogTab("features"); }} onCreate={() => openEditor("projects")} onEdit={item => openEditor("projects", item.id, item)} onArchive={item => confirmArchive(item.name, () => void submit("projects", "archive", item.id))} /></> : null}
       {catalogTab === "features" ? <FeatureList items={catalog?.features ?? []} catalog={catalog} work={work} components={index?.components ?? []} projectId={selectedProject} onClearProject={() => setSelectedProject("")} onOpenComponent={navigateComponent} canEdit={canEdit} onOpenWork={item => router.push({ pathname: item.kind === "mission" ? "/mission/[id]" : item.kind === "team" ? "/team/[id]" : "/goal/[id]", params: { id: item.sourceId, machine: connectionKey(connection) } })} onCreate={() => openEditor("features")} onEdit={item => openEditor("features", item.id, item)} onArchive={item => confirmArchive(item.title, () => void submit("features", "archive", item.id))} /> : null}
-      {catalogTab === "plans" ? <><GeneratedPlans note={generatedError || generated?.note} items={generated?.plans ?? []} canEdit={canEdit} onPromote={plan => openEditor("plans", undefined, { title: plan.title, text: plan.objective, repositoryIds: plan.repositoryIds, workId: plan.workId, status: "proposed" })} /><Text style={k.heading}>Owner records</Text><PlanList items={catalog?.plans ?? []} canEdit={canEdit} onCreate={() => openEditor("plans")} onEdit={item => openEditor("plans", item.id, item)} onArchive={item => confirmArchive(item.title, () => void submit("plans", "archive", item.id))} /></> : null}
+      {catalogTab === "plans" ? <><GeneratedPlans note={generatedError || generated?.note} items={generated?.plans ?? []} canEdit={canEdit} onPromote={plan => openEditor("plans", undefined, { title: plan.title, text: plan.objective, repositoryIds: plan.repositoryIds, workId: plan.workId, status: "proposed" })} /><PlanList items={catalog?.plans ?? []} canEdit={canEdit} onCreate={() => openEditor("plans")} onEdit={item => openEditor("plans", item.id, item)} onArchive={item => confirmArchive(item.title, () => void submit("plans", "archive", item.id))} /></> : null}
       <Coverage lines={[...(catalog?.coverage ?? []), ...(generated?.coverage ?? [])]} />
     </> : null}
-    {area === "components" ? <ComponentArea index={index} detail={visibleDetail} selected={selectedComponent} onSelect={navigateComponent} onDetailLayout={componentDetailDidLayout} onRefresh={refreshReads} canEdit={canEdit} onAccessDenied={clearDeniedState} connection={connection} workspaceId={workspaceId} onEdit={item => openEditor("components", item.id, item)} /> : null}
+    {area === "components" ? <ComponentArea index={index} repositories={repositories} detail={detail} onSelect={navigateComponent} canEdit={canEdit} onAccessDenied={clearDeniedState} connection={connection} workspaceId={workspaceId} onEdit={item => openEditor("components", item.id, item)} /> : null}
     {area === "delivery" ? <DeliveryArea delivery={knowledge?.delivery ?? []} /> : null}
     {area === "maintenance" ? <MaintenanceArea knowledge={knowledge} maintenance={maintenance} catalog={catalog} canEdit={canEdit} owner={owner} busy={busy} onRefresh={refreshSources} onToggleUpdates={policy => void submit("policy", "update", undefined, { enabled: !policy.enabled, synthesis: policy.synthesis, delivery: policy.delivery, intervalMinutes: policy.intervalMinutes, dailyJobLimit: policy.dailyJobLimit } satisfies Pick<KnowledgePolicy, "enabled" | "synthesis" | "delivery" | "intervalMinutes" | "dailyJobLimit">)} onEditPolicy={() => openEditor("policy", undefined, catalog?.policy)} /> : null}
-    {editor ? <CatalogEditor key={`${editor.collection}/${editor.id ?? "new"}`} collection={editor.collection} id={editor.id} initial={editor.value} catalog={catalog} repositories={repositories} components={index?.components ?? []} work={work} onCancel={() => setEditor(null)} onSave={submitEditor} busy={busy} locked={Boolean(pending)} /> : null}
+    </> : <CatalogEditor collection={editor.collection} id={editor.id} values={editor.values}
+      setValues={update => setEditor(prev => prev && { ...prev, values: update(prev.values) })}
+      catalog={catalog} repositories={repositories} components={index?.components ?? []} work={work} onCancel={() => setEditor(null)} onSave={submitEditor} busy={busy} locked={Boolean(pending)} offline={offline} />}
     {!catalog && !error && !readError ? <ActivityIndicator color={theme.colors.forest} style={{ marginTop: 16 }} /> : null}
   </View>;
 }
 
-async function loadGenerated(connection: Connection, base: string): Promise<{ data: GeneratedFromWork; error?: undefined } | { data: null; error: string }> {
+async function loadGenerated(connection: Connection, workspaceId: string, base: string): Promise<{ data: GeneratedFromWork; error?: undefined } | { data: null; error: string }> {
   const found: GeneratedFromWork = { projects: [], plans: [], coverage: [] };
   let cursor: string | null = null;
   for (let page = 0; page < 50; page++) {
     try {
-      const result: GeneratedCatalogPage = await api<GeneratedCatalogPage>(connection, `${base}/generated${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
+      const result: GeneratedCatalogPage = await workspaceApi<GeneratedCatalogPage>(connection, workspaceId, `${base}/generated${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
       found.projects.push(...result.projects); found.plans.push(...result.plans);
       found.coverage = [...new Set([...found.coverage, ...result.coverage])];
       cursor = result.next;
@@ -269,46 +245,42 @@ async function loadGenerated(connection: Connection, base: string): Promise<{ da
 }
 
 function GeneratedProjects({ note, items, plans, repositories }: { note?: string; items: GeneratedProject[]; plans: GeneratedPlan[]; repositories: UnderstandingRepository[] }) {
+  if (!items.length && !note) return null;
   return <View style={k.stack}>
     <Text style={k.heading}>From work · {items.length}</Text>
     {note ? <Text style={k.note}>{note}</Text> : null}
-    {items.map(item => <View key={item.id} style={k.card}>
-      <Text style={k.title}>{item.name}</Text>
+    {items.map(item => <KnowledgeDisclosure key={item.id} title={item.name} detail={`${item.planIds.length} ${item.planIds.length === 1 ? "plan" : "plans"}`}>
       <Text style={k.meta}>Repositories: {item.repositoryIds.length ? item.repositoryIds.map(id => repositories.find(repo => repo.id === id)?.name ?? id).join(", ") : "none"}</Text>
-      <Text style={k.meta}>{item.planIds.length} {item.planIds.length === 1 ? "plan" : "plans"} from work{item.planIds.length ? `: ${item.planIds.map(id => plans.find(plan => plan.id === id)?.title ?? id).join(", ")}` : ""}</Text>
-    </View>)}
-    {!items.length ? <Text style={k.note}>No projects have been found from work yet.</Text> : null}
+      {item.planIds.map(id => <Text key={id} style={k.body}>{plans.find(plan => plan.id === id)?.title ?? id}</Text>)}
+    </KnowledgeDisclosure>)}
   </View>;
 }
 
 function GeneratedPlans({ note, items, canEdit, onPromote }: { note?: string; items: GeneratedPlan[]; canEdit: boolean; onPromote: (item: GeneratedPlan) => void }) {
+  if (!items.length && !note) return null;
   return <View style={k.stack}>
     <Text style={k.heading}>From work · {items.length}</Text>
     {note ? <Text style={k.note}>{note}</Text> : null}
-    {items.map(item => <View key={item.id} style={k.card}>
-      <Text style={k.title}>{item.title}</Text>
-      <Text style={k.meta}>{item.kind} · {item.status}</Text>
-      {item.objective ? <Text selectable style={k.body}>{item.objective.length > 200 ? `${item.objective.slice(0, 200)}…` : item.objective}</Text> : null}
+    {items.map(item => <KnowledgeDisclosure key={item.id} title={item.title} detail={`${item.kind} · ${item.status}`}>
+      {item.objective ? <Clamp text={item.objective} style={k.body} /> : null}
       {item.links.map((link, i) => <SafeLink key={`${link.kind}/${i}`} label={`${link.kind === "pr" ? "Pull request" : "Issue"} · ${link.label}`} url={link.url} />)}
-      <Text style={k.note}>Planned vs current: not compared; promote this plan to an owner record to compare it.</Text>
+      <Text style={k.note}>Promote this plan to compare it with the current source.</Text>
       <View style={k.actions}><Button compact secondary title="Promote to owner record" disabled={!canEdit} onPress={() => onPromote(item)} /></View>
-    </View>)}
-    {!items.length ? <Text style={k.note}>No plans have been found from work yet.</Text> : null}
+    </KnowledgeDisclosure>)}
   </View>;
 }
 
-function ProjectList({ items, repositories, selected, canEdit, onSelect, onCreate, onEdit, onArchive }: { items: KnowledgeProject[]; repositories: UnderstandingRepository[]; selected: string; canEdit: boolean; onSelect: (id: string) => void; onCreate: () => void; onEdit: (item: KnowledgeProject) => void; onArchive: (item: KnowledgeProject) => void }) {
+function ProjectList({ items, repositories, canEdit, onSelect, onCreate, onEdit, onArchive }: { items: KnowledgeProject[]; repositories: UnderstandingRepository[]; canEdit: boolean; onSelect: (id: string) => void; onCreate: () => void; onEdit: (item: KnowledgeProject) => void; onArchive: (item: KnowledgeProject) => void }) {
   const active = items.filter(item => !item.archived);
   return <View style={k.stack}>
-    <View style={k.sectionHead}><Text style={k.heading}>Projects · {active.length}</Text><Button compact title="New project" disabled={!canEdit} onPress={onCreate} /></View>
-    {items.map(item => <View key={item.id} style={k.card}>
-      <Text style={k.title}>{item.name}{item.archived ? " · Archived" : ""}</Text>
-      {item.description ? <Text selectable style={k.body}>{item.description}</Text> : <Text style={k.note}>No description recorded.</Text>}
+    <View style={k.sectionHead}><Text style={k.heading}>Owner projects · {active.length}</Text><Button compact title="New project" disabled={!canEdit} onPress={onCreate} /></View>
+    {items.map(item => <KnowledgeDisclosure key={item.id} title={item.name}
+      detail={item.archived ? ["Archived", item.description].filter(Boolean).join(" · ") : item.description || undefined}>
       <Text style={k.meta}>Repositories: {item.repositoryIds.length ? item.repositoryIds.map(id => repositories.find(repo => repo.id === id)?.name ?? id).join(", ") : "none selected"}</Text>
       <Text style={k.meta}>Revision {item.revision} · updated {date(item.updatedAt)}</Text>
-      {!item.archived ? <Button compact secondary title={selected === item.id ? "View features" : "Select project"} onPress={() => onSelect(item.id)} /> : null}
+      {!item.archived ? <Button compact secondary title="View features" onPress={() => onSelect(item.id)} /> : null}
       {!item.archived ? <View style={k.actions}><Button compact secondary title="Edit" disabled={!canEdit} onPress={() => onEdit(item)} /><Button compact destructive title="Archive" disabled={!canEdit} onPress={() => onArchive(item)} /></View> : null}
-    </View>)}
+    </KnowledgeDisclosure>)}
     {!active.length ? <Text style={k.note}>No active projects are recorded.</Text> : null}
   </View>;
 }
@@ -320,19 +292,19 @@ function FeatureList({ items, catalog, work, components, projectId, onClearProje
   return <View style={k.stack}>
     <View style={k.sectionHead}><Text style={k.heading}>Features · {matching.length}</Text><Button compact title="New feature" disabled={!canEdit} onPress={onCreate} /></View>
     {projectId ? <View style={k.actions}><Text style={k.note}>Project filter · {catalog?.projects.find(project => project.id === projectId)?.name ?? projectId}</Text><Button compact secondary title="Clear filter" onPress={onClearProject} /></View> : null}
-    <TextInput accessibilityLabel="Filter features" value={filter} onChangeText={setFilter} placeholder="Filter features by name or description" placeholderTextColor={theme.colors.mutedInk} style={k.input} />
+    {items.length >= 8 || filter ? <SearchField label="Filter features" value={filter} onChange={setFilter} /> : null}
     {statuses.map(status => {
       const group = matching.filter(item => item.status === status);
       if (!group.length) return null;
-      return <View key={status} style={k.group}><Text style={k.label}>{featureStatus(status)} · {group.length}</Text>{group.map(item => <View key={item.id} style={k.card}>
-        <Text style={k.title}>{item.title}</Text><Text selectable style={k.body}>{item.description || "No description recorded."}</Text>
-        <Text style={k.meta}>{catalog?.projects.find(project => project.id === item.projectId)?.name ?? "No project selected"} · updated {date(item.updatedAt)}</Text>
+      return <View key={status} style={k.group}><Text style={k.label}>{featureStatus(status)} · {group.length}</Text>{group.map(item =>
+        <KnowledgeDisclosure key={item.id} title={item.title} detail={item.description || undefined}>
+          <Text style={k.meta}>{catalog?.projects.find(project => project.id === item.projectId)?.name ?? "No project selected"} · updated {date(item.updatedAt)}</Text>
         <Text style={k.meta}>Repositories {item.repositoryIds.length} · related components {item.componentIds.length} · work records {item.workIds.length}</Text>
         {item.componentIds.length ? <View style={k.chips}>{item.componentIds.map(id => <Chip key={id} label={components.find(component => component.id === id)?.name ?? id} onPress={() => onOpenComponent(id)} accessibilityLabel={`Open related component ${components.find(component => component.id === id)?.name ?? id}`} />)}</View> : null}
         {item.workIds.length ? <View style={k.group}><Text style={k.label}>Related work timeline</Text>{item.workIds.map(id => work.find(entry => entry.id === id || entry.sourceId === id)).filter((entry): entry is UnderstandingWork => Boolean(entry)).map(entry => <Pressable key={entry.id} accessibilityRole="button" onPress={() => onOpenWork(entry)} style={k.edge}><Text style={k.title}>{entry.title}</Text><Text style={k.meta}>{entry.kind} · {entry.status} · updated {date(entry.updatedAt)}</Text>{entry.reportedSummary ? <Text numberOfLines={3} style={k.body}>{entry.reportedSummary}</Text> : null}{entry.links.map((link, linkIndex) => <SafeLink key={`${link.kind}/${linkIndex}`} label={`${link.kind === "pr" ? "Pull request" : "Issue"} · ${link.label}`} url={link.url} />)}</Pressable>)}</View> : null}
         {item.sourceUrl ? <SafeLink label="Open feature source" url={item.sourceUrl} /> : null}
         <View style={k.actions}><Button compact secondary title="Edit" disabled={!canEdit} onPress={() => onEdit(item)} /><Button compact destructive title="Archive" disabled={!canEdit} onPress={() => onArchive(item)} /></View>
-      </View>)}</View>;
+      </KnowledgeDisclosure>)}</View>;
     })}
     {!matching.length ? <Text style={k.note}>{items.some(item => !item.archived) ? "No features match this project and filter." : "No features are recorded."}</Text> : null}
   </View>;
@@ -341,73 +313,66 @@ function FeatureList({ items, catalog, work, components, projectId, onClearProje
 function PlanList({ items, canEdit, onCreate, onEdit, onArchive }: { items: KnowledgePlan[]; canEdit: boolean; onCreate: () => void; onEdit: (item: KnowledgePlan) => void; onArchive: (item: KnowledgePlan) => void }) {
   const active = items.filter(item => !item.archived);
   return <View style={k.stack}>
-    <View style={k.sectionHead}><Text style={k.heading}>Plans · {active.length}</Text><Button compact title="New plan" disabled={!canEdit} onPress={onCreate} /></View>
-    {active.map(item => <View key={item.id} style={k.card}>
-      <Text style={k.title}>{item.title}</Text><Text style={k.meta}>{item.status === "accepted" ? "Accepted plan" : item.status === "superseded" ? "Superseded plan" : "Proposed plan"} · component {item.componentId}</Text>
-      <Text selectable style={k.body}>{item.text}</Text><Text style={k.meta}>Repositories {item.repositoryIds.length} · revision {item.revision}</Text>
+    <View style={k.sectionHead}><Text style={k.heading}>Owner plans · {active.length}</Text><Button compact title="New plan" disabled={!canEdit} onPress={onCreate} /></View>
+    {active.map(item => <KnowledgeDisclosure key={item.id} title={item.title}
+      detail={`${item.status === "accepted" ? "Accepted plan" : item.status === "superseded" ? "Superseded plan" : "Proposed plan"} · ${item.componentId}`}>
+      <Clamp text={item.text} style={k.body} /><Text style={k.meta}>Repositories {item.repositoryIds.length} · revision {item.revision}</Text>
       {item.sourceUrl ? <SafeLink label="Open plan source" url={item.sourceUrl} /> : null}
       <View style={k.actions}><Button compact secondary title="Edit / change status" disabled={!canEdit} onPress={() => onEdit(item)} /><Button compact destructive title="Archive" disabled={!canEdit} onPress={() => onArchive(item)} /></View>
-    </View>)}
+    </KnowledgeDisclosure>)}
     {!active.length ? <Text style={k.note}>No component plans are recorded.</Text> : null}
   </View>;
 }
 
-function ComponentArea({ index, detail, selected, onSelect, onDetailLayout, onRefresh, canEdit, onAccessDenied, connection, workspaceId, onEdit }: { index: ComponentsIndex | null; detail: ComponentDetail | null; selected: string; onSelect: (id: string) => void; onDetailLayout: (id: string) => void; onRefresh: () => void; canEdit: boolean; onAccessDenied: () => void; connection: Connection; workspaceId: string; onEdit: (item: KnowledgeComponent) => void }) {
-  const [expandedByComponent, setExpandedByComponent] = useState<Record<string, Record<string, boolean>>>({});
-  const [detailHeights, setDetailHeights] = useState<Record<string, number>>({});
-  const disclosureState: ComponentDisclosureState = {
-    expanded: expandedByComponent[selected] ?? {},
-    toggle: id => setExpandedByComponent(previous => ({ ...previous, [selected]: { ...previous[selected], [id]: !previous[selected]?.[id] } })),
-  };
+function ComponentArea({ index, repositories, detail, onSelect, canEdit, onAccessDenied, connection, workspaceId, onEdit }: { index: ComponentsIndex | null; repositories: UnderstandingRepository[]; detail?: ComponentDetail; onSelect: (id: string) => void; canEdit: boolean; onAccessDenied: () => void; connection: Connection; workspaceId: string; onEdit: (item: KnowledgeComponent) => void }) {
+  const [query, setQuery] = useState("");
   const entries = index?.components ?? [];
-  if (selected) return <View style={k.stack}>
-    <View style={k.actions}><Button secondary title="Back to components" glyph="back" onPress={() => onSelect("")} /></View>
-    {detail ? <View key={`detail:${detail.component.id}`} onLayout={event => {
-      const height = event.nativeEvent.layout.height;
-      setDetailHeights(previous => previous[selected] === height ? previous : { ...previous, [selected]: height });
-      onDetailLayout(detail.component.id);
-    }}><ComponentDetailView detail={detail} components={entries} disclosureState={disclosureState} canEdit={canEdit} onAccessDenied={onAccessDenied} connection={connection} workspaceId={workspaceId} onEdit={() => onEdit(detail.component)} onSelect={onSelect} /></View> : <View key={`loading:${selected}`} style={[k.group, { minHeight: detailHeights[selected] ?? 0 }]}><Text style={k.heading}>{entries.find(item => item.id === selected)?.name || "Component"}</Text><ActivityIndicator color={theme.colors.forest} accessibilityLabel="Loading component details" /></View>}
-  </View>;
+  const repoNames = new Map(repositories.map(repo => [repo.id, repo.name]));
+  const belonging = (ids: string[]) => ids.length === 1 ? repoNames.get(ids[0]!) || "1 repository" : `${ids.length} repositories`;
+  const term = query.trim().toLowerCase();
+  const matches = term ? entries.filter(item => [item.name, componentDescription(item.description), ...item.repositoryIds.map(id => repoNames.get(id) ?? "")].some(text => text.toLowerCase().includes(term))) : entries;
+  if (detail) return <ComponentDetailView key={detail.component.id} detail={detail} repository={belonging(detail.component.repositoryIds)}
+    components={entries} canEdit={canEdit} onAccessDenied={onAccessDenied} connection={connection} workspaceId={workspaceId}
+    onEdit={() => onEdit(detail.component)} onSelect={onSelect} />;
   return <View style={k.stack}>
-    <View style={k.sectionHead}><Text style={k.heading}>System components · {entries.length}</Text><Button compact secondary title="Reload" glyph="refresh" onPress={onRefresh} /></View>
-    {entries.map(item => <Pressable key={item.id} accessibilityRole="button" accessibilityLabel={`Open ${item.name || "component"}`} onPress={() => onSelect(item.id)} style={({ pressed }) => [k.componentRow, pressed && k.selected]}>
-      <View style={{ flex: 1, gap: 4 }}><Text style={k.title}>{item.name || "Component"}{item.pinned ? " · Pinned" : ""}{item.retired ? " · Retired" : ""}</Text>{componentDescription(item.description) ? <Text numberOfLines={2} style={k.meta}>{componentDescription(item.description)}</Text> : null}<Text style={k.meta}>{item.repositoryIds.length} {item.repositoryIds.length === 1 ? "repository" : "repositories"}</Text></View>
+    {!index ? <Text style={k.note}>Loading components…</Text> : null}
+    {entries.length >= 8 || query ? <SearchField label="Find a component" value={query} onChange={setQuery} /> : null}
+    {entries.length && !matches.length ? <Text style={k.note}>No matching components.</Text> : null}
+    {matches.map(item => <Pressable key={item.id} accessibilityRole="button" accessibilityLabel={`Open ${item.name || "component"}`} onPress={() => onSelect(item.id)} style={({ pressed }) => [k.componentRow, pressed && k.selected]}>
+      <View style={{ flex: 1, gap: 4 }}><Text style={k.title}>{item.name || "Component"}{item.pinned ? " · Pinned" : ""}{item.retired ? " · Retired" : ""}</Text>{componentDescription(item.description) ? <Text numberOfLines={2} style={k.meta}>{componentDescription(item.description)}</Text> : null}{repositories.length > 1 ? <Text style={k.meta}>{belonging(item.repositoryIds)}</Text> : null}</View>
       <Glyph name="forward" size={13} color={theme.colors.mutedInk} />
     </Pressable>)}
-    {!entries.length ? <Text style={k.note}>No components are mapped yet. Use Refresh now in Maintenance to request a new observation.</Text> : null}
+    {index && !entries.length ? <Text style={k.note}>No components yet. The owner can refresh sources in Maintenance.</Text> : null}
     {index?.coverage.length ? <KnowledgeDisclosure title="Source coverage"><Coverage lines={index.coverage} /></KnowledgeDisclosure> : null}
   </View>;
 }
 
-function ComponentDetailView({ detail, components, disclosureState, canEdit, onAccessDenied, connection, workspaceId, onEdit, onSelect }: { detail: ComponentDetail; components: ComponentsIndex["components"]; disclosureState: ComponentDisclosureState; canEdit: boolean; onAccessDenied: () => void; connection: Connection; workspaceId: string; onEdit: () => void; onSelect: (id: string) => void }) {
+function ComponentDetailView({ detail, repository, components, canEdit, onAccessDenied, connection, workspaceId, onEdit, onSelect }: { detail: ComponentDetail; repository: string; components: ComponentsIndex["components"]; canEdit: boolean; onAccessDenied: () => void; connection: Connection; workspaceId: string; onEdit: () => void; onSelect: (id: string) => void }) {
   const { component, relationships } = detail;
   const nameOf = (id: string) => (id === component.id ? component.name : components.find(item => item.id === id)?.name) || "Unavailable component";
   const latestObservation = component.current.sources.map(source => source.observedAt).sort().at(-1);
   const coverage = [...new Set([...component.coverage, ...detail.coverage])];
+  const showPlans = component.planned.length > 0 || component.difference.state === "review-needed" || component.difference.claims.length > 0;
   return <View style={k.componentDetail}>
     <View style={k.group}>
-      <Text style={k.componentTitle}>{component.name || "Component"}</Text>
-      {componentDescription(component.description) ? <Text selectable style={k.body}>{component.description}</Text> : null}
-      <Text style={k.meta}>{component.repositoryIds.length} {component.repositoryIds.length === 1 ? "repository" : "repositories"}{component.pinned ? " · Pinned" : ""}{component.retired ? " · Retired" : ""}</Text>
+      <Text style={k.componentTitle} accessibilityRole="header">{component.name || "Component"}</Text>
+      {componentDescription(component.description) && component.description !== component.current.summary ? <Clamp text={component.description} style={k.body} lines={3} /> : null}
+      <Text style={k.meta}>{repository}{component.pinned ? " · Pinned" : ""}{component.retired ? " · Retired" : ""}</Text>
     </View>
     <View style={k.group}>
       <Text style={k.sectionTitle}>Current · {component.current.state}</Text>
-      <Text selectable style={k.body}>{component.current.summary || "Current source summary is unavailable."}</Text>
-      <Text style={k.meta}>Latest source observation {date(latestObservation ?? "")} · generated {date(component.current.generatedAt ?? "")}</Text>
+      <Clamp text={component.current.summary || "Current source summary is unavailable."} lines={5} style={k.body} />
+      <Text style={k.meta}>Observed {date(latestObservation ?? "")}</Text>
     </View>
-    <View style={k.group}>
-      <Text style={k.sectionTitle}>Planned</Text>
+    {showPlans ? <KnowledgeDisclosure title={`Plans (${component.planned.length}) · ${component.difference.state}`}>
       {component.planned.length ? component.planned.map(plan => <View key={plan.id} style={k.plan}><Text style={k.title}>{plan.title} · {plan.status === "accepted" ? "Accepted" : plan.status === "superseded" ? "Superseded" : "Proposed"}</Text><Text selectable style={k.body}>{plan.text}</Text><Text style={k.meta}>Updated {date(plan.updatedAt)}</Text></View>) : <Text style={k.note}>No recorded plans are linked to this component.</Text>}
-    </View>
-    <BehaviorPanel key={`${component.id}:${(detail.behaviors ?? []).map(item => `${item.id}:${item.revision}`).join("|")}`} connection={connection} workspaceId={workspaceId} componentId={component.id} currentSourceSnapshotId={component.current.snapshotId} currentSourceState={component.current.state} behaviors={detail.behaviors} canRun={canEdit} onAccessDenied={onAccessDenied} />
-    <View style={k.group}>
-      <Text style={k.sectionTitle}>Planned vs current · {component.difference.state}</Text>
+      <Text style={k.sectionTitle}>Planned vs current</Text>
       <Text selectable style={k.body}>{component.difference.summary}</Text>
       <Text style={k.meta}>Compared {component.difference.planRevisions.length} {component.difference.planRevisions.length === 1 ? "plan" : "plans"} · generated {date(component.difference.generatedAt ?? "")}</Text>
-    </View>
-    <View style={k.group}>
+    </KnowledgeDisclosure> : null}
+    <BehaviorPanel key={`${component.id}:${(detail.behaviors ?? []).map(item => `${item.id}:${item.revision}`).join("|")}`} connection={connection} workspaceId={workspaceId} componentId={component.id} currentSourceSnapshotId={component.current.snapshotId} currentSourceState={component.current.state} behaviors={detail.behaviors} canRun={canEdit} onAccessDenied={onAccessDenied} />
+    {relationships.length ? <View style={k.group}>
       <Text style={k.sectionTitle}>Relationships · {relationships.length}</Text>
-      {!relationships.length ? <Text style={k.note}>No relationships are recorded.</Text> : null}
       {relationships.map(edge => {
         const neighbor = edge.from === component.id ? edge.to : edge.from;
         const fromName = nameOf(edge.from);
@@ -415,28 +380,31 @@ function ComponentDetailView({ detail, components, disclosureState, canEdit, onA
         const summary = edge.summary.startsWith("Static import map reports a file-level dependency from ") ? "" : edge.summary.split(edge.from).join(fromName).split(edge.to).join(toName);
         return <View key={edge.id} style={k.edge}>
           <Pressable accessibilityRole="button" accessibilityLabel={`${fromName} ${edge.kind} ${toName}. Open ${nameOf(neighbor)}.`} onPress={() => onSelect(neighbor)} style={k.relationshipLink}>
-            <View style={k.graphEdge}>
-              <View style={k.graphNode}><Text numberOfLines={2} style={k.graphNodeText}>{fromName}</Text></View>
-              <View style={k.graphLink}><View style={k.graphLine} /><Text style={k.graphKind}>{edge.kind}</Text><View style={k.graphArrow}><Glyph name="forward" size={12} color={theme.colors.forest} /></View></View>
-              <View style={k.graphNode}><Text numberOfLines={2} style={k.graphNodeText}>{toName}</Text></View>
+            <View style={k.relationshipRow}>
+              <Text style={[k.body, { flex: 1 }]}><Text style={k.title}>{fromName}</Text> {edge.kind} <Text style={k.title}>{toName}</Text></Text>
+              <Glyph name="forward" size={14} color={theme.colors.forest} />
             </View>
             {summary ? <Text style={k.body}>{summary}</Text> : null}
-            <Text style={k.meta}>{edge.basis} evidence · open {nameOf(neighbor)}</Text>
+            <Text style={k.meta}>{edge.basis} evidence</Text>
           </Pressable>
-          <KnowledgeDisclosure state={disclosureState} disclosureId={`relationship:${edge.id}`} title="Relationship evidence"><Text selectable style={k.note}>{edge.summary}</Text>{edge.evidence.map((item, i) => <EvidenceItem key={i} evidence={item} />)}</KnowledgeDisclosure>
+          <KnowledgeDisclosure title="Relationship evidence"><Text selectable style={k.note}>{edge.summary}</Text>{edge.evidence.map((item, i) => <EvidenceItem key={i} evidence={item} />)}</KnowledgeDisclosure>
         </View>;
       })}
-    </View>
-    <View style={k.actions}><Button secondary title="Edit component" disabled={!canEdit} onPress={onEdit} /></View>
-    {component.current.claims.length || component.current.brief ? <KnowledgeDisclosure state={disclosureState} title="Current evidence and brief">
+    </View> : null}
+    {component.current.claims.length || component.current.brief ? <KnowledgeDisclosure title="Current evidence and brief">
       {component.current.claims.map((claim, i) => <EvidenceClaim key={`current-${i}`} title={`Current · ${claim.basis}`} text={claim.text} evidence={claim.evidence} />)}
       {component.current.brief ? <View style={k.group}>{component.current.brief.summary !== component.current.summary ? <Text selectable style={k.body}>{component.current.brief.summary}</Text> : null}{component.current.brief.changes.map((claim, i) => <EvidenceClaim key={`change-${i}`} title="Reported change" text={claim.text} evidence={claim.citations.map(c => ({ repositoryId: "", source: c.source, line: c.line, text: undefined }))} />)}{component.current.brief.unknowns.map((line, i) => <Text key={i} style={k.note}>Gap · {line}</Text>)}</View> : null}
     </KnowledgeDisclosure> : null}
-    {component.difference.claims.length ? <KnowledgeDisclosure state={disclosureState} title="Comparison evidence">{component.difference.claims.map((claim, i) => <EvidenceClaim key={`difference-${i}`} title={`Planned vs current · ${claim.basis}`} text={claim.text} evidence={claim.evidence} />)}</KnowledgeDisclosure> : null}
-    <KnowledgeDisclosure state={disclosureState} disclosureId="files" title={`Observed files · ${component.files.length}`}>
-      {component.files.length ? component.files.map((file, i) => <Text selectable key={i} style={k.evidence}>{file.repositoryId} / {file.path} · {file.lines} lines · fingerprint {file.hash}</Text>) : <Text style={k.note}>No file inventory was recorded.</Text>}
-    </KnowledgeDisclosure>
-    <KnowledgeDisclosure state={disclosureState} title="Source details">
+    {component.difference.claims.length ? <KnowledgeDisclosure title="Comparison evidence">{component.difference.claims.map((claim, i) => <EvidenceClaim key={`difference-${i}`} title={`Planned vs current · ${claim.basis}`} text={claim.text} evidence={claim.evidence} />)}</KnowledgeDisclosure> : null}
+    {component.files.length ? <KnowledgeDisclosure title={`Observed files · ${component.files.length}`}>
+      {component.files.map((file, i) => <Text selectable key={i} style={k.evidence}>{file.repositoryId} / {file.path} · {file.lines} lines · fingerprint {file.hash}</Text>)}
+    </KnowledgeDisclosure> : null}
+    <KnowledgeDisclosure title="Source details">
+      <Text style={k.meta}>Generated {date(component.current.generatedAt ?? "")}</Text>
+      {!showPlans ? <Text style={k.note}>No linked plans. {component.difference.summary}</Text> : null}
+      {!relationships.length ? <Text style={k.note}>No relationships are recorded.</Text> : null}
+      {!component.files.length ? <Text style={k.note}>No file inventory was recorded.</Text> : null}
+      {!detail.behaviors?.length ? <Text style={k.note}>No behavior checks linked.</Text> : null}
       <Text selectable style={k.evidence}>Component ID · {component.id}</Text>
       <Text selectable style={k.evidence}>Current record · {component.current.snapshotId || "not recorded"}</Text>
       {component.current.sources.map((source, i) => <Text selectable key={i} style={k.evidence}>{source.repositoryId} · revision {source.head || "unavailable"} · fingerprint {source.fingerprint} · observed {date(source.observedAt)}</Text>)}
@@ -444,19 +412,26 @@ function ComponentDetailView({ detail, components, disclosureState, canEdit, onA
       <Text selectable style={k.evidence}>Compared record · {component.difference.snapshotId || "not recorded"}</Text>
       <Text selectable style={k.evidence}>Compared plan revisions · {component.difference.planRevisions.map(plan => `${plan.id} r${plan.revision}`).join(", ") || "none"}</Text>
     </KnowledgeDisclosure>
-    {component.history.length ? <KnowledgeDisclosure state={disclosureState} disclosureId="history" title={`History · ${component.history.length}`}>{component.history.map((item, i) => <View key={i} style={k.group}><Text style={k.meta}>{date(item.at)}</Text><Text selectable style={k.body}>{item.summary}</Text><Text selectable style={k.evidence}>Record · {item.snapshotId}</Text></View>)}</KnowledgeDisclosure> : null}
-    {coverage.length ? <KnowledgeDisclosure state={disclosureState} title="Source coverage"><Coverage lines={coverage} /></KnowledgeDisclosure> : null}
+    {component.history.length ? <KnowledgeDisclosure title={`History · ${component.history.length}`}>{component.history.map((item, i) => <View key={i} style={k.group}><Text style={k.meta}>{date(item.at)}</Text><Text selectable style={k.body}>{item.summary}</Text><Text selectable style={k.evidence}>Record · {item.snapshotId}</Text></View>)}</KnowledgeDisclosure> : null}
+    {coverage.length ? <KnowledgeDisclosure title="Source coverage"><Coverage lines={coverage} /></KnowledgeDisclosure> : null}
+    {canEdit ? <View style={k.actions}><Button compact secondary title="Edit component" glyph="edit" onPress={onEdit} /></View> : null}
   </View>;
 }
 
-function KnowledgeDisclosure({ title, children, state, disclosureId = title }: { title: string; children: ReactNode; state?: ComponentDisclosureState; disclosureId?: string }) {
-  const [localExpanded, setLocalExpanded] = useState(false);
-  const expanded = state ? state.expanded[disclosureId] === true : localExpanded;
+function KnowledgeDisclosure({ title, detail, children }: { title: string; detail?: string; children: ReactNode }) {
+  const [expanded, setExpanded] = useState(false);
   return <View style={k.disclosure}>
-    <Pressable accessibilityRole="button" accessibilityLabel={title} accessibilityState={{ expanded }} onPress={() => state ? state.toggle(disclosureId) : setLocalExpanded(value => !value)} style={k.disclosureToggle}>
-      <Text style={k.disclosureTitle}>{title}</Text><Glyph name={expanded ? "down" : "forward"} size={14} color={theme.colors.mutedInk} />
+    <Pressable accessibilityRole="button" accessibilityLabel={detail ? `${title}, ${detail.slice(0, 130)}` : title} accessibilityState={{ expanded }} onPress={() => setExpanded(value => !value)} style={({ pressed }) => [k.disclosureToggle, pressed && k.selected]}>
+      <View style={k.disclosureText}>
+        <Text style={k.disclosureTitle}>{title}</Text>
+        {detail && (!expanded || detail.length < 120) ? <Text style={k.meta} numberOfLines={expanded ? undefined : 2}>{detail}</Text> : null}
+      </View>
+      <Glyph name={expanded ? "down" : "forward"} size={14} color={theme.colors.mutedInk} />
     </Pressable>
-    {expanded ? <View style={k.group}>{children}</View> : null}
+    {expanded ? <View style={k.group}>
+      {detail && detail.length >= 120 ? <Clamp text={detail} style={k.body} /> : null}
+      {children}
+    </View> : null}
   </View>;
 }
 
@@ -466,7 +441,7 @@ function componentDescription(description: string) {
 
 function DeliveryArea({ delivery }: { delivery: KnowledgeDelivery[] }) {
   return <View style={k.stack}>
-    <Text style={k.intro}>How a change reaches users, as observed on GitHub. A merged pull request is not a deployment; environment status is what GitHub reported.</Text>
+    <Text style={k.intro}>GitHub reports pull requests and deployments separately.</Text>
     {!delivery.length ? <Text style={k.note}>Delivery data is unavailable for this host or workspace.</Text> : null}
     {delivery.map((item, i) => <View key={`${item.repositoryId}/${i}`} style={k.card}>
       <Text style={k.title}>{item.repositoryId}</Text>
@@ -527,22 +502,67 @@ function MaintenanceArea({ knowledge, maintenance, catalog, canEdit, owner, busy
   </View>;
 }
 
-function CatalogEditor({ collection, id, initial, catalog, repositories, components, work, onCancel, onSave, busy, locked }: { collection: string; id?: string; initial?: unknown; catalog: KnowledgeCatalog | null; repositories: UnderstandingRepository[]; components: ComponentsIndex["components"]; work: UnderstandingWork[]; onCancel: () => void; onSave: (value: unknown) => void; busy: boolean; locked: boolean }) {
+function editorFields(collection: string, initial?: unknown): Fields {
   const item = initial as Record<string, unknown> | undefined;
-  const repositoryChoices = repositories.map(repo => ({ id: repo.id, label: repo.name }));
-  const componentChoices = components.filter(component => !component.retired).map(component => ({ id: component.id, label: component.name }));
-  const projectChoices = catalog?.projects.filter(project => !project.archived).map(project => ({ id: project.id, label: project.name })) ?? [];
-  const workChoices = work.map(entry => ({ id: entry.id, label: `${entry.title} · ${entry.kind} · ${entry.status}` }));
-  const [values, setValues] = useState<Record<string, string>>(() => ({
+  return {
     name: String(item?.name ?? ""), description: String(item?.description ?? ""), repositoryIds: list(item?.repositoryIds),
     projectId: String(item?.projectId ?? ""), title: String(item?.title ?? ""), workIds: list(item?.workIds), componentIds: list(item?.componentIds), status: String(item?.status ?? (collection === "features" ? "planned" : "proposed")), sourceUrl: String(item?.sourceUrl ?? ""),
     componentId: String(item?.componentId ?? ""), text: String(item?.text ?? ""), workId: String(item?.workId ?? ""),
     redirectTo: String(item?.redirectTo ?? ""), pinned: String(item?.pinned ?? false), enabled: String(item?.enabled ?? false), synthesis: String(item?.synthesis ?? false), delivery: String(item?.delivery ?? false), intervalMinutes: String(item?.intervalMinutes ?? 60), dailyJobLimit: String(item?.dailyJobLimit ?? 20),
-  }));
+  };
+}
+
+type FieldOption = { id: string; label: string };
+
+function CatalogChoice({ label, options, value, multiple, disabled, onChange }: {
+  label: string; options: FieldOption[]; value: string; multiple: boolean; disabled: boolean; onChange: (value: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const selected = multiple ? split(value) : [value];
+  const names = selected.map(id => options.find(option => option.id === id)?.label ?? id).filter(Boolean);
+  const matches = options.filter(option => option.label.toLowerCase().includes(query.trim().toLowerCase()));
+  const close = () => { setOpen(false); setQuery(""); };
+  const choose = (id: string) => {
+    if (disabled) return;
+    if (multiple) onChange((selected.includes(id) ? selected.filter(old => old !== id) : [...selected, id]).join(", "));
+    else { onChange(id); close(); }
+  };
+  const summary = names.length ? names.join(", ") : options.length ? "None selected" : "None available";
+  return <>
+    <Pressable accessibilityRole="button" accessibilityLabel={`${label}, ${summary}`} disabled={disabled || !options.length}
+      accessibilityState={{ expanded: open, disabled: disabled || !options.length }} onPress={() => setOpen(true)}
+      style={({ pressed }) => [k.disclosureToggle, pressed && k.selected]}>
+      <View style={k.disclosureText}>
+        <Text style={k.meta}>{label}</Text>
+        <Text style={k.title} numberOfLines={2}>{summary}</Text>
+      </View>
+      {options.length && !disabled ? <Glyph name="down" size={14} color={theme.colors.forest} /> : null}
+    </Pressable>
+    {open ? <Sheet visible onClose={close} title={label}>
+      <ScrollView keyboardShouldPersistTaps="handled">
+        {options.length >= 8 || query ? <SearchField label={`Find in ${label}`} value={query} onChange={setQuery} /> : null}
+        {matches.map(item => <SheetRow key={item.id} label={item.label} selected={selected.includes(item.id)} disabled={disabled}
+          onPress={() => choose(item.id)} />)}
+        {!matches.length ? <Text style={k.note}>No matches.</Text> : null}
+      </ScrollView>
+      {multiple ? <Button secondary title="Done" onPress={close} /> : null}
+    </Sheet> : null}
+  </>;
+}
+
+function CatalogEditor({ collection, id, values, setValues, catalog, repositories, components, work, onCancel, onSave, busy, locked, offline }: { collection: string; id?: string; values: Fields; setValues: (update: (prev: Fields) => Fields) => void; catalog: KnowledgeCatalog | null; repositories: UnderstandingRepository[]; components: ComponentsIndex["components"]; work: UnderstandingWork[]; onCancel: () => void; onSave: (value: unknown) => void; busy: boolean; locked: boolean; offline: boolean }) {
+  const repositoryChoices = repositories.map(repo => ({ id: repo.id, label: repo.name }));
+  const componentChoices = components.filter(component => !component.retired).map(component => ({ id: component.id, label: component.name }));
+  const projectChoices = catalog?.projects.filter(project => !project.archived).map(project => ({ id: project.id, label: project.name })) ?? [];
+  const workChoices = work.map(entry => ({ id: entry.id, label: `${entry.title} · ${entry.kind} · ${entry.status}` }));
+
   const field = (key: string, label: string, multiline = false, hint?: string) => <View key={key} style={k.inputGroup}><Text style={k.label}>{label}</Text><TextInput accessibilityLabel={label} value={values[key] ?? ""} onChangeText={text => setValues(old => ({ ...old, [key]: text }))} editable={!busy && !locked} multiline={multiline} autoCapitalize="sentences" placeholder={hint} placeholderTextColor={theme.colors.mutedInk} style={[k.input, multiline && k.multiline, (busy || locked) && k.inputLocked]} /></View>;
   const toggle = (key: string, label: string) => <Pressable key={key} disabled={busy || locked} accessibilityRole="checkbox" accessibilityState={{ checked: values[key] === "true", disabled: busy || locked }} onPress={() => setValues(old => ({ ...old, [key]: old[key] === "true" ? "false" : "true" }))} style={k.toggle}><View style={[k.toggleCheck, values[key] === "true" && k.toggleSelected]}>{values[key] === "true" ? <Glyph name="check" size={16} color={theme.colors.white} /> : null}</View><Text style={k.body}>{label}</Text></Pressable>;
-  const choose = (key: string, label: string, options: { id: string; label: string }[]) => <View key={key} style={k.inputGroup}><Text style={k.label}>{label}</Text><View style={k.chips}>{options.map(option => <Chip key={option.id} label={option.label} selected={(values[key] ?? "").split(",").map(x => x.trim()).includes(option.id)} onPress={busy || locked ? undefined : () => setValues(old => { const selected = (old[key] ?? "").split(",").map(x => x.trim()).filter(Boolean); const next = selected.includes(option.id) ? selected.filter(x => x !== option.id) : [...selected, option.id]; return { ...old, [key]: next.join(", ") }; })} accessibilityLabel={`${label}: ${option.label}`} />)}</View><Text style={k.meta}>Selected: {(values[key] ?? "").split(",").map(id => options.find(option => option.id === id)?.label ?? id).filter(Boolean).join(", ") || "none"}</Text></View>;
-  const chooseOne = (key: string, label: string, options: { id: string; label: string }[]) => <View key={key} style={k.inputGroup}><Text style={k.label}>{label}</Text><View style={k.chips}>{options.map(option => <Chip key={option.id} label={option.label} selected={values[key] === option.id} onPress={busy || locked ? undefined : () => setValues(old => ({ ...old, [key]: old[key] === option.id ? "" : option.id }))} accessibilityLabel={`${label}: ${option.label}`} />)}</View><Text style={k.meta}>Selected: {options.find(option => option.id === values[key])?.label ?? "none"}</Text></View>;
+  const choose = (key: string, label: string, options: FieldOption[], multiple = true) =>
+    <CatalogChoice key={key} label={label} options={options} value={values[key] ?? ""} multiple={multiple}
+      disabled={busy || locked} onChange={value => setValues(old => ({ ...old, [key]: value }))} />;
+  const chooseOne = (key: string, label: string, options: FieldOption[]) => choose(key, label, options, false);
   const submit = () => {
     if (collection === "policy") return onSave({ enabled: values.enabled === "true", synthesis: values.synthesis === "true", delivery: values.delivery === "true", intervalMinutes: Number(values.intervalMinutes), dailyJobLimit: Number(values.dailyJobLimit) } satisfies KnowledgePolicy);
     if (collection === "projects") return onSave({ name: values.name.trim(), description: values.description.trim(), repositoryIds: split(values.repositoryIds) } satisfies KnowledgeProjectInput);
@@ -555,12 +575,12 @@ function CatalogEditor({ collection, id, initial, catalog, repositories, compone
     {collection === "policy" ? <>
       {toggle("enabled", "Automatic updates")}{toggle("synthesis", "Write explanations with the summary writer")}{toggle("delivery", "Read pull requests and deployments")}
       {field("intervalMinutes", "Refresh interval in minutes")}{field("dailyJobLimit", "Daily job limit")}
-    </> : collection === "projects" ? <>{field("name", "Project name")}{field("description", "Description", true)}{choose("repositoryIds", "Repositories · choose from this workspace", repositoryChoices)}</>
+    </> : collection === "projects" ? <>{field("name", "Project name")}{field("description", "Description", true)}{choose("repositoryIds", "Repositories", repositoryChoices)}</>
       : collection === "features" ? <>{field("title", "Feature name")}{field("description", "Description", true)}{chooseOne("projectId", "Project", [{ id: "", label: "No project" }, ...projectChoices])}{chooseOne("status", "Owner assessment", ["planned", "active", "blocked", "completed", "cancelled", "failed"].map(value => ({ id: value, label: featureStatus(value as KnowledgeFeature["status"]) })))}{choose("repositoryIds", "Repositories", repositoryChoices)}{choose("workIds", "Related work records", workChoices)}{choose("componentIds", "Related components", componentChoices)}{field("sourceUrl", "Feature source URL")}</>
         : collection === "plans" ? <>{field("title", "Plan title")}{field("text", "Plan description", true)}{chooseOne("componentId", "Component", componentChoices)}{chooseOne("status", "Plan status", ["proposed", "accepted", "superseded"].map(value => ({ id: value, label: value === "accepted" ? "Accepted" : value === "superseded" ? "Superseded" : "Proposed" })))}{choose("repositoryIds", "Repositories", repositoryChoices)}{chooseOne("workId", "Related work record (optional)", [{ id: "", label: "None" }, ...workChoices])}{field("sourceUrl", "Plan source URL (optional)")}</>
           : <>{field("name", "Component name")}{field("description", "Description", true)}{choose("repositoryIds", "Repositories", repositoryChoices)}{toggle("pinned", "Pin component in the index")}{chooseOne("redirectTo", "Redirect after rename (optional)", [{ id: "", label: "None" }, ...componentChoices.filter(component => component.id !== id)])}</>}
     {locked ? <Text style={k.note}>This form is the exact draft awaiting retry or conflict resolution. Resolve the pending request above before editing it.</Text> : null}
-    <View style={k.actions}><Button title={busy ? "Saving…" : "Save"} disabled={busy || locked} onPress={submit} /><Button secondary title="Cancel" disabled={busy || locked} onPress={onCancel} /></View>
+    <View style={k.actions}><Button title={busy ? "Saving…" : "Save"} disabled={busy || locked || offline} onPress={submit} /><Button secondary title="Cancel" disabled={busy || locked} onPress={onCancel} /></View>
   </View>;
 }
 
@@ -583,11 +603,12 @@ function date(value: string | null) { if (!value) return "not recorded"; const p
 function featureStatus(status: KnowledgeFeature["status"]) { return status.charAt(0).toUpperCase() + status.slice(1); }
 
 const k = StyleSheet.create({
-  componentDetail: { gap: 18 }, componentTitle: { fontSize: 22, fontWeight: "600", color: theme.colors.ink }, relationshipLink: { gap: 8, minHeight: 48, justifyContent: "center" }, disclosure: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule }, disclosureToggle: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 12 }, disclosureTitle: { flex: 1, fontSize: 13, fontWeight: "600", color: theme.colors.ink },
-  wrap: { gap: 12, marginTop: 20, paddingTop: 16, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, areaTabs: { alignItems: "center", gap: 7, paddingRight: 4 }, areaTab: { minHeight: 48, justifyContent: "center", paddingHorizontal: 13, borderRadius: theme.radius.capsule, backgroundColor: theme.colors.secondarySurface }, areaSelected: { backgroundColor: theme.colors.forest }, areaText: { fontSize: 13, fontWeight: "600", color: theme.colors.mutedInk }, areaTextSelected: { color: theme.colors.white }, stack: { gap: 12 }, group: { gap: 8, paddingTop: 8 },
-  intro: { fontSize: 12, lineHeight: 18, color: theme.colors.secondaryInk }, heading: { fontSize: 17, fontWeight: "700", color: theme.colors.ink }, sectionTitle: { fontSize: 16, fontWeight: "700", color: theme.colors.ink, marginTop: 5 }, label: { fontSize: 13, lineHeight: 18, fontWeight: "700", color: theme.colors.secondaryInk },
+  disclosureText: { flex: 1, gap: 3 },
+  componentDetail: { gap: 18 }, componentTitle: { fontSize: 22, fontWeight: "600", color: theme.colors.ink }, relationshipLink: { gap: 8, minHeight: 48, justifyContent: "center" }, disclosure: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule }, disclosureToggle: { minHeight: 48, paddingVertical: 8, flexDirection: "row", alignItems: "center", gap: 12 }, disclosureTitle: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
+  wrap: { gap: 12 }, stack: { gap: 12 }, group: { gap: 8, paddingTop: 8 },
+  intro: { fontSize: 13, lineHeight: 18, color: theme.colors.secondaryInk }, heading: { fontSize: 17, fontWeight: "700", color: theme.colors.ink }, sectionTitle: { fontSize: 16, fontWeight: "700", color: theme.colors.ink, marginTop: 5 }, label: { fontSize: 13, lineHeight: 18, fontWeight: "700", color: theme.colors.secondaryInk },
   sectionHead: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }, card: { gap: 7, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, title: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink }, body: { flexShrink: 1, fontSize: 15, lineHeight: 22, color: theme.colors.ink }, note: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk }, meta: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk }, evidence: { fontSize: 12, lineHeight: 18, color: theme.colors.secondaryInk }, linkTarget: { minHeight: 48, justifyContent: "center" }, link: { fontSize: 13, fontWeight: "600", color: theme.colors.forest, textDecorationLine: "underline" },
   actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginTop: 4 }, componentRow: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 11, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, selected: { borderColor: theme.colors.forest, backgroundColor: theme.colors.secondarySurface }, detail: { gap: 8, padding: 12, borderRadius: theme.radius.card, backgroundColor: theme.colors.secondarySurface }, plan: { gap: 5, paddingTop: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, edge: { gap: 4, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, evidenceClaim: { gap: 3, paddingVertical: 5 },
-  graphEdge: { flexDirection: "row", alignItems: "center", gap: 4 }, graphNode: { flex: 1, minHeight: 38, justifyContent: "center", paddingHorizontal: 7, paddingVertical: 5, borderRadius: theme.radius.card, borderWidth: 1, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.secondarySurface }, graphNodeText: { fontSize: 10, lineHeight: 14, fontWeight: "600", color: theme.colors.ink, textAlign: "center" }, graphLink: { minWidth: 50, alignItems: "center", justifyContent: "center" }, graphLine: { position: "absolute", left: 0, right: 0, height: 1, backgroundColor: theme.colors.fieldRule }, graphKind: { paddingHorizontal: 3, backgroundColor: theme.colors.white, fontSize: 8, color: theme.colors.secondaryInk }, graphArrow: { position: "absolute", right: -2 },
-  error: { borderRadius: theme.radius.card, padding: 10, backgroundColor: theme.colors.warningSurface }, errorText: { color: theme.colors.warningInk, fontSize: 12, lineHeight: 18 }, pending: { gap: 7, padding: 10, borderRadius: theme.radius.card, backgroundColor: theme.colors.warningSurface }, editor: { gap: 10, padding: 12, borderRadius: theme.radius.card, backgroundColor: theme.colors.secondarySurface }, inputGroup: { gap: 5 }, input: { minHeight: 48, paddingHorizontal: 10, paddingVertical: 8, borderRadius: theme.radius.card, color: theme.colors.ink, backgroundColor: theme.colors.white, borderWidth: 1, borderColor: theme.colors.fieldRule, fontSize: 15 }, inputLocked: { opacity: 0.8 }, multiline: { minHeight: 82, textAlignVertical: "top" }, chips: { flexDirection: "row", flexWrap: "wrap", gap: 6 }, toggle: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 8 }, toggleCheck: { width: 24, height: 24, alignItems: "center", justifyContent: "center", borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: 5 }, toggleSelected: { backgroundColor: theme.colors.forest, borderColor: theme.colors.forest },
+  relationshipRow: { flexDirection: "row", alignItems: "center", gap: 12 },
+  error: { borderRadius: theme.radius.card, padding: 10, backgroundColor: theme.colors.warningSurface }, errorText: { color: theme.colors.warningInk, fontSize: 13, lineHeight: 18 }, pending: { gap: 7, padding: 10, borderRadius: theme.radius.card, backgroundColor: theme.colors.warningSurface }, editor: { gap: 10, padding: 12, borderRadius: theme.radius.card, backgroundColor: theme.colors.secondarySurface }, inputGroup: { gap: 5 }, input: { minHeight: 48, paddingHorizontal: 10, paddingVertical: 8, borderRadius: theme.radius.card, color: theme.colors.ink, backgroundColor: theme.colors.white, borderWidth: 1, borderColor: theme.colors.fieldRule, fontSize: 15 }, inputLocked: { opacity: 0.8 }, multiline: { minHeight: 82, textAlignVertical: "top" }, chips: { flexDirection: "row", flexWrap: "wrap", gap: 6 }, toggle: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 8 }, toggleCheck: { width: 24, height: 24, alignItems: "center", justifyContent: "center", borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: 5 }, toggleSelected: { backgroundColor: theme.colors.forest, borderColor: theme.colors.forest },
 });

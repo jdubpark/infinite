@@ -21,6 +21,7 @@ export type FeedSheetAction = {
   detail?: string;
   destructive?: boolean;
   disabled?: boolean;
+  selected?: boolean;
   icon?: ReactNode;
   onPress: () => void;
 };
@@ -299,17 +300,23 @@ export function ActionSheetModal({
   visible,
   title,
   actions,
+  selectedIcon,
+  footerAction,
   onClose,
+  onDismiss,
 }: {
   visible: boolean;
   title?: string;
   actions: FeedSheetAction[];
+  selectedIcon?: ReactNode;
+  footerAction?: Pick<FeedSheetAction, "label" | "icon" | "onPress">;
   onClose: () => void;
+  onDismiss?: () => void;
 }) {
   const feedTheme = useFeedTheme();
   const s = styles(feedTheme);
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose} onDismiss={onDismiss}>
       <View style={s.sheetBackdrop}>
         <Pressable style={s.sheetDismiss} accessible={false} onPress={onClose} />
         <ScrollView style={s.sheetCard} contentContainerStyle={s.sheetContent} bounces={false}>
@@ -322,7 +329,6 @@ export function ActionSheetModal({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Close menu"
-                hitSlop={10}
                 onPress={onClose}
                 style={s.sheetCloseButton}
               >
@@ -335,6 +341,7 @@ export function ActionSheetModal({
               key={action.key}
               accessibilityRole="button"
               accessibilityLabel={action.label}
+              accessibilityState={{ selected: action.selected, disabled: action.disabled }}
               disabled={action.disabled}
               onPress={() => {
                 onClose();
@@ -351,15 +358,17 @@ export function ActionSheetModal({
                 <Text style={[s.sheetLabel, action.destructive && s.destructive]}>{action.label}</Text>
                 {action.detail ? <Text style={s.sheetDetail}>{action.detail}</Text> : null}
               </View>
+              {action.selected ? selectedIcon : null}
             </Pressable>
           ))}
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel="Cancel"
-            onPress={onClose}
-            style={({ pressed }) => [s.cancelButton, pressed && s.sheetRowPressed]}
+            accessibilityLabel={footerAction?.label ?? "Cancel"}
+            onPress={() => { footerAction?.onPress(); onClose(); }}
+            style={({ pressed }) => [footerAction ? s.settingsRow : s.cancelButton, pressed && s.sheetRowPressed]}
           >
-            <Text style={s.cancelText}>Cancel</Text>
+            {footerAction?.icon}
+            <Text style={s.cancelText}>{footerAction?.label ?? "Cancel"}</Text>
           </Pressable>
         </ScrollView>
       </View>
@@ -504,8 +513,8 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     color: feedTheme.colors.ink,
   },
   sheetCloseButton: {
-    width: 36,
-    height: 36,
+    width: 48,
+    height: 48,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -546,6 +555,15 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   disabled: {
     opacity: 0.45,
+  },
+  settingsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 12,
+    paddingHorizontal: 8,
+    minHeight: 52,
+    borderTopColor: feedTheme.colors.hairline,
+    borderTopWidth: feedTheme.hairline,
   },
   cancelButton: {
     marginTop: 8,

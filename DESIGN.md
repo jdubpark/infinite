@@ -184,7 +184,7 @@ Make returning to a persistent session feel like reopening a working record: ide
 
 ### OWN-WORLD
 
-Warm paper, restrained green, lightly curved controls, and rules between records define the world. Instrument Sans gives the web client its voice; native system typography adapts it to Android. Monospace identifies terminal content and stable session IDs. Tonal panels provide depth without ornamental shadows.
+Warm paper, restrained green, lightly curved controls, and rules between records define the world. Instrument Sans gives the web client its voice; native screens use the system typeface on Android and iOS. Monospace identifies terminal content and stable session IDs. Tonal panels provide depth without ornamental shadows.
 
 ### STORY
 
@@ -198,7 +198,7 @@ Desktop opens with a session rail beside the overview; a selected session replac
 
 Use a continuous sheet, horizontal rules, compact metadata, and softly rounded controls. The reusable signature is the stable session frame around interchangeable record views. Web view entry uses a brief blur-to-clear transition only when reduced motion is not requested. Native interaction uses immediate pressed feedback and standard phone navigation.
 
-Native follows a content-first arrangement adapted from Apple's Liquid Glass guidance: content stays flat on the paper sheet, and controls that act on the whole screen float above it as translucent capsules (back, status, actions, view switcher, composer). The clients load no native material module, so glass is a translucent fill, a light rim, and one shared lift rather than a blur. Secondary choices open in slide-up sheets with a grabber. Every native screen uses the same top bar, status chips, segmented views, and sheet.
+Native screens put the current record first. Plain icons handle navigation. The main action uses a forest fill. A labeled picker opens a sheet for less frequent choices. The sheet leaves room for the keyboard and system navigation.
 
 **Key Characteristics:**
 
@@ -267,13 +267,13 @@ The main sheet contains a top bar, session heading, view tabs, a scrolling recor
 
 Native uses safe-area-aware list and detail screens with standard route navigation. Pairing scrolls when space is constrained; a saved connection bypasses pairing on return. Detail has a scrolling record area above the composer. Command keys wrap onto further rows as needed. Native tabs and buttons have a minimum target of 48 logical units, reached through hit slop where a compact control draws smaller; web icon, tab, and command controls have a minimum 44px target. Primary web buttons and fields are taller (46px minimum), and native pairing fields are at least 50 logical units tall.
 
-The Feed settings sheet offers Auto, Light and Dark. The phone applies the choice to the Feed, its detail screens and its controls. Auto follows the appearance reported by the app. `apps/mobile/app.json` still requests light appearance at the app level. App-wide dark mode, tablet layouts and native iPhone runtime verification remain future work. The dark terminal replay panel is a content surface, not an alternate app theme. The local Android review verified legibility at 1.3 font scale and under OS dark appearance, with the app remaining light and command controls wrapping.
+The Feed title opens its views and settings. The compose button sits in the top bar so it leaves the posts and their actions clear. The Feed settings sheet offers Auto, Light and Dark. The phone applies the choice to the Feed, its detail screens and its controls. Auto follows the appearance reported by the app. `apps/mobile/app.json` still requests light appearance at the app level. App-wide dark mode, tablet layouts and native iPhone runtime verification remain future work. The dark terminal replay panel is a content surface, not an alternate app theme. The local Android review verified legibility at 1.3 font scale and under OS dark appearance, with the app remaining light and command controls wrapping.
 
 **The Stable Frame Rule.** Keep the selected session and composer in place when switching between its record views. Let the record body scroll independently of the steering controls.
 
 ## Elevation & Depth
 
-The web client uses no decorative shadows. Canvas, paper, selected-row fills, pale output panels, and single-pixel rules separate regions. The terminal replay is the deepest tonal surface. Keyboard focus adds an outline to the active control; it does not lift the control or alter the page geometry. On native, only floating controls, the selected segment, and sheets carry the one shared lift; records, rows, and cards stay flat.
+The web client uses no decorative shadows. Canvas, paper, selected-row fills, pale output panels, and single-pixel rules separate regions. The terminal replay is the deepest tonal surface. Keyboard focus adds an outline to the active control; it does not lift the control or alter the page geometry. On native, only floating controls and sheets carry the shared lift; records, rows, and cards stay flat.
 
 **The Tonal Depth Rule.** Use the existing sheet, inset panel, selection fill, and divider roles to separate content. Preserve their hierarchy before adding a new surface treatment.
 
@@ -281,7 +281,7 @@ The web client uses no decorative shadows. Canvas, paper, selected-row fills, pa
 
 Controls and web session rows share the `control` radius. Captured output, context blocks, provider initials, the terminal shell, and the web composer share the `panel` radius. The pairing sheet has a broader `pairing-sheet` radius. The native message field uses `native-message` rounding. Status dots remain small circles with adjacent labels.
 
-Dividers follow the content width. Session records remain rows rather than elevated cards. Fields have a visible one-pixel boundary; selected web tabs use a two-pixel underline. Web UI icons are line SVGs. Native icons use custom SVG paths on a 24-unit grid. Selected tabs use filled shapes. A dashed circle marks backlog and an empty circle marks to do. Progress fills in quarters. Review uses a check ring. Done uses a filled check. Attention, blocked, and cancelled use filled marks. Native buttons, chips, and segmented views are capsules. An icon-only control carries an accessibility label, and a status icon stays beside its state words. The Linear chip is the exception: its icon carries the issue state beside the issue identifier, and the state is spoken in its accessibility label.
+Dividers follow the content width. Session records remain rows rather than elevated cards. Fields have a visible one-pixel boundary; selected web tabs use a two-pixel underline. Web UI icons are line SVGs. Native icons use custom SVG paths on a 24-unit grid. Selected tabs use filled shapes. A dashed circle marks backlog and an empty circle marks to do. Progress fills in quarters. Review uses a check ring. Done uses a filled check. Attention, blocked, and cancelled use filled marks. Native buttons have rounded corners. Status chips stay compact. A forest underline marks the selected segment. An icon-only control carries an accessibility label, and a status icon stays beside its state words. The Linear chip is the exception: its icon carries the issue state beside the issue identifier, and the state is spoken in its accessibility label.
 
 ## Components
 
@@ -289,7 +289,7 @@ Dividers follow the content width. Session records remain rows rather than eleva
 
 Primary controls are filled forest green with white text and softly curved corners. Web primary buttons use the frontmatter padding and a minimum 46px height; native buttons use the same inset proportions with a minimum 48 logical-unit height. Native secondary controls use a pale surface and darker green text. Web icon and command buttons use a transparent surface.
 
-Web button background transitions last 140ms with ease-out; hover darkens the existing fill slightly. A three-pixel focus outline sits three pixels outside standard web controls. Disabled web buttons reduce opacity to one half. Native pressed or disabled buttons reduce opacity to 0.45; native pressed rows receive the secondary surface. These state treatments are captured in the sidecar snippets.
+Web button background transitions last 140ms with ease-out; hover darkens the existing fill slightly. A three-pixel focus outline sits three pixels outside standard web controls. Disabled web buttons reduce opacity to one half. Native buttons use 0.72 opacity while pressed and 0.45 when disabled. A busy button shows a spinner and ignores further taps. Pressed rows use the secondary surface. These state treatments are captured in the sidecar snippets.
 
 ### Cards / Containers
 
@@ -305,15 +305,17 @@ The web composer is a white inset within the paper sheet. It receives a shared f
 
 The desktop session rail identifies each record with title, provider, text state, and an eight-character stable ID. The selected row gains a quiet fill. The overview and list remain useful before a session is selected.
 
-Native home has no machine bar. The active machine's name, with a small toggle, opens a sheet to switch, add, or remove machines; removal asks for confirmation. Sessions, Teams, and Goals sit in a floating capsule with counts of items waiting on a person, beside a round control for creating one. Lists are grouped by state with counts, and stopped groups start folded. A session row shows its status icon, title, age, provider avatar, and one line of activity. A team row reads like a Linear project: status, integrated tasks out of the plan, the assigned agents as model avatars with live or waiting dots, and the Linear issue.
+The phone opens on Board. The bottom tabs also lead to Sessions, Swarm, Feed and Understand. The Board project filter opens a searchable list for larger workspaces. The machine menu holds connection settings. Sessions groups records by state and folds stopped groups. Search also finds sessions that belong to a team. The Sessions title opens the list of views and machine tools. A waiting request in another list has a direct link. The creation button follows the selected list of sessions, teams or goals.
 
-A person runs a team through its coordinator, not its agents. Team agents leave the Sessions list (search still finds them). An agent's session view replaces the composer and stop controls with a link to its team. An agent prompt that needs a person appears on the team as an approval, beside the coordinator's escalation reason. Prompts the coordinator is deciding under the run's delegation show only as a count. Team Overview opens on a coordinator card: a plan-to-review phase track, task, agent, and check counts, the latest activity, and pause, resume, and cancel.
+Understand opens a workspace on its architecture. A repository picker appears when the workspace contains several repositories. A linked diagram node opens the component directly. On narrow screens a large diagram previews the first connections. Its full map opens at a readable scale. Fit shows the entire graph. The Sections menu leads to the component index, work records, projects and plans, delivery and maintenance. Back returns to the previous view. An offline saved overview only shows the workspace and repository labels and states.
+
+The owner directs a team through its coordinator. A team agent's session links to the team. An approval that needs a person appears on the team with the coordinator's reason. The overview keeps pending approvals visible and groups progress and team controls separately.
 
 Native copy stays terse. Icons, counts, and chips carry state; sentences remain only where a decision or an honesty qualifier needs them, shortened to markers such as "agent claim", "not approval", and "Offline · last received".
 
 The web workspace navigation leads with Swarm, the landing view, followed by Sessions, Decisions, Teams, Goals, and Cost, three to a row. Decisions names in words how many decisions wait on a person, under its label, and shows no count when none wait, or when the queue read fails or goes stale.
 
-Web detail exposes Catch up, Full terminal, and Context. Native session detail exposes Chat, Activity, and Files; native team detail exposes Overview, Tasks, Agents, and Activity, with tasks as issue rows carrying an assignee avatar. Selected web tabs use the primary color and underline; the selected native segment is a raised lens. Labels stay in sentence case. The back control returns to the list.
+Web detail exposes Catch up, Full terminal, and Context. Native sessions open on Chat. The top bar lets the reader switch to Activity, Files, Context and Details. Session controls live in Details. Resume and unconfirmed requests stay visible in Chat. Native team detail has Overview, Tasks, Agents and Activity.
 
 ### Session Record and Composer
 

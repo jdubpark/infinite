@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { Pressable, RefreshControl, ScrollView, Text, useWindowDimensions, View } from "react-native";
 import { useRouter } from "expo-router";
 import { connectionKey, getTeamEntry, type Connection } from "../../api/client";
-import { GlassButton } from "../../components/Glass";
 import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
 import { useDecisionCount } from "../queue/useDecisionQueue";
@@ -67,7 +66,9 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
   return <View style={s.safe}>
     <View style={s.header}>
       <View style={s.headerLead}>
-        <GlassButton glyph="back" label="Back to Swarm" size={36} onPress={back} />
+        <Pressable accessibilityRole="button" accessibilityLabel="Back to Swarm" onPress={back} style={({ pressed }) => [s.iconButton, pressed && s.pressed]}>
+          <Glyph name="back" size={23} color={palette.ink} />
+        </Pressable>
         <Text style={s.machine} numberOfLines={1}>Team board</Text>
       </View>
       <FeedStatus online={board.online} loading={board.loading} seen={board.seen} stale={board.stale} behind={board.behind} />
@@ -78,7 +79,7 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
         <View style={s.summary}>
           <View style={s.toolbar}>
             <View style={s.taskMain}>
-              <Text style={s.boardTitle} accessibilityRole="header" numberOfLines={2}>{team.title}</Text>
+              <Text style={s.boardTitle} accessibilityRole="header">{team.title}</Text>
             </View>
             <Pressable accessibilityRole="button" accessibilityLabel="Team controls" accessibilityHint="Open the team screen with steering, decisions and evidence"
               onPress={() => router.push({ pathname: "/team/[id]", params: { id, machine } })} style={({ pressed }) => [s.iconButton, pressed && s.pressed]}>
@@ -92,7 +93,7 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
           {team.branch ? <View style={s.inline} accessible accessibilityLabel={`Branch ${team.branch}`}>
             <SwarmIcon name="branch" size={14} color={palette.mutedInk} />
             <View style={s.taskMain}>
-              <Text style={s.subtitle} numberOfLines={1}>{team.branch}</Text>
+              <Text style={s.subtitle}>{team.branch}</Text>
             </View>
           </View> : null}
         </View>
@@ -117,10 +118,10 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
         {tasks.map(task => <View key={task.key} accessible accessibilityLabel={[task.title, task.status, task.owner?.name].filter(Boolean).join(", ")} style={s.task}>
           <SwarmIcon name={TASK_ICON[task.tone]} color={toneColor(task.tone)} />
           <View style={s.taskMain}>
-            <Text style={s.taskTitle} numberOfLines={2}>{task.title}</Text>
+            <Text style={s.taskTitle}>{task.title}</Text>
             <Text style={[s.rowDetail, task.tone === "blocked" && s.hotText]}>{task.status}</Text>
+            {task.owner ? <Text style={s.taskOwner}>{task.owner.name}</Text> : null}
           </View>
-          {task.owner ? <Text style={s.taskOwner} numberOfLines={1}>{task.owner.name}</Text> : null}
         </View>)}
 
         <View style={s.heading} accessible accessibilityRole="header" accessibilityLabel={`Agents, ${rosterLine(monkeys, team.delivery?.baseBranch)}`}>
@@ -154,9 +155,9 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
                 {message ? <Text style={s.postMeta}>#{item.seq} · {message.heading}</Text> : <>
                   {item.state !== "active" ? <Text style={s.postMeta}>{item.state === "withdrawn" ? "Withdrawn" : "Superseded"}</Text> : null}
                   <Text style={[s.postText, item.state !== "active" && s.struck]} numberOfLines={2}>{item.summary}</Text>
+                  <Text style={s.postMeta}>{item.authority}</Text>
                 </>}
               </View>
-              {!message ? <Text style={s.postMeta}>{item.authority}</Text> : null}
               <Glyph name={message ? "up" : "down"} size={12} color={palette.mutedInk} />
             </Pressable>
             {message ? <View style={s.message}>

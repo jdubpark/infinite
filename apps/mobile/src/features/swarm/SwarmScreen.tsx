@@ -63,7 +63,7 @@ export function RowGroup({ title, rows, footer, collapsible, onOpen }: { title: 
           <SwarmIcon name={row.kind} size={19} color={tint} />
         </View>
         <View style={s.rowMain}>
-          <Text style={s.rowTitle} numberOfLines={1}>{row.title}</Text>
+          <Text style={s.rowTitle} numberOfLines={2}>{row.title}</Text>
           <Text style={[s.rowDetail, row.tone === "hot" && s.hotText, row.tone === "live" && s.liveText]} numberOfLines={2}>{row.detail}</Text>
         </View>
         {target ? <Glyph name="forward" size={12} color={palette.mutedInk} /> : null}
@@ -136,7 +136,7 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
   return <SafeAreaView edges={["top", "left", "right"]} style={s.safe}>
     <View style={s.fill}>
       <View style={s.header}>
-        <Text style={s.machine} numberOfLines={1}>{machineName(connection)}</Text>
+        <Text style={s.machine} numberOfLines={2}>{machineName(connection)}</Text>
         <FeedStatus online={feed.online} loading={feed.loading} seen={feed.seen} stale={feed.stale} behind={feed.behind} />
       </View>
       <ScrollView ref={scroll} style={s.fill} contentContainerStyle={s.content}
@@ -147,7 +147,7 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
             <ViewSwitch value={view} onChange={choose} />
           </View>
           <View style={s.toolbar}>
-            <Text style={[s.subtitle, { flex: 1 }]}>
+            <Text style={[s.subtitle, s.summaryText]}>
               {totalsLine}{feed.stale && feed.loaded ? " · agents may still be running" : ""}
               {faults ? <Text style={s.hotText}>{` · ${faults} ${faults === 1 ? "fault" : "faults"}`}</Text> : null}
               {waiting ? <Text style={s.hotText}>{` · ${waiting} ${waiting === 1 ? "needs" : "need"} you`}</Text> : null}

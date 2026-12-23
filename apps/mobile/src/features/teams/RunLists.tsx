@@ -105,7 +105,7 @@ function TeamRunRow({ connection, team: received, role, machine, now, kind, done
         <View style={s.icon}><StatusIcon kind={rowKind} fraction={team.status === "blocked" ? 0 : teamKind(team).fraction} size={18} /></View>
         <View style={s.main}>
           <View style={s.line}>
-            <Text style={s.title} numberOfLines={1}>{team.title}</Text>
+            <Text style={s.title} numberOfLines={2}>{team.title}</Text>
             <Text style={s.age}>{age(team.updatedAt, now)}</Text>
           </View>
           <View style={s.metaLine}>
@@ -156,7 +156,7 @@ export function GoalList({ connection, me, goals, now }: { connection: Connectio
             <View style={s.icon}><StatusIcon kind={kind} fraction={fraction} size={18} /></View>
             <View style={s.main}>
               <View style={s.line}>
-                <Text style={s.title} numberOfLines={1}>{goal.title}</Text>
+                <Text style={s.title} numberOfLines={2}>{goal.title}</Text>
                 <Text style={s.age}>{age(goal.updatedAt, now)}</Text>
               </View>
               <View style={s.metaLine}>
@@ -190,17 +190,17 @@ export const listStyles = StyleSheet.create({
   metaLine: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 8, rowGap: 4 },
   fill: { flex: 1 },
   title: { flex: 1, fontSize: 15, fontWeight: "600", color: theme.colors.ink },
-  age: { fontSize: 12, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
+  age: { fontSize: 13, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
   state: { fontSize: 13, fontWeight: "600", color: theme.colors.secondaryInk, flexShrink: 1 },
   attentionText: { color: theme.colors.warningInk },
   errorText: { color: theme.colors.error },
   meta: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk, flexShrink: 1 },
   alert: { fontSize: 13, lineHeight: 18, color: theme.colors.warningInk },
   waitRow: { flexDirection: "row", alignItems: "center", gap: 4 },
-  waitLine: { fontSize: 12, lineHeight: 17, color: theme.colors.mutedInk, flexShrink: 1 },
+  waitLine: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk, flexShrink: 1 },
   waitLabel: { fontWeight: "600" },
-  waitExtra: { fontSize: 12, lineHeight: 17, color: theme.colors.mutedInk, flexShrink: 0 },
-  blockedReason: { minHeight: 34, fontSize: 12, lineHeight: 17, color: theme.colors.error, flexShrink: 1 },
+  waitExtra: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk, flexShrink: 0 },
+  blockedReason: { fontSize: 13, lineHeight: 19, color: theme.colors.error, flexShrink: 1 },
   notice: { backgroundColor: theme.colors.warningSurface, color: theme.colors.warningInk, fontSize: 12, lineHeight: 18, padding: 12, borderRadius: theme.radius.card, marginTop: 12 },
   empty: { paddingVertical: 40, paddingHorizontal: 12, gap: 8, alignItems: "center" },
   emptyTitle: { fontSize: 16, fontWeight: "600", color: theme.colors.ink },

@@ -6,6 +6,7 @@ import * as SecureStore from "expo-secure-store";
 import { api, ApiError, connectionKey, type BoardItem, type Connection, type Mission, type ProjectGroup, type ProjectGroupSuggestion } from "../../api/client";
 import { Button } from "../../components/Button";
 import { GlassButton, SheetRow } from "../../components/Glass";
+import { SearchField } from "../../components/SearchField";
 import { Glyph } from "../../components/Icon";
 import { CombineRow } from "../projects/CombineRow";
 import { groupActivity, visibleGroups } from "../projects/model";
@@ -15,8 +16,8 @@ import { theme } from "../../theme";
 const LAST_PROJECT_KEY = "infinite.mobile.last-project";
 const inFlight = new Set<string>();
 
-export function Composer({ connection, groups, items, suggestions, owner, onCreated, onManage, onChanged }: {
-  connection: Connection; groups: ProjectGroup[]; items: BoardItem[]; suggestions: ProjectGroupSuggestion[]; owner: boolean;
+export function Composer({ connection, project, groups, items, suggestions, owner, onCreated, onManage, onChanged }: {
+  connection: Connection; project: ProjectGroup | undefined; groups: ProjectGroup[]; items: BoardItem[]; suggestions: ProjectGroupSuggestion[]; owner: boolean;
   onCreated: (mission: Mission) => void; onManage: () => void; onChanged: () => void;
 }) {
   const machine = connectionKey(connection);
@@ -24,9 +25,11 @@ export function Composer({ connection, groups, items, suggestions, owner, onCrea
   const pending = state.pending;
   const insets = useSafeAreaInsets();
   const [open, setOpen] = useState(false);
-  const [groupId, setGroupId] = useState("");
-  const [objective, setObjective] = useState("");
+  const [groupId, setGroupId] = useState(pending?.groupId ?? "");
+  const [objective, setObjective] = useState(pending?.objective ?? "");
+  const lastProject = useRef("");
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [query, setQuery] = useState("");
   const [sending, setSending] = useState(false);
   const [pickerMessage, setPickerMessage] = useState<string | null>(null);
   const mounted = useRef(true);
@@ -35,20 +38,30 @@ export function Composer({ connection, groups, items, suggestions, owner, onCrea
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const busy = sending || Boolean(pending && inFlight.has(`${machine}/${pending.requestId}`));
   const visible = useMemo(() => visibleGroups(groups), [groups]);
-  const selected = pending ? groups.find(group => group.id === pending.groupId) : visible.find(group => group.id === groupId) ?? visible[0];
+  const selected = pending ? groups.find(group => group.id === pending.groupId) : visible.find(group => group.id === groupId);
+  const matches = visible.filter(group => group.name.toLowerCase().includes(query.trim().toLowerCase()));
   const sendDisabled = !selected || !objective.trim() || busy || Boolean(pending);
 
   useEffect(() => {
     let live = true;
     void SecureStore.getItemAsync(LAST_PROJECT_KEY).then(saved => {
-      if (live && visible.some(group => group.id === saved)) setGroupId(saved!);
-      else if (live && visible.length) setGroupId(visible[0]!.id);
-    }).catch(() => { if (live && visible.length) setGroupId(visible[0]!.id); });
+      if (live && saved && !lastProject.current) lastProject.current = saved;
+    }).catch(() => {});
     return () => { live = false; };
-  }, [visible]);
+  }, []);
+
+  function beginDraft() {
+    if (!pending && !objective.trim()) {
+      const recent = visible.find(group => group.id === lastProject.current);
+      setGroupId(project?.id ?? recent?.id ?? visible[0]?.id ?? "");
+    }
+    setOpen(true);
+  }
 
   function choose(group: ProjectGroup) {
+    Keyboard.dismiss();
     setGroupId(group.id);
+    lastProject.current = group.id;
     setPickerOpen(false);
     void SecureStore.setItemAsync(LAST_PROJECT_KEY, group.id).catch(() => {});
   }
@@ -87,10 +100,9 @@ export function Composer({ connection, groups, items, suggestions, owner, onCrea
   }
 
   return <>
-    <View style={s.floating}>
-      <GlassButton glyph="plus" label={pending ? "New mission, request pending" : state.message ? "New mission, review request" : "New mission"}
-        primary size={56} onPress={() => setOpen(true)} />
-      {pending || state.message ? <View pointerEvents="none" style={s.requestDot} /> : null}
+    <View style={s.dock}>
+      <Button glyph={pending || state.message ? "warning" : "plus"} title={pending ? "Mission request pending" : state.message ? "Review mission request" : "New mission"}
+        onPress={beginDraft} />
     </View>
     <Modal visible={open} transparent animationType="fade" statusBarTranslucent navigationBarTranslucent
       onRequestClose={() => pickerOpen ? setPickerOpen(false) : close()}>
@@ -106,26 +118,28 @@ export function Composer({ connection, groups, items, suggestions, owner, onCrea
                 <GlassButton glyph="close" label="Close new mission" onPress={close} />
               </View>
               {pickerOpen ? <ScrollView style={s.scroll} keyboardShouldPersistTaps="handled">
-                {!visible.length ? <Text style={s.pickerNote}>No visible projects.</Text> : null}
-                {visible.map(group => <SheetRow key={group.id} selected={group.id === selected?.id} glyph="folder" label={group.name}
+                <SheetRow glyph="settings" label="Manage projects" onPress={() => { close(); onManage(); }} />
+                {visible.length >= 8 || query ? <SearchField label="Search projects" value={query} onChange={setQuery} /> : null}
+                {!matches.length ? <Text style={s.pickerNote}>{visible.length ? "No matching projects." : "No visible projects."}</Text> : null}
+                {matches.map(group => <SheetRow key={group.id} selected={group.id === selected?.id} glyph="folder" label={group.name}
                   detail={groupActivity(items, group.id)} onPress={() => choose(group)} />)}
                 {owner ? suggestions.map(suggestion => <CombineRow key={suggestion.groupIds.join("+")} connection={connection}
                   suggestion={suggestion} groups={groups} onCombined={() => { setPickerMessage(null); onChanged(); }}
                   onError={setPickerMessage} />) : null}
                 {pickerMessage ? <Text accessibilityLiveRegion="polite" style={s.pickerMessage}>{pickerMessage}</Text> : null}
-                <SheetRow glyph="settings" label="Manage projects" onPress={() => { close(); onManage(); }} />
               </ScrollView> : <ScrollView style={s.scroll} contentContainerStyle={s.form} keyboardShouldPersistTaps="handled">
                 <View style={s.field}>
                   <Text style={s.label}>Project</Text>
                   <Pressable accessibilityRole="button" accessibilityLabel={`Choose project, ${selected?.name ?? "none selected"}`}
                     accessibilityState={{ disabled: busy || Boolean(pending) }} disabled={busy || Boolean(pending)}
-                    onPress={() => { Keyboard.dismiss(); setPickerOpen(true); }}
+                    onPress={() => { Keyboard.dismiss(); setQuery(""); setPickerOpen(true); }}
                     style={({ pressed }) => [s.workspace, (pressed || busy || pending) && s.dim]}>
                     <Glyph name="folder" size={20} color={theme.colors.secondaryInk} />
-                    <Text style={s.workspaceName}>{selected?.name ?? (pending ? "Project unavailable" : groups.length ? "No visible projects" : "Choose a project")}</Text>
+                    <Text style={s.workspaceName}>{selected?.name ?? (pending || groupId ? "Project unavailable" : visible.length ? "Choose a project" : "No visible projects")}</Text>
                     <Glyph name="down" size={14} color={theme.colors.mutedInk} />
                   </Pressable>
                 </View>
+                {groupId && !selected && !pending ? <Text accessibilityRole="alert" style={s.message}>Choose another project before you start this mission.</Text> : null}
                 <View style={s.field}>
                   <Text style={s.label}>Objective</Text>
                   <TextInput accessibilityLabel="Mission objective" value={pending?.objective ?? objective} onChangeText={setObjective}
@@ -145,8 +159,7 @@ export function Composer({ connection, groups, items, suggestions, owner, onCrea
 }
 
 const s = StyleSheet.create({
-  floating: { position: "absolute", right: 16, bottom: 16 },
-  requestDot: { position: "absolute", top: 0, right: 0, width: 12, height: 12, borderRadius: 6, backgroundColor: theme.colors.warningInk, borderWidth: 2, borderColor: theme.colors.paper },
+  dock: { alignItems: "flex-end", backgroundColor: theme.colors.paper, paddingHorizontal: 16, paddingVertical: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   overlay: { flex: 1 },
   scrim: { position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: theme.colors.scrim },
   center: { flex: 1, justifyContent: "center", alignItems: "center" },
@@ -163,6 +176,6 @@ const s = StyleSheet.create({
     backgroundColor: theme.colors.white, fontSize: 15, lineHeight: 21, color: theme.colors.ink },
   dim: { opacity: 0.45 },
   message: { color: theme.colors.warningInk, fontSize: 13, lineHeight: 18 },
-  pickerMessage: { marginVertical: 8, paddingHorizontal: 10, fontSize: 12, lineHeight: 17, color: theme.colors.error },
+  pickerMessage: { marginVertical: 8, paddingHorizontal: 10, fontSize: 13, lineHeight: 18, color: theme.colors.error },
   pickerNote: { marginVertical: 8, fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
 });

@@ -23,25 +23,26 @@ export function Button({
   busy?: boolean;
   accessibilityLabel?: string;
 }) {
+  const unavailable = disabled || busy;
   const ink = destructive ? theme.colors.error : secondary ? theme.colors.secondaryInk : theme.colors.white;
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={accessibilityLabel}
-      accessibilityState={{ disabled, busy }}
-      disabled={disabled}
+      accessibilityLabel={accessibilityLabel ?? title}
+      accessibilityState={{ disabled: unavailable, busy }}
+      disabled={unavailable}
       onPress={onPress}
-      hitSlop={compact ? { top: 5, bottom: 5 } : undefined}
       style={({ pressed }) => [
         s.button,
         compact && s.compact,
         (secondary || destructive) && s.secondary,
         pressed && s.pressed,
-        disabled && s.dim,
+        unavailable && !busy && s.dim,
       ]}
     >
-      {busy !== undefined ? <View style={s.busySlot}>{busy ? <ActivityIndicator size="small" color={ink} /> : glyph ? <Glyph name={glyph} size={compact ? 13 : 15} color={ink} /> : null}</View>
-        : glyph ? <Glyph name={glyph} size={compact ? 13 : 15} color={ink} /> : null}
+      {busy || glyph ? <View style={s.busySlot}>
+        {busy ? <ActivityIndicator size="small" color={ink} /> : glyph ? <Glyph name={glyph} size={compact ? 16 : 18} color={ink} /> : null}
+      </View> : null}
       <Text style={[s.text, compact && s.compactText, { color: ink }]}>{title}</Text>
     </Pressable>
   );
@@ -50,25 +51,24 @@ export function Button({
 const s = StyleSheet.create({
   button: {
     minHeight: 48,
+    minWidth: 48,
     maxWidth: "100%",
     flexDirection: "row",
     gap: 7,
-    borderRadius: theme.radius.capsule,
+    borderRadius: theme.radius.message,
     paddingHorizontal: theme.space.controlX,
     paddingVertical: 11,
     backgroundColor: theme.colors.forest,
     justifyContent: "center",
     alignItems: "center",
   },
-  compact: { minHeight: 38, minWidth: 48, paddingHorizontal: 13, paddingVertical: 6 },
-  text: { textAlign: "center", fontSize: 15, fontWeight: "600", flexShrink: 1 },
-  compactText: { fontSize: 13 },
+  compact: { paddingHorizontal: 12, paddingVertical: 6 },
+  text: { textAlign: "center", fontSize: 16, fontWeight: "600", flexShrink: 1 },
+  compactText: { fontSize: 14 },
   secondary: {
-    backgroundColor: theme.colors.white,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: theme.colors.fieldRule,
+    backgroundColor: theme.colors.secondarySurface,
   },
   pressed: { opacity: 0.72 },
   dim: { opacity: 0.45 },
-  busySlot: { width: 15, height: 15, alignItems: "center", justifyContent: "center" },
+  busySlot: { width: 20, height: 20, alignItems: "center", justifyContent: "center" },
 });

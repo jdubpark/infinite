@@ -27,7 +27,7 @@ export function WaitNote({ note }: { note: TreeNote }) {
   const { palette, s } = useSwarmTheme();
   return <View style={s.note}>
     <SwarmIcon name={note.icon} size={15} color={note.hot ? palette.hot : palette.mutedInk} />
-    <Text style={[s.noteText, note.hot && s.hotText]} numberOfLines={2}>{note.text}</Text>
+    <Text style={[s.noteText, note.hot && s.hotText]}>{note.text}</Text>
   </View>;
 }
 
@@ -37,7 +37,7 @@ function BranchSection({ branch, nested, ruled, width, onOpen, onPressMonkey }: 
   const status = branch.status ?? (nested ? branch.trackLabel : undefined);
   const head = title || status ? <View style={s.sectionLine}>
     {onOpen ? <SwarmIcon name="team" size={16} color={palette.mutedInk} /> : null}
-    {title ? <Text style={s.sectionTitle} numberOfLines={1}>{title}</Text> : null}
+    {title ? <Text style={s.sectionTitle} numberOfLines={2}>{title}</Text> : null}
     {status ? <Text style={s.sectionStatus}>{status}</Text> : null}
     {onOpen ? <View style={s.sectionEnd}><Glyph name="forward" size={12} color={palette.mutedInk} /></View> : null}
   </View> : null;
@@ -55,7 +55,7 @@ export function TreeCard({ tree, width, onOpen, onOpenTeam, onPressMonkey }: { t
   const head = <>
     <View style={s.titleRow}>
       <SwarmIcon name={tree.kind} size={20} color={palette.ink} />
-      <Text style={s.cardTitle} numberOfLines={1}>{tree.title}</Text>
+      <Text style={s.cardTitle} numberOfLines={2}>{tree.title}</Text>
       <WaitingCount count={tree.waiting} />
       {onOpen ? <Glyph name="forward" size={12} color={palette.mutedInk} /> : null}
     </View>

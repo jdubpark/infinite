@@ -5,7 +5,8 @@ import { api, connectionKey, type Board as BoardData, type BoardItem, type Conne
 import { usePoll } from "../../api/usePoll";
 import { Avatar } from "../../components/Avatar";
 import { Button } from "../../components/Button";
-import { Chip, GroupHeader, LiveStatus, Sheet, SheetRow } from "../../components/Glass";
+import { GroupHeader, LiveStatus, Sheet, SheetRow } from "../../components/Glass";
+import { SearchField } from "../../components/SearchField";
 import { Glyph, StatusIcon } from "../../components/Icon";
 import { age } from "../../status";
 import { theme } from "../../theme";
@@ -31,6 +32,8 @@ export function Board({ connection, machines, pushNote, onSelectMachine, onAddMa
   const machine = connectionKey(connection);
   const [machineSheet, setMachineSheet] = useState(false);
   const [projectId, setProjectId] = useState("");
+  const [projectSheet, setProjectSheet] = useState(false);
+  const [projectQuery, setProjectQuery] = useState("");
   const [endedOpen, setEndedOpen] = useState(false);
   const poll = usePoll(async () => {
     const [board, groups, me] = await Promise.all([
@@ -43,10 +46,13 @@ export function Board({ connection, machines, pushNote, onSelectMachine, onAddMa
   const decisions = useDecisionCount(connection);
   const groups: ProjectGroup[] = poll.data?.groups ?? [];
   const suggestions: ProjectGroupSuggestion[] = poll.data?.suggestions ?? [];
-  const chips = visibleGroups(groups);
+  const visible = visibleGroups(groups);
+  const selectedProject = visible.find(group => group.id === projectId);
+  const scope = selectedProject?.name ?? "All projects";
+  const matches = visible.filter(group => group.name.toLowerCase().includes(projectQuery.trim().toLowerCase()));
   const owner = poll.data?.me.role === "owner";
-  if (projectId && !chips.some(group => group.id === projectId)) setProjectId("");
-  const sections = groupBoard(poll.data?.board.items ?? [], projectId || undefined);
+  if (projectId && poll.data && !selectedProject) setProjectId("");
+  const sections = groupBoard(poll.data?.board.items ?? [], selectedProject?.id);
   const machineName = connection.label || (() => { try { return new URL(connection.url).host; } catch { return "Machine"; } })();
   const open = (item: BoardItem) => {
     if (item.kind === "mission") router.push({ pathname: "/mission/[id]", params: { id: item.id, machine } });
@@ -54,6 +60,9 @@ export function Board({ connection, machines, pushNote, onSelectMachine, onAddMa
     else router.push({ pathname: "/goal/[id]", params: { id: item.id, machine } });
   };
   const refresh = () => poll.refresh();
+  const closeProjects = () => { setProjectSheet(false); setProjectQuery(""); };
+  const chooseProject = (id: string) => { setProjectId(id); closeProjects(); };
+  const manageProjects = () => { closeProjects(); router.push({ pathname: "/projects", params: { machine } }); };
 
   return <View style={s.fill}>
     <View style={s.header}>
@@ -64,13 +73,15 @@ export function Board({ connection, machines, pushNote, onSelectMachine, onAddMa
       </Pressable>
       <LiveStatus online={poll.online} loading={poll.loading} seen={poll.seen} stale={poll.stale} />
     </View>
-    <ScrollView style={s.list} contentContainerStyle={[s.content, owner && s.contentWithComposer]} keyboardShouldPersistTaps="handled"
+    <ScrollView style={s.list} contentContainerStyle={s.content} keyboardShouldPersistTaps="handled"
       refreshControl={<RefreshControl refreshing={poll.refreshing} onRefresh={refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       <View style={s.titleRow}>
         <Text style={s.title} accessibilityRole="header">Board</Text>
-        {poll.data ? <Pressable accessibilityRole="button" onPress={() => router.push({ pathname: "/projects", params: { machine } })} style={({ pressed }) => [s.link, pressed && s.pressed]}>
-          <Glyph name="folder" size={18} color={theme.colors.secondaryInk} />
-          <Text style={s.linkText}>Projects</Text>
+        {poll.data ? <Pressable accessibilityRole="button" accessibilityLabel={`Filter board, ${scope}`} accessibilityState={{ expanded: projectSheet }}
+          onPress={() => setProjectSheet(true)} style={({ pressed }) => [s.scope, pressed && s.pressed]}>
+          <Glyph name="folder" size={18} color={theme.colors.forest} />
+          <Text style={s.scopeText} numberOfLines={2}>{scope}</Text>
+          <Glyph name="down" size={14} color={theme.colors.forest} />
         </Pressable> : null}
       </View>
       {decisions.available ? <Pressable accessibilityRole="button" accessibilityLabel={queueEntryLabel(decisions.count)} onPress={() => router.push({ pathname: "/decisions", params: { machine } })}
@@ -81,11 +92,7 @@ export function Board({ connection, machines, pushNote, onSelectMachine, onAddMa
       </Pressable> : null}
       <HaltBanner connection={connection} place="overview" role={poll.data?.me.role} online={poll.online} names={id => poll.data?.me.projects?.find(project => project.id === id)?.name} style={s.halt} />
       <FuseBanner connection={connection} role={poll.data?.me.role} online={poll.online} names={id => poll.data?.me.projects?.find(project => project.id === id)?.name} style={s.halt} />
-      {chips.length ? <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.filters}>
-        <Chip label="All" accessibilityLabel="All projects" selected={!projectId} onPress={() => setProjectId("")} />
-        {chips.map(group => <Chip key={group.id} label={group.name} selected={projectId === group.id} onPress={() => setProjectId(group.id)} accessibilityLabel={`Filter by ${group.name}`} />)}
-      </ScrollView> : null}
-      {poll.online && !chips.length ? <Text style={s.note}>No visible projects.</Text> : null}
+      {poll.online && !visible.length ? <Text style={s.note}>No visible projects.</Text> : null}
       {poll.data ? sections.filter(section => section.items.length > 0).map(section => {
         const folded = section.id === "ended" && !endedOpen;
         return <View key={section.id}>
@@ -98,17 +105,15 @@ export function Board({ connection, machines, pushNote, onSelectMachine, onAddMa
             style={({ pressed }) => [s.row, pressed && s.pressed]}>
             <View style={s.icon}><StatusIcon kind={boardKind(item)} size={18} /></View>
             <View style={s.main}>
-              <View style={s.rowHead}>
-                <Text style={s.rowTitle} numberOfLines={2}>{item.title}</Text>
-                <Text style={s.age}>{age(item.updatedAt, poll.data?.at ?? 0)}</Text>
-              </View>
+              <Text style={s.rowTitle} numberOfLines={2}>{item.title}</Text>
               <View style={s.rowMeta}>
                 <Text style={s.projectName}>{item.projectName ? `${item.projectName} · ` : ""}{workType[item.kind]}</Text>
                 {!repeatsSection(item) ? <Text style={[s.status, (item.column === "needs-input" || item.status === "paused") && s.attention]}>{boardStatusLabel(item)}</Text> : null}
                 {attemptLabel(item) ? <Text style={s.progress}>{attemptLabel(item)}</Text> : null}
                 {subtaskProgressLabel(item) ? <Text style={s.progress}>{subtaskProgressLabel(item)} {item.subtasks?.total === 1 ? "subtask" : "subtasks"}</Text> : null}
+                <Text style={s.age}>{age(item.updatedAt, poll.data?.at ?? 0)}</Text>
               </View>
-              {item.detail ? <Text style={s.detail} numberOfLines={1}>{item.detail}</Text> : null}
+              {item.detail ? <Text style={s.detail} numberOfLines={2}>{item.detail}</Text> : null}
             </View>
             <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
           </Pressable>)}
@@ -122,13 +127,23 @@ export function Board({ connection, machines, pushNote, onSelectMachine, onAddMa
       </View> : sections.every(section => !section.items.length) ? <View style={s.empty}><Text style={s.note}>{projectId ? "No work in this project." : "No work on the board."}</Text></View> : null}
       {poll.data && !owner ? <Text style={s.note}>View only</Text> : null}
     </ScrollView>
-    {owner ? <Composer connection={connection} groups={groups} items={poll.data?.board.items ?? []} suggestions={suggestions} owner={owner}
+    {owner ? <Composer connection={connection} project={selectedProject} groups={groups} items={poll.data?.board.items ?? []} suggestions={suggestions} owner={owner}
       onCreated={mission => {
         poll.refresh();
         router.push({ pathname: "/mission/[id]", params: { id: mission.id, machine } });
       }}
       onManage={() => router.push({ pathname: "/projects", params: { machine } })}
       onChanged={() => poll.refresh()} /> : null}
+    <Sheet visible={projectSheet} onClose={closeProjects} title="Board projects">
+      <ScrollView style={s.projectList} keyboardShouldPersistTaps="handled">
+        <SheetRow glyph="settings" label="Manage projects" onPress={manageProjects} />
+        <SheetRow glyph="stack" label="All projects" selected={!selectedProject} onPress={() => chooseProject("")} />
+        {visible.length >= 8 || projectQuery ? <SearchField label="Search projects" value={projectQuery} onChange={setProjectQuery} /> : null}
+        {matches.map(group => <SheetRow key={group.id} glyph="folder" label={group.name} selected={group.id === selectedProject?.id}
+          onPress={() => chooseProject(group.id)} />)}
+        {!matches.length ? <Text style={s.note}>{visible.length ? "No matching projects." : "No visible projects."}</Text> : null}
+      </ScrollView>
+    </Sheet>
     <Sheet visible={machineSheet} onClose={() => setMachineSheet(false)} title="Machines">
       <ScrollView keyboardShouldPersistTaps="handled">
         {machines.map(profile => {
@@ -157,10 +172,8 @@ const s = StyleSheet.create({
   toggle: { width: 24, height: 24, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.secondarySurface },
   list: { flex: 1 },
   content: { paddingHorizontal: 16, paddingBottom: 12 },
-  contentWithComposer: { paddingBottom: 88 },
   titleRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginTop: 4 },
   title: { fontSize: 28, lineHeight: 34, fontWeight: "700", color: theme.colors.ink, letterSpacing: -0.6 },
-  filters: { flexDirection: "row", gap: 10, paddingVertical: 12, paddingRight: 16 },
   halt: { marginTop: 10 },
   queue: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8, marginTop: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   queueText: { flex: 1, fontSize: 15, fontWeight: "600", color: theme.colors.secondaryInk },
@@ -168,9 +181,8 @@ const s = StyleSheet.create({
   pressed: { backgroundColor: theme.colors.secondarySurface },
   icon: { width: 24, alignItems: "center" },
   main: { flex: 1, minWidth: 0, gap: 4 },
-  rowHead: { flexDirection: "row", alignItems: "center", gap: 8 },
-  rowTitle: { flex: 1, fontSize: 15, fontWeight: "600", color: theme.colors.ink },
-  age: { fontSize: 11, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
+  rowTitle: { fontSize: 16, fontWeight: "600", color: theme.colors.ink },
+  age: { marginLeft: "auto", fontSize: 13, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
   rowMeta: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", columnGap: 8, rowGap: 3 },
   projectName: { flexShrink: 1, fontSize: 13, fontWeight: "500", color: theme.colors.secondaryInk },
   status: { flexShrink: 1, fontSize: 13, color: theme.colors.mutedInk },
@@ -179,6 +191,8 @@ const s = StyleSheet.create({
   detail: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
   empty: { alignItems: "center", gap: 8, paddingVertical: 32 },
   note: { marginVertical: 8, fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
-  link: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 48, paddingHorizontal: 8, borderRadius: theme.radius.control },
-  linkText: { fontSize: 14, fontWeight: "600", color: theme.colors.secondaryInk },
+  scope: { flexDirection: "row", alignItems: "center", gap: 8, minHeight: 48, paddingHorizontal: 12, paddingVertical: 6, maxWidth: "100%", flexShrink: 1,
+    borderRadius: theme.radius.control, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.fieldRule },
+  scopeText: { flexShrink: 1, fontSize: 15, fontWeight: "600", color: theme.colors.forest },
+  projectList: { flexShrink: 1 },
 });

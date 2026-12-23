@@ -4,12 +4,20 @@ import { useRouter } from "expo-router";
 import type { WorkBlock, WorkBrief, WorkNarrativeStatus, WorkSection } from "@infinite/remote";
 import type { Connection } from "../../api/client";
 import { Button } from "../../components/Button";
-import { Chip, LiveStatus, TopBar } from "../../components/Glass";
+import { LiveStatus, TopBar } from "../../components/Glass";
 import { theme } from "../../theme";
+import { WorkspaceAccess } from "./WorkspaceAccess";
+import { SectionMenu } from "./SectionMenu";
 import { BlockView } from "./blocks";
 import { useWorkBrief, type RefreshState } from "./useWorkBrief";
 
-export function WorkBriefScreen({ connection, workspaceId, workId, machine }: { connection: Connection; workspaceId: string; workId: string; machine?: string }) {
+type BriefProps = { connection: Connection; workspaceId: string; workId: string; machine?: string };
+
+export function WorkBriefScreen(props: BriefProps) {
+  return <WorkspaceAccess connection={props.connection} workspaceId={props.workspaceId}><BriefContent {...props} /></WorkspaceAccess>;
+}
+
+function BriefContent({ connection, workspaceId, workId, machine }: BriefProps) {
   const router = useRouter();
   const { poll, result, brief, canRefresh, refreshState, refreshNarrative, requestRefresh } = useWorkBrief(connection, workspaceId, workId);
   const body = useRef<ScrollView>(null);
@@ -20,7 +28,7 @@ export function WorkBriefScreen({ connection, workspaceId, workId, machine }: { 
 
   const back = () => router.canGoBack()
     ? router.back()
-    : router.replace({ pathname: "/understanding/[id]", params: { id: workspaceId, ...(machine ? { machine } : {}) } });
+    : router.replace({ pathname: "/understanding/[id]", params: { id: workspaceId, view: "work", ...(machine ? { machine } : {}) } });
   const openSystem = (componentId: string) => router.push({ pathname: "/understanding/[id]", params: { id: workspaceId, view: "system", component: componentId, ...(machine ? { machine } : {}) } });
   const openWork = (id: string) => router.push({ pathname: "/understanding/work", params: { workspace: workspaceId, work: id, ...(machine ? { machine } : {}) } });
   const openSource = () => {
@@ -31,7 +39,7 @@ export function WorkBriefScreen({ connection, workspaceId, workId, machine }: { 
 
   const jump = (id: string) => {
     setSelected(id);
-    body.current?.scrollTo({ y: offsets.current[id] ?? 0, animated: true });
+    body.current?.scrollTo({ y: offsets.current[id] ?? 0, animated: false });
   };
   const track = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const y = event.nativeEvent.contentOffset.y + 24;
@@ -46,11 +54,11 @@ export function WorkBriefScreen({ connection, workspaceId, workId, machine }: { 
 
   return <View style={s.fill}>
     <TopBar backLabel="workspace" onBack={back} title="Work brief"
-      right={<LiveStatus online={poll.online && brief !== null} loading={poll.loading} seen={poll.seen} stale={poll.stale} />} />
-    {sections.length > 1 ? <ScrollView horizontal showsHorizontalScrollIndicator={false} style={s.rail} contentContainerStyle={s.railContent}>
-      {sections.map(section => <Chip key={section.id} label={railLabel(section)} accessibilityLabel={section.title}
-        selected={active === section.id} onPress={() => jump(section.id)} />)}
-    </ScrollView> : null}
+      right={<>
+        <LiveStatus online={poll.online && brief !== null} loading={poll.loading} seen={poll.seen} stale={poll.stale} />
+        {sections.length > 1 ? <SectionMenu title="Jump to a section" selected={active} onSelect={jump}
+          options={sections.map(section => ({ value: section.id, label: sectionLabel(section) }))} /> : null}
+      </>} />
     <ScrollView ref={body} scrollEventThrottle={100} onScroll={track} keyboardShouldPersistTaps="handled" contentContainerStyle={s.content}
       refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => poll.refresh()} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       {!result && poll.loading ? <ActivityIndicator style={s.loading} color={theme.colors.forest} /> : null}
@@ -142,7 +150,7 @@ function shownNarrative(current: WorkNarrativeStatus, fromRefresh: WorkNarrative
   return fromRefresh.state === "unavailable" || fromRefresh.state === "failed" ? fromRefresh : current;
 }
 
-function railLabel(section: WorkSection): string {
+function sectionLabel(section: WorkSection): string {
   const count = section.blocks.reduce((total, block) => total + listCount(block), 0);
   return count ? `${section.title} ${count}` : section.title;
 }
@@ -174,8 +182,6 @@ function unavailableTitle(state: "missing" | "upgrade" | "denied"): string {
 
 const s = StyleSheet.create({
   fill: { flex: 1, backgroundColor: theme.colors.paper },
-  rail: { flexGrow: 0 },
-  railContent: { paddingHorizontal: 16, paddingVertical: 8, gap: 7 },
   title: { fontSize: 22, lineHeight: 28, color: theme.colors.ink, fontWeight: "600" },
   sourceRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 },
   narrative: { gap: 4 },

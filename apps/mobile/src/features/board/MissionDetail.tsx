@@ -7,12 +7,12 @@ import { FloatingNotice } from "../../components/FloatingNotice";
 import { HaltBanner } from "../halt/HaltBanner";
 import { useKeyboardPadding } from "../../components/keyboard";
 import { Button } from "../../components/Button";
-import { Card, Chip, LiveStatus, TopBar } from "../../components/Glass";
+import { LiveStatus, SheetRow, TopBar } from "../../components/Glass";
 import { Glyph, StatusIcon } from "../../components/Icon";
 import { age } from "../../status";
 import { theme } from "../../theme";
 import { directionSourceLabel, newer } from "../teams/model";
-import { RequestStatus, Section, SteerBox, t } from "../teams/parts";
+import { Clamp, Disclosure, RequestStatus, Section, SteerBox, t } from "../teams/parts";
 import { useRunRequest } from "../teams/useRunRequest";
 import { attemptLabel, attemptsOf, findBoardItem, missionControls, missionExtendChoices, missionShowsReason, missionStatusLabel, missionStopLine, missionStoppedAtLimit, missionSubtaskLabel, missionTimeLeftMs, openMissionDecisions } from "./model";
 import { DecisionOptions, OutcomeNote, RecommendationBlock, type DecisionRecommendation } from "../teams/Recommendation";
@@ -70,6 +70,7 @@ export function MissionDetail({ connection, id }: { connection: Connection; id: 
   const stoppedAtLimit = missionStoppedAtLimit(mission);
   const timeLeft = missionTimeLeftMs(mission, now);
   const stopLine = missionStopLine(mission, now);
+  const needsExtension = controls.extend && (stoppedAtLimit || timeLeft <= 0);
   const decisions = openMissionDecisions(mission);
   const answered = mission.decisions.filter(decision => decision.answer != null);
   const titleOf = (subtaskId: string) => mission.subtasks.find(subtask => subtask.id === subtaskId)?.title ?? subtaskId;
@@ -97,23 +98,38 @@ export function MissionDetail({ connection, id }: { connection: Connection; id: 
       refreshControl={<RefreshControl refreshing={poll.refreshing} onRefresh={poll.refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       <View style={s.heading}>
         <Text accessibilityRole="header" style={t.title}>{mission.title}</Text>
-        <Text style={t.note}>{projectName} · {age(mission.createdAt, now)}</Text>
-        <View style={s.chips}><Chip kind={statusIcon} label={missionStatusLabel(mission.status, mission.stopReason)} tone={mission.status === "needs-input" || mission.status === "paused" ? "attention" : mission.status === "blocked" ? "error" : undefined} />
-          {attemptChip ? <Chip label={attemptChip} /> : null}
+        <View style={s.statusLine}>
+          <StatusIcon kind={statusIcon} size={18} />
+          <Text style={[s.statusText, mission.status === "needs-input" || mission.status === "paused" ? s.statusWarning : mission.status === "blocked" ? s.statusError : undefined]}>{missionStatusLabel(mission.status, mission.stopReason)}</Text>
         </View>
-        <Text style={t.note}>Updated {age(mission.updatedAt, now)} · rev {mission.revision}</Text>
-        {mission.status === "ready-for-review" ? <Text style={t.note}>Coordinator report · acceptance and delivery unconfirmed</Text> : null}
-        {stopLine ? <Text style={stoppedAtLimit || timeLeft <= 0 ? t.warning : t.note}>{stopLine}</Text> : null}
+        <Text style={s.rowNote}>{projectName}{attemptChip ? ` · ${attemptChip}` : ""} · Updated {age(mission.updatedAt, now)} · rev {mission.revision}</Text>
+        {me && me.role !== "owner" ? <Text style={s.rowNote}>View only</Text> : null}
+        {mission.status === "ready-for-review" ? <Text style={s.rowNote}>Coordinator report · acceptance and delivery unconfirmed</Text> : null}
+        {stopLine ? <Text style={stoppedAtLimit || timeLeft <= 0 ? t.warning : s.rowNote}>{stopLine}</Text> : null}
         {missionShowsReason(mission) ? <Text style={mission.status === "blocked" ? t.error : t.warning}>{mission.reason}</Text> : null}
         <HaltBanner connection={connection} place={{ projectIds: mission.repoProjectIds }} names={repoName} />
       </View>
 
-      {decisions.length ? <Section title="Needs your input" count={decisions.length}>
+      {decisions.length ? <View style={s.decisions}>
+        {decisions.length > 1 ? <Text accessibilityRole="header" style={t.strong}>{decisions.length} open decisions</Text> : null}
         {decisions.map(decision => <Decision key={decision.id} question={decision.question} options={decision.options} recommendation={decision.recommendation}
           enabled={controls.answer && !locked} onAnswer={value => answer(decision.id, value)} />)}
-      </Section> : null}
+      </View> : null}
 
-      {attempts.length ? <Attempts attempts={attempts} current={id} machine={machine} now={now} /> : null}
+      {controls.resume ? <View style={s.primaryAction}><Button title="Resume mission" glyph="play" disabled={locked} onPress={() => send("resume", "Resume")} /></View> : null}
+      {needsExtension ? <Section title="Extend mission">{extendChoices(false)}</Section> : null}
+      {me?.role === "owner" && (controls.pause || (controls.extend && !needsExtension) || controls.cancel) ? <Disclosure title="Mission controls">
+        {controls.pause ? <SheetRow glyph="pause" label="Pause mission" disabled={locked} onPress={() => send("pause", "Pause")} /> : null}
+        {controls.extend && !needsExtension ? <>
+          <SheetRow glyph="clock" label={extendOpen ? "Hide extension choices" : "Extend mission"} disabled={locked} onPress={() => setExtendOpen(open => !open)} />
+          {extendOpen ? extendChoices(true) : null}
+        </> : null}
+        {controls.cancel ? <SheetRow glyph="close" destructive label="Cancel mission…" disabled={locked} onPress={() => Alert.alert("Cancel this mission?", "Stops the coordinator and active subtasks. Recorded work stays.", [
+          { text: "Keep running", style: "cancel" }, { text: "Cancel mission", style: "destructive", onPress: () => send("cancel", "Cancellation") },
+        ])} /> : null}
+      </Disclosure> : null}
+
+      {mission.result ? <Section title="Reported result"><Text style={s.rowNote}>Coordinator report · independent review unconfirmed</Text><Clamp text={mission.result.summary} lines={5} /></Section> : null}
 
       <MissionProgressSection
         connection={connection}
@@ -124,7 +140,7 @@ export function MissionDetail({ connection, id }: { connection: Connection; id: 
         onOpenSubtask={openSubtask}
       />
 
-      <Section title="Subtasks" count={mission.subtasks.length}>
+      <Disclosure title={`Recorded subtasks (${mission.subtasks.length})`}>
         {mission.subtasks.length ? mission.subtasks.map(subtask => {
           const label = missionSubtaskLabel(subtask.status);
           return <Pressable key={subtask.id} accessibilityRole="button"
@@ -139,25 +155,12 @@ export function MissionDetail({ connection, id }: { connection: Connection; id: 
             <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
           </Pressable>;
         }) : <Text style={t.note}>No subtasks dispatched.</Text>}
-      </Section>
+      </Disclosure>
 
-      {mission.dispatchSummary ? <Section title="Coordinator update"><Text style={t.body}>{mission.dispatchSummary}</Text></Section> : null}
-      {mission.result ? <Section title="Reported result"><Text style={t.note}>Coordinator report · independent review unconfirmed</Text><Text style={t.body}>{mission.result.summary}</Text></Section> : null}
+      {mission.dispatchSummary ? <Section title="Coordinator update"><Clamp text={mission.dispatchSummary} lines={5} /></Section> : null}
 
-      {me?.role === "owner" && (controls.pause || controls.resume || controls.extend || controls.cancel) ? <Section title="Mission controls">
-        {controls.extend && stoppedAtLimit ? extendChoices(false) : null}
-        <View style={s.controls}>
-          {controls.resume ? <Button compact title="Resume" glyph="play" disabled={locked} onPress={() => send("resume", "Resume")} />
-            : controls.pause ? <Button compact secondary title="Pause" glyph="pause" disabled={locked} onPress={() => send("pause", "Pause")} /> : null}
-          {controls.extend && !stoppedAtLimit ? <Button compact secondary title="Extend…" glyph="plus" disabled={locked} onPress={() => setExtendOpen(open => !open)} /> : null}
-          {controls.cancel ? <Button compact secondary title="Cancel…" glyph="close" disabled={locked} onPress={() => Alert.alert("Cancel this mission?", "Stops the coordinator and active subtasks. Recorded work stays.", [
-            { text: "Keep running", style: "cancel" }, { text: "Cancel mission", style: "destructive", onPress: () => send("cancel", "Cancellation") },
-          ])} /> : null}
-        </View>
-        {controls.extend && !stoppedAtLimit && extendOpen ? extendChoices(true) : null}
-      </Section> : null}
-
-      {mission.steering.length || answered.length ? <Section title="Directions and decisions" count={mission.steering.length + answered.length}>
+      {attempts.length ? <Attempts attempts={attempts} current={id} machine={machine} now={now} /> : null}
+      {mission.steering.length || answered.length ? <Disclosure title={`Directions and decisions (${mission.steering.length + answered.length})`}>
           {[...mission.steering].reverse().map((entry, index) => <View style={s.record} key={`${entry.at}/${index}`}><Text style={t.note}>{directionSourceLabel(entry.source)} · direction · revision {entry.revision} · {age(entry.at, now)}</Text><Text style={t.body}>{entry.text}</Text></View>)}
           {[...answered].reverse().map(decision => <View style={s.record} key={decision.id}>
             <Text style={t.note}>Decision · answered by {decision.answeredBy === "connector" ? decision.source?.name ?? "Connector" : decision.answeredBy === "coordinator" ? "the coordinator" : "you"}{decision.answeredAt ? ` · ${age(decision.answeredAt, now)}` : ""}</Text>
@@ -165,13 +168,14 @@ export function MissionDetail({ connection, id }: { connection: Connection; id: 
             <Text style={t.strong}>Answer: {decision.answer}</Text>
             <OutcomeNote recommendation={decision.recommendation} />
           </View>)}
-      </Section> : null}
+      </Disclosure> : null}
 
-      <Section title="Events" count={mission.events.length}>
+      <Disclosure title={`Events (${mission.events.length})`}>
+        <Text style={t.note}>Created {age(mission.createdAt, now)}</Text>
         {mission.events.length ? [...mission.events].reverse().map((event, index) => <View key={`${event.at}/${index}`} style={s.event}>
           <Text style={s.eventTime}>{age(event.at, now)}</Text><Text style={s.eventText}>{event.text}</Text>
         </View>) : <Text style={t.note}>No events recorded.</Text>}
-      </Section>
+      </Disclosure>
     </ScrollView>
     {me?.role === "owner" ? <View style={s.dock} onLayout={event => setDockHeight(event.nativeEvent.layout.height)}>
       <SteerBox value={direction} onChange={setDirection} placeholder="Steer the coordinator…"
@@ -186,14 +190,15 @@ export function MissionDetail({ connection, id }: { connection: Connection; id: 
 
 function Decision({ question, options, recommendation, enabled, onAnswer }: { question: string; options: string[]; recommendation?: DecisionRecommendation; enabled: boolean; onAnswer: (text: string) => void }) {
   const [text, setText] = useState("");
-  return <Card attention style={s.decision}>
-    <Text style={s.decisionQuestion}>{question}</Text>
+  const draft = text.trim();
+  return <View style={s.decision}>
+    <Text accessibilityRole="header" style={s.decisionQuestion}>{question}</Text>
     {recommendation ? <RecommendationBlock recommendation={recommendation} /> : null}
     <DecisionOptions options={options} recommendation={recommendation} disabled={!enabled} onAnswer={onAnswer} />
     <TextInput accessibilityLabel="Write an answer" value={text} onChangeText={setText} multiline maxLength={8000}
-      placeholder="Or write your answer…" placeholderTextColor={theme.colors.placeholder} editable={enabled} style={s.answerInput} />
-    <Button compact title="Send answer" disabled={!enabled || !text.trim()} onPress={() => onAnswer(text.trim())} />
-  </Card>;
+      placeholder={options.length ? "Or write an answer…" : "Write your answer…"} placeholderTextColor={theme.colors.placeholder} editable={enabled} style={s.answerInput} />
+    {draft ? <Button compact title="Send answer" disabled={!enabled} onPress={() => onAnswer(draft)} /> : null}
+  </View>;
 }
 
 const s = StyleSheet.create({
@@ -201,11 +206,16 @@ const s = StyleSheet.create({
   empty: { alignItems: "center", gap: 12, padding: 28 },
   body: { paddingHorizontal: 16, paddingBottom: 28 },
   heading: { gap: 8, paddingTop: 4 },
-  chips: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 7 },
+  statusLine: { flexDirection: "row", alignItems: "center", gap: 8 },
+  statusText: { flex: 1, fontSize: 16, fontWeight: "600", color: theme.colors.ink },
+  statusWarning: { color: theme.colors.warningInk },
+  statusError: { color: theme.colors.error },
+  primaryAction: { marginTop: 12, alignItems: "flex-start" },
   controls: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  decision: { marginTop: 8, gap: 9 },
-  decisionQuestion: { fontSize: 15, fontWeight: "600", lineHeight: 22, color: theme.colors.ink },
-  answerInput: { minHeight: 54, maxHeight: 150, borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.message, padding: 10, color: theme.colors.ink, backgroundColor: theme.colors.paper, fontSize: 14, lineHeight: 20 },
+  decisions: { marginTop: 16, gap: 16 },
+  decision: { gap: 9, paddingBottom: 14, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  decisionQuestion: { fontSize: 17, fontWeight: "600", lineHeight: 22, color: theme.colors.ink },
+  answerInput: { minHeight: 54, maxHeight: 150, borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.message, padding: 10, color: theme.colors.ink, backgroundColor: theme.colors.paper, fontSize: 15, lineHeight: 22 },
   subtask: { minHeight: 58, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 9, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   pressed: { backgroundColor: theme.colors.secondarySurface },
   subtaskIcon: { width: 22, alignItems: "center" },
@@ -214,7 +224,7 @@ const s = StyleSheet.create({
   rowNote: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
   record: { gap: 6, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   event: { flexDirection: "row", gap: 10, paddingVertical: 9, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  eventTime: { minWidth: 42, maxWidth: "28%", fontSize: 12, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
-  eventText: { flex: 1, fontSize: 13, lineHeight: 19, color: theme.colors.ink },
+  eventTime: { minWidth: 42, maxWidth: "28%", fontSize: 13, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
+  eventText: { flex: 1, fontSize: 15, lineHeight: 22, color: theme.colors.ink },
   dock: { paddingHorizontal: 16, paddingTop: 6, paddingBottom: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule, backgroundColor: theme.colors.paper },
 });

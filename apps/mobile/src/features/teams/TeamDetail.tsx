@@ -77,7 +77,7 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
   });
   function back() {
     if (router.canGoBack()) router.back();
-    else router.replace({ pathname: "/", params: { machine, view: "teams" } });
+    else router.replace({ pathname: "/(tabs)/sessions", params: { machine, view: "teams" } });
   }
   const openSession = (sessionId: string) => router.push({ pathname: "/session/[id]", params: { id: sessionId, machine } });
   const owns = me?.role === "owner" && team && !team.goal && !team.missionId && team.status !== "cancelled";
@@ -87,6 +87,7 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
   const controls = teamControls(team, me?.role, fresh);
   const offered = teamControls(team, me?.role, true);
   const canContinue = canContinueBlockedTeam(team, me?.role);
+  const offerResume = (team.status === "paused" || team.resumable) && !team.deliveryReceipt && !canContinue;
   const board = boardPoll.data?.items ?? [];
   const boardNow = boardPoll.data?.at ?? 0;
   const boardItem = findBoardItem(board, "team", id);
@@ -125,6 +126,7 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
   const coordinatorNow = coordinator ? listed.get(coordinator.sessionId)?.attention.now : undefined;
   const latest = coordinatorNow || team.events.at(-1)?.text;
   const checksNow = team.checks.filter(check => check.revision === team.revision);
+  const failedChecks = checksNow.filter(check => check.status === "failed").length;
   const { done, total } = teamProgress(team);
   const profileOf = (member?: TeamMember, task?: TeamTask): ModelProfile | undefined => member?.modelProfile
     ?? [...(team.lineup?.implementers ?? []), ...(team.lineup?.escalations ?? [])].find(value => value.id === task?.agentProfileId);
@@ -216,7 +218,7 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
     <ScrollView style={s.fill} contentContainerStyle={s.body} keyboardShouldPersistTaps="handled" stickyHeaderIndices={[1]}
       refreshControl={<RefreshControl refreshing={poll.refreshing} onRefresh={poll.refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       <View style={s.head}>
-        <Text style={t.title} accessibilityRole="header" numberOfLines={3}>{team.title}</Text>
+        <Text style={t.title} accessibilityRole="header">{team.title}</Text>
         <Text style={s.crumb}>{project}{team.goal ? ` · goal cycle ${team.goal.cycle}` : ""} · {shortDate(team.createdAt)}</Text>
         <View style={s.chips}>
           <Chip kind={kind} fraction={fraction} label={TEAM_LABELS[team.status]} tone={kind === "attention" || kind === "paused" ? "attention" : kind === "blocked" ? "error" : undefined} accessibilityLabel={`State: ${TEAM_LABELS[team.status]}`} />
@@ -228,7 +230,6 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
         <FuseBanner connection={connection} projectId={team.projectId} role={me?.role} online={fresh} names={projectId => me?.projects?.find(value => value.id === projectId)?.name} />
         <Text style={s.workerStatus}>{workerStatus(team)}</Text>
         {team.linear?.reason ? <Text style={t.warning}>{team.linear.reason}</Text> : null}
-        <LinearIssueDetail tracking={team.linear} fresh={fresh} />
       </View>
       <View style={s.sticky}>
         <Segmented value={tab} onChange={setTab} options={[
@@ -240,40 +241,44 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
       </View>
 
       {tab === "overview" ? <View>
-        <Card style={s.console}>
-          <PhaseTrack phases={teamPhases(team)} kind={kind} />
-          <View style={s.stats}>
-            <Stat icon={<ProgressBar done={done} total={total} width={34} />} value={total ? `${done}/${total}` : "—"} caption="Tasks" label={`${done} of ${total} tasks integrated`} />
-            <Stat icon={<Glyph name="people" size={14} color={theme.colors.mutedInk} />} value={`${working.length}/${current.length}`} caption="Agents" label={`${working.length} of ${current.length} agents working`} onPress={() => setTab("agents")} />
-            {checksNow.length ? <Stat icon={<StatusIcon kind={checksNow.some(check => check.status === "failed") ? "blocked" : "done"} size={13} />} value={`${checksNow.filter(check => check.status === "passed").length}/${checksNow.length}`} caption="Checks" label={`${checksNow.filter(check => check.status === "passed").length} of ${checksNow.length} checks passed`} onPress={() => setTab("activity")} /> : null}
-            <Text style={s.rev}>rev {team.revision}</Text>
-          </View>
-          {latest ? <View style={s.lead}>
-            <Avatar label={lead?.label ?? providerName(team.provider)} provider={lead?.provider ?? team.provider} size={22} state={coordinator && live(coordinator) ? "live" : undefined} />
-            <Text style={[t.body, s.fill]} numberOfLines={2}>{latest}</Text>
-          </View> : null}
-          {team.reason && !approvals.length && !sessionsPoll.loading ? <Text style={kind === "blocked" ? t.error : t.warning}>{team.reason}</Text> : null}
-          {owns ? <View style={s.controls}>
-            {(team.status === "paused" || team.resumable) && !team.deliveryReceipt && !canContinue ? <Button compact busy={Boolean(request.pending?.label === "Resume" && request.busy)} glyph="play" title="Resume" disabled={!controls.resume || locked} onPress={() => send("/resume", "Resume")} />
-              : offered.pause ? <Button compact busy={Boolean(request.pending?.label === "Pause" && request.busy)} secondary glyph="pause" title="Pause" disabled={!controls.pause || locked} onPress={() => send("/pause", "Pause")} /> : null}
-            <Button compact busy={Boolean(request.pending?.label === "Cancellation" && request.busy)} secondary glyph="close" title="Cancel…" disabled={!controls.cancel || locked} onPress={() => Alert.alert("Cancel this team?", "Stops its agents. Work and evidence stay.", [
-              { text: "Keep running", style: "cancel" },
-              { text: "Cancel team", style: "destructive", onPress: () => send("/cancel", "Cancellation") },
-            ])} />
-          </View> : team.goal || cancelOrphan ? <View style={s.controls}>
-            {team.goal ? <Button compact secondary glyph="target" title={`Goal cycle ${team.goal.cycle}`} onPress={() => router.push({ pathname: "/goal/[id]", params: { id: team.goal!.id, machine } })} /> : null}
-            {cancelOrphan ? <Button compact secondary glyph="close" title="Cancel…" busy={Boolean(request.pending?.label === "Cancellation" && request.busy)} disabled={!controls.cancel || locked}
-              onPress={() => cancelAlert("Stops this blocked run. Work and evidence stay. A run still controlled by a live goal or mission cannot be cancelled here.")} /> : null}
-          </View> : null}
-        </Card>
+        {owns && offerResume ? <Button compact busy={Boolean(request.pending?.label === "Resume" && request.busy)} glyph="play" title="Resume" disabled={!controls.resume || locked} onPress={() => send("/resume", "Resume")} /> : null}
         {decisions.length || approvals.length ? <Section title="Needs you" count={decisions.length + approvals.length}>
           {decisions.map(decision => <DecisionCard key={decision.id} decision={decision} member={team.members.find(member => member.memberId === decision.memberId)}
             disabled={!controls.answer || locked} onAnswer={text => send(`/decisions/${decision.id}/answer`, "Answer", { text })} />)}
           {team.status === "paused" && decisions.length ? <Text style={t.note}>Resume to answer.</Text> : null}
           {approvals.map(approvalCard)}
         </Section> : null}
+        <Card style={s.console}>
+          {latest ? <View style={s.lead}>
+            <Avatar label={lead?.label ?? providerName(team.provider)} provider={lead?.provider ?? team.provider} size={22} state={coordinator && live(coordinator) ? "live" : undefined} />
+            <Text style={[t.body, s.fill]} numberOfLines={2}>{latest}</Text>
+          </View> : null}
+          {team.reason && !approvals.length && !sessionsPoll.loading ? <Text style={kind === "blocked" ? t.error : t.warning}>{team.reason}</Text> : null}
+          <Disclosure title={`Progress · ${done}/${total} tasks · ${working.length} agents${failedChecks ? ` · ${failedChecks} failed checks` : ""}`}>
+            <PhaseTrack phases={teamPhases(team)} kind={kind} />
+            <View style={s.stats}>
+              <Stat icon={<ProgressBar done={done} total={total} width={34} />} value={total ? `${done}/${total}` : "—"} caption="Tasks" label={`${done} of ${total} tasks integrated`} />
+              <Stat icon={<Glyph name="people" size={14} color={theme.colors.mutedInk} />} value={`${working.length}/${current.length}`} caption="Agents" label={`${working.length} of ${current.length} agents working`} onPress={() => setTab("agents")} />
+              {checksNow.length ? <Stat icon={<StatusIcon kind={checksNow.some(check => check.status === "failed") ? "blocked" : "done"} size={13} />} value={`${checksNow.filter(check => check.status === "passed").length}/${checksNow.length}`} caption="Checks" label={`${checksNow.filter(check => check.status === "passed").length} of ${checksNow.length} checks passed`} onPress={() => setTab("activity")} /> : null}
+              <Text style={s.rev}>rev {team.revision}</Text>
+            </View>
+          </Disclosure>
+          {owns ? <Disclosure title="Team actions">
+            <View style={s.controls}>
+              {!offerResume && offered.pause ? <Button compact busy={Boolean(request.pending?.label === "Pause" && request.busy)} secondary glyph="pause" title="Pause" disabled={!controls.pause || locked} onPress={() => send("/pause", "Pause")} /> : null}
+              <Button compact busy={Boolean(request.pending?.label === "Cancellation" && request.busy)} secondary glyph="close" title="Cancel…" disabled={!controls.cancel || locked} onPress={() => Alert.alert("Cancel this team?", "Stops its agents. Work and evidence stay.", [
+                { text: "Keep running", style: "cancel" },
+                { text: "Cancel team", style: "destructive", onPress: () => send("/cancel", "Cancellation") },
+              ])} />
+            </View>
+          </Disclosure> : team.goal || cancelOrphan ? <View style={s.controls}>
+            {team.goal ? <Button compact secondary glyph="target" title={`Goal cycle ${team.goal.cycle}`} onPress={() => router.push({ pathname: "/goal/[id]", params: { id: team.goal!.id, machine } })} /> : null}
+            {cancelOrphan ? <Button compact secondary glyph="close" title="Cancel…" busy={Boolean(request.pending?.label === "Cancellation" && request.busy)} disabled={!controls.cancel || locked}
+              onPress={() => cancelAlert("Stops this blocked run. Work and evidence stay. A run still controlled by a live goal or mission cannot be cancelled here.")} /> : null}
+          </View> : null}
+        </Card>
 
-        {attempts.length ? <View style={s.gapTop}><Attempts attempts={attempts} current={id} machine={machine} now={boardNow} /></View> : null}
+        {attempts.length ? <Attempts attempts={attempts} current={id} machine={machine} now={boardNow} /> : null}
         {canContinue ? <Card style={s.gapTop}>
           <Text style={t.strong}>Continue this blocked run</Text>
           <Text style={t.note}>A fresh plan preserves the current work, linked issue, policies, and evidence. Required checks still apply. If delivery is uncertain, retry the same request instead of starting another.</Text>
@@ -326,7 +331,8 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
 
         <TeamOverviewGroups team={team} onSelectMember={showAgent} />
 
-        <Section title="Brief"><UnderstandingSummary connection={connection} team={team} /></Section>
+        <Disclosure title="Brief"><UnderstandingSummary connection={connection} team={team} /></Disclosure>
+        <LinearIssueDetail tracking={team.linear} fresh={fresh} />
       </View> : null}
 
       {tab === "tasks" ? <View>
@@ -390,13 +396,13 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
             {team.review.uiEvidence ? <Disclosure title="Interface evidence"><Text style={t.body}>{team.review.uiEvidence}</Text></Disclosure> : null}
           </> : <Text style={t.note}>None yet.</Text>}
         </Section>
-        <Section title="Changes">
+        <Disclosure title="Changes">
           <View style={s.keys}>
             {([["Branch", team.branch], ["Head", team.headCommit], ["Base", team.baseCommit], ["Workspace", team.workspace]] as const).filter(([, value]) => value).map(([label, value]) =>
               <View key={label} style={s.key}><Text style={s.keyLabel}>{label}</Text><Text selectable style={[t.mono, s.fill]} numberOfLines={1} ellipsizeMode="middle">{value}</Text></View>)}
           </View>
-        </Section>
-        <Section title="Request">
+        </Disclosure>
+        <Disclosure title="Request">
           <Clamp text={team.objective} lines={4} />
           {team.brief ? <Disclosure title="Opportunity brief · agent proposal">
             <Text style={t.strong}>{team.brief.title}</Text>
@@ -407,8 +413,8 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
             <Text style={t.body}>{team.brief.expectedOutcome}</Text>
             {team.brief.evidence.map((item, index) => <Text key={index} style={t.note}>{item.source}: {item.observation}</Text>)}
           </Disclosure> : null}
-        </Section>
-        {team.continuations?.length ? <Section title="Earlier blocked revisions" count={team.continuations.length}>
+        </Disclosure>
+        {team.continuations?.length ? <Disclosure title={`Earlier blocked revisions (${team.continuations.length})`}>
           {team.continuations.map(continuation => <View key={continuation.requestId} style={s.record}>
             <Text style={t.note}>Revision {continuation.revision} · continued {shortDate(continuation.at)}</Text>
             <Text style={t.body}>{continuation.reason}</Text>
@@ -425,17 +431,17 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
             {continuation.review ? <Disclosure title={`Reviewer assessment · ${continuation.review.verdict}`}><Text style={t.body}>{continuation.review.summary}</Text>{continuation.review.uiEvidence ? <Text style={t.note}>{continuation.review.uiEvidence}</Text> : null}</Disclosure> : null}
             {continuation.brief ? <Disclosure title="Preserved opportunity brief"><Text style={t.strong}>{continuation.brief.title}</Text><Clamp text={continuation.brief.problem} lines={4} />{continuation.brief.evidence.map((item, index) => <Text key={index} style={t.note}>{item.source}: {item.observation}</Text>)}</Disclosure> : null}
           </View>)}
-        </Section> : null}
-        {team.steering.length || answered.length ? <Section title="Directions and decisions" count={team.steering.length + answered.length}>
+        </Disclosure> : null}
+        {team.steering.length || answered.length ? <Disclosure title={`Directions and decisions (${team.steering.length + answered.length})`}>
           {team.steering.map((entry, index) => <View key={`${entry.at}/${index}`} style={s.record}><Text style={t.note}>{directionSourceLabel(entry.source)} · direction · rev {entry.revision} · {shortDate(entry.at)}</Text><Clamp text={entry.text} lines={3} /></View>)}
           {answered.map(decision => <View key={decision.id} style={s.record}><Text style={t.note}>Decision · rev {decision.revision}</Text><Text style={t.body}>{decision.question}</Text><Text style={t.strong}>{decision.answeredBy === "connector" ? decision.source?.name ?? "Connector" : decision.answeredBy === "coordinator" ? "Mission coordinator" : "You"}: {decision.answer}</Text><OutcomeNote recommendation={decision.recommendation} /></View>)}
-        </Section> : null}
-        {team.events.length ? <Section title="History" count={team.events.length}>
+        </Disclosure> : null}
+        {team.events.length ? <Disclosure title={`History (${team.events.length})`}>
           {[...team.events].reverse().slice(0, 6).map((event, index) => <HistoryRow key={`${event.at}/${index}`} at={event.at} day={team.updatedAt} text={event.text} />)}
           {team.events.length > 6 ? <Disclosure title={`Earlier · ${team.events.length - 6}`}>
             {[...team.events].reverse().slice(6).map((event, index) => <HistoryRow key={`${event.at}/${index}`} at={event.at} day={team.updatedAt} text={event.text} />)}
           </Disclosure> : null}
-        </Section> : null}
+        </Disclosure> : null}
       </View> : null}
     </ScrollView>
     <View style={s.dock} onLayout={(event) => setDockHeight(event.nativeEvent.layout.height)}>
@@ -528,9 +534,9 @@ const s = StyleSheet.create({
   empty: { padding: 30, gap: 15, alignItems: "center" },
   body: { paddingHorizontal: 16, paddingBottom: 24 },
   head: { gap: 8, paddingBottom: 12 },
-  workerStatus: { minHeight: 34, fontSize: 12, lineHeight: 17, color: theme.colors.mutedInk },
+  workerStatus: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
   workerControl: { gap: 4 },
-  crumb: { fontSize: 12, color: theme.colors.mutedInk },
+  crumb: { fontSize: 13, color: theme.colors.mutedInk },
   chips: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
   sticky: { backgroundColor: theme.colors.paper, paddingVertical: 6 },
   gapTop: { marginTop: 12 },
@@ -540,7 +546,7 @@ const s = StyleSheet.create({
   icon: { width: 18, alignItems: "center" },
   main: { flex: 1, gap: 2 },
   rowTitle: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink, flexShrink: 1 },
-  state: { fontSize: 12, fontWeight: "600", color: theme.colors.secondaryInk },
+  state: { fontSize: 13, fontWeight: "600", color: theme.colors.secondaryInk },
   now: { fontSize: 13, lineHeight: 18, color: theme.colors.ink },
   attentionText: { color: theme.colors.warningInk },
   approval: { paddingBottom: 10 },
@@ -551,7 +557,7 @@ const s = StyleSheet.create({
   prompt: { flexDirection: "row", alignItems: "center", gap: 12, padding: 12, borderRadius: theme.radius.card, backgroundColor: theme.colors.warningSurface },
   nowRow: { flexDirection: "row", alignItems: "center", gap: 10, minHeight: 54, paddingVertical: 10 },
   nowRule: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule },
-  nowTitle: { fontSize: 13, lineHeight: 18, color: theme.colors.ink },
+  nowTitle: { fontSize: 15, lineHeight: 21, color: theme.colors.ink },
   keys: { gap: 0 },
   key: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
   keyLabel: { width: 76, fontSize: 12, color: theme.colors.mutedInk },
@@ -561,10 +567,10 @@ const s = StyleSheet.create({
   output: { borderRadius: theme.radius.panel, backgroundColor: theme.colors.terminalSurface, maxHeight: 280, marginBottom: 8 },
   outputContent: { padding: 12 },
   outputText: { fontFamily: theme.mono, fontSize: 11, lineHeight: 16, color: theme.colors.terminalInk },
-  decisionMeta: { fontSize: 12, fontWeight: "600", color: theme.colors.warningInk },
+  decisionMeta: { fontSize: 13, fontWeight: "600", color: theme.colors.warningInk },
   options: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
   answer: { flexDirection: "row", alignItems: "flex-end", gap: 8, padding: 4, paddingLeft: 4, borderRadius: 22, backgroundColor: theme.colors.white },
-  answerInput: { flex: 1, minHeight: 38, maxHeight: 120, paddingHorizontal: 10, paddingVertical: 8, fontSize: 14, color: theme.colors.ink },
+  answerInput: { flex: 1, minHeight: 48, maxHeight: 120, paddingHorizontal: 10, paddingVertical: 8, fontSize: 15, color: theme.colors.ink },
   dock: { gap: 6, paddingHorizontal: 12, paddingTop: 6, paddingBottom: 10 },
   console: { gap: 10, marginTop: 8 },
   stats: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12 },

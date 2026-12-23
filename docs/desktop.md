@@ -287,8 +287,7 @@ keys are manually provisioned secrets, not expiring single-use enrollment codes.
 
 The Mac and phone both use the application-encrypted channel for direct and relay
 connections. A host without that endpoint fails connection; the phone no longer
-falls back to ordinary bearer HTTPS. Same-origin cookie login
-is a separate existing route. See [security](security.md#remote-machine-transport)
+falls back to ordinary bearer HTTPS. See [security](security.md#remote-machine-transport)
 for the trust boundary and the current protocol's lack of forward secrecy.
 
 ## Connect a cmux server

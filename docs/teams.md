@@ -35,8 +35,11 @@ briefing agent's reading of recorded activity. It is not completion or approval.
 
 A Team marked **ready for your review** has explicit reports for its current revision,
 passing configured checks, and an approving reviewer report. It does not
-establish product impact or human acceptance. The host does not push, open pull
-requests, merge into the original checkout, or deploy.
+establish product impact or human acceptance. The host does not merge into the
+original checkout or deploy. When the run has a GitHub repository, the host pushes
+each integrated head to a branch there unless `teams.publishHeads` is `false`. A run
+with a delivery setting also gets a delivery member, which opens the pull request or
+merges it.
 The paired CLI can bring a team's integrated branch into an ordinary local branch with `infinite team pull TEAM_ID`.
 
 A run started without its own title is named by its request's first line, and the
@@ -415,7 +418,7 @@ Runs also mirror their reports, integrations, check results, and owner direction
 
 Member entry tools are off by default. `config.teams.blackboard.tools` turns them on. The switch has no default, and it is part of the routine digest, so a routine blocks when it changes. A run pins the switch at creation only when it is `true` and the evidence store is ready. A run created otherwise keeps today's prompts and context files for its whole life. With the switch on, project managers, scouts, implementers, integrators, and reviewers get three tools: `entry_post`, `entry_list`, and `entry_get`. A post is one of `contract`, `finding`, `blocker`, or `handoff`, and a handoff needs the author's own task. Every member entry is a claim by its member, and it never changes an assignment, a scope, or the reporting rules. The session worker refuses a post that holds a private key, a known access token shape, the member's hook token or hook address, or a credential the host gave the session (a GitHub grant, an egress proxy password); the refusal names the field and never repeats the text. Caps per attempt: 20 posts and 64 KiB of bodies, 12 KiB per body, 16 KiB per request, and 256 KiB served across reads, with 200 read calls. A run holds at most 400 member entries. A member's context file carries a digest of at most 4,096 bytes. The owner withdraws an entry with `infinite team entry TEAM_ID ENTRY_ID withdraw`. Members then stop listing and getting it, and the owner still reads its body. The member tools declare their result types in `tools/list`, so a member's program can read a result's fields without printing it first. Each write result also carries its receipt sentence in `message`, because some clients show the model only the structured result.
 
-The host adds no `--allowedTools` for Claude members. The entry tools follow the profile's permission mode, as `report` does. A Claude profile whose own arguments set an allow-list must name `mcp__infinite_team__entry_post`, `mcp__infinite_team__entry_list`, and `mcp__infinite_team__entry_get`, or the provider refuses the three tools.
+The host adds `--allowedTools` only for Claude scouts: the built-in read tools, `report`, and the three entry tools when they are on. For other Claude members the entry tools follow the profile's permission mode, as `report` does. A Claude profile whose own arguments set an allow-list must name `mcp__infinite_team__entry_post`, `mcp__infinite_team__entry_list`, and `mcp__infinite_team__entry_get`, or the provider refuses the three tools.
 
 ## Workspace retention
 
@@ -922,7 +925,7 @@ Each commit is decided in this order:
 
 1. A root commit is `skipped`.
 2. A commit with no test file, or with no other file, is `skipped`. It leaves no row.
-3. A commit that breaks a rule in the table below is rejected with that rule's code. The table lists the codes in the order the host checks them.
+3. A commit that breaks a rule in the table below is rejected with that rule's code. The table lists the codes in the order the host checks them, except that a commit message over 24,000 characters is rejected before the revert check.
 4. A commit that breaks no rule becomes a `candidate`, and its groups are updated.
 
 A refused read or a failed read is not a rejection. It ends the pass, as described below.
@@ -961,7 +964,7 @@ Mining states:
 | `full` | The project or host material cap, or the 5,000-row limit, leaves no room. |
 | `failing` | A read failed. The next pass waits one hour. |
 
-Until the first pass, the visited, mined, skipped, and failure counts show `unknown`, never `0`.
+Before the first pass, the state is `waiting` and the visited, mined, skipped, and failure counts are `0`. The counts show `unknown` when mining is off or the store cannot be read.
 
 ### Groups
 
@@ -1018,8 +1021,8 @@ Validation outcomes:
 | Rejected | `not-fail-to-pass`, `guard-failed`, `flaky`, `too-slow`, `reference-too-wide` | A candidate is `rejected`. A valid task is `retired`. |
 | Rejected | `no-hidden-tests` | The reference changes no hidden test file that the diff can show. |
 | Rejected | `patch-missing`, `patch-too-large` | A stored patch is missing, or it is over 1 MiB. |
-| Rejected | `unreadable` | A sealed payload does not open. |
-| Retired | `anchor-missing` | The anchor or commit is no longer on the base branch. |
+| Rejected or retired | `unreadable` | A sealed payload does not open. A candidate is `rejected`. A valid task is `retired`. |
+| Rejected or retired | `anchor-missing` | The anchor or commit is no longer on the base branch. A candidate is `rejected`. A valid task is `retired`. |
 | Retired | `owner-retired` | The owner retired the task with `infinite eval retire`. |
 | Rejected | `unvalidated` | Three attempts ended undecided. |
 | Undecided | `report-missing`, `report-invalid`, `setup-failed` | One attempt is counted on the task. The job moves on to its next task. |
@@ -2902,9 +2905,10 @@ continue to reconcile across restarts.
 
 The linked issue is the task record for scope and human workflow state. The host
 re-reads both the parent and child before starting another member and checks
-tracking in the background every 30 seconds. If Linear is unavailable, the issue
-has been closed or archived, or its title or description has changed from the
-approved snapshot, the host blocks further work. Moves between open workflow
+tracking in the background every 30 seconds. If Linear is unavailable, the host
+starts no further member until tracking is synced again. If the issue has been
+closed or archived, or its title or description has changed from the approved
+snapshot, the host blocks further work. Moves between open workflow
 states are accepted. Read the recorded reason and obtain new approval for
 changed scope; a network recovery alone does not authorize different work. A cycle receives the
 recorded source issue as context; that context cannot expand its approved goal
@@ -2945,8 +2949,9 @@ that applies sets the pause:
 3. Otherwise, one minute, doubling each time the limit repeats, up to five
    minutes.
 
-Dates and reset times are read against the response's `Date` header, so a host
-clock that differs from Linear's does not shorten the pause. When the pause
+Dates and reset times are read against the response's `Date` header when the
+host clock differs from it by 5 seconds or more, so a wrong host clock does not
+shorten the pause by more than that. When the pause
 ends, one request asks Linear first. Other requests wait for its answer: another
 limit starts a new pause, and any answer without a limit reopens normal traffic.
 
@@ -3026,12 +3031,12 @@ The sealed host ledger records measured OpenCode token usage. Configure a `usage
 
 - **Prices** are USD per million tokens, keyed `provider/model`. `cacheRead` and `cacheWrite` default to the `input` price. Reasoning tokens bill at the `output` price.
 - **Catalog** prices cover DeepSeek Flash/V4 Pro and Meta Muse Spark/Contributor/Wonder, dated 2026-10-19, and Gemini 4 Hydrogen through Antigravity, estimated on 2026-12-02. DeepSeek weekday UTC peak windows are priced at twice the off-peak rate; Chinese public holidays are not modelled. Configured prices take precedence over the catalog, then OpenCode-reported cost is used. Each catalog entry records its source URL and date.
-- **Accounts** map provider/model globs to a metered or subscription account. `planUsd` is the configured fixed monthly fee. An owner can override a subscription account's fee; the override is stored in sealed host state and takes precedence over the config default. Account views include `planSource: "owner"` for an active override or `"config"` for a configured fee; the marker is omitted when neither supplies a fee. Resetting an override restores the config default. The DeepSeek balance key is read once from an absolute `apiKeyFile`; it is never logged or returned to clients. The host refreshes at most every 15 minutes and preserves the last good balance as stale after a failure. Meta has no balance in this view; other balances show `—` unless supplied by an official provider API.
+- **Accounts** map provider/model globs to a metered or subscription account. `planUsd` is the configured fixed monthly fee. An owner can override a subscription account's fee; the override is stored in sealed host state and takes precedence over the config default. Account views include `planSource: "owner"` for an active override or `"config"` for a configured fee; the marker is omitted when neither supplies a fee. Resetting an override restores the config default. The DeepSeek balance key is read once from an absolute `apiKeyFile`; it is never logged or returned to clients. The host refreshes the balance every 15 minutes at most, and an owner's refresh request runs once a minute at most. After a failed refresh the last good balance stays, marked stale. Meta has no balance in this view; other balances show `—` unless supplied by an official provider API.
 - **Budgets** are per provider, in USD, with a `day`, `week`, or `month` period. Periods are UTC, weeks start on Monday, and the period defaults to `month`.
 
 Every total carries an unpriced count. Clients mark incomplete priced totals with `≥` and do not turn missing usage or price into a zero-cost claim.
 
-For interactive sessions, production teams, and goals, host `usage.budgets` are informational: the host shows spent against budget and marks `over budget`, without pausing, refusing, or hiding production work because of spend. For replay eval trials and judge calibrations, host `usage.budgets` (alongside project `eval.providerBudgets`) are enforced fail-closed; see [Eval trials](#eval-trials) and [Judge calibration](#judge-calibration).
+For interactive sessions, production teams, and goals, host `usage.budgets` are informational: `GET /api/usage` returns each provider's spent amount and its budget, and the host never pauses, refuses, or hides production work because of spend. For replay eval trials and judge calibrations, host `usage.budgets` (alongside project `eval.providerBudgets`) are enforced fail-closed; see [Eval trials](#eval-trials) and [Judge calibration](#judge-calibration).
 
 OpenCode team members and OpenCode sessions started from the local UI report usage. Grok and OpenCode in a native terminal stay unmeasured, so their sessions, and team members that use them, show `Unmeasured`. Unmeasured work is counted separately and is never added to a total as zero.
 
@@ -3084,7 +3089,7 @@ Each observation is single-source or corroborated.
 - Codex terminal: the status row is single-source when first seen. It is corroborated when it persists across at least three consecutive screen checks spanning `attention.limitConfirmMs`, 30 seconds by default, with no other output change.
 - Codex app-server `usageLimitExceeded` and Claude `quota_auto_resume_*` notifications are corroborated on arrival.
 
-Observations are grouped into an episode held in the worker. An episode starts at the first observation. It ends after three consecutive screen checks with no match and no armed corroboration, after a notification that the limit lifted, or when the agent completes a turn that did not fail. Only a source that can report a failed turn counts: a Claude Code `Stop` hook, as distinct from `StopFailure`, or a native adapter's turn status. A Codex terminal turn end, from its `Stop` hook, notify, or OSC notification, cannot say the turn failed, so it ends nothing. An episode journals at most one single-source and one corroborated signal, in either order. A reset time stated by any observation carries onto the later ones. A successful turn also clears the session's displayed limit, and screen matching stays suppressed until a check sees no match.
+Observations are grouped into an episode held in the worker. An episode starts at the first observation. It ends after three consecutive screen checks with no match and no armed corroboration, after a notification that the limit lifted, or when the agent completes a turn that did not fail. Only a source that can report a failed turn counts: a Claude Code `Stop` hook, as distinct from `StopFailure`, or a native adapter's turn status. A Codex terminal turn end, from its `Stop` hook, notify, or OSC notification, cannot say the turn failed, so it ends nothing. An episode journals at most one single-source and one corroborated signal. A single-source signal that arrives after the corroborated one is not journaled. A reset time stated by any observation carries onto the later ones. A successful turn also clears the session's displayed limit, and screen matching stays suppressed until a check sees no match.
 
 ### What the host does
 
@@ -3631,10 +3636,11 @@ configured provider account. A provider failure leaves the assignment unresolved
 Run the [real-binary isolation test](../tests/opencode2-isolation.real.ts) on an isolated Linux x64 runner.
 It temporarily replaces the system policy directory, runs the pinned release, and restores the original entry.
 
-A goal snapshots its lineup at creation, and every cycle uses that snapshot.
+A goal snapshots its lineup at creation, and every cycle uses that snapshot. A
+standing goal takes a new snapshot of the host's lineup before each cycle.
 Standalone teams also snapshot their lineup. Each member records its provider
-and selected profile before launch. Restart, steering, question retries, and
-later cycles preserve those selections even if host configuration changes.
+and selected profile before launch. Restart, steering, and question retries
+preserve those selections even if host configuration changes.
 Credentials and permissions continue to come from the current provider
 configuration. Legacy single-provider teams retain their provider selection.
 
@@ -4001,7 +4007,7 @@ infinite repo init --autonomy supervised
 
 Omit `--autonomy` on a later `repo init` to keep the saved mode.
 
-Only the owner can change the mode, from the paired owner CLI. Members, other roles, and browser sessions cannot.
+Only an owner device key can change the mode. Members and other roles cannot.
 
 ## Shadow routing
 
@@ -4807,9 +4813,7 @@ cannot be read (`objective-record-invalid`), one a newer host wrote
 `404` with `objective-record-absent`. A `version` that is not a positive integer
 answers `400`. Error bodies carry a code and a fixed sentence, never record text.
 
-The legacy goal parallelism endpoint refuses owner capacity changes; each
-cycle's PM selects capacity for its work. The refusal uses `409` with
-`code: "agent-managed-capacity"`.
+Each cycle's PM selects capacity for its work, and no goal endpoint changes it.
 
 ### Teams
 
@@ -4833,7 +4837,7 @@ cycle's PM selects capacity for its work. The refusal uses `409` with
 | `POST /api/teams/:id/processes-ended` | `requestId` (UUID); states that a stopped command's or leftover processes have ended when the census reports `unknown` (not on the remote relay allowlist) | Owner |
 | `GET /api/teams/:id/members/:memberId/runtime`, `POST /api/teams/:id/members/:memberId/retire` | Inspect live process census or retire a member runtime tree (`SIGSTOP` -> `SIGKILL`) | Owner |
 | `POST /api/teams/:id/permissions/revoke`, `/routing/revoke` | `requestId`, `revision`; revokes active permission delegation or auto routing for the run | Owner |
-| `GET /api/teams/:id/bundle` | None; downloads the run's inspection bundle | Owner bearer key (owner CLI; session cookies refused) |
+| `GET /api/teams/:id/bundle` | None; downloads the run's inspection bundle | Owner |
 
 Related subsystem routes documented in their respective sections above and in [System Architecture](architecture.md#api-surface-index): `/api/routines/*` (scheduled routines), `/api/fuse` and `POST /api/fuse/close` (launch-rate fuse), `/api/permissions/*` (host permission agent journal, delegations, unlocks, and replay), `/api/routing/*` (project routing status and exploration pause/resume), `/api/outcomes/*` (outcome ledger), `/api/eval/*` (replay eval jobs and priors), and `/api/duels/judges/*` (judge calibrations).
 
@@ -5151,107 +5155,15 @@ A known goal or mission with no run answers `200` with zero runs, null
 `counts`, and empty cells. The remote relay refuses this route with `403` and
 `code: "remote-endpoint-denied"`.
 
-### Legacy import
+### Legacy rows
 
-`infinite usage outcomes import-legacy --file FILE [--dry-run] [--json]`
-imports the operator's own ledger. Only the owner can run it. The operator
-converts the ledger to JSON lines outside this repository. The CLI reads the
-file, and the host never reads a path. Each line is one outcome, and each line
-is an unauthenticated claim.
-
-The fields of a line:
-
-| Field | Rule |
-|---|---|
-| `id` | Required. Letters, digits, `.`, `_`, `:`, and `-`. 1 to 80 characters, starting with a letter or digit. |
-| `projectId` | Required. Lowercase letters, digits, and `-`. 1 to 80 characters. The project need not exist on this host. |
-| `profile` | Required. `provider` and `effort` (optional): lowercase letters, digits, and `-`, starting with a letter, 1 to 40 characters. `model`: letters, digits, `.`, `_`, `:`, `/`, and `-`, 1 to 120 characters. |
-| `label` | Optional. At most 40 characters, with no control character. |
-| `result` | Required. `accepted`, `rejected`, or `excluded`. |
-| `attempts` | Required. An integer from 1 to 100. |
-| `totalTokens` | Optional. An integer from 0 to 10^12. |
-| `elapsedMs` | Optional. An integer from 0 to 31,536,000,000. |
-| `reviewerModel` | Optional. The same form as `model`. |
-| `recordedAt` | Required. An ISO time with an offset, not later than the import. |
-| `supersedes` | Optional. The same form as `id`, and not equal to `id`. |
-
-An unknown key fails the line. One line looks like this:
-
-```json
-{"id":"op-2026-10-01-example","projectId":"alpha","profile":{"provider":"opencode","model":"model-a","effort":"high"},"label":"ABC-12","result":"accepted","attempts":1,"totalTokens":120000,"reviewerModel":"model-b","recordedAt":"2026-10-01T09:00:00Z"}
-```
-
-The limits are:
-
-- 20,000 lines in a file.
-- 1,024 bytes in a line.
-- 50 lines in a batch.
-- 50,000 legacy lines on a host.
-
-The CLI checks the whole file before it sends anything. A file with a wrong
-line, a blank line, or a repeated id with another body is refused, and the
-CLI prints `Line N: <reason>` for each error and `Nothing was sent.`. It then
-exits non-zero. A valid file goes out in batches of 50, in file order, one batch
-at a time. The command then prints `Line N: changed` or `Line N: conflict` for
-each refused line and one summary line, such as
-`Imported 3, repeated 0, superseded 0, expired 0, refused 0, removed 0.` It
-exits non-zero when a line was refused. `removed` counts the stored rows that a
-superseding line replaced. `--json` prints each line's number and outcome.
-
-A line becomes a row with these values:
-
-- Source `legacy`. Its outcome id is `legacy:` followed by a blind index of the
-  line's `id`. The operator's `id`, `label`, `projectId`, `reviewerModel`, and
-  `supersedes` stay in the sealed payload.
-- Profile `(legacy)` at epoch 0, role `implementer`, and a run id of its own.
-  No legacy row shares a cell with a production row.
-- `accepted`: integrated yes, accepted yes, firstPass yes only when `attempts`
-  is 1, and held unknown.
-- `rejected`: integrated unknown, accepted no, firstPass no, and held no. The
-  operator's ledger does not say whether rejected work was integrated.
-- `excluded`: disposition `host-stop`, exclusion `host`, and all four levels
-  unknown.
-
-The host gives each line one of six outcomes:
-
-- `imported`: the line is stored as a new row.
-- `repeated`: the same id came with the same body, so nothing changes.
-- `superseded`: a line that the host holds replaces this id, so the line is not
-  stored.
-- `expired`: `recordedAt` is older than the retention window.
-- `changed`: the id is known with another body. The line is refused. To change
-  an outcome, the operator issues a new id with `supersedes`.
-- `conflict`: the outcome id belongs to a row that the import did not write.
-  The line is refused.
-
-A refused line does not stop the other lines of its batch. A replay changes
-nothing. What the host stores depends on the set of lines, not on their order
-or on where the file is cut into batches. A line that was itself superseded
-still replaces the line it names. So a chain of `supersedes` keeps only its
-last line, and a cycle keeps no line. This holds for one body per id: of two
-bodies under one id, the first that the host sees stays, and the other is
-`changed`.
-
-`--dry-run` writes nothing. It decides each batch against what the host holds,
-so it reports what a real import of that batch would. In a file of more than
-50 lines, a later batch does not see an earlier one: a line that repeats or
-supersedes a line of an earlier batch reads `imported`.
-
-Legacy rows appear only in `display` cells that name the `legacy` source, such
-as `GET /api/outcomes?sources=legacy`. They never enter the Models scorecard,
-a `decision` read, or a roll-up. The host never recomputes a legacy row. A
-legacy row is kept `teams.outcomes.retentionDays` after its `recordedAt`, and a
-line recorded longer ago than that is `expired` when it is imported.
-
-`POST /api/outcomes/legacy` is the route behind the command. It is owner only.
-The body holds `dryRun` and 1 to 50 `lines`. The route has no request id,
-because a replay is idempotent by line id. It answers `400` with
-`code: "legacy-invalid"` and no detail for a body that does not parse, so no
-key or value of the operator's file comes back in an error. It answers `403`
-for a caller that is not the owner, `409` with
-`code: "legacy-limit"` when the host would exceed 50,000 legacy lines, and
-`503` when the store is unavailable. The remote relay refuses this route with
-`403` and `code: "remote-endpoint-denied"`.
+An earlier release could import the operator's own ledger as rows with the
+source `legacy`. The import command and its route no longer exist. A host that
+imported lines keeps those rows. They appear only in `display` cells that name
+the source, such as `GET /api/outcomes?sources=legacy`, and never enter the
+Models scorecard, a `decision` read, or a roll-up. The host never recomputes a
+legacy row, and removes it `teams.outcomes.retentionDays` after its
+`recordedAt`.
 
 ### Other route rules
 

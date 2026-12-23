@@ -5,7 +5,7 @@ import type { CellGrid } from "../render/cell.js";
 import { DoubleBuffer, FrameScheduler, type CursorDirective, type EmitColorDepth } from "../render/diff.js";
 import { XtermPane } from "../render/xterm-pane.js";
 import { ComposerController, type ComposerState, type DraftStoreAdapter } from "../state/composer.js";
-import { activeQueueDecision, decisionTargetKey } from "../state/decision-queue.js";
+import { activeQueueDecision, answerRevision, decisionTargetKey } from "../state/decision-queue.js";
 import {
   boardItemIdentity, canPerformMutation, createInitialWorkbenchState, currentDeepView,
   deriveSyncContext, orderedBoardItems, reduceWorkbench, topOverlay,
@@ -583,7 +583,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     const submitted = composer.submit();
     if (!submitted.ok) { setStatus(`Cannot submit draft (${submitted.reason}).`); return; }
     const planned = planComposerMutation(state, submitted.text, submitted.requestId, now());
-    if (!planned.ok) { composer.confirmRefused(submitted.requestId); setStatus(planned.message); return; }
+    if (!planned.ok) { composer.confirmRefused(submitted.requestId); if (planned.overlay) dispatch({ type: "update-overlay", overlay: planned.overlay }); setStatus(planned.message); return; }
     composerRequestTargets.set(submitted.requestId, planned.mutation.targetKey);
     const releaseUnstartedSubmit = (targetKey: string, requestId: string) => {
       if (state.mutations.entries[targetKey]?.requestId !== requestId) {
@@ -758,7 +758,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         const matched = state.decisions.decisions.find(d => d.kind === target.kind && d.origin.id === target.id);
         if (!matched) { dispatch({ type: "set-status-message", message: "No open decision for the selected item." }); return; }
         state = { ...state, decisions: { ...state.decisions, activeKey: matched.key, selectedAnswers: [], destructiveConfirm: null } };
-        dispatch({ type: "push-overlay", overlay: { kind: "decision-inline", decisionKey: matched.key, targetKind: target.kind, targetId: target.id } });
+        dispatch({ type: "push-overlay", overlay: { kind: "decision-inline", decisionKey: matched.key, targetKind: target.kind, targetId: target.id, revision: answerRevision(matched) } });
         return;
       }
       case "custom-answer": dispatch({ type: "set-focus-area", focus: "composer" }); return;

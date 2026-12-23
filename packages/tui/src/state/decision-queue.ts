@@ -12,6 +12,7 @@ import type {
 
 export const ANSWERED_RESTORE_READ = 5;
 export const seenRevision = (prompt: { revision?: string }) => (prompt.revision === undefined ? {} : { revision: prompt.revision });
+export const answerRevision = (decision: QueueDecision) => (decision.kind === "session" ? decision.prompt.revision : decision.revision);
 export const DESTRUCTIVE_CONFIRM_PHRASE = "allow";
 export const DECISION_DRIFT_NOTICE = "The selected decision changed. Review the latest state before answering.";
 

@@ -52,7 +52,8 @@ If you find existing private information while working, remove or replace it and
 - Compare a rewrite or a port with the code it replaces on generated inputs before the old code is removed. State improvement work as a measured baseline, a numeric target, and the command that measures both.
 - Read a test file's result from its exit status, not from the `# tests` count. With `--test-force-exit`, Node can end a file's process before its last reports reach the parent, so the count can run short while the exit status still covers every test. `npm test` does not pass the flag. To show that a particular test ran, find its name in the output, or run the file without the flag under a `timeout`.
 - Product, design, and protocol context: `PRODUCT.md`, `DESIGN.md`, `docs/architecture.md`, `docs/security.md`.
-- To run a disposable host, read its state, and capture evidence, follow `.agents/skills/verify-infinite/SKILL.md`.
+- To run a disposable host, read its state, and capture evidence, follow `.agents/skills/verify-infinite/SKILL.md`. `.claude/skills/verify-infinite` is a link to that directory for Claude Code. Edit the `.agents` copy.
+- When you review a change, also apply `REVIEW.md`.
 - Do not weaken the honesty rules in `PRODUCT.md`: the host never infers task completion or approves a provider permission on its own. A separate permission agent may decide current one-shot requests only under the owner's recorded workspace delegation, with guarded delivery; it never decides its own request, and the owner's five interrupt classes always need the owner's own answer. Until the earlier repository-level delegation is removed, a strong coordinator may decide current one-shot requests of a team run that the permission agent does not serve, only under explicit owner delegation, with recorded scope and guarded delivery.
 
 ## Writing

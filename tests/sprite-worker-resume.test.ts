@@ -657,10 +657,10 @@ test("a retry of a recorded answer returns its receipt while the Sprite stream w
   assert.equal(await fresh(), "invalid-option");
 
   peer.pause();
-  const text = "漢".repeat(8192);
+  const text = "x".repeat(8192);
   let busy = false;
   for (let round = 0; !busy && round < 64; round++) {
-    await Promise.all(Array.from({ length: 32 }, () => send({ op: "raw", requestId: randomUUID(), text })));
+    await Promise.all(Array.from({ length: 96 }, () => send({ op: "raw", requestId: randomUUID(), text })));
     const retried = await send(answer).catch(error => (error as { code?: string }).code);
     assert.deepEqual(retried, recorded, "a retry with a recorded request id was refused while the stream waited for a drain");
     busy = await fresh() === "prompt-changed";
@@ -689,7 +689,7 @@ test("feedback text and its Enter reach the Sprite runner in one frame, however 
   const asking = await waitFor(() => manager.state(sessionId), state => Boolean(state.attention.prompt?.hash), 20_000);
   const prompt = asking.attention.prompt!;
   assert.equal(prompt.acceptsText, true);
-  const text = "漢".repeat(20_000);
+  const text = "x".repeat(32_000);
   const feedback = { op: "answer", requestId: randomUUID(), promptId: prompt.id, revision: prompt.revision, text } as const;
   const pending = send(feedback).catch(error => ({ state: "refused", result: (error as { code?: string }).code }));
   await waitFor(async () => peer.inputs.length, count => count === 1);

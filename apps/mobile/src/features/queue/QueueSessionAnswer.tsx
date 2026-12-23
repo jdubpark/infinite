@@ -12,7 +12,7 @@ import { useAnswer } from "../session/useAnswer";
 import { useControlSync, useSessionControl } from "../session/useSessionControl";
 import { t } from "../teams/parts";
 import { controlStep, ownerPrompt, QUEUE_SESSION_POLL_MS, type QueueDecision } from "./model";
-import { answerConfirmation, permissionChoices, sameChoices, samePrompt } from "./permissionChoices";
+import { answerConfirmation, permissionChoices, promptKey, samePrompt } from "./permissionChoices";
 
 type SessionQueueDecision = Extract<QueueDecision, { kind: "session" }>;
 
@@ -45,8 +45,10 @@ export function QueueSessionAnswer({ connection, decision, permitted, online, on
   const handlers = useRef({ onClosed, onSending });
   useEffect(() => { handlers.current = { onClosed, onSending }; });
   const unconfirmed = answering.status.kind === "error" && answering.status.retry;
-  const stale = unconfirmed && sentFor !== undefined && !sameChoices(sentFor, decision.prompt);
-  useEffect(() => { handlers.current.onSending(sending || (unconfirmed && !stale)); }, [sending, unconfirmed, stale]);
+  const live = session?.attention.state === "needs-you" ? session.attention.prompt : undefined;
+  const stale = unconfirmed && sentFor !== undefined &&
+    (!samePrompt(sentFor, decision.prompt) || (live !== undefined && !samePrompt(sentFor, live)));
+  useEffect(() => { handlers.current.onSending(!stale && (sending || unconfirmed)); }, [sending, unconfirmed, stale]);
   useEffect(() => () => handlers.current.onSending(false), []);
   useEffect(() => {
     if (!sent || closed.current) return;
@@ -57,17 +59,17 @@ export function QueueSessionAnswer({ connection, decision, permitted, online, on
 
   const step = controlStep({ requiresControl, hasLease: Boolean(control.lease), holderLabel: control.holder?.label });
   const choices = permissionChoices(decision.prompt);
-  const live = session?.attention.state === "needs-you" ? session.attention.prompt : undefined;
   const current = samePrompt(decision.prompt, live);
   const available = permitted && online && focused && poll.online && running && current && !answering.forbidden;
   const canClaim = step.kind === "take" && !step.takeover;
   const enabled = available && !control.busy && !sending && !sent && !stale && (step.kind !== "take" || canClaim);
 
+  const shown = promptKey(decision.prompt);
   useLayoutEffect(() => {
     const invalidate = () => { generation.current++; };
     const unsubscribe = onForegroundChange(invalidate);
     return () => { invalidate(); unsubscribe(); };
-  }, [connection, decision.key, decision.prompt.hash, available]);
+  }, [connection, decision.key, shown, available, stale]);
 
   async function submit(option?: number, text?: string, retry = false) {
     if (!enabled || !inForeground() || inFlight.current || (unconfirmed && !retry)) return;

@@ -57,7 +57,7 @@ export function spritePlacementBlockers(
     if (!(config.members?.roles ?? SPRITE_MEMBER_ROLES).some(role => role === member.role)) blockers.push("role-disabled");
   }
   if (supported(provider)) {
-    const { claude, agyCloudCode, agyUserInfo } = config.connectors;
+    const { claude, agyCloudCode, agyUserInfo } = config.connectors ?? {};
     if (provider === "claude" ? !claude : !agyCloudCode || !agyUserInfo) blockers.push("connectors-missing");
     else if (provider !== "claude" && !agyReady) blockers.push("connector-unready");
   }

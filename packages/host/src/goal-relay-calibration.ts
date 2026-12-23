@@ -33,8 +33,6 @@ function settled({ run, prepared, pending, deliveryAttempt, halt, leftover, deli
     reviewer?.modelProfile?.tier === "strong" && reviewer.modelProfile.provider === (reviewer.provider ?? run.provider);
 }
 
-// The host saves the receipt before it fetches the merge and compares trees. Only a settled
-// merged run proves that comparison succeeded. The member report alone cannot prove it.
 export function settledRelayMerge(stored: Stored, delivery: TeamDelivery): boolean {
   const { run, checkHead, deliveryReviewApproval: approval, deliveryReviewLineage: lineage } = stored;
   const { headCommit: head, deliveryReceipt: receipt, members } = run;
@@ -80,8 +78,6 @@ export function mergedCalibrationLineage(anchor: Stored, pair: readonly Stored[]
     reviewers.add(approval.reviewerMemberId);
     for (const family of writers) contributors.add(family);
   }
-  // Include the validated tree's authors only for these measurements. The delivery gate
-  // keeps the original empty lineages and continues to hold both runs.
   const authors = rebaseDeliveryReviewLineage(anchor.deliveryReviewLineage, anchor.run.headCommit!, baseline);
   return includeDeliveryReviewContributors(authors, baseline, [...contributors]);
 }

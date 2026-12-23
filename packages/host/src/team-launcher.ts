@@ -55,8 +55,8 @@ import { assertTeamExecutionIdentity } from "./team-creator.js";
 import type { StartInProject, Stored, TeamServiceOptions } from "./teams.js";
 import { plannerMemoryForRun } from "./memory/planner-context.js";
 import { assertRelayLaunch, relayStartGuard } from "./goal-relay-isolation.js";
-import { relayPermissionPlan, type RelayPermissionHost } from "./goal-relay-authority.js";
-import { relayImageSetupMatches, relayWorkspaceSetup, separableProjectContext } from "./goal-relay-placement.js";
+import type { RelayPermissionHost } from "./goal-relay-authority.js";
+import { assertRelayPlan, relayWorkspaceSetup, separableProjectContext } from "./goal-relay-placement.js";
 
 export type LimitSwitch = LimitObservation & { at: string; seq: number };
 const stopRefused = (error: unknown) => error instanceof TeamStopRefused ||
@@ -69,6 +69,7 @@ async function checkReadWorkspace(member: TeamMember, prefix: TeamCommand | unde
     throw error;
   }
 }
+
 const occupiesSlot = (member: TeamMember) =>
   (!isDeferredWorkerMember(member) && ["queued", "running", "unavailable"].includes(member.status)) ||
   (member.status === "reported" && !member.exitConfirmedAt);
@@ -743,8 +744,7 @@ export class TeamLauncher {
     if (run.relayApplied && !separableProjectContext(projectContext, run.projectId, config.projects.find(p => p.id === run.projectId)!.path))
       throw new TeamError(409, "relay-isolation-required", "The isolated assignment cannot accept shared project context.");
     const plan = spritePlan(config, run, member, assignment(member), projectContext, context, manager.headlessChannel);
-    if (run.relayApplied && (!plan || !relayPermissionPlan(run, member.role, plan) || !relayImageSetupMatches(config, run.projectId, member.role, plan.setup)))
-      throw new TeamError(409, "relay-isolation-required", "The assignment cannot run in an isolated Sprite.");
+    assertRelayPlan(stored, member.role, config, plan);
     if (!plan) {
       if (required) throw new TeamError(409, "sprite-launch-failed", "The search member's Sprite cannot use a private host path.");
       delete member.sprite;

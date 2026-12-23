@@ -259,6 +259,7 @@ export async function relayFixture(t: TestContext, options: { setup?: true; mixe
       const startedAt = now();
       const result = await session.run({ command: setup, phase: "setup", context: "setup" }, 30000);
       assert.equal(result.status, "passed");
+      assert.equal(result.exitCode, 0);
       run.checks.push({ command: setup, phase: "setup", startedAt, finishedAt: now(), receiptId: session.receipt.id,
         revision: run.revision, round: run.round, status: result.status, exitCode: result.exitCode, headCommit: head, output: result.output });
     }

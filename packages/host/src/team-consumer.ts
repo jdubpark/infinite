@@ -5,7 +5,8 @@ import { setStoredMemberPrompt, teamDeliveryBranch, teamPromptSpec, type BuiltPr
 import { reviewEvidenceProblems } from "./team-acceptance.js";
 import { checkFeedback } from "./team-check-output.js";
 import { runCheckCommands, type CheckBatch, type CheckIdentity } from "./team-check-batch.js";
-import { assertRelayPlacement, type RelayPermissionHost } from "./goal-relay-placement.js";
+import type { RelayPermissionHost } from "./goal-relay-authority.js";
+import { assertRelayPlacement } from "./goal-relay-placement.js";
 import { spriteChecksEnabled } from "./sprites/check-run.js";
 import { runSpriteChecks, spriteImageSetup } from "./team-sprite-checks.js";
 import type { RouterStart, RoutingRecorder } from "./routing-recorder.js";

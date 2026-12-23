@@ -157,7 +157,7 @@ test("the scheduler narrows only the clean worker pool and runs each checkout se
   assert.doesNotMatch(context.bytes.toString(), /isolationDigest|relayApplied|gpt-6.2-sol|infinite-metric latency|Private prior strategy/);
 });
 
-test("a clean handoff preserves the delegated scope and revalidates it after a restart", { timeout: 120_000 }, async t => {
+for (const changed of [false, true]) test(`a clean handoff checks the ${changed ? "replaced" : "unchanged"} delegation after restart`, { timeout: 120_000 }, async t => {
   const { f, openTeam, owner, records, streams } = await relayFixture(t);
   const { goal } = owner, project = f.config.projects[0]!, team = project.team!;
   team.permissions = { mode: "coordinator", scope: "Inspect only the assigned engine.", maxDecisions: 3 };
@@ -193,6 +193,7 @@ test("a clean handoff preserves the delegated scope and revalidates it after a r
   enroll("Inspect files for the task.");
   assert.deepEqual(ordinary.relayReadiness(project.id), { ready: true, reasons: [] });
   const prior = await start(ordinary);
+  await ordinary.cancel(prior.run.id, { requestId: randomUUID(), revision: prior.run.revision });
   await ordinary.close();
   assert.ok(!prior.run.relayApplied, "prior cycles did not have this delegation");
   assert.ok(prior.relayAuthorityDigest);
@@ -210,16 +211,28 @@ test("a clean handoff preserves the delegated scope and revalidates it after a r
   assert.equal(stored.run.goal?.previousWork.length, 0);
   const read = async () => f.readRecord<Stored>("team", stored.run.id);
   const before = streams.length;
-  enroll("Keep every change with the owner.");
+  if (changed) enroll("Keep every change with the owner.");
   const restored = open();
   assert.deepEqual(restored.relayReadiness(project.id), { ready: true, reasons: [] });
   restored.start();
-  const stopped = await waitFor(read, state => state.run.status === "blocked" || state.run.members.some(m => m.status === "running"), 20_000);
-  assert.equal(stopped.run.status, "blocked");
-  assert.equal(stopped.run.blockCode, "relay-isolation-required");
-  assert.equal(stopped.relayAuthorityDigest, stored.relayAuthorityDigest);
-  assert.equal(streams.slice(before).filter(s => s.command.argv.at(-1) === ".git/infinite-team-context.json").length, 0);
+  const next = await waitFor(read, state => state.run.status === "blocked" || state.run.members.some(m => m.status === "running"), 20_000);
+  assert.equal(next.relayAuthorityDigest, stored.relayAuthorityDigest);
   assert.equal(agent.turns.length, 0);
+  const contexts = streams.slice(before).filter(s => s.command.argv.at(-1) === ".git/infinite-team-context.json");
+  if (changed) {
+    assert.equal(next.run.status, "blocked");
+    assert.equal(next.run.blockCode, "relay-isolation-required");
+    assert.equal(contexts.length, 0);
+  } else {
+    assert.ok(next.run.members[0]?.sprite?.name, next.run.reason);
+    assert.equal(contexts.length, 1);
+    const text = contexts[0].bytes.toString(), context = JSON.parse(text);
+    assert.equal(context.runId, stored.run.id);
+    assert.deepEqual(context.authority.permissions, team.permissions);
+    assert.equal(context.configuredProject.permissions, undefined);
+    assert.equal(text.includes(prior.relayAuthorityDigest), false);
+    assert.doesNotMatch(text, /Inspect files for the task|Private prior strategy|relayApplied|infinite-metric latency/);
+  }
 });
 
 test("a coordinator limit switch uses the same configured profile in placement and fallback resolution", async t => {

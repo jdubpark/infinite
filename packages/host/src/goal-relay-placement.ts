@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import { relayAuthority, relayPermissionProfile, type RelayPermissions, type RelayPermissionHost } from "./goal-relay-authority.js";
+import { relayBinding, relayPermissionPlan, relayPermissionProfile, type RelayPermissions, type RelayPermissionHost } from "./goal-relay-authority.js";
 import { autonomyOf, type AutonomyMode } from "./autonomy.js";
 import { evaluatorProfiles, intentCheckPin, startMode, verdictPin } from "./evaluator-profiles.js";
 import { canonicalJson } from "./evidence/crypto.js";
@@ -9,7 +9,7 @@ import { familyOf } from "./permission-families.js";
 import type { ProjectContexts } from "./project-context.js";
 import { spriteChecksEnabled } from "./sprites/check-run.js";
 import { assertGuestPaths, checkCredentials } from "./sprites/guest-input.js";
-import { spritePlacementBlockers, spriteProfile, type SpritePlacementBlocker } from "./sprites/member-spec.js";
+import { spritePlacementBlockers, spriteProfile, type SpritePlacementBlocker, type SpritePlan } from "./sprites/member-spec.js";
 import type { SpritesService } from "./sprites/service.js";
 import type { TeamKernel } from "./team-kernel.js";
 import { spriteImageSetup } from "./team-sprite-checks.js";
@@ -18,7 +18,6 @@ import { TeamError } from "./team-workspace.js";
 import type { Stored, TeamServiceOptions } from "./teams.js";
 import type { Config } from "./types.js";
 
-export type { RelayPermissionHost };
 export type RelaySprites = Pick<SpritesService, "config"> & { agy?: { ready(): boolean } };
 type Placement = { config: Config; projectId: string; sprites?: RelaySprites; relayPermissions?: RelayPermissions; lineup: TeamLineup; autonomy?: AutonomyMode };
 type Role = TeamMember["role"];
@@ -89,8 +88,8 @@ function placementFor({ config, sprites, relayPermissions, projectId, lineup, au
   if (!isolatedCheckout || !team || team.establishChecks || !guestChecks(team.checks)) reasons.push("checks-isolation");
   if (!isolatedSetup(team?.setup) || !isolatedSetup(override, true) ||
       !isDeepStrictEqual(override, config.sprites?.members?.setup?.[projectId])) reasons.push("setup-isolation");
-  const authorityDigest = relayAuthority(config, projectId, relayPermissions);
-  if (team?.permissions && !authorityDigest) reasons.push("permission-isolation");
+  const { ready, digest: authorityDigest } = relayBinding(config, projectId, relayPermissions);
+  if (!ready) reasons.push("permission-isolation");
   if (team?.delivery) reasons.push("delivery-isolation");
   const flags = { mission: false, handoff: false };
   if (verdictPin({ ...team?.objective, ...flags })) reasons.push("evaluator-isolation");
@@ -106,7 +105,7 @@ function placementFor({ config, sprites, relayPermissions, projectId, lineup, au
       else if (!blockers.includes("provider-unsupported") && guest?.golden) {
         try {
           const launch = spriteProfile(config, provider, profile);
-          if (team?.permissions && !relayPermissionProfile(launch.provider, launch.profile)) blockers.push("profile-ineligible");
+          if (authorityDigest && !relayPermissionProfile(launch.provider, launch.profile)) blockers.push("profile-ineligible");
         }
         catch { blockers.push("profile-ineligible"); }
       }
@@ -203,7 +202,14 @@ export function assertRelayPlacement({ run, relayIsolationDigest, relayAuthority
   return placement;
 }
 
-export function relayImageSetupMatches(config: Config, projectId: string, role: Role, actual: TeamCommand | undefined) {
+export function assertRelayPlan(stored: Stored, role: Role, config: Config, plan?: SpritePlan) {
+  const { run } = stored;
+  if (!run.relayApplied) return;
+  if (!plan || !relayPermissionPlan(stored, role, plan) || !relayImageSetupMatches(config, run.projectId, role, plan.setup))
+    throw new TeamError(409, "relay-isolation-required", "The assignment cannot run in an isolated Sprite.");
+}
+
+function relayImageSetupMatches(config: Config, projectId: string, role: Role, actual: TeamCommand | undefined) {
   const setup = config.projects.find(project => project.id === projectId)?.team?.setup;
   const expected = role === "intent-checker" ? undefined : config.sprites?.members?.setup?.[projectId] ?? setup;
   return isolatedSetup(actual, true) && isDeepStrictEqual(expected, actual);

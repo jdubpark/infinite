@@ -624,7 +624,7 @@ def verified_tree(config: dict, state: Path, tree: str, command_digest: str) -> 
     return verified
 
 
-def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner: str | None, leases: ExitStack) -> None:
+def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner: str | None, leases: ExitStack) -> bool:
     queue_lock_path = job_path.with_suffix(".queue.lock")
     with leases:
         with queue_lock(queue_lock_path):
@@ -649,12 +649,12 @@ def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner
                     publish_current(config, sha, job["result"], job["description"], api)
                     job["publishedResult"] = job["result"]
                     atomic_json(job_path, job)
-                return
+                return False
             if job.get("superseded") is True or HEADS.is_superseded(job, heads, digest):
                 apply_superseded(config, job_path, job, api)
-                return
+                return False
             if assigned_runner is None:
-                return
+                return False
             if verification_attempts(job) >= MAX_ATTEMPTS:
                 job["result"] = "error"
                 job["description"] = "Cloud verification could not complete"
@@ -664,7 +664,7 @@ def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner
                 publish_current(config, sha, "error", job["description"], api)
                 job["publishedResult"] = "error"
                 atomic_json(job_path, job)
-                return
+                return False
             if not job.get("pendingPublished"):
                 try:
                     publish_current(config, sha, "pending", "Cloud verification queued", api)
@@ -739,7 +739,7 @@ def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner
                     apply_superseded(config, job_path, current, api)
                 else:
                     atomic_json(job_path, current)
-                return
+                return False
             if validated_capacity_wait:
                 job["admissionWaits"] = int(job.get("admissionWaits", 0)) + 1
                 job["lastAdmissionWaitAt"] = int(time.time())
@@ -755,6 +755,7 @@ def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner
                 publish_current(config, sha, current["result"], current["description"], api)
                 current["publishedResult"] = current["result"]
                 atomic_json(job_path, current)
+    return validated_capacity_wait
 
 
 run_pending = partial(HEADS.run_pending, run_job=run_job, is_capacity_wait_recoverable=is_capacity_wait_recoverable, deps=HEADS_DEPS)

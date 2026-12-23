@@ -30,7 +30,14 @@ test("Codex refuses a paid or different account and requires positive isolated t
     await assert.rejects(openReviewThread(app(t, scenario), account), /could not be verified/, scenario);
 });
 
-for (const scenario of ["reviewer", "intent-checker", "switched", "shell", "failed", "refused", "cancel",
+test("Codex accepts one matching workspace routing notice after initialization and refuses other account events", async t => {
+  const thread = await openReviewThread(app(t, "reviewer"), account);
+  thread.close();
+  for (const scenario of ["premature", "wrong-plan", "late-plan", "wrong-auth", "unknown", "request", "duplicate"])
+    await assert.rejects(openReviewThread(app(t, scenario), account), /could not be verified/, scenario);
+});
+
+for (const scenario of ["reviewer", "intent-checker", "switched", "changed", "shell", "failed", "refused", "cancel",
   "limit", "no-diff", "partial-context", "partial-diff", "filtered", "paged", "split"]) {
   test("The Codex Sprite viewer and report channel handle " + scenario, { timeout: 30_000 }, async t => {
     const dir = mkdtempSync(join(tmpdir(), "review-"));

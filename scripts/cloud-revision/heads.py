@@ -19,6 +19,7 @@ from urllib.error import HTTPError, URLError
 SHA = re.compile(r"[0-9a-f]{40,64}\Z", re.ASCII)
 CLOSED_PULL_TTL = 7 * 24 * 60 * 60
 MAX_CLOSED_PULLS = 512
+CAPACITY_RETRY_SECONDS = 5
 SUPERSEDED_DESCRIPTION = "Cloud verification superseded by newer revision"
 
 
@@ -362,11 +363,12 @@ def attempt_key(job_path: Path, job: dict) -> AttemptKey:
 
 
 def run_pending(config: dict, state: Path, api: str, *,
-                run_job: Callable[[dict, Path, Path, str, str | None, ExitStack], None],
+                run_job: Callable[[dict, Path, Path, str, str | None, ExitStack], bool],
                 is_capacity_wait_recoverable: Callable[[Path, dict, dict], bool], deps: HeadsDeps) -> int:
     failures, active = 0, {}
     attempted, status_attempts = set(), set()
     settled: dict[Path, tuple[int, int]] = {}
+    retry_at: dict[tuple[Path, str], float] = {}
     digest = deps.config_digest(config)
     runners = config["runners"]
 
@@ -429,7 +431,9 @@ def run_pending(config: dict, state: Path, api: str, *,
                     return False
                 runner = None
                 if verify:
-                    for name in runners:
+                    now = time.monotonic()
+                    offers = {name: retry_at.get((job_path, name), 0.0) for name in runners}
+                    for name in sorted((name for name in runners if offers[name] <= now), key=offers.__getitem__):
                         path = state / "runners" / f"{name}.lock"
                         if locks.enter_context(try_lease(path, error_cls=deps.error_cls)):
                             runner = name
@@ -446,7 +450,7 @@ def run_pending(config: dict, state: Path, api: str, *,
                     attempted.add(key)
                 else:
                     status_attempts.add(key)
-                active[future] = (key, verify)
+                active[future] = (key, runner)
                 return True
         except Exception as error:
             attempted.add(key)
@@ -456,7 +460,7 @@ def run_pending(config: dict, state: Path, api: str, *,
     with ThreadPoolExecutor(max_workers=len(runners) + 1) as pool:
         while True:
             runnable, statuses = scan()
-            verifying = sum(verify for _, verify in active.values())
+            verifying = sum(runner is not None for _, runner in active.values())
             for _, key in runnable:
                 if verifying == len(runners):
                     break
@@ -470,9 +474,11 @@ def run_pending(config: dict, state: Path, api: str, *,
                 return failures
             done, _ = wait(active, timeout=0.2, return_when=FIRST_COMPLETED)
             for future in done:
-                key, _ = active.pop(future)
+                key, runner = active.pop(future)
                 try:
-                    future.result()
+                    if future.result():
+                        retry_at[key.path, runner] = time.monotonic() + CAPACITY_RETRY_SECONDS
+                        attempted.discard(key)
                 except Exception as error:
                     attempted.add(key)
                     record_failure(error)

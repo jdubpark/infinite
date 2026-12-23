@@ -1,4 +1,7 @@
 import test from "node:test";
+import { randomUUID } from "node:crypto";
+import { HeadlessPermissionChannel } from "../packages/host/src/permission-headless.js";
+import { permissionAgentFixture } from "./helpers/permission-agent.js";
 import assert from "node:assert/strict";
 import { GoalService } from "../packages/host/src/goals.js";
 import { beginRelay, type RelayDecision, type RelayJournal } from "../packages/host/src/goal-relay-launch.js";
@@ -152,6 +155,71 @@ test("the scheduler narrows only the clean worker pool and runs each checkout se
   assert.deepEqual(guest.configuredProject, { checks: team.checks, setup: team.setup });
   assert.deepEqual(guest.authority.lineup, stored.run.lineup);
   assert.doesNotMatch(context.bytes.toString(), /isolationDigest|relayApplied|gpt-6.2-sol|infinite-metric latency|Private prior strategy/);
+});
+
+test("a clean handoff preserves the delegated scope and revalidates it after a restart", { timeout: 120_000 }, async t => {
+  const { f, openTeam, owner, records, streams } = await relayFixture(t);
+  const { goal } = owner, project = f.config.projects[0]!, team = project.team!;
+  team.permissions = { mode: "coordinator", scope: "Inspect only the assigned engine.", maxDecisions: 3 };
+  const agent = permissionAgentFixture(project);
+  t.after(() => agent.close());
+  const enroll = (direction: string) => agent.delegation.delegate("workspace-one", { requestId: randomUUID(), direction }, { deviceId: "owner-device" });
+  const open = () => {
+    const teams = openTeam();
+    teams.usePermissionAgent(agent);
+    Object.assign(f.manager, { headlessChannel: new HeadlessPermissionChannel({
+      services: agent, key: f.key, runDir: f.config.runDir,
+      sessions: { meta() { throw new Error("No active request"); }, list: async () => [] },
+      teamLive: session => teams.permissionAgentLive(session),
+    }) });
+    t.after(() => teams.close());
+    return teams;
+  };
+  const start = async (teams: ReturnType<typeof open>) => {
+    f.writeRecord("goal", goal.id, { ...owner, fingerprint: "fixture", receipts: {}, relay: beginRelay(team.optimizationRelay) });
+    const goals = new GoalService(f.config, f.key, teams);
+    t.after(() => goals.close());
+    goals.start();
+    const next = await waitFor(async () => goals.get(goal.id), state => Boolean(state.activeTeamId) || state.status !== "running", 20_000);
+    await goals.close();
+    assert.ok(next.activeTeamId, next.reason);
+    const id = next.activeTeamId;
+    const stored = await waitFor(async () => f.readRecord<Stored>("team", id), state => state.prepared || state.run.status === "blocked", 20_000);
+    assert.ok(stored.prepared, stored.run.reason);
+    return stored;
+  };
+  const ordinary = open();
+  assert.ok(ordinary.relayReadiness(project.id).reasons.includes("permission-isolation"));
+  enroll("Inspect files for the task.");
+  assert.deepEqual(ordinary.relayReadiness(project.id), { ready: true, reasons: [] });
+  const prior = await start(ordinary);
+  await ordinary.close();
+  assert.ok(!prior.run.relayApplied, "prior cycles did not have this delegation");
+  assert.ok(prior.relayAuthorityDigest);
+  for (const saved of records) {
+    saved.run.permissions = prior.run.permissions;
+    saved.run.permissionDecisions = [];
+    saved.relayAuthorityDigest = prior.relayAuthorityDigest;
+    f.writeRecord("team", saved.run.id, saved);
+  }
+  const clean = open(), stored = await start(clean);
+  await clean.close();
+  assert.equal(stored.run.relayApplied, true);
+  assert.deepEqual(stored.run.permissions, team.permissions);
+  assert.equal(stored.relayAuthorityDigest, prior.relayAuthorityDigest);
+  assert.equal(stored.run.goal?.previousWork.length, 0);
+  const read = async () => f.readRecord<Stored>("team", stored.run.id);
+  const before = streams.length;
+  enroll("Keep every change with the owner.");
+  const restored = open();
+  assert.deepEqual(restored.relayReadiness(project.id), { ready: true, reasons: [] });
+  restored.start();
+  const stopped = await waitFor(read, state => state.run.status === "blocked" || state.run.members.some(m => m.status === "running"), 20_000);
+  assert.equal(stopped.run.status, "blocked");
+  assert.equal(stopped.run.blockCode, "relay-isolation-required");
+  assert.equal(stopped.relayAuthorityDigest, stored.relayAuthorityDigest);
+  assert.equal(streams.slice(before).filter(s => s.command.argv.at(-1) === ".git/infinite-team-context.json").length, 0);
+  assert.equal(agent.turns.length, 0);
 });
 
 test("a coordinator limit switch uses the same configured profile in placement and fallback resolution", async t => {

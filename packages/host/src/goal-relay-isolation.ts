@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { AutonomyMode } from "./autonomy.js";
 import { automaticMergeReviewReason } from "./delivery-review.js";
+import { permissionHistory, type RelayPermissions } from "./goal-relay-authority.js";
 import { assertRelayPlacement, relayContextReady, relayPlacement, type RelaySprites } from "./goal-relay-placement.js";
 import { keptCycles } from "./goal-standing.js";
 import { familyOf } from "./permission-families.js";
@@ -14,10 +15,11 @@ import { TeamError } from "./team-workspace.js";
 import type { Stored } from "./teams.js";
 import type { Config } from "./types.js";
 
-type History = Pick<Stored, "run" | "deliveryReviewLineage" | "deliveryReviewApproval" | "checkHead">;
+type History = Pick<Stored, "run" | "unfencedAnswers" | "relayAuthorityDigest" | "deliveryReviewLineage" | "deliveryReviewApproval" | "checkHead">;
 type Input = {
   config: Config;
   sprites?: RelaySprites;
+  relayPermissions?: RelayPermissions;
   projectContexts: Pick<ProjectContexts, "snapshot">;
   history: readonly History[];
   projectId: string;
@@ -58,11 +60,10 @@ function independentlyReviewed({ run, deliveryReviewApproval: approval, delivery
 }
 
 function intact(run: TeamRun) {
-  return !run.delivery && !run.permissions && run.revision === 1 && run.steering?.length === 0 && run.decisions?.length === 0 &&
-    !run.permissionsRevokedAt && !run.permissionRecovery && !run.permissionDecisions?.length && !run.permissionAgentDecisions?.length &&
+  return !run.delivery && run.revision === 1 && run.steering?.length === 0 && run.decisions?.length === 0 &&
     !run.recovery && !run.continuations?.length && !run.deliveryRecovery && !run.blackboard && !run.blockCode && !run.establishChecks &&
     !run.goal?.record?.register?.omitted && !run.tasks.some(task => task.limitations?.length) &&
-    !run.members.some(member => member.permissionBlocked || member.report?.kind === "blocked" || member.report?.kind === "question");
+    !run.members.some(member => member.report?.kind === "blocked" || member.report?.kind === "question");
 }
 
 export function goalRelayIsolation(input: Input, placement = relayPlacement(input)) {
@@ -73,16 +74,16 @@ export function goalRelayIsolation(input: Input, placement = relayPlacement(inpu
   const independentReview = Boolean(contributors && history.every(independentlyReviewed) &&
     !conflict && ![...contributors].some(family => reviewerFamilies.has(family)));
   const authorityIntact = Boolean(input.config.projects.find(project => project.id === input.projectId)?.team?.checks.length &&
-    history.every(item => intact(item.run)));
+    permissionHistory(input.config, input.projectId, input.relayPermissions, history) && history.every(item => intact(item.run)));
   const separableContext = history.every(({ run }) => !run.linear && !run.goal?.sourceIssue) && relayContextReady(input);
   return { isolatedCheckout, isolatedProvider, completeHistory: Boolean(contributors), independentReview, authorityIntact, separableContext };
 }
 
-export function assertRelayLaunch(stored: Stored, member: TeamMember, config: Config, sprites?: RelaySprites) {
+export function assertRelayLaunch(stored: Stored, member: TeamMember, config: Config, sprites?: RelaySprites, relayPermissions?: RelayPermissions) {
   const { run, deliveryReviewLineage: lineage, checkHead } = stored;
   if (!run.relayApplied) return;
   assertTeamExecutionIdentity(config, run, member.provider);
-  const placement = assertRelayPlacement(stored, config, sprites);
+  const placement = assertRelayPlacement(stored, config, sprites, relayPermissions);
   const profile = member.modelProfile;
   if (!run.goal?.parentRunId || run.replay || run.blackboard || run.linear || run.goal.sourceIssue || run.goal.record?.register?.omitted ||
       member.runId !== run.id || member.revision !== run.revision || member.entryTools || member.continuation || !profile ||
@@ -106,7 +107,7 @@ export function assertRelayLaunch(stored: Stored, member: TeamMember, config: Co
     throw new TeamError(409, "relay-isolation-required", "The selected profile is outside the isolated role assignment.");
 }
 
-export function relayStartGuard(host: Pick<LauncherHost, "records" | "config" | "options" | "manager">): BeforeStart {
+export function relayStartGuard(host: Pick<LauncherHost, "records" | "config" | "options" | "manager" | "relayPermissions">): BeforeStart {
   return (owner, name, provider) => {
     const stored = host.records.get(owner.runId);
     if (!stored) throw new SpriteSetupError("Missing team assignment before provider start.");
@@ -116,7 +117,7 @@ export function relayStartGuard(host: Pick<LauncherHost, "records" | "config" | 
         provider !== (member.provider ?? stored.run.provider) ||
         !relayContextReady({ config: host.config, projectId: stored.run.projectId, projectContexts: host.manager.projectContexts }))
       throw new SpriteSetupError("The isolated assignment changed before provider start.");
-    try { assertRelayLaunch(stored, member, host.config, host.options?.sprites); }
+    try { assertRelayLaunch(stored, member, host.config, host.options?.sprites, host.relayPermissions); }
     catch { throw new SpriteSetupError("The isolated assignment changed before provider start."); }
     if (provider === "antigravity" && !host.options?.sprites?.agy?.ready()) throw new SpriteConnectorHeld();
   };

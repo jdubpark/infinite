@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
+import { relayAuthority, relayPermissionProfile, type RelayPermissions, type RelayPermissionHost } from "./goal-relay-authority.js";
 import { autonomyOf, type AutonomyMode } from "./autonomy.js";
 import { evaluatorProfiles, intentCheckPin, startMode, verdictPin } from "./evaluator-profiles.js";
 import { canonicalJson } from "./evidence/crypto.js";
@@ -17,8 +18,9 @@ import { TeamError } from "./team-workspace.js";
 import type { Stored, TeamServiceOptions } from "./teams.js";
 import type { Config } from "./types.js";
 
+export type { RelayPermissionHost };
 export type RelaySprites = Pick<SpritesService, "config"> & { agy?: { ready(): boolean } };
-type Placement = { config: Config; projectId: string; sprites?: RelaySprites; lineup: TeamLineup; autonomy?: AutonomyMode };
+type Placement = { config: Config; projectId: string; sprites?: RelaySprites; relayPermissions?: RelayPermissions; lineup: TeamLineup; autonomy?: AutonomyMode };
 type Role = TeamMember["role"];
 export type RelayRoleBlocker = SpritePlacementBlocker | "golden-unavailable" | "profile-ineligible" | "no-independent-checker";
 export type RelayRoleBlockers = Partial<Record<"reviewer" | "intent-checker", RelayRoleBlocker[]>>;
@@ -78,7 +80,7 @@ export function relayPlacement(input: Placement) {
   return placementFor(input, input.sprites?.agy?.ready() === true);
 }
 
-function placementFor({ config, sprites, projectId, lineup, autonomy }: Placement, agyAvailable: boolean) {
+function placementFor({ config, sprites, relayPermissions, projectId, lineup, autonomy }: Placement, agyAvailable: boolean) {
   const project = config.projects.find(item => item.id === projectId);
   const team = project?.team, guest = sprites?.config;
   const override = guest?.members?.setup?.[projectId];
@@ -87,7 +89,8 @@ function placementFor({ config, sprites, projectId, lineup, autonomy }: Placemen
   if (!isolatedCheckout || !team || team.establishChecks || !guestChecks(team.checks)) reasons.push("checks-isolation");
   if (!isolatedSetup(team?.setup) || !isolatedSetup(override, true) ||
       !isDeepStrictEqual(override, config.sprites?.members?.setup?.[projectId])) reasons.push("setup-isolation");
-  if (team?.permissions) reasons.push("permission-isolation");
+  const authorityDigest = relayAuthority(config, projectId, relayPermissions);
+  if (team?.permissions && !authorityDigest) reasons.push("permission-isolation");
   if (team?.delivery) reasons.push("delivery-isolation");
   const flags = { mission: false, handoff: false };
   if (verdictPin({ ...team?.objective, ...flags })) reasons.push("evaluator-isolation");
@@ -101,7 +104,10 @@ function placementFor({ config, sprites, projectId, lineup, autonomy }: Placemen
       if (guest && (!guest.golden || provider === "antigravity" && !guest.golden.agy)) blockers.push("golden-unavailable");
       if (!familyOf(profile)) blockers.push("profile-ineligible");
       else if (!blockers.includes("provider-unsupported") && guest?.golden) {
-        try { spriteProfile(config, provider, profile); }
+        try {
+          const launch = spriteProfile(config, provider, profile);
+          if (team?.permissions && !relayPermissionProfile(launch.provider, launch.profile)) blockers.push("profile-ineligible");
+        }
         catch { blockers.push("profile-ineligible"); }
       }
       return blockers;
@@ -154,14 +160,14 @@ function placementFor({ config, sprites, projectId, lineup, autonomy }: Placemen
   const isolationDigest = reasons.length ? undefined : placementDigest({
     projectId, root: realpathSync(project!.path), source: project?.source, linear: project?.linear, mode, intent, lineup: selected,
     checks: team?.checks, projectSetup: team?.setup, establishChecks: team?.establishChecks, objective: team?.objective,
-    permissions: team?.permissions, delivery: team?.delivery, allowContributor: team?.routing?.allowContributor === true,
+    permissions: team?.permissions, authorityDigest, delivery: team?.delivery, allowContributor: team?.routing?.allowContributor === true,
     elevated: team?.features?.elevated, elevatedTokens: team?.features?.elevatedTokens,
     warmRepair: team?.warmRepair ?? config.teams?.warmRepair ?? false, commandPrefix: config.teams?.commandPrefix,
     golden: guest?.golden, agyTokenCommand: guest?.agyTokenCommand,
     setup: override, inputs: guest?.members?.setupInputs, connectors: guest?.connectors,
     agents: [...new Set([...roles.values()].flat().map(profile => profile.provider))].map(provider => config.agents[provider]),
   });
-  return { lineup: selected, roles, isolatedCheckout, reasons, isolationDigest, reviewerFamilies, conflict, intent,
+  return { lineup: selected, roles, isolatedCheckout, reasons, isolationDigest, authorityDigest, reviewerFamilies, conflict, intent,
     ...(Object.keys(roleBlockers).length ? { roleBlockers } : {}) };
 }
 
@@ -182,14 +188,17 @@ export function relayReadiness(input: Omit<Placement, "lineup"> & {
   return { ready: !reasons.length, reasons, ...(roleBlockers ? { roleBlockers } : {}) };
 }
 
-export function assertRelayPlacement({ run, relayIsolationDigest }: Pick<Stored, "run" | "relayIsolationDigest">, config: Config, sprites?: RelaySprites) {
+export function assertRelayPlacement({ run, relayIsolationDigest, relayAuthorityDigest }: Pick<Stored, "run" | "relayIsolationDigest" | "relayAuthorityDigest">,
+  config: Config, sprites?: RelaySprites, relayPermissions?: RelayPermissions) {
   if (!run.relayApplied) return;
   const placement = run.lineup && placementFor({
-    config, sprites, projectId: run.projectId, lineup: run.lineup, autonomy: autonomyOf(run),
+    config, sprites, relayPermissions, projectId: run.projectId, lineup: run.lineup, autonomy: autonomyOf(run),
   }, Boolean(sprites?.agy));
   if (!placement?.isolationDigest || relayIsolationDigest !== placement.isolationDigest ||
       !isDeepStrictEqual(run.lineup, placement.lineup) || run.intentCheck !== placement.intent ||
-      run.delivery || run.permissions || run.establishChecks || run.verification || run.verdicts)
+      relayAuthorityDigest !== placement.authorityDigest || run.permissionsRevokedAt ||
+      !isDeepStrictEqual(run.permissions, config.projects.find(p => p.id === run.projectId)?.team?.permissions) ||
+      run.delivery || run.establishChecks || run.verification || run.verdicts)
     throw new TeamError(409, "relay-isolation-required", "The isolated lineup, setup or required checks changed after the handoff.");
   return placement;
 }
@@ -200,10 +209,10 @@ export function relayImageSetupMatches(config: Config, projectId: string, role: 
   return isolatedSetup(actual, true) && isDeepStrictEqual(expected, actual);
 }
 
-export async function relayWorkspaceSetup(host: Pick<TeamKernel, "assertRunPath" | "config"> & { options?: TeamServiceOptions },
+export async function relayWorkspaceSetup(host: Pick<TeamKernel, "assertRunPath" | "config"> & RelayPermissionHost & { options?: TeamServiceOptions },
   stored: Stored, cwd: string, commit: string, setup: TeamCommand, signal: AbortSignal) {
   const { run } = stored, sprites = host.options?.sprites;
-  const placement = assertRelayPlacement(stored, host.config, sprites);
+  const placement = assertRelayPlacement(stored, host.config, sprites, host.relayPermissions);
   const team = host.config.projects.find(project => project.id === run.projectId)?.team;
   if (!sprites || !placement || !isDeepStrictEqual(setup, team?.setup))
     throw new TeamError(409, "relay-isolation-required", "The project setup requires an isolated Sprite.");
@@ -222,5 +231,5 @@ export async function relayWorkspaceSetup(host: Pick<TeamKernel, "assertRunPath"
       row.phase !== "setup" || row.status !== "passed" || row.exitCode !== 0 || !isDeepStrictEqual(row.command, setup))
     throw new TeamError(409, "team-setup-failed", "The configured setup did not pass in the isolated checkout.");
   signal.throwIfAborted();
-  assertRelayPlacement(stored, host.config, sprites);
+  assertRelayPlacement(stored, host.config, sprites, host.relayPermissions);
 }

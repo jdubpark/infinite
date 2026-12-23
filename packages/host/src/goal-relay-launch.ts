@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { autonomyOf, type AutonomyMode } from "./autonomy.js";
+import { permissionHistory, type RelayPermissions } from "./goal-relay-authority.js";
 import { relayPlacement } from "./goal-relay-placement.js";
 import { calibrationPreview, relayEvidence, type RelayEvidence, type RelayEvidenceInput } from "./goal-relay-evidence.js";
 import { goalRelayIsolation } from "./goal-relay-isolation.js";
@@ -82,28 +83,29 @@ export function relayStatus({ relay, launch }: Holder & { launch?: Launch }) {
   return relay ? structuredClone({ ...relay, ...(launch?.relay && { pending: launch.relay }) }) : { mode: "off" as const };
 }
 
-type Assessment = { owner: GoalHolder; pending: Launch; policy: OptimizationRelay; baseCommit?: string };
+type Assessment = { owner: GoalHolder; calibrationOwner: (id: string) => GoalHolder | undefined; pending: Launch; policy: OptimizationRelay; baseCommit?: string };
 type Runtime = {
   config: Config; sprites?: TeamServiceOptions["sprites"]; projectContexts: Pick<ProjectContexts, "snapshot">;
-  records: ReadonlyMap<string, Stored>; exploratory: RelayEvidenceInput["exploratory"];
+  relayPermissions: RelayPermissions; records: ReadonlyMap<string, Stored>; exploratory: RelayEvidenceInput["exploratory"];
 };
 
 export type CalibrationRequest = { owner: GoalHolder; evaluator: string };
 
 export function relayCalibration({ owner, evaluator }: CalibrationRequest, config: Config,
-  records: Runtime["records"], search: Pick<TeamService["searchRuntime"], "exploratory">) {
+  records: Runtime["records"], search: Pick<TeamService["searchRuntime"], "exploratory">, permissions: RelayPermissions) {
   const { goal, objectiveRecord } = owner;
   const project = config.projects.find(item => item.id === goal.projectId);
   if (!project?.team || !objectivePromptsOn(project) || !objectiveRegisterOn(project)) return { reason: "context" };
   try {
     return calibrationPreview({ goal, objective: objectiveRecord, configured: project.team.checks, setup: project.team.setup,
+      delivery: project.team.delivery, permissionHistory: prior => permissionHistory(config, goal.projectId, permissions, prior),
       lookup: id => records.get(id), exploratory: (run, task) => search.exploratory(run, task) }, evaluator);
   } catch {
     return { reason: "evidence-unavailable" };
   }
 }
 
-export function assessRelay({ owner, pending, policy, baseCommit }: Assessment, runtime: Runtime): RelayEvidence {
+export function assessRelay({ owner, pending, policy, baseCommit, calibrationOwner }: Assessment, runtime: Runtime): RelayEvidence {
   const { goal } = owner, { context, request } = pending;
   const { projectId, lineup } = goal;
   const project = runtime.config.projects.find(p => p.id === projectId);
@@ -120,13 +122,14 @@ export function assessRelay({ owner, pending, policy, baseCommit }: Assessment, 
   const caps = goalRelayIsolation(input, placement);
   const evidence = relayEvidence({ goal, policy, objective: owner.objectiveRecord, requestId: request.requestId, cycle: context.cycle,
     baseCommit, parentRunId: context.parentRunId, used: false, configured: project.team.checks, setup: project.team.setup,
-    features: project.team.features, lookup, exploratory: runtime.exploratory,
+    delivery: project.team.delivery, calibrationOwner, features: project.team.features, lookup, exploratory: runtime.exploratory,
+    permissionHistory: prior => permissionHistory(runtime.config, projectId, runtime.relayPermissions, prior),
     capabilities: { ...caps, pendingPermission: false, repair: false, experiment: false } });
   return evidence.reason === "eligible" ? { ...evidence, isolationDigest: placement.isolationDigest } : evidence;
 }
 
 export function prepareRelay(owner: Holder, pending: Launch, config: Config, teams: Pick<TeamService, "assessRelay">,
-  save: () => void): RelayGate | undefined {
+  save: () => void, calibrationOwner: Assessment["calibrationOwner"]): RelayGate | undefined {
   const { relay: journal, goal } = owner;
   if (!journal) return;
   const decide = () => {
@@ -135,7 +138,7 @@ export function prepareRelay(owner: Holder, pending: Launch, config: Config, tea
       ...(parent && { parentRunId: parent.teamId, baseCommit: parent.headCommit }) };
     const current = config.projects.find(project => project.id === goal.projectId)?.team?.optimizationRelay;
     return planRelay(journal, identity, current, policy => {
-      try { return teams.assessRelay({ owner, pending, policy, baseCommit: parent?.headCommit }); }
+      try { return teams.assessRelay({ owner, pending, policy, calibrationOwner, baseCommit: parent?.headCommit }); }
       catch { return { reason: "evidence-unavailable" }; }
     });
   };

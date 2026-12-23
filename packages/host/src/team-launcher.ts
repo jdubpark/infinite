@@ -55,6 +55,7 @@ import { assertTeamExecutionIdentity } from "./team-creator.js";
 import type { StartInProject, Stored, TeamServiceOptions } from "./teams.js";
 import { plannerMemoryForRun } from "./memory/planner-context.js";
 import { assertRelayLaunch, relayStartGuard } from "./goal-relay-isolation.js";
+import { relayPermissionPlan, type RelayPermissionHost } from "./goal-relay-authority.js";
 import { relayImageSetupMatches, relayWorkspaceSetup, separableProjectContext } from "./goal-relay-placement.js";
 
 export type LimitSwitch = LimitObservation & { at: string; seq: number };
@@ -68,7 +69,6 @@ async function checkReadWorkspace(member: TeamMember, prefix: TeamCommand | unde
     throw error;
   }
 }
-
 const occupiesSlot = (member: TeamMember) =>
   (!isDeferredWorkerMember(member) && ["queued", "running", "unavailable"].includes(member.status)) ||
   (member.status === "reported" && !member.exitConfirmedAt);
@@ -83,7 +83,7 @@ const configuredData = (data: MemberConfiguration) => ({
   promptVersion: data.promptVersion, guidance: data.guidance, knowledge: data.knowledge, routing: data.routing, shape: data.shape,
 });
 
-export type LauncherHost = Pick<TeamKernel, "records" | "manager" | "config" | "save" | "event" | "operation" | "assertRunPath" | "assertBudget" | "block"> & {
+export type LauncherHost = RelayPermissionHost & Pick<TeamKernel, "records" | "manager" | "config" | "save" | "event" | "operation" | "assertRunPath" | "assertBudget" | "block"> & {
   readonly options: TeamServiceOptions | undefined;
   readonly limits: Pick<ProviderLimits, "active" | "limited" | "history" | "observe">;
   readonly linear: Pick<LinearService, "updateTeam"> | undefined;
@@ -743,7 +743,7 @@ export class TeamLauncher {
     if (run.relayApplied && !separableProjectContext(projectContext, run.projectId, config.projects.find(p => p.id === run.projectId)!.path))
       throw new TeamError(409, "relay-isolation-required", "The isolated assignment cannot accept shared project context.");
     const plan = spritePlan(config, run, member, assignment(member), projectContext, context, manager.headlessChannel);
-    if (run.relayApplied && (!plan || !relayImageSetupMatches(config, run.projectId, member.role, plan.setup)))
+    if (run.relayApplied && (!plan || !relayPermissionPlan(run, member.role, plan) || !relayImageSetupMatches(config, run.projectId, member.role, plan.setup)))
       throw new TeamError(409, "relay-isolation-required", "The assignment cannot run in an isolated Sprite.");
     if (!plan) {
       if (required) throw new TeamError(409, "sprite-launch-failed", "The search member's Sprite cannot use a private host path.");
@@ -859,7 +859,7 @@ export class TeamLauncher {
     }
     const firstLaunch = !member.sprite && !member.scratchDirectory && !member.startedAt && !this.host.hasLaunch(member);
     const proposed = run.relayApplied && pendingSwitch ? { ...member, provider: pendingSwitch.fallback.provider, modelProfile: pendingSwitch.fallback } : member;
-    assertRelayLaunch(stored, proposed, this.host.config, sprites);
+    assertRelayLaunch(stored, proposed, this.host.config, sprites, this.host.relayPermissions);
     const rollback = pendingSwitch ? commitProviderLimitSwitch(run, member, pendingSwitch, text => this.host.event(stored, text), stored) : () => false;
     const notes: RunEvent[] = [], note = (text: string) => { notes.push(...eventsAppendedBy(run, () => this.host.event(stored, text))); };
     const undoSwitch = () => {

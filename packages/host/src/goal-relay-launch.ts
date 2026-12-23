@@ -18,7 +18,7 @@ import type { Config } from "./types.js";
 export { relayReadiness } from "./goal-relay-placement.js";
 
 type RelayMode = "auto" | "shadow";
-type Identity = { goalId: string; revision: number; cycle: number; requestId: string; parentRunId?: string; baseCommit?: string };
+type Identity = { goalId: string; revision: number; cycle: number; requestId: string; parentRunId?: string; baseCommit?: string; reviewedHead?: string };
 type Receipt = RelayDecision & { started: true; use?: "applied" | "simulated" };
 export type RelayDecision = Identity & Omit<RelayEvidence, "reason"> & {
   version: 1; mode: RelayMode;
@@ -29,7 +29,7 @@ export type RelayJournal = {
   version: 1; mode: RelayMode; profileDigest?: string; usedRevision?: number;
   eligibleBoundaries: number; applied: number; simulatedUses: number; recent: Receipt[];
 };
-export type RelayGate = (head?: string) => { clean: boolean; profileDigest?: string; isolationDigest?: string; register?: RegisterDigest };
+export type RelayGate = (head?: string, startCommit?: string) => { clean: boolean; profileDigest?: string; isolationDigest?: string; register?: RegisterDigest };
 type Holder = GoalHolder & { relay?: RelayJournal };
 type Launch = { autonomy?: AutonomyMode; request: { requestId: string }; context: TeamGoalContext; wake?: unknown; relay?: RelayDecision };
 
@@ -128,25 +128,28 @@ export function assessRelay({ owner, pending, policy, baseCommit, calibrationOwn
   return evidence.reason === "eligible" ? { ...evidence, isolationDigest: placement.isolationDigest } : evidence;
 }
 
-export function prepareRelay(owner: Holder, pending: Launch, config: Config, teams: Pick<TeamService, "assessRelay">,
+export function prepareRelay(owner: Holder, pending: Launch, config: Config, teams: Pick<TeamService, "assessRelay" | "get">,
   save: () => void, calibrationOwner: Assessment["calibrationOwner"]): RelayGate | undefined {
   const { relay: journal, goal } = owner;
   if (!journal) return;
   const decide = () => {
     const parent = latestReviewed(goal.cycles);
+    const merged = parent?.status === "merged";
+    const baseCommit = merged ? teams.get(parent.teamId).deliveryReceipt?.mergeCommit : parent?.headCommit;
     const identity = { goalId: goal.id, revision: goal.revision, cycle: pending.context.cycle, requestId: pending.request.requestId,
-      ...(parent && { parentRunId: parent.teamId, baseCommit: parent.headCommit }) };
+      ...(parent && { parentRunId: parent.teamId, baseCommit, ...(merged && { reviewedHead: parent.headCommit }) }) };
     const current = config.projects.find(project => project.id === goal.projectId)?.team?.optimizationRelay;
     return planRelay(journal, identity, current, policy => {
-      try { return teams.assessRelay({ owner, pending, policy, calibrationOwner, baseCommit: parent?.headCommit }); }
+      try { return teams.assessRelay({ owner, pending, policy, calibrationOwner, baseCommit }); }
       catch { return { reason: "evidence-unavailable" }; }
     });
   };
   pending.relay ??= decide();
   save();
-  return head => {
+  return (head, startCommit) => {
     const planned = pending.relay!;
-    if (planned.proposed === "clean" && (planned.baseCommit !== head || planned.parentRunId !== pending.context.parentRunId))
+    if (planned.proposed === "clean" && ((planned.reviewedHead ?? planned.baseCommit) !== head ||
+        planned.baseCommit !== (startCommit ?? head) || planned.parentRunId !== pending.context.parentRunId))
       throw new TeamError(409, "parent-workspace-changed", "The reviewed goal base changed before the scheduled handoff.");
     const current = decide();
     const checked = recheckRelay(planned, current);

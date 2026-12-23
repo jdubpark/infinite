@@ -8,21 +8,24 @@ import { commitId } from "./team-kernel.js";
 import type { TeamDelivery, TeamRun } from "./team-types.js";
 import type { Stored } from "./teams.js";
 
-function writerFamilies(run: TeamRun) {
+export type RelayHistory = Pick<Stored, "run" | "checkHead" | "deliveryReviewApproval" | "deliveryReviewLineage" |
+  "unfencedAnswers" | "relayAuthorityDigest" | "source" | "pending" | "deliveryAttempt" | "halt" | "leftover"> & { prepared?: boolean };
+
+export function writerFamilies(run: TeamRun) {
   const writers = run.members.filter(member => member.role === "implementer" || member.role === "integrator");
-  if (!run.tasks.length || run.tasks.some(task => task.revision !== run.revision || task.status !== "integrated" ||
+  if (!writers.length || !run.tasks.length || run.tasks.some(task => task.revision !== run.revision || task.status !== "integrated" ||
     task.limitations?.length || !writers.some(member => member.role === "implementer" && member.memberId === task.memberId &&
       member.taskId === task.id && member.report?.kind === "result"))) return;
   const families = new Set<string>();
   for (const member of writers) {
     const family = member.modelProfile && familyOf(member.modelProfile);
-    if (!family || member.modelProfile?.provider !== (member.provider ?? run.provider)) return;
+    if (!family || member.runId !== run.id || member.revision !== run.revision || member.modelProfile?.provider !== (member.provider ?? run.provider)) return;
     families.add(family);
   }
   return families;
 }
 
-function settled({ run, prepared, pending, deliveryAttempt, halt, leftover, deliveryReviewApproval }: Stored, delivery: TeamDelivery) {
+function settled({ run, prepared, pending, deliveryAttempt, halt, leftover, deliveryReviewApproval }: RelayHistory, delivery: TeamDelivery) {
   const reviewer = run.members.find(member => member.memberId === deliveryReviewApproval?.reviewerMemberId);
   return prepared && !pending && !deliveryAttempt && !halt && !leftover && isDeepStrictEqual(run.delivery, delivery) &&
     run.revision === 1 && !run.recovery && !run.deliveryRecovery && !run.deliveryRecoveryAttempts &&
@@ -33,7 +36,7 @@ function settled({ run, prepared, pending, deliveryAttempt, halt, leftover, deli
     reviewer?.modelProfile?.tier === "strong" && reviewer.modelProfile.provider === (reviewer.provider ?? run.provider);
 }
 
-export function settledRelayMerge(stored: Stored, delivery: TeamDelivery): boolean {
+export function settledRelayMerge(stored: RelayHistory, delivery: TeamDelivery): boolean {
   const { run, checkHead, deliveryReviewApproval: approval, deliveryReviewLineage: lineage } = stored;
   const { headCommit: head, deliveryReceipt: receipt, members } = run;
   if (delivery.mode !== "merge" || run.status !== "merged" || !settled(stored, delivery) || !head || !commitId.test(head) ||
@@ -52,7 +55,13 @@ export function settledRelayMerge(stored: Stored, delivery: TeamDelivery): boole
     Date.parse(receipt.reportedAt) <= Date.parse(run.updatedAt);
 }
 
-export function followsRelayParent(parent: TeamRun, { run, source }: Stored) {
+export function reviewedStart(stored: RelayHistory, delivery?: TeamDelivery) {
+  const { run } = stored;
+  if (delivery) return settledRelayMerge(stored, delivery) ? run.deliveryReceipt!.mergeCommit : undefined;
+  if (run.status === "ready-for-review" && !run.delivery && !run.deliveryReceipt) return run.headCommit;
+}
+
+export function followsRelayParent(parent: TeamRun, { run, source }: Pick<Stored, "run" | "source">) {
   if (!parent.headCommit || parent.status === "merged" && !parent.deliveryReceipt) return false;
   const startCommit = parent.status === "merged" ? parent.deliveryReceipt?.mergeCommit : undefined;
   return run.goal?.parentRunId === parent.id && Boolean(parent.workspace) && source?.path === parent.workspace &&

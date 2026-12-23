@@ -72,7 +72,7 @@ test("a served member's dialog is decided by the permission agent and answered o
   const decisionId = randomUUID();
   const run = await servedRun(() => ({ kind: "allow", decisionId, strongTier: false }));
   try {
-    const decided = await waitFor(() => run.service.get(run.runId), view => view.permissionAgentDecisions?.some(item => item.result === "allowed") === true, 45000);
+    const decided = await waitFor(async () => run.service.get(run.runId), view => view.permissionAgentDecisions?.some(item => item.result === "allowed") === true, 45000);
     assert.equal(run.calls.decide.length, 1, "one decision for one dialog");
     const request = run.calls.decide[0]!;
     assert.equal(request.requester.kind, "team-member");
@@ -91,7 +91,7 @@ test("a served member's dialog is decided by the permission agent and answered o
     assert.equal(recorded.delivery, "receipt");
     for (const key of Object.keys(recorded)) assert.ok(HOST_DECISION_FIELDS.includes(key), `run status holds host fields only: ${key}`);
     assert.ok(decided.events.some(event => event.text === `The permission agent allowed a provider request (member ${recorded.memberId}, ${recorded.role}).`));
-    const settled = await waitFor(() => run.service.get(run.runId), view => ["ready-for-review", "blocked"].includes(view.status), 120000);
+    const settled = await waitFor(async () => run.service.get(run.runId), view => ["ready-for-review", "blocked"].includes(view.status), 120000);
     assert.equal(settled.status, "ready-for-review", JSON.stringify({ reason: settled.reason, events: settled.events.slice(-5) }));
     assert.equal(run.calls.decide.length, 1, "a delivered dialog is never decided again");
     assert.deepEqual(run.calls.ended, [run.runId], "the pipeline hears once that the run ended");
@@ -102,7 +102,7 @@ test("a reject reaches the member only through its one-shot reject option, and r
   const decisionId = randomUUID();
   const run = await servedRun(() => ({ kind: "reject", decisionId, code: "unrelated", notice: requesterNotice("unrelated") }));
   try {
-    const decided = await waitFor(() => run.service.get(run.runId), view => view.permissionAgentDecisions?.some(item => item.result === "rejected") === true, 45000);
+    const decided = await waitFor(async () => run.service.get(run.runId), view => view.permissionAgentDecisions?.some(item => item.result === "rejected") === true, 45000);
     const recorded = decided.permissionAgentDecisions!.find(item => item.result === "rejected")!;
     assert.equal(recorded.code, "unrelated");
     assert.equal(recorded.delivery, "receipt");
@@ -119,7 +119,7 @@ test("a reject reaches the member only through its one-shot reject option, and r
 test("a locked assignment is shown as blocked on a permission through the member's host status", { timeout: 180000 }, async () => {
   const run = await servedRun(() => ({ kind: "reject", decisionId: randomUUID(), code: "locked", notice: requesterNotice("locked") }));
   try {
-    const decided = await waitFor(() => run.service.get(run.runId), view => view.members.some(member => member.permissionBlocked?.code === "locked"), 45000);
+    const decided = await waitFor(async () => run.service.get(run.runId), view => view.members.some(member => member.permissionBlocked?.code === "locked"), 45000);
     const member = decided.members.find(item => item.permissionBlocked)!;
     assert.equal(member.taskId, "a");
     assert.ok(decided.events.some(event => event.text.startsWith(`Member ${member.memberId} (${member.role}) is blocked on a permission:`)));
@@ -161,7 +161,7 @@ test("a coordinator review under way when the permission agent starts to serve t
     service.usePermissionAgent({ pipeline, delivery: new InteractivePermissionDelivery({ pipeline: () => pipeline, ledger: memoryLedger() }) });
     service.start();
     writeFileSync(join(f.receipts, `${runId}.judge-release`), "release", { mode: 0o600 });
-    const settled = await waitFor(() => service.get(runId),
+    const settled = await waitFor(async () => service.get(runId),
       view => view.permissionDecisions?.every(decision => !["pending", "reviewing", "approved", "answering"].includes(decision.status)) === true, 60000);
     const decision = settled.permissionDecisions![0]!;
     assert.equal(decision.status, "stale", JSON.stringify(decision));
@@ -201,7 +201,7 @@ test("a coordinator answer already inside the manager when the permission agent 
     served = true;
     await new Promise(resolve => setTimeout(resolve, 3000));
     release();
-    const settled = await waitFor(() => service.get(runId),
+    const settled = await waitFor(async () => service.get(runId),
       view => view.permissionDecisions?.every(decision => !["pending", "reviewing", "approved", "answering"].includes(decision.status)) === true, 60000);
     const decision = settled.permissionDecisions![0]!;
     assert.notEqual(decision.status, "answered", JSON.stringify(decision));
@@ -250,7 +250,7 @@ test("a coordinator answer whose fence the worker did not confirm keeps the run 
     await service.permissionAuthorityChanged();
     assert.equal(service.permissionAgentLive(session), true);
     release();
-    const settled = await waitFor(() => service.get(runId), view => view.permissionDecisions![0]!.receipt !== undefined ||
+    const settled = await waitFor(async () => service.get(runId), view => view.permissionDecisions![0]!.receipt !== undefined ||
       !["answering"].includes(view.permissionDecisions![0]!.status), 60000);
     assert.equal(settled.permissionDecisions![0]!.receipt, undefined, "the coordinator's approval sent no key");
   } finally { await f.close(); }
@@ -281,7 +281,7 @@ test("a coordinator answer whose result was not confirmed keeps the run from swi
     service.usePermissionAgent({ pipeline, delivery: new InteractivePermissionDelivery({ pipeline: () => pipeline, ledger: memoryLedger() }) });
     service.start();
     writeFileSync(join(f.receipts, `${runId}.judge-release`), "release", { mode: 0o600 });
-    await waitFor(() => service.get(runId), view => view.permissionDecisions?.[0]?.status === "uncertain", 60000);
+    await waitFor(async () => service.get(runId), view => view.permissionDecisions?.[0]?.status === "uncertain", 60000);
     const member = service.get(runId).members.find(item => item.taskId === "a")!;
     const session = manager.meta(member.sessionId).session;
     served = true;

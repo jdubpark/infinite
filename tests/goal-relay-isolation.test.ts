@@ -122,7 +122,7 @@ function bindingTrace({ input, run }: RelaySetup, seed: number, mutation?: Bindi
     active = unseal(key, "record", seal(key, "record", active));
     if (mutation === "persistence") active.relayAuthorityDigest = "c".repeat(64);
     assert.equal(active.relayAuthorityDigest, lost ? "" : bound, "persistence");
-    const same = current === bound && team.permissions.maxDecisions === 2;
+    const same: boolean = current === bound && team.permissions.maxDecisions === 2;
     const allowed = () => {
       try { assertRelayPlacement(active, config, input.sprites, permissions); return true; }
       catch (error) {

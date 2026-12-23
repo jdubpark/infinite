@@ -5,7 +5,7 @@ import { automaticMergeReviewReason } from "./delivery-review.js";
 import { canonicalJson } from "./evidence/crypto.js";
 import { pathsOverlap } from "./evidence/entry-reads.js";
 import { goalRelayDecision, relayObservation, type RelayCycle, type RelayMetric } from "./goal-relay.js";
-import { followsRelayParent, mergedCalibrationLineage } from "./goal-relay-calibration.js";
+import { followsRelayParent, mergedCalibrationLineage, reviewedStart } from "./goal-relay-calibration.js";
 import { relayObjectiveVersion } from "./goal-relay-objective.js";
 import { optimizationRelaySchema, relayProfileDigest, relayProfileFields, type OptimizationRelay, type RelayProfile } from "./goal-relay-policy.js";
 import { isReviewed, unresolvedOperation } from "./goal-standing.js";
@@ -296,8 +296,14 @@ function evaluate(input: RelayEvidenceInput, profile: RelayProfile, refs: Omit<R
   if (caps.experiment !== false || pair.some(item => experiment(item, input))) return "experiment";
   if (caps.pendingPermission !== false || pair.some(permission)) return "permission";
   if (caps.repair !== false || pair.some(repair)) return "repair";
-  if (!current.run.goal || current.run.goal.parentRunId !== older.run.id || current.run.baseCommit !== older.run.headCommit ||
-    parentRunId !== current.run.id || baseCommit !== current.run.headCommit) return "parent-changed";
+  const olderStart = reviewedStart(older, input.delivery), currentStart = reviewedStart(current, input.delivery);
+  if (!olderStart || !currentStart || !followsRelayParent(older.run, current) ||
+    current.run.baseCommit !== olderStart || parentRunId !== current.run.id || baseCommit !== currentStart) return "parent-changed";
+  if (input.delivery && (prior.workspace !== older.run.workspace || last.workspace !== current.run.workspace ||
+    prior.branch !== older.run.branch || last.branch !== current.run.branch ||
+    !(Date.parse(older.run.deliveryReceipt!.reportedAt) <= Date.parse(prior.finishedAt!) &&
+      Date.parse(prior.finishedAt!) <= Date.parse(last.startedAt) && Date.parse(current.run.deliveryReceipt!.reportedAt) <= Date.parse(last.finishedAt!))))
+    return "parent-changed";
   if (pair.some(item => item.relayProfileDigest !== profileDigest)) return "measurement-changed";
   const objectiveVersion = relayObjectiveVersion(target.record, input.configured, pair);
   if (!objectiveVersion) return "objective-changed";
@@ -315,9 +321,10 @@ function evaluate(input: RelayEvidenceInput, profile: RelayProfile, refs: Omit<R
     approved: true, command: profile.command, name: profile.name, unit: profile.unit, pinPaths: pinned.map(pin => pin.path), versions,
     calibration: { id: calibrationId, tolerance: profile.calibration.tolerance, deterministic: profile.calibration.deterministic,
       repeatedUnchangedBaseline: true, frozenBeforeWork: true },
-  }, { ...caps, ...comparable, requestId, cycle, parentRunId, baseCommit, goalRevision: goal.revision,
+  }, { ...caps, isolatedProvider: caps.isolatedProvider && !input.delivery, ...comparable,
+    requestId, cycle, parentRunId, baseCommit, goalRevision: goal.revision,
     allowedPaths: goal.allowedPaths, schedule: "allowed", risk: "normal" },
-  { ...before.cycle, ...comparable }, { ...after.cycle, ...comparable }, input.used);
+  { ...before.cycle, ...comparable }, { ...after.cycle, ...comparable }, input.used, { olderStart, currentStart });
 }
 
 export function relayEvidence(input: RelayEvidenceInput): RelayEvidence {

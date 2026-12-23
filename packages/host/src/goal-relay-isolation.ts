@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { AutonomyMode } from "./autonomy.js";
 import { automaticMergeReviewReason } from "./delivery-review.js";
 import { permissionHistory, type RelayPermissions } from "./goal-relay-authority.js";
+import { followsRelayParent, reviewedStart, writerFamilies, type RelayHistory } from "./goal-relay-calibration.js";
 import { assertRelayPlacement, relayContextReady, relayPlacement, type RelaySprites } from "./goal-relay-placement.js";
 import { keptCycles } from "./goal-standing.js";
 import { familyOf } from "./permission-families.js";
@@ -15,44 +16,39 @@ import { TeamError } from "./team-workspace.js";
 import type { Stored } from "./teams.js";
 import type { Config } from "./types.js";
 
-type History = Pick<Stored, "run" | "unfencedAnswers" | "relayAuthorityDigest" | "deliveryReviewLineage" | "deliveryReviewApproval" | "checkHead">;
 type Input = {
   config: Config;
   sprites?: RelaySprites;
   relayPermissions?: RelayPermissions;
   projectContexts: Pick<ProjectContexts, "snapshot">;
-  history: readonly History[];
+  history: readonly RelayHistory[];
   projectId: string;
   lineup: TeamLineup;
   autonomy?: AutonomyMode;
 };
 
-function knownContributors({ history, projectId }: Input): Set<string> | undefined {
+function knownContributors({ history, projectId, config }: Input): Set<string> | undefined {
   if (history.length < 2 || history.length > keptCycles) return;
+  const delivery = config.projects.find(item => item.id === projectId)?.team?.delivery;
   const contributors = new Set<string>(), ids = new Set<string>();
   const goalId = history[0].run.goal?.id;
-  for (const [index, { run, deliveryReviewLineage: lineage }] of history.entries()) {
-    const parent = history[index - 1]?.run;
+  for (const [index, item] of history.entries()) {
+    const { run, deliveryReviewLineage: lineage } = item, parent = history[index - 1]?.run;
     if (!goalId || run.goal?.id !== goalId || run.projectId !== projectId || run.goal.cycle !== index + 1 ||
-        run.goal.parentRunId !== parent?.id || parent && run.baseCommit !== parent.headCommit ||
-        !run.id || ids.has(run.id) || run.status !== "ready-for-review" || !run.headCommit ||
+        run.goal.parentRunId !== parent?.id || parent && !(delivery ? followsRelayParent(parent, item) : run.baseCommit === parent.headCommit) ||
+        !run.id || ids.has(run.id) || !reviewedStart(item, delivery) || !run.headCommit ||
         !lineage || lineage.headCommit !== run.headCommit || lineage.unknown !== false || !Array.isArray(lineage.families)) return;
     ids.add(run.id);
-    const writers = run.members.filter(member => member.role === "implementer" || member.role === "integrator");
-    if (!writers.length || !run.tasks.length || run.tasks.some(task => task.status !== "integrated" ||
-        !writers.some(member => member.memberId === task.memberId && member.revision === task.revision &&
-          member.taskId === task.id && member.role === "implementer" && member.report?.kind === "result"))) return;
-    for (const member of writers) {
-      const family = member.modelProfile && familyOf(member.modelProfile);
-      if (!family || member.runId !== run.id || member.modelProfile?.provider !== (member.provider ?? run.provider)) return;
-      contributors.add(family);
-    }
-    if (contributors.size !== lineage.families.length || ![...contributors].every(family => lineage.families.includes(family))) return;
+    const writers = writerFamilies(run);
+    if (!writers) return;
+    for (const family of writers) contributors.add(family);
+    const recorded = parent?.status === "merged" ? writers : contributors;
+    if (recorded.size !== lineage.families.length || ![...recorded].every(family => lineage.families.includes(family))) return;
   }
   return contributors;
 }
 
-function independentlyReviewed({ run, deliveryReviewApproval: approval, deliveryReviewLineage: lineage, checkHead }: History) {
+function independentlyReviewed({ run, deliveryReviewApproval: approval, deliveryReviewLineage: lineage, checkHead }: RelayHistory) {
   const reviewer = run.members.find(member => member.memberId === approval?.reviewerMemberId);
   return reviewer?.runId === run.id && reviewer.modelProfile?.tier === "strong" &&
     reviewer.modelProfile.provider === (reviewer.provider ?? run.provider) &&
@@ -60,7 +56,7 @@ function independentlyReviewed({ run, deliveryReviewApproval: approval, delivery
 }
 
 function intact(run: TeamRun) {
-  return !run.delivery && run.revision === 1 && run.steering?.length === 0 && run.decisions?.length === 0 &&
+  return run.revision === 1 && run.steering?.length === 0 && run.decisions?.length === 0 &&
     !run.recovery && !run.continuations?.length && !run.deliveryRecovery && !run.blackboard && !run.blockCode && !run.establishChecks &&
     !run.goal?.record?.register?.omitted && !run.tasks.some(task => task.limitations?.length) &&
     !run.members.some(member => member.report?.kind === "blocked" || member.report?.kind === "question");
@@ -73,8 +69,9 @@ export function goalRelayIsolation(input: Input, placement = relayPlacement(inpu
   const contributors = knownContributors(input);
   const independentReview = Boolean(contributors && history.every(independentlyReviewed) &&
     !conflict && ![...contributors].some(family => reviewerFamilies.has(family)));
-  const authorityIntact = Boolean(input.config.projects.find(project => project.id === input.projectId)?.team?.checks.length &&
-    permissionHistory(input.config, input.projectId, input.relayPermissions, history) && history.every(item => intact(item.run)));
+  const team = input.config.projects.find(project => project.id === input.projectId)?.team;
+  const authorityIntact = Boolean(team?.checks.length && (!team.delivery || contributors) &&
+    permissionHistory(input.config, input.projectId, input.relayPermissions, history) && history.every(item => isDeepStrictEqual(item.run.delivery, team.delivery) && intact(item.run)));
   const separableContext = history.every(({ run }) => !run.linear && !run.goal?.sourceIssue) && relayContextReady(input);
   return { isolatedCheckout, isolatedProvider, completeHistory: Boolean(contributors), independentReview, authorityIntact, separableContext };
 }

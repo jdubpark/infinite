@@ -118,7 +118,8 @@ test("a frozen profile cannot combine unrelated calibration cycles or replay a c
 });
 
 test("only two independent reviewed checks on the exact settled merge can calibrate delivery", { timeout: 120_000 }, async t => {
-  const { calibrationOwner, input, profile, anchor, first, second } = await relayFixture(t, { delivery: true, mixed: true });
+  const fixture = await relayFixture(t, { delivery: true, mixed: true });
+  const { calibrationOwner, input, profile, anchor, first, second } = fixture;
   assert.ok(anchor?.run.deliveryReceipt);
   const baseline = anchor.run.deliveryReceipt.mergeCommit;
   assert.notEqual(anchor.run.headCommit, baseline);
@@ -136,7 +137,40 @@ test("only two independent reviewed checks on the exact settled merge can calibr
   assert.equal(result.baseline, baseline);
   assert.deepEqual(result.teamIds, profile.calibration.teamIds);
   assert.deepEqual(result.measurements?.map(item => item.checkId), pair.map(item => item.run.checkReceipts![0]!.id));
-  assert.ok(relayEvidence(input).calibrationId);
+  const { older, current, isolation } = fixture;
+  const evidence = relayEvidence(input);
+  assert.equal(evidence.reason, "isolation");
+  assert.deepEqual(evidence.receiptIds, [older, current].map(item => item.register!.pass!.receipts![0]!.handle));
+  assert.equal(relayEvidence({ ...input, baseCommit: current.run.headCommit }).reason, "parent-changed");
+  assert.equal(relayEvidence({ ...input, capabilities: { ...input.capabilities, isolatedProvider: true } }).reason, "isolation");
+  const capabilities = goalRelayIsolation(isolation);
+  assert.equal(capabilities.completeHistory, true);
+  assert.equal(capabilities.independentReview, true);
+  assert.equal(capabilities.isolatedProvider, false);
+  assert.equal(capabilities.authorityIntact, true);
+  const mutations: [Stored, (row: Stored) => void][] = [
+    [older, row => row.run.deliveryReceipt!.headCommit = baseline],
+    [older, row => row.run.deliveryReceipt!.mergeCommit = baseline],
+    [older, row => row.run.deliveryReceipt!.pullRequestUrl = "https://github.com/example/different/pull/1"],
+    [current, row => row.run.deliveryReceipt!.revision++],
+    [current, row => row.run.delivery!.baseBranch = "moved"],
+    [current, row => delete row.source!.startCommit],
+    [current, row => row.source!.head = baseline],
+    [current, row => row.source!.path = "other-workspace"],
+    [current, row => row.run.members.find(member => member.role === "delivery")!.baseCommit = baseline],
+    [current, row => delete row.deliveryReviewApproval],
+    [current, row => row.deliveryReviewLineage!.unknown = true],
+  ];
+  for (const [original, change] of mutations) {
+    const copy = structuredClone(original);
+    change(copy);
+    const lookup = (id: string) => id === copy.run.id ? copy : input.lookup(id);
+    const result = relayEvidence({ ...input, lookup });
+    assert.notEqual(result.reason, "eligible", String(change));
+    assert.equal(result.receiptIds, undefined, String(change));
+    const history = isolation.history.map(row => lookup(row.run.id)!);
+    assert.equal(goalRelayIsolation({ ...isolation, history }).completeHistory, false, String(change));
+  }
   const previous = { ...source, goal: { ...source.goal, cycles: source.goal.cycles.slice(0, 2) } };
   assert.equal(calibrationPreview(previous, profile.evaluator).reason, "baseline-changed");
   const permissionHistory = (records: readonly Stored[]) => !records.includes(anchor);

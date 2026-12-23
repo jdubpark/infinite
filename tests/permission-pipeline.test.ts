@@ -12,6 +12,7 @@ import {
   PermissionOwnerControls,
   closeRejectsOnDirectionChange,
   openPermissionPipelineState,
+  type PermissionPipelineState,
 } from "../packages/host/src/permission-pipeline.js";
 import type {
   PermissionAgentCore,

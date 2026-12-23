@@ -157,6 +157,36 @@ test("the scheduler narrows only the clean worker pool and runs each checkout se
   assert.doesNotMatch(context.bytes.toString(), /isolationDigest|relayApplied|gpt-6.2-sol|infinite-metric latency|Private prior strategy/);
 });
 
+test("a squash uses the merge as the next base and keeps the approved head on the checks", { timeout: 120_000 }, async t => {
+  const { f, openTeam, owner, older, current, input } = await relayFixture(t, { delivery: true });
+  const { goal } = owner;
+  const base = current.run.deliveryReceipt!.mergeCommit;
+  assert.notEqual(base, current.run.headCommit);
+  assert.equal(current.run.baseCommit, older.run.deliveryReceipt!.mergeCommit);
+  const teams = openTeam();
+  f.writeRecord("goal", goal.id, { ...owner, fingerprint: "fixture", receipts: {}, relay: beginRelay(input.policy) });
+  const goals = new GoalService(f.config, f.key, teams);
+  t.after(async () => { await goals.close(); await teams.close(); });
+  goals.start();
+  const next = await waitFor(async () => goals.get(goal.id), state => Boolean(state.activeTeamId) || state.status !== "running", 20_000);
+  await goals.close();
+  assert.ok(next.activeTeamId, next.reason);
+  const id = next.activeTeamId;
+  const stored = await waitFor(async () => f.readRecord<Stored>("team", id), value => value.prepared || value.run.status === "blocked", 20_000);
+  assert.ok(stored.prepared, stored.run.reason);
+  assert.equal(stored.run.baseCommit, base);
+  assert.equal(stored.source?.head, current.run.headCommit);
+  assert.equal(stored.source?.startCommit, base);
+  assert.equal(stored.run.relayApplied, undefined);
+  assert.deepEqual(stored.run.delivery, input.delivery);
+  const [receipt] = f.readRecord<GoalState>("goal", goal.id).relay.recent;
+  assert.equal(receipt.reason, "isolation");
+  assert.equal(receipt.baseCommit, base);
+  assert.equal(receipt.reviewedHead, current.run.headCommit);
+  assert.equal(receipt.effective, "ordinary");
+  assert.deepEqual(receipt.receiptIds, [older, current].map(item => item.register!.pass!.receipts![0]!.handle));
+});
+
 for (const changed of [false, true]) test(`a clean handoff checks the ${changed ? "replaced" : "unchanged"} delegation after restart`, { timeout: 120_000 }, async t => {
   const { f, openTeam, owner, records, streams } = await relayFixture(t);
   const { goal } = owner, project = f.config.projects[0]!, team = project.team!;

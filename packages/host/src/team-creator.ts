@@ -189,7 +189,7 @@ export class TeamCreator {
         if (initialParallelism > ceiling)
           throw new TeamError(409, "team-parallelism-limit", "The initial worker limit exceeds this run's capacity ceiling.");
         const run: TeamRun = { linearTracking: internal ? linearTracking : Boolean(project.linear), id: parsed.requestId, projectId: parsed.projectId, provider: parsed.provider, ...(lineup ? { lineup } : {}), ...(project.team.permissions ? { permissions: currentPermissions(structuredClone(project.team.permissions)), permissionDecisions: [] } : {}), ...(goal ? { goal } : {}), ...(internal?.missionId ? { missionId: internal.missionId } : {}), ...(internal?.requestSource ? { requestSource: internal.requestSource } : {}), ...(internal?.handoff ? { handoff: structuredClone(internal.handoff) } : {}), ...(titleSource ? { titleSource } : {}), title: parsed.title, objective: parsed.objective, parallelismCeiling: ceiling, parallelism: initialParallelism, revision: 1, status: "planning", createdAt: at, updatedAt: at, lastActivityAt: at, workspace: teamWorkspacePath(root, directoryName), branch, baseCommit: "", tasks: [], members: [], decisions: [], checks: [], steering: [], events: [], round: 0 };
-        const relay = goal && gate?.(source.head);
+        const relay = goal && gate?.(source.head, source.startCommit);
         const authority = relay && relayBinding(this.host.config, run.projectId, this.host.relayPermissions).digest;
         if (goal?.record && relay?.clean && relay.register) {
           const placement = lineup && relayPlacement({ config: this.host.config, sprites: this.host.options?.sprites, relayPermissions: this.host.relayPermissions,
@@ -237,7 +237,8 @@ export class TeamCreator {
         if (run.titleSource === "request" && this.host.titler) void this.nameRequest(run.id, parsed.objective).catch(error => console.warn("Best-effort team naming failed.", error));
         this.host.operation(stored, "prepare", async signal => {
           const assertParent = () => {
-            if (parent && (parent.workspaceRemovedAt || !["ready-for-review", "merged", "no-change"].includes(parent.status) || parent.revision !== parentRevision || parent.headCommit !== source.head))
+            if (parent && (parent.workspaceRemovedAt || !["ready-for-review", "merged", "no-change"].includes(parent.status) || parent.revision !== parentRevision ||
+              parent.headCommit !== source.head || (parent.status === "merged" ? parent.deliveryReceipt?.mergeCommit : undefined) !== source.startCommit))
               throw new TeamError(409, "parent-workspace-changed", "The predecessor run changed while its continuation was being prepared.");
           };
           assertParent();

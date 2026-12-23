@@ -732,7 +732,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     checkControl(teamRequest);
   } else if (request.op === "answer" && !request.missionManaged) checkControl(request);
   const acceptedControlGeneration = controlChangeGeneration;
-  const pty = child;
+  const pty = child, started = Date.now();
   if (state.status !== "running" || !pty)
     throw new Error("Session is not running");
   const generation = pty instanceof SpritePty ? pty.answerGeneration : undefined;
@@ -889,6 +889,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
       if (!delivery) closePrompt();
       if (answerText !== undefined) {
         await sleep(150);
+        for (const until = Math.min(Date.now() + 1000, started + 2700); pty instanceof SpritePty && pty.online && !pty.writesNow && Date.now() < until; ) await sleep(20);
         beforeWrite(false);
         write((terminal.modes.bracketedPasteMode ? `\x1b[200~${answerText}\x1b[201~` : answerText) + "\r", true);
       }

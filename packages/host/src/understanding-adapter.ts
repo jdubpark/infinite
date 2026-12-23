@@ -83,6 +83,7 @@ async function withGithubCli<T>(read: (cliEnvironment: () => NodeJS.ProcessEnv) 
 }
 
 function run(command: string, args: string[], options: UnderstandingAdapterOptions & { cwd: string; timeoutMs?: number; maxBytes?: number; env?: NodeJS.ProcessEnv }): Promise<string> {
+  if (options.signal.aborted) return Promise.reject(new Error("understanding-process-cancelled"));
   return new Promise((resolvePromise, rejectPromise) => {
     let child: ChildProcess;
     try { child = spawnGroup(command, args, { cwd: options.cwd, env: options.env ?? agentModelClientEnvironment(), stdio: ["ignore", "pipe", "pipe"] }, STOP_GRACE_MS); }

@@ -64,6 +64,7 @@ import { TerminalSnapshots } from "./terminal-snapshot.js";
 import { DEFAULT_TERMINAL_SIZE, isPtyTerminalSize, TERMINAL_SIZE_INDEX_FILE, TerminalBarrier, TerminalSizeIndex } from "./terminal-size.js";
 import { ptyTails } from "./pty-tail.js";
 import { describePtySpawnError } from "./pty-preflight.js";
+import { sameRevision, staleRevision, withPromptRevision } from "./prompt-revision.js";
 import { SignalIndex } from "./signal-index.js";
 import { CODEX_ENVIRONMENT_STATE_FILE, nativeCodexObserverArgs, prepareCodexWorkerExecution, startNativeCodex } from "./native-codex.js";
 import { startNativeOpenCode, validateNativeOpenCodeArgs } from "./native-opencode.js";
@@ -119,7 +120,7 @@ const invalidatedSessionPermissionDecisions = new Set<string>();
 const publicReceipt = ({ digest: _digest, ...receipt }: StoredReceipt) =>
   receipt;
 const initial = recovery?.state.attention ?? initialAttention(new Date().toISOString(), Boolean(config.prompt));
-let attention: Attention = { ...initial, now: describeNow(initial, provider) };
+let attention: Attention = withPromptRevision({ ...initial, now: describeNow(initial, provider) });
 let state: WorkerState & { status: WorkerLifecycleStatus } = recovery?.state ?? {
   status: "starting", seq: 0, screen: "", attention,
   capabilities: { terminalSnapshot: 1, inputControl: 1 },
@@ -210,7 +211,7 @@ async function snapshot(): Promise<TerminalSnapshot> {
   } catch { throw new Refusal("snapshot-unavailable"); }
 }
 function publish(next: Attention) {
-  attention = { ...next, now: describeNow(next, provider) };
+  attention = withPromptRevision({ ...next, now: describeNow(next, provider) });
   state = { ...state, attention };
 }
 function recordingFailure() {
@@ -751,7 +752,8 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     attention.state !== "needs-you" ||
     !prompt ||
     prompt.id !== request.promptId ||
-    !prompt.hash
+    !prompt.hash ||
+    (request.op === "answer" && staleRevision(request, prompt))
   )
     throw new Refusal("prompt-changed");
   const current = screenPrompt();
@@ -837,7 +839,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     if (teamRequest && Date.parse(teamRequest.expiresAt) <= Date.now()) throw new Refusal("prompt-changed");
     if (teamRequest) checkControl(teamRequest);
     else if (controlChangeGeneration !== acceptedControlGeneration) throw new Refusal("control-lost");
-    if (state.status !== "running" || child !== pty) throw new Refusal("prompt-changed");
+    if (state.status !== "running" || child !== pty || (reviewedScreen && !sameRevision(attention.prompt, prompt))) throw new Refusal("prompt-changed");
     if (teamRequest && (!session.team || session.team.runId !== teamRequest.assignment.runId ||
         session.team.memberId !== teamRequest.assignment.memberId || session.team.revision !== teamRequest.assignment.revision ||
         session.team.role !== teamRequest.assignment.role || session.team.taskId !== teamRequest.assignment.taskId))
@@ -1290,6 +1292,7 @@ const server = createServer((socket) => {
             throw new Refusal("prompt-changed");
           if (!permissionChannel?.owns(request.promptId, request.requestId)) return answer(request);
           if (!request.missionManaged) checkControl(request);
+          if (!permissionChannel.answered(request.requestId) && staleRevision(request, attention.prompt?.id === request.promptId ? attention.prompt : undefined)) throw new Refusal("prompt-changed");
           return permissionChannel.answer(request);
         });
       } else if (request.op === "team-answer") {

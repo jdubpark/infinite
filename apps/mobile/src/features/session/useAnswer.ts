@@ -14,6 +14,7 @@ import { leaseFor, type SessionControlHandle } from "./useSessionControl";
 type AnswerBody = {
   requestId: string;
   promptId: number;
+  revision?: string;
   option?: number;
   text?: string;
 };
@@ -160,6 +161,7 @@ export function useAnswer(
     return deliver({
       requestId: Crypto.randomUUID(),
       promptId: prompt.id,
+      ...(prompt.revision !== undefined ? { revision: prompt.revision } : {}),
       ...(option !== undefined ? { option } : {}),
       ...(text ? { text } : {}),
     });

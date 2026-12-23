@@ -184,6 +184,7 @@ const answerSchema = z
   .object({
     requestId: id,
     promptId: z.number().int().min(1),
+    revision: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     option: z.number().int().min(0).max(50).optional(),
     text: z
       .string()

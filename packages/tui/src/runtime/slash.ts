@@ -1,5 +1,5 @@
 import type { ThemePreference } from "../theme/tokens.js";
-import { activeQueueDecision, decisionTargetKey } from "../state/decision-queue.js";
+import { activeQueueDecision, decisionTargetKey, seenRevision } from "../state/decision-queue.js";
 import { canPerformMutation, currentDeepView, topOverlay } from "../state/store.js";
 import type {
   BeginMutationInput,
@@ -732,7 +732,7 @@ function planDecisionAnswerMutation(
         ? { promptId: active.prompt.id }
         : { revision: active.revision, decisionId: active.decision.id }),
       decisionKind: active.kind,
-      payload: active.kind === "session" ? { promptId: active.prompt.id, text } : { revision: active.revision, text },
+      payload: active.kind === "session" ? { promptId: active.prompt.id, ...seenRevision(active.prompt), text } : { revision: active.revision, text },
       requestId,
       now,
     },

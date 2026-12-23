@@ -254,6 +254,7 @@ import InfiniteCore
         if !managed { guard await ensureControl() else { return } }
         answering = true
         var body: [String: JSON] = ["requestId": .string(UUID().uuidString.lowercased()), "promptId": .number(Double(prompt["id"].int))]
+        if case .string(let revision) = prompt["revision"] { body["revision"] = .string(revision) }
         if let option { body["option"] = .number(Double(option)) }
         if let text, !text.isEmpty { body["text"] = .string(text) }
         do {

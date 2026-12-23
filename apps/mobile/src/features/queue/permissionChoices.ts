@@ -18,7 +18,7 @@ export function permissionChoices(prompt: Prompt): { approve: number; reject: nu
 }
 
 export function promptKey(prompt: Prompt) {
-  return JSON.stringify([prompt.id, prompt.hash, prompt.kind, prompt.title, prompt.detail, prompt.source, prompt.destructive?.pattern,
+  return JSON.stringify([prompt.id, prompt.hash, prompt.revision, prompt.kind, prompt.title, prompt.detail, prompt.source, prompt.destructive?.pattern,
     prompt.options.map(({ index, role, label }) => [index, role, label])]);
 }
 

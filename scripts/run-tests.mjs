@@ -16,6 +16,7 @@ const privateSuites = new Map([
   ["--team-leftovers", ["team-witness-hold.test.ts", "team-leftover-hold.test.ts"]],
   ["--team-search-host", ["team-search-host-git.test.ts", "team-search-order.test.ts", "activated-search.test.ts"]],
   ["--main-check-real", [mainCheckRealFile]],
+  ["--workspace-pool-gc", ["workspace-pool-gc.test.ts"]],
 ]);
 const privateFiles = new Set([...privateSuites.values()].flat());
 const requested = [...privateSuites.keys()].filter(flag => process.argv.includes(flag));

@@ -2,7 +2,7 @@ import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { parseMermaid, type Diagram, type UnderstandingBrief, type KnowledgeClaim, type KnowledgeComponent, type KnowledgeDelivery, type KnowledgeEnvironment, type KnowledgePlan, type KnowledgePullRequest } from "@infinite/remote";
 import { expectedIdentity, normalizeRemote, readGit } from "./checkout-identity.js";
@@ -69,10 +69,17 @@ export function validateBrief(value: unknown, root: string, context: RepoContext
   };
 }
 
-async function withGithubCliFolders<T>(read: (env: NodeJS.ProcessEnv) => Promise<T>): Promise<T> {
-  const folder = mkdtempSync(join(tmpdir(), "infinite-gh-"));
-  try { return await read({ ...process.env, XDG_STATE_HOME: join(folder, "state"), XDG_CACHE_HOME: join(folder, "cache"), XDG_DATA_HOME: join(folder, "data") }); }
-  finally { rmSync(folder, { recursive: true, force: true }); }
+async function withGithubCli<T>(read: (cliEnvironment: () => NodeJS.ProcessEnv) => Promise<T>): Promise<T> {
+  let folder: string | undefined;
+  const cliEnvironment = () => {
+    folder ??= mkdtempSync(join(resolve(tmpdir()), "infinite-gh-"));
+    return { ...process.env, GH_TELEMETRY: "false", XDG_STATE_HOME: join(folder, "state"), XDG_CACHE_HOME: join(folder, "cache"), XDG_DATA_HOME: join(folder, "data") };
+  };
+  try { return await read(cliEnvironment); }
+  finally {
+    try { if (folder) rmSync(folder, { recursive: true, force: true }); }
+    catch { console.warn("[Infinite] Understanding could not remove the GitHub CLI's temporary folder."); }
+  }
 }
 
 function run(command: string, args: string[], options: UnderstandingAdapterOptions & { cwd: string; timeoutMs?: number; maxBytes?: number; env?: NodeJS.ProcessEnv }): Promise<string> {
@@ -267,13 +274,13 @@ export function createUnderstandingAdapter(config: Config): UnderstandingAdapter
       };
       return output;
     } } : {}),
-    delivery: (input, options) => withGithubCliFolders(async env => {
+    delivery: (input, options) => withGithubCli(async cliEnvironment => {
       const identity = githubRepository(config, input.repositoryId, input.root);
       if (!identity) return unavailableDelivery(input.repositoryId, ["Read-only GitHub observations require an enrolled GitHub source bound to this exact checkout."]);
       const common = ["--repo", `${identity.owner}/${identity.repo}`];
       let prs: KnowledgePullRequest[];
       try {
-        const raw = await run("gh", ["pr", "list", ...common, "--state", "all", "--limit", "20", "--json", "number,title,url,state,headRefOid,mergeCommit,statusCheckRollup"], { ...options, env, cwd: input.root, maxBytes: 256 * 1024 });
+        const raw = await run("gh", ["pr", "list", ...common, "--state", "all", "--limit", "20", "--json", "number,title,url,state,headRefOid,mergeCommit,statusCheckRollup"], { ...options, env: cliEnvironment(), cwd: input.root, maxBytes: 256 * 1024 });
         const parsed = prSchema.parse(JSON.parse(raw));
         prs = parsed.filter(item => githubUrl(item.url, identity.owner, identity.repo)).slice(0, 20).map(item => ({
           repositoryId: input.repositoryId, number: item.number, title: item.title, url: item.url,
@@ -285,7 +292,7 @@ export function createUnderstandingAdapter(config: Config): UnderstandingAdapter
       const coverage: string[] = [];
       let environments: KnowledgeEnvironment[] = [];
       try {
-        const raw = await run("gh", ["api", "--method", "GET", `repos/${identity.owner}/${identity.repo}/deployments?per_page=10`], { ...options, env, cwd: input.root, maxBytes: 128 * 1024 });
+        const raw = await run("gh", ["api", "--method", "GET", `repos/${identity.owner}/${identity.repo}/deployments?per_page=10`], { ...options, env: cliEnvironment(), cwd: input.root, maxBytes: 128 * 1024 });
         const deployments = deploymentsSchema.parse(JSON.parse(raw));
         const newestDeployment = new Map<string, (typeof deployments)[number]>();
         for (const deployment of deployments) {
@@ -295,7 +302,7 @@ export function createUnderstandingAdapter(config: Config): UnderstandingAdapter
         const newest = new Map<string, KnowledgeEnvironment>();
         for (const deployment of newestDeployment.values()) {
           try {
-            const statusRaw = await run("gh", ["api", "--method", "GET", `repos/${identity.owner}/${identity.repo}/deployments/${deployment.id}/statuses?per_page=1`], { ...options, env, cwd: input.root, maxBytes: 32 * 1024 });
+            const statusRaw = await run("gh", ["api", "--method", "GET", `repos/${identity.owner}/${identity.repo}/deployments/${deployment.id}/statuses?per_page=1`], { ...options, env: cliEnvironment(), cwd: input.root, maxBytes: 32 * 1024 });
             const status = statusSchema.parse(JSON.parse(statusRaw))[0];
             if (!status) { coverage.push(`Deployment ${deployment.id} has no reported status.`); continue; }
             const environment = status.environment || deployment.environment;

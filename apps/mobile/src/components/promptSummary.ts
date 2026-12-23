@@ -7,15 +7,17 @@ const rule = /^[\s\u2500-\u257f]+$/;
 export type PromptSummary = { headline: string; body: string; long: boolean };
 
 export function promptSummary(prompt: Pick<Prompt, "title" | "detail" | "commandPanel">): PromptSummary {
-  const lines = (prompt.detail ?? "").split("\n").filter(line => line.trim() !== "");
-  const kept = lines.filter(line => !rule.test(line)).map(line => line.trimEnd());
-  const panel = prompt.commandPanel === "claude-bash" && kept[0] === "Bash command" && kept.length > 2;
-  const shown = panel ? kept.slice(2) : kept;
-  const first = shown.slice(0, SUMMARY_LINES).join("\n");
+  const raw = (prompt.detail ?? "").split("\n");
+  const panel = prompt.commandPanel === "claude-bash" && raw[0] === "Bash command" && raw[2] === "" && raw[1].trim() !== "" &&
+    raw.slice(3).some(line => line.trim() !== "");
+  const lines = panel ? raw.slice(3) : raw.filter(line => line.trim() !== "");
+  const kept = (panel ? lines : lines.filter(line => !rule.test(line))).map(line => line.trimEnd());
+  const head = kept.slice(0, SUMMARY_LINES).join("\n");
+  const first = kept.length > SUMMARY_LINES ? head.trimEnd() : head;
   const clipped = first.length > SUMMARY_CHARS;
   return {
-    headline: panel ? kept[1] : prompt.title,
+    headline: panel ? raw[1].trim() : prompt.title,
     body: clipped ? `${first.slice(0, SUMMARY_CHARS).trimEnd()}…` : first,
-    long: clipped || shown.length > SUMMARY_LINES || kept.length < lines.length || lines.some(line => line !== line.trimEnd()),
+    long: clipped || kept.length > SUMMARY_LINES || kept.length < lines.length || lines.some(line => line !== line.trimEnd()),
   };
 }

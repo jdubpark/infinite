@@ -17,17 +17,13 @@ export function permissionChoices(prompt: Prompt): { approve: number; reject: nu
   return { approve: approve[0].index, reject: reject[0].index };
 }
 
-export function sameChoices(expected: Prompt, live: Prompt | undefined) {
-  return live !== undefined && live.id === expected.id && live.hash === expected.hash &&
-    live.options.length === expected.options.length &&
-    live.options.every(({ index, role, label }, i) => expected.options[i].index === index &&
-      expected.options[i].role === role && expected.options[i].label === label);
+export function promptKey(prompt: Prompt) {
+  return JSON.stringify([prompt.id, prompt.hash, prompt.kind, prompt.title, prompt.detail, prompt.source, prompt.destructive?.pattern,
+    prompt.options.map(({ index, role, label }) => [index, role, label])]);
 }
 
 export function samePrompt(expected: Prompt, live: Prompt | undefined) {
-  return live !== undefined && sameChoices(expected, live) && live.kind === expected.kind && live.title === expected.title &&
-    live.detail === expected.detail && live.source === expected.source &&
-    live.destructive?.pattern === expected.destructive?.pattern;
+  return live !== undefined && promptKey(live) === promptKey(expected);
 }
 
 export type AnswerConfirmation = { title: string; message: string; action: string };

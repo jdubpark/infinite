@@ -771,15 +771,18 @@ test("an inline text answer is held for review when the request changed after th
       const listed = latestState?.decisions.decisions[0];
       return listed?.kind === "session" && listed.prompt.revision === changed;
     }, 6000);
-    stdin.send("\r\r\x1b[27u2\r");
+    stdin.send("\r\x1b[200~ today\x1b[201~\r\x1b[27u2\r");
     await waitForCondition(() => latestState?.statusMessage === DECISION_DRIFT_NOTICE || answers().length > 0);
     assert.deepEqual(answers(), [], "a second Enter, and Escape with an option key and Enter, typed ahead of the redraw send nothing");
-    await waitForCondition(() => latestState?.overlays.at(-1)?.kind === "decision-inline" && latestState.focus === "composer");
     await waitForCondition(() => stdout.vt.text().includes(changedQuestion) && stdout.vt.text().includes(DECISION_DRIFT_NOTICE.slice(0, 28)));
+    assert.ok(stdout.vt.text().includes("release branch today"), "text pasted after the refused Enter stays in the draft");
     assert.deepEqual(answers(), []);
+    await waitForCondition(() => latestState?.overlays.at(-1)?.kind === "decision-inline" && latestState.focus === "navigation");
+    stdin.send("c");
+    await waitForCondition(() => latestState?.focus === "composer");
     stdin.send("\r");
     await waitForCondition(() => answers().length > 0);
-    assert.deepEqual(answers().map(body => [body.promptId, body.revision, body.text]), [[7, changed, "Use the release branch"]]);
+    assert.deepEqual(answers().map(body => [body.promptId, body.revision, body.text]), [[7, changed, "Use the release branch today"]]);
     await waitForCondition(() => latestState?.overlays.length === 0 && latestState.focus === "navigation");
     stdin.send("q");
     const quit = await Promise.race([

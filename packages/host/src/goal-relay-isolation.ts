@@ -19,7 +19,7 @@ import type { Config } from "./types.js";
 type Input = {
   config: Config;
   sprites?: RelaySprites;
-  relayPermissions?: RelayPermissions;
+  relayPermissions: RelayPermissions;
   projectContexts: Pick<ProjectContexts, "snapshot">;
   history: readonly RelayHistory[];
   projectId: string;
@@ -76,7 +76,7 @@ export function goalRelayIsolation(input: Input, placement = relayPlacement(inpu
   return { isolatedCheckout, isolatedProvider, completeHistory: Boolean(contributors), independentReview, authorityIntact, separableContext };
 }
 
-export function assertRelayLaunch(stored: Stored, member: TeamMember, config: Config, sprites?: RelaySprites, relayPermissions?: RelayPermissions) {
+export function assertRelayLaunch(stored: Stored, member: TeamMember, config: Config, sprites: RelaySprites | undefined, relayPermissions: RelayPermissions) {
   const { run, deliveryReviewLineage: lineage, checkHead } = stored;
   if (!run.relayApplied) return;
   assertTeamExecutionIdentity(config, run, member.provider);

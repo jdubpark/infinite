@@ -68,7 +68,7 @@ async function setup(t: TestContext) {
   const history = chain();
   const agy = { ready: () => true };
   Object.assign(sprites, { agy });
-  const input = { config, projectContexts: slots.projectContexts, sprites,
+  const input = { config, projectContexts: slots.projectContexts, sprites, relayPermissions: fixture.relayPermissions,
     history, projectId, lineup };
   const run = stored.run;
   stored.relayIsolationDigest = relayPlacement(input).isolationDigest;
@@ -83,7 +83,7 @@ async function setup(t: TestContext) {
   return { ...fixture, input, run, agy };
 }
 
-type BindingFault = "persistence" | "launch" | "history";
+type BindingFault = "persistence" | "launch" | "history" | "availability";
 type RelaySetup = Awaited<ReturnType<typeof setup>>;
 
 function bindingTrace({ input, run }: RelaySetup, seed: number, mutation?: BindingFault) {
@@ -91,6 +91,15 @@ function bindingTrace({ input, run }: RelaySetup, seed: number, mutation?: Bindi
   let n = seed;
   const next = () => (n = (Math.imul(1664525, n) + 1013904223) >>> 0);
   const config = input.config, team = config.projects[0].team!;
+  delete team.permissions;
+  for (let step = 0; step < 8; step++) {
+    const unavailable = (next() & 4) === 0;
+    const prior = { ...input.history[0], ...(unavailable && { relayAuthorityDigest: null }) };
+    const restored = unseal<typeof prior>(key, "record", seal(key, "record", prior));
+    if (mutation === "availability") delete restored.relayAuthorityDigest;
+    const result = goalRelayIsolation({ ...input, history: [restored, input.history[1]] });
+    assert.equal(result.authorityIntact, !unavailable, "availability");
+  }
   const policy = { mode: "coordinator", scope: "Read only the assigned files.", maxDecisions: 2 } as const;
   team.permissions = { ...policy };
   const bound = "a".repeat(64);
@@ -140,7 +149,7 @@ test("grant changes and saved permission bindings survive restart", async t => {
   t.diagnostic("seeds 1 through 8");
   const fixture = await setup(t);
   for (let seed = 1; seed <= 8; seed++) bindingTrace(fixture, seed);
-  for (const fault of ["persistence", "launch", "history"] as const)
+  for (const fault of ["persistence", "launch", "history", "availability"] as const)
     assert.throws(() => bindingTrace(fixture, 1, fault), new RegExp(fault));
 });
 
@@ -155,6 +164,7 @@ test("a delegated handoff rejects preapproved provider arguments and changed per
   for (const args of [
     ["--permission-mode=default", "--permission-mode", "bypassPermissions"], ["--allowedTools", "Bash"],
     ["--allowed-tools=Bash"], ["--mode", "auto"], ["--allow-dangerously-skip-permissions"], ["--yolo"],
+    ["--print", "--no-session-persistence"],
   ]) {
     input.config.agents.claude = { command: "claude", args };
     assert.equal(launch().isolationDigest, undefined, args.join(" "));
@@ -420,9 +430,16 @@ test("a held relay refuses a changed check, setup or unapproved writer without a
   assert.deepEqual(state.hosts, []);
 });
 
-test("an admitted Sprite cannot start a provider after its project binding changes", async t => {
-  const { launch, f, slots, state } = await setup(t);
-  f.state.onFork = () => slots.projectContexts.setContext(projectId, "Additional owner instructions", 2);
+for (const change of ["project binding", "workspace delegation"] as const)
+test(`an admitted Sprite cannot start a provider after its ${change} changes`, async t => {
+  const { launch, f, slots, state, relayPermissions } = await setup(t);
+  f.state.onFork = () => {
+    if (change === "project binding") slots.projectContexts.setContext(projectId, "Additional owner instructions", 2);
+    else {
+      relayPermissions.relayAuthorityRequired = () => true;
+      relayPermissions.relayAuthority = () => "d".repeat(64);
+    }
+  };
   await assert.rejects(launch, /isolated assignment changed/);
   assert.equal(f.calls.some(call => call.method === "PUT" && call.url.includes("/services/")), false);
   assert.deepEqual(state.sessions, []);
@@ -443,7 +460,7 @@ test("a restored intent check still requires the current plan and an independent
   member.provider = reviewer.provider;
   member.modelProfile = reviewer;
   stored.intentCheck = { status: "checking", planMemberId: plan.memberId, checkerMemberId: member.memberId, revision: run.revision, failures: 0 };
-  const launch = () => assertRelayLaunch(structuredClone(stored), member, config, sprites);
+  const launch = () => assertRelayLaunch(structuredClone(stored), member, config, sprites, input.relayPermissions);
   launch();
   plan.provider = reviewer.provider;
   plan.modelProfile = reviewer;
@@ -488,7 +505,7 @@ test("a relay accepts the configured fallback label of an independent intent che
     new Set([primary.provider]), plan.memberId, built.promptSections);
   assert.equal(decision.kind, "switch");
   assert.deepEqual(decision.fallback, author);
-  const launch = (profile: TeamModelProfile) => assertRelayLaunch(stored, { ...member, provider: profile.provider, modelProfile: profile }, config, sprites);
+  const launch = (profile: TeamModelProfile) => assertRelayLaunch(stored, { ...member, provider: profile.provider, modelProfile: profile }, config, sprites, input.relayPermissions);
   launch(decision.fallback);
   launch(alternate);
   assert.throws(() => launch({ ...author, model: "claude-haiku" }), /role assignment/);

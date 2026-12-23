@@ -11,6 +11,7 @@ import {
 import { intentCheckPin, startMode } from "../../packages/host/src/evaluator-profiles.js";
 import { canonicalJson } from "../../packages/host/src/evidence/crypto.js";
 import { formatPreviousWork } from "../../packages/host/src/goal-cycle-digest.js";
+import { permissionHistory } from "../../packages/host/src/goal-relay-authority.js";
 import type { RelayEvidenceInput } from "../../packages/host/src/goal-relay-evidence.js";
 import { goalRelayIsolation } from "../../packages/host/src/goal-relay-isolation.js";
 import { optimizationRelaySchema, relayProfileDigest, type RelayProfile } from "../../packages/host/src/goal-relay-policy.js";
@@ -323,9 +324,11 @@ export async function relayFixture(t: TestContext, options: { setup?: true; mixe
   const older = await reviewed(owner, 114, profile);
   const current = await reviewed(owner, 113, profile, older);
   const records = [...(anchor ? [anchor] : []), first, second, older, current];
-  const isolation = { config: f.config, sprites, projectContexts, history: [older, current], projectId: project.id, lineup: owner.goal.lineup };
+  const relayPermissions = openTeam()["permissions"];
+  const isolation = { config: f.config, sprites, projectContexts, relayPermissions, history: [older, current], projectId: project.id, lineup: owner.goal.lineup };
   const input: RelayEvidenceInput = { goal: owner.goal, objective: owner.objectiveRecord, configured, cycle: 3, requestId: randomUUID(),
     parentRunId: current.run.id, baseCommit: current.run.deliveryReceipt?.mergeCommit ?? current.run.headCommit, policy, setup, delivery,
+    permissionHistory: previous => permissionHistory(f.config, project.id, relayPermissions, previous),
     calibrationOwner: id => id === calibrationOwner.goal.id ? calibrationOwner : undefined, lookup: id => records.find(item => item.run.id === id), used: false,
     capabilities: { ...goalRelayIsolation(isolation), pendingPermission: false, repair: false, experiment: false } };
   return { f, openTeam, sprites, streams, commands, state, projectContexts, source, readPins, owner, profile, calibrationOwner, anchor, first, second, older, current, records, input, isolation };

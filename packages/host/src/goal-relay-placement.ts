@@ -19,7 +19,7 @@ import type { Stored, TeamServiceOptions } from "./teams.js";
 import type { Config } from "./types.js";
 
 export type RelaySprites = Pick<SpritesService, "config"> & { agy?: { ready(): boolean } };
-type Placement = { config: Config; projectId: string; sprites?: RelaySprites; relayPermissions?: RelayPermissions; lineup: TeamLineup; autonomy?: AutonomyMode };
+type Placement = { config: Config; projectId: string; sprites?: RelaySprites; relayPermissions: RelayPermissions; lineup: TeamLineup; autonomy?: AutonomyMode };
 type Role = TeamMember["role"];
 export type RelayRoleBlocker = SpritePlacementBlocker | "golden-unavailable" | "profile-ineligible" | "no-independent-checker";
 export type RelayRoleBlockers = Partial<Record<"reviewer" | "intent-checker", RelayRoleBlocker[]>>;
@@ -188,7 +188,7 @@ export function relayReadiness(input: Omit<Placement, "lineup"> & {
 }
 
 export function assertRelayPlacement({ run, relayIsolationDigest, relayAuthorityDigest }: Pick<Stored, "run" | "relayIsolationDigest" | "relayAuthorityDigest">,
-  config: Config, sprites?: RelaySprites, relayPermissions?: RelayPermissions) {
+  config: Config, sprites: RelaySprites | undefined, relayPermissions: RelayPermissions) {
   if (!run.relayApplied) return;
   const placement = run.lineup && placementFor({
     config, sprites, relayPermissions, projectId: run.projectId, lineup: run.lineup, autonomy: autonomyOf(run),

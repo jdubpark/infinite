@@ -94,7 +94,7 @@ export class TeamPermissionAgent {
       const project = this.host.config.projects.find(item => item.id === projectId);
       if (!project || project.team?.permissions !== undefined || previous.some(id => this.agentBusy(id))) return true;
       const pipeline = this.permissionAgent?.pipeline;
-      if (!pipeline) return false;
+      if (!pipeline) return true;
       const status = pipeline.serves(projectId);
       return status.served || status.reason !== "not-covered" || previous.length > 0 && !pipeline.relayHistoryClean?.(previous);
     } catch { return true; }

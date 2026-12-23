@@ -12,21 +12,21 @@ export type RelayPermissions = Pick<TeamPermissionAgent, "relayAuthority" | "rel
 export type RelayPermissionHost = { readonly relayPermissions: RelayPermissions };
 type Prior = Pick<Stored, "run" | "relayAuthorityDigest" | "unfencedAnswers">;
 
-export function relayBinding(config: Config, projectId: string, permissions?: RelayPermissions, previous: readonly string[] = []) {
+export function relayBinding(config: Config, projectId: string, permissions: RelayPermissions, previous: readonly string[] = []) {
   try {
     const policy = config.projects.find(item => item.id === projectId)?.team?.permissions;
-    if (!policy && !permissions?.relayAuthorityRequired(projectId, previous)) return { ready: true };
+    if (!policy && !permissions.relayAuthorityRequired(projectId, previous)) return { ready: true };
     if (policy) {
       checkCredentials(policy);
       assertGuestPaths(policy.scope);
     }
-    const digest = permissions?.relayAuthority(projectId, previous);
+    const digest = permissions.relayAuthority(projectId, previous);
     if (digest && /^[a-f0-9]{64}$/.test(digest)) return { ready: true, digest };
   } catch { return { ready: false }; }
   return { ready: false };
 }
 
-export function permissionHistory(config: Config, projectId: string, permissions: RelayPermissions | undefined, history: readonly Prior[]) {
+export function permissionHistory(config: Config, projectId: string, permissions: RelayPermissions, history: readonly Prior[]) {
   const policy = config.projects.find(item => item.id === projectId)?.team?.permissions;
   const binding = relayBinding(config, projectId, permissions, history.map(item => item.run.id));
   return binding.ready && history.every(({ run, relayAuthorityDigest, unfencedAnswers }) =>
@@ -35,7 +35,9 @@ export function permissionHistory(config: Config, projectId: string, permissions
     !run.permissionAgentDecisions?.length && !run.members.some(member => member.role === "permission-coordinator" || member.permissionBlocked));
 }
 
-export function relayPermissionProfile(provider: SpritePlan["provider"], { args }: AgentProfile) {
+export function relayPermissionProfile(provider: SpritePlan["provider"], profile: AgentProfile) {
+  if (provider === "claude" && headlessLaunch(provider, profile, true).unservable) return false;
+  const { args } = profile;
   return args.every((arg, i) => {
     const [flag, value] = arg.split("=", 2);
     if (flag === "--permission-mode") return provider === "claude" && (value ?? args[i + 1]) === "default";
@@ -44,11 +46,11 @@ export function relayPermissionProfile(provider: SpritePlan["provider"], { args 
   });
 }
 
-const authority = z.object({ authority: z.object({ permissions: z.unknown() }) });
+const authority = z.object({ authority: z.object({ permissions: z.unknown().optional() }) });
 
 export function relayPermissionPlan({ run, relayAuthorityDigest }: Pick<Stored, "run" | "relayAuthorityDigest">,
   role: TeamMember["role"], plan: SpritePlan) {
-  if (!relayAuthorityDigest) return !run.permissions;
+  if (!relayAuthorityDigest) return relayAuthorityDigest === undefined && !run.permissions;
   if (role !== "intent-checker") {
     const guest = authority.safeParse(plan.guestContext);
     if (!guest.success || !isDeepStrictEqual(guest.data.authority.permissions, run.permissions)) return false;

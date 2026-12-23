@@ -103,8 +103,9 @@ export async function launcherFixture(t: TestContext, projectBase?: string, laun
     })();
   };
   const services: { sprites?: typeof sprites } = { sprites };
+  const relayPermissions: LauncherHost["relayPermissions"] = { relayAuthorityRequired: () => false, relayAuthority: () => undefined };
   const launcher = new TeamLauncher({
-    options: services, records: new Map([[team.runId, stored]]), config: hostConfig,
+    relayPermissions, options: services, records: new Map([[team.runId, stored]]), config: hostConfig,
     assertRunPath: noop, assertBudget: noop, publicationGate: noop, prefixFor: noop, hasLaunch: () => false,
     limits: { active: () => state.limits, limited: () => new Set(state.limits.map(limit => limit.provider)) }, currentDate: () => new Date(),
     searchRuntime: { refuseChallengerLaunch: () => false, admitTaskSearch: noop }, permissionRecoveryHistory: () => [],
@@ -134,5 +135,5 @@ export async function launcherFixture(t: TestContext, projectBase?: string, laun
       },
     },
   } as unknown as LauncherHost);
-  return { f, state, member, members, launcher, stored, sprites, options, slots, services, hostConfig, launch: () => launcher.launch(stored, member) };
+  return { f, state, member, members, launcher, stored, sprites, options, slots, services, relayPermissions, hostConfig, launch: () => launcher.launch(stored, member) };
 }

@@ -121,7 +121,7 @@ test("the scheduler narrows only the clean worker pool and runs each checkout se
   assert.deepEqual(f.config.teams!.lineup!.implementers.map(worker => worker.id), ["worker", "sol"]);
   assert.equal(stored.run.checks.length, 0);
   await teams.close();
-  const placement = () => assertRelayPlacement(stored, f.config, sprites);
+  const placement = () => assertRelayPlacement(stored, f.config, sprites, teams["permissions"]);
   team.search = { mode: "measure", share: 0.1 };
   team.routing = { headroomWeight: 2 };
   team.features = { areas: [{ id: "engine", paths: ["src"] }] };

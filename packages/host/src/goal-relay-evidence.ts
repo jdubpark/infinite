@@ -32,7 +32,7 @@ export type RelayEvidenceInput = {
   configured: readonly TeamCommand[]; setup?: TeamCommand; features?: FeatureMap; delivery?: TeamDelivery;
   lookup(teamId: string): Stored | undefined;
   calibrationOwner(goalId: string): GoalHolder | undefined;
-  permissionHistory?(records: readonly Stored[]): boolean;
+  permissionHistory(records: readonly Stored[]): boolean;
   exploratory?(run: TeamRun, task: TeamTask): boolean | undefined;
   capabilities: RelayCapabilities;
 };
@@ -228,8 +228,7 @@ function observeCalibration(input: EvidenceSource, evaluator: string, expected?:
     if (repair(stored)) return { reason: "repair" };
     history.push(stored);
   }
-  if (input.permissionHistory ? !input.permissionHistory(history) : history.some(item => item.run.permissions || item.relayAuthorityDigest))
-    return { reason: "authority" };
+  if (!input.permissionHistory(history)) return { reason: "authority" };
   const pair = history.slice(-2);
   const [first, second] = pair;
   if (!followsRelayParent(first.run, second) || !(Date.parse(prior.finishedAt!) <= Date.parse(last.startedAt))) return { reason: "cycle-gap" };

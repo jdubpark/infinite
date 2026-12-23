@@ -352,7 +352,10 @@ async function delegatedRelay(t: test.TestContext, policy: "coordinator" | "work
     run.permissions = structuredClone(configured.permissions);
   }
   run.relayApplied = true;
-  assert.equal(agent.relayAuthorityRequired(project.id, ["clean"]), policy === "coordinator");
+  assert.equal(agent.relayAuthorityRequired(project.id, ["clean"]), true, "a missing permission service cannot prove the project has no grant");
+  service.usePermissionAgent({});
+  assert.equal(agent.relayAuthorityRequired(project.id), true, "a failed pipeline startup cannot prove the project has no grant");
+  assert.equal(agent.relayAuthority(project.id), undefined);
   assert.equal(service.promptOwner(session.id, prompt), "user", "the coordinator cannot claim a relay without a permission agent");
   const f = permissionAgentFixture(project);
   t.after(() => f.close());

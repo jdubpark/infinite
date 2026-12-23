@@ -221,7 +221,7 @@ export async function relayFixture(t: TestContext, options: { setup?: true; mixe
       assert.equal(applied.added.assumptions.length, cycle === 1 ? 1 : 0);
       owner.objectiveRecord = applied.record;
     }
-    const writer = await member("implementer", lineup.implementers[0]!, baseCommit);
+    const writer = await member("implementer", lineup.implementers[delivery && options.mixed && value === undefined ? 1 : 0]!, baseCommit);
     writer.taskId = plan.id;
     const change = value === undefined ? undefined : commit(writer.cwd, value);
     writer.report = { kind: "result", summary: change ? "Updated the engine" : "Checked the engine without edits" };

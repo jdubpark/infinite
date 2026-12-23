@@ -425,8 +425,8 @@ const script = [
 ] as const;
 const mix = [
   "answer", "answer", "answer", "answer", "answer", "feedback", "feedback", "text", "text", "key", "key", "hook", "hook",
-  "replace", "replace", "replace", "redraw", "clear", "output", "block", "drain", "drain", "lag", "lag", "deliver", "deliver",
-  "disconnect", "disconnect", "welcome", "welcome", "welcome",
+  "replace", "replace", "replace", "redraw", "clear", "output", "block", "drain", "drain", "lag", "lag", "lag", "lag", "deliver", "deliver",
+  "disconnect", "disconnect", "disconnect", "welcome", "welcome", "welcome", "welcome", "welcome", "welcome",
 ] as const;
 
 async function simulate(seed: number, mutant?: Invariant) {

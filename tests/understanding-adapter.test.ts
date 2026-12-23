@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { createUnderstandingAdapter } from "../packages/host/src/understanding-adapter.js";
 import type { KnowledgeComponent, KnowledgePlan } from "@infinite/remote";
@@ -150,6 +150,59 @@ if (process.argv[2] === "pr") {
   assert.equal(result.environments[0]?.status, "inactive");
   assert.notEqual(result.environments[0]?.observedAt, "2026-10-21T10:01:00Z");
   assert.ok(result.coverage.some(text => /no live probe was performed/.test(text)));
+});
+
+function fakeGithubCli(t: test.TestContext, root: string) {
+  const bin = join(root, "fake-bin"), home = mkdtempSync(join(tmpdir(), "understanding-home-")), receipt = join(root, "gh-calls.jsonl");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "gh"), `#!/usr/bin/env node
+const { appendFileSync, mkdirSync, writeFileSync } = require("node:fs");
+const { join } = require("node:path");
+const home = process.env.HOME, endpoint = process.argv.at(-1);
+const read = process.argv[2] === "pr" ? "pull requests" : endpoint.includes("/statuses") ? "status" : "deployments";
+const folders = {
+  state: join(process.env.XDG_STATE_HOME || join(home, ".local", "state"), "gh"),
+  cache: join(process.env.XDG_CACHE_HOME || join(home, ".cache"), "gh"),
+  data: join(process.env.XDG_DATA_HOME || join(home, ".local", "share"), "gh"),
+};
+appendFileSync(${JSON.stringify(receipt)}, JSON.stringify({ read, home, telemetry: process.env.GH_TELEMETRY ?? null, ...folders }) + "\\n");
+for (const folder of Object.values(folders)) { mkdirSync(folder, { recursive: true }); writeFileSync(join(folder, "device-id"), "fixture"); }
+if (read === "pull requests") process.stdout.write("[]");
+else if (read === "deployments") process.stdout.write(JSON.stringify([{ id: 11, environment: "production", sha: "${"a".repeat(40)}", created_at: "2026-10-21T10:00:00Z" }]));
+else process.stdout.write(JSON.stringify([{ state: "success", environment: "production", created_at: "2026-10-21T10:01:00Z" }]));
+`, { mode: 0o755 });
+  const changed = { PATH: `${bin}${process.env.PATH ? `:${process.env.PATH}` : ""}`, HOME: home, XDG_STATE_HOME: undefined, XDG_CACHE_HOME: undefined, XDG_DATA_HOME: undefined, GH_TELEMETRY: undefined, TMPDIR: process.env.TMPDIR };
+  const previous = Object.fromEntries(Object.keys(changed).map(name => [name, process.env[name]]));
+  const apply = (values: Record<string, string | undefined>) => { for (const [name, value] of Object.entries(values)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; } };
+  apply(changed);
+  t.after(() => { apply(previous); rmSync(home, { recursive: true, force: true }); });
+  const config = { projects: [{ id: "repo", name: "Repository", path: root, source: { mode: "github", repository: "example/repo" } }] } as Config;
+  const calls = () => readFileSync(receipt, "utf8").trim().split("\n").map(line => JSON.parse(line) as { read: string; home: string; telemetry: string | null; state: string; cache: string; data: string });
+  return { home, receipt, calls, adapter: createUnderstandingAdapter(config) };
+}
+
+test("a GitHub read leaves the host's home empty and removes the folder it gave the CLI", async t => {
+  const s = setup(t), cli = fakeGithubCli(t, s.root);
+  const result = await cli.adapter.delivery!({ workspaceId: "workspace", root: s.root, repositoryId: "repo", head: s.context.head }, options());
+  assert.equal(result.environments[0]?.status, "success");
+  const calls = cli.calls(), folder = dirname(dirname(calls[0]!.state));
+  assert.deepEqual(calls.map(call => call.read), ["pull requests", "deployments", "status"]);
+  assert.deepEqual(readdirSync(cli.home), [], "the CLI wrote into the host's home");
+  assert.equal(existsSync(folder), false, "the CLI's folder outlived the read");
+  for (const call of calls) {
+    assert.equal(call.home, cli.home, "the CLI still finds its sign-in under the host's home");
+    assert.equal(call.telemetry, "false", "the CLI's telemetry may start a process that outlives the read");
+    assert.deepEqual([call.state, call.cache, call.data], ["state", "cache", "data"].map(name => join(folder, name, "gh")), "one folder serves the whole read");
+  }
+});
+
+test("a host that cannot create the CLI's folder reports the GitHub read as unavailable and starts no CLI", async t => {
+  const s = setup(t), cli = fakeGithubCli(t, s.root);
+  process.env.TMPDIR = join(s.root, "missing");
+  const result = await cli.adapter.delivery!({ workspaceId: "workspace", root: s.root, repositoryId: "repo", head: s.context.head }, options());
+  assert.equal(result.state, "unavailable");
+  assert.equal(existsSync(cli.receipt), false, "the CLI ran without its folder");
+  assert.deepEqual(readdirSync(cli.home), []);
 });
 
 test("brief adapter asks the engine for a repository brief with component ids and keeps diagrams", async t => {

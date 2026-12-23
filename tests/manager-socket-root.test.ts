@@ -223,7 +223,7 @@ test("existingWorkerSocket rejects untrusted runDirs, symlinked fallback sockets
   const trustedRunDir = join(root, "priv");
   const externalDir = join(root, "ext");
   mkdirSync(realDir, { mode: 0o700 });
-  symlinkSync(realDir, linkRunDir);
+  symlinkSync("real", linkRunDir);
   mkdirSync(permRunDir, { mode: 0o755 });
   chmodSync(permRunDir, 0o755);
   mkdirSync(badParent, { mode: 0o700 });
@@ -239,6 +239,7 @@ test("existingWorkerSocket rejects untrusted runDirs, symlinked fallback sockets
     assert.equal(emptyCache.size, 0);
 
     servers.push(await listenFakeWorker(socketPath(realDir, idA), 5001));
+    assert.ok(existsSync(socketPath(linkRunDir, idA)));
     assert.equal(existingWorkerSocket({ runDir: linkRunDir, socketDir }, idA), undefined);
     await assert.rejects(workerCall({ runDir: linkRunDir, socketDir }, idA, { op: "state" }), /Worker unavailable/);
 
@@ -253,7 +254,8 @@ test("existingWorkerSocket rejects untrusted runDirs, symlinked fallback sockets
 
     const externalSocket = join(externalDir, "target.sock");
     servers.push(await listenFakeWorker(externalSocket, 5003));
-    symlinkSync(externalSocket, socketPath(trustedRunDir, idC));
+    symlinkSync(join("..", "ext", "target.sock"), socketPath(trustedRunDir, idC));
+    assert.ok(existsSync(socketPath(trustedRunDir, idC)));
     assert.equal(existingWorkerSocket({ runDir: trustedRunDir, socketDir }, idC), undefined);
     await assert.rejects(workerCall({ runDir: trustedRunDir, socketDir }, idC, { op: "state" }), /Worker unavailable/);
   } finally {

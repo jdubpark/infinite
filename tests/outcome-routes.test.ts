@@ -513,6 +513,18 @@ test("roll-up queries are checked", { timeout: 60000 }, async () => {
   }
 });
 
+async function followGithub(f: Awaited<ReturnType<typeof fixture>>) {
+  const remote = join(f.host.root, "scan-remote.git");
+  git(f.source, "clone", "--bare", f.source, remote);
+  f.host.config.projects[0]!.source = { mode: "github", repository: "example/app", baseBranch: "main" };
+  f.host.config.source = { ...f.host.config.source, remoteOverrides: { rehearsal: remote } };
+  f.host.config.teams!.commandPrefix = { command: process.execPath, args: [resolve("tests/fixtures/team-agent.mjs"), "--mirror-restricted-prefix", f.receipts] };
+  await f.host.stopApi();
+  writeFileSync(join(f.host.root, "config.json"), JSON.stringify(f.host.config));
+  await f.host.start();
+  return remote;
+}
+
 test("a refresh scans the base branch through the launcher", { timeout: 180000 }, async () => {
   const f = await fixture();
   const remote = await followGithub(f);

@@ -28,6 +28,7 @@ test("--cloud stays accepted as a no-op and conflicts with --laptop", () => {
 
 test("--laptop is Codex-only and --include needs --laptop", () => {
   assert.throws(() => parseClientArgs(["--laptop", "claude"]), /--laptop starts a Codex session/);
+  assert.throws(() => parseClientArgs(["usage", "outcomes", "new-epoch", "--profile", "light", "--dry-run"]), /Unknown or incomplete Infinite option: --dry-run/);
   assert.throws(() => parseClientArgs(["--include", "../shared", "codex"]), /--include applies to --laptop/);
   assert.deepEqual(parseClientArgs(["--include", "../shared", "--laptop", "codex"]).includes, ["../shared"]);
 });

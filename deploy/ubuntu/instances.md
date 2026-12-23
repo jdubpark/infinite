@@ -278,8 +278,9 @@ tools.
 
 Give each API its own loopback port and its own `origin`. The API accepts a
 request only when its `Host` header matches the `origin`, `127.0.0.1` or
-`localhost` on the instance's port. Every route under `/api` except
-`POST /api/login` needs a paired device key in the `Authorization` header.
+`localhost` on the instance's port. Every HTTP route under `/api`
+except `POST /api/login` needs a paired device key in the `Authorization`
+header.
 The API sets no cookie and reads none, so instances that share a hostname on
 different ports cannot replace each other's sign-in.
 [API server](../../packages/host/src/server.ts)

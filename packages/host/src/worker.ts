@@ -45,7 +45,8 @@ import { evidenceDatabasePath } from "./evidence/store.js";
 import { BLACKBOARD_READ_VERSION } from "./evidence/blackboard.js";
 import { createEntryRoute, ENTRY_REFUSALS } from "./team-entry-route.js";
 import { sessionCredentials } from "./evidence/secret-scan.js";
-import { reportRefusal, teamReportEnvelopeSchema, type TeamAssignment } from "./team-types.js";
+import type { TeamAssignment } from "./team-types.js";
+import { createTeamReportRoute } from "./worker-team-report.js";
 import { workerReadReportGuard } from "./team-read-pool.js";
 import { missionReportEnvelopeSchema } from "./mission-types.js";
 import { agentAcceptOption, isCollapsedPermissionPrompt, oneShotRejectOption, permissionEvidenceHash, oneShotPermissionOption } from "./team-permissions.js";
@@ -301,7 +302,12 @@ function blockShown(open: Prompt) {
 
 let drainOpen = false;
 let teamReportReceipt = recovery?.report;
-const readReportRefusal = workerReadReportGuard(stateDir, key, session.team, session.id);
+const teamReports = createTeamReportRoute(config, key, {
+  running: () => state.status === "running",
+  receipt: () => teamReportReceipt,
+  readRefusal: workerReadReportGuard(stateDir, key, session.team, session.id),
+  record: (report, receipt) => { append("team-report", report); teamReportReceipt = receipt; },
+});
 const issuedCredentials = new Set<string>();
 let evidenceReader: EvidenceReader | undefined;
 const entryRoute = session.team?.entryTools
@@ -370,24 +376,7 @@ async function onHook(route: HookRoute, body: unknown, run?: string): Promise<Ho
     finally { handoffInFlight = false; }
     return;
   }
-  if (route === "team-report") {
-    const parsed = teamReportEnvelopeSchema.safeParse(body);
-    if (!parsed.success || !session.team || session.team.role === "mission-coordinator") throw new HookPayloadError(400);
-    const report = parsed.data;
-    if (report.runId !== session.team.runId || report.memberId !== session.team.memberId || report.revision !== session.team.revision)
-      throw new HookPayloadError(403);
-    const digest = createHash("sha256").update(JSON.stringify(report)).digest("hex");
-    if (teamReportReceipt) {
-      if (teamReportReceipt.requestId !== report.requestId || teamReportReceipt.digest !== digest) throw new HookPayloadError(409);
-      return;
-    }
-    if (state.status !== "running") throw new HookPayloadError(409);
-    const refusal = reportRefusal(session.team, report.report) ?? readReportRefusal(report.report);
-    if (refusal) throw new HookPayloadError(409, refusal);
-    append("team-report", report);
-    teamReportReceipt = { requestId: report.requestId, digest };
-    return;
-  }
+  if (route === "team-report") return teamReports(body);
   if (route === "mission-report") {
     const parsed = missionReportEnvelopeSchema.safeParse(body);
     if (!parsed.success || session.team?.role !== "mission-coordinator") throw new HookPayloadError(400);
@@ -1520,7 +1509,7 @@ server.listen(workerSocket, async () => {
     if (provider === "antigravity" && session.team?.role === "mission-coordinator" && !/(^|\/)sudo$/.test(profile.command))
       assertAntigravityMissionHome(env);
     for (const credential of sessionCredentials(env)) issuedCredentials.add(credential);
-    const sprite = remote ? attachSprite(config, {
+    const sprite = remote ? await attachSprite(config, {
       dir, journal, inputs, hooks: hooks!, channelRun: () => permissionChannel?.run, recovery, terminal, terminalBarrier,
       state: () => state, append, flush, checkScreen, persist, recordingFailure, publish, exit: exitWorker,
       checkpoint: () => { spriteJournalSeq = journal.seq; },

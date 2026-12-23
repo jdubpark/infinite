@@ -742,6 +742,28 @@ test("relay authority requires uninterrupted coverage and a clean journal across
   assert.equal(authority(), undefined);
 }));
 
+test("publication accepts only confirmed allows for the current run and keeps prior history ineligible", () => withFixture(async f => {
+  f.delegate();
+  const clear = () => f.pipeline.relayPublicationClear("alpha-app", "task-1");
+  assert.equal(clear(), true);
+  const pending = f.pipeline.decide(request());
+  assert.equal(clear(), false);
+  const allowed = decided(await pending, "allow");
+  assert.equal(clear(), false);
+  f.pipeline.recordDelivery(allowed.decisionId, "intent");
+  assert.equal(clear(), false);
+  f.pipeline.recordDelivery(allowed.decisionId, "receipt");
+  assert.equal(clear(), true);
+  f.restart();
+  assert.equal(clear(), true);
+  assert.equal(f.pipeline.relayHistoryClean(["task-1"]), false);
+  f.pipeline.recordDelivery(allowed.decisionId, "refusal");
+  assert.equal(clear(), false);
+  assert.equal(f.pipeline.relayPublicationClear("alpha-app", "other"), true);
+  f.revoke();
+  assert.equal(f.pipeline.relayPublicationClear("alpha-app", "other"), false);
+}));
+
 test("a revoke cannot hide a pending or completed review of a prior run", () => withFixture(async f => {
   f.delegate();
   const decision = f.pipeline.decide(request());

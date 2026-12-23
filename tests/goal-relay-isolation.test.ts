@@ -376,10 +376,10 @@ test("owner readiness distinguishes incompatible roles and preserves the default
   assert.deepEqual(relayReadiness(input), { ready: true, reasons: [] });
   const astra = { ...prior, id: "review", model: "gpt-6.3-astra", effort: "xhigh" } as const;
   config.teams.lineup = { ...lineup, reviewer: astra, implementers: [author, { ...prior, tier: "light" }] };
-  assert.deepEqual(relayReadiness(input).roleBlockers, { reviewer: ["provider-unsupported"], "intent-checker": ["provider-unsupported"] });
+  assert.deepEqual(relayReadiness(input).roleBlockers, { reviewer: ["connectors-missing"], "intent-checker": ["connectors-missing"] });
   const fallback = { ...astra, id: "review-backup" };
   config.teams.lineup = { ...lineup, reviewer: { ...reviewer, limitFallback: fallback.id }, fallbacks: [fallback], evaluators: [fallback] };
-  assert.deepEqual(relayReadiness(input).roleBlockers, { reviewer: ["provider-unsupported"], "intent-checker": ["provider-unsupported"] });
+  assert.deepEqual(relayReadiness(input).roleBlockers, { reviewer: ["connectors-missing"], "intent-checker": ["connectors-missing"] });
   config.teams.lineup = { ...lineup, evaluators: [author] };
   project.team.objective = { intentCheck: "on" };
   assert.deepEqual(relayReadiness(input).roleBlockers, { "intent-checker": ["no-independent-checker"] });
@@ -397,8 +397,9 @@ test("owner readiness distinguishes incompatible roles and preserves the default
   const blocked = relayReadiness(input);
   assert.equal(blocked.ready, false);
   assert.deepEqual(blocked.reasons.sort(), ["delivery-isolation", "intent-check-isolation", "permission-isolation", "reviewer-isolation"]);
-  assert.deepEqual(blocked.roleBlockers, { reviewer: ["provider-unsupported", "role-disabled"],
-    "intent-checker": ["provider-unsupported", "role-disabled"] });
+  assert.deepEqual(blocked.roleBlockers, { delivery: ["role-disabled", "source-mismatch", "publisher-unavailable"],
+    reviewer: ["connectors-missing", "role-disabled"],
+    "intent-checker": ["connectors-missing", "role-disabled"] });
   const before = structuredClone(config);
   const { reasons } = relayReadiness({ ...input, projectContexts: { snapshot: () => { throw new Error("missing binding"); } } });
   assert.ok(reasons.includes("project-context"));
@@ -512,4 +513,42 @@ test("a relay accepts the configured fallback label of an independent intent che
   assert.throws(() => launch({ ...author, label: "Unconfigured" }), /role assignment/);
   assert.throws(() => launch(reviewer), /independent/);
   assert.throws(() => launch(other), /independent/);
+});
+
+test("an admitted Codex reviewer waits for the login before reservation and again before starting its viewer", async t => {
+  const { f, stored, member, run, input, sprites, launch, state } = await setup(t);
+  const profile = { ...prior, id: "review", model: "gpt-6.3-astra", effort: "xhigh" } as const;
+  const config = input.config;
+  config.teams = { workspaceDir: "work", commandPrefix: { command: "env", args: [] } };
+  config.agents = { ...config.agents, codex: { command: "/usr/bin/sudo", args: ["-n", "-H", "-u", "agent", "--", "/usr/local/libexec/infinite/codex"] } };
+  sprites.config.codexReviewer = { binarySha256: "a".repeat(64), accountSha256: "b".repeat(64) };
+  let ready = true;
+  Object.assign(sprites, { codex: { ready: () => ready } });
+  run.lineup = { ...lineup, reviewer: profile };
+  stored.relayIsolationDigest = relayPlacement({ ...input, lineup: run.lineup }).isolationDigest;
+  assert.ok(stored.relayIsolationDigest);
+  stored.deliveryReviewLineage!.families = ["claude"];
+  member.role = "reviewer";
+  member.provider = profile.provider;
+  member.modelProfile = profile;
+  stored.checkHead = member.baseCommit;
+  const owner = { kind: "team-member", runId: run.id, memberId: member.memberId } as const;
+  ready = false;
+  await launch();
+  assert.equal(member.status, "queued");
+  assert.match(run.reason ?? "", /Codex/);
+  assert.equal(sprites.operations.store.get(owner), undefined);
+  ready = true;
+  f.state.onFork = () => { ready = false; };
+  await launch();
+  assert.equal(sprites.operations.store.get(owner)?.phase, "written");
+  const name = member.sprite?.name;
+  assert.ok(name);
+  assert.equal(state.sessions.length, 0);
+  ready = true;
+  await launch();
+  assert.equal(state.sessions[0]?.sprite?.name, name);
+  assert.equal(state.sessions[0]?.spritePlan?.provider, "codex");
+  assert.equal(f.calls.filter(call => call.url.endsWith("/fork")).length, 1);
+  assert.deepEqual(state.hosts, []);
 });

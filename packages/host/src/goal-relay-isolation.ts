@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { AutonomyMode } from "./autonomy.js";
-import { automaticMergeReviewReason } from "./delivery-review.js";
+import { assertReviewedDelivery, automaticMergeReviewReason } from "./delivery-review.js";
 import { permissionHistory, type RelayPermissions } from "./goal-relay-authority.js";
 import { followsRelayParent, reviewedStart, writerFamilies, type RelayHistory } from "./goal-relay-calibration.js";
 import { assertRelayPlacement, relayContextReady, relayPlacement, type RelaySprites } from "./goal-relay-placement.js";
@@ -27,7 +27,7 @@ type Input = {
   autonomy?: AutonomyMode;
 };
 
-function knownContributors({ history, projectId, config }: Input): Set<string> | undefined {
+function knownContributors({ history, projectId, config }: Pick<Input, "history" | "projectId" | "config">): Set<string> | undefined {
   if (history.length < 2 || history.length > keptCycles) return;
   const delivery = config.projects.find(item => item.id === projectId)?.team?.delivery;
   const contributors = new Set<string>(), ids = new Set<string>();
@@ -42,10 +42,25 @@ function knownContributors({ history, projectId, config }: Input): Set<string> |
     const writers = writerFamilies(run);
     if (!writers) return;
     for (const family of writers) contributors.add(family);
-    const recorded = parent?.status === "merged" ? writers : contributors;
+    const recorded = parent?.status === "merged" && !run.relayApplied ? writers : contributors;
     if (recorded.size !== lineage.families.length || ![...recorded].every(family => lineage.families.includes(family))) return;
   }
   return contributors;
+}
+
+export function relayedMergeLineage(stored: Stored, config: Config, records: ReadonlyMap<string, Stored>) {
+  const { run } = stored, history: Stored[] = [];
+  let id = run.goal?.parentRunId;
+  while (id && history.length < keptCycles) {
+    const item = records.get(id);
+    if (!item) break;
+    history.unshift(item);
+    id = item.run.goal?.parentRunId;
+  }
+  const contributors = knownContributors({ history, projectId: run.projectId, config });
+  if (id || !contributors?.size || history[0].run.goal?.id !== run.goal?.id || !followsRelayParent(history.at(-1)!.run, stored))
+    throw new TeamError(409, "relay-review-required", "The host lost the reviewed contributor history for this merge.");
+  return { headCommit: run.baseCommit, families: [...contributors].sort(), unknown: false };
 }
 
 function independentlyReviewed({ run, deliveryReviewApproval: approval, deliveryReviewLineage: lineage, checkHead }: RelayHistory) {
@@ -73,7 +88,17 @@ export function goalRelayIsolation(input: Input, placement = relayPlacement(inpu
   const authorityIntact = Boolean(team?.checks.length && (!team.delivery || contributors) &&
     permissionHistory(input.config, input.projectId, input.relayPermissions, history) && history.every(item => isDeepStrictEqual(item.run.delivery, team.delivery) && intact(item.run)));
   const separableContext = history.every(({ run }) => !run.linear && !run.goal?.sourceIssue) && relayContextReady(input);
-  return { isolatedCheckout, isolatedProvider, completeHistory: Boolean(contributors), independentReview, authorityIntact, separableContext };
+  const isolatedDelivery = team?.delivery?.mode === "merge" && Boolean(placement.isolationDigest && placement.roles.get("delivery")?.length);
+  return { isolatedCheckout, isolatedProvider, ...(team?.delivery && { isolatedDelivery }), completeHistory: Boolean(contributors), independentReview, authorityIntact, separableContext };
+}
+
+export function assertRelayReview(stored: Stored, config: Config) {
+  const { run, deliveryReviewApproval: approval } = stored;
+  const member = run.members.find(candidate => candidate.memberId === approval?.reviewerMemberId);
+  assertReviewedDelivery(run, stored.checkHead, config.projects.find(project => project.id === run.projectId)?.team?.delivery);
+  if (!member?.sprite?.name || member.runId !== run.id || !independentlyReviewed(stored))
+    throw new TeamError(409, "relay-review-required", "Publishing requires the independent Sprite review of the current checked commit.");
+  return member;
 }
 
 export function assertRelayLaunch(stored: Stored, member: TeamMember, config: Config, sprites: RelaySprites | undefined, relayPermissions: RelayPermissions) {
@@ -91,6 +116,11 @@ export function assertRelayLaunch(stored: Stored, member: TeamMember, config: Co
       member.role === "reviewer" && (profile.tier !== "strong" || lineage.families.includes(family) ||
         member.baseCommit !== checkHead || checkHead !== run.headCommit))
     throw new TeamError(409, "relay-review-required", "An independent review requires known contributors and a verified head.");
+  if (member.role === "delivery") {
+    assertRelayReview(stored, config);
+    if (profile.tier !== "strong" || member.baseCommit !== run.headCommit || run.deliveryRecovery)
+      throw new TeamError(409, "relay-review-required", "Delivery requires the approved coordinator and reviewed commit.");
+  }
   if (member.role === "intent-checker") {
     const check = stored.intentCheck;
     const plan = run.members.find(candidate => candidate.memberId === check?.planMemberId);
@@ -104,18 +134,26 @@ export function assertRelayLaunch(stored: Stored, member: TeamMember, config: Co
     throw new TeamError(409, "relay-isolation-required", "The selected profile is outside the isolated role assignment.");
 }
 
+export function requireSpriteConnector(sprites: RelaySprites | undefined, provider: TeamMember["provider"]) {
+  if (provider === "antigravity" && !sprites?.agy?.ready()) throw new SpriteConnectorHeld();
+  if (provider === "codex" && !sprites?.codex?.ready()) throw new SpriteConnectorHeld("Codex");
+}
+
 export function relayStartGuard(host: Pick<LauncherHost, "records" | "config" | "options" | "manager" | "relayPermissions">): BeforeStart {
   return (owner, name, provider) => {
     const stored = host.records.get(owner.runId);
     if (!stored) throw new SpriteSetupError("Missing team assignment before provider start.");
-    if (!stored.run.relayApplied) return;
     const member = stored.run.members.find(candidate => candidate.memberId === owner.memberId);
+    if (!stored.run.relayApplied) {
+      if (provider === "codex" || member?.role === "delivery") throw new SpriteSetupError("Missing isolated assignment.");
+      return;
+    }
     if (!member || member.sprite?.name !== name || member.status !== "queued" || stored.halt ||
         provider !== (member.provider ?? stored.run.provider) ||
         !relayContextReady({ config: host.config, projectId: stored.run.projectId, projectContexts: host.manager.projectContexts }))
       throw new SpriteSetupError("The isolated assignment changed before provider start.");
     try { assertRelayLaunch(stored, member, host.config, host.options?.sprites, host.relayPermissions); }
     catch { throw new SpriteSetupError("The isolated assignment changed before provider start."); }
-    if (provider === "antigravity" && !host.options?.sprites?.agy?.ready()) throw new SpriteConnectorHeld();
+    requireSpriteConnector(host.options?.sprites, provider);
   };
 }

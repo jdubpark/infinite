@@ -112,6 +112,11 @@ export class TeamPermissionAgent {
       if (authority) return digest([projectId, policy, authority]);
     } catch { return undefined; }
   }
+  relayPublicationClear(projectId: string, runId: string): boolean {
+    return !this.agentBusy(runId) && this.permissionAgent?.delivery?.active?.() === true &&
+      this.permissionAgent.pipeline?.relayPublicationClear?.(projectId, runId) === true;
+  }
+
   agentEligible(stored: Stored): boolean {
     const services = this.permissionAgent, run = stored.run;
     if (!services?.delivery || !services.pipeline || run.permissionsRevokedAt) return false;

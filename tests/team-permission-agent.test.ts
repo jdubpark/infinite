@@ -400,6 +400,7 @@ test("an applied relay keeps a delegated prompt with its owner if the policy cha
   };
   agent.handOffPermission(stored, member, state);
   assert.equal(agent.relayAuthority(project.id, [id]), undefined, "evidence collection already holds the prior run");
+  assert.equal(agent.relayPublicationClear(project.id, id), false);
   await waitFor(async () => agent.agentBusy(id), busy => !busy, 30_000);
   const [decision] = f.journal.decisions({ taskId: id });
   assert.equal(decision?.verdict, "allow");
@@ -421,6 +422,7 @@ test("an applied relay honors owner interrupts and withholds a headless resume a
     teamLive: current => service.permissionAgentLive(current), teamTask: current => service.permissionAgentTask(current),
   });
   const request = { v: 1, sessionId: session.id, token: channelToken(key, session.id) };
+  assert.equal(agent.relayPublicationClear(project.id, id), true);
   const call = { toolName: "Bash", toolInput: { command: "ssh-keygen" }, toolUseId: "toolu_1" };
   const interrupt = await channel.handle({ ...request, op: "class", call });
   assert.equal(interrupt.result, "owner");
@@ -428,6 +430,7 @@ test("an applied relay honors owner interrupts and withholds a headless resume a
   assert.equal(f.turns.length, 0);
   assert.equal(run.permissionAgentDecisions, undefined);
   assert.equal(agent.relayAuthority(project.id, [id]), undefined, "the journal holds a headless owner decision");
+  assert.equal(agent.relayPublicationClear(project.id, id), false);
   const read = { toolName: "Bash", toolInput: { command: "cat original.txt" }, toolUseId: "toolu_2" };
   const result = await channel.handle({ ...request, op: "decide", call: read, requestId: `headless:${session.id}:toolu_2` });
   assert.equal(result.result, "allow");

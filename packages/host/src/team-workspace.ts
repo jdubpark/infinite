@@ -179,10 +179,10 @@ function runTeamCommand(scope: CommandScope | undefined, command: TeamCommand, c
     child.once("exit", onChildExit);
   });
 }
-export async function publishTeamHead(workspace: string, remoteUrl: string, commit: string, branch: string, prefix?: TeamCommand, signal?: AbortSignal, grantEnv?: (ref: string) => Record<string, string>, timeoutMs = 120000, forceSettleAfterMs?: number): Promise<{ published: true } | { published: false; category: TeamPublicationCategory }> {
+export async function publishTeamHead(workspace: string, remoteUrl: string, commit: string, branch: string, prefix?: TeamCommand, signal?: AbortSignal, grantEnv?: (ref: string) => Record<string, string>, timeoutMs = 120000, forceSettleAfterMs?: number, createOnly = false): Promise<{ published: true } | { published: false; category: TeamPublicationCategory }> {
   try {
     const ref = `refs/heads/${branch}`;
-    const result = await teamCommand({ command: "git", args: teamGitArgs(workspace, ["push", remoteUrl, `${commit}:${ref}`]) }, workspace, signal, timeoutMs, prefix, undefined, grantEnv?.(ref), forceSettleAfterMs);
+    const result = await teamCommand({ command: "git", args: teamGitArgs(workspace, ["push", ...(createOnly ? [`--force-with-lease=${ref}:`] : []), remoteUrl, `${commit}:${ref}`]) }, workspace, signal, timeoutMs, prefix, undefined, grantEnv?.(ref), forceSettleAfterMs);
     if (result.exitCode === 0 && !result.interrupted && !result.truncated) return { published: true };
     return { published: false, category: /^\s*!\s+\[rejected\]\s.*\((?:non-fast-forward|fetch first)\)\s*$/m.test(result.output) ? "rejected" : fetchCategory(result.output) };
   } catch {

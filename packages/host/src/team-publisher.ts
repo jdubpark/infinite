@@ -2,7 +2,7 @@ import type { TeamMember } from "./team-types.js";
 import type { Config } from "./types.js";
 import { mirrorRemoteUrl } from "./project-source.js";
 import { hostGithubGrantEnvironment } from "./github-grants.js";
-import { publishTeamHead } from "./team-workspace.js";
+import { publishTeamHead, TeamError } from "./team-workspace.js";
 import { carriedPullRequest } from "./team-prompts.js";
 import { filesystemEntryExists, type TeamKernel } from "./team-kernel.js";
 import { TrackedTaskSet } from "./team-diagnostics.js";
@@ -10,6 +10,7 @@ import type { Stored, TeamServiceOptions } from "./teams.js";
 
 export type PublisherHost = Pick<TeamKernel, "records" | "config" | "save" | "event" | "enqueue"> & {
   readonly options: TeamServiceOptions | undefined;
+  readonly relayDelivery?: Pick<import("./relay-delivery.js").RelayDelivery, "canPush">;
   retentionNow(): string;
   onBackgroundTask?: () => void;
 };
@@ -35,6 +36,7 @@ export class TeamPublisher {
   publicationTarget(stored: Stored) {
     if (!this.publishHeadsEnabled() || stored.run.replay) return undefined;
     const { run } = stored, project = this.host.config.projects.find(item => item.id === run.projectId);
+    if (run.relayApplied && (run.delivery || project?.team?.delivery) && !this.host.relayDelivery?.canPush(stored)) return undefined;
     const repository = run.delivery?.repository ?? (project?.source?.mode === "github" ? project.source.repository : undefined);
     if (!repository) return undefined;
     return { repository, remoteUrl: mirrorRemoteUrl({ repository }, this.host.config.source?.remoteOverrides?.[run.projectId]) };
@@ -46,7 +48,15 @@ export class TeamPublisher {
       !run.workspaceRemovedAt && filesystemEntryExists(run.workspace));
   }
   publicationGate(stored: Stored, role: TeamMember["role"]) {
-    if ((role !== "reviewer" && role !== "delivery") || !this.needsPublication(stored)) return false;
+    if (role !== "reviewer" && role !== "delivery") return false;
+    if (!this.needsPublication(stored)) {
+      const { run } = stored;
+      if (role === "delivery" && run.relayApplied && (!run.publication?.commit || run.publication.failure ||
+          run.publication.commit !== run.headCommit || run.publication.repository !== run.delivery?.repository ||
+          run.publication.branch !== run.branch))
+        throw new TeamError(409, "relay-publication-refused", "The host has no matching publication for the reviewed commit.");
+      return false;
+    }
     this.startPublication(stored);
     return true;
   }
@@ -64,10 +74,17 @@ export class TeamPublisher {
     task = (async () => {
       let outcome: Awaited<ReturnType<typeof publishTeamHead>> = { published: false, category: "other" };
       let branch = checkpoint ?? runBranch, diverged = false;
-      const grantEnv = (ref: string) => hostGithubGrantEnvironment(this.host.config, { sid: `publish:${id}`, project: run.projectId, repo: target.repository, ops: ["push"], refs: [ref] });
+      const isolated = run.relayApplied === true && !!run.delivery;
+      const grantEnv = (ref: string) => {
+        const env = hostGithubGrantEnvironment(this.host.config, { sid: `publish:${id}`, project: run.projectId, repo: target.repository, ops: ["push"], refs: [ref] });
+        if (isolated && (!env.INFINITE_GITHUB_GRANT || !env.INFINITE_GITHUB_PROXY || ref !== `refs/heads/${runBranch}` ||
+            commit !== run.headCommit || run.branch !== runBranch || run.delivery?.repository !== target.repository ||
+            !this.host.relayDelivery?.canPush(stored, true))) throw new Error("The host could not authorize the reviewed head.");
+        return env;
+      };
       try {
-        outcome = await publishTeamHead(run.workspace, target.remoteUrl, commit, branch, this.host.config.teams?.commandPrefix, controller.signal, grantEnv);
-        if (!checkpoint && !outcome.published && outcome.category === "rejected") {
+        outcome = await publishTeamHead(run.workspace, target.remoteUrl, commit, branch, this.host.config.teams?.commandPrefix, controller.signal, grantEnv, undefined, undefined, isolated);
+        if (!isolated && !checkpoint && !outcome.published && outcome.category === "rejected") {
           branch = `${runBranch}-${commit.slice(0, 8)}`;
           outcome = await publishTeamHead(run.workspace, target.remoteUrl, commit, branch, this.host.config.teams?.commandPrefix, controller.signal, grantEnv);
           diverged = outcome.published;

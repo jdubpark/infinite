@@ -18,11 +18,12 @@ import { TeamError } from "./team-workspace.js";
 import type { Stored, TeamServiceOptions } from "./teams.js";
 import type { Config } from "./types.js";
 
-export type RelaySprites = Pick<SpritesService, "config"> & { agy?: { ready(): boolean } };
+export type RelaySprites = Pick<SpritesService, "config"> & Partial<Record<"agy" | "codex" | "relayPublisher", { ready(): boolean }>>;
 type Placement = { config: Config; projectId: string; sprites?: RelaySprites; relayPermissions: RelayPermissions; lineup: TeamLineup; autonomy?: AutonomyMode };
 type Role = TeamMember["role"];
-export type RelayRoleBlocker = SpritePlacementBlocker | "golden-unavailable" | "profile-ineligible" | "no-independent-checker";
-export type RelayRoleBlockers = Partial<Record<"reviewer" | "intent-checker", RelayRoleBlocker[]>>;
+export type RelayRoleBlocker = SpritePlacementBlocker | "golden-unavailable" | "profile-ineligible" | "no-independent-checker" |
+  "merge-required" | "source-mismatch" | "publication-disabled" | "publisher-unavailable";
+export type RelayRoleBlockers = Partial<Record<"reviewer" | "intent-checker" | "delivery", RelayRoleBlocker[]>>;
 
 export function separableProjectContext(snapshot: ReturnType<ProjectContexts["snapshot"]>, projectId: string, path: string) {
   return snapshot.text === "" && snapshot.sources.length === 1 && snapshot.sources[0].projectId === projectId &&
@@ -76,10 +77,12 @@ function placementDigest(value: unknown) {
 }
 
 export function relayPlacement(input: Placement) {
-  return placementFor(input, input.sprites?.agy?.ready() === true);
+  return placementFor(input, "admission");
 }
 
-function placementFor({ config, sprites, relayPermissions, projectId, lineup, autonomy }: Placement, agyAvailable: boolean) {
+function placementFor({ config, sprites, relayPermissions, projectId, lineup, autonomy }: Placement, stage: "admission" | "pinned") {
+  const agyAvailable = stage === "admission" ? sprites?.agy?.ready() === true : Boolean(sprites?.agy);
+  const codexAvailable = stage === "admission" ? sprites?.codex?.ready() === true : Boolean(sprites?.codex);
   const project = config.projects.find(item => item.id === projectId);
   const team = project?.team, guest = sprites?.config;
   const override = guest?.members?.setup?.[projectId];
@@ -90,7 +93,6 @@ function placementFor({ config, sprites, relayPermissions, projectId, lineup, au
       !isDeepStrictEqual(override, config.sprites?.members?.setup?.[projectId])) reasons.push("setup-isolation");
   const { ready, digest: authorityDigest } = relayBinding(config, projectId, relayPermissions);
   if (!ready) reasons.push("permission-isolation");
-  if (team?.delivery) reasons.push("delivery-isolation");
   const flags = { mission: false, handoff: false };
   if (verdictPin({ ...team?.objective, ...flags })) reasons.push("evaluator-isolation");
   const mode = autonomy ?? startMode(project, lineup).mode;
@@ -99,10 +101,12 @@ function placementFor({ config, sprites, relayPermissions, projectId, lineup, au
   const placementBlockers = (role: Role, profile: TeamModelProfile): RelayRoleBlocker[] => {
     const { provider } = profile;
     try {
-      const blockers: RelayRoleBlocker[] = spritePlacementBlockers(guest, agyAvailable, { projectId, provider }, { role, provider });
+      const blockers: RelayRoleBlocker[] = spritePlacementBlockers(guest, agyAvailable, { projectId, provider, relayApplied: true }, { role, provider });
+      if (provider === "codex" && guest?.codexReviewer && !blockers.includes("provider-unsupported") && !codexAvailable)
+        blockers.push("connector-unready");
       if (guest && (!guest.golden || provider === "antigravity" && !guest.golden.agy)) blockers.push("golden-unavailable");
       if (!familyOf(profile)) blockers.push("profile-ineligible");
-      else if (!blockers.includes("provider-unsupported") && guest?.golden) {
+      else if (!blockers.includes("provider-unsupported") && guest?.golden && (provider !== "codex" || guest.codexReviewer)) {
         try {
           const launch = spriteProfile(config, provider, profile);
           if (authorityDigest && !relayPermissionProfile(launch.provider, launch.profile)) blockers.push("profile-ineligible");
@@ -114,7 +118,7 @@ function placementFor({ config, sprites, relayPermissions, projectId, lineup, au
   };
   const placed = (role: Role, profile: TeamModelProfile) => !placementBlockers(role, profile).length;
   const roleBlockers: RelayRoleBlockers = {};
-  const blockedProfiles = (role: "reviewer" | "intent-checker", profiles: TeamModelProfile[]) =>
+  const blockedProfiles = (role: keyof RelayRoleBlockers, profiles: TeamModelProfile[]) =>
     [...new Set(profiles.flatMap(profile => placementBlockers(role, profile)))];
   const managers = pool([lineup.coordinator, ...lineup.coordinators ?? []]);
   const reviewers = pool([lineup.reviewer, ...lineup.reviewers ?? []]);
@@ -129,6 +133,21 @@ function placementFor({ config, sprites, relayPermissions, projectId, lineup, au
   const authors = [...integrators, ...escalations];
   if (!managers.every(profile => placed("project-manager", profile))) reasons.push("coordinator-isolation");
   if (!integrators.every(profile => placed("integrator", profile))) reasons.push("integrator-isolation");
+  const deliveryProfiles = team?.delivery ? pool([lineup.coordinator]) : [];
+  if (team?.delivery) {
+    const blocked = new Set(blockedProfiles("delivery", deliveryProfiles));
+    if (deliveryProfiles.some(profile => profile.tier !== "strong")) blocked.add("profile-ineligible");
+    if (team.delivery.mode !== "merge") blocked.add("merge-required");
+    const source = project?.source;
+    if (source?.mode !== "github" || source.repository !== team.delivery.repository || source.baseBranch !== team.delivery.baseBranch ||
+        config.source?.remoteOverrides?.[projectId] !== undefined) blocked.add("source-mismatch");
+    if (config.teams?.publishHeads === false) blocked.add("publication-disabled");
+    if (!config.autonomy?.boundary?.github || !sprites?.relayPublisher?.ready()) blocked.add("publisher-unavailable");
+    if (blocked.size) {
+      reasons.push("delivery-isolation");
+      roleBlockers.delivery = [...blocked];
+    }
+  }
   const reviewerBlockers = blockedProfiles("reviewer", reviewers);
   if (reviewerBlockers.length) {
     reasons.push("reviewer-isolation");
@@ -154,7 +173,7 @@ function placementFor({ config, sprites, relayPermissions, projectId, lineup, au
   }
   const roles = new Map<Role, TeamModelProfile[]>([
     ["project-manager", managers], ["scout", pool(implementers)], ["implementer", pool([...implementers, ...escalations])],
-    ["integrator", integrators], ["reviewer", reviewers], ["intent-checker", checkers],
+    ["integrator", integrators], ["reviewer", reviewers], ["intent-checker", checkers], ["delivery", deliveryProfiles],
   ]);
   const isolationDigest = reasons.length ? undefined : placementDigest({
     projectId, root: realpathSync(project!.path), source: project?.source, linear: project?.linear, mode, intent, lineup: selected,
@@ -162,7 +181,8 @@ function placementFor({ config, sprites, relayPermissions, projectId, lineup, au
     permissions: team?.permissions, authorityDigest, delivery: team?.delivery, allowContributor: team?.routing?.allowContributor === true,
     elevated: team?.features?.elevated, elevatedTokens: team?.features?.elevatedTokens,
     warmRepair: team?.warmRepair ?? config.teams?.warmRepair ?? false, commandPrefix: config.teams?.commandPrefix,
-    golden: guest?.golden, agyTokenCommand: guest?.agyTokenCommand,
+    publication: team?.delivery && { github: config.autonomy?.boundary?.github, publishHeads: config.teams?.publishHeads },
+    codexReviewer: guest?.codexReviewer, golden: guest?.golden, agyTokenCommand: guest?.agyTokenCommand,
     setup: override, inputs: guest?.members?.setupInputs, connectors: guest?.connectors,
     agents: [...new Set([...roles.values()].flat().map(profile => profile.provider))].map(provider => config.agents[provider]),
   });
@@ -192,12 +212,13 @@ export function assertRelayPlacement({ run, relayIsolationDigest, relayAuthority
   if (!run.relayApplied) return;
   const placement = run.lineup && placementFor({
     config, sprites, relayPermissions, projectId: run.projectId, lineup: run.lineup, autonomy: autonomyOf(run),
-  }, Boolean(sprites?.agy));
+  }, "pinned");
   if (!placement?.isolationDigest || relayIsolationDigest !== placement.isolationDigest ||
       !isDeepStrictEqual(run.lineup, placement.lineup) || run.intentCheck !== placement.intent ||
       relayAuthorityDigest !== placement.authorityDigest || run.permissionsRevokedAt ||
       !isDeepStrictEqual(run.permissions, config.projects.find(p => p.id === run.projectId)?.team?.permissions) ||
-      run.delivery || run.establishChecks || run.verification || run.verdicts)
+      !isDeepStrictEqual(run.delivery, config.projects.find(p => p.id === run.projectId)?.team?.delivery) ||
+      run.establishChecks || run.verification || run.verdicts)
     throw new TeamError(409, "relay-isolation-required", "The isolated lineup, setup or required checks changed after the handoff.");
   return placement;
 }

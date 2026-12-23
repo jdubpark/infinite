@@ -45,6 +45,7 @@ import type { TeamIntent } from "./team-intent.js";
 import { objectivePromptOf } from "./team-register.js";
 import type { TeamReplay } from "./team-replay.js";
 import { capacityCeiling } from "./team-planning.js";
+import { deliveryAttempt } from "./relay-delivery.js";
 import { automaticMergeReviewReason } from "./delivery-review.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
 import { READ_POOL_LIMITS, type TeamReadPool } from "./team-read-pool.js";
@@ -54,7 +55,7 @@ import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import { assertTeamExecutionIdentity } from "./team-creator.js";
 import type { StartInProject, Stored, TeamServiceOptions } from "./teams.js";
 import { plannerMemoryForRun } from "./memory/planner-context.js";
-import { assertRelayLaunch, relayStartGuard } from "./goal-relay-isolation.js";
+import { assertRelayLaunch, relayStartGuard, requireSpriteConnector } from "./goal-relay-isolation.js";
 import type { RelayPermissionHost } from "./goal-relay-authority.js";
 import { assertRelayPlan, relayWorkspaceSetup, separableProjectContext } from "./goal-relay-placement.js";
 
@@ -724,7 +725,8 @@ export class TeamLauncher {
     const { run } = stored, { manager, config } = this.host;
     const sprites = this.host.options?.sprites, agyReady = sprites?.agy?.ready() === true;
     const placement = searchPlacement(this.host, run, member);
-    if (placement === "waiting" || run.relayApplied && (member.provider ?? run.provider) === "antigravity" && !agyReady) throw new SpriteConnectorHeld();
+    if (placement === "waiting") throw new SpriteConnectorHeld();
+    if (run.relayApplied) requireSpriteConnector(sprites, member.provider ?? run.provider);
     const required = placement === "sprite";
     if (required && !firstLaunch && !member.sprite)
       throw new TeamError(409, "sprite-launch-failed", "The search member lost its Sprite placement.");
@@ -772,13 +774,13 @@ export class TeamLauncher {
       result = { status: "started", name: existing.name, record: existing.record };
     } else if (existing) {
       const { source, seed, spec, context } = existing;
-      if (run.relayApplied && existing.phase === "written" && spec.provider === "antigravity" && !sprites.agy?.ready()) throw new SpriteConnectorHeld();
+      if (run.relayApplied && existing.phase === "written") requireSpriteConnector(sprites, spec.provider);
       result = await sprites.operations.launch({ owner, source, seed, spec, context });
     } else {
       if (this.host.hasLaunch(member)) throw new Error("Missing Sprite operation for an existing session");
       if (!prepared) throw new Error("The Sprite launch has no plan or golden image");
       const { launch, image } = prepared;
-      if (launch.provider === "antigravity" && !sprites.agy?.ready()) throw new SpriteConnectorHeld();
+      requireSpriteConnector(sprites, launch.provider);
       const spec = memberSpec(launch, image.user, sprites.config.connectors);
       const prior = predecessor(run, member);
       const seed = prior ? await memberSeed(member, this.host.prefixFor(run), prior.sprite) : { baseCommit: member.baseCommit };
@@ -843,11 +845,8 @@ export class TeamLauncher {
     if (member.role === "delivery") {
       this.host.assertDelivery(stored);
       if (!this.host.hasLaunch(member) && this.holdAutomaticMerge(stored, member)) return;
-      const attempt = stored.deliveryAttempt;
-      if (attempt && (attempt.memberId !== member.memberId || attempt.revision !== member.revision || attempt.headCommit !== member.baseCommit))
-        throw new TeamError(409, "delivery-reconciliation-required", "A different delivery attempt is unresolved; inspect the remote pull request before continuing.");
       await assertMemberReadOnly(stored.run.workspace, member.baseCommit, this.host.prefixFor(run), undefined, "integration");
-      stored.deliveryAttempt = { memberId: member.memberId, revision: member.revision, headCommit: member.baseCommit };
+      stored.deliveryAttempt = deliveryAttempt(run, member, stored.deliveryAttempt);
       if (stored.run.deliveryRecovery && ["planning", "replanning"].includes(stored.run.deliveryRecovery.status)) {
         stored.run.deliveryRecovery.revision = member.revision;
         stored.run.deliveryRecovery.headCommit = member.baseCommit;

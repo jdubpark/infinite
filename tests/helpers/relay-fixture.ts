@@ -109,7 +109,8 @@ export async function relayFixture(t: TestContext, options: {
   const slots = new Manager(f.config, f.key);
   const { projectContexts } = slots;
   Object.assign(f.manager, { projectContexts, withSpriteSlot: slots.withSpriteSlot.bind(slots) });
-  const source = new ProjectSourceService(f.config, { running: async () => true });
+  const localMirrorConfig = { ...f.config };
+  const source = new ProjectSourceService(localMirrorConfig, { running: async () => true });
   const agent = permissionAgentFixture(project);
   t.after(() => agent.close());
   const enroll = (direction: string) => agent.delegation.delegate("workspace-one", { requestId: randomUUID(), direction }, { deviceId: "owner-device" });
@@ -250,7 +251,7 @@ export async function relayFixture(t: TestContext, options: {
       assert.equal(applied.added.assumptions.length, cycle === 1 ? 1 : 0);
       owner.objectiveRecord = applied.record;
     }
-    const writer = await member("implementer", lineup.implementers[delivery && options.mixed && value === undefined ? 1 : 0]!, baseCommit);
+    const writer = await member("implementer", lineup.implementers[delivery && options.mixed && parent ? 1 : 0]!, baseCommit);
     writer.taskId = plan.id;
     const change = value === undefined ? undefined : commit(writer.cwd, value);
     writer.report = { kind: "result", summary: change ? "Updated the engine" : "Checked the engine without edits" };

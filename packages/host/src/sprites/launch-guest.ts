@@ -16,7 +16,7 @@ export const RUNNER = "/opt/infinite/packages/host/dist/sprites/runner.js";
 export class SpriteSetupError extends Error {}
 
 export class SpriteConnectorHeld extends LaunchHeldError {
-  constructor() { super("Waiting for the Sprite Antigravity connector."); }
+  constructor(provider: "Codex" | "Antigravity" = "Antigravity") { super(`Waiting for the Sprite ${provider} connector.`); }
 }
 
 export type BeforeStart = (owner: PendingLaunch["owner"], name: string, provider: PendingLaunch["spec"]["provider"]) => void;

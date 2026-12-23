@@ -6,7 +6,7 @@ import { chromium, type Browser, type Page } from "playwright";
 import type { Prompt } from "@infinite/attention";
 import type { ControlLease } from "../apps/mobile/src/api/client.ts";
 import { prompt, sessionId, since } from "./fixtures/mobile-queue-answer-data.ts";
-import { answerConfirmation, permissionChoices, sameChoices, samePrompt } from "../apps/mobile/src/features/queue/permissionChoices.ts";
+import { answerConfirmation, permissionChoices, samePrompt } from "../apps/mobile/src/features/queue/permissionChoices.ts";
 
 const executablePath = process.env.PLAYWRIGHT_CHROMIUM_PATH || chromium.executablePath();
 const harness = fileURLToPath(new URL("./fixtures/mobile-queue-answer-harness.tsx", import.meta.url));
@@ -29,6 +29,7 @@ type Mutation = { path: string; body: Record<string, unknown>; lease?: string };
 function host() {
   return {
     prompt: prompt as Prompt | undefined,
+    queuePrompt: undefined as Prompt | undefined,
     role: "owner" as "owner" | "controller",
     queueUnavailable: false,
     holder: null as ControlLease | null,
@@ -119,16 +120,13 @@ test("only a rejection or a plain one-time approval of a request that is not des
 test("a request is the same only when its identity, text, destructive flag and every option match", () => {
   assert.equal(samePrompt(prompt, structuredClone(prompt)), true);
   assert.equal(samePrompt(prompt, undefined), false);
-  for (const [change, choices] of [
-    [{ id: prompt.id + 1 }, false], [{ hash: "other" }, false], [{ options: [yes, no] }, false], [{ options: reordered.options }, false],
-    [{ options: [yes, { ...always, label: "Yes, and don’t ask again for: rm *" }, no] }, false],
-    [{ options: [yes, { ...always, role: "accept" as const }, no] }, false],
-    [{ kind: "menu" as const }, true], [{ title: "Proceed?" }, true], [{ detail: "python3 other.py" }, true],
-    [{ source: "hook" as const }, true], [{ destructive: { pattern: "git-reset-hard" } }, true],
-  ] as const) {
-    assert.equal(samePrompt(prompt, { ...prompt, ...change } as Prompt), false, JSON.stringify(change));
-    assert.equal(sameChoices(prompt, { ...prompt, ...change } as Prompt), choices, JSON.stringify(change));
-  }
+  for (const change of [
+    { id: prompt.id + 1 }, { hash: "other" }, { options: [yes, no] }, { options: reordered.options },
+    { options: [yes, { ...always, label: "Yes, and don’t ask again for: rm *" }, no] },
+    { options: [yes, { ...always, role: "accept" as const }, no] },
+    { kind: "menu" as const }, { title: "Proceed?" }, { detail: "python3 other.py" },
+    { source: "hook" as const }, { destructive: { pattern: "git-reset-hard" } }, { options: [yes, { ...always, index: 5 }, no] },
+  ]) assert.equal(samePrompt(prompt, { ...prompt, ...change } as Prompt), false, JSON.stringify(change));
 });
 
 describe("phone queue permission answers", () => {
@@ -155,7 +153,7 @@ describe("phone queue permission answers", () => {
         const first = { key: "team:t:1", kind: "team", revision: 1, since, origin: { id: "t", title: "Older team" },
           decision: { id: "1", question: "Ready?", options: ["Continue"], createdAt: since }, answerPath: "/api/teams/t/decisions/1/answer" };
         const requested = { key: `session:${sessionId}:7`, kind: "session", since, origin: { id: sessionId, title: "Check the report" },
-          prompt: machine.prompt, reviewReason: "This team reached its limit of 25 permission reviews.", answerPath: `${sessionPath}/answer` };
+          prompt: machine.queuePrompt ?? machine.prompt, reviewReason: "This team reached its limit of 25 permission reviews.", answerPath: `${sessionPath}/answer` };
         return reply({ decisions: machine.prompt ? [first, requested] : [first] });
       }
       if (request.method() === "GET" && path === sessionPath) {
@@ -357,7 +355,7 @@ describe("phone queue permission answers", () => {
     } finally { await page.close(); }
   });
 
-  test("an unconfirmed answer whose request changed offers no retry and frees the queue", async () => {
+  test("an unconfirmed answer whose options changed in the queue offers no retry and frees the queue", async () => {
     const machine = host();
     machine.loseAnswerReply = true;
     const { page, errors } = await open(machine, true);
@@ -366,13 +364,36 @@ describe("phone queue permission answers", () => {
       await action(page, "Retry").waitFor();
       await waitForWrite(machine, 3);
       assert.equal(await action(page, "Previous").isDisabled(), true);
-      machine.prompt = reordered;
+      machine.queuePrompt = { ...prompt, options: reordered.options };
       await page.getByText("The request changed after your answer. Open the session to check whether it arrived.").waitFor();
       assert.equal(await action(page, "Retry").count(), 0);
       assert.equal(await page.getByText(/Retry sends the original answer/).count(), 0);
       assert.equal(await action(page, "Approve once").isDisabled(), true);
       await action(page, "Previous").click({ trial: true });
       assert.deepEqual(actions(machine), ["claim", "answer", "release"]);
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
+
+  test("a retry in flight is dropped and the queue freed when a session read shows the request turned destructive", async () => {
+    const machine = host(), claim = deferred();
+    machine.loseAnswerReply = true;
+    const { page, errors } = await open(machine, true);
+    try {
+      await action(page, "Approve once").click();
+      await action(page, "Retry").waitFor();
+      await waitForWrite(machine, 3);
+      machine.holdClaim = claim.wait;
+      await action(page, "Retry").click();
+      await waitForWrite(machine, 4);
+      machine.queueUnavailable = true;
+      machine.prompt = { ...prompt, destructive: { pattern: "git-reset-hard" } };
+      await page.getByText("The request changed after your answer. Open the session to check whether it arrived.").waitFor();
+      assert.equal(await action(page, "Retry").count(), 0);
+      await action(page, "Previous").click({ trial: true });
+      claim.release();
+      await waitForWrite(machine, 5);
+      assert.deepEqual(actions(machine), ["claim", "answer", "release", "claim", "release"]);
       assert.deepEqual(errors, []);
     } finally { await page.close(); }
   });

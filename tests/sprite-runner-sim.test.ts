@@ -539,13 +539,14 @@ test("an answer key is written at once or not at all, while ordinary input still
   while (client.answerGeneration === undefined) await nextTurn();
   const generation = client.answerGeneration;
   const answerKey = () => {
-    if (client.answerGeneration === generation) client.write("\r", { numbered(n) { numbered.push(n); }, applied() {} });
+    if (client.answerGeneration === generation && client.writesNow) client.write("\r", { numbered(n) { numbered.push(n); }, applied() {} });
   };
 
   hold = true;
   client.write("typed");
   client.write("queued");
   assert.deepEqual(written, ["typed"]);
+  assert.deepEqual([client.answerGeneration, client.writesNow], [generation, false]);
   answerKey();
   assert.deepEqual(numbered, [], "an answer key was queued behind a frame the link had not written");
   hold = false;
@@ -553,7 +554,7 @@ test("an answer key is written at once or not at all, while ordinary input still
   await nextTurn();
   await nextTurn();
   assert.deepEqual(written, ["typed", "queued"]);
-  assert.equal(client.answerGeneration, generation);
+  assert.deepEqual([client.answerGeneration, client.writesNow], [generation, true]);
   answerKey();
   assert.deepEqual(written, ["typed", "queued", "\r"]);
   assert.deepEqual(numbered, [3]);

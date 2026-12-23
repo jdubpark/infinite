@@ -15,7 +15,7 @@ export type SpriteLinkState =
 export interface FrameReceipt {
   numbered(n: number): void;
   applied(): void;
-  replay?(lastOut?: number, unseenHook?: boolean): boolean;
+  replay?(lastOut?: number): boolean;
 }
 
 interface Queued {
@@ -70,10 +70,8 @@ export class SpriteLinkClient {
   get connected() { return this.online && !!this.stream && !this.stream.destroyed && !this.stop.signal.aborted; }
   get screenCursor() { return this.tail !== undefined && this.cursor >= this.tail ? this.cursor : undefined; }
   get inputGeneration() { return this.screenCursor !== undefined && this.cursor === this.received ? this.screenVersion : undefined; }
-  get answerGeneration() {
-    return this.connected && this.inputGeneration !== undefined && this.sent === this.acknowledged + this.queue.size &&
-      !this.stream?.writableNeedDrain ? this.generation : undefined;
-  }
+  get answerGeneration() { return this.connected && this.inputGeneration !== undefined ? this.generation : undefined; }
+  get writesNow() { return this.connected && this.sent === this.acknowledged + this.queue.size && !this.stream?.writableNeedDrain; }
 
   async prepareInput(prompt: () => string | undefined) {
     if (this.screenCursor === undefined || this.cursor === this.received || !this.connected) return this.inputGeneration;
@@ -152,14 +150,13 @@ export class SpriteLinkClient {
     if (this.rejected?.frame === "hello") this.rejected = undefined;
     this.sent = lastApplied;
     const waiting = new Set(pending.map(frame => frame.id));
-    const unseen = pending.some(({ id }) => !this.jobs.has(id) && !this.replies.has(id));
     for (const id of this.jobs.keys()) if (!waiting.has(id)) this.cancel(id);
     for (const id of this.replies.keys()) if (!waiting.has(id)) this.replies.delete(id);
     const unsent = new Map<number, Queued>();
     for (const entry of this.queue.values()) {
       const { frame, receipt } = entry;
       if ((frame.k === "hr" && !waiting.has(frame.id)) ||
-          (frame.k === "i" && receipt?.replay && !receipt.replay(lastOut, unseen))) {
+          (frame.k === "i" && receipt?.replay && !receipt.replay(lastOut))) {
         if (this.rejected?.frame === frame.n) this.rejected = undefined;
         continue;
       }

@@ -58,7 +58,7 @@ import { buildLaunch, headlessResumeProfile, localWorkerEnvironment } from "./la
 import { channelToken } from "./permission-headless.js";
 import { claudeTurnSignals, HeadlessChannelWorker } from "./permission-headless-worker.js";
 import { SpritePty, type SpriteExit } from "./sprites/member-pty.js";
-import { spriteKeyEcho, SpriteInputs, type FrameRule, type StoredReceipt } from "./sprites/worker-input.js";
+import { spriteKeyEcho, SpriteInputs, type StoredReceipt } from "./sprites/worker-input.js";
 import { attachSprite, restoreSprite } from "./sprites/worker-recording.js";
 import { spriteArgv } from "./sprites/member-spec.js";
 import { TerminalSnapshots } from "./terminal-snapshot.js";
@@ -603,12 +603,12 @@ function requestDigest(request: DeliveryRequest | AnswerRequest | TeamAnswerRequ
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
 
-function inputWriter(pty: NonNullable<typeof child>, receipt: StoredReceipt, message?: string, rule?: () => FrameRule) {
+function inputWriter(pty: NonNullable<typeof child>, receipt: StoredReceipt, message?: string, replayable = true) {
   if (!(pty instanceof SpritePty)) return { delivery: undefined, write: (data: string) => pty.write(data), stop: () => pty.kill("SIGTERM") };
   const delivery = inputs.begin(receipt, append, message, pty.screenCursor);
   return {
     delivery,
-    write: (data: string, final = true) => { if (data) pty.write(data, delivery.frame(final, rule?.())); },
+    write: (data: string, final = true) => { if (data) pty.write(data, delivery.frame(final, replayable)); },
     stop: () => pty.kill("SIGTERM", delivery.frame(true)),
   };
 }
@@ -736,6 +736,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
   if (state.status !== "running" || !pty)
     throw new Error("Session is not running");
   const generation = pty instanceof SpritePty ? pty.answerGeneration : undefined;
+  if (pty instanceof SpritePty && !pty.writesNow) throw new Refusal("prompt-changed", "The Sprite link has input it has not written. Nothing was typed.");
   const prompt = attention.prompt;
   if (
     attention.state !== "needs-you" ||
@@ -818,8 +819,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     ...(teamRequest || pty instanceof SpritePty ? {} : { result: "refused" as AnswerResult }),
   };
   receipts.set(request.requestId, receipt);
-  let still: FrameRule = () => true;
-  const { write, delivery } = inputWriter(pty, receipt, undefined, () => still);
+  const { write, delivery } = inputWriter(pty, receipt, undefined, false);
   const unchanged = () => {
     const now = screenPrompt();
     return now && hashOf(now.fingerprint) === prompt.hash ? now : null;
@@ -829,15 +829,16 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     if (teamRequest && Date.parse(teamRequest.expiresAt) <= Date.now()) throw new Refusal("prompt-changed");
     if (teamRequest) checkControl(teamRequest);
     else if (controlChangeGeneration !== acceptedControlGeneration) throw new Refusal("control-lost");
-    still = unseenHook => (!reviewedScreen || (!unseenHook && sameRevision(attention.prompt, prompt))) &&
-      (!(pty instanceof SpritePty) || (pty.inputGeneration !== undefined &&
-        (reviewedScreen ? Boolean(unchanged() || (beforeEcho && spriteKeyEcho(beforeEcho, screen(), keys[0]))) : !screenPrompt())));
-    if (state.status !== "running" || child !== pty || !still()) throw new Refusal("prompt-changed");
+    if (state.status !== "running" || child !== pty || (reviewedScreen && !sameRevision(attention.prompt, prompt))) throw new Refusal("prompt-changed");
     if (teamRequest && (!session.team || session.team.runId !== teamRequest.assignment.runId ||
         session.team.memberId !== teamRequest.assignment.memberId || session.team.revision !== teamRequest.assignment.revision ||
         session.team.role !== teamRequest.assignment.role || session.team.taskId !== teamRequest.assignment.taskId))
       throw new Refusal("unsupported");
-    if (pty instanceof SpritePty && (generation === undefined || generation !== pty.answerGeneration)) throw new Refusal("prompt-changed");
+    if (pty instanceof SpritePty) {
+      if (generation === undefined || generation !== pty.answerGeneration || !pty.writesNow) throw new Refusal("prompt-changed");
+      const echoed = beforeEcho && spriteKeyEcho(beforeEcho, screen(), keys[0]);
+      if (reviewedScreen ? !unchanged() && !echoed : screenPrompt()) throw new Refusal("prompt-changed");
+    }
     if (teamRequest && reviewedScreen && !showsReviewed(screenPrompt())) throw new Refusal("prompt-changed");
     if (teamRequest && !reviewedScreen && screenPrompt()) throw new Refusal("prompt-changed");
   };
@@ -889,9 +890,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
       if (answerText !== undefined) {
         await sleep(150);
         beforeWrite(false);
-        write(terminal.modes.bracketedPasteMode ? `\x1b[200~${answerText}\x1b[201~` : answerText, false);
-        beforeWrite(false);
-        write("\r", true);
+        write((terminal.modes.bracketedPasteMode ? `\x1b[200~${answerText}\x1b[201~` : answerText) + "\r", true);
       }
     }
     const complete = () => {

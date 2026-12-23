@@ -183,6 +183,7 @@ export class SpritePty {
   get screenCursor() { return this.replay ? undefined : this.client.screenCursor; }
   get inputGeneration() { return this.replay || this.review ? undefined : this.client.inputGeneration; }
   get answerGeneration() { return this.replay || this.review || this.partial.length ? undefined : this.client.answerGeneration; }
+  get writesNow() { return this.client.writesNow; }
   prepareInput(prompt: () => string | undefined) { return this.replay || this.review ? undefined : this.client.prepareInput(prompt); }
 
   onData(handler: (data: string) => void) { this.data = handler; }

@@ -154,7 +154,7 @@ if (process.argv[2] === "pr") {
 });
 
 function fakeGithubCli(t: test.TestContext, root: string) {
-  const bin = join(root, "fake-bin"), home = mkdtempSync(join(tmpdir(), "understanding-home-")), receipt = join(root, "gh-calls.jsonl");
+  const bin = join(root, "fake-bin"), home = mkdtempSync(join(tmpdir(), "understanding-home-")), receipt = join(root, "gh-calls.jsonl"), holding = join(root, "gh-holding");
   mkdirSync(bin);
   writeFileSync(join(bin, "gh"), `#!/usr/bin/env node
 const { appendFileSync, mkdirSync, writeFileSync } = require("node:fs");
@@ -170,7 +170,7 @@ appendFileSync(${JSON.stringify(receipt)}, JSON.stringify({ read, home, telemetr
 for (const folder of Object.values(folders)) { mkdirSync(folder, { recursive: true }); writeFileSync(join(folder, "device-id"), "fixture"); }
 if (read === "pull requests") process.stdout.write("[]");
 else if (read === "deployments") process.stdout.write(JSON.stringify(["production", "staging"].slice(0, process.env.FAKE_GH_HOLDS_STATUS ? 2 : 1).map((environment, index) => ({ id: 11 + index, environment, sha: "${"a".repeat(40)}", created_at: "2026-10-21T10:00:00Z" }))));
-else if (process.env.FAKE_GH_HOLDS_STATUS) setTimeout(() => {}, 30000);
+else if (process.env.FAKE_GH_HOLDS_STATUS) { writeFileSync(${JSON.stringify(holding)}, ""); setTimeout(() => {}, 30000); }
 else process.stdout.write(JSON.stringify([{ state: "success", environment: "production", created_at: "2026-10-21T10:01:00Z" }]));
 `, { mode: 0o755 });
   const changed = { PATH: `${bin}${process.env.PATH ? `:${process.env.PATH}` : ""}`, HOME: home, XDG_STATE_HOME: undefined, XDG_CACHE_HOME: undefined, XDG_DATA_HOME: undefined, GH_TELEMETRY: undefined, FAKE_GH_HOLDS_STATUS: undefined, TMPDIR: process.env.TMPDIR };
@@ -180,7 +180,7 @@ else process.stdout.write(JSON.stringify([{ state: "success", environment: "prod
   t.after(() => { apply(previous); rmSync(home, { recursive: true, force: true }); });
   const config = { projects: [{ id: "repo", name: "Repository", path: root, source: { mode: "github", repository: "example/repo" } }] } as Config;
   const calls = () => readFileSync(receipt, "utf8").trim().split("\n").map(line => JSON.parse(line) as { read: string; home: string; telemetry: string | null; state: string; cache: string; data: string });
-  return { home, receipt, calls, adapter: createUnderstandingAdapter(config) };
+  return { home, receipt, holding, calls, adapter: createUnderstandingAdapter(config) };
 }
 
 test("a GitHub read leaves the host's home empty and removes the folder it gave the CLI", async t => {
@@ -207,25 +207,28 @@ test("a host that cannot create the CLI's folder reports the GitHub read as unav
   assert.deepEqual(readdirSync(cli.home), []);
 });
 
-test("a cancelled GitHub read starts no further CLI process", async t => {
+test("a cancelled GitHub read starts no further CLI process and reports the cancel", async t => {
   const s = setup(t), cli = fakeGithubCli(t, s.root), controller = new AbortController(), created: { child: ChildProcess; when: string }[] = [];
   process.env.FAKE_GH_HOLDS_STATUS = "1";
   const onProcess = (message: unknown) => {
     created.push({ child: (message as { process: ChildProcess }).process, when: controller.signal.aborted ? "after the cancel" : "before the cancel" });
   };
   subscribe("child_process", onProcess);
-  t.after(() => { unsubscribe("child_process", onProcess); });
+  t.after(() => { unsubscribe("child_process", onProcess); controller.abort(); });
   const read = cli.adapter.delivery!({ workspaceId: "workspace", root: s.root, repositoryId: "repo", head: s.context.head }, { ...options(), signal: controller.signal });
+  const outcome = read.then(() => "the read returned an observation", (error: Error) => error.message);
   const deadline = Date.now() + 10000;
-  while (!(existsSync(cli.receipt) && cli.calls().some(call => call.read === "status"))) {
+  while (!existsSync(cli.holding)) {
     assert.ok(Date.now() < deadline, "the first status call never started");
     await new Promise(done => setTimeout(done, 20));
   }
   controller.abort();
-  const awake = setInterval(() => {}, 50);
-  try { await read; } finally { clearInterval(awake); }
+  let limit: NodeJS.Timeout | undefined;
+  const settled = await Promise.race([outcome, new Promise<string>(done => { limit = setTimeout(() => done("the cancelled read never settled"), 5000); })]);
+  clearTimeout(limit);
   const started = created.filter(item => item.child.spawnargs?.some(part => part.endsWith("/fake-bin/gh"))).map(item => item.when);
   assert.deepEqual(started, ["before the cancel", "before the cancel", "before the cancel"], "two deployments wait for a status, and the cancel arrives during the first");
+  assert.equal(settled, "understanding-process-cancelled");
   assert.deepEqual(readdirSync(cli.home), []);
 });
 

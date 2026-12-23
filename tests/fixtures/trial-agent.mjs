@@ -64,7 +64,8 @@ if (mode === "reference") {
   await hook(request);
   forever();
 } else if (mode === "limit") {
-  console.log("You've hit your session limit · resets 3:45pm");
+  const reset = new Date(Date.now() + 2 * 3600_000), hour = reset.getUTCHours();
+  console.log(`You've hit your session limit · resets ${hour % 12 || 12}:${String(reset.getUTCMinutes()).padStart(2, "0")}${hour < 12 ? "am" : "pm"}`);
   await sleep(300);
   await hook({ hook_event_name: "StopFailure", error: "rate_limit" });
   forever();

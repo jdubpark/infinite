@@ -266,11 +266,17 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     };
   };
 
-  const presented = () => {
-    const top = topOverlay(state);
+  const presented = (forKeys = false) => {
+    const top = [...state.overlays].reverse().find(item => item.kind !== "slash" && item.kind !== "mention");
     const inline = top?.kind === "decision-inline" ? top : undefined;
-    const decision = inline ? state.decisions.decisions.find(item => item.key === inline.decisionKey) : top ? undefined : activeQueueDecision(state.decisions);
-    return decision && JSON.stringify([state.activeWorkspace, currentDeepView(state)?.kind, decision.key, answerRevision(decision), inline?.revision]);
+    const active = activeQueueDecision(state.decisions);
+    const decision = inline ? state.decisions.decisions.find(item => item.key === inline.decisionKey) : top ? undefined : active;
+    if (!decision || (forKeys && decision.key !== active?.key)) return undefined;
+    return JSON.stringify([state.activeWorkspace, currentDeepView(state)?.kind, decision.key, answerRevision(decision), inline?.revision]);
+  };
+  const unseen = (forKeys = false) => {
+    const current = presented(forKeys);
+    return current === undefined || current !== shown;
   };
 
   const paintFrame = () => {
@@ -593,7 +599,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     const submitted = composer.submit();
     if (!submitted.ok) { setStatus(`Cannot submit draft (${submitted.reason}).`); return; }
     const planned = planComposerMutation(state, submitted.text, submitted.requestId, now());
-    if (!planned.ok || (topOverlay(state)?.kind === "decision-inline" && presented() !== shown)) {
+    if (!planned.ok || (planned.mutation.targetKey.startsWith("decision:") && unseen())) {
       composer.confirmRefused(submitted.requestId);
       if (!planned.ok && planned.overlay) dispatch({ type: "update-overlay", overlay: planned.overlay });
       setStatus(planned.ok ? DECISION_DRIFT_NOTICE : planned.message);
@@ -842,7 +848,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   };
 
   const processInputEvent = (event: InputEvent): void => {
-    for (const effect of adaptInputEvent(event, state, composer.getState(), { now: now(), lastCtrlCAt, unseen: presented() !== shown })) {
+    for (const effect of adaptInputEvent(event, state, composer.getState(), { now: now(), lastCtrlCAt, unseen: unseen(true) })) {
       applyEffect(effect);
       if (exited) break;
     }

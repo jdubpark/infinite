@@ -8,7 +8,7 @@ import { familyOf } from "./permission-families.js";
 import type { ProjectContexts } from "./project-context.js";
 import { spriteChecksEnabled } from "./sprites/check-run.js";
 import { assertGuestPaths, checkCredentials } from "./sprites/guest-input.js";
-import { spritePlacement, spriteProfile } from "./sprites/member-spec.js";
+import { spritePlacementBlockers, spriteProfile, type SpritePlacementBlocker } from "./sprites/member-spec.js";
 import type { SpritesService } from "./sprites/service.js";
 import type { TeamKernel } from "./team-kernel.js";
 import { spriteImageSetup } from "./team-sprite-checks.js";
@@ -20,6 +20,8 @@ import type { Config } from "./types.js";
 export type RelaySprites = Pick<SpritesService, "config"> & { agy?: { ready(): boolean } };
 type Placement = { config: Config; projectId: string; sprites?: RelaySprites; lineup: TeamLineup; autonomy?: AutonomyMode };
 type Role = TeamMember["role"];
+export type RelayRoleBlocker = SpritePlacementBlocker | "golden-unavailable" | "profile-ineligible" | "no-independent-checker";
+export type RelayRoleBlockers = Partial<Record<"reviewer" | "intent-checker", RelayRoleBlocker[]>>;
 
 export function separableProjectContext(snapshot: ReturnType<ProjectContexts["snapshot"]>, projectId: string, path: string) {
   return snapshot.text === "" && snapshot.sources.length === 1 && snapshot.sources[0].projectId === projectId &&
@@ -92,14 +94,23 @@ function placementFor({ config, sprites, projectId, lineup, autonomy }: Placemen
   const mode = autonomy ?? startMode(project, lineup).mode;
   const intent = intentCheckPin({ ...flags, setting: team?.objective?.intentCheck, autonomy: mode });
   const pool = fallbackPool(lineup);
-  const placed = (role: Role, profile: TeamModelProfile) => {
-    if (!guest?.golden || !familyOf(profile)) return false;
+  const placementBlockers = (role: Role, profile: TeamModelProfile): RelayRoleBlocker[] => {
+    const { provider } = profile;
     try {
-      const { provider } = spriteProfile(config, profile.provider, profile);
-      return (provider !== "antigravity" || Boolean(guest.golden.agy)) &&
-        spritePlacement(guest, agyAvailable, { projectId, provider }, { role, provider });
-    } catch { return false; }
+      const blockers: RelayRoleBlocker[] = spritePlacementBlockers(guest, agyAvailable, { projectId, provider }, { role, provider });
+      if (guest && (!guest.golden || provider === "antigravity" && !guest.golden.agy)) blockers.push("golden-unavailable");
+      if (!familyOf(profile)) blockers.push("profile-ineligible");
+      else if (!blockers.includes("provider-unsupported") && guest?.golden) {
+        try { spriteProfile(config, provider, profile); }
+        catch { blockers.push("profile-ineligible"); }
+      }
+      return blockers;
+    } catch { return ["profile-ineligible"]; }
   };
+  const placed = (role: Role, profile: TeamModelProfile) => !placementBlockers(role, profile).length;
+  const roleBlockers: RelayRoleBlockers = {};
+  const blockedProfiles = (role: "reviewer" | "intent-checker", profiles: TeamModelProfile[]) =>
+    [...new Set(profiles.flatMap(profile => placementBlockers(role, profile)))];
   const managers = pool([lineup.coordinator, ...lineup.coordinators ?? []]);
   const reviewers = pool([lineup.reviewer, ...lineup.reviewers ?? []]);
   const reviewerFamilies = new Set(reviewers.map(familyOf));
@@ -113,7 +124,11 @@ function placementFor({ config, sprites, projectId, lineup, autonomy }: Placemen
   const authors = [...integrators, ...escalations];
   if (!managers.every(profile => placed("project-manager", profile))) reasons.push("coordinator-isolation");
   if (!integrators.every(profile => placed("integrator", profile))) reasons.push("integrator-isolation");
-  if (!reviewers.every(profile => placed("reviewer", profile))) reasons.push("reviewer-isolation");
+  const reviewerBlockers = blockedProfiles("reviewer", reviewers);
+  if (reviewerBlockers.length) {
+    reasons.push("reviewer-isolation");
+    roleBlockers.reviewer = reviewerBlockers;
+  }
   if (!available.length || !escalations.every(profile => placed("implementer", profile)) ||
       implementers.length && (!teamLineupSchema.safeParse(selected).success ||
         !implementers.some(profile => !fixedRuleFailure(lineup, { allowContributor: team?.routing?.allowContributor === true }, profile))))
@@ -124,8 +139,14 @@ function placementFor({ config, sprites, projectId, lineup, autonomy }: Placemen
   const evaluators = evaluatorProfiles(lineup).filter(profile => familyOf(profile) !== familyOf(lineup.coordinator));
   const checkers = intent === "on" ? fallbackPool(selected)(evaluators)
     .filter(candidate => evaluators.some(profile => profile.id === candidate.id)) : [];
-  if (intent === "on" && (!managers.every(author => checkers.some(profile => familyOf(profile) !== familyOf(author))) ||
-      !checkers.every(profile => placed("intent-checker", profile)))) reasons.push("intent-check-isolation");
+  if (intent === "on") {
+    const checkerBlockers = blockedProfiles("intent-checker", checkers);
+    if (!managers.every(author => checkers.some(profile => familyOf(profile) !== familyOf(author)))) checkerBlockers.push("no-independent-checker");
+    if (checkerBlockers.length) {
+      reasons.push("intent-check-isolation");
+      roleBlockers["intent-checker"] = checkerBlockers;
+    }
+  }
   const roles = new Map<Role, TeamModelProfile[]>([
     ["project-manager", managers], ["scout", pool(implementers)], ["implementer", pool([...implementers, ...escalations])],
     ["integrator", integrators], ["reviewer", reviewers], ["intent-checker", checkers],
@@ -140,7 +161,8 @@ function placementFor({ config, sprites, projectId, lineup, autonomy }: Placemen
     setup: override, inputs: guest?.members?.setupInputs, connectors: guest?.connectors,
     agents: [...new Set([...roles.values()].flat().map(profile => profile.provider))].map(provider => config.agents[provider]),
   });
-  return { lineup: selected, roles, isolatedCheckout, reasons, isolationDigest, reviewerFamilies, conflict, intent };
+  return { lineup: selected, roles, isolatedCheckout, reasons, isolationDigest, reviewerFamilies, conflict, intent,
+    ...(Object.keys(roleBlockers).length ? { roleBlockers } : {}) };
 }
 
 export function relayReadiness(input: Omit<Placement, "lineup"> & {
@@ -149,12 +171,15 @@ export function relayReadiness(input: Omit<Placement, "lineup"> & {
 }) {
   const lineup = input.config.teams?.lineup;
   let reasons: string[];
+  let roleBlockers: RelayRoleBlockers | undefined;
   try {
-    reasons = lineup ? relayPlacement({ ...input, lineup }).reasons : ["no-lineup"];
+    const placement = lineup && relayPlacement({ ...input, lineup });
+    reasons = placement?.reasons ?? ["no-lineup"];
     if (input.config.teams?.blackboard?.tools === true && input.entries?.available()) reasons.push("blackboard-history");
+    roleBlockers = placement?.roleBlockers;
   } catch { reasons = ["isolation-unavailable"]; }
   if (!relayContextReady(input)) reasons.push("project-context");
-  return { ready: !reasons.length, reasons };
+  return { ready: !reasons.length, reasons, ...(roleBlockers ? { roleBlockers } : {}) };
 }
 
 export function assertRelayPlacement({ run, relayIsolationDigest }: Pick<Stored, "run" | "relayIsolationDigest">, config: Config, sprites?: RelaySprites) {

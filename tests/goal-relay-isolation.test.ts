@@ -183,7 +183,8 @@ test("a cold Antigravity refresher blocks new handoffs while an admitted Claude 
   input.config.teams = { workspaceDir: "work", lineup };
   agy.ready = () => false;
   assert.equal(goalRelayIsolation(input).isolatedProvider, false);
-  assert.deepEqual(relayReadiness(input), { ready: false, reasons: ["reviewer-isolation"] });
+  assert.deepEqual(relayReadiness(input), { ready: false, reasons: ["reviewer-isolation"],
+    roleBlockers: { reviewer: ["connector-unready"] } });
   const connectors = { ...sprites.config.connectors };
   delete sprites.config.connectors.agyUserInfo;
   await assert.rejects(launch, /isolated/);
@@ -275,10 +276,24 @@ test("owner readiness distinguishes incompatible roles and preserves the default
   delete config.teams.blackboard;
   project.autonomy = "autonomous";
   project.team = { checks };
-  assert.deepEqual(relayReadiness(input), { ready: false, reasons: ["intent-check-isolation"] });
+  assert.deepEqual(relayReadiness(input), { ready: false, reasons: ["intent-check-isolation"],
+    roleBlockers: { "intent-checker": ["role-disabled"] } });
   sprites.config.members!.roles.push("intent-checker");
   assert.deepEqual(relayReadiness(input), { ready: true, reasons: [] });
   const astra = { ...prior, id: "review", model: "gpt-6.3-astra", effort: "xhigh" } as const;
+  config.teams.lineup = { ...lineup, reviewer: astra, implementers: [author, { ...prior, tier: "light" }] };
+  assert.deepEqual(relayReadiness(input).roleBlockers, { reviewer: ["provider-unsupported"], "intent-checker": ["provider-unsupported"] });
+  const fallback = { ...astra, id: "review-backup" };
+  config.teams.lineup = { ...lineup, reviewer: { ...reviewer, limitFallback: fallback.id }, fallbacks: [fallback], evaluators: [fallback] };
+  assert.deepEqual(relayReadiness(input).roleBlockers, { reviewer: ["provider-unsupported"], "intent-checker": ["provider-unsupported"] });
+  config.teams.lineup = { ...lineup, evaluators: [author] };
+  project.team.objective = { intentCheck: "on" };
+  assert.deepEqual(relayReadiness(input).roleBlockers, { "intent-checker": ["no-independent-checker"] });
+  const connectors = { ...sprites.config.connectors };
+  delete sprites.config.connectors.agyUserInfo;
+  config.teams.lineup = lineup;
+  assert.deepEqual(relayReadiness(input).roleBlockers, { reviewer: ["connectors-missing"], "intent-checker": ["connectors-missing"] });
+  sprites.config.connectors = connectors;
   config.teams.lineup = { ...lineup, reviewer: astra, implementers: [author, { ...prior, tier: "light" }] };
   project.team = { checks, objective: { register: "on" }, delivery: { mode: "merge", repository: "example/engine",
     baseBranch: "main", mergeMethod: "squash" }, permissions: { mode: "coordinator", scope: "Inspect only", maxDecisions: 3 } };
@@ -288,6 +303,8 @@ test("owner readiness distinguishes incompatible roles and preserves the default
   const blocked = relayReadiness(input);
   assert.equal(blocked.ready, false);
   assert.deepEqual(blocked.reasons.sort(), ["delivery-isolation", "intent-check-isolation", "permission-isolation", "reviewer-isolation"]);
+  assert.deepEqual(blocked.roleBlockers, { reviewer: ["provider-unsupported", "role-disabled"],
+    "intent-checker": ["provider-unsupported", "role-disabled"] });
   const before = structuredClone(config);
   const { reasons } = relayReadiness({ ...input, projectContexts: { snapshot: () => { throw new Error("missing binding"); } } });
   assert.ok(reasons.includes("project-context"));

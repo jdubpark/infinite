@@ -287,6 +287,7 @@ enum HostConnectionState: Equatable {
     }
 
     var visibleIDs: [String] { [selectedID, secondaryID].compactMap { $0 }.reduce(into: []) { if !$0.contains($1) { $0.append($1) } } }
+    var renderedSessionIDs: [String] { displayVisible && route == .sessions ? visibleIDs : [] }
     private func mount(_ id: String?) {
         var next = mounted.filter { $0 != id }
         if let id { next.insert(id, at: 0) }
@@ -310,17 +311,15 @@ enum HostConnectionState: Equatable {
         guard sessionSurfaces[key]?.remove(surface) != nil else { return }
         if sessionSurfaces[key]?.isEmpty == true { sessionSurfaces[key] = nil }
         guard terminals[id] === model else { return }
-        if surface == .pane && sessionSurfaces[key]?.contains(.city) == true {
-            releaseHiddenPane(model)
-        }
-        if !mounted.contains(id) { evict(id) }
-        else if sessionSurfaces[key] == nil {
+        if sessionSurfaces[key] != nil {
+            if surface == .pane || !renderedSessionIDs.contains(id) { releaseHiddenPane(model) }
+        } else if !mounted.contains(id) {
+            evict(id)
+        } else {
             Task {
                 guard sessionSurfaces[key] == nil, terminals[id] === model else { return }
                 await model.detach()
             }
-        } else if surface == .city && !visibleIDs.contains(id) {
-            releaseHiddenPane(model)
         }
     }
     func releaseHiddenPane(_ model: SessionModel) {
@@ -328,11 +327,11 @@ enum HostConnectionState: Equatable {
         Task { await model.release() }
     }
     private func evict(_ id: String) {
-        guard let terminal = terminals[id], sessionSurfaces[ObjectIdentifier(terminal)]?.contains(.city) != true else { return }
+        guard let terminal = terminals[id], sessionSurfaces[ObjectIdentifier(terminal)] == nil else { return }
         let retained = !terminal.draft.text.isEmpty || terminal.draft.pending != nil
         if !retained { terminals[id] = nil }
         Task {
-            if terminals[id] === terminal && (mounted.contains(id) || sessionSurfaces[ObjectIdentifier(terminal)]?.contains(.city) == true) { return }
+            if terminals[id] === terminal && (mounted.contains(id) || sessionSurfaces[ObjectIdentifier(terminal)] != nil) { return }
             await terminal.detach()
             if retained { terminal.releaseDisplay() }
         }

@@ -36,8 +36,14 @@ import XCTest
         XCTAssertTrue(app.terminals[row.id] === model)
         app.selectedID = row.id
         app.present(model, in: .pane)
+        app.showHome()
+        XCTAssertTrue(app.visibleIDs.contains(row.id))
+        XCTAssertFalse(app.renderedSessionIDs.contains(row.id))
+        model.lease = .object(["id": .string("city-lease"), "expiresAt": .number(Date().addingTimeInterval(60).timeIntervalSince1970 * 1000)])
+        XCTAssertTrue(model.hasControl)
         app.leave(model, in: .city)
-        await Task.yield()
+        for _ in 0..<100 where model.hasControl { await Task.yield() }
+        XCTAssertFalse(model.hasControl)
         XCTAssertTrue(model.observing)
         app.leave(model, in: .pane)
         for _ in 0..<100 where model.observing { await Task.yield() }

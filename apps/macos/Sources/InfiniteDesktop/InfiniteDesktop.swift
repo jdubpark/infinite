@@ -369,21 +369,21 @@ struct DesktopView: View {
     private var panes: some View {
         GeometryReader { area in
             let visible = app.visibleIDs
-            let rendererVisible = app.displayVisible && app.route == .sessions
+            let rendered = app.renderedSessionIDs
             let width = max(1, (area.size.width - CGFloat(visible.count - 1)) / CGFloat(max(1, visible.count)))
             ZStack(alignment: .topLeading) {
                 ForEach(app.mounted, id: \.self) { id in
                     if let model = app.model(for: id) {
                         let slot = visible.firstIndex(of: id)
                         SessionPane(model: model, closeView: visible.count > 1 && id == app.secondaryID ? { app.secondaryID = nil } : nil,
-                                    openMission: { app.openMission($0) }, rendererVisible: rendererVisible && slot != nil)
+                                    openMission: { app.openMission($0) }, rendererVisible: rendered.contains(id))
                             .frame(width: slot == nil ? area.size.width : width, height: area.size.height)
                             .offset(x: slot.map { CGFloat($0) * (width + 1) } ?? 0)
                             .opacity(slot == nil ? 0 : 1)
                             .allowsHitTesting(slot != nil)
                             .accessibilityHidden(slot == nil)
                             .onAppear { app.present(model, in: .pane) }
-                            .onChange(of: rendererVisible && slot != nil) { _, visible in
+                            .onChange(of: rendered.contains(id)) { _, visible in
                                 if !visible { model.markRead(); app.releaseHiddenPane(model) }
                             }
                             .onDisappear { app.leave(model, in: .pane) }

@@ -197,8 +197,9 @@ describe("phone queue permission answers", () => {
     return { page, errors };
   }
 
-  test("the linked queue shows the reason, answers the selected request and advances only on closure", async () => {
-    const machine = host();
+  test("the linked queue shows the reason, answers the selected request with its revision and advances only on closure", async () => {
+    const machine = host(), revision = "a".repeat(64);
+    machine.prompt = { ...prompt, revision };
     const { page, errors } = await open(machine, true);
     try {
       await page.getByText("This team reached its limit of 25 permission reviews.").waitFor();
@@ -209,6 +210,8 @@ describe("phone queue permission answers", () => {
       assert.equal(await action(page, "Permission agent status").count(), 0);
       await action(page, "Continue").click({ trial: true });
       assert.deepEqual(actions(machine), ["claim", "answer", "release"]);
+      const sent = machine.writes[1].body;
+      assert.deepEqual([sent.promptId, sent.revision, sent.option], [prompt.id, revision, 2]);
       assert.deepEqual(errors, []);
     } finally { await page.close(); }
   });
@@ -253,11 +256,10 @@ describe("phone queue permission answers", () => {
     } finally { await page.close(); }
   });
 
-  for (const [label, option, revision] of [["Approve once", 0, "a".repeat(64)], ["Reject", 2, undefined]] as const) {
-    test(`one tap on ${label} claims unheld control, submits the option${revision ? " with the request's revision" : ""}, and releases after closure`, async () => {
+  for (const [label, option] of [["Approve once", 0], ["Reject", 2]] as const) {
+    test(`one tap on ${label} claims unheld control, submits the option, and releases after closure`, async () => {
       const machine = host(), reply = deferred();
       machine.holdAnswer = reply.wait;
-      if (revision) machine.prompt = { ...prompt, revision };
       const { page, errors } = await open(machine);
       try {
         assert.equal(await action(page, label).count(), 1, "the queue shows the direct decision action");
@@ -267,7 +269,7 @@ describe("phone queue permission answers", () => {
         assert.deepEqual(machine.writes[0].body, { action: "claim" });
         const { requestId, ...body } = machine.writes[1].body;
         assert.match(String(requestId), /^[0-9a-f-]{36}$/i);
-        assert.deepEqual(body, { promptId: prompt.id, ...(revision ? { revision } : {}), option });
+        assert.deepEqual(body, { promptId: prompt.id, option });
         assert.equal(machine.writes[1].lease, "phone-lease");
         assert.equal(await closed(page).innerText(), "0");
         assert.equal(await page.getByLabel("Queue navigation").innerText(), "Locked");

@@ -10,7 +10,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawn as ptySpawn, type IPty } from "node-pty";
 import { createApp } from "../packages/host/src/server.js";
 import { hashToken } from "../packages/host/src/config.js";
-import { workerCall } from "../packages/host/src/ipc.js";
+import { socketPath, workerCall } from "../packages/host/src/ipc.js";
 import type { Config } from "../packages/host/src/types.js";
 import { homedir, tmpdir } from "node:os";
 import { claimControl, hostEntryArgs, startHost, waitFor } from "./helpers.js";
@@ -1139,7 +1139,7 @@ test("a new API lists and streams a pre-attention worker without replacing it", 
         ? { result: oldReceipt } : { error: "Request ID already belongs to different input" };
     socket.end(JSON.stringify(response) + "\n");
   }));
-  await new Promise<void>(r => legacy.listen(join(config.runDir, id + ".sock"), r));
+  await new Promise<void>(r => legacy.listen(socketPath(config, id), r));
   const app = createApp(config, key); const server = app.server.listen(0, "127.0.0.1"); await new Promise<void>(r => server.once("listening", r));
   config.port = (server.address() as { port: number }).port;
   const origin = `http://127.0.0.1:${config.port}`;

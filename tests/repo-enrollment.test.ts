@@ -154,7 +154,7 @@ test("repository enrollment rejects stale revisions, dirty worktrees, and in-fli
   } finally { f.close(); }
 });
 
-test("owner CLI enrolls a mirrored repository, while other roles and browser owners cannot change it", { timeout: 45000 }, async () => {
+test("owner CLI enrolls a mirrored repository, while other roles cannot change it", { timeout: 45000 }, async () => {
   const external = mkdtempSync(join(tmpdir(), "infinite-enrollment-route-"));
   const homeDir = join(external, "home");
   const teamWorkspace = join(external, "team-workspaces");

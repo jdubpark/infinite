@@ -77,10 +77,12 @@ function placementDigest(value: unknown) {
 }
 
 export function relayPlacement(input: Placement) {
-  return placementFor(input, input.sprites?.agy?.ready() === true);
+  return placementFor(input, "admission");
 }
 
-function placementFor({ config, sprites, relayPermissions, projectId, lineup, autonomy }: Placement, agyAvailable: boolean) {
+function placementFor({ config, sprites, relayPermissions, projectId, lineup, autonomy }: Placement, stage: "admission" | "pinned") {
+  const agyAvailable = stage === "admission" ? sprites?.agy?.ready() === true : Boolean(sprites?.agy);
+  const codexAvailable = stage === "admission" ? sprites?.codex?.ready() === true : Boolean(sprites?.codex);
   const project = config.projects.find(item => item.id === projectId);
   const team = project?.team, guest = sprites?.config;
   const override = guest?.members?.setup?.[projectId];
@@ -100,7 +102,7 @@ function placementFor({ config, sprites, relayPermissions, projectId, lineup, au
     const { provider } = profile;
     try {
       const blockers: RelayRoleBlocker[] = spritePlacementBlockers(guest, agyAvailable, { projectId, provider, relayApplied: true }, { role, provider });
-      if (provider === "codex" && guest?.codexReviewer && !blockers.includes("provider-unsupported") && !sprites?.codex?.ready())
+      if (provider === "codex" && guest?.codexReviewer && !blockers.includes("provider-unsupported") && !codexAvailable)
         blockers.push("connector-unready");
       if (guest && (!guest.golden || provider === "antigravity" && !guest.golden.agy)) blockers.push("golden-unavailable");
       if (!familyOf(profile)) blockers.push("profile-ineligible");
@@ -210,7 +212,7 @@ export function assertRelayPlacement({ run, relayIsolationDigest, relayAuthority
   if (!run.relayApplied) return;
   const placement = run.lineup && placementFor({
     config, sprites, relayPermissions, projectId: run.projectId, lineup: run.lineup, autonomy: autonomyOf(run),
-  }, Boolean(sprites?.agy));
+  }, "pinned");
   if (!placement?.isolationDigest || relayIsolationDigest !== placement.isolationDigest ||
       !isDeepStrictEqual(run.lineup, placement.lineup) || run.intentCheck !== placement.intent ||
       relayAuthorityDigest !== placement.authorityDigest || run.permissionsRevokedAt ||

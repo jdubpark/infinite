@@ -110,8 +110,8 @@ function observe(scope: RelayPublisherScope, input: unknown): RelayPublication {
   if (delivery.mode === "merge" && delivery.mergeMethod === "rebase" && pr.commits.totalCount > 32) throw refused();
   const rollup = repo.reviewed.statusCheckRollup;
   const passing = !pr.isMergeQueueEnabled && pr.mergeable === "MERGEABLE" && pr.mergeStateStatus === "CLEAN" &&
-    (pr.reviewDecision === null || pr.reviewDecision === "APPROVED") && (!rollup || rollup.state === "SUCCESS");
-  const pending = pr.mergeable === "UNKNOWN" || pr.mergeStateStatus === "UNKNOWN" || rollup?.state === "PENDING" || rollup?.state === "EXPECTED";
+    (pr.reviewDecision === null || pr.reviewDecision === "APPROVED") && rollup?.state === "SUCCESS";
+  const pending = !rollup || pr.mergeable === "UNKNOWN" || pr.mergeStateStatus === "UNKNOWN" || rollup.state === "PENDING" || rollup.state === "EXPECTED";
   return { state: "open", baseHeadCommit, headCommit, pullRequestUrl, checks: passing ? "passing" : pending ? "pending" : "blocked" };
 }
 

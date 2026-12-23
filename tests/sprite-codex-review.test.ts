@@ -74,12 +74,16 @@ for (const scenario of ["reviewer", "intent-checker", "switched", "shell", "fail
     t.after(() => hook.close());
     const hooks = { token, url: hook.url, teamRunId: team.runId, channelRun: () => undefined };
     const server = app(t, scenario), closed = once(server, "close");
-    const thread = await openReviewThread(server, account);
-    const review = new CodexReviewLink(thread, team, pins, "Review the change.", {
+    let threadId: string | undefined;
+    const review = new CodexReviewLink(async signal => {
+      const thread = await openReviewThread(server, account, signal);
+      threadId = thread.id;
+      return thread;
+    }, team, pins, "Review the change.", {
       hooks, append(type, data) {
         if (type === "signal") assert.equal(data.kind, "provider-limit");
         if (type === "usage") {
-          assert.equal(data.nativeId, thread.id);
+          assert.equal(data.nativeId, threadId);
           assert.deepEqual(data.tokens, { input: 3, output: 2, reasoning: 1, cacheRead: 2, cacheWrite: 0 });
         }
         events.push(type);

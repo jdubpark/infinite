@@ -5,10 +5,12 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { initialAttention } from "@infinite/attention";
 import { assertReviewedDelivery } from "../packages/host/src/delivery-review.js";
+import { permissionHistory } from "../packages/host/src/goal-relay-authority.js";
 import { relayPlacement, relayReadiness } from "../packages/host/src/goal-relay-placement.js";
 import { startHookServer } from "../packages/host/src/hooks.js";
 import { Manager } from "../packages/host/src/manager.js";
-import { HeadlessPermissionChannel } from "../packages/host/src/permission-headless.js";
+import { channelCall, channelToken, HeadlessPermissionChannel } from "../packages/host/src/permission-headless.js";
+import { HeadlessChannelWorker } from "../packages/host/src/permission-headless-worker.js";
 import { deliveryAttempt, RelayDelivery } from "../packages/host/src/relay-delivery.js";
 import { relayPublisher, relayPublisherReady } from "../packages/host/src/relay-publisher.js";
 import { SPRITE_WORK, spriteLaunchSpecSchema } from "../packages/host/src/sprites/launch-spec.js";
@@ -20,18 +22,31 @@ import { TeamPublisher } from "../packages/host/src/team-publisher.js";
 import { requestPublication } from "../packages/host/src/team-report-client.js";
 import { publishTeamHead } from "../packages/host/src/team-workspace.js";
 import type { TeamLineup, TeamMember, TeamReport } from "../packages/host/src/team-types.js";
-import type { Stored, TeamServiceOptions } from "../packages/host/src/teams.js";
+import { TeamService, type Stored, type TeamServiceOptions } from "../packages/host/src/teams.js";
 import { createTeamReportRoute } from "../packages/host/src/worker-team-report.js";
 import { relayPublisherFixture } from "./fixtures/relay-publisher.js";
 import { git, commit } from "./fixtures/sprite-collect.js";
 import { launcherFixture, projectId } from "./fixtures/sprite-launcher.js";
+import { permissionAgentFixture } from "./helpers/permission-agent.js";
 
 const reviewer = { id: "review", label: "Reviewer", model: "gpt-6.3-astra", effort: "xhigh", provider: "codex", tier: "strong" } as const;
 const author = { id: "worker", label: "Worker", model: "claude-sonnet", effort: "high", provider: "claude", tier: "strong" } as const;
 const lineup: TeamLineup = { coordinator: author, implementers: [author], integrator: author, reviewer };
 const at = "2026-01-01T00:00:00.000Z";
 
-async function reviewed(t: TestContext) {
+function delegate(t: TestContext, manager: Manager, stored: Stored) {
+  const services = permissionAgentFixture(manager.config.projects[0]);
+  const teams = new TeamService(manager.config, manager.key, manager, (_id, start) => start());
+  t.after(async () => { await teams.close(); services.close(); });
+  teams["records"].set(stored.run.id, stored);
+  services.delegation.delegate("workspace-one", { requestId: randomUUID() }, { deviceId: "owner-device" });
+  services.reports.light = { verdict: "allow", note: "Read the reviewed file." };
+  services.reports.strong = { verdict: "allow", note: "Read the reviewed file.", noInterruptClass: true };
+  teams.usePermissionAgent(services);
+  return { teams, services, agent: teams["permissions"] };
+}
+
+async function reviewed(t: TestContext, delegated = false) {
   const { f, hostConfig: config, stored, member: approved, slots, sprites, relayPermissions, launcher, state } =
     await launcherFixture(t, undefined, { prepare: true });
   const { run } = stored, { workspace, baseCommit } = run;
@@ -73,9 +88,15 @@ async function reviewed(t: TestContext) {
     source: { isGithub: () => true, mirrorPath: () => mirror, status, refresh: async () => status() } };
   const saves: Stored["deliveryAttempt"][] = [];
   const manager = new Manager(config, f.key, undefined, { sprites: options.sprites, projectContexts: slots.projectContexts });
-  manager["startWorker"] = async ({ sprite, github }) => { assert.ok(sprite); assert.equal(github, undefined); };
+  const permissions = delegated ? delegate(t, manager, stored) : undefined;
+  if (permissions) input.relayPermissions = permissions.agent;
+  manager["startWorker"] = async ({ sprite, github, permissionChannel }) => {
+    assert.ok(sprite);
+    assert.equal(github, undefined);
+    if (permissions) assert.equal(permissionChannel?.socket, manager.headlessChannel?.primarySocketPath?.());
+  };
   manager.state = async () => ({ status: "running", seq: 0, screen: "", attention: initialAttention(at, false) });
-  const host = Object.assign(launcher["host"], { records, options, manager,
+  const host = Object.assign(launcher["host"], { records, options, manager, relayPermissions: input.relayPermissions,
     assertDelivery: (value: Stored) => assertReviewedDelivery(value.run, value.checkHead, project.team?.delivery),
     enqueue: async <T>(_id: string, work: () => T | Promise<T>) => work(), retentionNow: () => at,
     assertBudget: () => assert.ok(switches.budget), save: (value: Stored) => {
@@ -93,7 +114,13 @@ async function reviewed(t: TestContext) {
   assert.ok(relayReadiness(input).roleBlockers?.delivery?.includes("publisher-unavailable"));
   const broker = await open();
   assert.deepEqual(relayReadiness(input), { ready: true, reasons: [] });
-  stored.relayIsolationDigest = relayPlacement(input).isolationDigest;
+  const placement = relayPlacement(input);
+  stored.relayIsolationDigest = placement.isolationDigest;
+  if (permissions) {
+    assert.ok(placement.authorityDigest);
+    stored.relayAuthorityDigest = placement.authorityDigest;
+    await permissions.teams.permissionAuthorityChanged();
+  }
   const publisher = new TeamPublisher({ ...host, relayDelivery: broker });
   host.publicationGate = publisher.publicationGate.bind(publisher);
   host.publishHeadsEnabled = publisher.publishHeadsEnabled.bind(publisher);
@@ -109,14 +136,17 @@ async function reviewed(t: TestContext) {
   await consume(approved, { kind: "review", verdict: "approved", summary: "Checked." });
   const report: TeamReport = { kind: "delivery", headCommit, mergeCommit,
     pullRequestUrl: `https://github.com/${source.repository}/pull/12`, summary: "Host confirmed." };
-  return { host, stored, approved, proxy, run, broker, saves, open, report, switches, mirror, input, launcher, state, streams: f.streams, publisher, consume };
+  return { host, stored, approved, proxy, run, broker, saves, open, report, switches, mirror, input, launcher, state, streams: f.streams, publisher, consume, permissions };
 }
 
-async function fixture(t: TestContext) {
-  const result = await reviewed(t);
-  const { run, stored, launcher, state, host: { manager }, broker } = result;
+async function fixture(t: TestContext, delegated = false) {
+  const result = await reviewed(t, delegated);
+  const { run, stored, launcher, state, host: { manager }, broker, permissions } = result;
   const channel = new HeadlessPermissionChannel({ key: manager.key, target: manager.socketTarget, sessions: manager,
-    services: {}, publication: (session, action) => broker.request(session, action) });
+    services: permissions?.services ?? {}, publication: (session, action) => broker.request(session, action),
+    requiresReceipt: session => broker.requiresReceipt(session),
+    teamLive: session => permissions?.teams.permissionAgentLive(session) === true,
+    teamTask: session => permissions?.teams.permissionAgentTask(session) });
   manager.useHeadlessChannel(channel);
   run.publication = { repository: run.delivery!.repository, branch: run.branch, commit: run.headCommit!, publishedAt: at };
   launcher.prepareMember(stored, "delivery");
@@ -231,7 +261,8 @@ test("independent review and current host authority fence every remote operation
   for (const hold of [() => { switches.budget = false; return () => { switches.budget = true; }; },
     () => { approved.permissionBlocked = { code: "locked", at }; return () => { delete approved.permissionBlocked; }; },
     () => { stored.halt = "pause"; return () => { delete stored.halt; }; },
-    () => { switches.reviewer = false; return () => { switches.reviewer = true; }; },
+    () => { const pins = input.sprites.config.codexReviewer!, old = pins.accountSha256;
+      pins.accountSha256 = "f".repeat(64); return () => { pins.accountSha256 = old; }; },
     () => { stored.deliveryReviewApproval!.headCommit = run.baseCommit; return () => { stored.deliveryReviewApproval!.headCommit = run.headCommit!; }; },
     () => { stored.deliveryReviewLineage!.families.push("gpt"); return () => { stored.deliveryReviewLineage!.families.pop(); }; },
     () => { approved.status = "running"; return () => { approved.status = "stopped"; }; },
@@ -280,6 +311,52 @@ test("only confirmed permissions on the active assignment let the host publish r
   assert.equal(proxy.writes.length, 0);
 });
 
+test("a headless receipt permits the reviewed PR but keeps this run out of later handoffs", async t => {
+  const { stored, run, session, broker, channel, permissions, proxy, host: { manager } } = await fixture(t, true);
+  assert.ok(permissions && session.headless?.channel);
+  const { agent, services: { journal } } = permissions;
+  const eligible = () => permissionHistory(manager.config, projectId, agent, [stored]);
+  const clear = () => agent.relayPublicationClear(projectId, run.id);
+  assert.equal(eligible(), true);
+  assert.equal((await broker.request(session, "inspect")).state, "absent");
+  await channel.listen();
+  t.after(() => channel.close());
+  const release = Promise.withResolvers<void>();
+  let receipt: ReturnType<typeof channelCall> | undefined;
+  const worker = new HeadlessChannelWorker({
+    sessionId: session.id, token: channelToken(manager.key, session.id), socket: channel.primarySocketPath(),
+    record: () => 0, publish() {}, openPrompt: () => assert.fail("Unexpected owner prompt"), closePrompt() {},
+    resume() {}, end() {}, refusal: code => new Error(code),
+    call(socket, request, timeout) {
+      if (request.op !== "delivery") return channelCall(socket, request, timeout);
+      receipt = release.promise.then(() => channelCall(socket, request, timeout));
+      return receipt;
+    },
+  });
+  const read = { tool_name: "Read", tool_input: { file_path: join(SPRITE_WORK, "tracked") }, tool_use_id: "toolu_read" };
+  assert.equal((await worker.check(read, "1")).decision, "none");
+  assert.equal((await worker.request(read, "1")).decision, "allow");
+  assert.ok(receipt);
+  const [decision] = journal.decisions({ taskId: run.id, sessionId: session.id });
+  assert.equal(decision?.verdict, "allow");
+  const deliveries = () => journal.deliveries(decision.id).map(event => event.kind);
+  assert.deepEqual(deliveries(), ["intent"]);
+  assert.equal(clear(), false);
+  const reads = proxy.remote.reads;
+  await assert.rejects(broker.request(session, "create"), { code: "relay-publication-refused" });
+  assert.equal(proxy.remote.reads, reads);
+  assert.equal(proxy.writes.length, 0);
+
+  release.resolve();
+  assert.deepEqual(await receipt, { result: "recorded" });
+  assert.deepEqual(deliveries(), ["intent", "receipt"]);
+  assert.equal(run.permissionAgentDecisions?.length ?? 0, 0);
+  assert.equal(clear(), true);
+  assert.equal(eligible(), false);
+  assert.equal((await broker.request(session, "create")).state, "open");
+  assert.deepEqual(proxy.writes.map(write => write.method), ["POST"]);
+});
+
 test("clean delivery publishes only a reviewed head and a branch creation cannot fast-forward an occupied branch", async t => {
   const { stored, run, approved, broker, mirror, switches, publisher } = await reviewed(t);
   approved.status = "running";
@@ -287,6 +364,7 @@ test("clean delivery publishes only a reviewed head and a branch creation cannot
   assert.equal(publisher.publicationGate(stored, "reviewer"), false);
   assert.throws(() => publisher.publicationGate(stored, "delivery"), /matching publication/);
   approved.status = "stopped";
+  switches.reviewer = false;
   assert.equal(publisher.needsPublication(stored), true);
   switches.budget = false;
   assert.equal(broker.canPush(stored, true), false);
@@ -300,4 +378,34 @@ test("clean delivery publishes only a reviewed head and a branch creation cannot
   git(mirror, "update-ref", "-d", ref);
   assert.equal((await push()).published, true);
   assert.equal(git(mirror, "rev-parse", ref), run.headCommit);
+});
+
+test("a review-only clean cycle keeps the ordinary GitHub head publication", async t => {
+  const { stored, run, publisher, input, mirror } = await reviewed(t);
+  delete run.delivery;
+  assert.equal(publisher.needsPublication(stored), false, "the configured delivery policy still requires the isolated publisher");
+  delete input.config.projects[0].team!.delivery;
+  input.config.source = { remoteOverrides: { [projectId]: mirror } };
+  stored.relayIsolationDigest = relayPlacement(input).isolationDigest;
+  assert.ok(stored.relayIsolationDigest);
+  assert.equal(publisher.publicationGate(stored, "reviewer"), true);
+  await Promise.all(publisher.publicationTasks);
+  assert.equal(git(mirror, "rev-parse", "refs/heads/" + run.branch), run.headCommit);
+  assert.equal(run.publication?.commit, run.headCommit);
+  assert.equal(publisher.publicationGate(stored, "reviewer"), false);
+  assert.equal(stored.deliveryAttempt, undefined);
+});
+
+test("a busy reviewer cannot invalidate an approved head or strand a confirmed create", async t => {
+  const { stored, input, run, broker, proxy, switches, session } = await fixture(t);
+  await broker.request(session, "inspect");
+  proxy.remote.onRead = () => { if (proxy.writes.length) switches.reviewer = false; };
+  assert.equal((await broker.request(session, "create")).state, "open");
+  assert.ok(relayReadiness(input).roleBlockers?.reviewer?.includes("connector-unready"));
+  assert.equal(proxy.writes.length, 1);
+  assert.equal((await broker.request(session, "inspect")).state, "open");
+  assert.equal(stored.deliveryAttempt?.headCommit, run.headCommit);
+  input.sprites.config.codexReviewer!.accountSha256 = "1".repeat(64);
+  await assert.rejects(broker.request(session, "merge"));
+  assert.equal(proxy.writes.length, 1);
 });

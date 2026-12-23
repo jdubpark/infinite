@@ -134,6 +134,11 @@ export function assertRelayLaunch(stored: Stored, member: TeamMember, config: Co
     throw new TeamError(409, "relay-isolation-required", "The selected profile is outside the isolated role assignment.");
 }
 
+export function requireSpriteConnector(sprites: RelaySprites | undefined, provider: TeamMember["provider"]) {
+  if (provider === "antigravity" && !sprites?.agy?.ready()) throw new SpriteConnectorHeld();
+  if (provider === "codex" && !sprites?.codex?.ready()) throw new SpriteConnectorHeld("Codex");
+}
+
 export function relayStartGuard(host: Pick<LauncherHost, "records" | "config" | "options" | "manager" | "relayPermissions">): BeforeStart {
   return (owner, name, provider) => {
     const stored = host.records.get(owner.runId);
@@ -149,6 +154,6 @@ export function relayStartGuard(host: Pick<LauncherHost, "records" | "config" | 
       throw new SpriteSetupError("The isolated assignment changed before provider start.");
     try { assertRelayLaunch(stored, member, host.config, host.options?.sprites, host.relayPermissions); }
     catch { throw new SpriteSetupError("The isolated assignment changed before provider start."); }
-    if (provider === "antigravity" && !host.options?.sprites?.agy?.ready()) throw new SpriteConnectorHeld();
+    requireSpriteConnector(host.options?.sprites, provider);
   };
 }

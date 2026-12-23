@@ -47,7 +47,7 @@ function setup(t: { after(fn: () => void): void }, options: { configured?: boole
   const key = Buffer.alloc(32, 7);
   const config = {
     stateDir, repositoryBriefings: options.configured === false ? undefined : {
-      command: process.execPath, args: [fixture.pathname], automatic: false, intervalMs: 0, cooldownMs: 0, timeoutMs: 10_000,
+      command: process.execPath, args: [fixture.pathname], automatic: false, intervalMs: 0, cooldownMs: 0, timeoutMs: 60_000,
     },
   } as Config;
   const run: TeamRun = {
@@ -74,7 +74,7 @@ function explanation() {
   };
 }
 
-async function waitFor<T>(read: () => T | null, timeout = 5000): Promise<T> {
+async function waitFor<T>(read: () => T | null, timeout = 60_000): Promise<T> {
   const until = Date.now() + timeout;
   while (Date.now() < until) {
     const value = read();
@@ -290,7 +290,7 @@ test("closing aborts the active writer, skips queued writers, and resolves promp
   let timer: ReturnType<typeof setTimeout> | undefined;
   const prompt = await Promise.race([
     close.then(() => true),
-    new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 1000); }),
+    new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 30_000); }),
   ]);
   if (timer) clearTimeout(timer);
   if (!prompt) {

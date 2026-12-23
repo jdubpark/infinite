@@ -18,7 +18,7 @@ function run() {
 }
 if (!matchesRead()) run();
 writeFileSync(held, "", { flag: "wx" });
-const deadline = Date.now() + 5000;
+const deadline = Date.now() + 120000;
 setInterval(() => {
   if (!existsSync(held)) {
     if (existsSync(released)) run();

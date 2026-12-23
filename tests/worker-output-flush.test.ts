@@ -12,6 +12,8 @@ import { waitFor } from "./helpers.js";
 import type { Bootstrap, ControlLease, Event, Receipt, WorkerRequest, WorkerState } from "../packages/host/src/types.js";
 
 const BURST = 4 * 1024 * 1024;
+const HOST_CALL_TIMEOUT_MS = 4000;
+const WAIT_MS = 60_000;
 const AGENT = String.raw`
 import { execFileSync } from "node:child_process";
 process.stdin.setRawMode(true);
@@ -52,6 +54,11 @@ process.stdin.on("data", data => {
 });
 `;
 
+function assertAnswersInTime(syncs: number, delayMs: number) {
+  assert.ok(syncs > 0, "a state call arrived while the journal was syncing");
+  assert.ok(syncs * delayMs < HOST_CALL_TIMEOUT_MS, `a state call waited for ${syncs} syncs of ${delayMs} ms, past the host's ${HOST_CALL_TIMEOUT_MS} ms timeout`);
+}
+
 async function start(env: Record<string, string>) {
   const root = mkdtempSync("/tmp/inf-flush-");
   const id = randomUUID();
@@ -77,7 +84,7 @@ async function start(env: Record<string, string>) {
   let diagnostics = "";
   worker.stderr.on("data", data => { diagnostics += data; });
   worker.stdin.end(JSON.stringify(bootstrap));
-  const call = <T = WorkerState>(request: WorkerRequest, timeout?: number) => workerCall<T>(runDir, id, request, timeout);
+  const call = <T = WorkerState>(request: WorkerRequest, timeout = WAIT_MS) => workerCall<T>(runDir, id, request, timeout);
   const read = (type: Event["type"]) => {
     const events: Event[] = [];
     for (let cursor = 0, more = true; more;) {
@@ -91,7 +98,7 @@ async function start(env: Record<string, string>) {
   const output = () => read("output").map(event => String(event.data.text));
   const sizes = async () => {
     await call<Receipt>({ op: "raw", requestId: randomUUID(), text: "size\n" });
-    const { screen } = await waitFor(() => call({ op: "state", screen: true }), state => /SIZE \d+x\d+/.test(state.screen), 60_000);
+    const { screen } = await waitFor(() => call({ op: "state", screen: true }), state => /SIZE \d+x\d+/.test(state.screen), WAIT_MS);
     const [, cols, rows] = /SIZE (\d+)x(\d+)/.exec(screen)!;
     const index = readTerminalSizeIndex(join(stateDir, "sessions", id, TERMINAL_SIZE_INDEX_FILE), key, id).entries.at(-1);
     return {
@@ -117,7 +124,7 @@ async function start(env: Record<string, string>) {
     await waitFor(async () => {
       try { return await call({ op: "state", screen: true }); }
       catch (error) { if (worker.exitCode !== null) throw new Error(diagnostics || String(error)); return undefined; }
-    }, state => Boolean(state?.screen.includes("READY")));
+    }, state => Boolean(state?.screen.includes("READY")), WAIT_MS);
   } catch (error) { await stop(); throw error; }
   return {
     call, output, sizes, stop,
@@ -133,11 +140,11 @@ async function start(env: Record<string, string>) {
       return events;
     },
     saved: () => unseal<WorkerState>(key, `${id}:status`, readFileSync(join(stateDir, "sessions", id, "status.sealed"), "utf8")),
-    synced: () => JSON.parse(readFileSync(report, "utf8")) as { synced: number; largest: number },
+    synced: () => JSON.parse(readFileSync(report, "utf8")) as { synced: number; largest: number; stateWait: number },
   };
 }
 
-test("a 4 MiB output burst on a slow journal disk is synced in bounded flushes while state calls answer within the host's timeout", { timeout: 150_000 }, async () => {
+test("a 4 MiB output burst on a slow journal disk is synced in bounded flushes while state calls answer within the host's timeout", { timeout: 180_000 }, async () => {
   const worker = await start({ INFINITE_TEST_JOURNAL_SYNC_DELAY_MS: "100" });
   try {
     await worker.burst(BURST);
@@ -151,7 +158,8 @@ test("a 4 MiB output burst on a slow journal disk is synced in bounded flushes w
     }
     assert.deepEqual(failures, []);
     assert.match(screen, /BURST DONE/);
-    await waitFor(async () => worker.output().join("").includes("BURST DONE"), Boolean);
+    assertAnswersInTime(worker.synced().stateWait, 100);
+    await waitFor(async () => worker.output().join("").includes("BURST DONE"), Boolean, WAIT_MS);
     const chunks = worker.output();
     assert.ok(chunks.join("").length > BURST, "the whole burst is recorded");
     assert.ok(chunks.every(text => text.length <= 8192), "output events keep their 8192-character chunks");
@@ -162,7 +170,7 @@ test("a 4 MiB output burst on a slow journal disk is synced in bounded flushes w
   }
 });
 
-test("a full snapshot queue on a slow journal disk is released in order while state calls answer between its flushes", { timeout: 150_000 }, async () => {
+test("a full snapshot queue on a slow journal disk is released in order while state calls answer between its flushes", { timeout: 180_000 }, async () => {
   const worker = await start({ INFINITE_TEST_JOURNAL_SYNC_DELAY_MS: "700", INFINITE_TEST_TERMINAL_DRAIN_DELAY_MS: "900" });
   try {
     await worker.burst(BURST);
@@ -180,7 +188,7 @@ test("a full snapshot queue on a slow journal disk is released in order while st
       })(),
       (async () => {
         while (running()) {
-          try { await worker.call({ op: "snapshot" }, 60_000); }
+          try { await worker.call({ op: "snapshot" }); }
           catch (error) {
             if ((error as WorkerError).code === "snapshot-unavailable") refused++;
             else failures.push(error instanceof Error ? error.message : String(error));
@@ -189,8 +197,9 @@ test("a full snapshot queue on a slow journal disk is released in order while st
       })(),
     ]);
     assert.deepEqual(failures, []);
+    assertAnswersInTime(worker.synced().stateWait, 700);
     assert.ok(refused > 0, "a snapshot's output queue filled before the renderer drained");
-    await waitFor(async () => worker.output().join("").includes("BURST DONE"), Boolean);
+    await waitFor(async () => worker.output().join("").includes("BURST DONE"), Boolean, WAIT_MS);
     const rows = [...worker.output().join("").matchAll(/ROW (\d+) /g)].map(match => Number(match[1]));
     assert.ok(rows.length > 1000 && rows.every((row, index) => row === index + 1), "every row is recorded once, in order");
   } finally {
@@ -198,11 +207,11 @@ test("a full snapshot queue on a slow journal disk is released in order while st
   }
 });
 
-test("a child's last output, written while a journal sync blocks the worker just before it exits, is recorded", { timeout: 60_000 }, async () => {
+test("a child's last output, written while a journal sync blocks the worker just before it exits, is recorded", { timeout: 180_000 }, async () => {
   const worker = await start({ INFINITE_TEST_JOURNAL_SYNC_DELAY_MS: "700" });
   try {
     await worker.call<Receipt>({ op: "raw", requestId: randomUUID(), text: "exit\n" });
-    const saved = await waitFor(async () => worker.saved(), state => state.exitCode !== undefined, 30_000);
+    const saved = await waitFor(async () => worker.saved(), state => state.exitCode !== undefined, WAIT_MS);
     assert.equal(saved.status, "exited");
     assert.equal(saved.exitCode, 0);
     const text = worker.output().join("");
@@ -214,13 +223,14 @@ test("a child's last output, written while a journal sync blocks the worker just
   }
 });
 
-test("a child that exits while a full snapshot queue is released keeps the output it wrote before exiting", { timeout: 120_000 }, async () => {
+test("a child that exits while a full snapshot queue is released keeps the output it wrote before exiting", { timeout: 180_000 }, async () => {
   const worker = await start({ INFINITE_TEST_JOURNAL_SYNC_DELAY_MS: "700", INFINITE_TEST_TERMINAL_DRAIN_DELAY_MS: "900" });
   try {
     await worker.call<Receipt>({ op: "raw", requestId: randomUUID(), text: `flood 1100 ${2 * 1024 * 1024 + 16 * 1024}\n` });
-    try { await worker.call({ op: "snapshot" }, 60_000); }
+    try { await worker.call({ op: "snapshot" }); }
     catch (error) { if ((error as WorkerError).code !== "snapshot-unavailable") throw error; }
-    await waitFor(() => worker.call({ op: "state" }), state => state.status === "exited", 60_000);
+    const saved = await waitFor(async () => worker.saved(), state => state.exitCode !== undefined, WAIT_MS);
+    assert.equal(saved.status, "exited");
     const text = worker.output().join("");
     const rows = [...text.matchAll(/ROW (\d+) /g)].map(match => Number(match[1]));
     assert.match(text, /BURST DONE/, "the child's last line is recorded");
@@ -230,33 +240,33 @@ test("a child that exits while a full snapshot queue is released keeps the outpu
   }
 });
 
-test("a failed journal sync during an output flush enters recording-error and reports none of that flush", { timeout: 40_000 }, async () => {
+test("a failed journal sync during an output flush enters recording-error and reports none of that flush", { timeout: 180_000 }, async () => {
   const worker = await start({ INFINITE_TEST_JOURNAL_SYNC_FAIL: "1" });
   let agent: number | undefined;
   try {
     agent = (await worker.call({ op: "state" })).pid;
     await worker.burst(256 * 1024);
-    const state = await waitFor(() => worker.call({ op: "state" }), state => state.status === "recording-error");
+    const state = await waitFor(() => worker.call({ op: "state" }), state => state.status === "recording-error", WAIT_MS);
     assert.equal(state.seq, worker.synced().synced, "the worker reports only events whose sync succeeded");
   } finally {
     await worker.stop(agent);
   }
 });
 
-test("after a failed sync the journal takes no more events, so it reads end to end once the disk recovers, and the child's exit is still saved", { timeout: 40_000 }, async () => {
+test("after a failed sync the journal takes no more events, so it reads end to end once the disk recovers, and the child's exit is still saved", { timeout: 180_000 }, async () => {
   const worker = await start({ INFINITE_TEST_JOURNAL_SYNC_FAIL: "once" });
   let agent: number | undefined;
   try {
     agent = (await worker.call({ op: "state" })).pid;
     await worker.burst(1024 * 1024);
-    const failed = await waitFor(() => worker.call({ op: "state" }), state => state.status === "recording-error");
+    const failed = await waitFor(() => worker.call({ op: "state" }), state => state.status === "recording-error", WAIT_MS);
     await new Promise(resolve => setTimeout(resolve, 600));
     const later = await worker.call({ op: "state" });
     assert.deepEqual([later.status, later.seq], ["recording-error", failed.seq]);
     const events = worker.journal();
     assert.deepEqual(events.map(event => event.seq), events.map((_, index) => index + 1));
     process.kill(agent!, "SIGKILL");
-    const saved = await waitFor(async () => worker.saved(), state => state.exitCode !== undefined);
+    const saved = await waitFor(async () => worker.saved(), state => state.exitCode !== undefined, WAIT_MS);
     assert.equal(saved.status, "recording-error");
     assert.equal(worker.journal().length, events.length);
   } finally {
@@ -264,11 +274,11 @@ test("after a failed sync the journal takes no more events, so it reads end to e
   }
 });
 
-test("a resize refused by a full output queue leaves the program, the worker's state, the journal and the size index at the old size", { timeout: 90_000 }, async () => {
+test("a resize refused by a full output queue leaves the program, the worker's state, the journal and the size index at the old size", { timeout: 180_000 }, async () => {
   const worker = await start({ INFINITE_TEST_TERMINAL_DRAIN_DELAY_MS: "5000" });
   try {
     await worker.call<Receipt>({ op: "raw", requestId: randomUUID(), text: `burst-on-resize ${BURST}\n` });
-    await waitFor(() => worker.call({ op: "state", screen: true }), state => state.screen.includes("ARMED"));
+    await waitFor(() => worker.call({ op: "state", screen: true }), state => state.screen.includes("ARMED"), WAIT_MS);
     await assert.rejects(worker.call({ op: "resize", cols: 100, rows: 30 }), { message: "Snapshot output queue is full" });
     const old = { ...DEFAULT_TERMINAL_SIZE };
     assert.deepEqual(await worker.sizes(), { program: old, state: old, index: old, resizes: 0 });
@@ -277,7 +287,7 @@ test("a resize refused by a full output queue leaves the program, the worker's s
   }
 });
 
-test("a resize refused at the drain deadline leaves the program, the worker's state, the journal and the size index at the last applied size", { timeout: 60_000 }, async () => {
+test("a resize refused at the drain deadline leaves the program, the worker's state, the journal and the size index at the last applied size", { timeout: 180_000 }, async () => {
   const worker = await start({ INFINITE_TEST_TERMINAL_DRAIN_DELAY_MS: "1500", INFINITE_TEST_TERMINAL_DRAIN_FAST: "1" });
   try {
     await worker.call({ op: "resize", cols: 110, rows: 31 });

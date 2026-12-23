@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -150,6 +150,43 @@ if (process.argv[2] === "pr") {
   assert.equal(result.environments[0]?.status, "inactive");
   assert.notEqual(result.environments[0]?.observedAt, "2026-10-21T10:01:00Z");
   assert.ok(result.coverage.some(text => /no live probe was performed/.test(text)));
+});
+
+test("a GitHub read leaves the host's home empty and removes the folders it gave the CLI", async t => {
+  const s = setup(t);
+  const bin = join(s.root, "fake-bin"), home = mkdtempSync(join(tmpdir(), "understanding-home-")), receipt = join(s.root, "gh-folders.jsonl");
+  mkdirSync(bin);
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  writeFileSync(join(bin, "gh"), `#!/usr/bin/env node
+const { appendFileSync, mkdirSync, writeFileSync } = require("node:fs");
+const { join } = require("node:path");
+const home = process.env.HOME;
+const folders = {
+  state: join(process.env.XDG_STATE_HOME || join(home, ".local", "state"), "gh"),
+  cache: join(process.env.XDG_CACHE_HOME || join(home, ".cache"), "gh"),
+  data: join(process.env.XDG_DATA_HOME || join(home, ".local", "share"), "gh"),
+};
+for (const folder of Object.values(folders)) { mkdirSync(folder, { recursive: true }); writeFileSync(join(folder, "device-id"), "fixture"); }
+appendFileSync(${JSON.stringify(receipt)}, JSON.stringify({ home, ...folders }) + "\\n");
+process.stdout.write("[]");
+`, { mode: 0o755 });
+  const previousPath = process.env.PATH, previousHome = process.env.HOME;
+  process.env.PATH = `${bin}${previousPath ? `:${previousPath}` : ""}`;
+  process.env.HOME = home;
+  t.after(() => {
+    if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+  });
+  const config = { projects: [{ id: "repo", name: "Repository", path: s.root, source: { mode: "github", repository: "example/repo" } }] } as Config;
+  const result = await createUnderstandingAdapter(config).delivery!({ workspaceId: "workspace", root: s.root, repositoryId: "repo", head: s.context.head }, options());
+  assert.equal(result.state, "ready");
+  const calls = readFileSync(receipt, "utf8").trim().split("\n").map(line => JSON.parse(line) as { home: string; state: string; cache: string; data: string });
+  assert.equal(calls.length, 2, "one pull request read and one deployment read");
+  assert.deepEqual(readdirSync(home), [], "the CLI wrote into the host's home");
+  for (const call of calls) {
+    assert.equal(call.home, home, "the CLI still finds its sign-in under the host's home");
+    for (const folder of [call.state, call.cache, call.data]) assert.equal(existsSync(folder), false, `${folder} outlived the read`);
+  }
 });
 
 test("brief adapter asks the engine for a repository brief with component ids and keeps diagrams", async t => {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import children from "node:child_process";
 import { createHash } from "node:crypto";
-import fs, { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import files from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir, userInfo } from "node:os";
@@ -9,15 +9,18 @@ import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { initialAttention } from "@infinite/attention";
 import { WorkerScreenActivity } from "../packages/host/src/worker-screen-activity.js";
-import { CodexReviewer, startCodexReviewer } from "../packages/host/src/sprites/codex-runtime.js";
+import { CodexReviewer, startCodexReviewer, type CodexReviewerConfig } from "../packages/host/src/sprites/codex-runtime.js";
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+const directory = "/usr/local/libexec/infinite";
 
-function install(t: TestContext, observe?: (child: ReturnType<typeof children.spawn>) => void) {
+function install(t: TestContext, observe?: (child: ReturnType<typeof children.spawn>) => void,
+  wrapper = directory + "/codex-reviewer") {
   const root = mkdtempSync(join(tmpdir(), "review-queue-"));
   const login = join(root, "login"), cli = join(root, "agent"), script = join(root, "wrapper");
-  const wrapper = "/usr/local/libexec/infinite/codex-reviewer", binary = "/opt/infinite-codex-reviewer/bin/codex";
-  const shipped = resolve("deploy/ubuntu/codex-reviewer.sh");
+  const binary = "/opt/infinite-codex-reviewer/bin/codex";
+  const shipped = join(root, "installed");
+  copyFileSync(resolve("deploy/ubuntu/codex-reviewer.sh"), shipped);
   const source = `#!/bin/sh\nexec '${process.execPath}' '${resolve("tests/fixtures/isolated-codex.mjs")}' reviewer\n`;
   mkdirSync(login, { mode: 0o700 });
   writeFileSync(join(login, "auth.json"), "{}", { mode: 0o600 });
@@ -28,7 +31,12 @@ function install(t: TestContext, observe?: (child: ReturnType<typeof children.sp
     .replace(binary, cli), { mode: 0o755 });
   const { spawn } = children, { createReadStream } = fs, { lstat } = files;
   const workers = new Set<ReturnType<typeof spawn>>();
+  const blocked: string[] = [];
   t.mock.method(files, "lstat", async (path: string) => {
+    if (!wrapper.startsWith(directory + "/") && (path === directory || path.startsWith(directory + "/"))) {
+      blocked.push(path);
+      throw Object.assign(new Error("Hidden launcher directory"), { code: "EACCES" });
+    }
     const file = [wrapper, binary, "/usr/bin/sudo"].includes(path);
     return Object.assign(await lstat(file ? cli : root), { uid: 0 });
   });
@@ -50,8 +58,26 @@ function install(t: TestContext, observe?: (child: ReturnType<typeof children.sp
     rmSync(root, { recursive: true, force: true });
   });
   const config = { binarySha256: sha(source), accountSha256: sha(JSON.stringify(["user", null, "plus"])) };
-  return { config, cli, login };
+  return { config, cli, login, shipped, blocked };
 }
+
+test("the standalone Codex wrapper works with the default directory hidden and never falls back after tampering", {
+  skip: process.platform !== "linux", timeout: 15_000,
+}, async t => {
+  const { config, shipped, blocked } = install(t, undefined, "/usr/local/libexec/infinite-codex-reviewer");
+  const settings: CodexReviewerConfig = { ...config, wrapper: "standalone" };
+  const reviewer = new CodexReviewer(settings);
+  t.after(() => reviewer.close());
+  await reviewer.start();
+  assert.deepEqual(blocked, []);
+  assert.ok(reviewer.ready());
+  delete settings.wrapper;
+  assert.equal(reviewer.ready(), false);
+  settings.wrapper = "standalone";
+  writeFileSync(shipped, "#!/bin/sh\nexit 1\n");
+  await assert.rejects(startCodexReviewer(settings, new AbortController().signal, "probe"), /installation changed/);
+  assert.deepEqual(blocked, []);
+});
 
 test("a warm Codex probe survives an occupied login past five minutes and a cold probe stays unavailable", {
   skip: process.platform !== "linux", timeout: 30_000,

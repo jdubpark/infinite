@@ -123,6 +123,10 @@ function runner(directory: string) {
       releaseTail = undefined;
       drop.tail = false;
     },
+    hook(path: string, body: object) {
+      assert.ok(active);
+      send(active, { k: "h", id: randomUUID(), path, body: JSON.stringify(body) });
+    },
     hold() { held = true; },
     release() {
       held = false;
@@ -519,4 +523,44 @@ test("a stop returns during an outage and stale keys cannot follow it onto a dif
   assert.deepEqual(peer.inputs, ["\t"]);
   assert.equal((await send(keys[0])).state, "uncertain");
   assert.equal((await send(submit)).state, "uncertain");
+}));
+
+test("a reconnect does not replay an answer after a hook changes the request it was accepted for", { timeout: 75_000 }, t => withMember(t, async env => {
+  const { manager, peer, sessionId, saved, output, send, events } = env;
+  const visible = "npm run build --workspace packages/host &&";
+  const command = visible + " rm -rf build";
+  const shown = output("\x1b[2J\x1b[HBash command\r\n  " + visible + " …\r\n\r\nDo you want to proceed?\r\n❯ 1. Yes\r\n  2. No\r\n");
+  await waitFor(async () => saved().spriteOutSeq, cursor => cursor === shown, 20_000);
+  const asking = await waitFor(() => manager.state(sessionId), state => Boolean(state.attention.prompt?.hash), 20_000);
+  const accepted = asking.attention.prompt!;
+  assert.equal(accepted.destructive, undefined);
+  peer.drop.enter = true;
+  const answer = { op: "answer", requestId: randomUUID(), promptId: accepted.id, revision: accepted.revision, option: 0 } as const;
+  const unconfirmed = await send(answer);
+  assert.equal(unconfirmed.state, "uncertain");
+  assert.equal(unconfirmed.result, "still-open");
+  assert.deepEqual(peer.inputs, ["\r"]);
+
+  peer.hook("/hook/claude", { hook_event_name: "PermissionRequest", tool_name: "Bash", tool_input: { command } });
+  const merged = await waitFor(() => manager.state(sessionId), state => state.attention.prompt?.revision !== accepted.revision);
+  const changed = merged.attention.prompt;
+  assert.deepEqual([changed?.id, changed?.hash, changed?.destructive], [accepted.id, accepted.hash, { pattern: "rm-recursive-force" }]);
+
+  peer.drop.enter = false;
+  peer.hold();
+  for (const socket of peer.connections) socket.terminate();
+  await waitFor(() => manager.state(sessionId), state => state.status === "unavailable");
+  peer.release();
+  await waitFor(() => manager.state(sessionId), state => state.status === "running", 20_000);
+  const later = { op: "raw", requestId: randomUUID(), text: "x" } as const;
+  await waitFor(() => send(later), receipt => receipt.state === "delivered");
+  assert.deepEqual(peer.inputs, ["\r", "x"], "the reconnect typed Enter into the changed request");
+
+  const retried = await send(answer);
+  assert.equal(retried.state, "uncertain");
+  assert.equal(retried.result, "still-open");
+  assert.equal(events().some(event => event.data.requestId === answer.requestId &&
+    (event.data.state === "delivered" || event.data.kind === "answer")), false);
+  const open = (await manager.state(sessionId)).attention.prompt;
+  assert.deepEqual([open?.id, open?.revision], [accepted.id, changed?.revision]);
 }));

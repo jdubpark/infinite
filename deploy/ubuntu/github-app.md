@@ -2,8 +2,9 @@
 
 Use a private GitHub App for autonomous delivery. The server keeps its private
 key and renews installation tokens without a laptop connection. The refresh
-service mints a repository-scoped token for every repository the App
-installation can access. A timer checks every five minutes and renews tokens
+service mints one repository-scoped token for each repository that `issuer.json`
+lists. When `issuer.json` lists `installations`, it mints one for every repository
+those installations can access. A timer checks every five minutes and renews tokens
 with less than fifteen minutes remaining.
 
 GitHub App private keys have no automatic expiration. Installation tokens expire
@@ -182,8 +183,9 @@ review feedback the host runs only `gh pr view`:
   review intake has ended, and pull requests outside the run's delivery
   repository.
 - **How often.** Once per watched run every `pollMinutes` (default 5, from 1 to
-  1440). There is one more read before the host applies a review, and one before
-  a mission coordinator's forward steers the subteam. A failed forward read is
+  1440). The host applies a new review from the read that found it. A review that
+  has to wait, for a halt or after a restart, is read again before the host applies
+  it. A mission coordinator's forward is also read again before it steers the subteam. A failed forward read is
   retried a minute later. Each read times out after 60 seconds. While the run
   refuses the steer because a stopped command of the run may still be running,
   the review or forward waits and reads at most once a minute: a forward keeps

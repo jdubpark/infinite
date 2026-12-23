@@ -74,15 +74,6 @@ test(
         },
       );
       assert.equal(rebound, 403);
-      const login = await fetchApi(
-        "/login",
-        null,
-        { token: tokens.owner },
-        { Origin: origin },
-      );
-      assert.equal(login.status, 200);
-      assert.match(login.headers.get("set-cookie")!, /HttpOnly/);
-      assert.match(login.headers.get("set-cookie")!, /SameSite=Strict/);
       const initial = {
         requestId: randomUUID(),
         provider: "demo",

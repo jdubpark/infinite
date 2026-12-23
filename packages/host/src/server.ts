@@ -1,11 +1,10 @@
 import express from "express";
-import { browserSessionCookie } from "./browser-session.js";
 import { ProjectContexts, contextLinksRequest } from "./project-context.js";
 import { createServer } from "node:http";
 import { connectTerminals, terminalPages } from "./terminal-stream.js";
 import { connectNativeFrontends } from "./native-bridge.js";
 import { proxyNativeHttp } from "./native-http.js";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { existsSync, realpathSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
@@ -16,7 +15,7 @@ import { hashToken, validateLinearConfig, validateMcpConfig, validateReviewerDir
 import { runtimeSecurity } from "./deployment.js";
 import { workerCall, type WorkerError } from "./ipc.js";
 import { PushStore, isExpoToken } from "./push.js";
-import { controlActor, type PairedDevice } from "./device-control.js";
+import { controlActor } from "./device-control.js";
 import { machineIdentity } from "./machine.js";
 import { CmuxSessions } from "./cmux/index.js";
 import { CmuxError } from "./cmux/client.js";
@@ -78,9 +77,7 @@ import { profileIdentity } from "./run-events.js";
 import { CellQueryRefused, type CellQuery, type CostLookup } from "./outcome-cells.js";
 import { currentEpochs, productionRows, queryCells, queryRollup } from "./outcome-reads.js";
 import { latestAssessment, rollupMissing, type RollupTarget } from "./outcome-rollup.js";
-import { importLegacy, LegacyImportRefused } from "./outcome-import.js";
 import { outcomeCostSync, sessionCostOf } from "./outcome-cost.js";
-import { legacyBatchSchema } from "./outcome-legacy.js";
 import { GoalService } from "./goals.js";
 import { RoutineService } from "./routines.js";
 import { createRoutineSchema, routineActionSchema } from "./routine-types.js";
@@ -117,7 +114,7 @@ import { permissionWriteFence, type PermissionFence } from "./permission-write-f
 import { PERMISSION_REPLAY_PATH, permissionAgentStatus, registerPermissionAgentRoutes } from "./permission-agent-routes.js";
 import { DecisionMonitor } from "./permission-decision-monitor.js";
 import { LinearService } from "./linear.js";
-import { goalActionSchema, goalExtendSchema, goalSteerSchema, goalOutcomeSchema, goalParallelismSchema } from "./goal-types.js";
+import { goalActionSchema, goalExtendSchema, goalSteerSchema, goalOutcomeSchema } from "./goal-types.js";
 import { createProjectGroupSchema, projectGroupIdSchema, updateProjectGroupSchema } from "./project-group-types.js";
 import { DesktopError, DesktopFiles, DesktopResources, DESKTOP_LIMITS } from "./desktop.js";
 import { type Config, type Role, type Receipt, type Session, httpControlRequestSchema, isEvalSession, normalizeControlRequest } from "./types.js";
@@ -157,7 +154,6 @@ const permissionRatesQuerySchema = z.object({
 }).strict().refine(query => (query.scope === "host") === (query.id === undefined), {
   message: "A session, task or workspace scope needs an id, and the host scope takes none.",
 });
-const MAX_LOGIN_ATTEMPT_BUCKETS = 1024;
 const createSchema = z
   .object({
     requestId: id,
@@ -588,9 +584,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     return (await manager.state(sessionId)).capabilities?.inputControl
       ? { actor: res.locals.actor, leaseId: res.locals.leaseId } : {};
   }
-  const cookies = new Map<string, { device: PairedDevice; expires: number }>();
   const eventStreamCounts = new Map<string, number>();
-  const attempts = new Map<string, { start: number; count: number }>();
   const origin = new URL(config.origin);
   app.disable("x-powered-by");
   app.use((req, res, next) => {
@@ -614,11 +608,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       return res.status(403).json({ error: "Host is not allowed" });
     next();
   });
-  app.post("/api/login", (_req, res, next) => {
-    if (config.browserSessions === false)
-      return res.status(403).json({ code: "browser-sessions-disabled", error: "Browser sign-in is disabled on this instance" });
-    next();
-  });
+  app.post("/api/login", (_req, res) =>
+    res.status(403).json({ code: "browser-sessions-disabled", error: "Browser sign-in is disabled on this instance" }));
   app.use((req, res, next) => /^\/api\/projects\/[^/]+\/sync\/commit$/.test(req.path) || PERMISSION_REPLAY_PATH.test(req.path) ? next()
     : express.json({ limit: /^\/api\/sessions\/[^/]+\/opencode(?:\/|$)/.test(req.path) ? "8mb" : "96kb" })(req, res, next));
   function authenticate(token: string) {
@@ -629,72 +620,17 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   }
   function authenticateRequest(req: express.Request) {
     const bearer = req.headers.authorization?.match(/^Bearer (.{32,200})$/)?.[1];
-    if (bearer) {
-      const device = authenticate(bearer);
-      return device ? { device, credentialHash: device.hash, instance: "legacy", bearer: true } : undefined;
-    }
-    if (config.browserSessions === false) return undefined;
-    const value = browserSessionCookie(req);
-    const session = value ? cookies.get(hashToken(value)) : undefined;
-    if (!session || session.expires <= Date.now()) return undefined;
-    const device = config.tokens.find(token => token.hash === session.device.hash);
-    return device ? { device, credentialHash: device.hash, instance: hashToken(value!), bearer: false } : undefined;
+    return bearer ? authenticate(bearer) : undefined;
   }
-  app.post("/api/login", (req, res) => {
-    const ip = req.socket.remoteAddress ?? "unknown";
-    const now = Date.now();
-    const attempt = attempts.get(ip);
-    if (!attempt || now - attempt.start > 60000) {
-      if (attempts.size >= MAX_LOGIN_ATTEMPT_BUCKETS) {
-        for (const [address, bucket] of attempts) if (now - bucket.start > 60000) attempts.delete(address);
-        if (attempts.size >= MAX_LOGIN_ATTEMPT_BUCKETS) attempts.delete(attempts.keys().next().value!);
-      }
-      attempts.set(ip, { start: now, count: 1 });
-    } else if (++attempt.count > 10)
-      return res
-        .status(429)
-        .json({ error: "Too many attempts. Try again in one minute." });
-    if (req.headers.origin !== origin.origin)
-      return res
-        .status(403)
-        .json({ error: "Browser sign-in requires the configured origin" });
-    const token = z.string().min(32).max(200).parse(req.body?.token);
-    const device = authenticate(token);
-    if (!device)
-      return res.status(401).json({ error: "Device key was not recognized" });
-    for (const [value, session] of cookies)
-      if (session.expires <= now) cookies.delete(value);
-    if (cookies.size > 64)
-      return res.status(429).json({ error: "Too many browser connections" });
-    const value = randomBytes(32).toString("base64url");
-    cookies.set(hashToken(value), { device, expires: now + 12 * 60 * 60 * 1000 });
-    res.cookie("infinite", value, {
-      httpOnly: true,
-      sameSite: "strict",
-      secure: origin.protocol === "https:",
-      maxAge: 12 * 60 * 60 * 1000,
-      path: "/api",
-    });
-    return res.json({ role: device.role });
-  });
   app.use("/api", (req, res, next) => {
-    const auth = authenticateRequest(req);
-    const device = auth?.device;
-    const hasBearer = Boolean(req.headers.authorization?.match(/^Bearer (.{32,200})$/)?.[1]);
-    if (!hasBearer) {
-      if (req.method !== "GET" && req.headers.origin !== origin.origin)
-        return res
-          .status(403)
-          .json({ error: "Origin is required for browser changes" });
-    }
-    if (!auth || !device)
+    const device = authenticateRequest(req);
+    if (!device)
       return res.status(401).json({ error: "Connect with a device key" });
     res.locals.role = device.role;
     res.locals.deviceId = device.id;
-    res.locals.bearer = auth.bearer;
-    res.locals.authCredentialHash = auth.credentialHash;
+    res.locals.authCredentialHash = device.hash;
     const clientId = req.get("X-Infinite-Client");
-    res.locals.actor = controlActor(device, clientId ? id.parse(clientId) : auth.instance);
+    res.locals.actor = controlActor(device, clientId ? id.parse(clientId) : "legacy");
     res.locals.leaseId = id.optional().parse(req.get("X-Infinite-Control"));
     next();
   });
@@ -707,8 +643,6 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
         : void res.status(403).json({
             error: "This device is not allowed to perform that action",
           });
-  const requireOwnerCli: express.RequestHandler = (_req, res, next) =>
-    res.locals.bearer ? next() : void res.status(403).json({ error: "Workspace sync requires a paired owner CLI" });
   const managedBy = (session: Pick<Session, "team">): Session["managedBy"] => {
     const assignment = session.team;
     if (!assignment) return undefined;
@@ -942,19 +876,6 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       throw error;
     }
   });
-  app.post("/api/outcomes/legacy", requireRole(["owner"]), (req, res) => {
-    const now = Date.now();
-    const parsed = legacyBatchSchema(now).safeParse(req.body);
-    if (!parsed.success) return void res.status(400).json({ code: "legacy-invalid", error: "The legacy batch is invalid." });
-    const body = parsed.data;
-    try {
-      return void res.json(importLegacy(evidence, body, { now: new Date(now).toISOString(), retentionDays: config.teams?.outcomes?.retentionDays }));
-    } catch (error) {
-      if (error instanceof LegacyImportRefused) return void res.status(409).json({ code: "legacy-limit", error: "The host holds too many legacy lines." });
-      if (error instanceof EvidenceError && error.code === "unavailable") return void res.status(503).json({ code: "evidence-unavailable", error: "The evidence store is unavailable." });
-      throw error;
-    }
-  });
   const servedSignal = (signal: SignalRow) => ({ ...signal, payload: Object.fromEntries(Object.entries(signal.payload).filter(([name]) => name !== "request")) });
   app.get("/api/outcomes/runs/:runId", (req, res) => {
     const runId = id.parse(req.params.runId);
@@ -1147,7 +1068,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       ...permissionDelegation.statusFor(res.locals.role), rates, rateFlags: permissionRateFlags(journal, now),
       ...agentStatus, headless: await headlessChannel.status().catch(() => null) });
   });
-  registerPermissionAgentRoutes(app, { requireRole, requireOwnerCli, jobs: permissionReplays });
+  registerPermissionAgentRoutes(app, { requireRole, jobs: permissionReplays });
   app.get("/api/permissions/rates", requireRole(["owner", "controller"]), (req, res) => {
     if (!permissionJournal) return res.status(503).json({ error: "The permission journal is unavailable on this host." });
     const query = permissionRatesQuerySchema.parse(req.query);
@@ -1164,7 +1085,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       }),
     });
   });
-  app.post("/api/permissions/delegations", requireRole(["owner"]), requireOwnerCli, async (req, res) => {
+  app.post("/api/permissions/delegations", requireRole(["owner"]), async (req, res) => {
     if (!permissionDelegation) return permissionsUnavailable(res);
     const body = permissionDelegationBodySchema.parse(req.body);
     const actor = { deviceId: String(res.locals.deviceId) };
@@ -1178,21 +1099,20 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     const result = recorded(() => delegation.delegate(body.workspaceId!, request, actor));
     return res.json({ agent: permissionAgentState(), views: [result.view], replacedOptOuts: result.replacedOptOuts });
   });
-  app.post("/api/permissions/revocations", requireRole(["owner"]), requireOwnerCli, async (req, res) => {
+  app.post("/api/permissions/revocations", requireRole(["owner"]), async (req, res) => {
     if (!permissionDelegation) return permissionsUnavailable(res);
     const body = permissionRevocationBodySchema.parse(req.body);
     const view = permissionDelegation.revoke(body.workspaceId, { requestId: body.requestId }, { deviceId: String(res.locals.deviceId) });
     return res.json({ agent: permissionAgentState(), view });
   });
-  registerPermissionControlRoutes(app, { guards: [requireRole(["owner"]), requireOwnerCli], controls: permissionControls });
-  registerPermissionReviewRoutes(app, { journal: permissionJournal, requireRole, requireOwnerCli, workspaces: projectGroups, projects: () => config.projects });
+  registerPermissionControlRoutes(app, { guard: requireRole(["owner"]), controls: permissionControls });
+  registerPermissionReviewRoutes(app, { journal: permissionJournal, requireRole, workspaces: projectGroups, projects: () => config.projects });
   app.post("/api/goals", requireRole(["owner"]), async (req, res) => {
     const { goal: body, criteria, promote } = parseGoalCreateBody(req.body);
     assertNoHandoff(body.projectId);
     return res.json(await startInProject(body.projectId, () => goals.create(body, undefined, criteria, promote)));
   });
   app.post("/api/goals/:id/steer", requireRole(["owner", "controller"]), async (req, res) => res.json(await goals.steer(id.parse(req.params.id), goalSteerSchema.parse(req.body))));
-  app.post("/api/goals/:id/parallelism", requireRole(["owner"]), async (req, res) => res.json(await goals.setParallelism(id.parse(req.params.id), goalParallelismSchema.parse(req.body))));
   app.post("/api/goals/:id/outcome", requireRole(["owner", "controller"]), async (req, res) => res.json(await goals.outcome(id.parse(req.params.id), goalOutcomeSchema.parse(req.body))));
   for (const action of ["pause", "resume", "cancel"] as const)
     app.post(`/api/goals/:id/${action}`, requireRole(["owner"]), async (req, res) => res.json(await goals[action](id.parse(req.params.id), goalActionSchema.parse(req.body))));
@@ -1287,7 +1207,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   app.post("/api/teams/:id/tasks/:taskId/rating", requireRole(["owner"]), (req, res) =>
     res.json(teams.rateTask(id.parse(req.params.id), z.string().regex(/^(?:scout:)?[a-z][a-z0-9-]{0,39}$/).parse(req.params.taskId), teamTaskRatingSchema.parse(req.body))));
   app.post("/api/teams/:id/permissions/revoke", requireRole(["owner"]), async (req, res) => res.json(await teams.revokePermissions(id.parse(req.params.id), teamActionSchema.parse(req.body))));
-  app.get("/api/teams/:id/bundle", requireRole(["owner"]), requireOwnerCli, async (req, res) => {
+  app.get("/api/teams/:id/bundle", requireRole(["owner"]), async (req, res) => {
     let finished = false, child: ReturnType<typeof spawnTeamBundle> | undefined;
     const stop = () => {
       if (!child || finished) return;
@@ -1361,14 +1281,14 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     });
   }
   app.get("/api/machine/resources", async (_req, res) => res.json(await desktopResources.sample()));
-  app.post("/api/projects/resolve", requireRole(["owner"]), requireOwnerCli, (req, res) => {
+  app.post("/api/projects/resolve", requireRole(["owner"]), (req, res) => {
     if (!mirroredProjects) return void res.status(403).json({ error: "Folder mirroring requires a single-tenant host" });
     const { path } = z.object({ path: z.string().max(4096) }).strict().parse(req.body);
     const project = mirroredProjects.resolve(path);
     enrollment.restore(project.id);
     res.json(project);
   });
-  app.delete("/api/projects/:id/mirror", requireRole(["owner"]), requireOwnerCli, async (req, res) => {
+  app.delete("/api/projects/:id/mirror", requireRole(["owner"]), async (req, res) => {
     if (!mirroredProjects || runtimeSecurity(config.deployment).tenancy !== "single-tenant")
       return void res.status(403).json({ error: "Folder mirroring requires a single-tenant host" });
     const projectId = projectSchema.parse(req.params.id);
@@ -1387,10 +1307,10 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       res.json(mirroredProjects.forget(projectId));
     } finally { projectConfigChanges.delete(projectId); }
   });
-  app.get("/api/projects/:id/team", requireRole(["owner"]), requireOwnerCli, (req, res) => {
+  app.get("/api/projects/:id/team", requireRole(["owner"]), (req, res) => {
     res.json(enrollment.get(projectSchema.parse(req.params.id)));
   });
-  app.put("/api/projects/:id/team", requireRole(["owner"]), requireOwnerCli, async (req, res) => {
+  app.put("/api/projects/:id/team", requireRole(["owner"]), async (req, res) => {
     const projectId = projectSchema.parse(req.params.id);
     const body = repoEnrollmentRequestSchema.parse(req.body);
     if (runtimeSecurity(config.deployment).tenancy !== "single-tenant")
@@ -1406,7 +1326,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       res.json({ ...view, permissionAgent: coverage });
     } finally { projectConfigChanges.delete(projectId); }
   });
-  app.put("/api/projects/:id/autonomy", requireRole(["owner"]), requireOwnerCli, async (req, res) => {
+  app.put("/api/projects/:id/autonomy", requireRole(["owner"]), async (req, res) => {
     const projectId = projectSchema.parse(req.params.id);
     const body = autonomyChangeSchema.parse(req.body);
     if (runtimeSecurity(config.deployment).tenancy !== "single-tenant")
@@ -1467,14 +1387,6 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     pushStore.remove(body.token);
     res.json({ ok: true });
   });
-  app.post("/api/logout", (req, res) => {
-    if (config.browserSessions !== false) {
-      const value = browserSessionCookie(req);
-      if (value) cookies.delete(hashToken(value));
-      res.clearCookie("infinite", { path: "/api" });
-    }
-    res.json({ ok: true });
-  });
   app.get("/api/sessions", (req, res) => sendSessionList(req, res, () => listSessions()));
   app.get("/api/events", (req, res) => {
     const topicValues = z.array(z.union([z.literal("sessions"), z.literal("teams"), z.string().regex(/^session\/[0-9a-f-]{36}$/i)])).min(1).max(16)
@@ -1484,7 +1396,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     const after = z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0).parse(req.query.after);
     const credentialHash = res.locals.authCredentialHash as string;
     const initial = authenticateRequest(req);
-    if (!initial || initial.credentialHash !== credentialHash) return void res.status(401).json({ error: "Connect with a device key" });
+    if (!initial || initial.hash !== credentialHash) return void res.status(401).json({ error: "Connect with a device key" });
     const streamCounts = eventStreamCounts;
     const active = streamCounts.get(credentialHash) ?? 0;
     if (active >= MAX_EVENTS_STREAMS) return void res.status(429).json({ code: "busy", error: "Too many live event streams for this device" });
@@ -1503,7 +1415,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     };
     const stillAuthenticated = () => {
       const current = authenticateRequest(req);
-      return Boolean(current && current.credentialHash === credentialHash && current.device.id === initial.device.id && current.device.role === initial.device.role);
+      return Boolean(current && current.hash === credentialHash && current.id === initial.id && current.role === initial.role);
     };
     const terminate = (reason: "auth-revoked" | "buffer-limit") => {
       close();
@@ -1539,7 +1451,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     if (!parsed.success) return void res.status(400).json({ code: "invalid-create", error: "Invalid session details", details: parsed.error.issues.map(issue => ({ path: issue.path.join("."), message: issue.message })) });
     const request = parsed.data;
     assertNoHandoff(request.projectId);
-    if (request.workspace && (!res.locals.bearer || runtimeSecurity(config.deployment).tenancy !== "single-tenant"))
+    if (request.workspace && runtimeSecurity(config.deployment).tenancy !== "single-tenant")
       return void res.status(403).json({ error: "Laptop execution requires an owner device key and a single-tenant host" });
     if (request.backend === "cmux") {
       if (!cmux) return void res.status(409).json({ error: "cmux is not enabled on this machine" });
@@ -1699,13 +1611,12 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     res.json(withoutCodeMode(await startInProject(projectId, () => manager.resume(sessionId, requestId, "owner"))));
   });
   app.get("/api/sessions/:id/native", refuseMissionManaged, requireRole(["owner"]), async (req, res) => {
-    if (!res.locals.bearer) return res.status(403).json({ error: "Pair an owner CLI to use the native frontend" });
     const sessionId = id.parse(req.params.id);
     if (!manager.meta(sessionId).session.runtime?.nativeUi) return res.status(409).json({ error: "This session uses its original terminal transport" });
     res.json(await workerCall(manager.socketTarget, sessionId, { op: "native-info" }));
   });
   app.post("/api/sessions/:id/workspace-export", requireRole(["owner"]), async (req, res) => {
-    if (!res.locals.bearer || req.headers.origin) return void res.status(403).json({ error: "Workspace recovery requires a paired owner CLI" });
+    if (req.headers.origin) return void res.status(403).json({ error: "Workspace recovery requires a paired owner CLI" });
     const sessionId = id.parse(req.params.id);
     if (!manager.meta(sessionId).session.workspace) return void res.status(409).json({ error: "This session has no hybrid workspace" });
     const request = z.object({ method: z.enum(["sync/export", "sync/blob"]), hash: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict().parse(req.body);
@@ -1714,7 +1625,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     res.json(await workerCall(manager.socketTarget, sessionId, request.method === "sync/blob" ? { op: "workspace-export", method: "sync/blob", hash: request.hash! } : { op: "workspace-export", method: "sync/export" }, 300000));
   });
   app.all(/^\/api\/sessions\/([a-f\d-]{36})\/opencode(\/.*)?$/, refuseMissionManaged, requireRole(["owner"]), async (req, res) => {
-    if (!res.locals.bearer || req.headers.origin || !res.locals.leaseId) return void res.status(403).json({ error: "Native access requires an owner CLI and current control" });
+    if (req.headers.origin || !res.locals.leaseId) return void res.status(403).json({ error: "Native access requires an owner CLI and current control" });
     const sessionId = id.parse(req.params[0]);
     if (manager.meta(sessionId).session.runtime?.nativeUi !== "opencode") return void res.status(409).json({ error: "This session does not use an OpenCode server" });
     const backend = await workerCall<{ url: string; token: string }>(manager.socketTarget, sessionId, { op: "native-connect", actor: res.locals.actor, leaseId: res.locals.leaseId });
@@ -1771,7 +1682,6 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     res.status(normalized.ok ? 200 : 409).json(normalized.ok ? { control: await manager.controlSession(sessionId, normalized.request) } : { code: normalized.code, error: "Control changed or expired. This input was not sent. Refresh and take control again." });
   });
   app.post("/api/sessions/:id/raw", refuseManagedOutsideProviderPrompt, requireRole(["owner"]), async (req, res) => {
-    if (!res.locals.bearer) return res.status(403).json({ error: "Pair an owner CLI to use native input" });
     const sessionId = id.parse(req.params.id);
     manager.meta(sessionId);
     const body = z.object({ requestId: id, text: z.string().min(1).max(8192) }).strict().parse(req.body);
@@ -1964,28 +1874,28 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   };
   const syncWriter = (req: express.Request, res: express.Response) => ({ deviceId: String(res.locals.deviceId), publisherId: parseSyncPublisherId(req.get("X-Infinite-Sync-Publisher")) });
   const syncLease = (req: express.Request, res: express.Response) => ({ writer: syncWriter(req, res), generation: parseSyncGeneration(req.get("X-Infinite-Sync-Generation")) });
-  app.post("/api/projects/:id/sync/begin", requireRole(["owner"]), requireOwnerCli, async (req, res) => {
+  app.post("/api/projects/:id/sync/begin", requireRole(["owner"]), async (req, res) => {
     const projectId = projectSchema.parse(req.params.id);
     if (refuseGithubSync(projectId, res)) return;
     res.json(await projectSync.begin(projectId, syncWriter(req, res), z.object({ expectEmpty: z.boolean().optional() }).strict().parse(req.body ?? {})));
   });
-  app.post("/api/projects/:id/sync/has", requireRole(["owner"]), requireOwnerCli, async (req, res) => {
+  app.post("/api/projects/:id/sync/has", requireRole(["owner"]), async (req, res) => {
     const { writer, generation } = syncLease(req, res);
     const body = z.object({ hashes: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(512) }).strict().parse(req.body);
     res.json({ missing: await projectSync.missing(projectSchema.parse(req.params.id), body.hashes, writer, generation) });
   });
-  app.put("/api/projects/:id/sync/blob/:hash", requireRole(["owner"]), requireOwnerCli, express.raw({ type: "application/octet-stream", limit: WORKSPACE_LIMITS.chunkBytes }), async (req, res) => {
+  app.put("/api/projects/:id/sync/blob/:hash", requireRole(["owner"]), express.raw({ type: "application/octet-stream", limit: WORKSPACE_LIMITS.chunkBytes }), async (req, res) => {
     const { writer, generation } = syncLease(req, res);
     if (!Buffer.isBuffer(req.body) || !req.body.length) return void res.status(400).json({ error: "Send the chunk as application/octet-stream" });
     await projectSync.putBlob(projectSchema.parse(req.params.id), String(req.params.hash), req.body, writer, generation);
     res.json({ stored: true });
   });
-  app.put("/api/projects/:id/sync/blobs", requireRole(["owner"]), requireOwnerCli, express.raw({ type: "application/octet-stream", limit: WORKSPACE_LIMITS.batchBytes }), async (req, res) => {
+  app.put("/api/projects/:id/sync/blobs", requireRole(["owner"]), express.raw({ type: "application/octet-stream", limit: WORKSPACE_LIMITS.batchBytes }), async (req, res) => {
     const { writer, generation } = syncLease(req, res);
     if (!Buffer.isBuffer(req.body) || !req.body.length) return void res.status(400).json({ error: "Send the chunk batch as application/octet-stream" });
     res.json({ stored: await projectSync.putBlobs(projectSchema.parse(req.params.id), req.body, writer, generation) });
   });
-  app.post("/api/projects/:id/sync/commit", requireRole(["owner"]), requireOwnerCli, express.json({ limit: WORKSPACE_LIMITS.manifestBytes + 64 * 1024 }), async (req, res) => {
+  app.post("/api/projects/:id/sync/commit", requireRole(["owner"]), express.json({ limit: WORKSPACE_LIMITS.manifestBytes + 64 * 1024 }), async (req, res) => {
     const projectId = projectSchema.parse(req.params.id);
     if (refuseGithubSync(projectId, res)) return;
     const { writer, generation } = syncLease(req, res);
@@ -1999,10 +1909,10 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     const body = z.object({ force: z.boolean().optional() }).strict().parse(req.body ?? {});
     res.json(await projectSync.apply(projectId, { force: body.force, running: () => projectRunning(projectId) }));
   });
-  app.post("/api/projects/:id/sync/export", requireRole(["owner"]), requireOwnerCli, async (req, res) => {
+  app.post("/api/projects/:id/sync/export", requireRole(["owner"]), async (req, res) => {
     res.json({ manifest: await projectSync.exportTree(projectSchema.parse(req.params.id)) });
   });
-  app.get("/api/projects/:id/sync/blob/:hash", requireRole(["owner"]), requireOwnerCli, async (req, res) => {
+  app.get("/api/projects/:id/sync/blob/:hash", requireRole(["owner"]), async (req, res) => {
     res.json({ base64: await projectSync.readBlob(projectSchema.parse(req.params.id), String(req.params.hash)) });
   });
   app.get("/api/projects/:id/context-links", (req, res) => {
@@ -2036,13 +1946,9 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   app.use("/api", (_req, res) =>
     res.status(404).json({ code: "route-not-found", error: "Endpoint not found" }),
   );
-  app.use((_req, res) => config.browserSessions === false
-    ? res.status(503).type("html").send(
-      "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Browser sign-in disabled</title><main><h1>Browser sign-in is disabled</h1><p>Do not enter a device key here. Connect with a paired CLI or native app.</p></main></html>",
-    )
-    : res.status(404).type("html").send(
-      "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>No browser client</title><main><h1>This host has no browser client</h1><p>Do not enter a device key here. Connect with a paired CLI, the phone app, or the Mac app.</p></main></html>",
-    ));
+  app.use((_req, res) => res.status(503).type("html").send(
+    "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Browser sign-in disabled</title><main><h1>Browser sign-in is disabled</h1><p>Do not enter a device key here. Connect with a paired CLI or native app.</p></main></html>",
+  ));
   app.use((error: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
       if (error instanceof TeamError) return res.status(error.status).json({ code: error.code, error: error.message });
       if (error instanceof CatalogError) return res.status(error.statusCode).json({ code: "understanding-catalog", error: error.message });

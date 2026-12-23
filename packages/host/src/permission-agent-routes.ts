@@ -65,11 +65,10 @@ export function permissionAgentStatus(core: PermissionAgentCoreService | undefin
 
 export function registerPermissionAgentRoutes(app: express.Express, deps: {
   requireRole: (roles: ("owner" | "controller" | "viewer")[]) => express.RequestHandler;
-  requireOwnerCli: express.RequestHandler;
   jobs: PermissionReplayJobs | undefined;
 }) {
   const unavailable = (res: express.Response) => res.status(503).json({ code: "permission-replay-unavailable", error: "Permission replays are unavailable on this host." });
-  app.post("/api/permissions/replays", deps.requireRole(["owner"]), deps.requireOwnerCli, express.json({ limit: REPLAY_SET_BYTES }), async (req, res) => {
+  app.post("/api/permissions/replays", deps.requireRole(["owner"]), express.json({ limit: REPLAY_SET_BYTES }), async (req, res) => {
     if (!deps.jobs) return unavailable(res);
     const body = replayBodySchema.parse(req.body);
     const started = await deps.jobs.start(body.requestId, "pilot" in body ? "pilot" : body.set);

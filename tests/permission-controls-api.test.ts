@@ -49,14 +49,6 @@ test("owner CLI reopens a reject and unlocks an assignment; nobody else can", { 
       assert.equal((await host.fetchApi(path, "viewer", body)).status, 403);
       assert.ok([401, 403].includes((await host.fetchApi(path, null, body)).status), "an anonymous caller is refused");
     }
-    const login = await fetch(`${host.origin}/api/login`, {
-      method: "POST", headers: { "Content-Type": "application/json", Origin: host.origin }, body: JSON.stringify({ token: host.tokens.owner }),
-    });
-    const cookie = login.headers.get("set-cookie")!.split(";")[0];
-    const browser = await fetch(`${host.origin}/api/permissions/unlocks`, {
-      method: "POST", headers: { "Content-Type": "application/json", Cookie: cookie, Origin: host.origin }, body: JSON.stringify(unlock),
-    });
-    assert.equal(browser.status, 403, "an owner browser session without the CLI bearer cannot unlock");
     assert.equal((await host.fetchApi("/permissions/unlocks", "owner", { requestId: "not-a-uuid", assignment: ASSIGNMENT })).status, 400);
 
     const clientFile = join(host.root, "permissions-client.json");

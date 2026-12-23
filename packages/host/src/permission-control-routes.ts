@@ -9,15 +9,15 @@ const unlockBodySchema = z.object({ requestId: z.uuid(), assignment }).strict();
 
 export function registerPermissionControlRoutes(
   app: express.Express,
-  options: { guards: express.RequestHandler[]; controls: PermissionOwnerControls | undefined },
+  options: { guard: express.RequestHandler; controls: PermissionOwnerControls | undefined },
 ): void {
   const unavailable = (res: express.Response) => res.status(503).json({ error: "The permission journal is unavailable on this host." });
-  app.post("/api/permissions/reopenings", ...options.guards, (req, res) => {
+  app.post("/api/permissions/reopenings", options.guard, (req, res) => {
     if (!options.controls) return unavailable(res);
     const body = reopenBodySchema.parse(req.body);
     return res.json(options.controls.reopen(body.decisionId, { requestId: body.requestId }, { deviceId: String(res.locals.deviceId) }));
   });
-  app.post("/api/permissions/unlocks", ...options.guards, (req, res) => {
+  app.post("/api/permissions/unlocks", options.guard, (req, res) => {
     if (!options.controls) return unavailable(res);
     const body = unlockBodySchema.parse(req.body);
     return res.json(options.controls.unlock(body.assignment, { requestId: body.requestId }, { deviceId: String(res.locals.deviceId) }));

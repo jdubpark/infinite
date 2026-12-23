@@ -23,6 +23,7 @@ import {
   runSignals,
   type RunSummaryRow,
   type SignalRow,
+  writeOutcome,
   writeSummary,
 } from "../packages/host/src/outcome-store.js";
 import {
@@ -42,9 +43,7 @@ import {
   SignalRequestError,
 } from "../packages/host/src/outcome-signals.js";
 import { deliveryFact } from "../packages/host/src/verdict-delivery.js";
-import { importLegacy } from "../packages/host/src/outcome-import.js";
-import { legacyOutcomeId } from "../packages/host/src/outcome-legacy.js";
-import type { LandingMethod, ScanGap } from "../packages/host/src/outcome-rules.js";
+import type { LandingMethod } from "../packages/host/src/outcome-rules.js";
 import { runEventKey } from "../packages/host/src/run-events.js";
 
 const RUN = "run-1";
@@ -884,18 +883,10 @@ test("an unreadable row makes an owner claim unavailable", () => {
 test("a legacy row is never recomputed", () => {
   const h = harness();
   try {
-    importLegacy(h.store, {
-      dryRun: false,
-      lines: [{
-        id: "op-legacy-1",
-        projectId: PROJECT,
-        profile: { provider: "claude", model: "claude-x" },
-        result: "accepted",
-        attempts: 1,
-        recordedAt: "2026-11-01T00:00:00.000Z",
-      }],
-    }, { now: at(59) });
-    const runId = legacyOutcomeId(h.store.read(db => db.index("legacy", "op-legacy-1")));
+    h.flush([created(RUN), prepared(RUN), planned(RUN, "t1", ["src"]), started(RUN, "m1", 2, { taskId: "t1" })]);
+    const production = rowOf(h.store, RUN, "m1")!;
+    const runId = "legacy:op-legacy-1";
+    h.store.write(tx => writeOutcome(tx, { ...production, outcomeId: runId, runId, source: "legacy" }));
     const rowsOf = () => h.store.read(db => db.all("SELECT * FROM outcomes WHERE outcome_id=?", runId));
     const before = rowsOf();
     assert.equal(before.length, 1);

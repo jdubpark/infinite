@@ -10,7 +10,7 @@ The mobile data hooks (`useLive`, `usePoll`) previously tracked `data`, `online`
 ## Decisions
 
 ### 1. Mobile live/poll freshness and focus recovery (`apps/mobile/src/api/`)
-- `Freshness<T>` (`loading` | `online` | `offline`) makes `online && stale` unrepresentable at compile time; `useLive` encodes `SharedStream` phase as `idle` | `opening` | `live` | `restarting`, and `usePoll` encodes poll scheduling as `idle` | `polling`.
+- `Freshness<T>` (`loading` | `online` | `offline`) gives its `online` variant no `stale` field, so loaded online data cannot be marked stale; the `loading` variant still carries both flags; `useLive` encodes `SharedStream` phase as `idle` | `opening` | `live` | `restarting`, and `usePoll` encodes poll scheduling as `idle` | `polling`.
 - Regaining screen focus behaves like returning from background: the view retains its last received data until a read or stream succeeds.
 - `usePoll` keeps `online` across brief switches when the last success is within `intervalMs`, marks the view `stale` after 3,000 ms in the foreground without a successful poll (even if an earlier success was recent), and preserves the last value across `deps` changes.
 - Both hooks keep `// eslint-disable-next-line react-hooks/exhaustive-deps` because callers own `deps` while callbacks (`load`, `select`, `fn`) are read through refs to avoid restarting live streams or timers on every render.
@@ -27,5 +27,5 @@ The mobile data hooks (`useLive`, `usePoll`) previously tracked `data`, `online`
 
 ## Consequences
 
-- `online && stale`, simultaneous stream lifecycle phases, and `live: true` + `terminal` Swarm units are rejected at compile time.
+- A stale `online` variant of `Freshness<T>`, simultaneous stream lifecycle phases, and `live: true` + `terminal` Swarm units are rejected at compile time.
 - Prose comments in `useLive.ts`, `usePoll.ts`, and `apps/web/src/swarm/**` are removed under `scripts/check-comments.mjs`.

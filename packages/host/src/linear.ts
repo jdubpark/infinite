@@ -10,7 +10,7 @@ import type { TeamRun, TeamView } from "./team-types.js";
 import type { LinearBridgeStatus, LinearIssueView, LinearLimitView, LinearTrackingView } from "./linear-types.js";
 import { unsealWith, writeSealed } from "./vault.js";
 import { recommendationLine } from "./question-recommendation.js";
-import { markdownNormalized, normalized } from "./linear-markdown.js";
+import { markdownNormalized } from "./linear-markdown.js";
 
 const endpoint = "https://api.linear.app/graphql";
 const freshnessMs = 30000;
@@ -110,12 +110,8 @@ const terminalStatuses = new Set(["ready-for-review", "merged", "no-change", "no
 const evidenceStatuses = new Set([...terminalStatuses, "needs-input", "paused"]);
 const RETITLE_SENT_LIMIT = 16;
 const MAX_DELIVERED_KEYS = 4096;
-const legacyScopeHash = (issue: Issue, linearProjectId?: string) => hash({ title: issue.title, description: normalized(issue.description), teamId: issue.team.id,
-  ...(linearProjectId !== undefined ? { projectId: issue.project?.id ?? null } : {}), parentId: issue.parent?.id ?? null });
 const scopeHash = (issue: Issue, linearProjectId?: string) => hash({ format: "markdown-v1", title: issue.title, description: markdownNormalized(issue.description), teamId: issue.team.id,
   ...(linearProjectId !== undefined ? { projectId: issue.project?.id ?? null } : {}), parentId: issue.parent?.id ?? null });
-const baselineMatches = (baseline: string, issue: Issue, linearProjectId?: string) =>
-  baseline === scopeHash(issue, linearProjectId) || baseline === legacyScopeHash(issue, linearProjectId);
 
 export function sharedText(value: string) {
   return value.replace(/(?:\/(?:Users|home|tmp|private\/tmp|private\/var|var\/folders)\/|~\/|[A-Za-z]:\\)[^\s<>"'`]+/g, "[local path omitted]");
@@ -398,7 +394,7 @@ export class LinearService {
       const sent = Boolean(stored.retitleSent?.some(value => value.title === issue.title)) && issue.title !== prior?.title;
       if ((stored.retitle || stored.retitleSent?.length || sent) && prior && (issue.project?.id ?? null) !== (prior.project?.id ?? null))
         stored.blocked ??= "The Linear issue requirements or parent changed. Review the updated issue and start a newly approved run.";
-      if (!stored.blocked && sent && stored.baseline && prior && baselineMatches(stored.baseline, prior, stored.linearProjectId)
+      if (!stored.blocked && sent && stored.baseline && prior && stored.baseline === scopeHash(prior, stored.linearProjectId)
         && scopeHash(issue, stored.linearProjectId) === scopeHash({ ...prior, title: issue.title }, stored.linearProjectId)) {
         stored.baseline = scopeHash(issue, stored.linearProjectId);
         stored.retitleFailures = 0; stored.retitleRetryAt = 0;
@@ -408,14 +404,8 @@ export class LinearService {
         stored.retitle = undefined; stored.retitleFailures = 0; stored.retitleRetryAt = 0;
       }
     }
-    if (stored.baseline) {
-      const current = scopeHash(issue, stored.linearProjectId);
-      if (stored.baseline !== current) {
-        if (!stored.blocked && prior && stored.baseline === legacyScopeHash(prior, stored.linearProjectId)
-          && current === scopeHash(prior, stored.linearProjectId)) stored.baseline = current;
-        else stored.blocked ??= "The Linear issue requirements or parent changed. Review the updated issue and start a newly approved run.";
-      }
-    }
+    if (stored.baseline && stored.baseline !== scopeHash(issue, stored.linearProjectId))
+      stored.blocked ??= "The Linear issue requirements or parent changed. Review the updated issue and start a newly approved run.";
     stored.issue = issue; stored.baseline ??= scopeHash(issue, stored.linearProjectId); stored.checkedAt = new Date().toISOString();
     this.clock(stored).verified = generation; this.clock(stored).readRequested = false; this.success(stored);
   }

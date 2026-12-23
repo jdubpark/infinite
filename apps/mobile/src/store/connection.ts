@@ -3,7 +3,6 @@ import * as Crypto from "expo-crypto";
 import { useSyncExternalStore } from "react";
 import { connectionKey, type Connection } from "../api/client";
 
-export const SECRET_KEY = "infinite.connection.v1";
 const PROFILES_KEY = "infinite.machines.v2";
 type SavedConnections = { active: string; profiles: Connection[] };
 const EMPTY: SavedConnections = { active: "", profiles: [] };
@@ -27,14 +26,7 @@ export async function loadConnections(): Promise<SavedConnections> {
   if (snapshot) return snapshot;
   loading ??= (async () => {
     const value = await SecureStore.getItemAsync(PROFILES_KEY);
-    if (value) return JSON.parse(value) as SavedConnections;
-    const legacy = await SecureStore.getItemAsync(SECRET_KEY);
-    if (!legacy) return EMPTY;
-    const connection = { ...(JSON.parse(legacy) as Connection), id: Crypto.randomUUID() };
-    const saved = { active: connection.id, profiles: [connection] };
-    await persist(saved);
-    await SecureStore.deleteItemAsync(SECRET_KEY);
-    return saved;
+    return value ? JSON.parse(value) as SavedConnections : EMPTY;
   })().then(saved => { publish(saved); return saved; }).finally(() => { loading = undefined; });
   return loading;
 }

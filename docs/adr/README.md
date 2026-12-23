@@ -2,7 +2,7 @@
 
 Non-obvious architectural, protocol, security, concurrency, and compatibility decisions migrated out of inline code comments live here. New and cleaned source files carry zero prose comments under `npm run check:comments` (`scripts/check-comments.mjs`).
 
-The web client (`apps/web/`) was removed on 2026-12-22. ADR 0012 and the `apps/web/` sections of ADRs 0005, 0008 and 0022 describe code that now exists only in Git history, at commit `16d9f31a` and earlier. The same holds for the browser journeys of the verification harness in ADR 0011, the stylesheet test in ADR 0018, and the web consumers that ADRs 0001, 0002 and 0020 name. The harness rules in ADR 0011 for isolation, port reservation and process identity still apply to `.agents/skills/verify-infinite`.
+The web client (`apps/web/`) was removed on 2026-12-22. ADR 0012 and the `apps/web/` sections of ADRs 0005, 0008 and 0022 describe code that now exists only in Git history, at commit `16d9f31a` and earlier. The same holds for the browser journeys of the verification harness in ADR 0011, the stylesheet test in ADR 0018, and the web list views that ADR 0020 names. The harness rules in ADR 0011 for isolation, port reservation and process identity still apply to `.agents/skills/verify-infinite`.
 
 | ADR | Title | Scope | Status |
 | --- | --- | --- | --- |

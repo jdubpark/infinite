@@ -5,7 +5,7 @@ export const EVIDENCE_KEY_VERSION = 1;
 export type EvidenceKeyPurpose = "row-encryption" | "blind-index" | "event-key";
 
 const indexClasses = [
-  "project", "task", "area", "goal", "mission", "legacy", "model", "usage-record", "signal", "feature-map",
+  "project", "task", "area", "goal", "mission", "model", "usage-record", "signal", "feature-map",
   "eval-commit", "eval-path", "eval-set", "feed-source", "feed-request", "feed-fingerprint",
 ] as const;
 export type EvidenceIndexClass = typeof indexClasses[number];

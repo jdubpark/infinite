@@ -102,15 +102,6 @@ export class SpriteInputs {
       record(append, pending, "delivered");
       notify?.();
     }
-    function keep(sameScreen: boolean, rule?: FrameRule, unseenHook?: boolean) {
-      if (!retired && sameScreen && (!rule || rule(unseenHook))) return true;
-      if (!retired) {
-        retired = true;
-        record(append, pending, "uncertain", true);
-        notify?.();
-      }
-      return false;
-    }
     return {
       frame(final: boolean, rule?: FrameRule): FrameReceipt {
         issued = true;
@@ -120,8 +111,15 @@ export class SpriteInputs {
             pending.final = final;
             record(append, pending, "uncertain");
           },
-          current: () => keep(true, rule),
-          replay: (lastOut, unseenHook) => keep(screenCursor !== undefined && screenCursor === lastOut, rule, unseenHook),
+          replay(lastOut, unseenHook) {
+            if (!retired && screenCursor !== undefined && screenCursor === lastOut && (!rule || rule(unseenHook))) return true;
+            if (!retired) {
+              retired = true;
+              record(append, pending, "uncertain", true);
+              notify?.();
+            }
+            return false;
+          },
           applied() {
             if (final) { applied = true; confirm(); }
           },

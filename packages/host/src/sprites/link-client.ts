@@ -15,17 +15,12 @@ export type SpriteLinkState =
 export interface FrameReceipt {
   numbered(n: number): void;
   applied(): void;
-  current?(): boolean;
   replay?(lastOut?: number, unseenHook?: boolean): boolean;
 }
 
 interface Queued {
   frame: HostFrame;
   receipt?: FrameReceipt;
-}
-
-function stale({ frame, receipt }: Queued) {
-  return frame.k === "i" && receipt?.current?.() === false;
 }
 
 export interface SpriteLinkOptions {
@@ -75,7 +70,10 @@ export class SpriteLinkClient {
   get connected() { return this.online && !!this.stream && !this.stream.destroyed && !this.stop.signal.aborted; }
   get screenCursor() { return this.tail !== undefined && this.cursor >= this.tail ? this.cursor : undefined; }
   get inputGeneration() { return this.screenCursor !== undefined && this.cursor === this.received ? this.screenVersion : undefined; }
-  get answerGeneration() { return this.connected && this.inputGeneration !== undefined ? this.generation : undefined; }
+  get answerGeneration() {
+    return this.connected && this.inputGeneration !== undefined && this.sent === this.acknowledged + this.queue.size &&
+      !this.stream?.writableNeedDrain ? this.generation : undefined;
+  }
 
   async prepareInput(prompt: () => string | undefined) {
     if (this.screenCursor === undefined || this.cursor === this.received || !this.connected) return this.inputGeneration;
@@ -121,28 +119,11 @@ export class SpriteLinkClient {
   private flush() {
     const stream = this.stream;
     while (this.online && stream && !stream.destroyed && !stream.writableNeedDrain) {
-      const entry = this.queue.get(this.sent + 1);
-      if (!entry) return;
-      if (stale(entry)) {
-        this.withhold(entry);
-        continue;
-      }
-      stream.write(encodeLine(entry.frame));
-      this.sent = entry.frame.n;
+      const frame = this.queue.get(this.sent + 1)?.frame;
+      if (!frame) return;
+      stream.write(encodeLine(frame));
+      this.sent = frame.n;
     }
-  }
-
-  private withhold(first: Queued) {
-    const kept = new Map<number, Queued>();
-    for (const entry of this.queue.values()) {
-      const { frame, receipt } = entry;
-      if (entry === first || (frame.n > this.sent && stale(entry))) continue;
-      const n = this.acknowledged + kept.size + 1;
-      if (n !== frame.n) receipt?.numbered(n);
-      frame.n = n;
-      kept.set(n, entry);
-    }
-    this.queue = kept;
   }
 
   private acknowledge(n: number) {

@@ -513,3 +513,48 @@ test("the client pings a quiet link and reconnects after inbound silence", { tim
   assert.ok(streams[0].destroyed);
   assert.ok(pings.length && pings.every(p => Number.isSafeInteger(p) && p > 0));
 });
+
+test("an answer key is written at once or not at all, while ordinary input still queues behind a held stream", { timeout: 10000 }, async t => {
+  const written: string[] = [];
+  const numbered: number[] = [];
+  let hold = false;
+  let release!: () => void;
+  const stream = new Duplex({
+    read() {},
+    writableHighWaterMark: 1,
+    write(chunk, _encoding, done) {
+      const frame = JSON.parse(chunk.toString());
+      if (frame.hello) stream.push(encodeLine({ hello: { v: 2, lastApplied: 0, lastOut: 0, pending: [] } }));
+      else written.push(Buffer.from(frame.d, "base64").toString());
+      if (hold) release = done;
+      else done();
+    },
+  });
+  const client = new SpriteLinkClient({
+    epoch: 1, outFrom: 0, open: () => stream,
+    onRecord() {},
+    async onHook() { throw new Error("Unexpected hook"); },
+  });
+  t.after(() => client.close());
+  while (client.answerGeneration === undefined) await nextTurn();
+  const generation = client.answerGeneration;
+  const answerKey = () => {
+    if (client.answerGeneration === generation) client.write("\r", { numbered(n) { numbered.push(n); }, applied() {} });
+  };
+
+  hold = true;
+  client.write("typed");
+  client.write("queued");
+  assert.deepEqual(written, ["typed"]);
+  answerKey();
+  assert.deepEqual(numbered, [], "an answer key was queued behind a frame the link had not written");
+  hold = false;
+  release();
+  await nextTurn();
+  await nextTurn();
+  assert.deepEqual(written, ["typed", "queued"]);
+  assert.equal(client.answerGeneration, generation);
+  answerKey();
+  assert.deepEqual(written, ["typed", "queued", "\r"]);
+  assert.deepEqual(numbered, [3]);
+});

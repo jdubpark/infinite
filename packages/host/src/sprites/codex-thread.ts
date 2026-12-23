@@ -58,17 +58,20 @@ interface TurnHost {
   completed(turnId: string, report: TeamReport): Promise<void>;
 }
 
-export async function openReviewThread(child: ChildProcessWithoutNullStreams, accountSha256: string) {
+export async function openReviewThread(child: ChildProcessWithoutNullStreams, accountSha256: string, signal?: AbortSignal) {
   const incoming = messages(child);
   let stopped = false, request = 0;
   const close = () => {
     if (stopped) return;
     stopped = true;
     clearTimeout(deadline);
+    signal?.removeEventListener("abort", close);
     child.stdin.destroy();
+    child.stdout.destroy();
     child.kill("SIGTERM");
   };
   const deadline = replyDeadline(15_000, close);
+  signal?.addEventListener("abort", close, { once: true });
   child.on("error", close);
   child.once("exit", close);
   child.stdin.on("error", close);
@@ -99,6 +102,7 @@ export async function openReviewThread(child: ChildProcessWithoutNullStreams, ac
     if (digest !== accountSha256) throw failed();
   }
   try {
+    signal?.throwIfAborted();
     z.object({ userAgent: z.string().startsWith("infinite_reviewer/0.179.0 "), codexHome: z.literal("/var/lib/infinite-codex-reviewer/login") })
       .parse(await call("initialize", { clientInfo: { name: "infinite_reviewer", version: "1" }, capabilities: { experimentalApi: true } }));
     send({ method: "initialized" });

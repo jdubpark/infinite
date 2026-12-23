@@ -177,9 +177,19 @@ export async function attachSprite(config: Bootstrap, host: RecordingHost) {
         config.profile.command !== "/usr/local/bin/node" || config.profile.args[0] !== viewerScript)
       throw new Error("Invalid isolated Codex session");
     const pins = viewerArgs.parse(config.profile.args.slice(1));
-    const thread = await startCodexReviewer(sprite.codexReviewer);
-    host.state().nativeSession = { id: thread.id, source: "protocol" };
-    review = new CodexReviewLink(thread, session.team, pins, config.prompt, host);
+    const reviewer = sprite.codexReviewer;
+    review = new CodexReviewLink(async (signal, progress) => {
+      try {
+        const thread = await startCodexReviewer(reviewer, signal, progress);
+        signal.throwIfAborted();
+        host.state().nativeSession = { id: thread.id, source: "protocol" };
+        host.persist();
+        return thread;
+      } catch (error) {
+        if (!signal.aborted) host.append("lifecycle", { error: "Isolated Codex startup failed" });
+        throw error;
+      }
+    }, session.team, pins, config.prompt, host);
   }
   const pty = new SpritePty(sprite, {
     review,

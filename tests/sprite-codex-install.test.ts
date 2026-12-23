@@ -29,17 +29,19 @@ read -r _line
 `, { mode: 0o700 });
   writeFileSync(wrapper, original.replace("/var/lib/infinite-codex-reviewer", root)
     .replace("= infinite-codex-reviewer ]", '= "' + userInfo().username + '" ]')
-    .replace("/opt/infinite-codex-reviewer/bin/codex", fake).replace("flock -w 3", "flock -n"), { mode: 0o700 });
+    .replace("/opt/infinite-codex-reviewer/bin/codex", fake), { mode: 0o700 });
   const child = spawn(wrapper, [], { env: { SENTINEL: "outer" } });
   t.after(() => { child.kill(); });
   const exit = once(child, "close");
   const first = await Promise.race([once(child.stdout, "data").then(([data]) => data.toString().trim()), exit]);
-  assert.equal(first, "ready");
+  assert.equal(first, "L");
+  child.stdin.write("start\n");
+  assert.equal((await once(child.stdout, "data"))[0].toString().trim(), "ready");
   assert.equal(spawnSync(wrapper, [], { timeout: 5000 }).status, 75);
   child.stdin.end("done\n");
   assert.equal((await exit)[0], 0);
-  assert.equal(spawnSync(wrapper, [], { input: "done\n", timeout: 5000 }).status, 0);
+  assert.equal(spawnSync(wrapper, [], { input: "start\ndone\n", timeout: 5000 }).status, 0);
   assert.deepEqual(readdirSync(root).sort(), ["agent", "login", "wrapper"]);
   writeFileSync(join(login, "config.toml"), "");
-  assert.equal(spawnSync(wrapper, [], { input: "done\n", timeout: 5000 }).status, 1);
+  assert.equal(spawnSync(wrapper, [], { input: "start\ndone\n", timeout: 5000 }).status, 1);
 });

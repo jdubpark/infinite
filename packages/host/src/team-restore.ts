@@ -170,7 +170,7 @@ const storedFields = {
   deliveryAttempt: true, continuationHead: true, checkHead: true, checkObservations: true, source: true,
   handoffPolicy: true, goalExtensions: true, ratings: true, ledgerReplaces: true, objectiveRecord: true,
   objectiveNotice: true, intentCheck: true, register: true, verdict: true, reviewIntake: true, memberPromptSections: true,
-  readFindings: true, readSpecs: true, relayProfileDigest: true, relayIsolationDigest: true, damagedReads: true,
+  readFindings: true, readSpecs: true, relayProfileDigest: true, relayIsolationDigest: true, relayAuthorityDigest: true, damagedReads: true,
 } satisfies Record<Exclude<keyof Stored, "run">, true>;
 
 function parseStoredTeam(expectedId: string): (raw: unknown) => Stored {

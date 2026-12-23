@@ -268,6 +268,7 @@ export function teamContext(run: TeamRun, feedback?: string, configuredProject?:
   if (run.relayApplied) {
     advisoryMemory = undefined;
     permissionRecoveryHistory = [];
+    if (configuredProject) configuredProject = { checks: configuredProject.checks, ...(configuredProject.setup && { setup: configuredProject.setup }) };
   }
   const continuations = (run as TeamRun & { continuations?: TeamContinuationSnapshot[] }).continuations ?? [];
   const snapshot: TeamContextSnapshot = {

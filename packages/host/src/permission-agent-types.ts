@@ -130,6 +130,8 @@ export interface PermissionDecideOptions {
 
 export interface PermissionPipeline {
   serves(projectId: string): PermissionServed;
+  relayHistoryClean?(previous: readonly string[]): boolean;
+  relayAuthority?(projectId: string, previous: readonly string[]): string | undefined;
   classOf(request: PermissionRequest): PermissionClassMatch | undefined;
   decide(request: PermissionRequest, options?: PermissionDecideOptions): Promise<PermissionOutcome>;
   applicable(decisionId: string, request?: PermissionRequest): boolean;

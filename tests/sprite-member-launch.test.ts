@@ -586,16 +586,21 @@ async function forkTogether({ f, state, stored, launcher }: LaunchFixture, membe
     await gated(name);
   };
   let settled = false;
-  const together = launcher.launchTogether(stored, members).finally(() => { settled = true; });
+  const markSettled = () => { settled = true; };
+  const together = launcher.launchTogether(stored, members);
+  void together.then(markSettled, markSettled);
   try {
-    await waitFor(async () => forks.targets.length, count => count === members.length || settled);
+    await waitFor(async () => forks.targets.length, count => count === members.length || settled ||
+      members.some(member => member.sprite?.name && f.host.ledger.get(member.sprite.name)?.state === "retiring"));
     assert.equal(settled, false);
     assert.equal(forks.targets.length, members.length);
     assert.ok(members.every(member => member.status === "queued"));
     assert.equal(new Set(forks.targets).size, members.length);
     saved.forEach((names, index) => assert.ok(names.includes(forks.targets[index]), "the reservation is saved before its fork"));
-  } finally { forks.open(); }
-  await together;
+  } finally {
+    forks.open();
+    await together;
+  }
   assert.deepEqual(members.map(member => member.status), members.map(() => "running"));
   assert.ok(members.every(member => member.sprite?.name));
   assert.equal(new Set(members.map(member => member.sprite?.name)).size, members.length);
@@ -661,6 +666,14 @@ test("two planned Sprite implementer tasks are prepared in one operation and bot
   await state.operation;
   assertPreparedTogether(fixture);
   await forkTogether(fixture, [...members]);
+});
+
+test("a rejected Sprite fork reports its error after the sibling starts", async t => {
+  const fixture = await launcherFixture(t, undefined, { members: 2, parallelism: 2, maxSessions: 2 });
+  fixture.f.state.forkErrors.push(422);
+  await assert.rejects(forkTogether(fixture, fixture.members), /Sprites API fork returned HTTP 422/);
+  assert.deepEqual(fixture.members.map(member => member.status).sort(), ["queued", "running"]);
+  assert.equal(forkCalls(fixture.f.calls), 2);
 });
 
 test("a Codex limit with a Claude fallback prepares both planned tasks as Sprite members in one operation", async t => {

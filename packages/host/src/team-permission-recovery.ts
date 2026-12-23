@@ -6,7 +6,7 @@ import type { Prompt } from "@infinite/attention";
 import { TeamError } from "./team-workspace.js";
 import { isCollapsedPermissionPrompt, permissionEvidenceHash } from "./team-permissions.js";
 import { activeMember, automaticRecoveryLimit, boundedRecoveryText, coordinatorPermissionPrompt, deliveredAtRevision, digest, livePermissionRecoveryStatuses, permissionPromptKey, timestamp } from "./team-kernel.js";
-import { coordinatorRetiredReason, TeamPermissionAgent } from "./team-permission-agent.js";
+import { TeamPermissionAgent } from "./team-permission-agent.js";
 import { isSearchChallenger } from "./team-search-visibility.js";
 import type { Stored } from "./teams.js";
 
@@ -32,7 +32,7 @@ export class TeamPermissionRecovery extends TeamPermissionAgent {
   }
   advanceExpandedPermissionPrompt(stored: Stored, request: TeamPermissionRecoveryRequest, target: TeamMember, prompt: Prompt) {
     const expansion = request.expansion;
-    if (!expansion || !["expanded", "uncertain"].includes(expansion.status) || !expansion.receipt || expansion.observedPromptId !== undefined ||
+    if (stored.run.relayApplied || !expansion || !["expanded", "uncertain"].includes(expansion.status) || !expansion.receipt || expansion.observedPromptId !== undefined ||
         !livePermissionRecoveryStatuses.has(request.status) || request.targetMemberId !== target.memberId || request.targetSessionId !== target.sessionId ||
         request.revision !== stored.run.revision || prompt.source !== "screen" || prompt.pinned !== true || !coordinatorPermissionPrompt(prompt) || !prompt.hash ||
         prompt.id === request.promptId && prompt.hash === request.promptHash && permissionEvidenceHash(prompt) === request.evidenceHash)
@@ -123,7 +123,8 @@ export class TeamPermissionRecovery extends TeamPermissionAgent {
     const run = stored.run;
     if (!run.permissions || run.permissionsRevokedAt || stored.halt || ["paused", "cancelled", "blocked"].includes(run.status))
       return "The run is paused, stopped, blocked, or its permission policy was revoked.";
-    if (this.agentEligible(stored)) return coordinatorRetiredReason;
+    const exclusion = this.coordinatorExclusion(stored);
+    if (exclusion) return exclusion;
     if (isSearchChallenger(run, target.memberId) || request.revision !== run.revision || request.targetMemberId !== target.memberId || request.targetSessionId !== target.sessionId ||
         target.revision !== run.revision || target.role === "permission-coordinator" || !activeMember(target))
       return "The target member assignment is no longer current.";
@@ -159,7 +160,7 @@ export class TeamPermissionRecovery extends TeamPermissionAgent {
   }
   queuePermissionRecoveryPm(stored: Stored, request: TeamPermissionRecoveryRequest, cause: string, decisionId?: string) {
     const { run } = stored;
-    const canRecover = run.permissions && !run.permissionsRevokedAt && !stored.halt && !run.stopReason && !stored.deliveryAttempt && !run.deliveryReceipt && !deliveredAtRevision(run) &&
+    const canRecover = !run.relayApplied && run.permissions && !run.permissionsRevokedAt && !stored.halt && !run.stopReason && !stored.deliveryAttempt && !run.deliveryReceipt && !deliveredAtRevision(run) &&
       !(run.permissions && (run.permissionDecisions ?? []).some(item => item.status === "uncertain" || item.status === "answering")) &&
       (!run.linearTracking || run.linear?.status === "synced") && !["paused", "cancelled", "blocked"].includes(run.status);
     const attempts = run.recovery?.attempts ?? 0;

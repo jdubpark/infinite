@@ -79,6 +79,7 @@ test("A Codex relay only starts the read-only viewer for an approved reviewer or
     codexReviewer: { binarySha256: "a".repeat(64), accountSha256: "b".repeat(64), wrapper: "standalone" },
   });
   assert.equal(settings.codexReviewer?.wrapper, "standalone");
+  assert.deepEqual(spritesConfigSchema.parse({ ...settings, codexReviewer: { ...settings.codexReviewer } }), settings);
   for (const wrapper of ["/bin/sh", "other"])
     assert.throws(() => spritesConfigSchema.parse({ ...settings, codexReviewer: { ...settings.codexReviewer, wrapper } }));
   const relay = { ...stored.run, ...run, permissions, relayApplied: true, baseCommit: "1".repeat(40) } as const;

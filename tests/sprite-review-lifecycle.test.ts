@@ -6,6 +6,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { initialAttention } from "@infinite/attention";
+import { CodexReviewer } from "../packages/host/src/sprites/codex-runtime.js";
 import { runnerDirectory } from "../packages/host/src/sprites/launch-guest.js";
 import { SPRITE_WORK, spriteStartedSchema } from "../packages/host/src/sprites/launch-spec.js";
 import { spritePlan } from "../packages/host/src/sprites/member-spec.js";
@@ -32,7 +33,7 @@ async function review(t: TestContext, role: "reviewer" | "intent-checker") {
     agents: { codex: { command: "/usr/bin/sudo", args: ["-n", "-H", "-u", "agent", "--", "/fixture/bin/codex"] } },
     projects: [{ id: run.projectId, name: run.title, path: project }], teams: { workspaceDir },
     sprites: { ...f.config, apiUrl: f.apiUrl, members: { projects: [run.projectId], roles: [role] },
-      codexReviewer: { binarySha256: "a".repeat(64), accountSha256: "b".repeat(64) } },
+      codexReviewer: { binarySha256: "a".repeat(64), accountSha256: "b".repeat(64), wrapper: "standalone" } },
   };
   const { manager, sprites } = recoveryManager(config, f.key, token);
   const owner = { kind: "team-member", runId: team.runId, memberId: team.memberId } as const;
@@ -60,6 +61,22 @@ async function review(t: TestContext, role: "reviewer" | "intent-checker") {
   };
   return { f, id, owner, name, manager, sprites, config, team, run, member, plan, sprite, save, saved, recover };
 }
+
+for (const role of ["reviewer", "intent-checker"] as const)
+  test(`the ${role} worker receives the standalone wrapper only after the host verifies it`, async t => {
+    const { sprites, team, sprite, config } = await review(t, role);
+    const placement = { ...sprite, dir: runnerDirectory(team.memberId) };
+    const codex = new CodexReviewer(config.sprites!.codexReviewer!);
+    Object.assign(sprites, { codex });
+    t.after(() => codex.close());
+    assert.equal((await sprites.workerBootstrap(placement, team)).codexReviewer, undefined);
+    t.mock.method(codex, "ready", () => true);
+    const bootstrap = await sprites.workerBootstrap(placement, team);
+    const received = JSON.parse(JSON.stringify(bootstrap));
+    assert.equal(received.codexReviewer.wrapper, "standalone");
+    assert.deepEqual(received.codexReviewer, config.sprites!.codexReviewer);
+    assert.equal((await sprites.workerBootstrap(placement, { ...team, role: "implementer" })).codexReviewer, undefined);
+  });
 
 test("a Codex readiness failure after guest launch stops the viewer and releases its slot", { timeout: 40_000 }, async t => {
   const { f, id, owner, name, manager, team, run, member, plan, sprite, saved, recover } = await review(t, "reviewer");

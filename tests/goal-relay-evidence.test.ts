@@ -49,6 +49,8 @@ test("only an exact replay of both advisory intent checks proves the same object
       const result = original.run.goal!.id === owner.goal.id ? relayEvidence({ ...input, lookup })
         : calibrationPreview({ ...source, lookup }, profile.evaluator);
       assert.equal(result.reason, "objective-changed", String(change));
+      if (original.run.goal!.id === calibrationOwner.goal.id)
+        assert.equal(relayEvidence({ ...input, lookup }).reason, "uncalibrated", String(change));
     }
   }
   const set = (record: typeof owner.objectiveRecord, status: "refuted" | "verified") =>
@@ -87,6 +89,138 @@ test("the owner can inspect calibration evidence without creating or approving a
   assert.deepEqual(calibrationPreview({ ...source, lookup: id => id === second.run.id ? changed : source.lookup(id) },
     profile.evaluator), { reason: "measurement-changed" });
   assert.deepEqual([calibrationOwner, first, second], snapshot);
+});
+
+test("a frozen profile cannot combine unrelated calibration cycles or replay a changed goal", { timeout: 120_000 }, async t => {
+  const { calibrationOwner, input, owner, first, second } = await relayFixture(t);
+  assert.equal(relayEvidence(input).reason, "eligible");
+  for (const change of [
+    (row: Stored) => row.run.goal!.id = randomUUID(),
+    (row: Stored) => row.run.goal!.parentRunId = randomUUID(),
+    (row: Stored) => row.run.goal!.allowedPaths = ["other"],
+    (row: Stored) => row.deliveryReviewApproval!.round++,
+    (row: Stored) => row.register!.pass!.receipts![0]!.digest = digest("unrelated"),
+    (row: Stored) => row.run.checkReceipts![0]!.id = first.run.checkReceipts![0]!.id,
+    (row: Stored) => row.run.permissionsRevokedAt = now(),
+  ]) {
+    const changed = structuredClone(second);
+    change(changed);
+    const lookup = (id: string) => id === changed.run.id ? changed : input.lookup(id);
+    assert.equal(relayEvidence({ ...input, lookup }).reason, "uncalibrated", String(change));
+  }
+  assert.equal(relayEvidence({ ...input, calibrationOwner: () => owner }).reason, "uncalibrated");
+  assert.equal(relayEvidence({ ...input, calibrationOwner: () => undefined }).reason, "uncalibrated");
+  assert.equal(relayEvidence({ ...input, calibrationOwner: () => ({
+    ...calibrationOwner, goal: { ...calibrationOwner.goal, status: "cancelled" },
+  }) }).reason, "uncalibrated");
+  calibrationOwner.goal.revision++;
+  assert.equal(relayEvidence(input).reason, "uncalibrated");
+});
+
+test("only two independent reviewed checks on the exact settled merge can calibrate delivery", { timeout: 120_000 }, async t => {
+  const fixture = await relayFixture(t, { delivery: true, mixed: true });
+  const { calibrationOwner, input, profile, anchor, first, second } = fixture;
+  assert.ok(anchor?.run.deliveryReceipt);
+  const baseline = anchor.run.deliveryReceipt.mergeCommit;
+  assert.notEqual(anchor.run.headCommit, baseline);
+  const source = { ...input, goal: calibrationOwner.goal, objective: calibrationOwner.objectiveRecord };
+  const pair = [first, second];
+  for (const row of pair) {
+    assert.equal(row.run.members.find(member => member.role === "implementer")!.provider, "codex");
+    assert.equal(row.run.headCommit, baseline);
+    assert.deepEqual(row.deliveryReviewLineage?.families, []);
+    assert.equal(row.run.reason, "reviewer-family-required");
+    assert.equal(row.run.deliveryReceipt, undefined);
+  }
+  const result = calibrationPreview(source, profile.evaluator);
+  assert.equal(result.reason, "observed");
+  assert.equal(result.baseline, baseline);
+  assert.deepEqual(result.teamIds, profile.calibration.teamIds);
+  assert.deepEqual(result.measurements?.map(item => item.checkId), pair.map(item => item.run.checkReceipts![0]!.id));
+  const { older, current, isolation } = fixture;
+  const evidence = relayEvidence(input);
+  assert.equal(evidence.reason, "isolation");
+  assert.deepEqual(evidence.receiptIds, [older, current].map(item => item.register!.pass!.receipts![0]!.handle));
+  assert.equal(relayEvidence({ ...input, baseCommit: current.run.headCommit }).reason, "parent-changed");
+  assert.equal(relayEvidence({ ...input, capabilities: { ...input.capabilities, isolatedProvider: true } }).reason, "isolation");
+  const capabilities = goalRelayIsolation(isolation);
+  assert.equal(capabilities.completeHistory, true);
+  assert.equal(capabilities.independentReview, true);
+  assert.equal(capabilities.isolatedProvider, false);
+  assert.equal(capabilities.authorityIntact, true);
+  const mutations: [Stored, (row: Stored) => void][] = [
+    [older, row => row.run.deliveryReceipt!.headCommit = baseline],
+    [older, row => row.run.deliveryReceipt!.mergeCommit = baseline],
+    [older, row => row.run.deliveryReceipt!.pullRequestUrl = "https://github.com/example/different/pull/1"],
+    [current, row => row.run.deliveryReceipt!.revision++],
+    [current, row => row.run.delivery!.baseBranch = "moved"],
+    [current, row => delete row.source!.startCommit],
+    [current, row => row.source!.head = baseline],
+    [current, row => row.source!.path = "other-workspace"],
+    [current, row => row.run.members.find(member => member.role === "delivery")!.baseCommit = baseline],
+    [current, row => delete row.deliveryReviewApproval],
+    [current, row => row.deliveryReviewLineage!.unknown = true],
+  ];
+  for (const [original, change] of mutations) {
+    const copy = structuredClone(original);
+    change(copy);
+    const lookup = (id: string) => id === copy.run.id ? copy : input.lookup(id);
+    const result = relayEvidence({ ...input, lookup });
+    assert.notEqual(result.reason, "eligible", String(change));
+    assert.equal(result.receiptIds, undefined, String(change));
+    const history = isolation.history.map(row => lookup(row.run.id)!);
+    assert.equal(goalRelayIsolation({ ...isolation, history }).completeHistory, false, String(change));
+  }
+  const previous = { ...source, goal: { ...source.goal, cycles: source.goal.cycles.slice(0, 2) } };
+  assert.equal(calibrationPreview(previous, profile.evaluator).reason, "baseline-changed");
+  const permissionHistory = (records: readonly Stored[]) => !records.includes(anchor);
+  assert.equal(calibrationPreview({ ...source, permissionHistory }, profile.evaluator).reason, "authority");
+  assert.equal(relayEvidence({ ...input, permissionHistory }).reason, "uncalibrated");
+  for (const delivery of [undefined, { ...input.delivery!, baseBranch: "other" }]) {
+    assert.equal(calibrationPreview({ ...source, delivery }, profile.evaluator).reason, "authority");
+    assert.equal(relayEvidence({ ...input, delivery }).reason, "uncalibrated");
+  }
+  const cases: [Stored, (row: Stored) => void][] = [
+    [anchor, row => row.run.status = "ready-for-review"],
+    [anchor, row => row.run.deliveryReceipt!.headCommit = baseline],
+    [anchor, row => row.run.deliveryReceipt!.mergeCommit = anchor.run.headCommit!],
+    [anchor, row => row.run.deliveryReceipt!.revision++],
+    [anchor, row => row.run.branch = "other"],
+    [anchor, row => row.run.deliveryReceipt!.reportedAt = second.run.createdAt],
+    [anchor, row => row.run.members = row.run.members.filter(member => member.role !== "delivery")],
+    [anchor, row => row.deliveryReviewLineage!.unknown = true],
+    [anchor, row => row.run.checkReceipts![0]!.outcome = "failed"],
+    [anchor, row => row.deliveryAttempt = { headCommit: anchor.run.headCommit!, revision: 1, memberId: randomUUID() }],
+    [first, row => delete row.source!.startCommit],
+    [first, row => row.source!.head = baseline],
+    [first, row => row.run.goal!.parentRunId = second.run.id],
+    [first, row => row.run.delivery!.repository = "example/other"],
+    [first, row => row.run.tasks[0]!.commit = baseline],
+    [second, row => row.source!.path = anchor.run.workspace],
+    [second, row => row.deliveryReviewLineage!.families.push("claude")],
+    [second, row => row.run.goal!.cycle++],
+    [second, row => row.run.deliveryReceipt = anchor.run.deliveryReceipt],
+    [second, row => {
+      const writer = row.run.members.find(member => member.role === "implementer")!;
+      writer.modelProfile = row.run.lineup!.reviewer;
+      writer.provider = writer.modelProfile.provider;
+    }],
+  ];
+  for (const original of [anchor, ...pair]) {
+    cases.push([original, row => delete row.deliveryReviewApproval], [original, row => row.deliveryReviewApproval!.round++],
+      [original, row => {
+        const reviewer = row.run.members.find(member => member.role === "reviewer")!;
+        reviewer.modelProfile = row.run.lineup!.coordinator;
+        reviewer.provider = reviewer.modelProfile.provider;
+      }]);
+  }
+  for (const [original, change] of cases) {
+    const copy = structuredClone(original);
+    change(copy);
+    const lookup = (id: string) => id === copy.run.id ? copy : input.lookup(id);
+    assert.notEqual(calibrationPreview({ ...source, lookup }, profile.evaluator).reason, "observed", String(change));
+    assert.equal(relayEvidence({ ...input, lookup }).reason, "uncalibrated", String(change));
+  }
 });
 
 test("the relay accepts only the final reviewed pair under the owner's frozen calibration", { timeout: 120_000 }, async t => {

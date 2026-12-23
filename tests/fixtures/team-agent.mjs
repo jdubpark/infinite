@@ -480,12 +480,12 @@ async function main() {
       scenario === "delivery-continued" && assignment.revision === 2;
     if (shouldBlock && assignment.taskId === "a") {
       if (scenario === "agent-blocked-once" || scenario === "delivery-continued") {
-      const until = Date.now() + 20000;
-      while (!existsSync(join(receiptDir, `${assignment.runId}.b-reported`))) {
-        if (Date.now() >= until) throw new Error("The independent sibling did not report before the blocker");
-        await new Promise(resolve => setTimeout(resolve, 40));
-      }
-      await new Promise(resolve => setTimeout(resolve, 250));
+        const until = Date.now() + 20000;
+        while (!existsSync(join(receiptDir, `${assignment.runId}.b-reported`))) {
+          if (Date.now() >= until) throw new Error("The independent sibling did not report before the blocker");
+          await new Promise(resolve => setTimeout(resolve, 40));
+        }
+        if (scenario === "agent-blocked-once") await new Promise(resolve => setTimeout(resolve, 250));
       }
       await report({ kind: "blocked", summary: "The first assignment hit a recoverable worker issue." });
       return;
@@ -738,8 +738,6 @@ async function main() {
     receipt.finishedAt = Date.now();
     saveReceipt();
     await report({ kind: "result", summary: `Implemented ${assignment.taskId}.txt` });
-    if (scenario === "delivery-continued" && assignment.revision === 2 && assignment.taskId === "b")
-      writeFileSync(join(receiptDir, `${assignment.runId}.b-reported`), "reported", { mode: 0o600 });
     if (scenario === "agent-blocked-once" && assignment.revision === 1 && assignment.taskId === "b") {
       writeFileSync(join(receiptDir, `${assignment.runId}.b-reported`), "reported", { mode: 0o600 });
       await new Promise(resolve => setTimeout(resolve, 5000));

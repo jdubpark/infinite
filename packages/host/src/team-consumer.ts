@@ -5,6 +5,7 @@ import { setStoredMemberPrompt, teamDeliveryBranch, teamPromptSpec, type BuiltPr
 import { reviewEvidenceProblems } from "./team-acceptance.js";
 import { checkFeedback } from "./team-check-output.js";
 import { runCheckCommands, type CheckBatch, type CheckIdentity } from "./team-check-batch.js";
+import type { RelayPermissionHost } from "./goal-relay-authority.js";
 import { assertRelayPlacement } from "./goal-relay-placement.js";
 import { spriteChecksEnabled } from "./sprites/check-run.js";
 import { runSpriteChecks, spriteImageSetup } from "./team-sprite-checks.js";
@@ -48,7 +49,7 @@ export const invalidNoChangeReason = "A no-change report is valid only before im
 export const agentQuestionReason = (role: TeamMember["role"], report: Extract<TeamReport, { kind: "question" }>) =>
   `The ${role} requested an owner decision: ${report.question}${report.recommendation ? ` ${recommendationLine(report.recommendation)}` : ""}`;
 
-export type ConsumerHost = Pick<TeamKernel, "records" | "config" | "closed" | "save" | "event" | "enqueue" | "operation" | "assertRunPath" | "assertBudget" | "block"> & {
+export type ConsumerHost = RelayPermissionHost & Pick<TeamKernel, "records" | "config" | "closed" | "save" | "event" | "enqueue" | "operation" | "assertRunPath" | "assertBudget" | "block"> & {
   readonly options: TeamServiceOptions | undefined;
   readonly diag: Pick<TeamDiagnostics, "warnUnexpected" | "warnEnrichSkip">;
   readonly router: Pick<RoutingRecorder, "routeEscalation"> | undefined;
@@ -809,7 +810,7 @@ export class TeamConsumer {
     run.status = "verifying";
     const sprites = this.host.options?.sprites;
     const onSprite = sprites && spriteChecksEnabled(sprites.config, run) ? sprites : undefined;
-    assertRelayPlacement(stored, this.host.config, onSprite);
+    assertRelayPlacement(stored, this.host.config, onSprite, this.host.relayPermissions);
     this.host.operation(stored, "check", async (signal): Promise<CheckBatch> => {
       if (onSprite) {
         const configured = run.handoff?.project ?? this.host.config.projects.find(project => project.id === run.projectId)?.team;

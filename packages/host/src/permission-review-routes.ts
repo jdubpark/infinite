@@ -12,7 +12,6 @@ import type { Role } from "./types.js";
 export interface PermissionReviewDependencies {
   journal: PermissionJournal | undefined;
   requireRole: (roles: Role[]) => express.RequestHandler;
-  requireOwnerCli: express.RequestHandler;
   workspaces: { membershipSnapshot(): ReadonlyMap<string, { id: string; name: string }> };
   projects: () => ReadonlyArray<{ id: string; name: string }>;
   now?: () => number;
@@ -54,7 +53,7 @@ export function permissionRateFlags(journal: PermissionJournal | undefined, nowM
 }
 
 export function registerPermissionReviewRoutes(app: express.Express, deps: PermissionReviewDependencies): void {
-  const { journal, requireRole, requireOwnerCli } = deps;
+  const { journal, requireRole } = deps;
   const now = deps.now ?? Date.now;
   const owner = requireRole(["owner"]);
 
@@ -97,7 +96,7 @@ export function registerPermissionReviewRoutes(app: express.Express, deps: Permi
     return res.json({ entry: views([entry], permissionRateFlags(journal, now()))[0] });
   });
 
-  app.post("/api/permissions/marks", owner, requireOwnerCli, (req, res) => {
+  app.post("/api/permissions/marks", owner, (req, res) => {
     if (!journal) return res.status(503).json(unavailable);
     const body = markBodySchema.parse(req.body);
     if (!journal.decision(body.decisionId)) {

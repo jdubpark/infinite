@@ -1,4 +1,6 @@
 import test from "node:test";
+import { randomUUID } from "node:crypto";
+import { HeadlessPermissionChannel } from "../packages/host/src/permission-headless.js";
 import assert from "node:assert/strict";
 import { GoalService } from "../packages/host/src/goals.js";
 import { beginRelay, type RelayDecision, type RelayJournal } from "../packages/host/src/goal-relay-launch.js";
@@ -12,7 +14,7 @@ type GoalState = { relay: RelayJournal; launch?: { relay: RelayDecision } };
 
 for (const mode of ["auto", "shadow", "revoked", "without-profile", "legacy"] as const) {
   test(`the scheduler creates exactly one next cycle and preserves the ${mode} policy on recovery`, async t => {
-    const { f, openTeam, owner, current, input } = await relayFixture(t);
+    const { f, openTeam, owner, current, input, enroll, calibrationOwner, profile } = await relayFixture(t);
     const { goal } = owner;
     const project = f.config.projects[0]!;
     const policy = project.team!.optimizationRelay!;
@@ -46,11 +48,16 @@ for (const mode of ["auto", "shadow", "revoked", "without-profile", "legacy"] as
     assert.ok(!("relay" in after) && !("relay" in team.goal!));
     const storedTeam = await waitFor(async () => f.readRecord<Stored>("team", id), result => result.prepared || result.run.status === "blocked", 20000);
     assert.ok(storedTeam.prepared, storedTeam.run.reason);
+    assert.equal(storedTeam.relayAuthorityDigest, undefined);
     assert.equal(storedTeam.run.baseCommit, input.baseCommit);
     assert.deepEqual(storedTeam.deliveryReviewLineage, current.deliveryReviewLineage);
     if (mode === "legacy") {
       assert.ok(!read().relay && !saved?.launch?.relay);
       assert.deepEqual(goals.relayStatus(goal.id), { mode: "off" });
+      const calibration = () => teams.relayCalibration({ owner: calibrationOwner, evaluator: profile.evaluator });
+      assert.equal(calibration().reason, "observed");
+      enroll("Inspect files for the task.");
+      assert.deepEqual(calibration(), { reason: "authority" });
       return;
     }
     const pending = saved?.launch?.relay;
@@ -118,7 +125,7 @@ test("the scheduler narrows only the clean worker pool and runs each checkout se
   assert.deepEqual(f.config.teams!.lineup!.implementers.map(worker => worker.id), ["worker", "sol"]);
   assert.equal(stored.run.checks.length, 0);
   await teams.close();
-  const placement = () => assertRelayPlacement(stored, f.config, sprites);
+  const placement = () => assertRelayPlacement(stored, f.config, sprites, teams["permissions"]);
   team.search = { mode: "measure", share: 0.1 };
   team.routing = { headroomWeight: 2 };
   team.features = { areas: [{ id: "engine", paths: ["src"] }] };
@@ -152,6 +159,122 @@ test("the scheduler narrows only the clean worker pool and runs each checkout se
   assert.deepEqual(guest.configuredProject, { checks: team.checks, setup: team.setup });
   assert.deepEqual(guest.authority.lineup, stored.run.lineup);
   assert.doesNotMatch(context.bytes.toString(), /isolationDigest|relayApplied|gpt-6.2-sol|infinite-metric latency|Private prior strategy/);
+});
+
+test("a squash uses the merge as the next base and keeps the approved head on the checks", { timeout: 120_000 }, async t => {
+  const { f, openTeam, owner, older, current, input } = await relayFixture(t, { delivery: true });
+  const { goal } = owner;
+  const base = current.run.deliveryReceipt!.mergeCommit;
+  assert.notEqual(base, current.run.headCommit);
+  assert.equal(current.run.baseCommit, older.run.deliveryReceipt!.mergeCommit);
+  const teams = openTeam();
+  f.writeRecord("goal", goal.id, { ...owner, fingerprint: "fixture", receipts: {}, relay: beginRelay(input.policy) });
+  const goals = new GoalService(f.config, f.key, teams);
+  t.after(async () => { await goals.close(); await teams.close(); });
+  goals.start();
+  const next = await waitFor(async () => goals.get(goal.id), state => Boolean(state.activeTeamId) || state.status !== "running", 20_000);
+  await goals.close();
+  assert.ok(next.activeTeamId, next.reason);
+  const id = next.activeTeamId;
+  const stored = await waitFor(async () => f.readRecord<Stored>("team", id), value => value.prepared || value.run.status === "blocked", 20_000);
+  assert.ok(stored.prepared, stored.run.reason);
+  assert.equal(stored.run.baseCommit, base);
+  assert.equal(stored.source?.head, current.run.headCommit);
+  assert.equal(stored.source?.startCommit, base);
+  assert.equal(stored.run.relayApplied, undefined);
+  assert.deepEqual(stored.run.delivery, input.delivery);
+  const [receipt] = f.readRecord<GoalState>("goal", goal.id).relay.recent;
+  assert.equal(receipt.reason, "isolation");
+  assert.equal(receipt.baseCommit, base);
+  assert.equal(receipt.reviewedHead, current.run.headCommit);
+  assert.equal(receipt.effective, "ordinary");
+  assert.deepEqual(receipt.receiptIds, [older, current].map(item => item.register!.pass!.receipts![0]!.handle));
+});
+
+for (const scenario of ["unchanged", "replaced", "workspace", "late"] as const)
+test(`the scheduler checks the ${scenario} delegation across calibration and restart`, { timeout: 120_000 }, async t => {
+  const delegation = scenario === "workspace" || scenario === "late" ? scenario : "coordinator";
+  const { f, openTeam, owner, records, streams, agent, enroll, calibrationOwner, profile, first, second } = await relayFixture(t, { delegation });
+  const { goal } = owner, project = f.config.projects[0]!, team = project.team!;
+  const open = () => {
+    const teams = openTeam();
+    Object.assign(f.manager, { headlessChannel: new HeadlessPermissionChannel({
+      services: agent, key: f.key, runDir: f.config.runDir,
+      sessions: { meta() { throw new Error("No active request"); }, list: async () => [] },
+      teamLive: session => teams.permissionAgentLive(session),
+    }) });
+    t.after(() => teams.close());
+    return teams;
+  };
+  const start = async (teams: ReturnType<typeof open>) => {
+    f.writeRecord("goal", goal.id, { ...owner, fingerprint: "fixture", receipts: {}, relay: beginRelay(team.optimizationRelay) });
+    const goals = new GoalService(f.config, f.key, teams);
+    t.after(() => goals.close());
+    goals.start();
+    const next = await waitFor(async () => goals.get(goal.id), state => Boolean(state.activeTeamId) || state.status !== "running", 20_000);
+    await goals.close();
+    assert.ok(next.activeTeamId, next.reason);
+    const id = next.activeTeamId;
+    const stored = await waitFor(async () => f.readRecord<Stored>("team", id), state => state.prepared || state.run.status === "blocked", 20_000);
+    assert.ok(stored.prepared, stored.run.reason);
+    return stored;
+  };
+  const teams = open();
+  const calibration = () => teams.relayCalibration({ owner: calibrationOwner, evaluator: profile.evaluator });
+  assert.equal(first.relayProfileDigest, undefined);
+  assert.equal(second.relayProfileDigest, undefined);
+  if (scenario === "late") {
+    assert.ok(teams.relayReadiness(project.id).reasons.includes("permission-isolation"));
+    for (const saved of records) assert.equal(saved.relayAuthorityDigest, null);
+    enroll("Inspect files for the task.");
+    assert.deepEqual(teams.relayReadiness(project.id), { ready: true, reasons: [] });
+    assert.deepEqual(calibration(), { reason: "authority" });
+    const ordinary = await start(teams);
+    assert.ok(!ordinary.run.relayApplied, "prior cycles did not have this delegation");
+    assert.ok(ordinary.relayAuthorityDigest);
+    const standalone = await teams.create({ requestId: randomUUID(), projectId: project.id, title: goal.title, objective: goal.objective,
+      provider: goal.lineup.coordinator.provider, parallelism: goal.parallelism, useConfiguredLineup: true });
+    const saved = await waitFor(async () => f.readRecord<Stored>("team", standalone.id), row => row.prepared || row.run.status === "blocked", 20_000);
+    assert.ok(saved.prepared, saved.run.reason);
+    assert.equal(saved.relayAuthorityDigest, undefined);
+    return;
+  }
+  if (scenario === "workspace") assert.equal(team.permissions, undefined);
+  assert.deepEqual(teams.relayReadiness(project.id), { ready: true, reasons: [] });
+  assert.equal(calibration().reason, "observed");
+  const authority = first.relayAuthorityDigest;
+  assert.ok(authority);
+  for (const saved of records) assert.equal(saved.relayAuthorityDigest, authority);
+  const stored = await start(teams);
+  await teams.close();
+  assert.equal(stored.run.relayApplied, true);
+  assert.deepEqual(stored.run.permissions, team.permissions);
+  assert.equal(stored.relayAuthorityDigest, authority);
+  assert.equal(stored.run.goal?.previousWork.length, 0);
+  const read = async () => f.readRecord<Stored>("team", stored.run.id);
+  const before = streams.length;
+  if (scenario === "replaced") enroll("Keep every change with the owner.");
+  const restored = open();
+  assert.deepEqual(restored.relayReadiness(project.id), { ready: true, reasons: [] });
+  restored.start();
+  const next = await waitFor(read, state => state.run.status === "blocked" || state.run.members.some(m => m.status === "running"), 20_000);
+  assert.equal(next.relayAuthorityDigest, stored.relayAuthorityDigest);
+  assert.equal(agent.turns.length, 0);
+  const contexts = streams.slice(before).filter(s => s.command.argv.at(-1) === ".git/infinite-team-context.json");
+  if (scenario === "replaced") {
+    assert.equal(next.run.status, "blocked");
+    assert.equal(next.run.blockCode, "relay-isolation-required");
+    assert.equal(contexts.length, 0);
+  } else {
+    assert.ok(next.run.members[0]?.sprite?.name, next.run.reason);
+    assert.equal(contexts.length, 1);
+    const text = contexts[0].bytes.toString(), context = JSON.parse(text);
+    assert.equal(context.runId, stored.run.id);
+    assert.deepEqual(context.authority.permissions, team.permissions);
+    assert.equal(context.configuredProject.permissions, undefined);
+    assert.equal(text.includes(authority), false);
+    assert.doesNotMatch(text, /Inspect files for the task|Private prior strategy|relayApplied|infinite-metric latency/);
+  }
 });
 
 test("a coordinator limit switch uses the same configured profile in placement and fallback resolution", async t => {

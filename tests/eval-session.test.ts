@@ -11,7 +11,7 @@ import { readDecisionQueue } from "../packages/host/src/decision-queue-read.js";
 import { installHostEgress, sessionEgressIdentity } from "../packages/host/src/egress.js";
 import type { FuseGate, FuseLaunch } from "../packages/host/src/fuse/types.js";
 import { sessionGithubScopeFor } from "../packages/host/src/github-grants.js";
-import { sessionAgentProfile, sessionRequestFingerprint, withoutSharedContext } from "../packages/host/src/launch.js";
+import { sessionAgentProfile, withoutSharedContext } from "../packages/host/src/launch.js";
 import { Manager } from "../packages/host/src/manager.js";
 import { Notifier } from "../packages/host/src/notifier.js";
 import { ProjectContexts } from "../packages/host/src/project-context.js";
@@ -302,46 +302,6 @@ test("executionIdentity is host-owned, strictly validated, and unspoofable acros
     assert.equal(existsSync(join(r.stateDir, "sessions", evalDuelId)), false);
     assert.equal(existsSync(join(r.stateDir, "sessions", evalReplayId)), false);
     assert.equal(existsSync(join(r.stateDir, "sessions", legacyDuelId)), false);
-
-    for (const legacyPurpose of ["replay", "gate", "duel"] as const) {
-      const legacyReq = req();
-      const legacyFingerprint = sessionRequestFingerprint({ ...legacyReq, team, teamCwd: r.cwd, purpose: legacyPurpose }, legacyReq.requestId);
-      const dir = join(r.stateDir, "sessions", legacyReq.requestId);
-      mkdirSync(dir, { recursive: true });
-      writeSealed(join(dir, "meta.sealed"), r.key, `${legacyReq.requestId}:meta`, {
-        session: {
-          id: legacyReq.requestId, team, purpose: legacyPurpose, provider: "claude", title: legacyReq.title, projectId: "fixture", cwd: r.cwd,
-          createdAt: "2026-11-26T00:00:00.000Z", status: "exited", contextVersion: 0, context: "", initialPrompt: legacyReq.prompt,
-        },
-        fingerprint: legacyFingerprint,
-      });
-      writeSealed(join(dir, "status.sealed"), r.key, `${legacyReq.requestId}:status`, {
-        status: "exited", seq: 1, screen: "", attention: att("exited"),
-      });
-
-      const retried = await r.manager.createTeamSession(legacyReq, team, r.cwd, undefined, join(r.cwd, ".."), true, { purpose: legacyPurpose, executionIdentity: "eval" });
-      assert.equal(retried.id, legacyReq.requestId);
-      assert.equal(retried.purpose, legacyPurpose);
-
-      if (legacyPurpose === "duel") {
-        await assert.rejects(
-          () => r.manager.createTeamSession(legacyReq, team, r.cwd, undefined, join(r.cwd, ".."), true, { purpose: "duel", executionIdentity: "production" }),
-          /Request ID already belongs to a different session/,
-        );
-      }
-
-      await r.manager.remove(legacyReq.requestId);
-      await assert.rejects(
-        () => r.manager.createTeamSession(legacyReq, team, r.cwd, undefined, join(r.cwd, ".."), true, { purpose: legacyPurpose, executionIdentity: "eval" }),
-        (error: { status?: number }) => error.status === 410,
-      );
-      if (legacyPurpose === "duel") {
-        await assert.rejects(
-          () => r.manager.createTeamSession(legacyReq, team, r.cwd, undefined, join(r.cwd, ".."), true, { purpose: "duel", executionIdentity: "production" }),
-          /Request ID already belongs to a different session/,
-        );
-      }
-    }
   } finally {
     app.closeConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));

@@ -127,7 +127,7 @@ test("blind indexes separate classes", () => {
   assert.notEqual(blindIndex(key, "feature-map", "a"), blindIndex(key, "area", "a"));
   assert.equal(blindIndex(key, "task", "a"), blindIndex(key, "task", "a"));
   assert.match(blindIndex(key, "task", "a"), /^[0-9a-f]{64}$/);
-  const classes = ["project", "task", "area", "goal", "mission", "legacy", "feature-map", "eval-set"] as const;
+  const classes = ["project", "task", "area", "goal", "mission", "feature-map", "eval-set"] as const;
   assert.equal(new Set(classes.map(cls => blindIndex(key, cls, "a"))).size, classes.length);
   assert.throws(() => blindIndex(key, "run" as EvidenceIndexClass, "a"), TypeError);
 });

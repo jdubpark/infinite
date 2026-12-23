@@ -11,7 +11,7 @@ import type { Event } from "../packages/host/src/types.js";
 
 const invariants = [
   "bound-frame", "never-replayed", "written-at-once", "ordered-frames", "retired-silent", "honest-receipt", "uninterrupted-delivered",
-  "welcome-delivered",
+  "welcome-delivered", "wait-cursor",
 ] as const;
 type Invariant = typeof invariants[number];
 type Mutant = Invariant | "unchecked-wait";
@@ -22,6 +22,7 @@ type Delivery = ReturnType<SpriteInputs["begin"]>;
 type Answer = {
   id: string; accepted: Prompt; generation: number; link: number; delivery: Delivery; plan: boolean[]; wrote: string[];
   reviewed: Set<string>; applied: string[]; acked: number; final?: string; complete: boolean; waited: number; reported: boolean;
+  began?: { cursor?: number; out: number };
 };
 const WAITS = 2;
 
@@ -47,7 +48,7 @@ function rig(mutant?: Mutant) {
   const carried = new Map<string, number>();
   const answers: Answer[] = [];
   const broken: Partial<Record<"link" | Invariant, string>> = {};
-  const stats = { delivered: 0, reconnects: 0, refused: 0, changed: 0, retired: 0, replayed: 0, held: 0, waited: 0, recovered: 0 };
+  const stats = { delivered: 0, reconnects: 0, refused: 0, changed: 0, retired: 0, replayed: 0, held: 0, waited: 0, recovered: 0, moved: 0 };
   let live: Prompt | undefined;
   let shown: number | undefined;
   let prompts = 0, merges = 0, redraws = 0, hooks = 0, serial = 0, link = 0, activity = 0, outFrom = 0;
@@ -120,6 +121,7 @@ function rig(mutant?: Mutant) {
             if (retired.has(entry.id)) broken["retired-silent"] ??= text + " was written after its answer was retired";
             if (entry.reviewed.has(text) && !sameRevision(live, entry.accepted)) broken["bound-frame"] ??= text + " was written after its request changed";
             if (!entry.reviewed.has(text) && shown !== undefined) broken["bound-frame"] ??= text + " was written while the screen showed a dialog";
+            if (!entry.reviewed.has(text) && entry.began?.out !== runner.out) broken["wait-cursor"] ??= text + " was written after output arrived during its wait";
           } else if (sends.length) stats.replayed++;
           if (frame.k === "i") written.set(text, [...sends, own]);
           if (blocked) held = { frame, done };
@@ -185,6 +187,7 @@ function rig(mutant?: Mutant) {
 
   async function advance(entry: Answer) {
     const reviewed = entry.plan[0], final = entry.plan.length === 1;
+    if (!reviewed) entry.began ??= { cursor: client.screenCursor, out: runner.out };
     if (!reviewed && client.connected && !writes() && entry.waited < WAITS) {
       if (!entry.waited++) stats.waited++;
       return true;
@@ -192,9 +195,11 @@ function rig(mutant?: Mutant) {
     const current = reviewed
       ? (mutant === "bound-frame" || sameRevision(live, entry.accepted)) && shown === entry.accepted.id
       : shown === undefined;
+    const moved = !reviewed && mutant !== "wait-cursor" && client.screenCursor !== entry.began?.cursor;
     const unchecked = mutant === "unchecked-wait" && !reviewed && entry.waited > 0;
-    if (!writes() || !unchecked && (!current || client.inputGeneration === undefined || client.answerGeneration !== entry.generation)) {
-      if (!current) stats.changed++;
+    if (!writes() || !unchecked && (moved || !current || client.inputGeneration === undefined || client.answerGeneration !== entry.generation)) {
+      if (moved) stats.moved++;
+      else if (!current) stats.changed++;
       else if (welcomed && link === entry.link) stats.refused++;
       entry.plan = [];
       return false;
@@ -336,7 +341,7 @@ function rig(mutant?: Mutant) {
     verify(context = "") {
       const fail = (name: "link" | Invariant, detail?: string) => assert.fail(name + context + ": " + detail);
       const flagged = (...names: ("link" | Invariant)[]) => { for (const name of names) if (broken[name]) fail(name, broken[name]); };
-      flagged("link", "retired-silent", "bound-frame");
+      flagged("link", "retired-silent", "bound-frame", "wait-cursor");
       for (const entry of answers) {
         const expected = delivered(entry) ? entry.wrote : entry.wrote.slice(0, entry.applied.length);
         if (entry.applied.join() !== expected.join() || (delivered(entry) && entry.final !== entry.wrote.at(-1)))
@@ -391,7 +396,7 @@ test("an answer is refused while a held stream keeps an earlier frame, and ordin
     await sim.settle();
     assert.deepEqual([...sim.runner.typed], ["key-1", "key-2", "answer-3/0"]);
     assert.equal(sim.inputs.receipts.get("answer-3")?.state, "delivered");
-    assert.deepEqual(sim.stats(), { delivered: 1, reconnects: 0, refused: 1, changed: 0, retired: 0, replayed: 0, held: 0, waited: 0, recovered: 0 });
+    assert.deepEqual(sim.stats(), { delivered: 1, reconnects: 0, refused: 1, changed: 0, retired: 0, replayed: 0, held: 0, waited: 0, recovered: 0, moved: 0 });
     sim.verify();
   } finally {
     sim.stop();
@@ -421,7 +426,7 @@ test("a reconnect retires an answer in transit, replays ordinary input on a held
     await sim.settle();
     assert.deepEqual([...sim.runner.typed], ["key-2", "answer-3/0"]);
     assert.equal(sim.inputs.receipts.get("answer-3")?.state, "delivered");
-    assert.deepEqual(sim.stats(), { delivered: 1, reconnects: 1, refused: 1, changed: 0, retired: 1, replayed: 1, held: 1, waited: 0, recovered: 0 });
+    assert.deepEqual(sim.stats(), { delivered: 1, reconnects: 1, refused: 1, changed: 0, retired: 1, replayed: 1, held: 1, waited: 0, recovered: 0, moved: 0 });
     sim.verify();
   } finally {
     sim.stop();
@@ -439,6 +444,7 @@ const script = [
   "feedback", "clear", "block", "hook", "next", "redraw", "drain", "next", "replace",
   "feedback", "clear", "block", "hook", "next", "next", "next", "drain", "replace",
   "lag", "answer", "disconnect-applied", "welcome",
+  "replace", "feedback", "clear", "block", "hook", "next", "output", "drain", "next",
 ] as const;
 const mix = [
   "answer", "answer", "answer", "answer", "answer", "feedback", "feedback", "next", "next", "next", "next", "next", "key", "key",

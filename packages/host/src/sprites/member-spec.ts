@@ -39,18 +39,37 @@ function supported(provider: Provider): provider is MemberProvider {
   return SPRITE_MEMBER_PROVIDERS.some(value => value === provider);
 }
 
+export type SpritePlacementBlocker = "replay-ineligible" | "sprite-unavailable" | "provider-unsupported" |
+  "project-disabled" | "role-disabled" | "connectors-missing" | "connector-unready";
+
+export function spritePlacementBlockers(
+  config: Pick<SpritesConfig, "members" | "connectors"> | undefined, agyReady: boolean,
+  run: Pick<TeamRun, "projectId" | "provider" | "replay">, member: Pick<TeamMember, "provider" | "role">,
+  inherited = false,
+): SpritePlacementBlocker[] {
+  const blockers: SpritePlacementBlocker[] = [];
+  const provider = member.provider ?? run.provider;
+  if (!supported(provider)) blockers.push("provider-unsupported");
+  if (run.replay) blockers.push("replay-ineligible");
+  if (!config) return [...blockers, "sprite-unavailable"];
+  if (!inherited) {
+    if (!config.members?.projects.includes(run.projectId)) blockers.push("project-disabled");
+    if (!(config.members?.roles ?? SPRITE_MEMBER_ROLES).some(role => role === member.role)) blockers.push("role-disabled");
+  }
+  if (supported(provider)) {
+    const { claude, agyCloudCode, agyUserInfo } = config.connectors ?? {};
+    if (provider === "claude" ? !claude : !agyCloudCode || !agyUserInfo) blockers.push("connectors-missing");
+    else if (provider !== "claude" && !agyReady) blockers.push("connector-unready");
+  }
+  return blockers;
+}
+
 export function spritePlacement(
   config: Pick<SpritesConfig, "members" | "connectors"> | undefined, agyReady: boolean,
   run: Pick<TeamRun, "projectId" | "provider" | "replay">, member: Pick<TeamMember, "provider" | "role">,
   inherited = false,
 ): boolean {
-  if (run.replay || !config) return false;
-  if (!inherited && (!config.members?.projects.includes(run.projectId) ||
-      !(config.members.roles ?? SPRITE_MEMBER_ROLES).some(role => role === member.role))) return false;
-  const provider = member.provider ?? run.provider;
-  if (!supported(provider)) return false;
-  const { claude, agyCloudCode, agyUserInfo } = config.connectors;
-  return provider === "claude" ? Boolean(claude) : Boolean(agyCloudCode && agyUserInfo && agyReady);
+  return spritePlacementBlockers(config, agyReady, run, member, inherited).length === 0;
 }
 
 function referencesHostPath(config: Config, text: string) {

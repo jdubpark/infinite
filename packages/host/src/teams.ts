@@ -108,7 +108,7 @@ const REVIEW_QUIET_WINDOW_MS = 5 * 60_000;
 export type { PendingOperation } from "./team-state-schemas.js";
 export type Stored = {
   run: TeamRun; fingerprint: string; receipts: Record<string, string>; prepared: boolean; root?: string; anchor?: string;
-  goalPlanCorrectionRevision?: number; relayProfileDigest?: string; relayIsolationDigest?: string;
+  goalPlanCorrectionRevision?: number; relayProfileDigest?: string; relayIsolationDigest?: string; relayAuthorityDigest?: string | null;
   deliveryReviewLineage?: DeliveryReviewLineage;
   deliveryReviewApproval?: DeliveryReviewApproval;
   retention?: RetentionState;
@@ -500,7 +500,7 @@ export class TeamService {
   private creatorHost(): CreatorHost {
     const service = this;
     return {
-      get records() { return service.records; }, get config() { return service.config; }, get closed() { return service.closed; },
+      get records() { return service.records; }, get relayPermissions() { return service.permissions; }, get config() { return service.config; }, get closed() { return service.closed; },
       save: stored => service.save(stored), event: (stored, text) => service.event(stored, text),
       record: id => service.record(id), enqueue: (runId, task) => service.enqueue(runId, task),
       operation: (stored, kind, perform, complete, sourceMember, sourceWorkspace) => service.operation(stored, kind, perform, complete, sourceMember, sourceWorkspace),
@@ -519,10 +519,10 @@ export class TeamService {
     };
   }
   create(request: CreateTeam): Promise<TeamView> { return this.creator.create(request); }
-  relayCalibration(input: CalibrationRequest) { return relayCalibration(input, this.config, this.records, this.searchRuntime); }
-  relayReadiness(projectId: string) { return relayReadiness({ config: this.config, projectId, sprites: this.options?.sprites, entries: this.options?.entries, projectContexts: this.manager.projectContexts }); }
+  relayCalibration(input: CalibrationRequest) { return relayCalibration(input, this.config, this.records, this.searchRuntime, this.permissions); }
+  relayReadiness(projectId: string) { return relayReadiness({ config: this.config, projectId, relayPermissions: this.permissions, sprites: this.options?.sprites, entries: this.options?.entries, projectContexts: this.manager.projectContexts }); }
   assessRelay(input: Parameters<typeof assessRelay>[0]) {
-    return assessRelay(input, { config: this.config, records: this.records, sprites: this.options?.sprites, projectContexts: this.manager.projectContexts, exploratory: (run, task) => this.searchRuntime.exploratory(run, task) });
+    return assessRelay(input, { config: this.config, relayPermissions: this.permissions, records: this.records, sprites: this.options?.sprites, projectContexts: this.manager.projectContexts, exploratory: (run, task) => this.searchRuntime.exploratory(run, task) });
   }
   createForGoal(...args: Parameters<TeamCreator["createForGoal"]>) { return this.creator.createForGoal(...args); }
   createForMission(request: CreateTeam, missionId: string, lineup: TeamLineup, options: { baseRunId?: string; parallelismCeiling?: number; linearTracking?: boolean; requestSource?: ConnectorSource } = {}): Promise<TeamView> { return this.creator.createForMission(request, missionId, lineup, options); }
@@ -916,7 +916,7 @@ export class TeamService {
   private launcherHost(): LauncherHost {
     const service = this;
     return {
-      get records() { return service.records; }, get manager() { return service.manager; }, get config() { return service.config; },
+      get records() { return service.records; }, get relayPermissions() { return service.permissions; }, get manager() { return service.manager; }, get config() { return service.config; },
       save: stored => service.save(stored), event: (stored, text) => service.event(stored, text),
       operation: (stored, kind, perform, complete, sourceMember, sourceWorkspace) => service.operation(stored, kind, perform, complete, sourceMember, sourceWorkspace),
       assertRunPath: (stored, path, create) => service.assertRunPath(stored, path, create),
@@ -960,7 +960,7 @@ export class TeamService {
   private consumerHost(): ConsumerHost {
     const service = this;
     return {
-      get records() { return service.records; }, get config() { return service.config; }, get closed() { return service.closed; },
+      get records() { return service.records; }, get relayPermissions() { return service.permissions; }, get config() { return service.config; }, get closed() { return service.closed; },
       save: stored => service.save(stored), event: (stored, text) => service.event(stored, text),
       enqueue: (runId, task) => service.enqueue(runId, task),
       operation: (stored, kind, perform, complete, sourceMember, sourceWorkspace) => service.operation(stored, kind, perform, complete, sourceMember, sourceWorkspace),

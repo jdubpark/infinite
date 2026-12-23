@@ -5,10 +5,12 @@ import { automaticMergeReviewReason } from "./delivery-review.js";
 import { canonicalJson } from "./evidence/crypto.js";
 import { pathsOverlap } from "./evidence/entry-reads.js";
 import { goalRelayDecision, relayObservation, type RelayCycle, type RelayMetric } from "./goal-relay.js";
+import { followsRelayParent, mergedCalibrationLineage, reviewedStart } from "./goal-relay-calibration.js";
 import { relayObjectiveVersion } from "./goal-relay-objective.js";
 import { optimizationRelaySchema, relayProfileDigest, relayProfileFields, type OptimizationRelay, type RelayProfile } from "./goal-relay-policy.js";
-import { isReviewed } from "./goal-standing.js";
+import { isReviewed, unresolvedOperation } from "./goal-standing.js";
 import type { GoalCycle, ProductGoal } from "./goal-types.js";
+import type { GoalHolder } from "./objective-goals.js";
 import { commandDigest } from "./objective-input.js";
 import { definitionDigest, passSubjects, receiptsFor, type Subject } from "./objective-receipts.js";
 import { readStoredRecord } from "./objective-record.js";
@@ -17,7 +19,7 @@ import { pinDigest, pinReason } from "./pin-result.js";
 import { isOwnedPath } from "./schema-primitives.js";
 import { taskRisk, type FeatureMap } from "./task-features.js";
 import { reviewedHead } from "./team-register.js";
-import type { TeamCheckReceipt, TeamCommand, TeamRun, TeamTask } from "./team-types.js";
+import type { TeamCheckReceipt, TeamCommand, TeamDelivery, TeamRun, TeamTask } from "./team-types.js";
 import type { Stored } from "./teams.js";
 
 export type RelayCapabilities = {
@@ -27,8 +29,10 @@ export type RelayCapabilities = {
 export type RelayEvidenceInput = {
   policy: OptimizationRelay; goal: ProductGoal; objective: unknown;
   requestId: string; cycle: number; parentRunId?: string; baseCommit?: string; used: boolean;
-  configured: readonly TeamCommand[]; setup?: TeamCommand; features?: FeatureMap;
+  configured: readonly TeamCommand[]; setup?: TeamCommand; features?: FeatureMap; delivery?: TeamDelivery;
   lookup(teamId: string): Stored | undefined;
+  calibrationOwner(goalId: string): GoalHolder | undefined;
+  permissionHistory(records: readonly Stored[]): boolean;
   exploratory?(run: TeamRun, task: TeamTask): boolean | undefined;
   capabilities: RelayCapabilities;
 };
@@ -39,7 +43,7 @@ export type RelayEvidence = {
 };
 
 type Measurement = { receiptId: string; checkId: string; value: number; finishedAt: string; cycle: RelayCycle };
-type EvidenceSource = Pick<RelayEvidenceInput, "goal" | "objective" | "configured" | "setup" | "lookup" | "exploratory">;
+type EvidenceSource = Pick<RelayEvidenceInput, "goal" | "objective" | "configured" | "setup" | "lookup" | "exploratory" | "delivery" | "permissionHistory">;
 type Target = { subject: Extract<Subject, { subject: "criterion" }>; metric: RelayMetric; record: ObjectiveRecord };
 const commit = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const digest = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
@@ -96,8 +100,9 @@ function finalChecks({ setup, configured }: EvidenceSource, run: TeamRun) {
   return { checks, receipt, finishedAt: receipt.finishedAt };
 }
 
-function measurement(input: EvidenceSource, target: Target, stored: Stored, environment: string): Measurement | RelayReason {
-  const { run, register, checkHead, deliveryReviewApproval, deliveryReviewLineage } = stored;
+function measurement(input: EvidenceSource, target: Target, stored: Stored, environment: string,
+  lineage = stored.deliveryReviewLineage): Measurement | RelayReason {
+  const { run, register, checkHead, deliveryReviewApproval } = stored;
   const { metric, subject } = target;
   const head = run.headCommit, pass = register?.pass;
   if (!stored.prepared || !z.uuid().safeParse(run.id).success || run.projectId !== input.goal.projectId || !head || !commit.test(head) || !isReviewed(run) ||
@@ -105,7 +110,7 @@ function measurement(input: EvidenceSource, target: Target, stored: Stored, envi
   const batch = finalChecks(input, run);
   if (!batch || pass?.kind !== "reviewed" || pass.state !== "done" || pass.skipped || pass.revision !== run.revision ||
     pass.commit !== head || !pass.finishedAt || !(Date.parse(batch.finishedAt) <= Date.parse(pass.finishedAt))) return "checks-unproven";
-  if (automaticMergeReviewReason({ run: { ...run, checkHead }, lineage: deliveryReviewLineage, approval: deliveryReviewApproval,
+  if (automaticMergeReviewReason({ run: { ...run, checkHead }, lineage, approval: deliveryReviewApproval,
     members: run.members })) return "unreviewed";
   if (environmentOf(batch.receipt) !== environment) return "measurement-changed";
   if (!pass.pins || pinReason(subject, head, pass.pins)) return "pins-unproven";
@@ -133,22 +138,21 @@ function measurement(input: EvidenceSource, target: Target, stored: Stored, envi
 }
 
 function calibrationOf(input: RelayEvidenceInput, target: Target, profile: RelayProfile) {
-  const { calibration } = profile;
+  const { calibration, heldOutApproval: _approval, ...fields } = profile;
   const frozen = Date.parse(calibration.frozenAt);
   if (!(frozen <= Date.parse(input.goal.createdAt))) return;
-  const samples: Measurement[] = [];
-  for (const teamId of calibration.teamIds) {
-    const stored = input.lookup(teamId);
-    if (!stored || stored.run.id !== teamId || stored.run.headCommit !== calibration.baseline ||
-      stored.run.goal?.id === input.goal.id || experiment(stored, input) || repair(stored) || permission(stored)) return;
-    const sample = measurement(input, target, stored, profile.environmentDigest);
-    if (typeof sample === "string" || !(Date.parse(sample.finishedAt) <= frozen)) return;
-    samples.push(sample);
-  }
-  const [a, b] = samples;
-  if (a.checkId === b.checkId || Math.abs(a.value - b.value) > calibration.tolerance ||
-    (calibration.deterministic && a.value !== b.value)) return;
-  return samples;
+  const goalId = input.lookup(calibration.teamIds[0])?.run.goal?.id;
+  if (!goalId || goalId === input.goal.id) return;
+  const owner = input.calibrationOwner(goalId);
+  if (owner?.goal.id !== goalId || owner.goal.projectId !== input.goal.projectId) return;
+  const pair = owner.goal.cycles.slice(-2);
+  if (!isDeepStrictEqual(pair.map(cycle => cycle.teamId), calibration.teamIds) ||
+    pair.some(cycle => !cycle.finishedAt || !(Date.parse(cycle.finishedAt) <= frozen))) return;
+  const observed = observeCalibration({ ...input, goal: owner.goal, objective: owner.objectiveRecord }, profile.evaluator, target.metric);
+  if (!observed.measurements || !isDeepStrictEqual(observed.fields, fields) || observed.baseline !== calibration.baseline ||
+    observed.measurements.some(row => !(Date.parse(row.finishedAt) <= frozen)) ||
+    observed.observedDifference > calibration.tolerance || (calibration.deterministic && observed.observedDifference !== 0)) return;
+  return observed.measurements;
 }
 
 function riskOf(run: TeamRun, features?: FeatureMap) {
@@ -193,9 +197,15 @@ function cycleMismatch(goal: ProductGoal, cycle: GoalCycle, { run }: Stored): Re
 }
 
 export function calibrationPreview(input: EvidenceSource, evaluator: string) {
-  const { goal } = input;
+  return observeCalibration(input, evaluator);
+}
+
+function observeCalibration(input: EvidenceSource, evaluator: string, expected?: RelayMetric) {
+  const { goal, delivery } = input;
+  if (goal.status === "cancelled") return { reason: "authority" };
   const target = targetOf(input);
   if (typeof target === "string") return { reason: target };
+  if (expected && (expected.id !== target.metric.id || expected.digest !== target.metric.digest)) return { reason: "objective-changed" };
   const pins = target.subject.pinned!;
   const paths = pins.map(pin => pin.path);
   if (paths.length < 2 || new Set(paths).size !== paths.length || !paths.includes(evaluator)) return { reason: "pins-unproven" };
@@ -203,26 +213,46 @@ export function calibrationPreview(input: EvidenceSource, evaluator: string) {
   if (!prior || !last || prior.cycle + 1 !== last.cycle || prior.teamId === last.teamId) return { reason: "cycle-gap" };
   const baseline = prior.headCommit;
   if (!baseline || last.baseCommit !== baseline || last.headCommit !== baseline) return { reason: "baseline-changed" };
-  const samples: Measurement[] = [];
-  const pair: Stored[] = [];
-  let environmentDigest: string | undefined;
-  for (const cycle of [prior, last]) {
+  const cycles = goal.cycles.slice(delivery?.mode === "merge" ? -3 : -2);
+  const history: Stored[] = [];
+  for (const cycle of cycles) {
     const stored = input.lookup(cycle.teamId);
-    if (!stored || cycle === last && stored.run.goal?.parentRunId !== prior.teamId) return { reason: "cycle-gap" };
+    if (!stored) return { reason: "cycle-gap" };
     const reason = cycleMismatch(goal, cycle, stored);
     if (reason) return { reason };
+    if (!isDeepStrictEqual(stored.run.delivery, delivery) || unresolvedOperation(stored.run, Boolean(stored.deliveryAttempt)) ||
+      stored.run.permissionsRevokedAt || delivery && (cycle.branch !== stored.run.branch || cycle.workspace !== stored.run.workspace))
+      return { reason: "authority" };
     if (experiment(stored, input)) return { reason: "experiment" };
     if (permission(stored)) return { reason: "permission" };
     if (repair(stored)) return { reason: "repair" };
-    pair.push(stored);
-    if (!environmentDigest) {
-      const batch = finalChecks(input, stored.run);
-      if (!batch) return { reason: "checks-unproven" };
-      environmentDigest = environmentOf(batch.receipt);
-      if (!environmentDigest) return { reason: "measurement-changed" };
-    }
-    const sample = measurement(input, target, stored, environmentDigest);
+    history.push(stored);
+  }
+  if (!input.permissionHistory(history)) return { reason: "authority" };
+  const pair = history.slice(-2);
+  const [first, second] = pair;
+  if (!followsRelayParent(first.run, second) || !(Date.parse(prior.finishedAt!) <= Date.parse(last.startedAt))) return { reason: "cycle-gap" };
+  const batch = finalChecks(input, first.run);
+  if (!batch) return { reason: "checks-unproven" };
+  const environmentDigest = environmentOf(batch.receipt);
+  if (!environmentDigest) return { reason: "measurement-changed" };
+  let lineage: Stored["deliveryReviewLineage"], anchorCheck: string | undefined;
+  if (delivery?.mode === "merge") {
+    const [anchor] = history;
+    if (history.length !== 3 || cycles[0].cycle + 1 !== prior.cycle || !(Date.parse(cycles[0].finishedAt!) <= Date.parse(prior.startedAt)))
+      return { reason: "cycle-gap" };
+    lineage = mergedCalibrationLineage(anchor, pair, delivery);
+    if (!lineage || !(Date.parse(anchor.run.deliveryReceipt!.reportedAt) <= Date.parse(cycles[0].finishedAt!)))
+      return { reason: "unreviewed" };
+    const merged = measurement(input, target, anchor, environmentDigest);
+    if (typeof merged === "string") return { reason: merged };
+    anchorCheck = merged.checkId;
+  } else if (pair.some(item => item.run.status === "merged" || item.source?.startCommit)) return { reason: "authority" };
+  const samples: Measurement[] = [];
+  for (const stored of pair) {
+    const sample = measurement(input, target, stored, environmentDigest, lineage);
     if (typeof sample === "string") return { reason: sample };
+    if (sample.checkId === anchorCheck) return { reason: "checks-unproven" };
     samples.push(sample);
   }
   if (!relayObjectiveVersion(target.record, input.configured, pair)) return { reason: "objective-changed" };
@@ -265,8 +295,14 @@ function evaluate(input: RelayEvidenceInput, profile: RelayProfile, refs: Omit<R
   if (caps.experiment !== false || pair.some(item => experiment(item, input))) return "experiment";
   if (caps.pendingPermission !== false || pair.some(permission)) return "permission";
   if (caps.repair !== false || pair.some(repair)) return "repair";
-  if (!current.run.goal || current.run.goal.parentRunId !== older.run.id || current.run.baseCommit !== older.run.headCommit ||
-    parentRunId !== current.run.id || baseCommit !== current.run.headCommit) return "parent-changed";
+  const olderStart = reviewedStart(older, input.delivery), currentStart = reviewedStart(current, input.delivery);
+  if (!olderStart || !currentStart || !followsRelayParent(older.run, current) ||
+    current.run.baseCommit !== olderStart || parentRunId !== current.run.id || baseCommit !== currentStart) return "parent-changed";
+  if (input.delivery && (prior.workspace !== older.run.workspace || last.workspace !== current.run.workspace ||
+    prior.branch !== older.run.branch || last.branch !== current.run.branch ||
+    !(Date.parse(older.run.deliveryReceipt!.reportedAt) <= Date.parse(prior.finishedAt!) &&
+      Date.parse(prior.finishedAt!) <= Date.parse(last.startedAt) && Date.parse(current.run.deliveryReceipt!.reportedAt) <= Date.parse(last.finishedAt!))))
+    return "parent-changed";
   if (pair.some(item => item.relayProfileDigest !== profileDigest)) return "measurement-changed";
   const objectiveVersion = relayObjectiveVersion(target.record, input.configured, pair);
   if (!objectiveVersion) return "objective-changed";
@@ -284,9 +320,10 @@ function evaluate(input: RelayEvidenceInput, profile: RelayProfile, refs: Omit<R
     approved: true, command: profile.command, name: profile.name, unit: profile.unit, pinPaths: pinned.map(pin => pin.path), versions,
     calibration: { id: calibrationId, tolerance: profile.calibration.tolerance, deterministic: profile.calibration.deterministic,
       repeatedUnchangedBaseline: true, frozenBeforeWork: true },
-  }, { ...caps, ...comparable, requestId, cycle, parentRunId, baseCommit, goalRevision: goal.revision,
+  }, { ...caps, isolatedProvider: caps.isolatedProvider && !input.delivery, ...comparable,
+    requestId, cycle, parentRunId, baseCommit, goalRevision: goal.revision,
     allowedPaths: goal.allowedPaths, schedule: "allowed", risk: "normal" },
-  { ...before.cycle, ...comparable }, { ...after.cycle, ...comparable }, input.used);
+  { ...before.cycle, ...comparable }, { ...after.cycle, ...comparable }, input.used, { olderStart, currentStart });
 }
 
 export function relayEvidence(input: RelayEvidenceInput): RelayEvidence {

@@ -91,7 +91,8 @@ export function relayObservation(cycle: Pick<RelayCycle, "headCommit" | "revisio
   return { ...row, value: row.value };
 }
 
-export function goalRelayDecision(profile: Profile | undefined, request: Request, older: RelayCycle | undefined, current: RelayCycle | undefined, used: boolean) {
+export function goalRelayDecision(profile: Profile | undefined, request: Request, older: RelayCycle | undefined, current: RelayCycle | undefined,
+  used: boolean, verifiedBases?: { olderStart: string; currentStart: string }) {
   if (request.schedule !== "allowed") return request.schedule ?? "schedule-unknown";
   if (!profile?.approved || !versions.safeParse(profile.versions).success ||
     !isDeepStrictEqual(profile.versions, request.versions)) return "profile-unavailable";
@@ -114,8 +115,8 @@ export function goalRelayDecision(profile: Profile | undefined, request: Request
   if (request.repair !== false) return "repair";
   if (!older || !current || older.cycle + 1 !== current.cycle || current.cycle + 1 !== request.cycle) return "cycle-gap";
   if (older.goalRevision !== request.goalRevision || current.goalRevision !== request.goalRevision) return "revision-changed";
-  if (older.teamId === current.teamId || current.parentRunId !== older.teamId || !older.headCommit || current.baseCommit !== older.headCommit ||
-    request.parentRunId !== current.teamId || !current.headCommit || request.baseCommit !== current.headCommit) return "parent-changed";
+  if (older.teamId === current.teamId || current.parentRunId !== older.teamId || !older.headCommit || current.baseCommit !== (verifiedBases?.olderStart ?? older.headCommit) ||
+    request.parentRunId !== current.teamId || !current.headCommit || request.baseCommit !== (verifiedBases?.currentStart ?? current.headCommit)) return "parent-changed";
   const previous = reviewedValue(older, request, target, paths);
   if (typeof previous !== "number") return previous;
   const latest = reviewedValue(current, request, target, paths);

@@ -631,7 +631,7 @@ export class GoalService {
     const pending = stored.launch!;
     const existing = this.runCreated(pending.request.requestId);
     if (!existing) { pending.context.previousWork = formatPreviousWork(stored.goal, stored.digestOrigin); this.save(stored); }
-    const gate = existing ? undefined : prepareRelay(stored, pending, this.config, this.teams, () => this.save(stored));
+    const gate = existing ? undefined : prepareRelay(stored, pending, this.config, this.teams, () => this.save(stored), id => this.records.get(id));
     let team: TeamView;
     try { team = await this.teams.createForGoal(pending.request, pending.context, stored.goal.lineup, stored.goal.linearTracking === true, autonomyOf(pending), gate); }
     catch (error) {

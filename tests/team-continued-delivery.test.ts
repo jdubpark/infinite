@@ -72,11 +72,20 @@ test("a steer on a delivered pull request recovers a blocked member, publishes o
     assert.equal(steered.status, 200, JSON.stringify(steered.body));
     assert.equal(steered.body.revision, 2);
 
-    const held = await waitFor(() => f.get(id), run => run.status === "blocked" || existsSync(join(f.receipts, "delivery-started-3.json")), 180000);
+    const siblingReported = join(f.receipts, `${id}.b-reported`);
+    const held = await waitFor(async () => {
+      const run = await f.get(id);
+      if (run.revision === 2 && !existsSync(siblingReported) && run.members.some(member =>
+        member.revision === run.revision && member.role === "implementer" && member.taskId === "b" && member.report?.kind === "result"))
+        writeFileSync(siblingReported, "reported", { mode: 0o600 });
+      return run;
+    }, run => run.status === "blocked" || existsSync(join(f.receipts, "delivery-started-3.json")), 180000);
     assert.notEqual(held.status, "blocked", JSON.stringify({ reason: held.reason, recovery: held.recovery, events: held.events.slice(-6) }));
     const delivery = JSON.parse(readFileSync(join(f.receipts, "delivery-started-3.json"), "utf8")) as { head: string; branch: string; continued: boolean; prompt: string };
     const view = await f.get(id);
     assert.deepEqual([view.recovery?.source.code, view.recovery?.attempts, view.revision], ["agent-blocked", 1, 3], "the blocked member was recovered by the project manager");
+    const blocker = view.members.find(member => member.memberId === view.recovery?.source.memberId);
+    assert.deepEqual([blocker?.revision, blocker?.taskId, blocker?.report?.kind], [2, "a", "blocked"]);
     assert.deepEqual([view.review?.verdict, view.review?.revision], ["approved", 3]);
     const checkpoint = `${branch}-${view.headCommit!.slice(0, 8)}`;
     assert.deepEqual([view.publication?.branch, view.publication?.commit], [checkpoint, view.headCommit]);

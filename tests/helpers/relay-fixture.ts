@@ -11,8 +11,10 @@ import {
 import { intentCheckPin, startMode } from "../../packages/host/src/evaluator-profiles.js";
 import { canonicalJson } from "../../packages/host/src/evidence/crypto.js";
 import { formatPreviousWork } from "../../packages/host/src/goal-cycle-digest.js";
+import { permissionHistory } from "../../packages/host/src/goal-relay-authority.js";
 import type { RelayEvidenceInput } from "../../packages/host/src/goal-relay-evidence.js";
 import { goalRelayIsolation } from "../../packages/host/src/goal-relay-isolation.js";
+import { beginRelay, prepareRelay } from "../../packages/host/src/goal-relay-launch.js";
 import { optimizationRelaySchema, relayProfileDigest, type RelayProfile } from "../../packages/host/src/goal-relay-policy.js";
 import type { ProductGoal } from "../../packages/host/src/goal-types.js";
 import { Manager } from "../../packages/host/src/manager.js";
@@ -40,6 +42,8 @@ import { prepareMemberWorkspace, prepareTeamWorkspace, prepareTeamWorkspaceFromM
 import type { Stored } from "../../packages/host/src/teams.js";
 import { connectors } from "../fixtures/sprite-launcher.js";
 import { schedulerFixture } from "../fixtures/team-scheduler.js";
+import { waitFor } from "../helpers.js";
+import { permissionAgentFixture } from "./permission-agent.js";
 import { fixture } from "../sprite-launch-fake.js";
 
 const now = () => new Date().toISOString();
@@ -70,7 +74,9 @@ async function relaySprites(t: TestContext, projectId: string) {
   return { sprites, state: sprite.state, streams: sprite.streams, commands: sprite.commands };
 }
 
-export async function relayFixture(t: TestContext, options: { setup?: true; mixed?: true } = {}) {
+export async function relayFixture(t: TestContext, options: {
+  setup?: true; mixed?: true; delivery?: true; delegation?: "workspace" | "coordinator" | "late";
+} = {}) {
   const f = schedulerFixture();
   t.after(() => f.close());
   const project = f.config.projects[0]!, root = f.config.teams!.workspaceDir;
@@ -96,14 +102,26 @@ export async function relayFixture(t: TestContext, options: { setup?: true; mixe
   project.autonomy = "autonomous";
   project.team = teamProjectSchema.parse({ checks: [command], setup,
     objective: { prompts: "on", register: "on", ...(!options.mixed && { intentCheck: "off" }), evaluator: "off" } });
-  const { checks: configured, objective } = project.team;
+  if (options.delivery) project.team.delivery = { mode: "merge", repository: project.source.repository, baseBranch: "main", mergeMethod: "squash" };
+  const { checks: configured, objective, delivery } = project.team;
   const { mode: autonomy } = startMode(project, lineup);
   assert.equal(autonomy, "autonomous");
   const slots = new Manager(f.config, f.key);
   const { projectContexts } = slots;
   Object.assign(f.manager, { projectContexts, withSpriteSlot: slots.withSpriteSlot.bind(slots) });
-  const openTeam = () => f.openTeam({ sprites });
   const source = new ProjectSourceService(f.config, { running: async () => true });
+  const agent = permissionAgentFixture(project);
+  t.after(() => agent.close());
+  const enroll = (direction: string) => agent.delegation.delegate("workspace-one", { requestId: randomUUID(), direction }, { deviceId: "owner-device" });
+  if (options.delegation && options.delegation !== "workspace")
+    project.team.permissions = { mode: "coordinator", scope: "Inspect only the assigned engine.", maxDecisions: 3 };
+  if (options.delegation && options.delegation !== "late") enroll("Inspect files for the task.");
+  const openTeam = () => {
+    const services = { sprites, source };
+    const teams = f.openTeam(services);
+    teams.usePermissionAgent(agent);
+    return teams;
+  };
   const readPins = pinReaderOf(source, () => undefined);
   const git = (cwd: string, ...args: string[]) => execFileSync("git", teamGitArgs(cwd, args), { cwd, encoding: "utf8",
     env: teamGitEnvironment() }).trim();
@@ -146,13 +164,44 @@ export async function relayFixture(t: TestContext, options: { setup?: true; mixe
     return { goal, objectiveRecord: record.record };
   }
 
+  async function reviewAndDeliver(owner: GoalHolder, stored: Stored) {
+    const { run } = stored;
+    run.status = "reviewing";
+    f.writeRecord("team", run.id, stored);
+    const teams = f.openTeam();
+    teams.useGoalRecords(goalRecordPort(() => owner, () => assert.fail("The checks cannot change assumptions")));
+    const read = async () => f.readRecord<Stored>("team", run.id);
+    try {
+      teams.start();
+      for (const role of ["reviewer", "delivery"] as const) {
+        const row = await waitFor(read, item => ["blocked", "ready-for-review"].includes(item.run.status) ||
+          item.run.members.some(member => member.role === role && member.status === "running"), 20000);
+        if (role === "delivery" && run.headCommit === run.baseCommit) {
+          assert.equal(row.run.status, "ready-for-review", row.run.reason);
+          assert.equal(row.run.reason, "reviewer-family-required");
+          break;
+        }
+        const member = row.run.members.find(item => item.role === role && item.status === "running");
+        assert.ok(member, row.run.reason);
+        const head = git(member.cwd, "rev-parse", "HEAD");
+        assert.equal(head, run.headCommit);
+        f.report(member.sessionId, { requestId: randomUUID(), runId: run.id, memberId: member.memberId, revision: member.revision,
+          report: role === "reviewer" ? { kind: "review", verdict: "approved", summary: "Reviewed the checked engine." }
+            : { kind: "delivery", headCommit: head, pullRequestUrl: "https://github.com/example/engine/pull/" + run.goal!.cycle,
+              mergeCommit: git(member.cwd, "commit-tree", head + "^{tree}", "-p", run.baseCommit, "-m", "Squash the engine change"),
+              summary: "Simulated a squash with a matching tree." } });
+        f.exitWithoutNativeSession(member.sessionId);
+      }
+      const done = await waitFor(read, item => item.run.status === "blocked" || item.register?.pass?.state === "done", 20000);
+      assert.equal(done.run.status, run.headCommit === run.baseCommit ? "ready-for-review" : "merged", done.run.reason);
+      return done;
+    } finally { await teams.close(); }
+  }
+
   async function reviewed(owner: Awaited<ReturnType<typeof makeGoal>>, value: number | undefined, profile?: RelayProfile, parent?: Stored) {
     const { goal } = owner, cycle = goal.cycles.length + 1;
     const id = randomUUID(), branch = "infinite/team-engine-" + id.slice(0, 8), createdAt = now();
-    const prepared = parent
-      ? await prepareTeamWorkspace(parent.run.workspace, root, id, branch, undefined, undefined, parent.run.headCommit)
-      : await prepareTeamWorkspaceFromMirror(source.mirrorPath(project.id), source.status(project.id).mirrorHead!, root, id, branch);
-    const { workspace: cwd, baseCommit } = prepared;
+    const startCommit = parent?.run.deliveryReceipt?.mergeCommit;
     const flags = { mission: false, handoff: false };
     const registered = registerPin({ ...flags, setting: objective?.register });
     const pinned = goalRecordDigest(owner, configured, registered);
@@ -161,6 +210,23 @@ export async function relayFixture(t: TestContext, options: { setup?: true; mixe
       nonGoals: goal.nonGoals, evidence: goal.evidence, allowedPaths: goal.allowedPaths, previousWork: formatPreviousWork(goal),
       deadlineAt: goal.deadlineAt, maxMembers: goal.maxMembers - goal.memberCount, ...(parent && { parentRunId: parent.run.id }),
       extendMinutes: 0, ceilingAt: goal.ceilingAt, record: pinned.digest });
+    let created: Stored | undefined;
+    if (options.delegation) {
+      const teams = openTeam();
+      try {
+        const request = { requestId: id, projectId: project.id, provider: lineup.coordinator.provider,
+          title: goal.title + " · " + cycle, objective: goal.objective, parallelism: goal.parallelism };
+        const gate = prepareRelay({ ...owner, relay: beginRelay(project.team?.optimizationRelay) }, { request, context, autonomy },
+          f.config, teams, () => {}, () => undefined);
+        await teams.createForGoal(request, context, lineup, false, autonomy, gate);
+        created = await waitFor(async () => f.readRecord<Stored>("team", id), row => row.prepared || row.run.status === "blocked", 20_000);
+        assert.ok(created.prepared, created.run.reason);
+      } finally { await teams.close(); }
+    }
+    const prepared = created?.run ?? (parent
+      ? await prepareTeamWorkspace(parent.run.workspace, root, id, branch, undefined, undefined, parent.run.headCommit, undefined, startCommit)
+      : await prepareTeamWorkspaceFromMirror(source.mirrorPath(project.id), source.status(project.id).mirrorHead!, root, id, branch));
+    const { workspace: cwd, baseCommit } = prepared;
     const plan = teamTaskPlanSchema.parse({ id: "engine", title: "Engine", instructions: "Tune the engine", paths: goal.allowedPaths,
       dependsOn: [], criterionRefs: { objectiveVersion: pinned.digest.version, criteria: ["c1"] } });
     async function member(role: TeamMember["role"], modelProfile: TeamModelProfile, base: string): Promise<TeamMember> {
@@ -184,7 +250,7 @@ export async function relayFixture(t: TestContext, options: { setup?: true; mixe
       assert.equal(applied.added.assumptions.length, cycle === 1 ? 1 : 0);
       owner.objectiveRecord = applied.record;
     }
-    const writer = await member("implementer", lineup.implementers[0]!, baseCommit);
+    const writer = await member("implementer", lineup.implementers[delivery && options.mixed && value === undefined ? 1 : 0]!, baseCommit);
     writer.taskId = plan.id;
     const change = value === undefined ? undefined : commit(writer.cwd, value);
     writer.report = { kind: "result", summary: change ? "Updated the engine" : "Checked the engine without edits" };
@@ -196,19 +262,24 @@ export async function relayFixture(t: TestContext, options: { setup?: true; mixe
     const { changes, changedPaths } = await collectIntegrationData(prepared, writer, change, head, { hasTask: true, at: now() });
     if (change) assert.ok(changes && changedPaths);
     else assert.equal(head, baseCommit);
-    const run: TeamRun = { ...prepared, id, projectId: project.id, provider: lineup.coordinator.provider, lineup, autonomy,
+    const run: TeamRun = created?.run ?? { ...prepared, id, projectId: project.id, provider: lineup.coordinator.provider, lineup, autonomy,
       title: goal.title + " · " + cycle, objective: goal.objective, parallelism: goal.parallelism, parallelismCeiling: 4,
       linearTracking: false, revision: 1, round: 0, status: "verifying", createdAt, updatedAt: now(), goal: context,
-      members: [manager, writer], decisions: [], steering: [], checks: [], events: [], headCommit: head,
-      intentCheck: intentCheckPin({ ...flags, autonomy, setting: objective?.intentCheck }), ...(registered && { register: "on" }),
-      tasks: [{ ...plan, revision: 1, memberId: writer.memberId, status: "integrated", commit: change,
-        summary: writer.report.summary, changedPaths }], changes };
-    const lineage = parent ? inheritDeliveryReviewLineage(parent.deliveryReviewLineage, baseCommit) : deliveryReviewLineageAtBase(baseCommit);
-    const stored: Stored = { run, root, fingerprint: digest({ id, goalId: goal.id, cycle }), receipts: {}, prepared: true,
-      source: parent ? { path: parent.run.workspace, head: baseCommit } : { path: project.path },
-      deliveryReviewLineage: advanceDeliveryReviewLineage(lineage, {
-        headBefore: baseCommit, headAfter: head, contributorFamilies: workspaceContributorFamilies(run, writer),
-      }), ...(profile && { relayProfileDigest: relayProfileDigest(profile) }) };
+      members: [], tasks: [], decisions: [], steering: [], checks: [], events: [],
+      intentCheck: intentCheckPin({ ...flags, autonomy, setting: objective?.intentCheck }), ...(registered && { register: "on" }) };
+    run.status = "verifying";
+    run.headCommit = head;
+    run.members.push(manager, writer);
+    run.tasks.push({ ...plan, revision: 1, memberId: writer.memberId, status: "integrated", commit: change,
+      summary: writer.report.summary, changedPaths });
+    run.changes = changes;
+    const lineage = parent && parent.run.status !== "merged" ? inheritDeliveryReviewLineage(parent.deliveryReviewLineage, baseCommit) : deliveryReviewLineageAtBase(baseCommit);
+    const stored: Stored = created ?? { run, root, fingerprint: digest({ id, goalId: goal.id, cycle }), receipts: {}, prepared: true,
+      source: parent ? { path: parent.run.workspace, head: parent.run.headCommit, startCommit } : { path: project.path },
+      ...(profile && { relayProfileDigest: relayProfileDigest(profile) }) };
+    stored.deliveryReviewLineage = advanceDeliveryReviewLineage(lineage, {
+      headBefore: baseCommit, headAfter: head, contributorFamilies: workspaceContributorFamilies(run, writer),
+    });
     if (checker) {
       run.members.splice(1, 0, checker);
       stored.intentCheck = { planMemberId: manager.memberId, checkerMemberId: checker.memberId, revision: 1, status: "done", failures: 0 };
@@ -222,6 +293,7 @@ export async function relayFixture(t: TestContext, options: { setup?: true; mixe
       const startedAt = now();
       const result = await session.run({ command: setup, phase: "setup", context: "setup" }, 30000);
       assert.equal(result.status, "passed");
+      assert.equal(result.exitCode, 0);
       run.checks.push({ command: setup, phase: "setup", startedAt, finishedAt: now(), receiptId: session.receipt.id,
         revision: run.revision, round: run.round, status: result.status, exitCode: result.exitCode, headCommit: head, output: result.output });
     }
@@ -237,29 +309,38 @@ export async function relayFixture(t: TestContext, options: { setup?: true; mixe
       status: result.status, exitCode: result.exitCode, headCommit: head, output: result.output });
     scanner.record(stored, run.checks.at(-1)!);
     stored.checkHead = head;
-    const reviewer = await member("reviewer", lineup.reviewer, head);
-    reviewer.report = { kind: "review", verdict: "approved", summary: "Reviewed" };
-    run.members.push(reviewer);
-    run.review = { verdict: reviewer.report.verdict, summary: reviewer.report.summary, revision: run.revision };
-    stored.deliveryReviewApproval = { reviewerMemberId: reviewer.memberId, headCommit: head, revision: run.revision, round: run.round };
-    run.status = "ready-for-review";
-    run.updatedAt = now();
-    const register = new TeamRegister({ holder: () => stored, configured: () => configured, workspace: () => cwd,
-      enqueue: async (_, work) => work(), save: () => f.writeRecord("team", run.id, stored), event: () => {}, prefix: () => undefined, now });
-    register.goals = goalRecordPort(() => owner, () => assert.fail("This goal has no host-tested assumptions to update"));
-    register.markReviewed(stored);
-    register.drain();
-    await register.idle();
+    if (delivery) {
+      run.delivery = structuredClone(delivery);
+      const completed = await reviewAndDeliver(owner, stored);
+      Object.assign(run, completed.run);
+    } else {
+      const reviewer = await member("reviewer", lineup.reviewer, head);
+      reviewer.report = { kind: "review", verdict: "approved", summary: "Reviewed" };
+      run.members.push(reviewer);
+      run.review = { verdict: reviewer.report.verdict, summary: reviewer.report.summary, revision: run.revision };
+      stored.deliveryReviewApproval = { reviewerMemberId: reviewer.memberId, headCommit: head, revision: run.revision, round: run.round };
+      run.status = "ready-for-review";
+      run.updatedAt = now();
+      const register = new TeamRegister({ holder: () => stored, configured: () => configured, workspace: () => cwd,
+        enqueue: async (_, work) => work(), save: () => f.writeRecord("team", run.id, stored), event: () => {}, prefix: () => undefined, now });
+      register.goals = goalRecordPort(() => owner, () => assert.fail("This goal has no host-tested assumptions to update"));
+      register.markReviewed(stored);
+      register.drain();
+      await register.idle();
+    }
     goal.cycles.push({ teamId: run.id, cycle, goalRevision: context.revision, status: run.status, startedAt: run.createdAt, autonomy,
-      finishedAt: now(), baseCommit, headCommit: head, memberCount: run.members.length, workspace: cwd, branch, reason: run.reason });
+      finishedAt: now(), baseCommit, headCommit: head, memberCount: run.members.length, workspace: cwd, branch: run.branch, reason: run.reason });
     goal.memberCount += run.members.length;
     goal.updatedAt = now();
     return f.readRecord<Stored>("team", run.id);
   }
 
   const calibrationOwner = await makeGoal();
-  const first = await reviewed(calibrationOwner, 120);
+  const anchor = delivery ? await reviewed(calibrationOwner, 120) : undefined;
+  const first = await reviewed(calibrationOwner, anchor ? undefined : 120, undefined, anchor);
   const second = await reviewed(calibrationOwner, undefined, undefined, first);
+  calibrationOwner.goal.status = "ready-for-review";
+  f.writeRecord("goal", calibrationOwner.goal.id, { ...calibrationOwner, fingerprint: "calibration", receipts: {} });
   const baseline = first.run.headCommit!;
   assert.equal(second.run.headCommit, baseline);
   git(project.path, "fetch", "--no-tags", "--", first.run.workspace, baseline);
@@ -275,10 +356,13 @@ export async function relayFixture(t: TestContext, options: { setup?: true; mixe
   const owner = await makeGoal();
   const older = await reviewed(owner, 114, profile);
   const current = await reviewed(owner, 113, profile, older);
-  const records = [first, second, older, current];
-  const isolation = { config: f.config, sprites, projectContexts, history: [older, current], projectId: project.id, lineup: owner.goal.lineup };
+  const records = [...(anchor ? [anchor] : []), first, second, older, current];
+  const relayPermissions = openTeam()["permissions"];
+  const isolation = { config: f.config, sprites, projectContexts, relayPermissions, history: [older, current], projectId: project.id, lineup: owner.goal.lineup };
   const input: RelayEvidenceInput = { goal: owner.goal, objective: owner.objectiveRecord, configured, cycle: 3, requestId: randomUUID(),
-    parentRunId: current.run.id, baseCommit: current.run.headCommit, policy, setup, lookup: id => records.find(item => item.run.id === id), used: false,
+    parentRunId: current.run.id, baseCommit: current.run.deliveryReceipt?.mergeCommit ?? current.run.headCommit, policy, setup, delivery,
+    permissionHistory: previous => permissionHistory(f.config, project.id, relayPermissions, previous),
+    calibrationOwner: id => id === calibrationOwner.goal.id ? calibrationOwner : undefined, lookup: id => records.find(item => item.run.id === id), used: false,
     capabilities: { ...goalRelayIsolation(isolation), pendingPermission: false, repair: false, experiment: false } };
-  return { f, openTeam, sprites, streams, commands, state, projectContexts, source, readPins, owner, profile, calibrationOwner, first, second, older, current, records, input, isolation };
+  return { f, openTeam, agent, enroll, sprites, streams, commands, state, projectContexts, source, readPins, owner, profile, calibrationOwner, anchor, first, second, older, current, records, input, isolation };
 }

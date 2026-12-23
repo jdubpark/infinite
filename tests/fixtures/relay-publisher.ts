@@ -108,7 +108,8 @@ export async function relayPublisherFixture(t: TestContext, overrides: Partial<R
   }), { mode: 0o600 });
   const settings = validateProxyConfig({ listen: { host: "127.0.0.1", port: 0 }, grantKeyFile: keyPath, tokenDirectory,
     githubCli: "/usr/bin/false", upstream });
-  const proxy = createGithubProxy({ config: settings, key, log() {} });
+  const options = { config: settings, key, log() {} };
+  const proxy = createGithubProxy(options);
   const proxyUrl = await listen(proxy, t);
   const config = { autonomy: { boundary: { github: { proxyUrl, keyPath } } } };
   return { config, scope, owner: { trustedUid: process.getuid!() }, state, remote, writes, proxy, key };

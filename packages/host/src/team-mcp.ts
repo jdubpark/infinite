@@ -6,7 +6,7 @@ import { basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { teamReportSchema } from "./team-types.js";
-import { missionAssignment, reportErrorMessage, submitMissionReport, submitTeamReport } from "./team-report-client.js";
+import { missionAssignment, reportErrorMessage, requestPublication, submitMissionReport, submitTeamReport } from "./team-report-client.js";
 import { missionReportArgumentsSchema } from "./mission-types.js";
 import { ENTRY_TOOLS_ENV, EntryError, entryErrorMessage, submitEntryCall, type EntryCall } from "./team-entry-client.js";
 import { memberEntryPostSchema, memberListQuerySchema } from "./evidence/member-entry.js";
@@ -25,6 +25,14 @@ const tool = {
 };
 export const teamReportToolInputSchema = tool.inputSchema;
 const missionArgumentsSchema = missionReportArgumentsSchema;
+const publicationArguments = z.strictObject({ action: z.enum(["inspect", "create", "merge"]) });
+const publicationTool = {
+  name: "publication",
+  description: "Inspect the reviewed branch, open its pull request, or merge that pull request under the pinned policy. Inspect after an uncertain result. Never repeat a write.",
+  inputSchema: z.toJSONSchema(publicationArguments, { target: "draft-7" }),
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+};
+
 const ENTRY_ARGUMENTS = z.object({ entry: memberEntryPostSchema }).strict();
 const ENTRY_GET_ARGUMENTS = z.object({ entryId: z.uuid() }).strict();
 const ENTRY_TOOL_NAMES: ReadonlySet<string> = new Set(["entry_post", "entry_list", "entry_get"]);
@@ -61,6 +69,7 @@ export async function runTeamMcp() {
   const handoff = Boolean(process.env.INFINITE_HANDOFF_SESSION);
   const mission = !handoff && Boolean(missionAssignment());
   const withEntryTools = !handoff && !mission && process.env[ENTRY_TOOLS_ENV] === "1";
+  const publisher = !handoff && !mission && !withEntryTools && process.env.INFINITE_RELAY_PUBLICATION === "1";
   const selectedTool = handoff ? { name: "handoff", description: HANDOFF_INSTRUCTIONS,
     inputSchema: z.toJSONSchema(handoffRequestSchema, { target: "draft-7" }), outputSchema: outputSchemas.handoff,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } }
@@ -106,12 +115,21 @@ export async function runTeamMcp() {
       if (request.params !== undefined && (!isObject(request.params) || request.params.cursor !== undefined)) {
         await error(id, -32602, "This tool list has no pagination cursor."); return;
       }
-      await result(id, { tools: withEntryTools ? [selectedTool, ...entryTools] : [selectedTool] }); return;
+      await result(id, { tools: withEntryTools ? [selectedTool, ...entryTools] : publisher ? [selectedTool, publicationTool] : [selectedTool] }); return;
     }
     if (request.method !== "tools/call") { await error(id, -32601, "Unknown MCP method."); return; }
     const params = request.params;
     if (!isObject(params) || typeof params.name !== "string" || !isObject(params.arguments)) {
       await error(id, -32602, "A tool call requires a name and arguments object."); return;
+    }
+    if (publisher && params.name === publicationTool.name) {
+      try {
+        const publication = await requestPublication(publicationArguments.parse(params.arguments).action);
+        await result(id, { content: [{ type: "text", text: JSON.stringify(publication) }], isError: false });
+      } catch (failure) {
+        await result(id, { content: [{ type: "text", text: reportErrorMessage(failure) }], isError: true });
+      }
+      return;
     }
     const entryCall = params.name !== selectedTool.name;
     if (entryCall && !(withEntryTools && ENTRY_TOOL_NAMES.has(params.name))) { await error(id, -32602, `Unknown tool. Only ${availableTools} ${withEntryTools ? "are" : "is"} available.`); return; }

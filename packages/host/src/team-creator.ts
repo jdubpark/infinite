@@ -7,6 +7,7 @@ import { dirname, resolve } from "node:path";
 import { autonomyOf, type AutonomyMode } from "./autonomy.js";
 import { relayBinding, type RelayPermissionHost } from "./goal-relay-authority.js";
 import { relayPlacement, relayWorkspaceSetup } from "./goal-relay-placement.js";
+import { relayedMergeLineage } from "./goal-relay-isolation.js";
 import type { RelayGate } from "./goal-relay-launch.js";
 import { createTeamSchema, currentPermissions, DEFAULT_STORAGE_FLOOR, lineupProfiles, teamGoalContextSchema, teamLineupSchema, type CreateTeam, type TeamGoalContext, type TeamLineup, type TeamRun, type TeamView } from "./team-types.js";
 import { teamModelLaunch } from "./launch.js";
@@ -296,7 +297,9 @@ export class TeamCreator {
           return this.host.startInProject(run.projectId, prepareWorkspace);
         }, workspace => {
           Object.assign(run, workspace); run.headCommit = workspace.baseCommit; stored.prepared = true;
-          stored.deliveryReviewLineage = internal?.handoff || (parent && parent.status !== "merged")
+          stored.deliveryReviewLineage = run.relayApplied && run.delivery
+            ? relayedMergeLineage(stored, this.host.config, this.host.records)
+            : internal?.handoff || (parent && parent.status !== "merged")
             ? inheritDeliveryReviewLineage(parent && this.host.record(parent.id).deliveryReviewLineage, workspace.baseCommit)
             : deliveryReviewLineageAtBase(workspace.baseCommit);
           this.host.emit(stored, "run.prepared", [], {}, { baseCommit: run.baseCommit }); this.host.event(stored, "Isolated project ready. Starting the project manager.");

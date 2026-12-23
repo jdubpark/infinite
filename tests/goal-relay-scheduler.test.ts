@@ -5,8 +5,10 @@ import assert from "node:assert/strict";
 import { GoalService } from "../packages/host/src/goals.js";
 import { beginRelay, type RelayDecision, type RelayJournal } from "../packages/host/src/goal-relay-launch.js";
 import { assertRelayPlacement, relayPlacement } from "../packages/host/src/goal-relay-placement.js";
+import { relayPublisherReady } from "../packages/host/src/relay-publisher.js";
 import { resolveLimitFallback, teamLineupSchema } from "../packages/host/src/team-types.js";
 import type { Stored } from "../packages/host/src/teams.js";
+import { relayPublisherFixture } from "./fixtures/relay-publisher.js";
 import { waitFor } from "./helpers.js";
 import { relayFixture } from "./helpers/relay-fixture.js";
 
@@ -161,13 +163,32 @@ test("the scheduler narrows only the clean worker pool and runs each checkout se
   assert.doesNotMatch(context.bytes.toString(), /isolationDigest|relayApplied|gpt-6.2-sol|infinite-metric latency|Private prior strategy/);
 });
 
-test("a squash uses the merge as the next base and keeps the approved head on the checks", { timeout: 120_000 }, async t => {
-  const { f, openTeam, owner, older, current, input } = await relayFixture(t, { delivery: true });
+for (const scenario of ["unconfigured", "publication disabled before launch", "clean"] as const)
+test(`a squash keeps the approved head on the checks and starts at the merge (${scenario})`, { timeout: 120_000 }, async t => {
+  const { f, openTeam, owner, older, current, input, sprites, streams } = await relayFixture(t,
+    scenario === "unconfigured" ? { delivery: true } : { delivery: true, mixed: true });
   const { goal } = owner;
   const base = current.run.deliveryReceipt!.mergeCommit;
   assert.notEqual(base, current.run.headCommit);
   assert.equal(current.run.baseCommit, older.run.deliveryReceipt!.mergeCommit);
+  const publisher = scenario === "unconfigured" ? undefined : await relayPublisherFixture(t, { repository: input.delivery!.repository });
+  if (publisher) {
+    delete f.config.source;
+    f.config.autonomy = publisher.config.autonomy;
+    sprites.config.members!.roles.push("delivery");
+    const ready = await relayPublisherReady(f.config, undefined, publisher.owner);
+    assert.equal(ready, true);
+    sprites.relayPublisher = { ready: () => ready };
+  }
   const teams = openTeam();
+  if (publisher) assert.deepEqual(teams.relayReadiness(goal.projectId), { ready: true, reasons: [] });
+  if (scenario === "publication disabled before launch") {
+    const create = teams.createForGoal.bind(teams);
+    teams.createForGoal = async (...args) => {
+      f.config.teams!.publishHeads = false;
+      return create(...args);
+    };
+  }
   f.writeRecord("goal", goal.id, { ...owner, fingerprint: "fixture", receipts: {}, relay: beginRelay(input.policy) });
   const goals = new GoalService(f.config, f.key, teams);
   t.after(async () => { await goals.close(); await teams.close(); });
@@ -176,19 +197,52 @@ test("a squash uses the merge as the next base and keeps the approved head on th
   await goals.close();
   assert.ok(next.activeTeamId, next.reason);
   const id = next.activeTeamId;
-  const stored = await waitFor(async () => f.readRecord<Stored>("team", id), value => value.prepared || value.run.status === "blocked", 20_000);
+  const read = async () => f.readRecord<Stored>("team", id);
+  const stored = await waitFor(read, value => value.prepared || value.run.status === "blocked", 20_000);
   assert.ok(stored.prepared, stored.run.reason);
   assert.equal(stored.run.baseCommit, base);
   assert.equal(stored.source?.head, current.run.headCommit);
   assert.equal(stored.source?.startCommit, base);
-  assert.equal(stored.run.relayApplied, undefined);
   assert.deepEqual(stored.run.delivery, input.delivery);
   const [receipt] = f.readRecord<GoalState>("goal", goal.id).relay.recent;
-  assert.equal(receipt.reason, "isolation");
   assert.equal(receipt.baseCommit, base);
   assert.equal(receipt.reviewedHead, current.run.headCommit);
-  assert.equal(receipt.effective, "ordinary");
   assert.deepEqual(receipt.receiptIds, [older, current].map(item => item.register!.pass!.receipts![0]!.handle));
+  assert.equal(receipt.proposed, publisher ? "clean" : "ordinary", receipt.reason);
+  if (scenario !== "clean") {
+    assert.equal(stored.run.relayApplied, undefined);
+    assert.equal(stored.run.goal?.previousWork.length, 2);
+    assert.equal(receipt.reason, "isolation");
+    assert.equal(receipt.effective, "ordinary");
+    return;
+  }
+  assert.equal(receipt.reason, "eligible");
+  assert.equal(receipt.effective, "clean");
+  assert.equal(stored.run.relayApplied, true);
+  assert.deepEqual(stored.run.goal?.previousWork, []);
+  assert.deepEqual(older.deliveryReviewLineage?.families, ["claude"]);
+  assert.deepEqual(current.deliveryReviewLineage?.families, ["gpt"]);
+  assert.deepEqual(stored.deliveryReviewLineage, { headCommit: base, families: ["claude", "gpt"], unknown: false });
+  await teams.close();
+  const before = streams.length;
+  const restored = openTeam();
+  t.after(() => restored.close());
+  restored.start();
+  const launched = await waitFor(read, row => row.run.status === "blocked" || row.run.members[0]?.status === "running", 30_000);
+  const planner = launched.run.members[0];
+  assert.ok(planner?.sprite?.name, launched.run.reason);
+  assert.equal(planner.role, "project-manager");
+  assert.equal(planner.status, "running");
+  assert.equal(planner.baseCommit, base);
+  assert.deepEqual(launched.deliveryReviewLineage, stored.deliveryReviewLineage);
+  const context = streams.slice(before).find(({ command }) => command.argv.at(-1) === ".git/infinite-team-context.json");
+  assert.ok(context && publisher);
+  const guest = JSON.parse(context.bytes.toString());
+  assert.equal(guest.runId, id);
+  assert.equal(guest.authority.delivery, undefined);
+  const { keyPath, proxyUrl } = publisher.config.autonomy.boundary.github;
+  for (const field of [keyPath, proxyUrl, input.delivery!.repository]) assert.ok(!context.bytes.includes(field));
+  assert.deepEqual(publisher.writes, []);
 });
 
 for (const scenario of ["unchanged", "replaced", "workspace", "late"] as const)

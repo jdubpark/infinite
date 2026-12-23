@@ -461,6 +461,7 @@ export function buildLaunch(
   codeMode = false,
   nativeArgCount = 0,
   node?: string,
+  isolatedPublication = false,
 ): AgentProfile {
   const args = [...profile.args];
   const hostEgressEnvVars = egressConfigured ? EGRESS_ENVIRONMENT_NAMES : [];
@@ -482,6 +483,7 @@ export function buildLaunch(
   if (team && provider === "claude") {
     if (!hooks) throw new Error("Claude team reporting requires its authenticated report channel");
     const development = relayPath.endsWith(".ts");
+    if (isolatedPublication) args.push("--strict-mcp-config", "--disable-slash-commands", "--tools", "Read,Glob,Grep");
     args.push("--mcp-config", JSON.stringify({ mcpServers: { infinite_team: {
       type: "stdio",
       command: node ?? process.execPath,
@@ -491,6 +493,7 @@ export function buildLaunch(
         INFINITE_HOOK_TOKEN: "${INFINITE_HOOK_TOKEN}",
         INFINITE_TEAM_ASSIGNMENT: "${INFINITE_TEAM_ASSIGNMENT}",
         INFINITE_MISSION_ASSIGNMENT: "${INFINITE_MISSION_ASSIGNMENT:-}",
+        ...(isolatedPublication ? { INFINITE_RELAY_PUBLICATION: "1" } : {}),
         ...(withEntryTools ? { INFINITE_TEAM_ENTRY_TOOLS: "1" } : {}),
       },
     } } }));

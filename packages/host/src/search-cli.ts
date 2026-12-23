@@ -116,6 +116,10 @@ const roleBlockerMessages = new Map<RelayRoleBlocker, string>([
   ["golden-unavailable", "The required Sprite golden toolchain is unavailable."],
   ["profile-ineligible", "A required profile is ineligible for Sprite placement."],
   ["no-independent-checker", "No independent checker covers every possible plan author."],
+  ["merge-required", "A clean cycle needs a verified merge baseline. Pull request projects keep ordinary handoffs."],
+  ["source-mismatch", "Delivery needs the configured GitHub source repository and base branch."],
+  ["publication-disabled", "Publishing reviewed heads is disabled."],
+  ["publisher-unavailable", "The host could not authenticate the isolated GitHub publisher."],
   ["replay-ineligible", "Replay cannot use Sprite member placement."],
 ]);
 
@@ -160,7 +164,7 @@ function statusLines(status: SearchStatus): string[] {
       lines.push("The host will keep the ordinary handoff.");
       for (const reason of readiness.blockedBy) {
         lines.push(`  ${relayReasons.get(reason) ?? clean(reason)}`);
-        const role = reason === "reviewer-isolation" ? "reviewer" : reason === "intent-check-isolation" ? "intent-checker" : undefined;
+        const role = reason === "delivery-isolation" ? "delivery" : reason === "reviewer-isolation" ? "reviewer" : reason === "intent-check-isolation" ? "intent-checker" : undefined;
         for (const blocker of role ? readiness.roleBlockers?.[role] ?? [] : []) {
           const message = roleBlockerMessages.get(blocker);
           if (message) lines.push(`    ${message}`);

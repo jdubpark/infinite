@@ -1,5 +1,7 @@
 import { request } from "node:http";
 import { Duplex } from "node:stream";
+import type { CodexReviewLink } from "./codex-link.js";
+import type { CodexReviewerConfig } from "./codex-runtime.js";
 import { HttpSpritesApi } from "./api.js";
 import { lockMember, SpriteLockdownError } from "./guest-boot.js";
 import { RUNNER } from "./launch-guest.js";
@@ -17,6 +19,7 @@ export interface SpriteBootstrap {
   apiVersion: string;
   outFrom?: number;
   resume?: true;
+  codexReviewer?: CodexReviewerConfig;
 }
 
 interface Replay {
@@ -31,6 +34,7 @@ interface WorkerHooks {
   token: string;
   teamRunId: string;
   channelRun(): number | undefined;
+  review?: CodexReviewLink;
 }
 
 interface WorkerEvents {
@@ -133,6 +137,7 @@ function attach(bootstrap: SpriteBootstrap, ledger: HostLedger, runId: string, e
 
 export class SpritePty {
   private readonly client: SpriteLinkClient;
+  private readonly review?: CodexReviewLink;
   private data!: (data: string) => void;
   private exit!: (exit: SpriteExit) => void;
   private disconnected?: number;
@@ -149,6 +154,7 @@ export class SpritePty {
       this.pid = replay.pid ?? 0;
     }
     const ready = replay ? new Promise<void>(resolve => { this.releaseHooks = resolve; }) : undefined;
+    this.review = hooks.review;
     this.client = new SpriteLinkClient({
       epoch: bootstrap.epoch, outFrom: bootstrap.outFrom ?? 0,
       open: typeof source === "function" ? source : attach(bootstrap, source, hooks.teamRunId, async retired => {
@@ -164,26 +170,28 @@ export class SpritePty {
       onState: event => this.connection(event),
       onRecord: record => this.record(record),
       onHook: async (frame, signal) => {
+        if (this.review) return { status: 403, type: "", body: "" };
         if (this.replay) await ready;
         signal.throwIfAborted();
         return forward(frame, signal, hooks);
       },
     });
+    this.review?.connect(() => this.kill("SIGTERM"));
   }
 
   get online() { return this.client.connected; }
   get screenCursor() { return this.replay ? undefined : this.client.screenCursor; }
-  get inputGeneration() { return this.replay ? undefined : this.client.inputGeneration; }
-  get answerGeneration() { return this.replay || this.partial.length ? undefined : this.client.answerGeneration; }
-  prepareInput(prompt: () => string | undefined) { return this.replay ? undefined : this.client.prepareInput(prompt); }
+  get inputGeneration() { return this.replay || this.review ? undefined : this.client.inputGeneration; }
+  get answerGeneration() { return this.replay || this.review || this.partial.length ? undefined : this.client.answerGeneration; }
+  prepareInput(prompt: () => string | undefined) { return this.replay || this.review ? undefined : this.client.prepareInput(prompt); }
 
   onData(handler: (data: string) => void) { this.data = handler; }
   onExit(handler: (exit: SpriteExit) => void) { this.exit = handler; }
-  write(data: string | Uint8Array, receipt?: FrameReceipt) { this.client.write(data, receipt); }
+  write(data: string | Uint8Array, receipt?: FrameReceipt) { if (!this.review) this.client.write(data, receipt); }
   resize(cols: number, rows: number) { this.client.resize(cols, rows); }
-  kill(signal = "SIGHUP", receipt?: FrameReceipt) { this.client.signal(signal, receipt); }
-  relaunch(argv: string[]) { this.client.relaunch(argv); }
-  close() { this.client.close(); this.releaseHooks?.(); }
+  kill(signal = "SIGHUP", receipt?: FrameReceipt) { this.review?.close(); this.client.signal(signal, receipt); }
+  relaunch(argv: string[]) { if (!this.review) this.client.relaunch(argv); }
+  close() { this.review?.close(); this.client.close(); this.releaseHooks?.(); }
 
   private admit() {
     if (this.welcomed === undefined || this.replay?.pendingOutput || this.replay?.pendingStart !== undefined) return;
@@ -202,6 +210,7 @@ export class SpritePty {
       this.admit();
     } else if (event.state === "down" || event.state === "failed") {
       this.welcomed = undefined;
+      if (this.review && this.disconnected === undefined) this.kill("SIGTERM");
       if (this.disconnected === undefined) {
         this.disconnected = Date.now();
         this.events.connected(false);
@@ -243,7 +252,13 @@ export class SpritePty {
       this.pid = record.pid;
       this.events.started(record.pid);
     }
-    if (record.k === "o") {
+    if (record.k === "o" && this.review) {
+      this.review.receive(Buffer.from(record.d, "base64"), {
+        write: text => this.client.write(text),
+        progress: text => this.data(text + "\r\n"),
+        stop: () => this.kill("SIGTERM"),
+      });
+    } else if (record.k === "o") {
       const chunk = Buffer.from(record.d, "base64");
       const bytes = this.partial.length ? Buffer.concat([this.partial, chunk]) : chunk;
       const end = completeUtf8Length(bytes);
@@ -265,7 +280,8 @@ export class SpritePty {
     }
     if (this.replay?.pendingOutput) this.mismatch();
     if (exit.lost) this.events.link({ from: Math.min(this.lastRecord, to), to, lost: true });
-    this.exit(exit);
+    this.review?.close();
+    this.exit(this.review && !this.review.completed ? { ...exit, exitCode: 1 } : exit);
   }
 }
 

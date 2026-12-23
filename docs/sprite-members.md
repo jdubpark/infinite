@@ -8,11 +8,11 @@ Infinite can launch a Claude Code or Antigravity team member in its own Fly Spri
 
 Phase 1 runs Claude Code and Antigravity members entirely inside a Sprite. It covers scouts, project managers, implementers, reviewers, integrators and optional intent checkers. Three kinds of session stay on the host:
 
-- delivery, because it publishes through the host's GitHub proxy;
+- ordinary delivery, which uses the host GitHub proxy,
 - permission coordinators and mission coordinators, because they decide for other sessions;
 - interactive sessions.
 
-Phase 2 moves Codex members. Codex keeps its conversation and ChatGPT login in an app-server on the host and runs tools in the Sprite through `codex exec-server`, using the host's existing Codex executor path. Phase 3 reattaches running members after the worker process or the host machine dies.
+A clean optimization relay can place a Claude Code delivery member in a Sprite. Codex reviewers and intent checkers can use a read-only Sprite viewer. Both paths require the [clean relay settings](#clean-relay-roles).
 
 ## Placement
 
@@ -20,7 +20,7 @@ The team launcher chooses placement at the first launch. Omit `sprites.members` 
 
 Add `intent-checker` to the explicit roles list to isolate read-only plan checks. The checker skips member setup. A clean optimization relay requires an isolated checker whenever the project requires a plan check. If the check cannot finish, the host holds the plan. A clean relay never falls back to a host worker.
 
-The member's provider overrides the run's provider. Claude Code requires `connectors.claude`. Antigravity requires `connectors.agyCloudCode`, `connectors.agyUserInfo` and a ready host token refresher. Replays and Codex members stay on the host.
+The member's provider overrides the run's provider. Claude Code requires `connectors.claude`. Antigravity requires `connectors.agyCloudCode`, `connectors.agyUserInfo` and a ready host token refresher. Replays and ordinary Codex members stay on the host.
 
 The launcher translates the composed prompt and team context before it saves a placement. Routes, shell redirects and documentation links can contain absolute paths. If the translated text still names a private host directory, the member runs on the host and the run records the reason. The launcher checks the host state, run and socket directories, the team workspace root, every project root and the host account's home. It checks both configured and resolved paths.
 
@@ -33,6 +33,27 @@ The host keeps `member.scratchDirectory` in the run's `scratch/<memberId>` direc
 The budget gate does not change placement. A gate hold keeps a Sprite member `queued` with the hold's reason, the way the spend fuse holds launches today. It never switches a member to a paid API key.
 
 The session keeps `executionLocation: "cloud"`, so clients see no new value. Its `runtime.transport` becomes `sprite`, and the runtime records the Sprite name and both guest directories. The session's `cwd` remains the host working copy where the host applies collected work.
+
+### Clean relay roles
+
+Only a clean goal cycle can use these paths. The owner must separately approve the metric profile. Preserve the enrolled reviewer, coordinator and permission settings. Include the project in `sprites.members.projects` and list every required role under `sprites.members.roles`. An explicit list replaces the defaults. The host checks the golden image against its current runtime before launch.
+
+**Codex review.** The model runs in an ephemeral host app-server thread. A fresh Sprite exposes the assigned Git snapshot and team context. The only model tools are `inspect` and `report`. The viewer reads committed content without a shell tool. An approval requires all context pages and the whole unfiltered diff. A missing page, changed assignment or interrupted turn prevents approval. The viewer receives no ChatGPT login.
+
+The installation requires owner approval on Linux.
+
+1. Keep the existing standard Codex profile for `gpt-6.3-astra` at `xhigh`, strong tier, without a fallback. Include `reviewer` and, when required, `intent-checker` in the roles.
+2. Install the stock 0.179.0 executable at `/opt/infinite-codex-reviewer/bin/codex` and the shipped [wrapper](../deploy/ubuntu/codex-reviewer.sh) at `/usr/local/libexec/infinite/codex-reviewer`. Root must own both files and their parent directories. No group or other user may write them. Permit the host service to run only that wrapper with no arguments as the separate `infinite-codex-reviewer` user.
+3. Have the owner sign in separately to the approved ChatGPT account. Use the wrapper's dedicated file login directory and mode checks. Never copy an active provider home, share refresh tokens or add project rules there. The wrapper serializes access to the login and uses a fresh working directory, home, temporary files and database for each process.
+4. Pin the executable's SHA-256 in `sprites.codexReviewer.binarySha256`. Pin `accountSha256` in the same object to the lowercase SHA-256 of the UTF-8 bytes of `JSON.stringify([userId, account.workspaceName, account.planType])` from the approved `account/read` response. Keep both digests in private host configuration. The host checks the wrapper, binary, account, model and restricted thread before it offers the role.
+
+**Delivery.** Add `delivery` only for a strong Claude Code coordinator on a merge project. The source and delivery repository and base branch must agree. Enable host head publication, remove remote overrides and use the matching [GitHub proxy](../scripts/github-proxy.mjs) on the configured loopback boundary. A successful challenge proves that the proxy speaks the expected protocol. GitHub still decides whether the app may act on the repository.
+
+After checks and independent approval, the host can create the run branch at the reviewed head. The delivery member can request inspection, PR creation or merge through the `publication` tool. The host derives the target from the sealed assignment. It sends no GitHub credentials to the member. It records each write attempt before sending it and refuses to adopt an unexpected PR. If a create reply is lost, inspect the remote state before continuing. A lost merge reply needs a fresh observation of the recorded PR. The host also requires a delivery report and validates the resulting commit against the project mirror.
+
+The proxy requires passing checks and a clean, mergeable PR without a merge queue. It rechecks the base and submits the reviewed head as GitHub's merge precondition. The base can still move during the write. Keep branch protection enabled. A conflicting result blocks the next cycle. The host bounds rebase verification to 32 commits.
+
+Inspect `relayReadiness.roleBlockers` in the [project status](cli.md) before starting a new goal. A missing role, unverified account or unavailable publisher keeps the ordinary goal policy in effect. Drain any active clean cycle before changing these settings.
 
 ## Golden image
 
@@ -185,7 +206,7 @@ The current `hook-relay` request timeout is 1.5 seconds. The proposed limits of 
 
 ## Host side
 
-The worker attaches as root over a fresh exec WebSocket. It opens a link to the existing member runner. The worker starts no local provider.
+The worker attaches as root over a fresh exec WebSocket. It opens a link to the existing member runner. Only the isolated Codex viewer uses a provider process on the host.
 
 The worker records the remote PID as `spritePid` and leaves `pid` unset. A missing worker does not prove the member exited. The host requires a matching ledger record and a Sprite lookup that confirms absence. An unresolved reservation retains its session slot. If the ledger has no record for the Sprite, admission releases the slot and the worker closes the link without reporting a provider exit. The worker retries an unreadable ledger. Local process inspection and retirement skip these sessions.
 
@@ -196,6 +217,8 @@ The worker checks the team run ID on reports and entries and the current provide
 On reconnect the worker journals `spriteLink` with the disconnect time, reconnect time and a loss flag. Session activity shows both times. A lost exit or an exit with a partial UTF-8 character marks the output tail incomplete. The worker pauses the quiet clock while disconnected. A network reconnect keeps the same epoch and instance.
 
 ### Worker recovery
+
+An interrupted Codex viewer cannot resume its review thread. The host checks the failed worker and assignment, blocks the run and requests a cold stop of the owned Sprite. It reads the Sprite status again even if the stop reply was lost. A confirmed stop records a failed exit with incomplete output. An unconfirmed stop retains the session slot. The host retries after 30 seconds or checks again after restart. Confirmed absence follows the loss path.
 
 The API checks for missing workers when it first lists sessions at startup and on later session reads. If the worker socket does not answer, the host checks the worker's process identity, the current assignment and the sealed team record. It requires a live reservation for the same run and member, a started launch operation and an organization lookup of the same owned Sprite. Confirmed absence follows the loss path. A stopped, settled, lost or retiring member cannot resume.
 
@@ -251,7 +274,7 @@ If a final collect cannot succeed, the owner can discard uncollected work with `
 | Network loss | The worker reconnects from `spriteOutSeq` with the same epoch and instance. The provider keeps running. Detachment starts the 5 second offline wait for hooks. |
 | Runner restart during relaunch | If the log has advanced past `relaunchAfter`, a start or start failure reached disk and the runner counts that input as applied. Otherwise the host retries it. The runner resolves the intent before it adds a lost exit for an unmatched start. |
 | Mid-launch API restart | The launch operation resumes from the reserved Sprite name. |
-| Worker process death or host reboot (phase 3) | The host resumes each eligible worker once in its original session. The runner replays output after `spriteOutSeq` and resends pending hooks. Session activity labels the gap. The run keeps the assignment. The worker checks input receipts against the runner. The worker holds terminal control until replay catches up. When a failure budget or the hourly replacement limit stops recovery, one run event gives the reason and the owner retry route. |
+| Worker process death or host reboot (phase 3) | The host handles isolated Codex viewers as described in [worker recovery](#worker-recovery). It resumes each other eligible worker once in its original session. The runner replays output after `spriteOutSeq` and resends pending hooks. Session activity labels the gap. The run keeps the assignment. The worker checks input receipts against the runner. The worker holds terminal control until replay catches up. When a failure budget or the hourly replacement limit stops recovery, one run event gives the reason and the owner retry route. |
 | Scoped token returns 404 | The worker keeps retrying. It checks the matching run and member in the sealed host ledger before reconnecting. A scoped 404 cannot establish loss. |
 | Sprite lost | The host confirms absence with the organization token. The worker observes the deleted ledger entry and reports a lost exit. Explicit host retirement also ends reconnection. |
 
@@ -273,5 +296,5 @@ If a final collect cannot succeed, the owner can discard uncollected work with `
    - the `sprite` session transport in stored-session validation.
 2. The runner and its link protocol, tested in isolation with a fake provider.
 3. The launch builder, Sprite environment allowlist, launch operation, and collect, with a team run of two implementers on real Sprites.
-4. Codex through the host app-server and a Sprite exec-server (phase 2).
+4. Clean Codex reviews through the host app-server and a read-only Sprite viewer.
 5. Worker recovery after process death or a host reboot (phase 3). The host reattaches to the same runner, continues the encrypted journal and retains the member's assignment and session slot. It waits for replay before accepting answers and checks input delivery against the runner. It counts preparation failures, consecutive worker failures and hourly starts separately.

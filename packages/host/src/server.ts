@@ -54,7 +54,6 @@ import { ownerSignal, SignalRequestError, type OwnerSignalInput } from "./outcom
 import { recordHindsightFromScan } from "./hindsight-signal.js";
 import { COMMIT_ID, HOLD_DAYS_DEFAULT } from "./outcome-hold.js"; import { BaseScanner } from "./outcome-scan.js";
 import { profileKeyOf } from "./config-identity.js";
-import { lineupProfiles } from "./team-types.js";
 import { Blackboard } from "./evidence/blackboard.js";
 import { ENTRY_KINDS } from "./evidence/entry-types.js";
 import { usagePlanSchema } from "./usage-api.js";
@@ -72,7 +71,7 @@ import { parseGoalCreateBody } from "./objective-input.js";
 import { routingRoutes } from "./routing-routes.js";
 import { spawnTeamBundle } from "./team-workspace.js";
 import { signalGroup, watchLeader } from "./process-group.js";
-import { createTeamSchema, teamContinueSchema, teamMutationSchema, teamDeliveryReconcileSchema, teamVerificationReconcileSchema, teamProcessesEndedSchema, teamActionSchema, teamTaskRatingSchema, teamParallelismSchema } from "./team-types.js";
+import { lineupProfiles, createTeamSchema, teamContinueSchema, teamMutationSchema, teamDeliveryReconcileSchema, teamVerificationReconcileSchema, teamProcessesEndedSchema, teamActionSchema, teamTaskRatingSchema, teamParallelismSchema } from "./team-types.js";
 import { scorecardFromRows, type ProfileIdentityOf } from "./scorecard.js";
 import { profileIdentity } from "./run-events.js";
 import { CellQueryRefused, type CellQuery, type CostLookup } from "./outcome-cells.js";
@@ -387,6 +386,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     catch { return "inactive" as const; }
   };
   const headlessChannel = new HeadlessPermissionChannel({ key, target: manager.socketTarget, legacySockets: () => manager.activePermissionSockets(), sessions: manager, services: permissionAgent,
+    publication: (session, action) => teams.relayDelivery.request(session, action),
     teamLive: session => teams.permissionAgentLive(session), teamTask: session => teams.permissionAgentTask(session) });
   permissionAgent.headless = headlessChannel;
   manager.useHeadlessChannel(headlessChannel);
@@ -2115,7 +2115,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     void repositoryBriefings?.start().catch(() => {});
     understandingRuntime.start();
     balances.start(); sprites?.start();
-    void headlessChannel.listen().catch(() => console.warn("[Infinite] The headless permission channel could not start."));
+    void headlessChannel.listen().then(() => teams.relayDelivery.open()).catch(() => console.warn("[Infinite] The headless permission channel could not start."));
     sweepEvidence();
     evidenceSweep = setInterval(sweepEvidence, 60 * 60 * 1000).unref();
     advanceOutbox();

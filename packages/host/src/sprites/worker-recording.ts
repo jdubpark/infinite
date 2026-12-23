@@ -8,6 +8,10 @@ import type { TerminalSnapshots } from "../terminal-snapshot.js";
 import { terminalSizeFromEvent, type TerminalBarrier } from "../terminal-size.js";
 import { sessionRuntimeSchema, type Bootstrap, type Event, type WorkerState } from "../types.js";
 import { readEvents, unseal, type Journal } from "../vault.js";
+import { CodexReviewLink } from "./codex-link.js";
+import { requireReviewModel } from "./codex-profile.js";
+import { startCodexReviewer } from "./codex-runtime.js";
+import { viewerArgs, viewerScript } from "./codex-viewer.js";
 import { runnerDirectory } from "./launch-guest.js";
 import { SpritePty } from "./member-pty.js";
 import { SPRITE_MEMBER_PROVIDERS } from "./member-types.js";
@@ -156,7 +160,7 @@ interface RecordingHost {
   exit(code: number): Promise<void>;
 }
 
-export function attachSprite(config: Bootstrap, host: RecordingHost) {
+export async function attachSprite(config: Bootstrap, host: RecordingHost) {
   const { sprite, stateDir, session } = config;
   if (!sprite || !session.team) throw new Error("Missing Sprite member bootstrap");
   const { journal, terminalBarrier, recovery } = host;
@@ -164,7 +168,21 @@ export function attachSprite(config: Bootstrap, host: RecordingHost) {
   let disconnected = recovery?.replay.from ?? Date.now();
   const stop = () => { void host.exit(1); };
   const watch = recovery ? watchSpriteResume(new SpriteWorkerStarts(host.dir, key, session.id), sprite.epoch, stop) : undefined;
+  let review: CodexReviewLink | undefined;
+  if (session.provider === "codex") {
+    requireReviewModel(session.teamModelProfile);
+    if (!sprite.codexReviewer || recovery || sprite.resume || sprite.epoch !== 1 || sprite.outFrom ||
+        session.executionIdentity !== "production" || session.team.entryTools || session.headless || session.context ||
+        session.team.role !== "reviewer" && session.team.role !== "intent-checker" ||
+        config.profile.command !== "/usr/local/bin/node" || config.profile.args[0] !== viewerScript)
+      throw new Error("Invalid isolated Codex session");
+    const pins = viewerArgs.parse(config.profile.args.slice(1));
+    const thread = await startCodexReviewer(sprite.codexReviewer);
+    host.state().nativeSession = { id: thread.id, source: "protocol" };
+    review = new CodexReviewLink(thread, session.team, pins, config.prompt, host);
+  }
   const pty = new SpritePty(sprite, {
+    review,
     ...host.hooks, teamRunId: session.team.runId, channelRun: host.channelRun,
   }, {
     started: spritePid => terminalBarrier.dispatch(() => {

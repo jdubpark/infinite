@@ -5,6 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { matchDestructive } from "@infinite/attention";
 import { MAX_SOCKET_PATH_BYTES, callJsonLineSocket, canonicalOrResolved, isTrustedPrivateDir, permissionChannelPath, runDirOf, socketDirOf, type SocketTarget } from "./ipc.js";
 import { headlessLaunch } from "./launch.js";
+import type { RelayPublication, RelayPublisherOperation } from "./relay-publisher.js";
 import { REJECT_CODES, requesterNotice, type InterruptClass, type RejectCode } from "./permission-policy.js";
 import { teamPermissionAssignment } from "./team-permission-adapter.js";
 import type {
@@ -24,6 +25,10 @@ export function channelToken(key: Buffer, sessionId: string): string {
   return createHmac("sha256", key).update(`infinite-permission-channel:${sessionId}`).digest("hex");
 }
 
+export function publicationToken(key: Buffer, sessionId: string): string {
+  return createHmac("sha256", key).update(`infinite-publication-channel:${sessionId}`).digest("hex");
+}
+
 export function deliveryKey(key: Buffer, sessionId: string, decisionId: string): string {
   return createHmac("sha256", key).update(`infinite-permission-delivery:${sessionId}:${decisionId}`).digest("hex");
 }
@@ -36,6 +41,7 @@ export interface ChannelCall {
 }
 
 export type ChannelRequest =
+  | { v: 1; op: "relay-publication"; sessionId: string; token: string; action: RelayPublisherOperation }
   | { v: 1; op: "class"; sessionId: string; token: string; call: ChannelCall }
   | { v: 1; op: "decide"; sessionId: string; token: string; call: ChannelCall; requestId: string }
   | { v: 1; op: "delivery"; sessionId: string; token: string; decisionId: string; deliveryKey: string; kind: PermissionDelivery["kind"]; detail?: string }
@@ -44,6 +50,7 @@ export type ChannelRequest =
 export type IssuedDecision = { decisionId: string; deliveryKey: string };
 
 export type ChannelReply =
+  | { result: "publication"; publication: RelayPublication }
   | { result: "not-served" }
   | { result: "none" }
   | ({ result: "owner"; interruptClass: InterruptClass; rule: string; sessionRoot?: string } & Partial<IssuedDecision>)
@@ -160,6 +167,7 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
     sessions: Sessions;
     services: PermissionAgentServices;
     teamLive?: (session: Session) => boolean;
+    publication?: (session: Session, action: RelayPublisherOperation) => Promise<RelayPublication>;
     teamTask?: (session: Pick<Session, "team">) => { title: string; text: string } | undefined;
   }) {}
 
@@ -345,9 +353,16 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
     if (!request || typeof request !== "object" || request.v !== 1 || typeof request.sessionId !== "string" ||
         !/^[a-f0-9-]{36}$/.test(request.sessionId) || typeof request.token !== "string" || !/^[a-f0-9]{64}$/.test(request.token))
       throw new Error("invalid");
-    const expected = Buffer.from(channelToken(this.options.key, request.sessionId));
+    const sign = request.op === "relay-publication" ? publicationToken : channelToken;
+    const expected = Buffer.from(sign(this.options.key, request.sessionId));
     if (!timingSafeEqual(Buffer.from(request.token), expected)) throw new Error("unbound");
     const session = this.options.sessions.meta(request.sessionId).session;
+    if (request.op === "relay-publication") {
+      if (session.id !== request.sessionId || session.team?.role !== "delivery" || session.runtime?.transport !== "sprite" ||
+          Object.keys(request).length !== 5 || !["inspect", "create", "merge"].includes(request.action) ||
+          !this.options.publication) throw new Error("unbound");
+      return { result: "publication", publication: await this.options.publication(session, request.action) };
+    }
     if (request.op === "delivery") {
       if (!this.bound(session.id, request.decisionId, request.deliveryKey) || !["intent", "receipt", "refusal", "uncertain", "stale"].includes(request.kind))
         throw new Error("unbound");

@@ -320,7 +320,7 @@ test("hook prompts merge only into their own dialog, and never while it is being
     for (const until = Date.now() + 15000; !stopped && Date.now() < until; ) {
       const shown = await waitFor(
         async () => (await host.fetchApi(`/sessions/${ids["answer-replaced"]}`)).body,
-        (s) => s.screen.includes(`❯ ${row + 1}.`) && s.attention.state === "needs-you" && s.attention.prompt?.hash,
+        (s) => s.screen.includes(`❯ ${row + 1}.`) && !s.screen.includes(`❯ ${2 - row}.`) && s.attention.state === "needs-you" && s.attention.prompt?.hash,
         20000,
       );
       const requestId = randomUUID();

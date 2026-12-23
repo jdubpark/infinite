@@ -23,6 +23,7 @@ import {
   type WorkbenchOutputStream,
 } from "../packages/tui/src/runtime/runner.js";
 import { ComposerController } from "../packages/tui/src/state/composer.js";
+import { DECISION_DRIFT_NOTICE } from "../packages/tui/src/state/decision-queue.js";
 import { createInitialWorkbenchState, reduceWorkbench } from "../packages/tui/src/state/store.js";
 import { createFreshnessState } from "../packages/tui/src/state/sync.js";
 import type {
@@ -707,6 +708,66 @@ test("decision-inline overlay supports c custom answer typing, Escape unfocus, s
     const answerPost = requests.find(r => r.path === "/teams/team-1/answer/q-1")!;
     assert.equal((answerPost.body as Record<string, unknown>).revision, 4);
     assert.equal((answerPost.body as Record<string, unknown>).text, "Use option B");
+    await waitForCondition(() => latestState?.overlays.length === 0 && latestState.focus === "navigation");
+    stdin.send("q");
+    await runPromise;
+  } finally {
+    abort.abort();
+    await runPromise.catch(() => {});
+  }
+});
+
+test("an inline text answer is held for review when the request changed after the owner opened it", async () => {
+  const stdin = new MockTtyInput();
+  const stdout = new MockTtyOutput(100, 30);
+  const abort = new AbortController();
+  const shown = "a".repeat(64);
+  const changed = "b".repeat(64);
+  const answerPath = "/sessions/sess-1/answer";
+  const sessionDecision = (revision: string): QueueDecision => ({
+    kind: "session",
+    key: "session:sess-1:prompt:7",
+    since: "2026-12-16T00:00:00Z",
+    origin: { id: "sess-1", title: "Shell worker", projectId: "repo-1" },
+    answerPath: `/api${answerPath}`,
+    prompt: { id: 7, kind: "question", title: "Which branch?", options: [], acceptsText: true, source: "hook", revision },
+  });
+  let queued = sessionDecision(shown);
+  const board: BoardSnapshot = {
+    items: [{
+      kind: "session", id: "sess-1", title: "Shell worker", groupId: "proj-1", projectName: "Alpha",
+      column: "needs-input", status: "waiting", detail: "Which branch?",
+      createdAt: "2026-12-16T00:00:00Z", updatedAt: "2026-12-16T00:00:00Z",
+    }],
+  };
+  const { api, requests } = makeMockApi({ board, onGet: path => (path === "/decision-queue" ? { decisions: [queued] } : undefined) });
+  const answers = () => requests.filter(r => r.path === answerPath).map(r => r.body as Record<string, unknown>);
+  let latestState: WorkbenchState | null = null;
+  const runPromise = runWorkbenchLoop({
+    api, stdin, stdout, role: "owner", activeProjectId: "proj-1",
+    projects: [{ id: "proj-1", name: "Alpha", repoProjectIds: ["repo-1"] }],
+    probeAppearance: false, syncEnabled: true, installSignalHandlers: false, signal: abort.signal,
+    onStateChange: next => { latestState = next; },
+  });
+  try {
+    await waitForCondition(() => Boolean(latestState?.freshness.mutationsAllowed && latestState.board.snapshot.items.length === 1 && latestState.decisions.decisions.length === 1));
+    stdin.send("a");
+    await waitForCondition(() => latestState?.overlays.at(-1)?.kind === "decision-inline");
+    stdin.send("c");
+    await waitForCondition(() => latestState?.focus === "composer");
+    stdin.send("Use the release branch");
+    queued = sessionDecision(changed);
+    await waitForCondition(() => {
+      const listed = latestState?.decisions.decisions[0];
+      return listed?.kind === "session" && listed.prompt.revision === changed;
+    }, 6000);
+    stdin.send("\r");
+    await waitForCondition(() => latestState?.statusMessage === DECISION_DRIFT_NOTICE || answers().length > 0);
+    assert.deepEqual(answers().map(body => body.revision), []);
+    await waitForCondition(() => latestState?.overlays.at(-1)?.kind === "decision-inline" && latestState.focus === "composer");
+    stdin.send("\r");
+    await waitForCondition(() => answers().length > 0);
+    assert.deepEqual(answers().map(body => [body.promptId, body.revision, body.text]), [[7, changed, "Use the release branch"]]);
     await waitForCondition(() => latestState?.overlays.length === 0 && latestState.focus === "navigation");
     stdin.send("q");
     await runPromise;

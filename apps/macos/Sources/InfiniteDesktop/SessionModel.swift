@@ -249,20 +249,23 @@ import InfiniteCore
         summaryBusy = false
     }
     func dismissSummary() { summary = nil; summaryError = "" }
-    func answer(option: Int? = nil, text: String? = nil) async {
-        guard let prompt, !answering else { return }
-        if !managed { guard await ensureControl() else { return } }
+    @discardableResult func answer(promptID: Int, revision: String?, option: Int? = nil, text: String? = nil) async -> Bool {
+        guard prompt != nil, !answering else { return false }
+        if !managed { guard await ensureControl() else { return false } }
         answering = true
-        var body: [String: JSON] = ["requestId": .string(UUID().uuidString.lowercased()), "promptId": .number(Double(prompt["id"].int))]
-        if case .string(let revision) = prompt["revision"] { body["revision"] = .string(revision) }
+        var body: [String: JSON] = ["requestId": .string(UUID().uuidString.lowercased()), "promptId": .number(Double(promptID))]
+        if let revision { body["revision"] = .string(revision) }
         if let option { body["option"] = .number(Double(option)) }
         if let text, !text.isEmpty { body["text"] = .string(text) }
+        var delivered = false
         do {
             let receipt = try await deps.sendRequest(client, "/sessions/\(session.id)/answer", .object(body), managed ? nil : lease["id"].string)
             let result = receipt["result"].string
             notice = result == "closed" ? "Answer delivered; the dialog closed." : result == "changed" ? "The dialog changed before the answer; check it again." : "Answer delivered; the dialog is still open. Check the screen."
+            delivered = result != "changed"
         } catch { notice = error.localizedDescription }
         answering = false
+        return delivered
     }
     func rendererFailed(_ message: String) {
         rendererState = .failed(generation: rendererState.generation, receivedScreen: rendererState.receivedScreen)

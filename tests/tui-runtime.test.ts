@@ -23,6 +23,7 @@ import {
   type WorkbenchOutputStream,
 } from "../packages/tui/src/runtime/runner.js";
 import { ComposerController } from "../packages/tui/src/state/composer.js";
+import { DECISION_DRIFT_NOTICE } from "../packages/tui/src/state/decision-queue.js";
 import { createInitialWorkbenchState, reduceWorkbench } from "../packages/tui/src/state/store.js";
 import { createFreshnessState } from "../packages/tui/src/state/sync.js";
 import type {
@@ -710,6 +711,96 @@ test("decision-inline overlay supports c custom answer typing, Escape unfocus, s
     await waitForCondition(() => latestState?.overlays.length === 0 && latestState.focus === "navigation");
     stdin.send("q");
     await runPromise;
+  } finally {
+    abort.abort();
+    await runPromise.catch(() => {});
+  }
+});
+
+test("an inline text answer is held for review when the request changed after the owner opened it", async () => {
+  const stdin = new MockTtyInput();
+  const stdout = new MockTtyOutput(100, 30);
+  const abort = new AbortController();
+  const shown = "a".repeat(64);
+  const changed = "b".repeat(64);
+  const answerPath = "/sessions/sess-1/answer";
+  const changedQuestion = "Ship from the release branch?";
+  const sessionDecision = (revision: string, title: string, session = "sess-1"): QueueDecision => ({
+    kind: "session",
+    key: `session:${session}:prompt:7`,
+    since: "2026-12-16T00:00:00Z",
+    origin: { id: session, title: "Shell worker", projectId: "repo-1" },
+    answerPath: `/api/sessions/${session}/answer`,
+    prompt: {
+      id: 7, kind: "question", title, acceptsText: true, source: "hook", hash: `hash-${revision.slice(0, 4)}`, revision,
+      options: [
+        { index: 0, label: "Yes", role: "accept" },
+        { index: 1, label: "No", role: "reject" },
+        { index: 2, label: "Tell the agent what to do instead", role: "reject-with-feedback" },
+      ],
+    },
+  });
+  let queued = sessionDecision(shown, "Ship from main?");
+  const board: BoardSnapshot = {
+    items: [{
+      kind: "session", id: "sess-1", title: "Shell worker", groupId: "proj-1", projectName: "Alpha",
+      column: "needs-input", status: "waiting", detail: "Waiting for an answer",
+      createdAt: "2026-12-16T00:00:00Z", updatedAt: "2026-12-16T00:00:00Z",
+    }],
+  };
+  const { api, requests } = makeMockApi({ board, onGet: path => (path === "/decision-queue" ? { decisions: [queued] } : undefined) });
+  const answers = () => requests.filter(r => r.path === answerPath).map(r => r.body as Record<string, unknown>);
+  let latestState: WorkbenchState | null = null;
+  const runPromise = runWorkbenchLoop({
+    api, stdin, stdout, role: "owner", activeProjectId: "proj-1",
+    projects: [{ id: "proj-1", name: "Alpha", repoProjectIds: ["repo-1"] }],
+    probeAppearance: false, syncEnabled: true, installSignalHandlers: false, signal: abort.signal, frameIntervalMs: 60_000,
+    onStateChange: next => { latestState = next; },
+  });
+  try {
+    await waitForCondition(() => Boolean(latestState?.freshness.mutationsAllowed && latestState.board.snapshot.items.length === 1 && latestState.decisions.decisions.length === 1));
+    stdin.send("a");
+    await waitForCondition(() => latestState?.overlays.at(-1)?.kind === "decision-inline");
+    queued = sessionDecision(shown, "Deploy the other service?", "sess-2");
+    await waitForCondition(() => latestState?.decisions.decisions[0]?.key === queued.key, 6000);
+    stdin.send("z");
+    stdin.send("1\r");
+    assert.deepEqual(requests.filter(r => r.path.endsWith("/answer")), [], "keys under an inline request that left the queue answer no other request");
+    queued = sessionDecision(shown, "Ship from main?");
+    await waitForCondition(() => latestState?.decisions.decisions[0]?.key === queued.key, 6000);
+    stdin.send("c");
+    await waitForCondition(() => latestState?.focus === "composer");
+    const opened = (latestState as WorkbenchState | null)?.overlays.at(-1);
+    assert.equal(opened?.kind === "decision-inline" ? opened.revision : undefined, shown, "the overlay records the revision it opened on");
+    stdin.send("Use the release branch");
+    queued = sessionDecision(changed, changedQuestion);
+    await waitForCondition(() => {
+      const listed = latestState?.decisions.decisions[0];
+      return listed?.kind === "session" && listed.prompt.revision === changed;
+    }, 6000);
+    stdin.send("\x1b[27u2\r");
+    await waitForCondition(() => latestState?.statusMessage === DECISION_DRIFT_NOTICE || answers().length > 0);
+    assert.deepEqual(answers(), [], "an option key and Enter typed before any frame showed the changed request send nothing");
+    await waitForCondition(() => stdout.vt.text().includes(changedQuestion) && stdout.vt.text().includes(DECISION_DRIFT_NOTICE.slice(0, 28)));
+    stdin.send("c");
+    await waitForCondition(() => latestState?.focus === "composer");
+    stdin.send("\r\x1b[200~ today\x1b[201~\r\x1b[50;5uc\r");
+    await waitForCondition(() => latestState?.overlays.length === 0 || answers().length > 0);
+    assert.deepEqual(answers(), [], "a second Enter, and Enter from the Decisions page reached in the same chunk, send nothing");
+    assert.equal(latestState?.activeWorkspace, "decisions");
+    assert.ok(stdout.vt.text().includes("release branch today"), "text pasted after the refused Enter stays in the draft");
+    assert.ok(stdout.vt.text().includes(DECISION_DRIFT_NOTICE.slice(0, 28)));
+    stdin.send("\r");
+    await waitForCondition(() => answers().length > 0);
+    assert.deepEqual(answers().map(body => [body.promptId, body.revision, body.text]), [[7, changed, "Use the release branch today"]]);
+    stdin.send("\x1b[27u");
+    await waitForCondition(() => latestState?.overlays.length === 0 && latestState.focus === "navigation");
+    stdin.send("q");
+    const quit = await Promise.race([
+      runPromise.then(result => result.exitReason),
+      new Promise<string>(resolve => { setTimeout(resolve, 2000, "timeout").unref(); }),
+    ]);
+    assert.equal(quit, "quit");
   } finally {
     abort.abort();
     await runPromise.catch(() => {});

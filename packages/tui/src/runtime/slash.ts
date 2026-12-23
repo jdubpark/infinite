@@ -1,5 +1,5 @@
 import type { ThemePreference } from "../theme/tokens.js";
-import { activeQueueDecision, decisionTargetKey, seenRevision } from "../state/decision-queue.js";
+import { activeQueueDecision, answerRevision, DECISION_DRIFT_NOTICE, decisionTargetKey, seenRevision } from "../state/decision-queue.js";
 import { canPerformMutation, currentDeepView, topOverlay } from "../state/store.js";
 import type {
   BeginMutationInput,
@@ -705,7 +705,7 @@ export type ComposerMutationPlan =
       mutation: BeginMutationInput;
       needsRevision?: { targetKind: "team" | "mission"; id: string };
     }
-  | { ok: false; message: string };
+  | { ok: false; message: string; overlay?: Extract<OverlayState, { kind: "decision-inline" }> };
 
 function planDecisionAnswerMutation(
   state: WorkbenchState,
@@ -749,6 +749,8 @@ export function planComposerMutation(
   if (overlay?.kind === "decision-inline") {
     const matched = state.decisions.decisions.find(item => item.key === overlay.decisionKey);
     if (!matched) return { ok: false, message: "Selected decision is no longer open." };
+    const revision = answerRevision(matched);
+    if (revision !== overlay.revision) return { ok: false, message: DECISION_DRIFT_NOTICE, overlay: { ...overlay, revision } };
     return planDecisionAnswerMutation(state, matched, text, requestId, now);
   }
   const deep = currentDeepView(state);

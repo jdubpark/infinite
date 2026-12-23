@@ -73,6 +73,7 @@ export interface AdaptInputOptions {
   sessionStatus?: string;
   needsControl?: boolean;
   hasControlLease?: boolean;
+  unseen?: boolean;
 }
 
 export function keyEventToDecisionKeyInput(event: KeyEvent): DecisionKeyInput {
@@ -152,6 +153,7 @@ function decisionKeyEffect(input: DecisionKeyInput, options: AdaptInputOptions):
       ...(options.sessionStatus !== undefined ? { sessionStatus: options.sessionStatus } : {}),
       ...(options.needsControl !== undefined ? { needsControl: options.needsControl } : {}),
       ...(options.hasControlLease !== undefined ? { hasControlLease: options.hasControlLease } : {}),
+      ...(options.unseen ? { unseen: true } : {}),
     },
   };
 }

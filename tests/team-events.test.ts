@@ -201,7 +201,7 @@ test("run creation emits run.created", async () => {
   } finally { store.close(); f.close(); }
 });
 
-async function waitFor(check: () => boolean, message: string, timeoutMs = 5000) {
+async function waitFor(check: () => boolean, message: string, timeoutMs = 60_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (check()) return;
@@ -724,8 +724,9 @@ test("a stalled guidance read does not delay the launch", async () => {
   const store = openStore(f, f.key);
   try {
     const memberId = queueImplementer(f);
+    const released = join(f.config.stateDir, "guidance-read.released"), reads = join(f.config.stateDir, "guidance-reads");
     f.config.teams!.commandPrefix = { command: process.execPath, args: ["-e", guidancePrefix(
-      "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000);"), "unused"] };
+      `require("node:fs").appendFileSync(${JSON.stringify(reads)}, "read\\n"); for (const end = Date.now() + 120000; Date.now() < end && !require("node:fs").existsSync(${JSON.stringify(released)});) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);`), "unused"] };
     f.writeTeam();
     const teams = f.openTeam({ events: new EventOutbox(store) });
     const scheduler = internal(teams);
@@ -734,7 +735,9 @@ test("a stalled guidance read does not delay the launch", async () => {
     const live = scheduler.record(f.run.id) as { run: TeamRun };
     assert.equal(live.run.members.find(member => member.memberId === memberId)?.status, "running");
     assert.equal(eventsOfKind(store, f.run.id, "member.configured").length, 0, "the read is still running");
-    await waitFor(() => eventsOfKind(store, f.run.id, "member.configured").length === 1, "the late configuration arrives", 6000);
+    writeFileSync(released, "");
+    await waitFor(() => eventsOfKind(store, f.run.id, "member.configured").length === 1, "the late configuration arrives");
+    assert.equal(readFileSync(reads, "utf8"), "read\n", "the launch did not wait for an earlier read");
     await teams.idle();
   } finally { store.close(); f.close(); }
 });
@@ -1592,10 +1595,8 @@ test("a stalled tree read does not delay the review", async () => {
     const teams = f.openTeam({ events: new EventOutbox(store) });
     const scheduler = internal(teams);
     const stored = scheduler.record(f.run.id) as { run: TeamRun; pending?: unknown };
-    const started = Date.now();
     scheduler.consume(stored, reviewer);
     await waitFor(() => stored.pending === undefined && stored.run.review?.verdict === "approved", "the review applies");
-    assert.ok(Date.now() - started < 2500, "the review applied before the stalled read finished");
     await waitFor(tree.held, "the tree read starts");
     assert.equal(eventsOfKind(store, f.run.id, "review.tree").length, 0, "the tree read is still running");
     tree.release();

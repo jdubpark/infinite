@@ -15,12 +15,10 @@ let synced = 0;
 let largest = 0;
 let failing = false;
 let syncs = 0;
-let runStart = 0;
-let inRun = false;
-let stateWait = 0;
+let syncsAtAnswer = 0;
 const save = () => {
   if (!report) return;
-  writeFileSync(`${report}.tmp`, JSON.stringify({ synced, largest, stateWait }));
+  writeFileSync(`${report}.tmp`, JSON.stringify({ synced, largest, syncs, syncsAtAnswer }));
   renameSync(`${report}.tmp`, report);
 };
 
@@ -46,12 +44,6 @@ fs.writeSync = (fd, data, ...rest) => {
 fs.fsyncSync = fd => {
   if (!unsynced.has(fd)) return fsyncSync(fd);
   const lines = unsynced.get(fd);
-  if (!inRun) {
-    inRun = true;
-    runStart = syncs;
-    setImmediate(() => { inRun = false; });
-  }
-  syncs++;
   if (delay) Atomics.wait(gate, 0, 0, delay);
   if (failBatches && (failing ||= lines > 1)) throw Object.assign(new Error("Injected journal sync failure"), { code: "EIO" });
   if (failOnce && !failedOnce && lines > 1) {
@@ -60,17 +52,21 @@ fs.fsyncSync = fd => {
   }
   fsyncSync(fd);
   unsynced.set(fd, 0);
+  syncs++;
   synced += lines;
   largest = Math.max(largest, lines);
   save();
 };
-net.createServer = (...args) => createServer(...args).on("connection", socket => socket.once("data", chunk => {
-  if (!String(chunk).includes('"op":"state"')) return;
-  const from = runStart;
-  socket.once("finish", () => {
-    if (syncs - from <= stateWait) return;
-    stateWait = syncs - from;
-    save();
-  });
-}));
+net.createServer = (...args) => createServer(...args).on("connection", socket => {
+  const { end } = socket;
+  let isState = false;
+  socket.prependOnceListener("data", chunk => { isState = String(chunk).includes('"op":"state"'); });
+  socket.end = (...rest) => {
+    if (isState) {
+      syncsAtAnswer = syncs;
+      save();
+    }
+    return end.apply(socket, rest);
+  };
+});
 syncBuiltinESMExports();

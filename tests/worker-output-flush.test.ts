@@ -55,7 +55,7 @@ process.stdin.on("data", data => {
 `;
 
 function assertAnswersInTime(syncs: number, delayMs: number) {
-  assert.ok(syncs > 0, "a state call arrived while the journal was syncing");
+  assert.ok(syncs > 0, "a state call waited for a journal sync");
   assert.ok(syncs * delayMs < HOST_CALL_TIMEOUT_MS, `a state call waited for ${syncs} syncs of ${delayMs} ms, past the host's ${HOST_CALL_TIMEOUT_MS} ms timeout`);
 }
 
@@ -108,12 +108,20 @@ async function start(env: Record<string, string>) {
       resizes: read("lifecycle").filter(event => event.data.event === "resize").length,
     };
   };
+  const synced = () => JSON.parse(readFileSync(report, "utf8")) as { synced: number; largest: number; syncs: number; syncsAtAnswer: number };
+  let mostSyncs = 0;
+  const readScreen = async () => {
+    const before = synced().syncs;
+    const { screen } = await call({ op: "state", screen: true });
+    mostSyncs = Math.max(mostSyncs, synced().syncsAtAnswer - before);
+    return screen;
+  };
   const stop = async (agent?: number) => {
     if (agent) try { process.kill(agent, "SIGKILL"); } catch {}
     try {
       const actor = { id: "test-cleanup", label: "Cleanup" };
-      const lease = await call<ControlLease>({ op: "control", action: "claim", actor, takeover: true });
-      await call({ op: "stop", requestId: randomUUID(), actor, leaseId: lease.id });
+      const lease = await call<ControlLease>({ op: "control", action: "claim", actor, takeover: true }, HOST_CALL_TIMEOUT_MS);
+      await call({ op: "stop", requestId: randomUUID(), actor, leaseId: lease.id }, HOST_CALL_TIMEOUT_MS);
     } catch {}
     if (worker.exitCode === null && worker.signalCode === null)
       await Promise.race([new Promise(resolve => worker.once("exit", resolve)), new Promise(resolve => setTimeout(resolve, 3500))]);
@@ -127,7 +135,8 @@ async function start(env: Record<string, string>) {
     }, state => Boolean(state?.screen.includes("READY")), WAIT_MS);
   } catch (error) { await stop(); throw error; }
   return {
-    call, output, sizes, stop,
+    call, output, sizes, stop, synced, readScreen,
+    mostSyncs: () => mostSyncs,
     burst: (size: number) => call<Receipt>({ op: "raw", requestId: randomUUID(), text: `${size}\n` }),
     journal: () => {
       const events: Event[] = [];
@@ -140,7 +149,6 @@ async function start(env: Record<string, string>) {
       return events;
     },
     saved: () => unseal<WorkerState>(key, `${id}:status`, readFileSync(join(stateDir, "sessions", id, "status.sealed"), "utf8")),
-    synced: () => JSON.parse(readFileSync(report, "utf8")) as { synced: number; largest: number; stateWait: number },
   };
 }
 
@@ -152,13 +160,13 @@ test("a 4 MiB output burst on a slow journal disk is synced in bounded flushes w
     const until = Date.now() + 120_000;
     let screen = "";
     while (!screen.includes("BURST DONE") && !failures.length && Date.now() < until) {
-      try { screen = (await worker.call({ op: "state", screen: true })).screen; }
+      try { screen = await worker.readScreen(); }
       catch (error) { failures.push(error instanceof Error ? error.message : String(error)); }
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     assert.deepEqual(failures, []);
     assert.match(screen, /BURST DONE/);
-    assertAnswersInTime(worker.synced().stateWait, 100);
+    assertAnswersInTime(worker.mostSyncs(), 100);
     await waitFor(async () => worker.output().join("").includes("BURST DONE"), Boolean, WAIT_MS);
     const chunks = worker.output();
     assert.ok(chunks.join("").length > BURST, "the whole burst is recorded");
@@ -181,7 +189,7 @@ test("a full snapshot queue on a slow journal disk is released in order while st
     await Promise.all([
       (async () => {
         while (running()) {
-          try { screen = (await worker.call({ op: "state", screen: true })).screen; }
+          try { screen = await worker.readScreen(); }
           catch (error) { failures.push(error instanceof Error ? error.message : String(error)); }
           await new Promise(resolve => setTimeout(resolve, 100));
         }
@@ -197,7 +205,7 @@ test("a full snapshot queue on a slow journal disk is released in order while st
       })(),
     ]);
     assert.deepEqual(failures, []);
-    assertAnswersInTime(worker.synced().stateWait, 700);
+    assertAnswersInTime(worker.mostSyncs(), 700);
     assert.ok(refused > 0, "a snapshot's output queue filled before the renderer drained");
     await waitFor(async () => worker.output().join("").includes("BURST DONE"), Boolean, WAIT_MS);
     const rows = [...worker.output().join("").matchAll(/ROW (\d+) /g)].map(match => Number(match[1]));

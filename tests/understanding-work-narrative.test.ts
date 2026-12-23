@@ -290,7 +290,7 @@ test("closing aborts the active writer, skips queued writers, and resolves promp
   let timer: ReturnType<typeof setTimeout> | undefined;
   const prompt = await Promise.race([
     close.then(() => true),
-    new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 30_000); }),
+    new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 5000); }),
   ]);
   if (timer) clearTimeout(timer);
   if (!prompt) {

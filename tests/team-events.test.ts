@@ -724,9 +724,9 @@ test("a stalled guidance read does not delay the launch", async () => {
   const store = openStore(f, f.key);
   try {
     const memberId = queueImplementer(f);
-    const released = join(f.config.stateDir, "guidance-read.released");
+    const released = join(f.config.stateDir, "guidance-read.released"), reads = join(f.config.stateDir, "guidance-reads");
     f.config.teams!.commandPrefix = { command: process.execPath, args: ["-e", guidancePrefix(
-      `for (const end = Date.now() + 120000; Date.now() < end && !require("node:fs").existsSync(${JSON.stringify(released)});) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);`), "unused"] };
+      `require("node:fs").appendFileSync(${JSON.stringify(reads)}, "read\\n"); for (const end = Date.now() + 120000; Date.now() < end && !require("node:fs").existsSync(${JSON.stringify(released)});) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);`), "unused"] };
     f.writeTeam();
     const teams = f.openTeam({ events: new EventOutbox(store) });
     const scheduler = internal(teams);
@@ -737,6 +737,7 @@ test("a stalled guidance read does not delay the launch", async () => {
     assert.equal(eventsOfKind(store, f.run.id, "member.configured").length, 0, "the read is still running");
     writeFileSync(released, "");
     await waitFor(() => eventsOfKind(store, f.run.id, "member.configured").length === 1, "the late configuration arrives");
+    assert.equal(readFileSync(reads, "utf8"), "read\n", "the launch did not wait for an earlier read");
     await teams.idle();
   } finally { store.close(); f.close(); }
 });

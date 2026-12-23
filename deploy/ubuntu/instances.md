@@ -38,6 +38,12 @@ prefix). The first instance's accounts belong to none of the new groups, and
 the new accounts belong to none of the first instance's groups. The name limit
 keeps socket paths below the Unix socket path limit.
 
+The host's own GitHub CLI calls, which read pull requests and deployments for
+the System tab, turn the CLI's telemetry off and keep the CLI's state, cache and
+data folders in a temporary folder under `tmp/control`. The host removes that
+folder when the read ends, so the calls leave `control-home` empty. The
+temporary folder can remain if the host stops during a read or cannot remove it.
+
 Shared, read-only: root-owned release directories, the Node runtime, the
 existing relay, and the host storage watchdog. Never share the vault key, device
 keys, API port, writable provider tools prefix, provider homes or logins,

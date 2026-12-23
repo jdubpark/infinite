@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { hostEntryArgs, startHost } from "./helpers.js";
+import { limitLineup, mixedLineup } from "./team-fixture.js";
 
 const exec = promisify(execFile);
 
@@ -30,7 +31,9 @@ test("owner CLI saves search and relay modes, preserves owner settings, and repo
       { id: "fresh", name: "Fresh", path: fresh },
       { id: "other", name: "Other", path: unrelatedPath, team: { checks, search: { mode: "off" } } },
     ],
-    teams: { workspaceDir: join(root, "team-workspaces") },
+    teams: { workspaceDir: join(root, "team-workspaces"), lineup: {
+      ...limitLineup, coordinator: { ...mixedLineup.coordinator, tier: "strong" },
+    } },
   } });
   const clientFile = join(host.root, "client.json");
   writeFileSync(clientFile, JSON.stringify({ origin: host.origin, token: host.tokens.owner }), { mode: 0o600 });
@@ -54,7 +57,7 @@ test("owner CLI saves search and relay modes, preserves owner settings, and repo
       pinDigest: "b".repeat(64), environmentDigest: "c".repeat(64),
       calibration: { baseline: "d".repeat(40), teamIds: [randomUUID(), randomUUID()], frozenAt: "2026-01-01T00:00:00.000Z", tolerance: 1, deterministic: false },
     };
-    const ownerSettings = { handoff: "off", objective: { prompts: "on", register: "on" } };
+    const ownerSettings = { handoff: "off", objective: { prompts: "on", register: "on", intentCheck: "on" } };
     const saved = await host.fetchApi("/projects/sample/team", "owner", {
       requestId: randomUUID(), revision: first.revision,
       team: { ...first.team, ...ownerSettings, search: { ...first.team.search, attempts: 4, gateMinutes: 11 }, optimizationRelay: { mode: "shadow", profile } },
@@ -91,6 +94,18 @@ test("owner CLI saves search and relay modes, preserves owner settings, and repo
     assert.equal(status.relayReadiness.goalEvidence, "required");
     assert.ok(status.relayReadiness.blockedBy.includes("approval-unavailable"));
     assert.ok(status.relayReadiness.blockedBy.includes("metric-check-unavailable"));
+    assert.ok(status.relayReadiness.blockedBy.includes("reviewer-isolation"));
+    assert.ok(status.relayReadiness.blockedBy.includes("intent-check-isolation"));
+    assert.deepEqual(status.relayReadiness.roleBlockers, {
+      reviewer: ["provider-unsupported", "sprite-unavailable"], "intent-checker": ["provider-unsupported", "sprite-unavailable"],
+    });
+    for (const role of ["controller", "viewer"] as const) {
+      const paired = await host.fetchApi("/search/projects/sample", role);
+      assert.equal(paired.status, 200);
+      assert.deepEqual(paired.body.relayReadiness, status.relayReadiness);
+    }
+    assert.ok(!JSON.stringify(status.relayReadiness).includes(limitLineup.reviewer.label));
+    assert.ok(!JSON.stringify(status.relayReadiness).includes(limitLineup.reviewer.id));
     assert.ok(!JSON.stringify(status).includes(profile.environmentDigest));
     assert.ok(!JSON.stringify(status).includes(profile.calibration.teamIds[0]));
     const summary = (await invoke("search", "status", "sample")).stdout;
@@ -106,6 +121,8 @@ test("owner CLI saves search and relay modes, preserves owner settings, and repo
     assert.match(summary, /host will keep the ordinary handoff/);
     assert.match(summary, /owner has not approved the held-out results/);
     assert.match(summary, /metric must match exactly one configured check/);
+    assert.match(summary, /approved reviewer needs an isolated Sprite\.\n    A required provider is unsupported in Sprites\./);
+    assert.match(summary, /plan needs an independent intent checker in a Sprite\.\n    A required provider is unsupported in Sprites\./);
 
     await invoke("search", "pause", "sample");
     assert.equal(JSON.parse((await invoke("search", "status", "sample", "--json")).stdout).paused, true);

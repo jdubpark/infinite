@@ -214,18 +214,21 @@ test("a cancelled GitHub read starts no further CLI process and reports the canc
     created.push({ child: (message as { process: ChildProcess }).process, when: controller.signal.aborted ? "after the cancel" : "before the cancel" });
   };
   subscribe("child_process", onProcess);
-  t.after(() => { unsubscribe("child_process", onProcess); controller.abort(); });
+  t.after(() => { unsubscribe("child_process", onProcess); });
   const read = cli.adapter.delivery!({ workspaceId: "workspace", root: s.root, repositoryId: "repo", head: s.context.head }, { ...options(), signal: controller.signal });
   const outcome = read.then(() => "the read returned an observation", (error: Error) => error.message);
-  const deadline = Date.now() + 10000;
-  while (!existsSync(cli.holding)) {
-    assert.ok(Date.now() < deadline, "the first status call never started");
-    await new Promise(done => setTimeout(done, 20));
+  let settled = "", limit: NodeJS.Timeout | undefined;
+  try {
+    const deadline = Date.now() + 10000;
+    while (!existsSync(cli.holding)) {
+      assert.ok(Date.now() < deadline, "the first status call never started");
+      await new Promise(done => setTimeout(done, 20));
+    }
+  } finally {
+    controller.abort();
+    settled = await Promise.race([outcome, new Promise<string>(done => { limit = setTimeout(() => done("the cancelled read never settled"), 5000); })]);
+    clearTimeout(limit);
   }
-  controller.abort();
-  let limit: NodeJS.Timeout | undefined;
-  const settled = await Promise.race([outcome, new Promise<string>(done => { limit = setTimeout(() => done("the cancelled read never settled"), 5000); })]);
-  clearTimeout(limit);
   const started = created.filter(item => item.child.spawnargs?.some(part => part.endsWith("/fake-bin/gh"))).map(item => item.when);
   assert.deepEqual(started, ["before the cancel", "before the cancel", "before the cancel"], "two deployments wait for a status, and the cancel arrives during the first");
   assert.equal(settled, "understanding-process-cancelled");

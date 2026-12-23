@@ -41,6 +41,7 @@ function runner(directory: string) {
   let releaseTail: (() => void) | undefined;
   let active: WebSocket | undefined;
   let held = false;
+  let beat: NodeJS.Timeout | undefined;
 
   function send(socket: WebSocket, frame: RunnerFrame | Welcome) {
     if (socket.readyState === WebSocket.OPEN) socket.send(Buffer.concat([Buffer.from([1]), Buffer.from(encodeLine(frame))]));
@@ -123,9 +124,20 @@ function runner(directory: string) {
       releaseTail = undefined;
       drop.tail = false;
     },
-    hook(path: string, body: object) {
+    hook(path: string, body: object, expected = false) {
       assert.ok(active);
-      send(active, { k: "h", id: randomUUID(), path, body: JSON.stringify(body) });
+      const frame = { k: "h" as const, id: randomUUID(), path, body: JSON.stringify(body) };
+      if (expected) pending.set(frame.id, frame);
+      send(active, frame);
+    },
+    pause() {
+      for (const socket of connections) socket.pause();
+      clearInterval(beat);
+      beat = setInterval(() => { if (active) send(active, { q: Date.now() }); }, 1000);
+    },
+    resume() {
+      clearInterval(beat);
+      for (const socket of connections) socket.resume();
     },
     hold() { held = true; },
     release() {
@@ -134,6 +146,7 @@ function runner(directory: string) {
       waiting.clear();
     },
     close() {
+      clearInterval(beat);
       for (const socket of connections) socket.terminate();
       store.close();
     },
@@ -636,7 +649,7 @@ test("a retry of a recorded answer returns its receipt while the Sprite stream w
     .then(() => "accepted", error => String((error as { code?: string }).code));
   assert.equal(await fresh(), "invalid-option");
 
-  for (const socket of peer.connections) socket.pause();
+  peer.pause();
   const text = "漢".repeat(8192);
   let busy = false;
   for (let round = 0; !busy && round < 64; round++) {
@@ -646,9 +659,11 @@ test("a retry of a recorded answer returns its receipt while the Sprite stream w
     busy = await fresh() === "prompt-changed";
   }
   assert.ok(busy, "the Sprite stream never waited for a drain");
+  assert.equal(peer.hellos.length, 1, "the link reconnected, so the refusal does not show a stream that waited for a drain");
   assert.deepEqual(await send(answer), recorded);
-  for (const socket of peer.connections) socket.resume();
+  peer.resume();
   await waitFor(fresh, code => code === "invalid-option", 30_000);
+  assert.equal(peer.hellos.length, 1, "the link reconnected while the stream drained");
   const answers: unknown[] = [];
   for (let after = 0, more = true; more; ) {
     const page = manager.events(sessionId, after, 200);
@@ -679,4 +694,84 @@ test("feedback text and its Enter reach the Sprite runner in one frame, however 
     "the feedback text and its Enter did not reach the runner in one frame");
   assert.ok(peer.inputs[0] === "\r" && peer.inputs[1] === paste + "\r");
   assert.deepEqual([receipt.state, receipt.result], ["delivered", "closed"]);
+}));
+
+const FLOOD = 480;
+
+async function blockAfterOptionKey(t: TestContext, env: Member) {
+  const { manager, peer, team, sessionId, saved, output } = env;
+  const until = async (reached: () => boolean | Promise<boolean>, failure: string) => {
+    for (const end = Date.now() + 20_000; !await reached(); ) {
+      assert.ok(Date.now() < end, failure);
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+  };
+  const flood = async (count: number) => {
+    const before = (await manager.state(sessionId)).attention.hookErrors;
+    const body = { hook_event_name: "PreToolUse", session_id: "fixture", transcript_path: "/" + "漢".repeat(4089) + ".jsonl" };
+    for (let hook = 0; hook < count; hook++) peer.hook("/hook/claude", body, true);
+    peer.hook("/hook/team-report", { runId: team.runId });
+    await until(async () => (await manager.state(sessionId)).attention.hookErrors > before, "the worker did not answer the hooks");
+  };
+  await flood(1);
+  await until(() => peer.replies.length === 1, "the runner received no hook reply");
+  const size = Buffer.byteLength(encodeLine(peer.replies[0]));
+  assert.ok(size > 12_000, "a hook reply of " + size + " bytes cannot fill the stream");
+
+  const shown = output("\x1b[?2004h\x1b[2J\x1b[HBash command\r\n  rm -rf build\r\n\r\nDo you want to proceed?\r\n" +
+    "  1. Yes\r\n  2. Yes, and don't ask again for rm commands\r\n❯ 3. No, and tell Claude what to do differently\r\n");
+  await waitFor(async () => saved().spriteOutSeq, cursor => cursor === shown, 20_000);
+  const asking = await waitFor(() => manager.state(sessionId), state => Boolean(state.attention.prompt?.hash), 20_000);
+  const prompt = asking.attention.prompt!;
+  const feedback = { op: "answer", requestId: randomUUID(), promptId: prompt.id, revision: prompt.revision, text: "stop" } as const;
+  const call = () => workerCall<Receipt & { result?: string }>(manager.socketTarget, sessionId, feedback, 12_000);
+  const pending = call().catch(error => ({ state: "refused", result: (error as { code?: string }).code }));
+  await until(() => peer.inputs.length === 1, "the option key did not reach the runner");
+  const selected = Date.now();
+  peer.pause();
+  await flood(FLOOD);
+  const closedAt = Date.now();
+  const closed = output("\x1b[2J\x1b[HTell Claude what to do differently:\r\n> ");
+  await waitFor(async () => saved().spriteOutSeq, cursor => cursor === closed, 20_000);
+  t.diagnostic("hook replies " + FLOOD + " x " + size + " bytes, dialog closed " + (closedAt - selected) + " ms after the option key");
+  return { feedback, call, pending, closedAt };
+}
+
+test("feedback waits for a blocked Sprite stream that drains inside the bound, then goes out in one frame", { timeout: 90_000 }, t => withMember(t, async env => {
+  const { manager, peer, sessionId } = env;
+  const { feedback, call, pending } = await blockAfterOptionKey(t, env);
+  await new Promise(resolve => setTimeout(resolve, 400));
+  assert.deepEqual(peer.inputs, ["\r"]);
+  const released = Date.now();
+  peer.resume();
+  const first = await pending;
+  assert.notEqual(first.state, "refused", "the answer was refused with " + first.result + " while its stream waited for a drain");
+  const receipt = await waitFor(call, reply => reply.state === "delivered", 20_000);
+  assert.deepEqual([receipt.state, receipt.result], ["delivered", "closed"]);
+  assert.deepEqual(peer.inputs, ["\r", "\x1b[200~stop\x1b[201~\r"], "the feedback text and its Enter did not reach the runner in one frame");
+  assert.equal(peer.replies.length, FLOOD + 1, "the feedback frame reached the runner before a hook reply the worker wrote first");
+  const frame = manager.events(sessionId, 0, 200, new Set(["input-result"])).events
+    .find(event => event.data.requestId === feedback.requestId && event.data.spriteFinal === true);
+  assert.ok(frame, "the journal holds no final frame for the answer");
+  t.diagnostic("feedback frame written " + (Date.parse(frame.at) - released) + " ms after the stream was released");
+  assert.ok(Date.parse(frame.at) >= released, "the feedback frame was written before the stream drained");
+  assert.equal(peer.hellos.length, 1, "the link reconnected, so the stream did not drain");
+}));
+
+test("feedback is refused when the Sprite stream stays blocked past the bound, and nothing follows the option key", { timeout: 90_000 }, t => withMember(t, async env => {
+  const { peer, send } = env;
+  const { call, pending, closedAt } = await blockAfterOptionKey(t, env);
+  const refused = await pending;
+  const waited = Date.now() - closedAt;
+  t.diagnostic("answer returned " + waited + " ms after the dialog closed");
+  assert.deepEqual([refused.state, refused.result], ["refused", "prompt-changed"], "the answer was not refused while its stream stayed blocked");
+  assert.ok(waited >= 1000, "the answer was refused after " + waited + " ms, before the wait for a drain ran out");
+  assert.equal(peer.hellos.length, 1, "the link reconnected, so the refusal does not show a blocked stream");
+  peer.resume();
+  const key = { op: "key", key: "tab", requestId: randomUUID() } as const;
+  await waitFor(() => send(key), receipt => receipt.state === "delivered", 20_000);
+  assert.deepEqual(peer.inputs, ["\r", "\t"], "a keystroke of the refused answer followed its option key");
+  assert.equal(peer.replies.length, FLOOD + 1);
+  assert.equal((await call()).state, "uncertain");
+  assert.equal(peer.hellos.length, 1);
 }));

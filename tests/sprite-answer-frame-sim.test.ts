@@ -11,13 +11,19 @@ import type { Event } from "../packages/host/src/types.js";
 
 const invariants = [
   "bound-frame", "never-replayed", "written-at-once", "ordered-frames", "retired-silent", "honest-receipt", "uninterrupted-delivered",
+  "welcome-delivered",
 ] as const;
 type Invariant = typeof invariants[number];
+type Mutant = Invariant | "unchecked-wait";
+const mutations: readonly (readonly [Mutant, Invariant])[] = [
+  ...invariants.map(invariant => [invariant, invariant] as const), ["unchecked-wait", "bound-frame"],
+];
 type Delivery = ReturnType<SpriteInputs["begin"]>;
 type Answer = {
   id: string; accepted: Prompt; generation: number; link: number; delivery: Delivery; plan: boolean[]; wrote: string[];
-  reviewed: Set<string>; applied: string[]; acked: number; final?: string; complete: boolean;
+  reviewed: Set<string>; applied: string[]; acked: number; final?: string; complete: boolean; waited: number; reported: boolean;
 };
+const WAITS = 2;
 
 const stamp = new Date(0).toISOString();
 const typed = (frame: HostFrame) => frame.k === "i" ? Buffer.from(frame.d, "base64").toString() : "";
@@ -29,9 +35,10 @@ async function within(work: Promise<void>, failure: string) {
   try { await Promise.race([work, late]); } finally { clearTimeout(timer); }
 }
 
-function rig(mutant?: Invariant) {
+function rig(mutant?: Mutant) {
   const history: Event[] = [];
   const retired = new Set<unknown>();
+  const silent = new Set<string>();
   const inputs = new SpriteInputs();
   const runner = { applied: 0, out: 0, typed: new Set<string>(), pending: new Set<string>() };
   const owners = new Map<string, Answer>();
@@ -40,7 +47,7 @@ function rig(mutant?: Invariant) {
   const carried = new Map<string, number>();
   const answers: Answer[] = [];
   const broken: Partial<Record<"link" | Invariant, string>> = {};
-  const stats = { delivered: 0, reconnects: 0, refused: 0, changed: 0, retired: 0, replayed: 0, held: 0 };
+  const stats = { delivered: 0, reconnects: 0, refused: 0, changed: 0, retired: 0, replayed: 0, held: 0, waited: 0, recovered: 0 };
   let live: Prompt | undefined;
   let shown: number | undefined;
   let prompts = 0, merges = 0, redraws = 0, hooks = 0, serial = 0, link = 0, activity = 0, outFrom = 0;
@@ -76,6 +83,7 @@ function rig(mutant?: Invariant) {
       runner.typed.add(typed(frame));
       entry?.applied.push(typed(frame));
       if (entry && acknowledge) entry.acked++;
+      if (!acknowledge) silent.add(typed(frame));
     }
     if (acknowledge) stream?.push(encodeLine({ ack: runner.applied }));
   }
@@ -111,6 +119,7 @@ function rig(mutant?: Invariant) {
             if (sends.length) broken["never-replayed"] ??= text + " was written again on connection " + own;
             if (retired.has(entry.id)) broken["retired-silent"] ??= text + " was written after its answer was retired";
             if (entry.reviewed.has(text) && !sameRevision(live, entry.accepted)) broken["bound-frame"] ??= text + " was written after its request changed";
+            if (!entry.reviewed.has(text) && shown !== undefined) broken["bound-frame"] ??= text + " was written while the screen showed a dialog";
           } else if (sends.length) stats.replayed++;
           if (frame.k === "i") written.set(text, [...sends, own]);
           if (blocked) held = { frame, done };
@@ -170,15 +179,21 @@ function rig(mutant?: Invariant) {
         return kept;
       },
       ...(mutant === "uninterrupted-delivered" && final ? { applied() {} } : {}),
+      ...(mutant === "welcome-delivered" && final ? { applied() { if (!silent.has(text)) receipt.applied(); } } : {}),
     };
   }
 
   async function advance(entry: Answer) {
     const reviewed = entry.plan[0], final = entry.plan.length === 1;
+    if (!reviewed && client.connected && !writes() && entry.waited < WAITS) {
+      if (!entry.waited++) stats.waited++;
+      return true;
+    }
     const current = reviewed
       ? (mutant === "bound-frame" || sameRevision(live, entry.accepted)) && shown === entry.accepted.id
       : shown === undefined;
-    if (!current || client.inputGeneration === undefined || client.answerGeneration !== entry.generation || !writes()) {
+    const unchecked = mutant === "unchecked-wait" && !reviewed && entry.waited > 0;
+    if (!writes() || !unchecked && (!current || client.inputGeneration === undefined || client.answerGeneration !== entry.generation)) {
       if (!current) stats.changed++;
       else if (welcomed && link === entry.link) stats.refused++;
       entry.plan = [];
@@ -207,11 +222,16 @@ function rig(mutant?: Invariant) {
     if (welcomed || !stream) return;
     welcomed = true;
     blocked = hold;
+    const reported = answers.filter(entry => entry.final !== undefined && runner.typed.has(entry.final));
     let lines = encodeLine({ hello: { v: 2, lastApplied: runner.applied, lastOut: runner.out, pending: [...runner.pending].map(asked) } });
     for (let n = outFrom + 1; n <= runner.out; n++) lines += encodeLine({ k: "o", n, t: 1, d: "YQ==" });
     stream.push(lines);
     await settle();
     assert.ok(client.connected, "the link did not come up");
+    for (const entry of reported) {
+      if (!entry.reported && entry.acked < entry.wrote.length) stats.recovered++;
+      entry.reported = true;
+    }
     if (hold && held) stats.held++;
   }
 
@@ -234,7 +254,7 @@ function rig(mutant?: Invariant) {
       const delivery = inputs.begin(intent(id, "answer"), mutant === "honest-receipt" ? unrecorded : append, undefined, client.screenCursor);
       const entry: Answer = {
         id, accepted, generation, link, delivery, plan: [...Array<boolean>(keys).fill(true), ...(feedback ? [false] : [])],
-        wrote: [], reviewed: new Set(), applied: [], acked: 0, complete: false,
+        wrote: [], reviewed: new Set(), applied: [], acked: 0, complete: false, waited: 0, reported: false,
       };
       answers.push(entry);
       finals.set(id, undefined);
@@ -339,6 +359,12 @@ function rig(mutant?: Invariant) {
         if (entry.complete && entry.acked === entry.wrote.length && !delivered(entry))
           fail("uninterrupted-delivered", entry.id + " was acknowledged on an uninterrupted link and is not delivered");
       }
+      for (const entry of answers.filter(answer => answer.reported)) {
+        for (const [view, saved] of [["worker", inputs.receipts.get(entry.id)], ["journal", recovered.receipts.get(entry.id)]] as const) {
+          if (saved?.state !== "delivered")
+            fail("welcome-delivered", "a welcome reported " + entry.final + " applied and the " + view + " does not report " + entry.id + " delivered");
+        }
+      }
     },
     stop() {
       dropping = true;
@@ -365,7 +391,7 @@ test("an answer is refused while a held stream keeps an earlier frame, and ordin
     await sim.settle();
     assert.deepEqual([...sim.runner.typed], ["key-1", "key-2", "answer-3/0"]);
     assert.equal(sim.inputs.receipts.get("answer-3")?.state, "delivered");
-    assert.deepEqual(sim.stats(), { delivered: 1, reconnects: 0, refused: 1, changed: 0, retired: 0, replayed: 0, held: 0 });
+    assert.deepEqual(sim.stats(), { delivered: 1, reconnects: 0, refused: 1, changed: 0, retired: 0, replayed: 0, held: 0, waited: 0, recovered: 0 });
     sim.verify();
   } finally {
     sim.stop();
@@ -395,7 +421,7 @@ test("a reconnect retires an answer in transit, replays ordinary input on a held
     await sim.settle();
     assert.deepEqual([...sim.runner.typed], ["key-2", "answer-3/0"]);
     assert.equal(sim.inputs.receipts.get("answer-3")?.state, "delivered");
-    assert.deepEqual(sim.stats(), { delivered: 1, reconnects: 1, refused: 1, changed: 0, retired: 1, replayed: 1, held: 1 });
+    assert.deepEqual(sim.stats(), { delivered: 1, reconnects: 1, refused: 1, changed: 0, retired: 1, replayed: 1, held: 1, waited: 0, recovered: 0 });
     sim.verify();
   } finally {
     sim.stop();
@@ -409,6 +435,10 @@ const script = [
   "lag", "answer2", "disconnect", "welcome", "key", "key",
   "lag", "key", "disconnect", "welcome-held", "answer", "drain", "answer",
   "feedback", "clear", "next", "replace",
+  "feedback", "clear", "block", "hook", "next", "drain", "next", "replace",
+  "feedback", "clear", "block", "hook", "next", "redraw", "drain", "next", "replace",
+  "feedback", "clear", "block", "hook", "next", "next", "next", "drain", "replace",
+  "lag", "answer", "disconnect-applied", "welcome",
 ] as const;
 const mix = [
   "answer", "answer", "answer", "answer", "answer", "feedback", "feedback", "next", "next", "next", "next", "next", "key", "key",
@@ -416,7 +446,7 @@ const mix = [
   "deliver", "deliver", "disconnect", "disconnect", "disconnect", "welcome", "welcome", "welcome", "welcome", "welcome-held", "welcome-held",
 ] as const;
 
-async function simulate(seed: number, mutant?: Invariant) {
+async function simulate(seed: number, mutant?: Mutant) {
   let state = seed;
   const random = (bound: number) => {
     state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
@@ -448,6 +478,7 @@ async function simulate(seed: number, mutant?: Invariant) {
       else if (operation === "lag") sim.lag();
       else if (operation === "deliver") sim.deliver();
       else if (operation === "disconnect") await sim.disconnect(flight => pick(flight + 1));
+      else if (operation === "disconnect-applied") await sim.disconnect(flight => flight);
       else await sim.welcome(operation === "welcome-held");
       await sim.settle(context);
       sim.verify(context);
@@ -465,9 +496,9 @@ test("the Sprite link writes an answer frame at once, on one connection, and nev
   const coverage = await simulate(seed);
   t.diagnostic("coverage " + JSON.stringify(coverage));
   for (const [reached, count] of Object.entries(coverage)) assert.ok(count > 0, "the simulation never reached " + reached);
-  for (const invariant of invariants) {
-    const caught = await simulate(seed, invariant).then(() => "survived", error => error instanceof Error ? error.message : String(error));
-    t.diagnostic("mutation " + caught);
+  for (const [mutant, invariant] of mutations) {
+    const caught = await simulate(seed, mutant).then(() => "survived", error => error instanceof Error ? error.message : String(error));
+    t.diagnostic("mutation " + caught + (mutant === invariant ? "" : " (" + mutant + ")"));
     assert.match(caught, new RegExp("^" + invariant + " seed=" + seed + " "));
   }
 });

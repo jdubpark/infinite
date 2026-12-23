@@ -838,11 +838,28 @@ struct TeamCreateView: View {
     private var selectedProject: JSON? { app.projects.first { $0["id"].string == project } }
     private var projectReady: Bool { app.teamWorkspaceReady(project) }
     private var pending: Bool { app.pendingTeamCreation.pendingID != nil }
+    @State private var reviewedID: String?
     private var effectiveProvider: String { useLineup ? app.teamLineup["coordinator"]["provider"].string : provider }
-    private var canStart: Bool { !busy && !project.isEmpty && (pending || (app.teamsEnabled && projectReady && !effectiveProvider.isEmpty && !objective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)) }
+    private var canStart: Bool {
+        if app.pendingTeamCreation.isCityRequest {
+            return !busy && app.pendingTeamCreation.pendingID == reviewedID && app.connected && app.isOwner
+        }
+        return !busy && !project.isEmpty && (pending || (app.teamsEnabled && projectReady && !effectiveProvider.isEmpty && !objective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("New team").font(.title2.weight(.semibold))
+            if app.pendingTeamCreation.isCityRequest {
+                CityPendingRequest(app: app, record: app.pendingTeamCreation, verifiedID: $reviewedID)
+            } else {
+                creationForm
+            }
+            pendingControls
+        }.padding(26).frame(width: 560)
+    }
+
+    private var creationForm: some View {
+        VStack(alignment: .leading, spacing: 16) {
             Text("Describe the outcome. A coordinator plans the work, implementers build it in isolated copies, the host runs the project's checks, and a reviewer assesses the result. The team asks when it needs a decision.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Form {
@@ -877,6 +894,11 @@ struct TeamCreateView: View {
             Text("The PM and coordinator adjust workers as work changes.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if !useLineup && provider == "demo" { Text("Rehearsal uses a local test process. It does not call an AI model or implement a real feature.").font(.caption).foregroundStyle(Palette.attention) }
+        }
+    }
+
+    private var pendingControls: some View {
+        VStack(alignment: .leading, spacing: 16) {
             if pending {
                 Text("A team request is pending. Retry uses its original request identity. Check the team list before starting a different one.").font(.callout).foregroundStyle(Palette.attention)
                 Button("Clear after checking teams…") {
@@ -896,7 +918,7 @@ struct TeamCreateView: View {
                     }
                 }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!canStart)
             }
-        }.padding(26).frame(width: 560)
+        }
         .alert("Clear the pending team request?", isPresented: $clearPending) {
             Button("Keep pending", role: .cancel) { clearTarget = nil }
             Button("I checked the teams") {

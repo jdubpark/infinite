@@ -18,11 +18,19 @@ import InfiniteCore
                 .frame(minWidth: 880, minHeight: 560)
                 .onAppear {
                     delegate.model = model
-                    model.start()
+                    if !model.connected && !model.connecting { model.start() }
                 }
         }
         .defaultSize(width: 1240, height: 820)
         .commands { WorkspaceCommands(app: model) }
+        Window("City", id: "city") {
+            CityWindow(app: model)
+                .id(model.connectionGeneration)
+                .ayuDark()
+                .modifier(DisplayVisibilityUpdates(app: model, visibility: visibility))
+                .frame(minWidth: 780, minHeight: 540)
+        }
+        .defaultSize(width: 1320, height: 860)
         Window("Resources", id: "resources") { ResourceView(app: model).ayuDark().modifier(DisplayVisibilityUpdates(app: model, visibility: visibility)).frame(minWidth: 640, minHeight: 480) }
             .defaultSize(width: 840, height: 640)
         Window("Files & Sync", id: "files") { FilesView(app: model).ayuDark().modifier(DisplayVisibilityUpdates(app: model, visibility: visibility)).frame(minWidth: 780, minHeight: 540) }
@@ -58,8 +66,9 @@ struct WorkspaceCommands: Commands {
         CommandMenu("Server") {
             Button("Home") { app.showHome() }.keyboardShortcut("1").disabled(app.active == nil)
             Button("Swarm") { app.showSwarm() }.keyboardShortcut("6").disabled(!app.teamsEnabled)
+            Button("City") { openWindow(id: "city") }.keyboardShortcut("7")
             Button("Cost") { app.showCost() }.keyboardShortcut("5").disabled(app.active == nil || !app.usageEnabled)
-            Button("Refresh") { Task { if app.connected { await app.refresh() } else { await app.connect() } } }.keyboardShortcut("r")
+            Button("Refresh") { Task { if app.connected { await app.refreshProjects(); await app.refresh() } else { await app.connect() } } }.keyboardShortcut("r")
             Divider()
             Button("Resources") { openWindow(id: "resources") }.keyboardShortcut("2")
             Button("Files & Sync") { openWindow(id: "files") }.keyboardShortcut("3")
@@ -177,6 +186,7 @@ struct DesktopView: View {
                 } label: { Label("New", systemImage: "plus") }
                     .disabled(!app.connected || !app.isOwner).help("Start a mission, a team, or a session")
                 Menu {
+                    Button("City") { openWindow(id: "city") }
                     Button("Resources") { openWindow(id: "resources") }
                     Button("Files & Sync") { openWindow(id: "files") }
                     Button("cmux Workspaces") { openWindow(id: "cmux") }
@@ -214,6 +224,9 @@ struct DesktopView: View {
                 if app.teamsEnabled {
                     Label("Swarm", systemImage: "person.3").tag("swarm")
                 }
+                Button { openWindow(id: "city") } label: {
+                    Label("City", systemImage: "building.2.crop.circle")
+                }.buttonStyle(.plain).help("Open City in a separate window (⌘7)")
                 Label("Understand", systemImage: "sparkle.magnifyingglass").tag("understand")
                 if app.usageEnabled { Label("Cost", systemImage: "chart.bar.xaxis").tag("cost") }
             }
@@ -369,8 +382,11 @@ struct DesktopView: View {
                             .opacity(slot == nil ? 0 : 1)
                             .allowsHitTesting(slot != nil)
                             .accessibilityHidden(slot == nil)
-                            .onChange(of: slot == nil) { _, hidden in if hidden { model.markRead(); Task { await model.release() } } }
-                            .onDisappear { Task { await model.detach() } }
+                            .onAppear { app.present(model, in: .pane) }
+                            .onChange(of: rendererVisible && slot != nil) { _, visible in
+                                if !visible { model.markRead(); app.releaseHiddenPane(model) }
+                            }
+                            .onDisappear { app.leave(model, in: .pane) }
                     }
                 }
                 if visible.count > 1 { Rectangle().fill(.separator).frame(width: 1, height: area.size.height).offset(x: width) }
@@ -417,7 +433,7 @@ struct SessionPane: View {
                 if model.screenShown {
                     GeometryReader { area in
                         let generation = model.rendererGeneration
-                        TerminalSurface(pipe: model.pipe, acceptsInput: model.directInput && model.canUseTerminal,
+                        TerminalSurface(pipe: model.pipe, acceptsInput: rendererVisible && model.view == .screen && model.directInput && model.canUseTerminal,
                                         followsViewport: model.hasControl, isVisible: rendererVisible && model.view == .screen,
                                         onInput: model.raw, onResize: { cols, rows in Task { await model.resize(cols, rows) } }, onFailure: { message in
                             if generation == model.rendererGeneration { model.rendererFailed(message) }
@@ -583,28 +599,37 @@ struct CreateView: View {
     @State private var error = ""
     @State private var clearPending = false
     @State private var clearTarget: PendingClearTarget?
+    @State private var reviewedID: String?
+    private var canStart: Bool {
+        if app.pendingCreation.isCityRequest { return app.pendingCreation.pendingID == reviewedID && app.connected && app.isOwner }
+        return !project.isEmpty
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("New session").font(.title2.weight(.semibold))
-            Form {
-                Picker("Agent", selection: $provider) { ForEach(app.me["providers"].array.map(\.string), id: \.self) { Text(providerName($0)).tag($0) } }
-                Picker("Project", selection: $project) { ForEach(Array(app.projects.enumerated()), id: \.offset) { _, item in Text(item["name"].string).tag(item["id"].string) } }
-                TextField("Name", text: $title, prompt: Text("Optional"))
-            }.disabled(app.pendingCreation.pendingID != nil)
+            if app.pendingCreation.isCityRequest {
+                CityPendingRequest(app: app, record: app.pendingCreation, verifiedID: $reviewedID)
+            } else {
+                Form {
+                    Picker("Agent", selection: $provider) { ForEach(app.me["providers"].array.map(\.string), id: \.self) { Text(providerName($0)).tag($0) } }
+                    Picker("Project", selection: $project) { ForEach(Array(app.projects.enumerated()), id: \.offset) { _, item in Text(item["name"].string).tag(item["id"].string) } }
+                    TextField("Name", text: $title, prompt: Text("Optional"))
+                }.disabled(app.pendingCreation.pendingID != nil)
+            }
             if app.pendingCreation.pendingID != nil {
                 Text("A creation request is pending. Retry uses its original agent, project, and request identity. Check the session list before starting a different request.").font(.callout).foregroundStyle(Palette.attention)
                 Button("Clear after checking sessions…") {
                     if let id = app.pendingCreation.pendingID { clearTarget = PendingClearTarget(profileID: app.activeID, requestID: id); clearPending = true }
                 }.disabled(busy)
             }
-            if let selected = app.projects.first(where: { $0["id"].string == project }) {
+            if !app.pendingCreation.isCityRequest, let selected = app.projects.first(where: { $0["id"].string == project }) {
                 Text(selected["path"].string).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
             }
             if !error.isEmpty { Text(error).foregroundStyle(Palette.error).textSelection(.enabled) }
             HStack { Spacer(); Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(busy); Button(busy ? "Starting…" : app.pendingCreation.pendingID == nil ? "Start" : "Retry same creation") {
                 busy = true
                 Task { do { try await app.create(provider: provider, project: project, title: title); dismiss() } catch { self.error = error.localizedDescription }; busy = false }
-            }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(busy || project.isEmpty) }
+            }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(busy || !canStart) }
         }.padding(26).frame(width: 480)
             .alert("Clear the pending creation?", isPresented: $clearPending) {
                 Button("Keep pending", role: .cancel) { clearTarget = nil }

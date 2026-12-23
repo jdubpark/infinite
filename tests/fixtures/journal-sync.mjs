@@ -1,17 +1,26 @@
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import net from "node:net";
 
 const delay = Number(process.env.INFINITE_TEST_JOURNAL_SYNC_DELAY_MS ?? 0);
 const report = process.env.INFINITE_TEST_JOURNAL_SYNC_REPORT;
 const failBatches = process.env.INFINITE_TEST_JOURNAL_SYNC_FAIL === "1";
 const failOnce = process.env.INFINITE_TEST_JOURNAL_SYNC_FAIL === "once";
 let failedOnce = false;
-const { openSync, closeSync, writeSync, fsyncSync, writeFileSync } = fs;
+const { openSync, closeSync, writeSync, fsyncSync, writeFileSync, renameSync } = fs;
+const { createServer } = net;
 const unsynced = new Map();
 const gate = new Int32Array(new SharedArrayBuffer(4));
 let synced = 0;
 let largest = 0;
 let failing = false;
+let syncs = 0;
+let syncsAtAnswer = 0;
+const save = () => {
+  if (!report) return;
+  writeFileSync(`${report}.tmp`, JSON.stringify({ synced, largest, syncs, syncsAtAnswer }));
+  renameSync(`${report}.tmp`, report);
+};
 
 fs.openSync = (path, ...rest) => {
   const fd = openSync(path, ...rest);
@@ -43,8 +52,21 @@ fs.fsyncSync = fd => {
   }
   fsyncSync(fd);
   unsynced.set(fd, 0);
+  syncs++;
   synced += lines;
   largest = Math.max(largest, lines);
-  if (report) writeFileSync(report, JSON.stringify({ synced, largest }));
+  save();
 };
+net.createServer = (...args) => createServer(...args).on("connection", socket => {
+  const { end } = socket;
+  let isState = false;
+  socket.prependOnceListener("data", chunk => { isState = String(chunk).includes('"op":"state"'); });
+  socket.end = (...rest) => {
+    if (isState) {
+      syncsAtAnswer = syncs;
+      save();
+    }
+    return end.apply(socket, rest);
+  };
+});
 syncBuiltinESMExports();

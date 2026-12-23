@@ -62,7 +62,11 @@ async function servedRun(outcome: (request: PermissionRequest) => PermissionOutc
   const delivery = new InteractivePermissionDelivery({ pipeline: () => pipeline, ledger: memoryLedger() });
   service.usePermissionAgent({ pipeline, delivery });
   service.start();
-  const answer = () => JSON.parse(readFileSync(join(f.receipts, `${runId}.agent-answer.json`), "utf8")) as { option: number; text: string };
+  const answerFile = join(f.receipts, `${runId}.agent-answer.json`);
+  const answer = async () => {
+    await waitFor(async () => existsSync(answerFile), Boolean);
+    return JSON.parse(readFileSync(answerFile, "utf8")) as { option: number; text: string };
+  };
   return { f, runId, target, prompt, service, delivery, calls, answer };
 }
 
@@ -85,7 +89,7 @@ test("a served member's dialog is decided by the permission agent and answered o
     assert.equal(request.shape.oneShotReject, true);
     assert.ok(request.evidence?.digest, "the request carries the bounded workspace evidence");
     assert.deepEqual(run.calls.deliveries.map(item => item.kind), ["intent", "receipt"], "the intent is recorded before the key, then the receipt");
-    assert.deepEqual(run.answer(), { option: 0, text: "" }, "the dialog received its one-shot accept and no text");
+    assert.deepEqual(await run.answer(), { option: 0, text: "" }, "the dialog received its one-shot accept and no text");
     const recorded = decided.permissionAgentDecisions!.find(item => item.result === "allowed")!;
     assert.equal(recorded.decisionId, decisionId);
     assert.equal(recorded.delivery, "receipt");
@@ -106,7 +110,7 @@ test("a reject reaches the member only through its one-shot reject option, and r
     const recorded = decided.permissionAgentDecisions!.find(item => item.result === "rejected")!;
     assert.equal(recorded.code, "unrelated");
     assert.equal(recorded.delivery, "receipt");
-    assert.deepEqual(run.answer(), { option: 2, text: requesterNotice("unrelated") },
+    assert.deepEqual(await run.answer(), { option: 2, text: requesterNotice("unrelated") },
       "the reject went through the one-shot reject option, followed by the host's fixed notice and nothing else");
     for (const key of Object.keys(recorded)) assert.ok(HOST_DECISION_FIELDS.includes(key), `run status holds host fields only: ${key}`);
     assert.ok(decided.events.some(event => event.text === `The permission agent rejected a provider request (member ${recorded.memberId}, ${recorded.role}, code unrelated).`));

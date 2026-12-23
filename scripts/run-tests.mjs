@@ -25,6 +25,7 @@ const serialFiles = new Set([
   "fuse-callers.test.ts",
   "sprite-worker-resume.test.ts",
   "sync-service.test.ts",
+  "tui-runtime.test.ts",
   "worker-output-flush.test.ts",
 ]);
 const slowFileOrder = [

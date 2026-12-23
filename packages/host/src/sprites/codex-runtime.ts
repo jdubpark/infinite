@@ -39,14 +39,17 @@ export async function startCodexReviewer(config: CodexReviewerConfig, signal: Ab
   const child = spawn("/usr/bin/sudo", ["-n", "-H", "-u", "infinite-codex-reviewer", "--", wrapper], {
     cwd: "/", env: { PATH: "/usr/bin:/bin" }, stdio: ["pipe", "pipe", "pipe"],
   });
+  let stopped = false;
   const stop = () => {
+    if (stopped) return;
+    stopped = true;
     child.stdin.destroy();
     child.stdout.destroy();
     child.kill("SIGTERM");
   };
   signal.addEventListener("abort", stop, { once: true });
-  child.once("error", stop);
-  child.stdin.once("error", stop);
+  child.on("error", stop);
+  child.stdin.on("error", stop);
   child.stderr.resume();
   const start = performance.now();
   let lastUpdate: number | undefined, locked = false;
@@ -82,8 +85,10 @@ export async function startCodexReviewer(config: CodexReviewerConfig, signal: Ab
   } finally {
     clearTimeout(deadline);
     signal.removeEventListener("abort", stop);
-    child.off("error", stop);
-    child.stdin.off("error", stop);
+    if (!stopped) {
+      child.off("error", stop);
+      child.stdin.off("error", stop);
+    }
   }
 }
 

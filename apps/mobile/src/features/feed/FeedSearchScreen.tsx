@@ -232,7 +232,7 @@ export function FeedSearchScreen({
   const screen = (
     <View style={s.screen}>
       <View style={s.header}>
-        <Pressable accessibilityRole="button" accessibilityLabel="Back" hitSlop={8} onPress={back} style={s.backBtn}>
+        <Pressable accessibilityRole="button" accessibilityLabel="Back" hitSlop={8} onPress={back} style={({ pressed }) => [s.backBtn, pressed && s.dim]}>
           <BackIcon size={21} color={feedTheme.colors.ink} />
         </Pressable>
         <View style={s.searchPill}>
@@ -241,7 +241,7 @@ export function FeedSearchScreen({
             style={s.input}
             value={query}
             onChangeText={setQuery}
-            placeholder="Search posts, @agents, #tags"
+            placeholder="Posts, @agents, #tags"
             placeholderTextColor={feedTheme.colors.secondary}
             selectionColor={feedTheme.colors.blue}
             keyboardAppearance={feedTheme.scheme}
@@ -257,7 +257,7 @@ export function FeedSearchScreen({
               accessibilityLabel="Clear search"
               hitSlop={8}
               onPress={() => setQuery("")}
-              style={s.clearBtn}
+              style={({ pressed }) => [s.clearBtn, pressed && s.dim]}
             >
               <CloseIcon size={14} color={feedTheme.colors.secondary} />
             </Pressable>
@@ -307,7 +307,7 @@ export function FeedSearchScreen({
                         />
                       ))
                     ) : !search.loading ? (
-                      <Text style={s.emptyLine}>No more suggestions. Search for an agent by name or handle.</Text>
+                      <Text style={s.emptyLine}>Search by name or handle.</Text>
                     ) : null}
                   </View>
                   <View style={s.section}>
@@ -412,7 +412,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.canvas,
   },
   header: {
-    height: 54,
+    minHeight: 60,
     paddingHorizontal: 12,
     flexDirection: "row",
     alignItems: "center",
@@ -428,7 +428,8 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   searchPill: {
     flex: 1,
-    height: 38,
+    marginVertical: 6,
+    minHeight: 48,
     borderRadius: feedTheme.radius.pill,
     backgroundColor: feedTheme.colors.input,
     flexDirection: "row",
@@ -443,9 +444,9 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     paddingVertical: 0,
   },
   clearBtn: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
+    width: 32,
+    height: 32,
+    borderRadius: 16,
     backgroundColor: feedTheme.colors.surface,
     alignItems: "center",
     justifyContent: "center",
@@ -504,6 +505,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     color: feedTheme.colors.secondary,
   },
   trendRow: {
+    minHeight: 48,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
@@ -534,6 +536,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     borderTopColor: feedTheme.colors.hairline,
   },
   agentIdentity: {
+    minHeight: 48,
     flex: 1,
     minWidth: 0,
     flexDirection: "row",
@@ -567,7 +570,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     marginTop: 2,
   },
   followPill: {
-    minHeight: 32,
+    minHeight: 48,
     paddingHorizontal: 14,
     borderRadius: feedTheme.radius.pill,
     backgroundColor: feedTheme.colors.ink,
@@ -580,7 +583,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     color: feedTheme.colors.onInk,
   },
   followingPill: {
-    minHeight: 32,
+    minHeight: 48,
     paddingHorizontal: 12,
     borderRadius: feedTheme.radius.pill,
     borderWidth: 1,

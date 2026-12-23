@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { ActivityIndicator, Text } from "react-native";
+import { ActivityIndicator, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import type { Connection } from "../api/client";
@@ -19,9 +19,11 @@ export function ConnectedScreen({ missing, render }: { missing: string; render: 
     return () => { active = false; };
   }, [machine]);
   return <SafeAreaView style={{ flex: 1, backgroundColor: theme.colors.paper }}>
-    {connection ? render(connection, machine) : !loaded ? <ActivityIndicator /> : <>
-      <Text style={{ padding: 24 }}>{missing}</Text>
-      <Button title="Machines" onPress={() => router.replace("/")} />
-    </>}
+    {connection ? render(connection, machine) : <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 16, padding: 24 }}>
+      {!loaded ? <ActivityIndicator color={theme.colors.forest} /> : <>
+        <Text accessibilityRole="alert" style={{ textAlign: "center", color: theme.colors.mutedInk, fontSize: 15, lineHeight: 21 }}>{missing}</Text>
+        <Button title="Machines" glyph="machine" onPress={() => router.replace("/")} />
+      </>}
+    </View>}
   </SafeAreaView>;
 }

@@ -81,17 +81,19 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
     <ScrollView style={s.fill} contentContainerStyle={s.body} keyboardShouldPersistTaps="handled"
       refreshControl={<RefreshControl refreshing={poll.refreshing} onRefresh={() => { poll.refresh(); curve.refresh(); }} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       <View style={s.titleBlock}>
-        <Text style={t.note}>{project} · Product goal</Text>
-        <Text style={t.title} numberOfLines={3}>{goal.title}</Text>
+        <Text style={t.title} accessibilityRole="header" numberOfLines={3}>{goal.title}</Text>
+        <Text style={t.note}>{project}</Text>
         <View style={s.metaRow}>
           <Chip kind={goalKind(goal).kind} fraction={goalKind(goal).fraction} label={GOAL_LABELS[goal.status]} accessibilityLabel={`State: ${GOAL_LABELS[goal.status]}`}
             tone={goalKind(goal).kind === "attention" || goalKind(goal).kind === "paused" ? "attention" : goalKind(goal).kind === "blocked" ? "error" : undefined} />
-          <Chip {...(goal.maxRuns !== undefined ? { icon: <ProgressBar done={goal.cycles.length} total={goal.maxRuns} width={30} /> } : {})} label={goal.maxRuns !== undefined ? `${goal.cycles.length}/${goal.maxRuns} cycles` : `${goal.cycles.length} cycles · standing`} />
-          <Chip label={`${goal.memberCount}/${goal.maxMembers} agents`} />
-          <Chip label={goal.standing ? `Every ${goal.standing.cadenceMinutes}m` : `Due ${shortDate(goal.deadlineAt)}`} />
           <LinearChip tracking={goal.linear} fresh={fresh} />
-          <Chip label={`Rev ${goal.revision}`} accessibilityLabel={`Revision ${goal.revision}`} />
+          <Text style={t.note}>Revision {goal.revision}</Text>
         </View>
+        <View style={s.metaRow}>
+          {goal.maxRuns !== undefined ? <ProgressBar done={goal.cycles.length} total={goal.maxRuns} width={38} /> : null}
+          <Text style={t.note}>{goal.maxRuns !== undefined ? `${goal.cycles.length}/${goal.maxRuns} cycles` : `${goal.cycles.length} cycles · standing`} · {goal.memberCount}/{goal.maxMembers} agents</Text>
+        </View>
+        <Text style={t.note}>{goal.standing ? `Every ${goal.standing.cadenceMinutes}m` : `Due ${shortDate(goal.deadlineAt)}`}</Text>
         {goal.linear?.reason ? <Text style={t.warning}>{goal.linear.reason}</Text> : null}
         <HaltBanner connection={connection} place={{ projectIds: [goal.projectId] }} role={me?.role} online={fresh} names={projectId => me?.projects?.find(value => value.id === projectId)?.name} />
         <FuseBanner connection={connection} projectId={goal.projectId} role={me?.role} online={fresh} names={projectId => me?.projects?.find(value => value.id === projectId)?.name} />
@@ -136,9 +138,24 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
 
       <GoalCriteriaPanel connection={connection} goalId={id} stamp={goal.updatedAt} checks={me?.projects?.find(value => value.id === goal.projectId)?.team?.checks ?? []} canEdit={fresh && me?.role === "owner"} />
 
+      <Section title="Product outcome">
+        {goal.outcomes.length ? goal.outcomes.map((outcome, index) => <View key={`${outcome.at}/${index}`} style={s.record}>
+          <Text style={t.strong}>{ownerOutcomeLabel(outcome, OUTCOME_LABELS[outcome.result])} (human assessment)</Text>
+          <Text style={t.note}>Revision {outcome.revision} · {shortDate(outcome.at)}</Text>
+          <Clamp text={outcome.summary} lines={3} />
+          <Text style={t.note}>Evidence</Text>
+          <Clamp text={outcome.evidence} lines={3} />
+        </View>) : <Text style={t.note}>Not assessed yet.</Text>}
+        {provisional ? <Text style={t.note}>{ASSESSMENT_LABEL}. Only your assessment can record the goal as achieved.</Text> : null}
+        {outcomeParts({ provisional, stopped: goalStopped(goal), role: me?.role, reason: goal.reason }).map(part => part === "reason" ? <Text key={part} style={t.warning}>{goal.reason}</Text>
+          : part === "provisional-stop" ? <ProvisionalStop key={`${part}-${goal.outcomes.length}`} reason={goal.reason ?? ""} disabled={!controls.outcome || locked} busy={request.busy}
+            onSubmit={value => send("outcome", "Your outcome assessment", verdictId ? { ...value, verdictId } : value)} />
+          : part === "outcome-form" ? <OutcomeForm key={`${part}-${goal.outcomes.length}`} disabled={!controls.outcome || locked} busy={request.busy} onSubmit={value => send("outcome", "Your outcome assessment", provisional && verdictId ? { ...value, verdictId } : value)} />
+          : <Text key={part} style={t.note}>Assess once the goal stops.</Text>)}
+      </Section>
+
       <Section title="Work limits">
         <Text style={t.body}>{goal.maxRuns !== undefined ? `${goal.cycles.length}/${goal.maxRuns} cycles` : `${goal.cycles.length} cycles (standing)`} · {goal.memberCount}/{goal.maxMembers} agents · Workers {goal.activeTeamId ? workerStatus(activeTeam ?? { parallelism: goal.parallelism }) : "Agent-managed"}</Text>
-        <Text style={t.note}>The PM and coordinator adjust workers as work changes.</Text>
         <Text style={t.note}>{goal.standing ? `Standing goal · repeats every ${goal.standing.cadenceMinutes} minutes.` : `Deadline ${shortDate(goal.deadlineAt)}: ${goal.maxMinutes} minutes from creation${goal.ceilingAt ? ` · ceiling ${shortDate(goal.ceilingAt)}` : ""}. Pausing does not extend it.`}</Text>
       </Section>
 
@@ -150,7 +167,7 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
       </Section>
 
       <Section title="Previous cycles" count={previous.length}>
-        {previous.length ? previous.map(cycle => <View key={cycle.teamId} style={t.card}>
+        {previous.length ? previous.map(cycle => <View key={cycle.teamId} style={s.record}>
           <Text style={t.strong}>Cycle {cycle.cycle}{cycle.brief ? ` · ${cycle.brief.title}` : ""}</Text>
           <RunPill label={TEAM_LABELS[cycle.status as TeamStatus] ?? cycle.status} tone={cycle.status in TEAM_LABELS ? teamTone(cycle.status as TeamStatus) : "muted"} />
           <Text style={t.note}>Goal revision {cycle.goalRevision} · {cycle.memberCount} members · {shortDate(cycle.startedAt)}</Text>
@@ -181,22 +198,6 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
         <Text style={t.label}>Provided evidence</Text>
         {goal.evidence.length ? goal.evidence.map((value, index) => <Text key={index} selectable style={t.body}>• {value}</Text>) : <Text style={t.note}>No external evidence was supplied.</Text>}
         <Disclosure title="Recorded agents and data use"><LineupView lineup={goal.lineup} /></Disclosure>
-      </Section>
-
-      <Section title="Product outcome">
-        {goal.outcomes.length ? goal.outcomes.map((outcome, index) => <View key={`${outcome.at}/${index}`} style={s.record}>
-          <Text style={t.strong}>{ownerOutcomeLabel(outcome, OUTCOME_LABELS[outcome.result])} (human assessment)</Text>
-          <Text style={t.note}>Revision {outcome.revision} · {shortDate(outcome.at)}</Text>
-          <Clamp text={outcome.summary} lines={3} />
-          <Text style={t.note}>Evidence</Text>
-          <Clamp text={outcome.evidence} lines={3} />
-        </View>) : <Text style={t.note}>Not assessed yet.</Text>}
-        {provisional ? <Text style={t.note}>{ASSESSMENT_LABEL}. Only your assessment can record the goal as achieved.</Text> : null}
-        {outcomeParts({ provisional, stopped: goalStopped(goal), role: me?.role, reason: goal.reason }).map(part => part === "reason" ? <Text key={part} style={t.warning}>{goal.reason}</Text>
-          : part === "provisional-stop" ? <ProvisionalStop key={`${part}-${goal.outcomes.length}`} reason={goal.reason ?? ""} disabled={!controls.outcome || locked} busy={request.busy}
-            onSubmit={value => send("outcome", "Your outcome assessment", verdictId ? { ...value, verdictId } : value)} />
-          : part === "outcome-form" ? <OutcomeForm key={`${part}-${goal.outcomes.length}`} disabled={!controls.outcome || locked} busy={request.busy} onSubmit={value => send("outcome", "Your outcome assessment", provisional && verdictId ? { ...value, verdictId } : value)} />
-          : <Text key={part} style={t.note}>Assess once the goal stops.</Text>)}
       </Section>
 
       {goal.steering.length ? <Section title="Your directions">
@@ -273,8 +274,8 @@ const s = StyleSheet.create({
   extend: { gap: 6 },
   record: { gap: 4, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
   dock: { gap: 6, paddingHorizontal: 12, paddingTop: 6, paddingBottom: 10 },
-  taskRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  taskRow: { flexDirection: "row", alignItems: "center", gap: 8, minHeight: 54, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
   taskMain: { flex: 1, gap: 2 },
-  taskTitle: { fontSize: 14, lineHeight: 19, fontWeight: "600", color: theme.colors.ink },
+  taskTitle: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink },
   taskPressed: { opacity: 0.55 },
 });

@@ -7,7 +7,7 @@ import { FloatingNotice } from "../../components/FloatingNotice";
 import { HaltBanner } from "../halt/HaltBanner";
 import { useKeyboardPadding } from "../../components/keyboard";
 import { Button } from "../../components/Button";
-import { Card, Chip, TopBar } from "../../components/Glass";
+import { Card, Chip, LiveStatus, TopBar } from "../../components/Glass";
 import { Glyph, StatusIcon } from "../../components/Icon";
 import { age } from "../../status";
 import { theme } from "../../theme";
@@ -51,8 +51,13 @@ export function MissionDetail({ connection, id }: { connection: Connection; id: 
   });
   const fresh = poll.online;
   const back = () => router.canGoBack() ? router.back() : router.replace({ pathname: "/", params: { machine } });
-  const top = <TopBar backLabel="Board" onBack={back} />;
-  if (!mission) return <View style={s.fill}>{top}<View style={s.empty}><ActivityIndicator /><Text style={t.note}>{poll.loading ? "Loading…" : "Could not load the mission."}</Text></View></View>;
+  const top = <TopBar backLabel="Board" onBack={back} right={<LiveStatus online={poll.online} loading={poll.loading} stale={poll.stale} seen={poll.seen} />} />;
+  if (!mission) return <View style={s.fill}>{top}<View style={s.empty}>
+    {poll.loading ? <ActivityIndicator color={theme.colors.forest} /> : <>
+      <Text style={t.note}>Could not load the mission.</Text>
+      <Button secondary title="Retry" onPress={poll.refresh} />
+    </>}
+  </View></View>;
 
   const me = poll.data?.me;
   const now = poll.data?.at ?? 0;
@@ -91,11 +96,13 @@ export function MissionDetail({ connection, id }: { connection: Connection; id: 
     <ScrollView style={s.fill} contentContainerStyle={s.body} keyboardShouldPersistTaps="handled"
       refreshControl={<RefreshControl refreshing={poll.refreshing} onRefresh={poll.refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       <View style={s.heading}>
+        <Text accessibilityRole="header" style={t.title}>{mission.title}</Text>
         <Text style={t.note}>{projectName} · {age(mission.createdAt, now)}</Text>
-        <Text style={t.title}>{mission.title}</Text>
         <View style={s.chips}><Chip kind={statusIcon} label={missionStatusLabel(mission.status, mission.stopReason)} tone={mission.status === "needs-input" || mission.status === "paused" ? "attention" : mission.status === "blocked" ? "error" : undefined} />
           {attemptChip ? <Chip label={attemptChip} /> : null}
-          <Chip label={`Updated ${age(mission.updatedAt, now)}`} /><Chip label={`Rev ${mission.revision}`} /></View>
+        </View>
+        <Text style={t.note}>Updated {age(mission.updatedAt, now)} · rev {mission.revision}</Text>
+        {mission.status === "ready-for-review" ? <Text style={t.note}>Coordinator report · acceptance and delivery unconfirmed</Text> : null}
         {stopLine ? <Text style={stoppedAtLimit || timeLeft <= 0 ? t.warning : t.note}>{stopLine}</Text> : null}
         {missionShowsReason(mission) ? <Text style={mission.status === "blocked" ? t.error : t.warning}>{mission.reason}</Text> : null}
         <HaltBanner connection={connection} place={{ projectIds: mission.repoProjectIds }} names={repoName} />
@@ -126,16 +133,16 @@ export function MissionDetail({ connection, id }: { connection: Connection; id: 
             style={({ pressed }) => [s.subtask, pressed && s.pressed]}>
             <View style={s.subtaskIcon}><StatusIcon kind={subtask.status === "done" ? "done" : subtask.status === "running" ? "progress" : subtask.status === "blocked" ? "blocked" : subtask.status === "cancelled" ? "cancelled" : "todo"} size={15} /></View>
             <View style={s.subtaskMain}>
-              <Text style={s.subtaskTitle} numberOfLines={1}>{subtask.title}</Text>
-              <Text style={t.note} numberOfLines={2}>{repoName(subtask.repoProjectId)} · {subtask.size} · {label}{subtask.size === "team" ? ` · ${subtask.parallelism} parallel` : ""}{subtask.dependsOn.length ? ` · after ${subtask.dependsOn.map(titleOf).join(", ")}` : ""}</Text>
+              <Text style={s.subtaskTitle} numberOfLines={2}>{subtask.title}</Text>
+              <Text style={s.rowNote}>{repoName(subtask.repoProjectId)} · {subtask.size} · {label}{subtask.size === "team" ? ` · ${subtask.parallelism} parallel` : ""}{subtask.dependsOn.length ? ` · after ${subtask.dependsOn.map(titleOf).join(", ")}` : ""}</Text>
             </View>
             <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
           </Pressable>;
-        }) : <Text style={t.note}>No subtasks have been dispatched.</Text>}
+        }) : <Text style={t.note}>No subtasks dispatched.</Text>}
       </Section>
 
       {mission.dispatchSummary ? <Section title="Coordinator update"><Text style={t.body}>{mission.dispatchSummary}</Text></Section> : null}
-      {mission.result ? <Section title="Reported result"><Card><Text style={t.body}>{mission.result.summary}</Text><Text style={t.note}>Coordinator report · not an independent review</Text></Card></Section> : null}
+      {mission.result ? <Section title="Reported result"><Text style={t.note}>Coordinator report · independent review unconfirmed</Text><Text style={t.body}>{mission.result.summary}</Text></Section> : null}
 
       {me?.role === "owner" && (controls.pause || controls.resume || controls.extend || controls.cancel) ? <Section title="Mission controls">
         {controls.extend && stoppedAtLimit ? extendChoices(false) : null}
@@ -151,13 +158,13 @@ export function MissionDetail({ connection, id }: { connection: Connection; id: 
       </Section> : null}
 
       {mission.steering.length || answered.length ? <Section title="Directions and decisions" count={mission.steering.length + answered.length}>
-          {[...mission.steering].reverse().map((entry, index) => <Card key={`${entry.at}/${index}`}><Text style={t.note}>{directionSourceLabel(entry.source)} · direction · revision {entry.revision} · {age(entry.at, now)}</Text><Text style={t.body}>{entry.text}</Text></Card>)}
-          {[...answered].reverse().map(decision => <Card key={decision.id}>
+          {[...mission.steering].reverse().map((entry, index) => <View style={s.record} key={`${entry.at}/${index}`}><Text style={t.note}>{directionSourceLabel(entry.source)} · direction · revision {entry.revision} · {age(entry.at, now)}</Text><Text style={t.body}>{entry.text}</Text></View>)}
+          {[...answered].reverse().map(decision => <View style={s.record} key={decision.id}>
             <Text style={t.note}>Decision · answered by {decision.answeredBy === "connector" ? decision.source?.name ?? "Connector" : decision.answeredBy === "coordinator" ? "the coordinator" : "you"}{decision.answeredAt ? ` · ${age(decision.answeredAt, now)}` : ""}</Text>
             <Text style={t.body}>{decision.question}</Text>
             <Text style={t.strong}>Answer: {decision.answer}</Text>
             <OutcomeNote recommendation={decision.recommendation} />
-          </Card>)}
+          </View>)}
       </Section> : null}
 
       <Section title="Events" count={mission.events.length}>
@@ -165,12 +172,11 @@ export function MissionDetail({ connection, id }: { connection: Connection; id: 
           <Text style={s.eventTime}>{age(event.at, now)}</Text><Text style={s.eventText}>{event.text}</Text>
         </View>) : <Text style={t.note}>No events recorded.</Text>}
       </Section>
-      <View style={s.endNote}><Text style={t.note}>Ready for review records the coordinator’s report. It does not confirm acceptance or delivery.</Text></View>
     </ScrollView>
     {me?.role === "owner" ? <View style={s.dock} onLayout={event => setDockHeight(event.nativeEvent.layout.height)}>
       <SteerBox value={direction} onChange={setDirection} placeholder="Steer the coordinator…"
         enabled={controls.steer && !locked} busy={request.busy}
-        note={me.role !== "owner" ? "View only." : mission.status === "paused" ? "Resume to steer." : !controls.steer ? "This mission cannot be steered in its current state." : undefined}
+        note={mission.status === "paused" ? "Resume to steer." : !fresh ? "Offline · steering paused" : !controls.steer ? "Steering unavailable." : undefined}
         onSend={() => { const text = direction.trim(); if (text) send("steer", "Direction", { text }); }} />
     </View> : null}
     {me?.role === "owner" ? <RequestStatus request={request} bottom={dockHeight + 10} canRetry={fresh} /> : null}
@@ -193,7 +199,7 @@ function Decision({ question, options, recommendation, enabled, onAnswer }: { qu
 const s = StyleSheet.create({
   fill: { flex: 1 },
   empty: { alignItems: "center", gap: 12, padding: 28 },
-  body: { paddingHorizontal: 18, paddingBottom: 28, gap: 18 },
+  body: { paddingHorizontal: 16, paddingBottom: 28 },
   heading: { gap: 8, paddingTop: 4 },
   chips: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 7 },
   controls: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
@@ -204,10 +210,11 @@ const s = StyleSheet.create({
   pressed: { backgroundColor: theme.colors.secondarySurface },
   subtaskIcon: { width: 22, alignItems: "center" },
   subtaskMain: { flex: 1, minWidth: 0, gap: 2 },
-  subtaskTitle: { fontSize: 14, fontWeight: "600", color: theme.colors.ink },
+  subtaskTitle: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
+  rowNote: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
+  record: { gap: 6, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   event: { flexDirection: "row", gap: 10, paddingVertical: 9, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  eventTime: { width: 42, fontSize: 11, color: theme.colors.mutedInk },
+  eventTime: { minWidth: 42, maxWidth: "28%", fontSize: 12, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
   eventText: { flex: 1, fontSize: 13, lineHeight: 19, color: theme.colors.ink },
-  endNote: { paddingTop: 4 },
-  dock: { paddingHorizontal: 12, paddingTop: 6, paddingBottom: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule, backgroundColor: theme.colors.paper },
+  dock: { paddingHorizontal: 16, paddingTop: 6, paddingBottom: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule, backgroundColor: theme.colors.paper },
 });

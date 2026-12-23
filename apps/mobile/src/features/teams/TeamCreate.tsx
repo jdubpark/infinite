@@ -71,8 +71,8 @@ export function TeamCreate({ connection }: { connection: Connection }) {
     <FloatingNotice position="top" offset={58} message={stale ? me ? "Waiting for a fresh machine connection." : "Can't reach this machine." : null} actions={stale ? <Button compact title="Refresh" secondary onPress={refresh} /> : null} />
     <DictationNotice dictation={dictation} position="top" offset={110} />
     <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled">
-      <Text style={s.title}>New team</Text>
-      <Text style={t.note}>A coordinator plans the work, implementers build it in isolated copies, and a reviewer checks the result. The team asks when it needs a decision.</Text>
+      <Text style={s.title} accessibilityRole="header">New team</Text>
+      <Text style={t.note}>A coordinator plans the work, implementers build it in isolated copies, and a reviewer checks the result.</Text>
       {me && me.role !== "owner" ? <Text style={t.warning}>An owner key is required to start a team.</Text> : null}
       {me && !me.teams?.enabled ? <Text style={t.warning}>Teams need host setup: enable teams and give a workspace its required checks.</Text> : null}
       {creation.result ? <View style={s.section}><Text style={t.note}>Team started.</Text><Button title="Open team" onPress={() => router.replace({ pathname: "/team/[id]", params: { id: creation.result!.id, machine } })} /></View> : null}
@@ -87,7 +87,7 @@ export function TeamCreate({ connection }: { connection: Connection }) {
         placeholder="Uses the first line of your request" placeholderTextColor={theme.colors.placeholder} style={t.input} />
       <Text style={t.label}>Workspace</Text>
       <Choices values={projects.map(value => value.id)} selected={projectId} disabled={locked} onSelect={setProject}
-        label={value => { const item = projects.find(candidate => candidate.id === value)!; return teamReady(item) ? item.name : `${item.name} · setup required`; }} />
+        label={(_, index) => { const item = projects[index]; return teamReady(item) ? item.name : `${item.name} · setup required`; }} />
       {selectedProject && !teamReady(selectedProject) ? <Text style={t.warning}>This workspace needs required team checks in the host configuration.</Text> : null}
       {selectedProject?.team?.establishChecks ? <Text style={t.note}>The coordinator will define build and test commands before implementation. The host must run them successfully before review.</Text> : null}
       {selectedProject?.team?.checks.length ? <Disclosure title="Required workspace checks">
@@ -105,7 +105,6 @@ export function TeamCreate({ connection }: { connection: Connection }) {
         : <><Choices values={providers} selected={singleProvider} disabled={locked} label={providerName} onSelect={setProvider} />
           <Text style={t.note}>All roles use this provider with its host settings.</Text></>}
       {!lineupSelected && singleProvider === "demo" ? <Text style={t.warning}>Rehearsal uses a local test process. It does not call an AI model or implement a real feature.</Text> : null}
-      <Text style={t.note}>The PM and coordinator adjust workers as work changes.</Text>
       <Text style={t.note}>Work runs on {me?.machine?.label || connection.label || "this machine"} in isolated workspaces with the provider permissions already configured there. A refused tool can stop a member; inspect its session before continuing.</Text>
       {creation.message ? <Text accessibilityRole="alert" style={t.warning}>{creation.message}</Text> : null}
       <View style={s.section}><Button busy={busy} title={pending && (!busy || retrying) ? "Retry same request" : "Start team"} disabled={busy || !allowed} onPress={() => void submit()} /></View>
@@ -116,10 +115,10 @@ export function TeamCreate({ connection }: { connection: Connection }) {
 const s = StyleSheet.create({
   fill: { flex: 1 },
   overlayRoot: { position: "relative" },
-  body: { padding: 24, gap: 10, paddingBottom: 48 },
-  title: { fontSize: 28, lineHeight: 34, color: theme.colors.ink, fontWeight: "700", letterSpacing: -0.6 },
+  body: { paddingHorizontal: 16, paddingTop: 6, gap: 8, paddingBottom: 32 },
+  title: { fontSize: 22, lineHeight: 27, color: theme.colors.ink, fontWeight: "600", letterSpacing: -0.4 },
   section: { marginVertical: 16, gap: 12 },
   objective: { minHeight: 160, textAlignVertical: "top" },
   labelRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 12 },
-  labelText: { marginTop: 0 },
+  labelText: { marginTop: 0, flex: 1 },
 });

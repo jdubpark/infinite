@@ -116,26 +116,26 @@ export function Terminal({
         </View>
       ) : (
         <>
-          <View style={s.titleBlock}>
-            <Text style={s.title} numberOfLines={1}>{session.title}</Text>
-            <Text style={s.small} numberOfLines={1}>
-              {PROVIDER_NAMES[session.provider]} · {session.status}
-            </Text>
-            <Text style={s.small} numberOfLines={1}>
-              {environment === "local" ? "Local host" : "Cloud host"} ·{" "}
-              {session.pid ? `PID ${session.pid}` : "No live process"}
-            </Text>
-            <Text style={s.small} numberOfLines={1}>
-              {connection.label || new URL(connection.url).host} ·{" "}
-              {online
-                ? `Updated ${seen}`
-                : seen
-                  ? `Cached view from ${seen}`
-                  : "Waiting for a fresh response…"}
-            </Text>
-          </View>
           <ScrollView style={s.fill} contentContainerStyle={s.scrollBody}>
-            <Text style={s.label}>Current screen</Text>
+            <View style={s.titleBlock}>
+              <Text style={s.title} accessibilityRole="header" numberOfLines={2}>{session.title}</Text>
+              <Text style={s.small}>
+                {PROVIDER_NAMES[session.provider]} · {session.status}
+              </Text>
+              <Text style={s.small}>
+                {environment === "local" ? "Local host" : "Cloud host"} ·{" "}
+                {session.pid ? `PID ${session.pid}` : "No live process"}
+              </Text>
+              <Text style={s.small}>
+                {connection.label ? `${connection.label} · ` : ""}{new URL(connection.url).host} ·{" "}
+                {online
+                  ? `Updated ${seen}`
+                  : seen
+                    ? `Cached view from ${seen}`
+                    : "Waiting for a fresh response…"}
+              </Text>
+            </View>
+            <Text style={s.label} accessibilityRole="header">Current screen</Text>
             <Text selectable style={s.screen}>
               {session.screen || "This process has no current screen."}
             </Text>
@@ -188,8 +188,8 @@ const s = StyleSheet.create({
   fill: { flex: 1 },
   overlayRoot: { position: "relative" },
   noticeActions: { flexDirection: "row", gap: 6 },
-  managedLine: { marginHorizontal: 12, marginTop: 6, marginBottom: 10 },
-  small: { fontSize: 11, lineHeight: 17, color: theme.colors.mutedInk },
+  managedLine: { marginHorizontal: 16, marginTop: 6, marginBottom: 10 },
+  small: { fontSize: 12, lineHeight: 18, color: theme.colors.mutedInk },
   empty: { padding: 30, gap: 15 },
   body: {
     fontSize: 15,
@@ -197,10 +197,10 @@ const s = StyleSheet.create({
     color: theme.colors.mutedInk,
     marginBottom: 20,
   },
-  titleBlock: { paddingHorizontal: 16, paddingBottom: 6, gap: 1 },
+  titleBlock: { paddingBottom: 12, gap: 3 },
   title: {
-    fontSize: 19,
-    lineHeight: 24,
+    fontSize: 22,
+    lineHeight: 27,
     fontWeight: "600",
     color: theme.colors.ink,
     letterSpacing: -0.3,

@@ -1,8 +1,7 @@
 import { useEffect, useState } from "react";
 import { Pressable, RefreshControl, ScrollView, Text, useWindowDimensions, View } from "react-native";
-import { useIsFocused, useRouter } from "expo-router";
+import { useRouter } from "expo-router";
 import { connectionKey, getTeamEntry, type Connection } from "../../api/client";
-import { FloatingNotice } from "../../components/FloatingNotice";
 import { GlassButton } from "../../components/Glass";
 import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
@@ -10,16 +9,16 @@ import { useDecisionCount } from "../queue/useDecisionQueue";
 import { TEAM_LABELS } from "../teams/model";
 import { boardMessage, boardPosts, boardTasks, latestPosts, rosterLine, taskProgress, type BoardTask } from "./board-model";
 import { FeedNote, FeedStatus } from "./FeedStatus";
-import { furInk, markColor } from "./look";
-import { monkeyTarget, stageTrack, trackLabel, unitNote, type Monkey } from "./model";
-import { MonkeySheet, MonkeySprite, Roster } from "./Monkey";
-import { FrameClock, useReduceMotion } from "./motion";
+import { markColor } from "./look";
+import { monkeyTarget, unitNote, type Monkey } from "./model";
+import { MonkeySheet, Roster } from "./Monkey";
 import { useSwarmTheme } from "./styles";
-import { BranchName, StageTrack } from "./TreeCard";
+import { SwarmIcon } from "./SwarmIcon";
 import { useTeamBoard } from "./useTeamBoard";
 
+const RECENT_POSTS = 5;
 const POSTS_STEP = 20;
-const TASK_MARK: Record<BoardTask["tone"], string> = { integrated: "●", active: "●", idle: "○", blocked: "✕" };
+const TASK_ICON = { integrated: "integrated", active: "working", idle: "queued", waiting: "waiting", blocked: "fault" } as const;
 
 export function TeamBoardScreen({ connection, id }: { connection: Connection; id: string }) {
   const router = useRouter();
@@ -27,17 +26,18 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
   const { palette, s } = useSwarmTheme();
   const board = useTeamBoard(connection, id);
   const decisions = useDecisionCount(connection);
-  const focused = useIsFocused();
-  const reduced = useReduceMotion();
   const { width } = useWindowDimensions();
   const [selectedKey, setSelectedKey] = useState("");
   const [postKey, setPostKey] = useState("");
-  const [postLimit, setPostLimit] = useState(POSTS_STEP);
+  const [objectiveOpen, setObjectiveOpen] = useState(false);
+  const [postLimit, setPostLimit] = useState(RECENT_POSTS);
   const [detail, setDetail] = useState<{ key: string; body?: unknown; error?: string }>({ key: "" });
   const { team, unit, monkeys, order } = board;
   const posts = team && order && board.entries ? boardPosts(board.entries, team.members, order) : [];
-  const { shown, earlier } = latestPosts(posts, postLimit);
-  const post = posts.find(item => item.key === postKey) ?? posts[posts.length - 1];
+  const post = postKey ? posts.find(item => item.key === postKey) : undefined;
+  const recent = latestPosts(posts, postLimit);
+  const shown = post && !recent.shown.includes(post) ? [post, ...recent.shown] : recent.shown;
+  const earlier = posts.length - shown.length;
   const activeKey = post?.key ?? "";
   useEffect(() => {
     if (!activeKey) return;
@@ -49,12 +49,12 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
     return () => { live = false; };
   }, [connection, id, activeKey]);
   const loadedDetail = detail.key === activeKey ? detail : undefined;
-  const message = post ? boardMessage(post, loadedDetail?.body) : undefined;
   const selected = selectedKey ? monkeys.find(monkey => monkey.key === selectedKey) : undefined;
-  const boss = monkeys.find(monkey => monkey.kind === "orchestrator");
   const tasks = team && order ? boardTasks(team, monkeys, order) : [];
   const note = unit ? unitNote(unit) : undefined;
-  const toneColor = (tone: BoardTask["tone"]) => tone === "integrated" ? palette.reached : tone === "active" ? markColor("in-review", palette) : tone === "blocked" ? palette.hot : palette.mutedInk;
+  const status = team ? TEAM_LABELS[team.status] : "";
+  const statusNote = note?.text === status ? note : undefined;
+  const toneColor = (tone: BoardTask["tone"]) => tone === "integrated" ? palette.reached : tone === "active" ? markColor("working", palette) : tone === "blocked" ? palette.hot : palette.mutedInk;
   const back = () => router.canGoBack() ? router.back() : router.replace("/swarm");
   const openSession = (sessionId: string) => { setSelectedKey(""); router.push({ pathname: "/session/[id]", params: { id: sessionId, machine } }); };
   const pressMonkey = (monkey: Monkey) => {
@@ -72,84 +72,94 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
       </View>
       <FeedStatus online={board.online} loading={board.loading} seen={board.seen} stale={board.stale} behind={board.behind} />
     </View>
-    <FrameClock active={focused && reduced === false && monkeys.length > 0}>
-      <ScrollView style={s.fill} contentContainerStyle={s.content}
-        refreshControl={<RefreshControl refreshing={board.refreshing} onRefresh={board.refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
-        {!team ? <Text style={s.empty}>{board.stale ? "Can't reach this machine." : "Reading the team…"}</Text> : <>
-          <View style={s.hero}>
-            {boss ? <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-              <MonkeySprite kind="orchestrator" fur={boss.fur} state={boss.agent.state} pixel={5} />
-            </View> : null}
-            <View style={s.heroText}>
-              <Text style={s.boardTitle} accessibilityRole="header" numberOfLines={2}>{team.title}</Text>
-              {team.branch ? <BranchName branch={team.branch} /> : null}
-              <Text style={s.subtitle}>{[TEAM_LABELS[team.status], board.entries ? `${posts.length} posts` : ""].filter(Boolean).join(" · ")}</Text>
-            </View>
-          </View>
-          {unit?.live ? <View style={s.banner}><StageTrack track={stageTrack(unit)} label={trackLabel(unit)} /></View> : null}
-          {note ? <View style={[s.note, s.banner]}>
-            <Text style={[s.noteMark, note.hot && s.hotText]}>▸</Text>
-            <Text style={[s.noteText, note.hot && s.hotText]}>{note.text}</Text>
-          </View> : null}
-
-          <View style={s.heading} accessibilityRole="header">
-            <Text style={s.headingTitle}>Overview</Text>
-            <Text style={s.headingCount}>{taskProgress(team.tasks)}</Text>
-          </View>
-          {team.objective ? <Text style={s.body} numberOfLines={4}>{team.objective}</Text> : null}
-          {tasks.map(task => <View key={task.key} accessible style={s.task}>
-            <Text style={[s.mark, { color: toneColor(task.tone) }]}>{TASK_MARK[task.tone]}</Text>
+    <ScrollView style={s.fill} contentContainerStyle={s.content}
+      refreshControl={<RefreshControl refreshing={board.refreshing} onRefresh={board.refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
+      {!team ? <Text style={s.empty}>{board.stale ? "Can't reach this machine." : "Loading team…"}</Text> : <>
+        <View style={s.summary}>
+          <View style={s.toolbar}>
             <View style={s.taskMain}>
-              <Text style={s.taskTitle} numberOfLines={2}>{task.title}</Text>
-              <Text style={s.taskMeta} numberOfLines={1}>
-                {task.status}
-                {task.owner ? <Text> · <Text style={[s.taskOwner, task.owner.fur === undefined ? null : { color: furInk(task.owner.fur, palette) }]}>{task.owner.name}</Text>{task.owner.status ? ` ${task.owner.status}` : ""}</Text> : null}
-              </Text>
+              <Text style={s.boardTitle} accessibilityRole="header" numberOfLines={2}>{team.title}</Text>
             </View>
-          </View>)}
-
-          <View style={s.heading} accessibilityRole="header">
-            <Text style={s.headingTitle}>Roster</Text>
-            <Text style={s.headingCount} numberOfLines={1}>{rosterLine(monkeys, team.delivery?.baseBranch)}</Text>
+            <Pressable accessibilityRole="button" accessibilityLabel="Team controls" accessibilityHint="Open the team screen with steering, decisions and evidence"
+              onPress={() => router.push({ pathname: "/team/[id]", params: { id, machine } })} style={({ pressed }) => [s.iconButton, pressed && s.pressed]}>
+              <SwarmIcon name="controls" size={22} color={palette.ink} />
+            </Pressable>
           </View>
-          <FeedNote text={board.notes.agents} />
-          {monkeys.length ? <Roster monkeys={monkeys} width={Math.max(120, width - 32)} onPress={pressMonkey} />
-            : board.notes.agents || board.stale ? null
-              : <Text style={s.aside}>{board.loaded ? "This team has no live agents." : "Reading agent states…"}</Text>}
-
-          <View style={s.heading} accessibilityRole="header">
-            <Text style={s.headingTitle}>Posts</Text>
-            <Text style={s.headingCount}>{board.entries ? `${posts.length} total` : ""}</Text>
+          <View style={s.inline} accessible accessibilityLabel={status}>
+            {statusNote ? <SwarmIcon name={statusNote.icon} size={16} color={statusNote.hot ? palette.hot : palette.mutedInk} /> : null}
+            <Text style={[s.subtitle, statusNote?.hot && s.hotText]}>{status}</Text>
           </View>
-          <FeedNote text={board.notes.posts} />
-          {board.entries === null ? <Text style={s.aside}>This host does not share team posts with the phone.</Text> : null}
-          {board.entries === undefined && !board.notes.posts ? <Text style={s.aside}>Reading posts…</Text> : null}
-          {board.entries && !posts.length && !board.notes.posts && !board.stale ? <Text style={s.aside}>No posts recorded for this team.</Text> : null}
-          {earlier ? <Pressable accessibilityRole="button" onPress={() => setPostLimit(limit => limit + POSTS_STEP)} style={({ pressed }) => [s.link, pressed && s.pressed]}>
-            <Text style={s.queueText}>{`Show earlier posts (${earlier})`}</Text>
+          {team.branch ? <View style={s.inline} accessible accessibilityLabel={`Branch ${team.branch}`}>
+            <SwarmIcon name="branch" size={14} color={palette.mutedInk} />
+            <View style={s.taskMain}>
+              <Text style={s.subtitle} numberOfLines={1}>{team.branch}</Text>
+            </View>
+          </View> : null}
+        </View>
+        {note && !statusNote ? <View style={[s.note, s.banner]}>
+          <SwarmIcon name={note.icon} size={16} color={note.hot ? palette.hot : palette.mutedInk} />
+          <Text style={[s.noteText, note.hot && s.hotText]}>{note.text}</Text>
+        </View> : null}
+        {team.objective ? <View style={s.banner}>
+          <Pressable accessibilityRole="button" accessibilityState={{ expanded: objectiveOpen }} onPress={() => setObjectiveOpen(value => !value)}
+            style={({ pressed }) => [s.disclosure, pressed && s.pressed]}>
+            <SwarmIcon name="goal" size={17} color={palette.mutedInk} />
+            <Text style={s.headingTitle}>Objective</Text>
+            <View style={s.sectionEnd}><Glyph name={objectiveOpen ? "up" : "down"} size={12} color={palette.mutedInk} /></View>
+          </Pressable>
+          {objectiveOpen ? <Text style={s.body}>{team.objective}</Text> : null}
+        </View> : null}
+
+        <View style={s.heading} accessible accessibilityRole="header" accessibilityLabel={`Tasks, ${taskProgress(team.tasks)}`}>
+          <Text style={s.headingTitle}>Tasks</Text>
+          <Text style={s.headingCount}>{team.tasks.filter(task => task.status === "integrated").length}/{team.tasks.length}</Text>
+        </View>
+        {tasks.map(task => <View key={task.key} accessible accessibilityLabel={[task.title, task.status, task.owner?.name].filter(Boolean).join(", ")} style={s.task}>
+          <SwarmIcon name={TASK_ICON[task.tone]} color={toneColor(task.tone)} />
+          <View style={s.taskMain}>
+            <Text style={s.taskTitle} numberOfLines={2}>{task.title}</Text>
+            <Text style={[s.rowDetail, task.tone === "blocked" && s.hotText]}>{task.status}</Text>
+          </View>
+          {task.owner ? <Text style={s.taskOwner} numberOfLines={1}>{task.owner.name}</Text> : null}
+        </View>)}
+
+        <View style={s.heading} accessible accessibilityRole="header" accessibilityLabel={`Agents, ${rosterLine(monkeys, team.delivery?.baseBranch)}`}>
+          <Text style={s.headingTitle}>Agents</Text>
+          <Text style={s.headingCount}>{monkeys.length}</Text>
+        </View>
+        <FeedNote text={board.notes.agents} />
+        {monkeys.length ? <Roster monkeys={monkeys} width={Math.max(120, width - 32)} onPress={pressMonkey} />
+          : board.notes.agents || board.stale ? null
+            : <Text style={s.aside}>{board.loaded ? "No live agents." : "Reading agent states…"}</Text>}
+
+        <View style={s.postsHeader}>
+          <Text style={s.headingTitle} accessibilityRole="header">Posts</Text>
+          {earlier ? <Pressable accessibilityRole="button" accessibilityLabel={`Show earlier posts (${earlier})`} onPress={() => setPostLimit(limit => limit + POSTS_STEP)}
+            style={({ pressed }) => [s.disclosure, pressed && s.pressed]}>
+            <Text style={s.headingCount}>{`Earlier (${earlier})`}</Text>
+            <Glyph name="up" size={12} color={palette.mutedInk} />
           </Pressable> : null}
-          {shown.map(item => {
-            const on = item.key === activeKey;
-            return <Pressable key={item.key} accessibilityRole="button" accessibilityState={{ selected: on }} onPress={() => setPostKey(item.key)}
-              style={({ pressed }) => [s.post, on && s.postSelected, pressed && s.pressed]}>
-              <Text style={s.postSeq}>#{item.seq}</Text>
+        </View>
+        <FeedNote text={board.notes.posts} />
+        {board.entries === null ? <Text style={s.aside}>This host does not share team posts.</Text> : null}
+        {board.entries === undefined && !board.notes.posts ? <Text style={s.aside}>Reading posts…</Text> : null}
+        {board.entries && !posts.length && !board.notes.posts && !board.stale ? <Text style={s.aside}>No posts recorded.</Text> : null}
+        {shown.map(item => {
+          const message = item.key === activeKey ? boardMessage(item, loadedDetail?.body) : undefined;
+          return <View key={item.key}>
+            <Pressable accessibilityRole="button" accessibilityState={{ expanded: Boolean(message) }} accessibilityLabel={`Post ${item.seq}, ${item.author}, ${item.kind}, ${item.time}, ${item.authority}, ${item.state}, ${item.summary}`}
+              onPress={() => { setDetail({ key: "" }); setPostKey(message ? "" : item.key); }}
+              style={({ pressed }) => [s.post, message && s.postSelected, pressed && s.pressed]}>
               <View style={s.postMain}>
-                <Text style={s.postMeta} numberOfLines={1}>
-                  <Text style={[s.postAuthor, item.fur === undefined ? null : { color: furInk(item.fur, palette) }]}>{item.author}</Text>
-                  {` · ${item.kind} · ${item.time}${item.state === "active" ? "" : ` · ${item.state}`}`}
-                </Text>
-                <Text style={[s.postText, item.state !== "active" && s.struck]} numberOfLines={2}>{item.summary}</Text>
+                {message ? <Text style={s.postMeta}>#{item.seq} · {message.heading}</Text> : <>
+                  {item.state !== "active" ? <Text style={s.postMeta}>{item.state === "withdrawn" ? "Withdrawn" : "Superseded"}</Text> : null}
+                  <Text style={[s.postText, item.state !== "active" && s.struck]} numberOfLines={2}>{item.summary}</Text>
+                </>}
               </View>
-            </Pressable>;
-          })}
-
-          {message ? <>
-            <View style={s.heading} accessibilityRole="header">
-              <Text style={s.headingTitle}>Message</Text>
-              <Text style={s.headingCount}>#{post?.seq}</Text>
-            </View>
-            <View style={s.message}>
-              <Text style={s.messageMeta}>{message.heading}</Text>
+              {!message ? <Text style={s.postMeta}>{item.authority}</Text> : null}
+              <Glyph name={message ? "up" : "down"} size={12} color={palette.mutedInk} />
+            </Pressable>
+            {message ? <View style={s.message}>
               {message.facts.map(fact => <View key={fact.label}>
                 <Text style={s.messageLabel}>{fact.label}</Text>
                 <Text style={s.body} selectable>{fact.value}</Text>
@@ -160,18 +170,11 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
               </View> : null}
               {loadedDetail?.error ? <Text style={[s.rowDetail, s.hotText]}>{loadedDetail.error}</Text> : null}
               {!loadedDetail ? <Text style={s.rowDetail}>Reading the full post…</Text> : null}
-            </View>
-          </> : null}
-
-          <Pressable accessibilityRole="button" accessibilityLabel="Open the team screen with steering and decisions"
-            onPress={() => router.push({ pathname: "/team/[id]", params: { id, machine } })} style={({ pressed }) => [s.link, pressed && s.pressed]}>
-            <Text style={s.queueText}>Steering, decisions and evidence</Text>
-            <Glyph name="forward" size={12} color={palette.mutedInk} />
-          </Pressable>
-        </>}
-      </ScrollView>
-    </FrameClock>
-    <FloatingNotice position="top" offset={54} message={board.stale && team ? "Offline · showing the last received team." : null} />
+            </View> : null}
+          </View>;
+        })}
+      </>}
+    </ScrollView>
     <MonkeySheet monkey={selected} onClose={() => setSelectedKey("")} onOpenSession={openSession} />
   </View>;
 }

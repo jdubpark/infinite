@@ -35,7 +35,7 @@ export function WorkBriefScreen({ connection, workspaceId, workId, machine }: { 
   };
   const track = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const y = event.nativeEvent.contentOffset.y + 24;
-    let current = "";
+    let current = sections[0]?.id ?? "";
     for (const section of sections) if ((offsets.current[section.id] ?? 0) <= y) current = section.id;
     if (current) setSelected(current);
   };
@@ -45,17 +45,12 @@ export function WorkBriefScreen({ connection, workspaceId, workId, machine }: { 
   const unavailable = result && result.state !== "ready" ? result : null;
 
   return <View style={s.fill}>
-    <TopBar backLabel="workspace" onBack={back} title={title}
+    <TopBar backLabel="workspace" onBack={back} title="Work brief"
       right={<LiveStatus online={poll.online && brief !== null} loading={poll.loading} seen={poll.seen} stale={poll.stale} />} />
     {sections.length > 1 ? <ScrollView horizontal showsHorizontalScrollIndicator={false} style={s.rail} contentContainerStyle={s.railContent}>
       {sections.map(section => <Chip key={section.id} label={railLabel(section)} accessibilityLabel={section.title}
         selected={active === section.id} onPress={() => jump(section.id)} />)}
     </ScrollView> : null}
-    {brief ? <View style={s.sourceRow}>
-      <Text style={s.note}>{`${kindLabel(brief.kind)} · ${brief.source.status}`}</Text>
-      <Button compact secondary title={`Open ${kindLabel(brief.kind).toLowerCase()}`} onPress={openSource} />
-    </View> : null}
-    {brief ? <NarrativeLine narrative={shownNarrative(brief.narrative, refreshNarrative)} canRefresh={canRefresh} refreshState={refreshState} onRefresh={() => void requestRefresh()} /> : null}
     <ScrollView ref={body} scrollEventThrottle={100} onScroll={track} keyboardShouldPersistTaps="handled" contentContainerStyle={s.content}
       refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => poll.refresh()} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       {!result && poll.loading ? <ActivityIndicator style={s.loading} color={theme.colors.forest} /> : null}
@@ -67,8 +62,14 @@ export function WorkBriefScreen({ connection, workspaceId, workId, machine }: { 
         <Text style={s.emptyTitle}>{unavailableTitle(unavailable.state)}</Text>
         <Text style={s.note}>{unavailable.error}</Text>
       </View> : null}
-      {brief && !poll.online ? <Text style={s.notice}>{poll.seen ? `Offline · showing the last response received for this work at ${poll.seen}.` : "Offline · showing the last response received for this work."}</Text> : null}
       {brief ? <View style={s.stack}>
+        <Text style={s.title} accessibilityRole="header">{title}</Text>
+        <View style={s.sourceRow}>
+          <Text style={s.note}>{`${kindLabel(brief.kind)} · ${brief.source.status}`}</Text>
+          <Button compact secondary title={`Open ${kindLabel(brief.kind).toLowerCase()}`} glyph="forward" onPress={openSource} />
+        </View>
+        <NarrativeLine narrative={shownNarrative(brief.narrative, refreshNarrative)} canRefresh={canRefresh} refreshState={refreshState} onRefresh={() => void requestRefresh()} />
+        {!poll.online ? <Text style={s.notice}>{poll.seen ? `Offline · showing the last response received for this work at ${poll.seen}.` : "Offline · showing the last response received for this work."}</Text> : null}
         {sections.map(section => <SectionCard key={section.id} section={section}
           onLayout={(event: LayoutChangeEvent) => { offsets.current[section.id] = event.nativeEvent.layout.y; }}
           onOpenComponent={openSystem} onOpenWork={openWork} />)}
@@ -175,16 +176,17 @@ const s = StyleSheet.create({
   fill: { flex: 1, backgroundColor: theme.colors.paper },
   rail: { flexGrow: 0 },
   railContent: { paddingHorizontal: 16, paddingVertical: 8, gap: 7 },
-  sourceRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingHorizontal: 16, paddingBottom: 6 },
-  narrative: { paddingHorizontal: 16, paddingBottom: 6, gap: 4 },
+  title: { fontSize: 22, lineHeight: 28, color: theme.colors.ink, fontWeight: "600" },
+  sourceRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 },
+  narrative: { gap: 4 },
   narrativeRow: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 },
-  narrativeText: { fontSize: 12, lineHeight: 18, color: theme.colors.mutedInk },
+  narrativeText: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
   content: { paddingHorizontal: 16, paddingBottom: 36 },
-  stack: { paddingTop: 10, gap: 22 },
-  section: { gap: 10 },
+  stack: { paddingTop: 10, gap: 16 },
+  section: { gap: 10, paddingTop: 16, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   sectionTitle: { fontSize: 17, lineHeight: 24, fontWeight: "700", color: theme.colors.ink },
-  notice: { marginTop: 10, fontSize: 12, lineHeight: 18, color: theme.colors.warningInk, backgroundColor: theme.colors.warningSurface, padding: 9, borderRadius: theme.radius.card },
-  note: { fontSize: 12, lineHeight: 18, color: theme.colors.mutedInk },
+  notice: { marginTop: 10, fontSize: 13, lineHeight: 19, color: theme.colors.warningInk, backgroundColor: theme.colors.warningSurface, padding: 9, borderRadius: theme.radius.card },
+  note: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
   empty: { paddingVertical: 42, gap: 8, alignItems: "center" },
   emptyTitle: { fontSize: 16, fontWeight: "700", color: theme.colors.ink },
   loading: { marginTop: 54 },

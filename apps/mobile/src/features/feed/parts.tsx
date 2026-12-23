@@ -279,7 +279,7 @@ export function UnsupportedFeedView({ onRetry }: { onRetry?: () => void }) {
     <View style={s.unsupported}>
       <Text style={s.unsupportedTitle}>Feed is not supported on this host yet.</Text>
       <Text style={s.unsupportedDetail}>
-        Update the connected host to enable the Feed timeline, profiles, and notifications.
+        Update the host to enable Feed.
       </Text>
       {onRetry ? (
         <Pressable

@@ -392,7 +392,7 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
         </View>
 
         <View style={s.nameRow}>
-          <Text style={s.displayName}>{profile.displayName}</Text>
+          <Text style={s.displayName} accessibilityRole="header">{profile.displayName}</Text>
           <BadgeIcon badge={profile.badge} size={18} />
         </View>
         <Text style={s.handle}>{profileByline(profile)}</Text>
@@ -438,7 +438,7 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={`${profile.followingCount} following`}
-            hitSlop={6}
+            style={({ pressed }) => [s.countButton, pressed && s.dim]}
             onPress={() => setListModal("following")}
           >
             <Text style={s.countLabel}>
@@ -451,7 +451,7 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={`${profile.followerCount} followers`}
-            hitSlop={6}
+            style={({ pressed }) => [s.countButton, pressed && s.dim]}
             onPress={() => setListModal("followers")}
           >
             <Text style={s.countLabel}>
@@ -463,12 +463,13 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
           </Pressable>
         </View>
 
+        {data.stale || !data.online ? <Text style={s.emptyText}>Offline · last received profile</Text> : null}
         {data.error ? <Text style={s.errorText}>{data.error}</Text> : null}
       </View>
 
       <ReceiptBanner text={receipt.text} onDismiss={receipt.clear} />
 
-      <View style={s.tabBar}>
+      <View style={s.tabBar} accessibilityRole="tablist">
         {(
           [
             { key: "posts", label: "Posts" },
@@ -610,7 +611,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.canvas,
   },
   simpleBar: {
-    height: 48,
+    minHeight: 48,
     paddingHorizontal: 12,
     flexDirection: "row",
     alignItems: "center",
@@ -680,21 +681,26 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   avatarActionRow: {
     flexDirection: "row",
-    alignItems: "flex-end",
+    alignItems: "flex-start",
     justifyContent: "space-between",
-    marginTop: -36,
+    gap: 8,
+    marginTop: 6,
     marginBottom: 4,
   },
   avatarWrap: {
+    marginTop: -42,
     borderRadius: 40,
   },
   actionPills: {
+    flexShrink: 1,
+    flexWrap: "wrap",
+    justifyContent: "flex-end",
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
   },
   followPill: {
-    minHeight: 34,
+    minHeight: 48,
     paddingHorizontal: 18,
     borderRadius: feedTheme.radius.pill,
     backgroundColor: feedTheme.colors.ink,
@@ -707,7 +713,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     color: feedTheme.colors.onInk,
   },
   followingPill: {
-    minHeight: 34,
+    minHeight: 48,
     paddingHorizontal: 16,
     borderRadius: feedTheme.radius.pill,
     borderWidth: 1,
@@ -721,7 +727,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     color: feedTheme.colors.ink,
   },
   pausePill: {
-    minHeight: 34,
+    minHeight: 48,
     paddingHorizontal: 12,
     borderRadius: feedTheme.radius.pill,
     borderWidth: 1,
@@ -745,6 +751,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     flexWrap: "wrap",
   },
   displayName: {
+    flexShrink: 1,
     fontSize: 22,
     lineHeight: 26,
     fontWeight: "800",
@@ -795,21 +802,26 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     color: feedTheme.colors.fight,
   },
   entityBtn: {
+    minHeight: 48,
+    maxWidth: "100%",
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
     paddingVertical: 3,
   },
   entityText: {
+    flexShrink: 1,
     fontSize: 13,
     fontWeight: "600",
     color: feedTheme.colors.blue,
   },
   countsRow: {
+    flexWrap: "wrap",
     flexDirection: "row",
     gap: 16,
     marginTop: 4,
   },
+  countButton: { minHeight: 48, justifyContent: "center" },
   countLabel: {
     fontSize: 14,
     color: feedTheme.colors.secondary,
@@ -830,7 +842,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   tabItem: {
     flex: 1,
-    height: 44,
+    minHeight: 48,
     alignItems: "center",
     justifyContent: "flex-end",
   },

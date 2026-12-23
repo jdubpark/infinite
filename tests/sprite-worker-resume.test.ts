@@ -564,3 +564,52 @@ test("a reconnect does not replay an answer after a hook changes the request it 
   const open = (await manager.state(sessionId)).attention.prompt;
   assert.deepEqual([open?.id, open?.revision], [accepted.id, changed?.revision]);
 }));
+
+test("a reconnect holds back an answer while the runner has a hook the worker has not seen, and replays an unchanged one", { timeout: 90_000 }, t => withMember(t, async env => {
+  const { manager, peer, sessionId, saved, output, send, events } = env;
+  const visible = "npm run build --workspace packages/host &&";
+  const command = visible + " rm -rf build";
+  const shown = output("\x1b[2J\x1b[HBash command\r\n  " + visible + " …\r\n\r\nDo you want to proceed?\r\n❯ 1. Yes\r\n  2. No\r\n");
+  await waitFor(async () => saved().spriteOutSeq, cursor => cursor === shown, 20_000);
+  const asking = await waitFor(() => manager.state(sessionId), state => Boolean(state.attention.prompt?.hash), 20_000);
+  const accepted = asking.attention.prompt!;
+  const lose = async (prompt: typeof accepted) => {
+    const answer = { op: "answer", requestId: randomUUID(), promptId: prompt.id, revision: prompt.revision, option: 0 } as const;
+    peer.drop.enter = true;
+    const unconfirmed = await send(answer);
+    assert.deepEqual([unconfirmed.state, unconfirmed.result], ["uncertain", "still-open"]);
+    return answer;
+  };
+  const reconnect = async (duringOutage?: () => void) => {
+    peer.drop.enter = false;
+    peer.hold();
+    for (const socket of peer.connections) socket.terminate();
+    await waitFor(() => manager.state(sessionId), state => state.status === "unavailable");
+    duringOutage?.();
+    peer.release();
+    await waitFor(() => manager.state(sessionId), state => state.status === "running", 20_000);
+  };
+
+  const first = await lose(accepted);
+  assert.deepEqual(peer.inputs, ["\r"]);
+  const hook = randomUUID();
+  await reconnect(() => peer.pending.set(hook, {
+    k: "h", id: hook, path: "/hook/claude",
+    body: JSON.stringify({ hook_event_name: "PermissionRequest", tool_name: "Bash", tool_input: { command } }),
+  }));
+  const merged = await waitFor(() => manager.state(sessionId), state => state.attention.prompt?.revision !== accepted.revision);
+  const changed = merged.attention.prompt!;
+  assert.deepEqual([changed.id, changed.destructive], [accepted.id, { pattern: "rm-recursive-force" }]);
+  await waitFor(async () => peer.replies.map(reply => reply.id), ids => ids.includes(hook));
+  assert.deepEqual(peer.inputs, ["\r"], "the reconnect replayed Enter before the worker merged the pending hook");
+  const retried = await send(first);
+  assert.deepEqual([retried.state, retried.result], ["uncertain", "still-open"]);
+  assert.equal(events().some(event => event.data.requestId === first.requestId &&
+    (event.data.state === "delivered" || event.data.kind === "answer")), false);
+
+  const second = await lose(changed);
+  assert.deepEqual(peer.inputs, ["\r", "\r"]);
+  await reconnect();
+  await waitFor(() => send(second), receipt => receipt.state === "delivered");
+  assert.deepEqual(peer.inputs, ["\r", "\r", "\r"]);
+}));

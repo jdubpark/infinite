@@ -6,7 +6,7 @@ import { autonomyOf } from "./autonomy.js";
 import { autonomyStartEvent, startMode } from "./evaluator-profiles.js";
 import { TeamService, TeamError } from "./teams.js";
 import { deliverControl, holdForStoppedCommand, supersedeWaiting } from "./goal-waiting-control.js";
-import { goalActionSchema, goalExtendSchema, goalOutcomeSchema, goalParallelismSchema, goalSteerSchema, parseCreateGoal, type CreateGoal, type CycleClass, type GoalCycle, type GoalOutcomeInput, type GoalReasonCode, type ProductGoal } from "./goal-types.js";
+import { goalActionSchema, goalExtendSchema, goalOutcomeSchema, goalSteerSchema, parseCreateGoal, type CreateGoal, type CycleClass, type GoalCycle, type GoalOutcomeInput, type GoalReasonCode, type ProductGoal } from "./goal-types.js";
 import { SHARED_INPUT_LIMITS } from "./schema-primitives.js";
 import type { Config } from "./types.js";
 import { DEFAULT_TEAM_RETENTION, hostClosedBlockedReason, readMemberAttempts, type TeamView } from "./team-types.js";
@@ -34,7 +34,7 @@ import { fillBounds, goalMetricsRead, pruneMetrics, settleMetrics } from "./goal
 import { cancelReleasedGoalRun } from "./goal-released-run.js";
 
 type Action = { requestId: string; revision: number };
-type PendingControl = { action: "pause" | "resume" | "cancel" | "steer" | "parallelism"; requestId: string; teamId: string; revision: number; text?: string; parallelism?: number; halt?: HaltRunMark; waiting?: true };
+type PendingControl = { action: "pause" | "resume" | "cancel" | "steer"; requestId: string; teamId: string; revision: number; text?: string; halt?: HaltRunMark; waiting?: true };
 type HaltRunMark = { token: string; reason: string };
 type GoalExtensionIntent = Action & { minutes: number; fingerprint: string; teamId?: string; targetDeadlineAt?: string; targetCeilingAt?: string; failures?: number };
 
@@ -269,7 +269,7 @@ export class GoalService {
     stored.receipts[body.requestId] = digest({ action, ...body });
     stored.goal.revision++;
   }
-  private setControl(stored: Stored, action: PendingControl["action"], options: { text?: string; parallelism?: number; halt?: HaltRunMark } = {}) {
+  private setControl(stored: Stored, action: PendingControl["action"], options: { text?: string; halt?: HaltRunMark } = {}) {
     if (!stored.goal.activeTeamId) return;
     let team: TeamView;
     try { team = this.teams.get(stored.goal.activeTeamId); }
@@ -513,11 +513,6 @@ export class GoalService {
       return recordView(next);
     });
   }
-  setParallelism(id: string, input: Action & { parallelism: number }) {
-    goalParallelismSchema.parse(input);
-    this.record(id);
-    return Promise.reject(new TeamError(409, "agent-managed-capacity", "Goal worker capacity is agent-managed. The project manager selects a limit for each cycle."));
-  }
   outcome(id: string, input: GoalOutcomeInput) {
     const body = goalOutcomeSchema.parse(input);
     return this.enqueue(id, () => {
@@ -595,12 +590,6 @@ export class GoalService {
   private async applyControl(stored: Stored) {
     const control = stored.control;
     if (!control) return true;
-    if (control.action === "parallelism") {
-      stored.control = undefined;
-      this.event(stored, "A legacy owner worker-limit change was discarded because capacity is agent-managed.");
-      this.save(stored);
-      return true;
-    }
     const body = { requestId: control.requestId, revision: control.revision };
     try {
       await deliverControl(this.teams, control, body);

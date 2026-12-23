@@ -1,8 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { clientCommandCandidate, handleClientCommand, legacyImportLines, outcomeCellLines, outcomeRollupLines, parseClientArgs } from "../packages/host/src/client.js";
+import { clientCommandCandidate, handleClientCommand, outcomeCellLines, outcomeRollupLines, parseClientArgs } from "../packages/host/src/client.js";
 import type { OutcomeRollup } from "../packages/host/src/outcome-rollup.js";
-import type { LegacyLineOutcome } from "../packages/host/src/outcome-legacy.js";
 import type { CellsResult } from "../packages/host/src/outcome-reads.js";
 import { DECISION_LIMIT, handleRoutingClientCommand, requestedRouting, routingExplainLines, routingStatusLines } from "../packages/host/src/routing-cli.js";
 import { ROUTING_DEFAULTS } from "../packages/host/src/routing-policy.js";
@@ -29,6 +28,7 @@ test("--cloud stays accepted as a no-op and conflicts with --laptop", () => {
 
 test("--laptop is Codex-only and --include needs --laptop", () => {
   assert.throws(() => parseClientArgs(["--laptop", "claude"]), /--laptop starts a Codex session/);
+  assert.throws(() => parseClientArgs(["usage", "outcomes", "new-epoch", "--profile", "light", "--dry-run"]), /Unknown or incomplete Infinite option: --dry-run/);
   assert.throws(() => parseClientArgs(["--include", "../shared", "codex"]), /--include applies to --laptop/);
   assert.deepEqual(parseClientArgs(["--include", "../shared", "--laptop", "codex"]).includes, ["../shared"]);
 });
@@ -216,23 +216,6 @@ test("roll-up lines for a settled goal", () => {
     "Members without a task: 3",
     "Cost: tokens 1400 over 2 of 4 sessions · spent $0.50 · 1 without a session",
   ]);
-});
-
-test("import lines name refused lines and count the rest", () => {
-  const outcome = (line: number, value: LegacyLineOutcome) => ({ line, outcome: value });
-  assert.deepEqual(legacyImportLines({
-    dryRun: false,
-    lines: [outcome(1, "imported"), outcome(2, "changed"), outcome(3, "repeated"), outcome(5, "conflict"), outcome(6, "superseded"), outcome(7, "expired")],
-    removed: 1, batches: 1,
-  }), ["Line 2: changed", "Line 5: conflict", "Imported 1, repeated 1, superseded 1, expired 1, refused 2, removed 1."]);
-
-  const oneBatch = legacyImportLines({ dryRun: true, lines: [outcome(1, "imported")], removed: 0, batches: 1 });
-  assert.equal(oneBatch.length, 1);
-  assert.ok(oneBatch[0]!.startsWith("Dry run, nothing was written: Imported"), oneBatch[0]);
-  assert.ok(!oneBatch[0]!.includes("on its own"), oneBatch[0]);
-
-  const twoBatches = legacyImportLines({ dryRun: true, lines: [outcome(1, "imported")], removed: 0, batches: 2 });
-  assert.ok(twoBatches.at(-1)!.endsWith("A dry run checks each batch of 50 lines on its own."), twoBatches.at(-1));
 });
 
 const routingProfile = { profileId: "ops-light", rows: { production: 0, duel: 0 }, earlier: { mass: 0, rows: 0, appliedMass: 0 }, mean: 0.5, interval: [0.3, 0.7], rescue: 0.5, level: "none", costUsd: 0.4, greedy: true };

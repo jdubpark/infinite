@@ -31,7 +31,7 @@ type SimKind =
 type Fault =
   | "leak-eval-to-public"
   | "allow-prod-duel-remove"
-  | "reject-legacy-eval-retry"
+  | "reject-eval-retry"
   | "misroute-prod-duel-profile";
 
 interface TrackedRecord {
@@ -180,6 +180,11 @@ async function runSimulation(options: { seed: number; steps: number; fault?: Fau
       writeSealed(metaPath, key, `${id}:meta`, { session: broken, fingerprint: stored.fingerprint });
       manager = new Manager(config, key);
     }
+    if (fault === "reject-eval-retry" && spec.expectedIdentity === "eval") {
+      const metaPath = join(stateDir, "sessions", id, "meta.sealed");
+      const stored = unseal<{ session: Session; fingerprint: string }>(key, `${id}:meta`, readFileSync(metaPath, "utf8"));
+      writeSealed(metaPath, key, `${id}:meta`, { session: stored.session, fingerprint: sessionRequestFingerprint({ ...request, prompt: "tampered" }, id) });
+    }
     records.set(id, { id, kind, request, team, header: spec.header, expectedIdentity: spec.expectedIdentity, legacy: false, deleted: false, launched: true });
   };
 
@@ -194,9 +199,7 @@ async function runSimulation(options: { seed: number; steps: number; fault?: Fau
       teamCwd: cwd,
       ...(spec.legacyPurpose !== undefined ? { purpose: spec.legacyPurpose } : {}),
     };
-    const fingerprint = fault === "reject-legacy-eval-retry" && spec.expectedIdentity === "eval"
-      ? sessionRequestFingerprint({ ...legacyPayload, prompt: "tampered" }, id)
-      : sessionRequestFingerprint(legacyPayload, id);
+    const fingerprint = sessionRequestFingerprint(legacyPayload, id);
     const dir = join(stateDir, "sessions", id);
     mkdirSync(dir, { recursive: true });
     writeSealed(join(dir, "meta.sealed"), key, `${id}:meta`, {
@@ -335,7 +338,17 @@ async function runSimulation(options: { seed: number; steps: number; fault?: Fau
         seedLegacy(pick(legacyKinds), step);
       } else if (op === "retry-same") {
         const target = pick(all);
-        if (target.deleted) {
+        if (target.legacy) {
+          let err: unknown;
+          try {
+            await manager.createTeamSession(target.request, target.team, cwd, undefined, workspaceDir, true, target.header);
+          } catch (caught) {
+            err = caught;
+          }
+          if (!(err instanceof Error && /Request ID already belongs to a different session/.test(err.message))) {
+            fail("I3_IDENTITY_IMMUTABLE_ON_RETRY_AND_RESTART", step, `retry of ${target.kind} recorded without an identity was not refused: ${String(err)}`);
+          }
+        } else if (target.deleted) {
           let err: unknown;
           try {
             await manager.createTeamSession(target.request, target.team, cwd, undefined, workspaceDir, true, target.header);
@@ -410,7 +423,7 @@ test("targeted mutations fail each named execution-identity simulator invariant"
   const cases: readonly [Fault, string][] = [
     ["leak-eval-to-public", "I1_NO_EVAL_LEAK"],
     ["allow-prod-duel-remove", "I2_PROD_DUEL_VISIBLE_AND_PROTECTED"],
-    ["reject-legacy-eval-retry", "I3_IDENTITY_IMMUTABLE_ON_RETRY_AND_RESTART"],
+    ["reject-eval-retry", "I3_IDENTITY_IMMUTABLE_ON_RETRY_AND_RESTART"],
     ["misroute-prod-duel-profile", "I4_EVAL_AGENT_BOUNDARY"],
   ];
   for (const [fault, invariant] of cases) {

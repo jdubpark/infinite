@@ -31,7 +31,7 @@ import type { FuseGate } from "./fuse/types.js";
 import { haltReason } from "./halt/rules.js";
 import { agentAcceptOption, isCollapsedPermissionPrompt, oneShotRejectOption, permissionEvidenceHash, oneShotPermissionOption } from "./team-permissions.js";
 import { lineupProfiles, nativeContinuationSchema, teamModelProfileSchema, type NativeContinuation, type TeamAssignment, type TeamModelProfile, type TeamPermissionDecision } from "./team-types.js";
-import { composeLaunchPrompt, hasHostLaunchFields, headlessLaunch, matchesSessionRequestFingerprint, missionCoordinatorLaunch, parseMissionCoordinatorProvider, permissionCoordinatorLaunch, scoutCodeModeEnabled, scoutLaunch, sessionAgentProfile, sessionRequestFingerprint, stripHostLaunchFields, teamModelLaunch, withoutSharedContext } from "./launch.js";
+import { composeLaunchPrompt, hasHostLaunchFields, headlessLaunch, missionCoordinatorLaunch, parseMissionCoordinatorProvider, permissionCoordinatorLaunch, scoutCodeModeEnabled, scoutLaunch, sessionAgentProfile, sessionRequestFingerprint, stripHostLaunchFields, teamModelLaunch, withoutSharedContext } from "./launch.js";
 import { withNativeContinuation } from "./native-continuation.js";
 import { SESSION_PERMISSION_ACTOR_LABEL, isRequesterNotice, sessionPermissionRequestId, type SessionPermissionAnswer } from "./permission-session-requests.js";
 import { deferredCallOpen, type HeadlessPermissionChannel } from "./permission-headless.js";
@@ -947,14 +947,14 @@ export class Manager {
     if (deletedId !== undefined) {
       const deleted = unseal<DeletedSessionReceipt>(this.key, `deleted:${deletedId}`, readFileSync(this.deletedReceiptPath(deletedId), "utf8"));
       if (deleted.id !== deletedId) throw new Error("Invalid deleted session receipt");
-      if (!matchesSessionRequestFingerprint(deleted.fingerprint, request, deletedId, executionIdentity)) throw new Error("Request ID already belongs to a different session");
+      if (deleted.fingerprint !== sessionRequestFingerprint(request, deletedId)) throw new Error("Request ID already belongs to a different session");
       throw new ContentError("This session was deleted and cannot be started again", 410);
     }
     const existingId = this.sessionDirEntry(id);
     if (existingId !== undefined && existsSync(join(this.config.stateDir, "sessions", existingId, "meta.sealed"))) {
       const stored = this.meta(existingId);
       const savedSprite = stored.session.runtime?.transport === "sprite" ? stored.session.runtime.sprite.name : undefined;
-      if (savedSprite !== sprite?.name || !matchesSessionRequestFingerprint(stored.fingerprint, request, existingId, executionIdentity) || sessionExecutionIdentity(stored.session) !== executionIdentity)
+      if (savedSprite !== sprite?.name || stored.fingerprint !== sessionRequestFingerprint(request, existingId) || sessionExecutionIdentity(stored.session) !== executionIdentity)
         throw new Error("Request ID already belongs to a different session");
       return { ...stored.session, ...(await this.state(existingId)) };
     }

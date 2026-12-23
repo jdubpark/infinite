@@ -8,18 +8,13 @@ import {
   ROUTING_EVIDENCE_SQL,
   ROUTING_ROWS_PER_SOURCE,
   selectRoutingEvidence,
-  type LegacyLineState,
   type MemberResultRow,
   type OutcomeRow,
   outcomeModule,
-  deleteLegacyOutcome,
   landingCandidates,
-  legacyLineCount,
   checkScan,
   lastScan,
   type OutcomePayload,
-  outcomeSources,
-  readLegacyLines,
   readMemberResult,
   readOutcome,
   readScanState,
@@ -30,13 +25,11 @@ import {
   runOutcomeView,
   runOutcomes,
   runSignals,
-  type ScanRow,
   type ScanState,
   scanPoints,
   type SignalPayload,
   type SignalRow,
   sweepExpiredOutcomes,
-  writeLegacyLine,
   writeMemberResult,
   writeOutcome,
   writeScan,
@@ -44,7 +37,7 @@ import {
   writeSummary,
 } from "../packages/host/src/outcome-store.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
-import { EvidenceError, type EvidenceDb, type EvidenceModule, type EvidenceTx } from "../packages/host/src/evidence/types.js";
+import type { EvidenceDb, EvidenceModule, EvidenceTx } from "../packages/host/src/evidence/types.js";
 import { configurationModule } from "../packages/host/src/configuration-store.js";
 
 type Fixture = { root: string; path: string; key: Buffer; close: () => void };
@@ -1075,35 +1068,6 @@ test("roll-up records count unreadable payloads", () => {
   }
 });
 
-test("legacy lines round-trip sealed", () => {
-  const f = fixture();
-  let store: EvidenceStore | undefined;
-  try {
-    store = open(f);
-    store.register(outcomeModule({ now: () => NOW }));
-    const hash = "f".repeat(64);
-    const state: LegacyLineState = { state: "imported", lineHash: hash, recordedAt: NOW };
-    const ref = store.read(db => db.index("legacy", "op-line-1"));
-    store.write(tx => writeLegacyLine(tx, ref, state));
-
-    const absent = store.read(db => db.index("legacy", "op-line-absent"));
-    const read = store.read(db => readLegacyLines(db, [ref, absent]));
-    assert.deepEqual(read.get(ref), state);
-    assert.equal(read.has(absent), false);
-    const raw = JSON.stringify(store.read(db => db.all("SELECT * FROM legacy_lines")));
-    assert.ok(!raw.includes(hash), "the line hash is in a plain column");
-
-    store.write(tx => tx.run("UPDATE legacy_lines SET payload='x' WHERE line_ref=?", ref));
-    assert.throws(
-      () => store?.read(db => readLegacyLines(db, [ref])),
-      error => error instanceof EvidenceError && error.code === "unavailable",
-    );
-  } finally {
-    store?.close();
-    f.close();
-  }
-});
-
 test("a legacy row is never a run", () => {
   const f = fixture();
   let store: EvidenceStore | undefined;
@@ -1134,16 +1098,15 @@ test("a legacy row is never a run", () => {
     store.write(tx => writeSummary(tx, summaryRow(production.runId, { approvedAt: "2026-11-13T12:00:00.000Z" })));
     const candidates = store.read(db => landingCandidates(db, db.index("project", legacy.payload.projectId), "1970-01-01T00:00:00.000Z"));
     assert.deepEqual(candidates.map(candidate => candidate.runId), [production.runId]);
-
-    assert.equal(store.write(tx => deleteLegacyOutcome(tx, production.outcomeId)), false);
-    assert.equal(store.read(db => readOutcome(db, production.outcomeId))?.source, "production");
-    assert.equal(store.write(tx => deleteLegacyOutcome(tx, legacy.outcomeId)), true);
-    assert.equal(store.read(db => readOutcome(db, legacy.outcomeId)), undefined);
   } finally {
     store?.close();
     f.close();
   }
 });
+
+function insertLegacyLine(tx: EvidenceTx, ref: string, recordedAt: string): void {
+  tx.run("INSERT INTO legacy_lines (line_ref, state, recorded_at, payload) VALUES (?, 'imported', ?, 'sealed')", ref, recordedAt);
+}
 
 test("retention removes legacy rows and lines on their recorded time", () => {
   const f = fixture();
@@ -1162,23 +1125,23 @@ test("retention removes legacy rows and lines on their recorded time", () => {
         memberId: "op-1",
         runDeletedAt: expired,
       }));
-      writeLegacyLine(tx, "line-old", { state: "imported", lineHash: "a".repeat(64), recordedAt: expired });
-      writeLegacyLine(tx, "line-kept", { state: "imported", lineHash: "b".repeat(64), recordedAt: kept });
+      insertLegacyLine(tx, "line-old", expired);
+      insertLegacyLine(tx, "line-kept", kept);
     });
 
     assert.equal(sweepExpiredOutcomes(store, late), 1);
     assert.equal(store.read(db => readOutcome(db, "legacy-old:op-1")), undefined);
-    assert.equal(store.read(db => legacyLineCount(db)), 1);
+    assert.equal(store.describe().counts["outcomes.legacyLines"], 1);
 
     store.write(tx => {
-      writeLegacyLine(tx, "line-expired-a", { state: "imported", lineHash: "c".repeat(64), recordedAt: expired });
-      writeLegacyLine(tx, "line-expired-b", { state: "imported", lineHash: "d".repeat(64), recordedAt: expired });
+      insertLegacyLine(tx, "line-expired-a", expired);
+      insertLegacyLine(tx, "line-expired-b", expired);
     });
-    assert.equal(store.read(db => legacyLineCount(db)), 3);
+    assert.equal(store.describe().counts["outcomes.legacyLines"], 3);
     sweepExpiredOutcomes(store, late, 1);
-    assert.equal(store.read(db => legacyLineCount(db)), 2);
+    assert.equal(store.describe().counts["outcomes.legacyLines"], 2);
     sweepExpiredOutcomes(store, late);
-    assert.equal(store.read(db => legacyLineCount(db)), 1);
+    assert.equal(store.describe().counts["outcomes.legacyLines"], 1);
   } finally {
     store?.close();
     f.close();
@@ -1196,7 +1159,7 @@ test("the module reports legacy counts", () => {
       writeOutcome(tx, outcomeRow({ outcomeId: "legacy-run-1:op-2", source: "legacy", runId: "legacy-run-1", memberId: "op-2" }));
       writeOutcome(tx, outcomeRow());
       for (const ref of ["line-1", "line-2", "line-3"]) {
-        writeLegacyLine(tx, ref, { state: "imported", lineHash: null, recordedAt: NOW });
+        insertLegacyLine(tx, ref, NOW);
       }
     });
     const counts = store.describe().counts;

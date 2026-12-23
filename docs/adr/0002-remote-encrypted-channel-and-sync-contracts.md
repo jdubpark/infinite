@@ -25,7 +25,7 @@
 
 ### 3. Memory wire contract authority and accounting
 - Authority for every memory operation comes strictly from the authenticated host context, never from client payload fields.
-- Cost and quota microunits cross the wire as canonical nonnegative decimal integer strings; host accounting performs exact `BigInt` arithmetic.
+- Cost and quota microunits cross the wire as canonical nonnegative decimal integer strings. The host validates that form and checks only whether a limit is `"0"`. It does no arithmetic on these amounts.
 
 ### 4. Data-only Markdown, Mermaid, and deterministic diagram layout
 - Rich text (`WorkBlock`) and diagrams (`Diagram`) are transported and rendered strictly as typed data structures, never as executable HTML, JS, or Mermaid eval.

@@ -1,7 +1,7 @@
 import { OUTCOME_KINDS, upgradeOutcomeProjector } from "./outcome-events.js";
 import type { AssignmentTreatment } from "./outcome-attribution.js";
 import type { EvidenceStore } from "./evidence/store.js";
-import { EvidenceError, type EvidenceDb, type EvidenceModule, type EvidenceTx } from "./evidence/types.js";
+import type { EvidenceDb, EvidenceModule, EvidenceTx } from "./evidence/types.js";
 import type {
   Coverage,
   Disposition,
@@ -31,7 +31,6 @@ const OUTCOME_SIGNALS = "outcome_signals";
 const BASE_SCANS = "base_scans";
 const BASE_SCAN_STATE = "base_scan_state";
 const BACKFILL_RUNS = "backfill_runs";
-const LEGACY_LINES = "legacy_lines";
 const DAY_MS = 86_400_000;
 const DEFAULT_SWEEP_LIMIT = 100;
 export const UNREADABLE_REF = "unreadable";
@@ -137,8 +136,6 @@ export type LegacyPayload = {
   reviewerModel?: string;
   supersedes?: string;
 };
-
-export type LegacyLineState = { state: "imported" | "superseded"; lineHash: string | null; recordedAt: string };
 
 export type SignalKind = "rating" | "landing" | "revert" | "linked-fix" | "exclusion";
 export type ExclusionReason = "outside-cause" | "invalid-task" | "trial" | "other";
@@ -909,49 +906,6 @@ export function rollupRecords(db: EvidenceDb, by: "goal" | "mission", ref: strin
   return records;
 }
 
-export function readLegacyLines(db: EvidenceDb, refs: readonly string[]): Map<string, LegacyLineState> {
-  const lines = new Map<string, LegacyLineState>();
-  for (const keys of chunks(refs)) {
-    const rows = db.all<LegacyLineSql>(`SELECT * FROM legacy_lines WHERE line_ref IN (${placeholders(keys.length)})`, ...keys);
-    for (const row of rows) {
-      let sealed: { lineHash: string | null };
-      try {
-        sealed = db.open<{ lineHash: string | null }>(LEGACY_LINES, row.line_ref, row.payload);
-      } catch {
-        throw new EvidenceError("unavailable", "A stored legacy line does not open.");
-      }
-      lines.set(row.line_ref, { state: row.state, lineHash: sealed.lineHash, recordedAt: row.recorded_at });
-    }
-  }
-  return lines;
-}
-
-export function writeLegacyLine(tx: EvidenceTx, ref: string, state: LegacyLineState): void {
-  tx.run(LEGACY_LINE_UPSERT, ref, state.state, state.recordedAt, tx.seal(LEGACY_LINES, ref, { lineHash: state.lineHash }));
-}
-
-export function legacyLineCount(db: EvidenceDb): number {
-  return db.get<{ n: number }>("SELECT count(*) AS n FROM legacy_lines")?.n ?? 0;
-}
-
-export function outcomeSources(db: EvidenceDb, outcomeIds: readonly string[]): Map<string, string> {
-  const sources = new Map<string, string>();
-  for (const keys of chunks(outcomeIds)) {
-    const rows = db.all<{ outcome_id: string; source: string }>(
-      `SELECT outcome_id, source FROM outcomes WHERE outcome_id IN (${placeholders(keys.length)})`,
-      ...keys,
-    );
-    for (const row of rows) sources.set(row.outcome_id, row.source);
-  }
-  return sources;
-}
-
-export function deleteLegacyOutcome(tx: EvidenceTx, outcomeId: string): boolean {
-  return tx.run("DELETE FROM outcomes WHERE outcome_id=? AND source='legacy'", outcomeId).changes > 0;
-}
-
-type LegacyLineSql = { line_ref: string; state: LegacyLineState["state"]; recorded_at: string; payload: string };
-
 function chunks<T>(items: readonly T[]): T[][] {
   const out: T[][] = [];
   for (let start = 0; start < items.length; start += IN_CHUNK) out.push(items.slice(start, start + IN_CHUNK));
@@ -1057,7 +1011,6 @@ function upsertSql(table: string, key: string, columns: readonly string[]): stri
   return `INSERT INTO ${table} (${columns.join(", ")}) VALUES (${values}) ON CONFLICT(${key}) DO UPDATE SET ${updates}`;
 }
 
-const LEGACY_LINE_UPSERT = upsertSql(LEGACY_LINES, "line_ref", ["line_ref", "state", "recorded_at", "payload"]);
 const SIGNAL_UPSERT = upsertSql(OUTCOME_SIGNALS, "signal_id", [
   "signal_id", "run_id", "outcome_id", "kind", "author", "authority", "state", "at", "payload",
 ]);

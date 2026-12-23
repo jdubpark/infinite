@@ -45,17 +45,11 @@ export function canonicalOrResolved(dir: string): string {
 export const hostKeyOf = (target: SocketTarget): string =>
   typeof target !== "string" && target.hostKey ? target.hostKey : canonicalOrResolved(runDirOf(target));
 
-export const legacyHashSocketName = (id: string): string =>
-  `${createHash("sha256").update(id.toLowerCase()).digest("hex").slice(0, 16)}.sock`;
-
 export const workerSocketName = (id: string, hostKey: string): string =>
   `${createHash("sha256").update(`${hostKey}\0${id.toLowerCase()}`).digest("hex").slice(0, 16)}.sock`;
 
 export const socketPath = (target: SocketTarget, id: string): string =>
   join(socketDirOf(target), workerSocketName(id, hostKeyOf(target)));
-
-export const legacySocketPath = (runDir: string, id: string): string =>
-  join(runDir, `${id}.sock`);
 
 export function permissionChannelPath(target: SocketTarget): string {
   const dir = socketDirOf(target);
@@ -196,20 +190,11 @@ export function existingWorkerSocket(
   if (isOwnedNonSymlinkEntry(primary, false) && isTrustedDirCached(dirname(primary), dirTrustCache)) return primary;
   const fallbackDir = runDirOf(target);
   const hostKey = hostKeyOf(target);
-  const candidates = [
-    join(fallbackDir, workerSocketName(id, hostKey)),
-    join(fallbackDir, legacyHashSocketName(id)),
-    legacySocketPath(fallbackDir, id),
-  ];
-  const seen = new Set<string>([primary]);
-  for (const candidate of candidates) {
-    if (seen.has(candidate)) continue;
-    seen.add(candidate);
-    const trusted = trustedWorkerSocket(candidate, dirTrustCache);
-    if (trusted) return trusted;
-  }
+  const fallback = join(fallbackDir, workerSocketName(id, hostKey));
+  const trusted = fallback === primary ? undefined : trustedWorkerSocket(fallback, dirTrustCache);
+  if (trusted) return trusted;
   const recorded = recordedSocketPath ?? (typeof target === "string" ? undefined : target.recordedSocket?.(id));
-  if (recorded && !seen.has(recorded)) return trustedWorkerSocket(recorded, dirTrustCache);
+  if (recorded && recorded !== primary && recorded !== fallback) return trustedWorkerSocket(recorded, dirTrustCache);
   return undefined;
 }
 
@@ -219,8 +204,6 @@ export function removeWorkerSockets(target: SocketTarget, id: string, recordedSo
   const paths = new Set<string>([
     socketPath(target, id),
     join(fallbackDir, workerSocketName(id, hostKey)),
-    join(fallbackDir, legacyHashSocketName(id)),
-    legacySocketPath(fallbackDir, id),
   ]);
   if (recordedSocketPath) paths.add(recordedSocketPath);
   const dirTrustCache = new Map<string, boolean>();

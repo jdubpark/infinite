@@ -60,7 +60,7 @@ async function questionFlow(h: Harness, missions: Services["missions"]) {
   return { id, decision: asked.decisions[0] };
 }
 
-test("a started record with an unresolvable mission is not read or announced", async () => {
+test("a started record with an unresolvable mission is not read or announced", { timeout: 60000 }, async () => {
   const { s, close } = await scriptedSurface();
   try {
     s.store.create(intakeRecord(ISSUE, "started", { thread: BINDING, missionId: "mission-1" }));

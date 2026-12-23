@@ -735,6 +735,10 @@ test("relay authority requires uninterrupted coverage and a clean journal across
   assert.notEqual(authority(), bound, "releasing a halt cannot restore the old authority");
   f.halted.unreadable = true;
   assert.equal(authority(), undefined);
+  f.halted.unreadable = false;
+  f.groups.ownerMoveMark = () => { throw new Error("Workspace records are unavailable."); };
+  assert.deepEqual(f.pipeline.serves(project), { served: false, reason: "not-ready" });
+  assert.equal(authority(), undefined);
 }));
 
 test("a decision is applicable only under its own authority on a ready host, also after a restart", () => withFixture(async f => {

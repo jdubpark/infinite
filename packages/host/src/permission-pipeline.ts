@@ -211,7 +211,7 @@ export class HostPermissionPipeline implements PermissionPipeline {
   private coverage(projectId: string): { served: true; coverage: Covered } | { served: false; reason: "not-covered" | "not-ready" } {
     let coverage: CoverageResult;
     try { coverage = this.delegation.coverage(projectId); }
-    catch { return { served: false, reason: "not-covered" }; }
+    catch { return { served: false, reason: "not-ready" }; }
     if (!coverage.covered) return { served: false, reason: "not-covered" };
     if (!this.ready()) return { served: false, reason: "not-ready" };
     let current: Covered | undefined;

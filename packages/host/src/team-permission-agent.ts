@@ -89,15 +89,27 @@ export class TeamPermissionAgent {
     const delivery = services.delivery as { addSource?(source: PermissionDeliverySource): () => void } | undefined;
     this.removeAgentSource = delivery?.addSource?.({ claims: (sessionId, promptId) => this.agentClaims(sessionId, promptId) });
   }
+  relayAuthorityRequired(projectId: string): boolean {
+    try {
+      const project = this.host.config.projects.find(item => item.id === projectId);
+      if (!project || project.team?.permissions !== undefined) return true;
+      const pipeline = this.permissionAgent?.pipeline;
+      if (!pipeline) return false;
+      const status = pipeline.serves(projectId);
+      return status.served || status.reason !== "not-covered";
+    } catch { return true; }
+  }
   relayAuthority(projectId: string, previous: readonly string[] = []): string | undefined {
     try {
       const services = this.permissionAgent;
       if (services?.delivery?.active?.() !== true || previous.some(id => this.agentBusy(id))) return;
-      const configured = this.host.config.projects.find(project => project.id === projectId)?.team?.permissions;
-      const policy = teamPermissionsSchema.safeParse(configured);
-      if (!policy.success || !isDeepStrictEqual(currentPermissions(policy.data), configured)) return;
+      const project = this.host.config.projects.find(item => item.id === projectId);
+      if (!project) return;
+      const configured = project.team?.permissions;
+      const policy = configured === undefined ? null : teamPermissionsSchema.parse(configured);
+      if (policy && !isDeepStrictEqual(currentPermissions(policy), configured)) return;
       const authority = services.pipeline?.relayAuthority?.(projectId, previous);
-      if (authority) return digest([projectId, policy.data, authority]);
+      if (authority) return digest([projectId, policy, authority]);
     } catch { return undefined; }
   }
   agentEligible(stored: Stored): boolean {
@@ -106,9 +118,8 @@ export class TeamPermissionAgent {
     try {
       if (run.relayApplied) {
         const configured = this.host.config.projects.find(project => project.id === run.projectId)?.team?.permissions;
-        if (stored.relayAuthorityDigest !== undefined || configured !== undefined || run.permissions !== undefined)
-          return Boolean(stored.relayAuthorityDigest) && isDeepStrictEqual(run.permissions, configured) &&
-            this.relayAuthority(run.projectId) === stored.relayAuthorityDigest;
+        return Boolean(stored.relayAuthorityDigest) && isDeepStrictEqual(run.permissions, configured) &&
+          this.relayAuthority(run.projectId) === stored.relayAuthorityDigest;
       }
       return services.delivery.active?.() !== false && services.pipeline.serves(run.projectId).served;
     } catch { return false; }

@@ -334,7 +334,7 @@ test("member instructions say a reject is final and its effect must not be reach
       /A rejected permission request is final for that request\. Do not reach the same effect with another tool, command, or route\./, role);
 });
 
-async function delegatedRelay(t: test.TestContext) {
+async function delegatedRelay(t: test.TestContext, policy: "coordinator" | "workspace-only") {
   const team = await fixture("permissions-off-navigate", lineup);
   t.after(() => team.close());
   const { runId: id, target } = await waitingRun(team);
@@ -347,13 +347,19 @@ async function delegatedRelay(t: test.TestContext) {
   const prompt = state.attention.prompt!;
   const project = team.host.config.projects.find(item => item.id === run.projectId)!;
   const configured = project.team!;
-  configured.permissions = { mode: "coordinator", scope: "Read the assigned workspace", maxDecisions: 2 };
-  run.permissions = structuredClone(configured.permissions);
+  if (policy === "coordinator") {
+    configured.permissions = { mode: "coordinator", scope: "Read the assigned workspace", maxDecisions: 2 };
+    run.permissions = structuredClone(configured.permissions);
+  }
   run.relayApplied = true;
   assert.equal(service.promptOwner(session.id, prompt), "user", "the coordinator cannot claim a relay without a permission agent");
   const f = permissionAgentFixture(project);
   t.after(() => f.close());
+  service.usePermissionAgent(f);
+  assert.equal(agent.relayAuthorityRequired(project.id), policy === "coordinator");
+  assert.equal(agent.relayAuthority(project.id), undefined);
   f.delegation.delegate("workspace-one", { requestId: randomUUID() }, { deviceId: "owner-device" });
+  assert.equal(agent.relayAuthorityRequired(project.id), true);
   f.reports.light = { verdict: "allow", note: "read the assigned file" };
   f.reports.strong = { verdict: "allow", note: "read the assigned file", noInterruptClass: true };
   service.usePermissionAgent({ pipeline: f.pipeline, delivery: new InteractivePermissionDelivery({ pipeline: () => f.pipeline, ledger: undefined }) });
@@ -361,9 +367,11 @@ async function delegatedRelay(t: test.TestContext) {
   service.usePermissionAgent(f);
   await service.permissionAuthorityChanged();
   assert.equal(service.permissionAgentLive(session), false, "the saved authority is missing");
-  configured.permissions.scope = LEGACY_DEFAULT_PERMISSION_SCOPES[0]!;
-  assert.equal(agent.relayAuthority(project.id), undefined, "the legacy policy would change when pinned");
-  configured.permissions = structuredClone(run.permissions);
+  if (configured.permissions) {
+    configured.permissions.scope = LEGACY_DEFAULT_PERMISSION_SCOPES[0]!;
+    assert.equal(agent.relayAuthority(project.id), undefined, "the legacy policy would change when pinned");
+    configured.permissions = structuredClone(run.permissions);
+  }
   const authority = agent.relayAuthority(project.id);
   assert.ok(authority);
   stored.relayAuthorityDigest = authority;
@@ -375,7 +383,7 @@ async function delegatedRelay(t: test.TestContext) {
 }
 
 test("an applied relay keeps a delegated prompt with its owner if the policy changes during delivery", { timeout: 120_000 }, async t => {
-  const { f, service, manager, session, team, stored, run, id, agent, project, member, state, configured } = await delegatedRelay(t);
+  const { f, service, manager, session, team, stored, run, id, agent, project, member, state, configured } = await delegatedRelay(t, "coordinator");
   const answer = manager.answerAgentPermission.bind(manager);
   manager.answerAgentPermission = async (...args) => {
     configured.permissions!.maxDecisions++;
@@ -397,7 +405,7 @@ test("an applied relay keeps a delegated prompt with its owner if the policy cha
 });
 
 test("an applied relay honors owner interrupts and withholds a headless resume after a delegation change", { timeout: 120_000 }, async t => {
-  const { f, service, session, run, id, agent, project } = await delegatedRelay(t);
+  const { f, service, session, run, id, agent, project } = await delegatedRelay(t, "workspace-only");
   const key = randomBytes(32);
   const channel = new HeadlessPermissionChannel({
     key, services: f,
@@ -421,4 +429,8 @@ test("an applied relay honors owner interrupts and withholds a headless resume a
   assert.ok(f.pipeline.serves(project.id).served);
   assert.deepEqual(await channel.handle(resume), { result: "withheld", reason: "stale" });
   assert.deepEqual(await channel.handle({ ...request, op: "class", call }), { result: "not-served" });
+  f.delegation.revoke("workspace-one", { requestId: randomUUID() }, { deviceId: "owner-device" });
+  assert.equal(agent.relayAuthorityRequired(project.id), false);
+  assert.equal(agent.relayAuthority(project.id), undefined);
+  assert.equal(service.permissionAgentLive(session), false);
 });

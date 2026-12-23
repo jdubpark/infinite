@@ -108,7 +108,7 @@ const REVIEW_QUIET_WINDOW_MS = 5 * 60_000;
 export type { PendingOperation } from "./team-state-schemas.js";
 export type Stored = {
   run: TeamRun; fingerprint: string; receipts: Record<string, string>; prepared: boolean; root?: string; anchor?: string;
-  goalPlanCorrectionRevision?: number; relayProfileDigest?: string; relayIsolationDigest?: string; relayAuthorityDigest?: string;
+  goalPlanCorrectionRevision?: number; relayProfileDigest?: string; relayIsolationDigest?: string; relayAuthorityDigest?: string | null;
   deliveryReviewLineage?: DeliveryReviewLineage;
   deliveryReviewApproval?: DeliveryReviewApproval;
   retention?: RetentionState;

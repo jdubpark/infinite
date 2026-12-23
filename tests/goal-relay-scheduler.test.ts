@@ -1,7 +1,6 @@
 import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { HeadlessPermissionChannel } from "../packages/host/src/permission-headless.js";
-import { permissionAgentFixture } from "./helpers/permission-agent.js";
 import assert from "node:assert/strict";
 import { GoalService } from "../packages/host/src/goals.js";
 import { beginRelay, type RelayDecision, type RelayJournal } from "../packages/host/src/goal-relay-launch.js";
@@ -15,7 +14,7 @@ type GoalState = { relay: RelayJournal; launch?: { relay: RelayDecision } };
 
 for (const mode of ["auto", "shadow", "revoked", "without-profile", "legacy"] as const) {
   test(`the scheduler creates exactly one next cycle and preserves the ${mode} policy on recovery`, async t => {
-    const { f, openTeam, owner, current, input } = await relayFixture(t);
+    const { f, openTeam, owner, current, input, enroll, calibrationOwner, profile } = await relayFixture(t);
     const { goal } = owner;
     const project = f.config.projects[0]!;
     const policy = project.team!.optimizationRelay!;
@@ -49,11 +48,16 @@ for (const mode of ["auto", "shadow", "revoked", "without-profile", "legacy"] as
     assert.ok(!("relay" in after) && !("relay" in team.goal!));
     const storedTeam = await waitFor(async () => f.readRecord<Stored>("team", id), result => result.prepared || result.run.status === "blocked", 20000);
     assert.ok(storedTeam.prepared, storedTeam.run.reason);
+    assert.equal(storedTeam.relayAuthorityDigest, undefined);
     assert.equal(storedTeam.run.baseCommit, input.baseCommit);
     assert.deepEqual(storedTeam.deliveryReviewLineage, current.deliveryReviewLineage);
     if (mode === "legacy") {
       assert.ok(!read().relay && !saved?.launch?.relay);
       assert.deepEqual(goals.relayStatus(goal.id), { mode: "off" });
+      const calibration = () => teams.relayCalibration({ owner: calibrationOwner, evaluator: profile.evaluator });
+      assert.equal(calibration().reason, "observed");
+      enroll("Inspect files for the task.");
+      assert.deepEqual(calibration(), { reason: "authority" });
       return;
     }
     const pending = saved?.launch?.relay;
@@ -187,16 +191,13 @@ test("a squash uses the merge as the next base and keeps the approved head on th
   assert.deepEqual(receipt.receiptIds, [older, current].map(item => item.register!.pass!.receipts![0]!.handle));
 });
 
-for (const changed of [false, true]) test(`a clean handoff checks the ${changed ? "replaced" : "unchanged"} delegation after restart`, { timeout: 120_000 }, async t => {
-  const { f, openTeam, owner, records, streams } = await relayFixture(t);
+for (const scenario of ["unchanged", "replaced", "workspace", "late"] as const)
+test(`the scheduler checks the ${scenario} delegation across calibration and restart`, { timeout: 120_000 }, async t => {
+  const delegation = scenario === "workspace" || scenario === "late" ? scenario : "coordinator";
+  const { f, openTeam, owner, records, streams, agent, enroll, calibrationOwner, profile, first, second } = await relayFixture(t, { delegation });
   const { goal } = owner, project = f.config.projects[0]!, team = project.team!;
-  team.permissions = { mode: "coordinator", scope: "Inspect only the assigned engine.", maxDecisions: 3 };
-  const agent = permissionAgentFixture(project);
-  t.after(() => agent.close());
-  const enroll = (direction: string) => agent.delegation.delegate("workspace-one", { requestId: randomUUID(), direction }, { deviceId: "owner-device" });
   const open = () => {
     const teams = openTeam();
-    teams.usePermissionAgent(agent);
     Object.assign(f.manager, { headlessChannel: new HeadlessPermissionChannel({
       services: agent, key: f.key, runDir: f.config.runDir,
       sessions: { meta() { throw new Error("No active request"); }, list: async () => [] },
@@ -218,30 +219,41 @@ for (const changed of [false, true]) test(`a clean handoff checks the ${changed 
     assert.ok(stored.prepared, stored.run.reason);
     return stored;
   };
-  const ordinary = open();
-  assert.ok(ordinary.relayReadiness(project.id).reasons.includes("permission-isolation"));
-  enroll("Inspect files for the task.");
-  assert.deepEqual(ordinary.relayReadiness(project.id), { ready: true, reasons: [] });
-  const prior = await start(ordinary);
-  await ordinary.cancel(prior.run.id, { requestId: randomUUID(), revision: prior.run.revision });
-  await ordinary.close();
-  assert.ok(!prior.run.relayApplied, "prior cycles did not have this delegation");
-  assert.ok(prior.relayAuthorityDigest);
-  for (const saved of records) {
-    saved.run.permissions = prior.run.permissions;
-    saved.run.permissionDecisions = [];
-    saved.relayAuthorityDigest = prior.relayAuthorityDigest;
-    f.writeRecord("team", saved.run.id, saved);
+  const teams = open();
+  const calibration = () => teams.relayCalibration({ owner: calibrationOwner, evaluator: profile.evaluator });
+  assert.equal(first.relayProfileDigest, undefined);
+  assert.equal(second.relayProfileDigest, undefined);
+  if (scenario === "late") {
+    assert.ok(teams.relayReadiness(project.id).reasons.includes("permission-isolation"));
+    for (const saved of records) assert.equal(saved.relayAuthorityDigest, null);
+    enroll("Inspect files for the task.");
+    assert.deepEqual(teams.relayReadiness(project.id), { ready: true, reasons: [] });
+    assert.deepEqual(calibration(), { reason: "authority" });
+    const ordinary = await start(teams);
+    assert.ok(!ordinary.run.relayApplied, "prior cycles did not have this delegation");
+    assert.ok(ordinary.relayAuthorityDigest);
+    const standalone = await teams.create({ requestId: randomUUID(), projectId: project.id, title: goal.title, objective: goal.objective,
+      provider: goal.lineup.coordinator.provider, parallelism: goal.parallelism, useConfiguredLineup: true });
+    const saved = await waitFor(async () => f.readRecord<Stored>("team", standalone.id), row => row.prepared || row.run.status === "blocked", 20_000);
+    assert.ok(saved.prepared, saved.run.reason);
+    assert.equal(saved.relayAuthorityDigest, undefined);
+    return;
   }
-  const clean = open(), stored = await start(clean);
-  await clean.close();
+  if (scenario === "workspace") assert.equal(team.permissions, undefined);
+  assert.deepEqual(teams.relayReadiness(project.id), { ready: true, reasons: [] });
+  assert.equal(calibration().reason, "observed");
+  const authority = first.relayAuthorityDigest;
+  assert.ok(authority);
+  for (const saved of records) assert.equal(saved.relayAuthorityDigest, authority);
+  const stored = await start(teams);
+  await teams.close();
   assert.equal(stored.run.relayApplied, true);
   assert.deepEqual(stored.run.permissions, team.permissions);
-  assert.equal(stored.relayAuthorityDigest, prior.relayAuthorityDigest);
+  assert.equal(stored.relayAuthorityDigest, authority);
   assert.equal(stored.run.goal?.previousWork.length, 0);
   const read = async () => f.readRecord<Stored>("team", stored.run.id);
   const before = streams.length;
-  if (changed) enroll("Keep every change with the owner.");
+  if (scenario === "replaced") enroll("Keep every change with the owner.");
   const restored = open();
   assert.deepEqual(restored.relayReadiness(project.id), { ready: true, reasons: [] });
   restored.start();
@@ -249,7 +261,7 @@ for (const changed of [false, true]) test(`a clean handoff checks the ${changed 
   assert.equal(next.relayAuthorityDigest, stored.relayAuthorityDigest);
   assert.equal(agent.turns.length, 0);
   const contexts = streams.slice(before).filter(s => s.command.argv.at(-1) === ".git/infinite-team-context.json");
-  if (changed) {
+  if (scenario === "replaced") {
     assert.equal(next.run.status, "blocked");
     assert.equal(next.run.blockCode, "relay-isolation-required");
     assert.equal(contexts.length, 0);
@@ -260,7 +272,7 @@ for (const changed of [false, true]) test(`a clean handoff checks the ${changed 
     assert.equal(context.runId, stored.run.id);
     assert.deepEqual(context.authority.permissions, team.permissions);
     assert.equal(context.configuredProject.permissions, undefined);
-    assert.equal(text.includes(prior.relayAuthorityDigest), false);
+    assert.equal(text.includes(authority), false);
     assert.doesNotMatch(text, /Inspect files for the task|Private prior strategy|relayApplied|infinite-metric latency/);
   }
 });

@@ -13,7 +13,7 @@ import { CodexReviewer, startCodexReviewer } from "../packages/host/src/sprites/
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 
-function install(t: TestContext) {
+function install(t: TestContext, observe?: (child: ReturnType<typeof children.spawn>) => void) {
   const root = mkdtempSync(join(tmpdir(), "review-queue-"));
   const login = join(root, "login"), cli = join(root, "agent"), script = join(root, "wrapper");
   const wrapper = "/usr/local/libexec/infinite/codex-reviewer", binary = "/opt/infinite-codex-reviewer/bin/codex";
@@ -37,6 +37,7 @@ function install(t: TestContext) {
     assert.equal(command, "/usr/bin/sudo");
     assert.deepEqual(args, ["-n", "-H", "-u", "infinite-codex-reviewer", "--", wrapper]);
     const child = spawn(script, [], { cwd: "/", env: { PATH: "/usr/bin:/bin" } });
+    observe?.(child);
     workers.add(child);
     child.on("close", () => workers.delete(child));
     return child;
@@ -132,4 +133,39 @@ test("a queued worker refuses a login whose directory became readable during the
     active.close();
   }), /unavailable/);
   assert.equal(changed, true);
+});
+
+test("denied sudo signals preserve a busy probe and cancel the waiting worker without retrying the signal", {
+  skip: process.platform !== "linux", timeout: 20_000,
+}, async t => {
+  let deny = false;
+  const attempts: number[] = [], closed: Promise<void>[] = [];
+  const { config } = install(t, child => {
+    if (!deny) return;
+    const i = attempts.push(0) - 1;
+    closed.push(new Promise<void>(resolve => child.once("close", () => resolve())));
+    t.mock.method(child, "kill", () => {
+      attempts[i]++;
+      child.emit("error", Object.assign(new Error("kill EPERM"), { code: "EPERM" }));
+      return false;
+    });
+  });
+  const probe = new CodexReviewer(config);
+  t.after(() => probe.close());
+  await probe.start();
+  assert.ok(probe.ready());
+  const active = await startCodexReviewer(config, new AbortController().signal, () => {});
+  t.after(active.close);
+  deny = true;
+  const abort = new AbortController(), waiting = Promise.withResolvers<void>();
+  t.after(() => abort.abort());
+  const queued = startCodexReviewer(config, abort.signal, () => waiting.resolve());
+  const checking = probe.start();
+  await Promise.race([waiting.promise, queued.then(() => assert.fail("review already owns the login"))]);
+  abort.abort();
+  await assert.rejects(queued);
+  await checking;
+  await Promise.all(closed);
+  assert.deepEqual(attempts, [1, 1]);
+  assert.equal(probe.ready(), true);
 });

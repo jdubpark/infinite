@@ -11,6 +11,7 @@ import type {
 } from "./types.js";
 
 export const ANSWERED_RESTORE_READ = 5;
+export const seenRevision = (prompt: { revision?: string }) => (prompt.revision === undefined ? {} : { revision: prompt.revision });
 export const DESTRUCTIVE_CONFIRM_PHRASE = "allow";
 export const DECISION_DRIFT_NOTICE = "The selected decision changed. Review the latest state before answering.";
 
@@ -362,7 +363,7 @@ export function buildDecisionSubmitRequest(
       promptId: decision.prompt.id,
       answers: [String(optionIndex)],
       confirmedDestructive,
-      payload: { promptId: decision.prompt.id, option: optionIndex },
+      payload: { promptId: decision.prompt.id, ...seenRevision(decision.prompt), option: optionIndex },
     };
   }
   const text = formatDecisionAnswer(answers, decision.decision.answerMode);

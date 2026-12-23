@@ -457,19 +457,25 @@ test("an answer accepted just before its lease expires does not revive the lease
   }
 });
 
-test("a dialog drawn before its hooks opens one prompt; rejecting it clears the running tool", { timeout: 60000 }, async (t) => {
+test("a dialog drawn before its hooks opens one prompt; an answer to the copy read before the hooks is refused; rejecting it clears the running tool", { timeout: 60000 }, async (t) => {
   const gate = await stepGate();
   t.after(() => gate.close());
   const host = await startHost({ agents: { demo: { command: process.execPath, args: [hookAgentScript, "--gate", gate.url] } }, config: { attention } });
   try {
     const id = randomUUID();
     await host.fetchApi("/sessions", "owner", { requestId: id, provider: "demo", projectId: "rehearsal", title: "Screen first", prompt: "dialog-first" });
-    await waitFor(() => host.fetchApi(`/sessions/${id}`), (r) => r.body.attention?.state === "needs-you" && r.body.attention.prompt?.source === "screen" && Boolean(r.body.attention.prompt?.hash), 20000);
+    const seen = (await waitFor(() => host.fetchApi(`/sessions/${id}`), (r) => r.body.attention?.state === "needs-you" && r.body.attention.prompt?.source === "screen" && Boolean(r.body.attention.prompt?.hash), 20000)).body.attention.prompt;
+    assert.match(seen.revision, /^[a-f0-9]{64}$/);
     gate.release("dialog-first-screen");
     const open = await waitFor(() => host.fetchApi(`/sessions/${id}`), (r) => r.body.attention?.state === "needs-you" && r.body.attention.prompt?.hash && r.body.attention.prompt?.tool && r.body.attention.lastTool, 20000);
     const prompt = open.body.attention.prompt;
     assert.equal(prompt.title, "Do you want to proceed?");
     assert.equal(open.body.attention.lastTool.summary, "rm -rf build");
+    assert.deepEqual([prompt.id, prompt.hash, prompt.source], [seen.id, seen.hash, "hook"]);
+    assert.match(prompt.revision, /^[a-f0-9]{64}$/);
+    assert.notEqual(prompt.revision, seen.revision);
+    const queue = await waitFor(() => host.fetchApi("/decision-queue"), (r) => r.body.decisions.some((d: QueueDecision) => d.kind === "session" && d.key === `session:${id}:${prompt.id}` && d.prompt.source === "hook"), 20000);
+    assert.equal(queue.body.decisions.find((d: QueueDecision) => d.key === `session:${id}:${prompt.id}`).prompt.revision, prompt.revision);
     const before = await signalsOf(host, id);
     const opens = before.filter((e) => e.data.kind === "prompt-open");
     assert.equal(opens.length, 1, JSON.stringify(before.map((e) => e.data)));
@@ -480,7 +486,15 @@ test("a dialog drawn before its hooks opens one prompt; rejecting it clears the 
       assert.ok(at && at.seq > opens[0].seq, `${kind} arrives after the screen's prompt-open`);
     }
 
-    const answer = await host.fetchApi(`/sessions/${id}/answer`, "controller", { requestId: randomUUID(), promptId: prompt.id, text: "Keep the build directory" });
+    const late = await host.fetchApi(`/sessions/${id}/answer`, "controller", { requestId: randomUUID(), promptId: prompt.id, revision: seen.revision, option: 0 });
+    assert.equal(late.status, 409);
+    assert.equal(late.body.error, "prompt-changed");
+    assert.equal(late.body.attention.prompt.revision, prompt.revision);
+    assert.deepEqual((await host.fetchApi(`/sessions/${id}/events?types=input-intent`)).body.events, []);
+    const malformed = await host.fetchApi(`/sessions/${id}/answer`, "controller", { requestId: randomUUID(), promptId: prompt.id, revision: "latest", option: 0 });
+    assert.equal(malformed.status, 400);
+
+    const answer = await host.fetchApi(`/sessions/${id}/answer`, "controller", { requestId: randomUUID(), promptId: prompt.id, revision: prompt.revision, text: "Keep the build directory" });
     assert.equal(answer.body.result, "closed");
     const after = (await host.fetchApi(`/sessions/${id}`)).body.attention;
     assert.equal(after.prompt, undefined);

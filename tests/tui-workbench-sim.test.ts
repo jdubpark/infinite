@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import { isTargetLocked } from "../packages/tui/src/state/actions.js";
 import {
+  buildDecisionSubmitRequest,
   activeQueueDecision, decisionTargetKey, isAcceptOptionRole, isDestructiveSessionDecision,
   isTerminalOnlyDecision, selectableOptions, selectionShape,
 } from "../packages/tui/src/state/decision-queue.js";
@@ -905,4 +906,14 @@ test("LiveSyncEngine blocks cross-source false recovery and schedules bounded SS
 
   engine.stop();
   assert.equal(scheduled.size, 0);
+});
+
+test("a session answer carries the revision of the request it was chosen from, and none when the host sent none", () => {
+  const prompt = { id: 77, kind: "permission" as const, title: "Run the report", options: [{ index: 0, label: "Yes", role: "accept" as const }, { index: 1, label: "No", role: "reject" as const }], acceptsText: false, source: "hook" as const };
+  const decision = (revision?: string): QueueDecision => ({
+    kind: "session", key: "session:s-1:77", since: "2026-12-16T00:00:00.000Z", origin: { id: "s-1", title: "Report" },
+    answerPath: "/api/sessions/s-1/answer", prompt: { ...prompt, ...(revision ? { revision } : {}) },
+  });
+  assert.deepEqual(buildDecisionSubmitRequest(decision("a".repeat(64)), ["1"], false).payload, { promptId: 77, revision: "a".repeat(64), option: 1 });
+  assert.deepEqual(buildDecisionSubmitRequest(decision(), ["1"], false).payload, { promptId: 77, option: 1 });
 });

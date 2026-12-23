@@ -97,7 +97,7 @@ test("owner CLI saves search and relay modes, preserves owner settings, and repo
     assert.ok(status.relayReadiness.blockedBy.includes("reviewer-isolation"));
     assert.ok(status.relayReadiness.blockedBy.includes("intent-check-isolation"));
     assert.deepEqual(status.relayReadiness.roleBlockers, {
-      reviewer: ["provider-unsupported", "sprite-unavailable"], "intent-checker": ["provider-unsupported", "sprite-unavailable"],
+      reviewer: ["connectors-missing", "sprite-unavailable"], "intent-checker": ["connectors-missing", "sprite-unavailable"],
     });
     for (const role of ["controller", "viewer"] as const) {
       const paired = await host.fetchApi("/search/projects/sample", role);
@@ -121,8 +121,8 @@ test("owner CLI saves search and relay modes, preserves owner settings, and repo
     assert.match(summary, /host will keep the ordinary handoff/);
     assert.match(summary, /owner has not approved the held-out results/);
     assert.match(summary, /metric must match exactly one configured check/);
-    assert.match(summary, /approved reviewer needs an isolated Sprite\.\n    A required provider is unsupported in Sprites\./);
-    assert.match(summary, /plan needs an independent intent checker in a Sprite\.\n    A required provider is unsupported in Sprites\./);
+    assert.match(summary, /approved reviewer needs an isolated Sprite\.\n    A required Sprite provider connector is missing\./);
+    assert.match(summary, /plan needs an independent intent checker in a Sprite\.\n    A required Sprite provider connector is missing\./);
 
     await invoke("search", "pause", "sample");
     assert.equal(JSON.parse((await invoke("search", "status", "sample", "--json")).stdout).paused, true);

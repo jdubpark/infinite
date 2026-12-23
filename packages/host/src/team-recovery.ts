@@ -431,7 +431,7 @@ export class TeamRecovery {
   }
   queueAutomaticDeliveryRecovery(stored: Stored, member: TeamMember, reason: string) {
     const { run } = stored, attempt = stored.deliveryAttempt, policyHash = run.delivery ? digest(run.delivery) : undefined;
-    if (!attempt || !policyHash || member.role !== "delivery" || member.status !== "stopped" || member.report?.kind !== "blocked" || attempt.memberId !== member.memberId ||
+    if (run.relayApplied || !attempt || !policyHash || member.role !== "delivery" || member.status !== "stopped" || member.report?.kind !== "blocked" || attempt.memberId !== member.memberId ||
         attempt.revision !== run.revision || attempt.headCommit !== run.headCommit || member.baseCommit !== run.headCommit ||
         run.deliveryReceipt || run.pullRequest || run.stopReason || run.permissionsRevokedAt || !run.delivery ||
         !run.lineup?.coordinator || run.lineup.coordinator.tier !== "strong" || !run.headCommit ||

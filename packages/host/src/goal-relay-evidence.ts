@@ -23,7 +23,7 @@ import type { TeamCheckReceipt, TeamCommand, TeamDelivery, TeamRun, TeamTask } f
 import type { Stored } from "./teams.js";
 
 export type RelayCapabilities = {
-  isolatedCheckout: boolean; isolatedProvider: boolean; completeHistory: boolean; independentReview: boolean;
+  isolatedCheckout: boolean; isolatedProvider: boolean; isolatedDelivery?: boolean; completeHistory: boolean; independentReview: boolean;
   authorityIntact: boolean; separableContext: boolean; pendingPermission: boolean; repair: boolean; experiment: boolean;
 };
 export type RelayEvidenceInput = {
@@ -320,7 +320,7 @@ function evaluate(input: RelayEvidenceInput, profile: RelayProfile, refs: Omit<R
     approved: true, command: profile.command, name: profile.name, unit: profile.unit, pinPaths: pinned.map(pin => pin.path), versions,
     calibration: { id: calibrationId, tolerance: profile.calibration.tolerance, deterministic: profile.calibration.deterministic,
       repeatedUnchangedBaseline: true, frozenBeforeWork: true },
-  }, { ...caps, isolatedProvider: caps.isolatedProvider && !input.delivery, ...comparable,
+  }, { ...caps, isolatedProvider: caps.isolatedProvider && (!input.delivery || caps.isolatedDelivery === true), ...comparable,
     requestId, cycle, parentRunId, baseCommit, goalRevision: goal.revision,
     allowedPaths: goal.allowedPaths, schedule: "allowed", risk: "normal" },
   { ...before.cycle, ...comparable }, { ...after.cycle, ...comparable }, input.used, { olderStart, currentStart });

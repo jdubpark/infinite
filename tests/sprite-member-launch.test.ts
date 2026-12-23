@@ -3,12 +3,14 @@ import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { relayPermissionPlan } from "../packages/host/src/goal-relay-authority.js";
+import { intentCheckerPrompt } from "../packages/host/src/intent-prompt.js";
 import { Manager } from "../packages/host/src/manager.js";
 import { HeadlessPermissionChannel, headlessRequest } from "../packages/host/src/permission-headless.js";
 import { spritesConfigSchema } from "../packages/host/src/sprites/config.js";
 import { SpriteLaunches } from "../packages/host/src/sprites/launch-operation.js";
 import { runnerDirectory } from "../packages/host/src/sprites/launch-guest.js";
-import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
+import { SPRITE_WORK, spriteLaunchSpecSchema } from "../packages/host/src/sprites/launch-spec.js";
 import { SpriteLaunchStore } from "../packages/host/src/sprites/launch-store.js";
 import { SpritesService } from "../packages/host/src/sprites/service.js";
 import { MemberImages, MemberPlans } from "../packages/host/src/sprites/member-source.js";
@@ -17,7 +19,7 @@ import { headlessResumeProfile } from "../packages/host/src/launch.js";
 import { DEFAULT_HOOKS } from "../packages/host/src/config.js";
 import { SPRITE_MEMBER_ROLES, SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
 import { entryCommand, reportCommand } from "../packages/host/src/team-prompt-sections.js";
-import { teamPrompt } from "../packages/host/src/team-prompts.js";
+import { teamContext, teamPrompt } from "../packages/host/src/team-prompts.js";
 import type { TeamLineup, TeamMember, TeamRun, TeamTask } from "../packages/host/src/team-types.js";
 import type { Stored, TeamServiceOptions } from "../packages/host/src/teams.js";
 import type { Provider, Session } from "../packages/host/src/types.js";
@@ -45,7 +47,12 @@ test("Sprite placement requires opt-in, a matching role, project, provider and r
   assert.ok(plan);
   assert.equal(plan.setup, undefined, "the read-only intent checker inherits no member setup");
   assert.deepEqual(JSON.parse(memberSpec(plan, account, connectors).spec.env.INFINITE_TEAM_ASSIGNMENT!), checker);
-  assert.ok(!spritesConfigSchema.safeParse({ ...raw, members: { ...raw.members, roles: ["delivery"] } }).success);
+  const delivery = spritesConfigSchema.parse({ ...raw, members: { ...raw.members, roles: ["delivery"] } });
+  const relay = { ...run, relayApplied: true } as const;
+  assert.ok(spritePlacement(delivery, false, relay, { role: "delivery" }));
+  assert.ok(!spritePlacement(delivery, false, run, { role: "delivery" }, true));
+  assert.ok(!spritePlacement(settings, false, relay, { role: "delivery" }, true));
+  assert.ok(!spritePlacement(delivery, true, relay, { role: "delivery", provider: "antigravity" }));
   for (const role of SPRITE_MEMBER_ROLES) assert.ok(spritePlacement(settings, false, run, { role }));
   assert.ok(!spritePlacement(undefined, true, run, team));
   assert.ok(!spritePlacement({ connectors }, true, run, team));
@@ -61,6 +68,52 @@ test("Sprite placement requires opt-in, a matching role, project, provider and r
   assert.ok(!spritePlacement(settings, false, run, agy));
   for (const key of ["agyUserInfo", "agyCloudCode"] as const)
     assert.ok(!spritePlacement({ ...settings, connectors: { ...connectors, [key]: undefined } }, true, run, agy));
+});
+
+test("A Codex relay only starts the read-only viewer for an approved reviewer or checker", async t => {
+  const { stored } = await launcherFixture(t);
+  const permissions = { mode: "coordinator", scope: "Inspect the assignment only.", maxDecisions: 2 } as const;
+  const settings = spritesConfigSchema.parse({
+    tokenPath: "/fixture/token", members: { projects: [projectId], roles: ["reviewer", "intent-checker", "implementer"] },
+    pricing: { cpuPerHour: 1, ramPerGibHour: 1, hotStoragePerGibHour: 1, coldStoragePerGibHour: 1 },
+    codexReviewer: { binarySha256: "a".repeat(64), accountSha256: "b".repeat(64) },
+  });
+  const relay = { ...stored.run, ...run, permissions, relayApplied: true, baseCommit: "1".repeat(40) } as const;
+  const modelProfile = { id: "strong", label: "Reviewer", provider: "codex", tier: "strong", model: "gpt-6.3-astra", effort: "xhigh" } as const;
+  const host = { ...config, sprites: settings, agents: { ...config.agents, codex: { command: "/usr/bin/sudo",
+    args: ["-n", "-H", "-u", "agent", "--", "/usr/local/libexec/infinite/codex"] } } };
+  const member = { modelProfile, cwd, scratchDirectory, provider: "codex", baseCommit: "2".repeat(40) } as const;
+  assert.ok(!spritePlacement(settings, false, relay, { role: "implementer", provider: "codex" }));
+  for (const role of ["reviewer", "intent-checker"] as const) {
+    const assignment = { ...team, role };
+    const prompt = role === "intent-checker" ? intentCheckerPrompt("codex", modelProfile)
+      : teamPrompt(relay, role, undefined, undefined, "codex", modelProfile);
+    const evidence = role === "intent-checker" ? { kind: "intent-check" } : teamContext(relay, undefined, undefined, role);
+    const selected = { ...member, role };
+    assert.ok(!spritePlacement(settings, true, run, selected, true));
+    assert.ok(!spritePlacement({ ...settings, codexReviewer: undefined }, true, relay, selected));
+    assert.ok(!spritePlacement({ ...settings, members: undefined }, true, relay, selected, true));
+    assert.ok(spritePlacement(settings, false, relay, selected));
+    const launch = (candidate: TeamMember["modelProfile"], source: typeof relay | typeof run = relay) =>
+      spritePlan(host, source, { ...member, prompt, modelProfile: candidate }, assignment, { ...context, text: "" }, evidence,
+        { admit() { throw new Error("Unexpected permission request"); } });
+    for (const change of [{ effort: "low" }, { model: "gpt-6" }, { tier: "light" }, { dataUse: "contributor" }] as const)
+      assert.throws(() => launch({ ...modelProfile, ...change }));
+    assert.throws(() => launch(modelProfile, run));
+    const plan = launch(modelProfile);
+    assert.ok(plan);
+    assert.ok(relayPermissionPlan({ run: relay, relayAuthorityDigest: "a".repeat(64) }, role, plan));
+    assert.match(plan.prompt, /Call inspect/);
+    assert.match(plan.prompt, /Call report once/);
+    assert.match(plan.prompt, /gpt-6\.3-astra/);
+    assert.doesNotMatch(plan.prompt, /infinite_team|Codex sandbox guidance|through exec|shell call/);
+    const prepared = memberSpec(plan, account, {});
+    assert.deepEqual(prepared.spec.gateways, []);
+    assert.ok(prepared.spec.argv[1].endsWith("/codex-viewer.js"));
+    assert.ok(!spriteLaunchSpecSchema.safeParse({ ...prepared.spec, argv: ["codex", "exec"] }).success);
+    assert.ok(!spriteLaunchSpecSchema.safeParse({ ...prepared.spec, gateways: [{ env: "ANTHROPIC_BASE_URL", connector: connectors.claude }] }).success);
+    assert.doesNotMatch(JSON.stringify(prepared), /Call inspect|gpt-6|CODEX_HOME|accountSha256|binarySha256|infinite-agent/);
+  }
 });
 
 function addDirValues(argv: string[]) {

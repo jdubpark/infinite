@@ -417,6 +417,8 @@ Use a separate calibration goal with the same owner metric, bound, evaluator and
 
 The owner can save `team.optimizationRelay.profile` through the existing single-tenant enrollment API. Read `GET /api/projects/:id/team` and use its current `revision`, a fresh `requestId` and the complete updated `team` in `PUT /api/projects/:id/team`. Preserve the project's other settings. Recheck the enrollment if the revision changes. The CLI's `--optimization-relay` option selects the mode and preserves an existing profile.
 
+For projects that use automatic merge or Codex review, check the [clean relay roles](sprite-members.md#clean-relay-roles) and the project's `relayReadiness.roleBlockers`. These settings do not change a project's delivery policy or approve an optimization profile.
+
 Only new goals pin the updated policy. The host checks the original receipts again. Changes to the evaluator, inputs, bound or runner environment require fresh evidence.
 
 Before upgrading a host that already runs clean cycles, let those cycles finish. Older runs lack the saved isolation settings that the new launcher verifies on restart. The host blocks a clean run if it cannot verify those settings.

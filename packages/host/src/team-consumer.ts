@@ -51,6 +51,7 @@ export const agentQuestionReason = (role: TeamMember["role"], report: Extract<Te
 
 export type ConsumerHost = RelayPermissionHost & Pick<TeamKernel, "records" | "config" | "closed" | "save" | "event" | "enqueue" | "operation" | "assertRunPath" | "assertBudget" | "block"> & {
   readonly options: TeamServiceOptions | undefined;
+  readonly relayDelivery?: Pick<import("./relay-delivery.js").RelayDelivery, "confirm">;
   readonly diag: Pick<TeamDiagnostics, "warnUnexpected" | "warnEnrichSkip">;
   readonly router: Pick<RoutingRecorder, "routeEscalation"> | undefined;
   readonly replays: Pick<TeamReplay, "consume">;
@@ -398,6 +399,8 @@ export class TeamConsumer {
         }
       }, member); return;
     }
+    if (run.relayApplied && (report.kind === "delivery-reconciliation" || report.kind === "delivery-repair"))
+      throw new TeamError(409, "delivery-reconciliation-required", "Keep the isolated delivery attempt for owner inspection.");
     if (report.kind === "delivery-reconciliation") {
       const { run } = stored;
       const attempt = stored.deliveryAttempt;
@@ -566,6 +569,10 @@ export class TeamConsumer {
       this.host.operation(stored, "result", async signal => {
         await assertMemberReadOnly(member.cwd, member.baseCommit, this.host.prefixFor(run), signal);
         await assertMemberReadOnly(run.workspace, member.baseCommit, this.host.prefixFor(run), signal, "integration");
+        if (run.relayApplied) {
+          if (!this.host.relayDelivery) throw new TeamError(409, "relay-publication-refused", "The isolated publisher is unavailable.");
+          await this.host.relayDelivery.confirm(stored, member, report, signal);
+        }
         if (report.kind === "delivery") {
           await this.host.enqueue(stored.run.id, () => {
             if (this.host.closed) return;
@@ -574,7 +581,17 @@ export class TeamConsumer {
               method: "merge", headCommit: report.headCommit, mergeCommit: report.mergeCommit }));
             this.host.save(stored);
           });
-          await captureDeliveryBaseline(run.workspace, member.cwd, member.baseCommit, report.mergeCommit, this.host.prefixFor(run), signal);
+          let sourcePath = member.cwd;
+          if (run.relayApplied) {
+            const source = this.host.options?.source;
+            if (!source) throw new TeamError(409, "delivery-baseline-source-mismatch", "The project mirror is unavailable.");
+            const refreshed = await this.host.startInProject(run.projectId, () => source.refresh(run.projectId, { maxAgeMs: 0, signal }));
+            if (refreshed.mode !== "github" || refreshed.repository !== run.delivery!.repository || refreshed.baseBranch !== run.delivery!.baseBranch ||
+                refreshed.pending?.reason === "fetch-failed" || !refreshed.mirrorHead)
+              throw new TeamError(409, "delivery-baseline-source-mismatch", "The host could not verify the project mirror after the merge.");
+            sourcePath = source.mirrorPath(run.projectId);
+          }
+          await captureDeliveryBaseline(run.workspace, sourcePath, member.baseCommit, report.mergeCommit, this.host.prefixFor(run), signal);
         }
       }, () => {
         if (report.kind === "delivery-repair") {

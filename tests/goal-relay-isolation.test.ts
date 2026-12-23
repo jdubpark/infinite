@@ -376,10 +376,10 @@ test("owner readiness distinguishes incompatible roles and preserves the default
   assert.deepEqual(relayReadiness(input), { ready: true, reasons: [] });
   const astra = { ...prior, id: "review", model: "gpt-6.3-astra", effort: "xhigh" } as const;
   config.teams.lineup = { ...lineup, reviewer: astra, implementers: [author, { ...prior, tier: "light" }] };
-  assert.deepEqual(relayReadiness(input).roleBlockers, { reviewer: ["provider-unsupported"], "intent-checker": ["provider-unsupported"] });
+  assert.deepEqual(relayReadiness(input).roleBlockers, { reviewer: ["connectors-missing"], "intent-checker": ["connectors-missing"] });
   const fallback = { ...astra, id: "review-backup" };
   config.teams.lineup = { ...lineup, reviewer: { ...reviewer, limitFallback: fallback.id }, fallbacks: [fallback], evaluators: [fallback] };
-  assert.deepEqual(relayReadiness(input).roleBlockers, { reviewer: ["provider-unsupported"], "intent-checker": ["provider-unsupported"] });
+  assert.deepEqual(relayReadiness(input).roleBlockers, { reviewer: ["connectors-missing"], "intent-checker": ["connectors-missing"] });
   config.teams.lineup = { ...lineup, evaluators: [author] };
   project.team.objective = { intentCheck: "on" };
   assert.deepEqual(relayReadiness(input).roleBlockers, { "intent-checker": ["no-independent-checker"] });
@@ -397,8 +397,9 @@ test("owner readiness distinguishes incompatible roles and preserves the default
   const blocked = relayReadiness(input);
   assert.equal(blocked.ready, false);
   assert.deepEqual(blocked.reasons.sort(), ["delivery-isolation", "intent-check-isolation", "permission-isolation", "reviewer-isolation"]);
-  assert.deepEqual(blocked.roleBlockers, { reviewer: ["provider-unsupported", "role-disabled"],
-    "intent-checker": ["provider-unsupported", "role-disabled"] });
+  assert.deepEqual(blocked.roleBlockers, { delivery: ["role-disabled", "source-mismatch", "publisher-unavailable"],
+    reviewer: ["connectors-missing", "role-disabled"],
+    "intent-checker": ["connectors-missing", "role-disabled"] });
   const before = structuredClone(config);
   const { reasons } = relayReadiness({ ...input, projectContexts: { snapshot: () => { throw new Error("missing binding"); } } });
   assert.ok(reasons.includes("project-context"));

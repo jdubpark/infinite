@@ -45,6 +45,7 @@ import type { TeamIntent } from "./team-intent.js";
 import { objectivePromptOf } from "./team-register.js";
 import type { TeamReplay } from "./team-replay.js";
 import { capacityCeiling } from "./team-planning.js";
+import { deliveryAttempt } from "./relay-delivery.js";
 import { automaticMergeReviewReason } from "./delivery-review.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
 import { READ_POOL_LIMITS, type TeamReadPool } from "./team-read-pool.js";
@@ -843,11 +844,8 @@ export class TeamLauncher {
     if (member.role === "delivery") {
       this.host.assertDelivery(stored);
       if (!this.host.hasLaunch(member) && this.holdAutomaticMerge(stored, member)) return;
-      const attempt = stored.deliveryAttempt;
-      if (attempt && (attempt.memberId !== member.memberId || attempt.revision !== member.revision || attempt.headCommit !== member.baseCommit))
-        throw new TeamError(409, "delivery-reconciliation-required", "A different delivery attempt is unresolved; inspect the remote pull request before continuing.");
       await assertMemberReadOnly(stored.run.workspace, member.baseCommit, this.host.prefixFor(run), undefined, "integration");
-      stored.deliveryAttempt = { memberId: member.memberId, revision: member.revision, headCommit: member.baseCommit };
+      stored.deliveryAttempt = deliveryAttempt(run, member, stored.deliveryAttempt);
       if (stored.run.deliveryRecovery && ["planning", "replanning"].includes(stored.run.deliveryRecovery.status)) {
         stored.run.deliveryRecovery.revision = member.revision;
         stored.run.deliveryRecovery.headCommit = member.baseCommit;

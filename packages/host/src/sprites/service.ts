@@ -2,6 +2,7 @@ import { fileURLToPath } from "node:url";
 import { SpriteAlertFeed } from "./alerts.js";
 import { HttpSpritesApi } from "./api.js";
 import { SpriteBudget, sealedSpendFloor } from "./budget.js";
+import { CodexReviewer } from "./codex-runtime.js";
 import type { SpritesConfig } from "./config.js";
 import { SpriteChecks } from "./check-run.js";
 import { GoldenSprites } from "./golden.js";
@@ -19,6 +20,7 @@ import { SPRITE_WORK } from "./launch-spec.js";
 import { SPRITE_SCRATCH } from "./member-types.js";
 import type { SpritesApi } from "./types.js";
 import type { SpriteBootstrap } from "./member-pty.js";
+import type { SpriteMemberWork } from "./member-work.js";
 import type { SpriteSessionPlacement } from "../types.js";
 
 export type SpriteHost = Pick<SpritesService, "api" | "ledger" | "gate" | "ownerLabel" | "launches" | "smoke">;
@@ -28,6 +30,8 @@ export class SpritesService {
   readonly ledger: SpriteLedger;
   readonly gate: SpriteBudget;
   readonly agy?: AgyTokenRefresher;
+  readonly codex?: CodexReviewer;
+  relayPublisher?: { ready(): boolean };
   readonly feed: SpriteAlertFeed;
   readonly ownerLabel: string;
   readonly smoke?: true;
@@ -42,6 +46,7 @@ export class SpritesService {
   private readonly sweep: SpriteSweep;
   reconcileMember?: (name: string, missing: boolean) => Promise<void>;
   stopForLockdown?: (name: string) => Promise<void>;
+  stopReview?: SpriteMemberWork["stopReview"];
   private closed = false;
 
   constructor(readonly config: SpritesConfig, stateDir: string, key: Buffer, options?: LaunchOptions) {
@@ -57,6 +62,8 @@ export class SpritesService {
     this.operations = new SpriteLaunches(this, new SpriteLaunchStore(stateDir, key), this.launchOptions);
     this.sweep = new SpriteSweep(config, this.ledger, this.api, this.ownerLabel, Date.now, name => this.operations.held(name) || this.images.held(name),
       async (name, missing) => this.reconcileMember?.(name, missing));
+    if (config.codexReviewer && config.members?.projects.length && config.members.roles.some(role => role === "reviewer" || role === "intent-checker"))
+      this.codex = new CodexReviewer(config.codexReviewer);
     const { agyCloudCode, agyUserInfo } = config.connectors;
     if (config.agyTokenCommand && agyCloudCode && agyUserInfo) {
       this.agy = new AgyTokenRefresher({ command: config.agyTokenCommand, api: this.api, connectorIds: [agyCloudCode, agyUserInfo] });
@@ -84,7 +91,8 @@ export class SpritesService {
     const operation = this.operations.store.get(record.owner);
     if (operation?.phase !== "started" || operation.name !== name) throw new Error("The Sprite runner has not started");
     const { apiUrl, apiVersion } = this.config;
-    return { name, dir, apiUrl, apiVersion, token: await this.api.workerToken(name), epoch: 1 };
+    const codexReviewer = (team.role === "reviewer" || team.role === "intent-checker") && this.codex?.ready() ? this.config.codexReviewer : undefined;
+    return { name, dir, apiUrl, apiVersion, ...(codexReviewer ? { codexReviewer } : {}), token: await this.api.workerToken(name), epoch: 1 };
   }
 
   start() {
@@ -97,6 +105,7 @@ export class SpritesService {
     this.checks.recover();
     this.sweep.start();
     this.agy?.start();
+    void this.codex?.start();
   }
 
   async close(): Promise<void> {
@@ -105,6 +114,7 @@ export class SpritesService {
     this.operations.close();
     this.gate.close();
     this.sweep.close();
+    this.codex?.close();
     await this.agy?.close();
   }
 

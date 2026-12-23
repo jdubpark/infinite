@@ -52,7 +52,6 @@ export interface CycleWake { signalIds: string[]; dropped: number; owner?: true 
 export const goalActionSchema = z.object({ requestId: z.uuid(), revision: z.number().int().min(1) }).strict();
 export const goalExtendSchema = goalActionSchema.extend({ minutes: z.number().int().min(5).max(1440) }).strict();
 export const goalSteerSchema = goalActionSchema.extend({ text: z.string().trim().min(1).max(SHARED_INPUT_LIMITS.steeringChars) }).strict();
-export const goalParallelismSchema = goalActionSchema.extend({ parallelism: z.number().int().min(1).max(4) }).strict();
 interface GoalOutcomeInputBase {
   requestId: string;
   revision: number;

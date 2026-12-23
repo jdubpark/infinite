@@ -27,7 +27,7 @@ The native macOS client bridges a C FFI terminal SDK (`CmuxConnection`), bundled
 
 ### 3. cmux desktop view-model invariants
 - `setDisplayVisible` resumes polling whenever `hasConnected` is true (even if a failed catalog read cleared `connected`) so the next poll can recover.
-- `rendererRestored` gates `snapshotReady` on `snapshotReceived && !streamEnded` because a newly created WebView acknowledges its initial empty replay before the server snapshot arrives.
+- `rendererRestored` sets `snapshotReady` only when `snapshotReceived` is already true, because a newly created WebView acknowledges its initial empty replay before the server snapshot arrives.
 - `retryCreation` settles only the matching `pendingCreation.id` receipt for the originating `profileID`, even if the user switched profiles mid-flight.
 
 ### 4. Local drafts and `PendingSend`

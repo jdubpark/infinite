@@ -39,8 +39,6 @@ import type { ProjectGroupList } from "./project-group-types.js";
 import { MIN_COUNTED_ROWS, type LevelCount } from "./outcome-cells.js";
 import type { CellsResult } from "./outcome-reads.js";
 import type { OutcomeRollup } from "./outcome-rollup.js";
-import { LEGACY_BATCH_MAX, parseLegacyFile, type LegacyLineOutcome } from "./outcome-legacy.js";
-import type { LegacyImportResult } from "./outcome-import.js";
 import { handleUsageInterruptedCommand, handleUsageRepairsCommand } from "./repair-metrics-cli.js";
 import { formatFuseLines } from "./fuse/format.js";
 import { handleTuiClientCommand } from "./tui-bridge.js";
@@ -495,7 +493,7 @@ async function attach(api: ReturnType<typeof createClientApi>, config: ClientCon
 const CLIENT_COMMANDS = new Set(["pair", "resume", "monitor", "recover", "projects", "start", "mission", "board", "tui", "decisions", "swarm", "open", "understand", "list", "usage", "cost", "evidence", "fuse", "resources", "close", "sync", "pull", "team", "repo", "routine", "autonomy", "routing", "signal", "halt", "egress", "permissions", "goal", "eval", "duels", "search"]);
 export interface ParsedClientArgs { command: string; args: string[]; options: Record<string, string | boolean>; includes: string[] }
 const CLIENT_STRING_OPTIONS = new Set(["--client-config", "--project", "--workspace", "--title", "--token-file", "--machine", "--access-id", "--access-secret-file", "--output", "--prd", "--provider", "--setup-json", "--check-json", "--linear-team", "--linear-project", "--handoff", "--request-id", "--pending", "--head", "--processes-stopped", "--identity", "--revision", "--file", "--relationship", "--delivery", "--source", "--repository", "--base-branch", "--merge-method", "--teamwork", "--permissions", "--permission-scope", "--permission-limit", "--role", "--autonomy", "--profile", "--run", "--by", "--sources", "--days", "--judge", "--pairs", "--judge-minutes", "--member", "--issue", "--commit", "--at", "--reason", "--withdraw", "--goal", "--mission", "--kind", "--task", "--since", "--direction", "--note", "--set", "--limit", "--before", "--after", "--version", "--evaluator", "--routing", "--routing-value", "--routing-contributor", "--routing-points", ...PILOT_OPTIONS]);
-const CLIENT_BOOLEAN_OPTIONS = new Set(["--pilot", "--detach", "--host", "--json", "--local-ui", "--takeover", "--laptop", "--cloud", "--stop", "--status", "--apply", "--force", "--watch", "--yes", "--logs", "--board", "--dry-run", "--all", "--clear-direction", "--wrong", "--rejected", "--raised", "--keep-paused", "--no-mouse"]);
+const CLIENT_BOOLEAN_OPTIONS = new Set(["--pilot", "--detach", "--host", "--json", "--local-ui", "--takeover", "--laptop", "--cloud", "--stop", "--status", "--apply", "--force", "--watch", "--yes", "--logs", "--board", "--all", "--clear-direction", "--wrong", "--rejected", "--raised", "--keep-paused", "--no-mouse"]);
 export function clientCommandCandidate(args: readonly string[]): string | undefined {
   for (let index = 0; index < args.length; index++) {
     const token = args[index];
@@ -740,19 +738,6 @@ export function outcomeRollupLines(rollup: OutcomeRollup): string[] {
   return lines;
 }
 
-function legacyRefusedLines(lines: readonly { line: number; outcome: LegacyLineOutcome }[]): string[] {
-  return lines.filter(line => line.outcome === "changed" || line.outcome === "conflict").map(line => `Line ${line.line}: ${line.outcome}`);
-}
-
-export function legacyImportLines(result: { dryRun: boolean; lines: { line: number; outcome: LegacyLineOutcome }[]; removed: number; batches: number }): string[] {
-  const count = (name: LegacyLineOutcome) => result.lines.filter(line => line.outcome === name).length;
-  const refused = legacyRefusedLines(result.lines);
-  const summary = `Imported ${count("imported")}, repeated ${count("repeated")}, superseded ${count("superseded")}, expired ${count("expired")}, refused ${refused.length}, removed ${result.removed}.`;
-  const dry = result.dryRun ? "Dry run, nothing was written: " : "";
-  const perBatch = result.dryRun && result.batches > 1 ? ` A dry run checks each batch of ${LEGACY_BATCH_MAX} lines on its own.` : "";
-  return [...refused, `${dry}${summary}${perBatch}`];
-}
-
 export function usageBars(values: number[]): string {
   const levels = "▁▂▃▄▅▆▇█", max = Math.max(0, ...values);
   return values.map(value => levels[max > 0 ? Math.max(0, Math.min(7, Math.floor(value / max * 7))) : 0]).join("");
@@ -854,48 +839,6 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
         else for (const line of outcomeRollupLines(rollup)) console.log(line);
         return true;
       }
-      if (positional.length === 2 && positional[1] === "import-legacy") {
-        const file = options["--file"];
-        if (typeof file !== "string" || !file) throw new Error("Usage: infinite usage outcomes import-legacy --file FILE [--dry-run] [--json]");
-        let text: string;
-        try { text = readFileSync(file, "utf8"); } catch { throw new Error("The file could not be read."); }
-        const parsed = parseLegacyFile(text, Date.now());
-        if ("errors" in parsed) {
-          for (const error of parsed.errors) console.log(`Line ${error.line}: ${clean(error.reason)}${error.path === undefined ? "" : ` at ${clean(error.path)}`}`);
-          console.log("Nothing was sent.");
-          process.exitCode = 1;
-          return true;
-        }
-        const dryRun = options["--dry-run"] === true;
-        const { lines, numbers } = parsed;
-        const outcomes: { line: number; outcome: LegacyLineOutcome }[] = [];
-        let removed = 0, batches = 0;
-        for (let start = 0; start < lines.length; start += LEGACY_BATCH_MAX) {
-          const batch = lines.slice(start, start + LEGACY_BATCH_MAX);
-          const first = numbers[start]!;
-          const sentThrough = start === 0 ? "" : ` Lines 1 to ${numbers[start - 1]} were sent; run the same command again to continue.`;
-          let answer: LegacyImportResult;
-          try {
-            answer = await api.json<LegacyImportResult>("/outcomes/legacy", { dryRun, lines: batch }, undefined, undefined, "POST");
-            if (!Array.isArray(answer.outcomes) || answer.outcomes.length !== batch.length)
-              throw new Error(`The host answered the batch that starts at line ${first} with another number of lines. Check that the host and this command are the same version.`);
-          } catch (error) {
-            for (const line of legacyRefusedLines(outcomes)) console.log(line);
-            if (error instanceof HttpError && error.status === 403) throw new Error("Importing legacy outcomes requires an owner device key.");
-            if (error instanceof HttpError && error.status === 409) throw new Error(`The host holds too many legacy lines: the limit is 50,000. The batch that starts at line ${first} was not imported.`);
-            if (error instanceof HttpError && error.status === 400) throw new Error(`The host refused the batch that starts at line ${first} as invalid. Nothing of it was imported.`);
-            if (error instanceof HttpError && error.status === 503) throw new Error(start === 0 ? "The evidence store is unavailable. No line was imported; run the same command again." : `The evidence store is unavailable.${sentThrough}`);
-            throw error;
-          }
-          batches++;
-          removed += answer.removed;
-          outcomes.push(...answer.outcomes.map((outcome, index) => ({ line: numbers[start + index]!, outcome })));
-        }
-        if (options["--json"]) console.log(JSON.stringify({ dryRun, lines: outcomes, removed }, null, 2));
-        else for (const line of legacyImportLines({ dryRun, lines: outcomes, removed, batches })) console.log(line);
-        if (outcomes.some(line => line.outcome === "changed" || line.outcome === "conflict")) process.exitCode = 1;
-        return true;
-      }
       if (positional.length === 1 && typeof runId === "string" && runId) {
         type Level = 0 | 1 | null;
         type OutcomeView = {
@@ -982,7 +925,7 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
       }
       const profileId = options["--profile"];
       if (positional.length !== 2 || positional[1] !== "new-epoch" || typeof profileId !== "string" || !profileId)
-        throw new Error("Usage: infinite usage outcomes --run ID [--json] | infinite usage outcomes new-epoch --profile ID [--json] | infinite usage outcomes link-fix|exclude ... (see --withdraw) | infinite usage outcomes [--project ID] [--role ROLE] [--by LIST] [--sources LIST] [--days N] [--json] | infinite usage outcomes --goal ID | --mission ID [--json] | infinite usage outcomes import-legacy --file FILE [--dry-run] [--json]");
+        throw new Error("Usage: infinite usage outcomes --run ID [--json] | infinite usage outcomes new-epoch --profile ID [--json] | infinite usage outcomes link-fix|exclude ... (see --withdraw) | infinite usage outcomes [--project ID] [--role ROLE] [--by LIST] [--sources LIST] [--days N] [--json] | infinite usage outcomes --goal ID | --mission ID [--json]");
       type Epoch = { profileId: string; provider: string; model: string | null; effort: string | null; epoch: number; since: string; repeated: boolean };
       let result: Epoch;
       try {

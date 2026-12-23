@@ -2,14 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { startHost, waitFor } from "./helpers.js";
 import type { TeamLineup } from "../packages/host/src/team-types.js";
 import { startLinearServer } from "./fixtures/linear-server.js";
-import { unseal, writeSealed } from "../packages/host/src/vault.js";
 import { LinearService } from "../packages/host/src/linear.js";
 import { fixture } from "./team-fixture.js";
 import type { Config } from "../packages/host/src/types.js";
@@ -272,7 +271,7 @@ test("a status comment already sent under the default name is not posted again a
   }
 });
 
-test("legacy tracking baselines survive restart while changed requirements still block", { timeout: 90000 }, async () => {
+test("requirements changed while the host was stopped still block after restart", { timeout: 90000 }, async () => {
   const linear = await startLinearServer();
   const root = mkdtempSync(join(tmpdir(), "infinite-linear-baseline-"));
   const source = join(root, "source"), receipts = join(root, "receipts");
@@ -296,20 +295,6 @@ test("legacy tracking baselines survive restart while changed requirements still
     await waitFor(async () => (await host.fetchApi(`/goals/${goalId}`)).body,
       goal => goal.linear?.status === "synced" && goal.linear?.issue?.id === goalId, 15000);
     const issue = linear.issues.get(goalId)!;
-    const canonical = (value: string | null) => (value ?? "").replace(/\r\n/g, "\n").trim();
-    const oldBaseline = createHash("sha256").update(JSON.stringify({ title: issue.title, description: canonical(issue.description), teamId: issue.team.id, parentId: issue.parent?.id ?? null })).digest("hex");
-    await host.stopApi();
-    const recordPath = join(host.config.stateDir, "linear", `goal-${goalId}.sealed`), key = readFileSync(host.config.keyFile);
-    const recordKey = `linear:goal:${goalId}`;
-    const stored = unseal<{ baseline?: string } & Record<string, unknown>>(key, recordKey, readFileSync(recordPath, "utf8"));
-    stored.baseline = oldBaseline;
-    writeSealed(recordPath, key, recordKey, stored);
-
-    await host.start();
-    const unchanged = await waitFor(async () => (await host.fetchApi(`/goals/${goalId}`)).body,
-      goal => goal.linear?.status === "synced", 15000);
-    assert.equal(unchanged.linear.issue.id, goalId, "A pre-project baseline must remain valid when the issue is unchanged");
-
     await host.stopApi();
     linear.editIssue(goalId, { description: `${issue.description}\nChanged approved scope` });
     await host.start();
@@ -777,7 +762,7 @@ test("an intent decision's Linear comments hold no checker text", { timeout: 450
   } finally { service.close(); await linear.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test("Linear Markdown normalization on poll, lost create, retitle, and legacy baseline stays synced while real and code edits block permanently", { timeout: 90000 }, async () => {
+test("Linear Markdown normalization on poll, lost create, and retitle stays synced while real and code edits block permanently", { timeout: 90000 }, async () => {
   const linear = await startLinearServer();
   const root = mkdtempSync(join(tmpdir(), "infinite-linear-md-norm-")), key = randomBytes(32);
   const config = { stateDir: join(root, "state"), linear: { apiKeyFile: join(root, "linear-key"), endpoint: linear.endpoint },
@@ -855,33 +840,6 @@ test("Linear Markdown normalization on poll, lost create, retitle, and legacy ba
     assert.equal(unclosedStatus.status, "blocked", "Trimming an unclosed fence must block");
     assert.match(unclosedStatus.reason!, /no longer matches the saved requirements/);
 
-    const legacy = makeRun(rawObjective, "Legacy markdown baseline");
-    const legacyAttack = makeRun("[https://example.com/x](https://example.com/x)", "Legacy first-poll attack");
-    service.updateTeam(legacy, true); service.updateTeam(legacyAttack, true);
-    assert.equal(await waitFor(async () => service.getTeam(legacy.id)?.status, status => status === "synced", 15000), "synced");
-    assert.equal(await waitFor(async () => service.getTeam(legacyAttack.id)?.status, status => status === "synced", 15000), "synced");
-    const legacyHash = (iss: { title: string; description: string; team: { id: string }; parent: { id: string } | null }) =>
-      createHash("sha256").update(JSON.stringify({ title: iss.title, description: (iss.description ?? "").replace(/\r\n/g, "\n").trim(), teamId: iss.team.id, parentId: iss.parent?.id ?? null })).digest("hex");
-    const legacyId = service.getTeam(legacy.id)!.issue!.id, attackId = service.getTeam(legacyAttack.id)!.issue!.id;
-    service.close();
-    for (const [runId, issId] of [[legacy.id, legacyId], [legacyAttack.id, attackId]] as const) {
-      const rp = join(config.stateDir, "linear", `team-${runId}.sealed`), rk = `linear:team:${runId}`;
-      const st = unseal<{ baseline?: string } & Record<string, unknown>>(key, rk, readFileSync(rp, "utf8"));
-      st.baseline = legacyHash(linear.issues.get(issId)!); writeSealed(rp, key, rk, st);
-    }
-    linear.editIssue(legacyId, { description: normalizedObjective });
-    linear.editIssue(attackId, { description: "\\[https://example.com/x\\](https://example.com/x)" });
-    service = new LinearService(config, key);
-    service.start();
-    const upgraded = await poll(legacy);
-    assert.equal(upgraded.status, "synced", upgraded.reason);
-    const attackPolled = await poll(legacyAttack);
-    assert.equal(attackPolled.status, "blocked", "First poll after legacy upgrade must block unauthorized escaped-link edit");
-    assert.match(attackPolled.reason!, /requirements or parent changed/);
-    linear.editIssue(legacyId, { description: normalizedObjective.replace("Overview", "Edited after upgrade") });
-    const afterUpgradeEdit = await poll(legacy);
-    assert.equal(afterUpgradeEdit.status, "blocked");
-    assert.match(afterUpgradeEdit.reason!, /requirements or parent changed/);
     assert.deepEqual(linear.violations, []);
   } finally { service.close(); await linear.close(); rmSync(root, { recursive: true, force: true }); }
 });

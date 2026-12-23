@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { antigravityMissionLaunch } from "./antigravity-launch.js";
 import { HANDOFF_INSTRUCTIONS } from "./handoff-types.js";
-import { sessionExecutionIdentity, type AgentProfile, type Config, type ExecutionIdentity, type Provider, type SessionPurpose } from "./types.js";
+import type { AgentProfile, Config, ExecutionIdentity, Provider } from "./types.js";
 import { dirname, join } from "node:path";
 import { teamModelProfileSchema, type TeamModelProfile, type TeamAssignment } from "./team-types.js";
 import { parseMissionCoordinatorProvider, type MissionCoordinatorProvider } from "./mission-types.js";
@@ -30,19 +30,6 @@ export function stripHostLaunchFields<T extends object>(request: T): T {
 export function sessionRequestFingerprint(request: { requestId: string }, targetId: string): string {
   const canonical = targetId === request.requestId ? request : { ...request, requestId: targetId };
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
-}
-
-export function matchesSessionRequestFingerprint(
-  storedFingerprint: string,
-  request: { requestId: string; purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity },
-  targetId: string,
-  resolvedIdentity: ExecutionIdentity,
-): boolean {
-  if (storedFingerprint === sessionRequestFingerprint(request, targetId)) return true;
-  if (request.executionIdentity === undefined) return false;
-  if (sessionExecutionIdentity({ purpose: request.purpose }) !== resolvedIdentity) return false;
-  const { executionIdentity: _executionIdentity, ...legacy } = request;
-  return storedFingerprint === sessionRequestFingerprint(legacy, targetId);
 }
 
 export function sessionAgentProfile(config: Pick<Config, "agents" | "eval">, provider: Provider, executionIdentity: ExecutionIdentity = "production"): AgentProfile | undefined {

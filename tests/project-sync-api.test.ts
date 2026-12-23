@@ -46,9 +46,6 @@ test("owner CLI resolves distinct home-relative projects without falling back to
     mkdirSync(join(home, "Shared", "old", "sample"), { recursive: true });
     assert.equal((await host.fetchApi("/projects/resolve", "owner", { path: "Shared/old/sample" })).status, 400, "an existing folder does not skip the ancestor check");
     assert.equal((await host.fetchApi("/projects/resolve", "owner", { path: "Projects/sample/nested" })).status, 409, "overlapping sync roots cannot bypass each other's running-session fence");
-    const login = await host.fetchApi("/login", null, { token: host.tokens.owner }, { Origin: host.config.origin });
-    assert.equal(login.status, 200);
-    assert.equal((await host.fetchApi("/projects/resolve", null, { path: "Projects/browser" }, { Cookie: login.headers.get("set-cookie")!.split(";")[0], Origin: host.config.origin })).status, 403);
   } finally { await host.stop(); }
 });
 
@@ -192,14 +189,9 @@ test("sync routes receive a laptop tree, hold it while a session runs, and apply
       method: "POST", headers: { Authorization: `Bearer ${host.tokens.viewer}`, "Content-Type": "application/json" }, body: "{",
     });
     assert.equal(unparsed.status, 403);
-    const login = await fetch(`${host.origin}/api/login`, {
-      method: "POST", headers: { Origin: host.origin, "Content-Type": "application/json" }, body: JSON.stringify({ token: host.tokens.owner }),
-    });
-    const browser = { Cookie: login.headers.get("set-cookie")!.split(";")[0], Origin: host.origin, "Content-Type": "application/json" };
-    assert.equal((await fetch(`${host.origin}/api/projects/rehearsal`, { headers: browser })).status, 200);
     const absent = "0".repeat(64);
     for (const [method, route] of [["POST", "begin"], ["POST", "has"], ["PUT", `blob/${absent}`], ["PUT", "blobs"], ["GET", `blob/${absent}`], ["POST", "commit"], ["POST", "export"]])
-      assert.equal((await fetch(`${host.origin}/api/projects/rehearsal/sync/${route}`, { method, headers: browser, body: method === "GET" ? undefined : "{}" })).status, 403, `${method} ${route}`);
+      assert.equal((await fetch(`${host.origin}/api/projects/rehearsal/sync/${route}`, { method, headers: { Authorization: `Bearer ${host.tokens.viewer}`, "Content-Type": "application/json" }, body: method === "GET" ? undefined : "{}" })).status, 403, `${method} ${route}`);
     const missing = await host.fetchApi(`/projects/rehearsal/sync/blob/${absent}`);
     assert.equal(missing.status, 404);
     assert.equal(missing.body.code, "missing-content");

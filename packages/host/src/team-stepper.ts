@@ -100,7 +100,7 @@ export class TeamStepper {
     for (const member of run.members.filter(item => item.role === "permission-coordinator" &&
       (activeMember(item) || item.status === "waiting"))) {
       if (member.status === "unavailable" && terminalPermissionCoordinator(run, member)) continue;
-      const terminal = member.revision !== run.revision || run.permissionsRevokedAt !== undefined ||
+      const terminal = run.relayApplied || member.revision !== run.revision || run.permissionsRevokedAt !== undefined ||
         !run.permissions || ["paused", "cancelled", "blocked", "ready-for-review", "merged", "no-change"].includes(run.status);
       if (member.status === "waiting") {
         if (terminal) { member.status = "stopped"; member.report = undefined; this.host.save(stored); }
@@ -132,7 +132,7 @@ export class TeamStepper {
       if (decision && decisionChanged) {
         decision.status = "escalated"; if (promptClosed) decision.promptClosedAt ??= timestamp();
         decision.reason = "The target request or team stage changed while the read-only permission review was running.";
-        if (!continuedAfterExpansion && !awaitingExpandedPrompt) this.host.finishLinkedPermissionRecovery(stored, decision, decision.reason, "target-prompt-changed", "stop-stale-review",
+        if (run.relayApplied || !continuedAfterExpansion && !awaitingExpandedPrompt) this.host.finishLinkedPermissionRecovery(stored, decision, decision.reason, "target-prompt-changed", "stop-stale-review",
           "No provider answer was sent; the current prompt requires a fresh review or owner attention.");
         else if (recovery) {
           recovery.latestDecisionId = undefined;
@@ -350,7 +350,7 @@ export class TeamStepper {
             syncObservedMemberState(run, member, state, timestamp());
             const journalDrained = !page.more && member.cursor >= state.seq;
             if (state.status === "exited" && (page.more || member.cursor < state.seq)) { this.host.save(stored); continue; }
-            if (member.role === "permission-coordinator" && resumeFailed(state, member.continuation) &&
+            if (!run.relayApplied && member.role === "permission-coordinator" && resumeFailed(state, member.continuation) &&
                 member.turns?.at(-1)?.mode === "resume") {
               const decision = permissionCoordinatorDecision(run, member);
               let prompt: BuiltPrompt;

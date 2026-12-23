@@ -1,6 +1,8 @@
 import type { TeamCommand, TeamMember, TeamModelProfile, TeamPermissionAgentDecision, TeamPermissionRecoveryView, TeamRun } from "./team-types.js";
+import { currentPermissions, teamPermissionsSchema } from "./team-types.js";
 import { isSearchChallenger } from "./team-search-visibility.js";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Session } from "./types.js";
@@ -12,7 +14,7 @@ import { collectPermissionEvidence, permissionEvidenceDigest } from "./team-perm
 import type { PermissionAgentServices, PermissionHandled, PermissionRequest } from "./permission-agent-types.js";
 import type { PermissionDeliverySource } from "./permission-delivery.js";
 import { memberTaskOf, permissionScratch, teamPermissionRequest, teamPermissionTarget, teamPermissionTask } from "./team-permission-adapter.js";
-import { activeMember, activeTeamRun, assignment, livePermissionRecoveryStatuses, permissionPromptKey, terminalPermissionCoordinator, type TeamKernel, timestamp } from "./team-kernel.js";
+import { activeMember, activeTeamRun, assignment, digest, livePermissionRecoveryStatuses, permissionPromptKey, terminalPermissionCoordinator, type TeamKernel, timestamp } from "./team-kernel.js";
 import type { SpriteMemberWork } from "./sprites/member-work.js";
 import type { Stored } from "./teams.js";
 
@@ -42,7 +44,8 @@ const coordinatorReviewLive = (run: TeamRun) =>
   (run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering"].includes(decision.status)) ||
   (run.permissionRecovery?.requests ?? []).some(request => livePermissionRecoveryStatuses.has(request.status));
 const coordinatorRetiredEvent = "The permission agent now decides this run's provider requests; its coordinator reviews were retired.";
-export const coordinatorRetiredReason = "The permission agent now decides this run's provider requests; the coordinator review has no authority to answer.";
+const coordinatorRetiredReason = "The permission agent now decides this run's provider requests; the coordinator review has no authority to answer.";
+export const relayCoordinatorReason = "A coordinator cannot answer permission requests for an isolated handoff.";
 type AgentHandOff = { runId: string; running: boolean; attempted: boolean; at: number; expandedAt?: number;
   outcome?: { request: PermissionRequest; handled: PermissionHandled } };
 const AGENT_EVIDENCE_SETTLE_MS = 1_500;
@@ -86,10 +89,33 @@ export class TeamPermissionAgent {
     const delivery = services.delivery as { addSource?(source: PermissionDeliverySource): () => void } | undefined;
     this.removeAgentSource = delivery?.addSource?.({ claims: (sessionId, promptId) => this.agentClaims(sessionId, promptId) });
   }
+  relayAuthority(projectId: string, previous: readonly string[] = []): string | undefined {
+    try {
+      const services = this.permissionAgent;
+      if (services?.delivery?.active?.() !== true || previous.some(id => this.agentBusy(id))) return;
+      const configured = this.host.config.projects.find(project => project.id === projectId)?.team?.permissions;
+      const policy = teamPermissionsSchema.safeParse(configured);
+      if (!policy.success || !isDeepStrictEqual(currentPermissions(policy.data), configured)) return;
+      const authority = services.pipeline?.relayAuthority?.(projectId, previous);
+      if (authority) return digest([projectId, policy.data, authority]);
+    } catch { return undefined; }
+  }
   agentEligible(stored: Stored): boolean {
     const services = this.permissionAgent, run = stored.run;
-    if (!services?.delivery || services.delivery.active?.() === false || !services.pipeline || run.permissionsRevokedAt) return false;
-    try { return services.pipeline.serves(run.projectId).served; } catch { return false; }
+    if (!services?.delivery || !services.pipeline || run.permissionsRevokedAt) return false;
+    try {
+      if (run.relayApplied) {
+        const configured = this.host.config.projects.find(project => project.id === run.projectId)?.team?.permissions;
+        if (stored.relayAuthorityDigest !== undefined || configured !== undefined || run.permissions !== undefined)
+          return Boolean(stored.relayAuthorityDigest) && isDeepStrictEqual(run.permissions, configured) &&
+            this.relayAuthority(run.projectId) === stored.relayAuthorityDigest;
+      }
+      return services.delivery.active?.() !== false && services.pipeline.serves(run.projectId).served;
+    } catch { return false; }
+  }
+  protected coordinatorExclusion(stored: Stored) {
+    if (stored.run.relayApplied) return relayCoordinatorReason;
+    return this.agentEligible(stored) ? coordinatorRetiredReason : undefined;
   }
   async retireCoordinatorReviews(stored: Stored) {
     if (this.coordinatorReviewsLive(stored)) {
@@ -135,6 +161,10 @@ export class TeamPermissionAgent {
     return Boolean(this.agentDeliveries.get(runId)?.size);
   }
   promptHolder(run: TeamRun, sessionId: string, promptId: number | undefined): "agent" | "coordinator" | "user" {
+    if (run.relayApplied) {
+      const stored = this.host.records.get(run.id);
+      return stored && this.agentHolds(sessionId, promptId) && this.agentServes(stored) ? "agent" : "user";
+    }
     if (this.agentHolds(sessionId, promptId)) return "agent";
     return underReview(run, sessionId, promptId) ? "coordinator" : "user";
   }
@@ -206,7 +236,8 @@ export class TeamPermissionAgent {
     return Boolean(team) && this.agentRunCheck(team!.runId, team!.memberId, session.id) === undefined;
   }
   permissionAgentTask(session: Pick<Session, "team">): { title: string; text: string } | undefined {
-    const team = session.team, run = team ? this.host.records.get(team.runId)?.run : undefined;
+    const team = session.team, stored = team && this.host.records.get(team.runId), run = stored?.run;
+    if (stored?.run.relayApplied && !this.agentServes(stored)) return;
     return run && team && !isSearchChallenger(run, team.memberId) ? teamPermissionTask(run, memberTaskOf(run, team.taskId)) : undefined;
   }
   handOffPermission(stored: Stored, member: TeamMember, state: Awaited<ReturnType<Manager["state"]>>) {

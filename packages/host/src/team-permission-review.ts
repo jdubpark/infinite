@@ -9,7 +9,7 @@ import { assertMemberReadOnly, prepareMemberWorkspace, TeamError } from "./team-
 import { isCollapsedPermissionPrompt, oneShotPermissionOption, permissionAuthorityHash, permissionEvidenceHash, permissionReuseKey, refusedBeforeSend } from "./team-permissions.js";
 import { collectPermissionEvidence } from "./team-permission-evidence.js";
 import { activeMember, assignment, boundedRecoveryText, coordinatorPermissionPrompt, digest, livePermissionRecoveryStatuses, permissionCoordinatorDecision, permissionRequestCount, screenPermissionPrompt, timestamp } from "./team-kernel.js";
-import { coordinatorRetiredReason } from "./team-permission-agent.js";
+import { relayCoordinatorReason } from "./team-permission-agent.js";
 import { permissionScratch } from "./team-permission-adapter.js";
 import { TeamPermissionRecovery } from "./team-permission-recovery.js";
 import { isSearchChallenger } from "./team-search-visibility.js";
@@ -27,7 +27,7 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
   async maybeStartPermissionReview(stored: Stored, target: TeamMember, observedState?: Awaited<ReturnType<Manager["state"]>>) {
     const run = stored.run;
     if (isSearchChallenger(run, target.memberId) || !run.permissions || run.permissionsRevokedAt || target.status !== "running" || stored.halt ||
-        ["paused", "cancelled", "blocked"].includes(run.status) || target.revision !== run.revision || this.agentEligible(stored)) return false;
+        ["paused", "cancelled", "blocked"].includes(run.status) || target.revision !== run.revision || this.coordinatorExclusion(stored)) return false;
     if (run.members.some(member => {
       if (member.memberId === target.memberId || member.revision !== run.revision || member.role !== "permission-coordinator" || !activeMember(member)) return false;
       const decision = permissionCoordinatorDecision(run, member);
@@ -182,7 +182,7 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
     const reviewer = this.host.reviewerProfile(run);
     if (!run.permissions || run.permissionsRevokedAt || stored.halt || ["paused", "cancelled", "blocked"].includes(run.status) ||
         target.status !== "running" || target.revision !== run.revision || !run.lineup || !reviewer ||
-        !run.lineup.permissionReviewer && run.lineup.coordinator.tier !== "strong" || this.agentEligible(stored))
+        !run.lineup.permissionReviewer && run.lineup.coordinator.tier !== "strong" || this.coordinatorExclusion(stored))
       return stopRecovery("The current run authority no longer permits a fresh permission review.");
     if (recovery && (recovery.policyHash !== digest(run.permissions) || !Number.isFinite(Date.parse(recovery.expiresAt)) || Date.now() >= Date.parse(recovery.expiresAt)))
       return stopRecovery("The original permission policy or recovery deadline is no longer current.");
@@ -572,7 +572,8 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
   private async permissionAnswerInvalidReason(stored: Stored, decision: TeamPermissionDecision, coordinator?: TeamMember, signal?: AbortSignal) {
     const run = stored.run;
     if (!run.permissions || run.permissionsRevokedAt || stored.halt || ["paused", "cancelled", "blocked"].includes(run.status)) return "The team is paused, stopped, blocked, or its permission policy was revoked.";
-    if (this.agentEligible(stored)) return coordinatorRetiredReason;
+    const exclusion = this.coordinatorExclusion(stored);
+    if (exclusion) return exclusion;
     if (decision.purpose === "diagnose" || decision.option < 0) return "A diagnostic permission review has no authority to answer a provider prompt.";
     if (decision.status !== "approved" || decision.revision !== run.revision || coordinator &&
         (coordinator.revision !== run.revision || decision.coordinatorMemberId !== coordinator.memberId || decision.targetMemberId === coordinator.memberId))
@@ -627,8 +628,13 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
     const run = stored.run, report = member.report!;
     const decision = permissionCoordinatorDecision(run, member);
     if (!decision) { this.host.block(stored, new TeamError(409, "invalid-permission-decision", "The permission coordinator has no recorded decision assignment.")); return; }
+    if (run.relayApplied && decision.status === "reviewing") {
+      decision.status = "stale";
+      decision.reason = relayCoordinatorReason;
+      this.finishLinkedPermissionRecovery(stored, decision, decision.reason, "coordinator-review", "stop-review", "The request remains with the owner.");
+    }
     if (decision.status !== "reviewing") {
-      if (member.status !== "unavailable") member.status = member.revision === run.revision && !run.permissionsRevokedAt && !stored.halt &&
+      if (member.status !== "unavailable") member.status = !run.relayApplied && member.revision === run.revision && !run.permissionsRevokedAt && !stored.halt &&
         !["paused", "cancelled", "blocked", "ready-for-review", "merged", "no-change"].includes(run.status) ? "waiting" : "stopped";
       this.host.event(stored, "A late permission coordinator report was ignored because its one-shot review is no longer current.");
       this.host.save(stored);
@@ -696,7 +702,7 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
       if (reason) return { status: "escalated" as const, reason };
       if (decision.authorityHash !== ownerAuthorityHash(run))
         return { status: "escalated" as const, reason: "The owner's steering or answers changed while the target session was being checked." };
-      if (decision.status !== "approved" || !run.permissions || run.permissionsRevokedAt || stored.halt || this.agentEligible(stored) ||
+      if (decision.status !== "approved" || !run.permissions || run.permissionsRevokedAt || stored.halt || this.coordinatorExclusion(stored) ||
           ["paused", "cancelled", "blocked"].includes(run.status) || decision.revision !== run.revision ||
           (coordinator && decision.coordinatorMemberId !== coordinator.memberId) || decision.policyHash !== digest(run.permissions) ||
           Date.now() >= Date.parse(decision.expiresAt))
@@ -716,7 +722,7 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
         if (!decision.coordinatorMemberId && !sourceCoordinatorMemberId)
           return { status: "escalated" as const, reason: "The recorded reviewer assignment for this reused approval is unavailable. The request remains with the user." };
         const receipt = await this.host.manager.answerTeamPermission(decision.targetSessionId, decision.answerRequestId,
-          assignment(target), decision, () => !this.agentEligible(stored), sourceCoordinatorMemberId);
+          assignment(target), decision, () => !this.coordinatorExclusion(stored), sourceCoordinatorMemberId);
         return receipt.state === "delivered" && receipt.result === "closed"
           ? { status: "answered" as const, receipt }
           : receipt.state === "uncertain" ? { status: "uncertain" as const, receipt, reason: "The host could not confirm whether the target prompt closed. Inspect the target session before acting." }

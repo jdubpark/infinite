@@ -163,7 +163,7 @@ export class HostPermissionPipeline implements PermissionPipeline {
   private readonly haltedOf: ((projectId: string) => boolean) | undefined;
   private readonly haltEpochOf: ((projectId: string) => string | undefined) | undefined;
   private readonly clock: () => number;
-  private readonly inFlight = new Map<string, Promise<PermissionOutcome>>();
+  private readonly inFlight = new Map<string, { taskId: string; work: Promise<PermissionOutcome> }>();
 
   constructor(options: HostPermissionPipelineOptions) {
     this.monitor = options.monitor;
@@ -224,6 +224,19 @@ export class HostPermissionPipeline implements PermissionPipeline {
     return result.served ? { served: true } : { served: false, reason: result.reason };
   }
 
+  relayAuthority(projectId: string, previous: readonly string[] = []): string | undefined {
+    try {
+      if (!this.haltEpochOf || this.haltedOf?.(projectId) !== false) return;
+      const current = this.coverage(projectId);
+      if (!current.served) return;
+      if (previous.length) {
+        for (const { taskId } of this.inFlight.values()) if (previous.includes(taskId)) return;
+        for (const taskId of previous) if (this.journal.decisions({ taskId, limit: 1 }).length) return;
+      }
+      return sha256(["relay-authority", current.coverage.workspaceId, current.coverage.authorityHash]);
+    } catch { return undefined; }
+  }
+
   classOf(request: PermissionRequest): PermissionClassMatch | undefined {
     const result = this.coverage(request.requester.projectId);
     if (!result.served) return undefined;
@@ -239,7 +252,7 @@ export class HostPermissionPipeline implements PermissionPipeline {
     catch { return { kind: "undeliverable", reason: "The permission agent could not read this request." }; }
     const decisionId = decisionIdFor(request, served.coverage.authorityHash, reading.inputs);
     const running = this.inFlight.get(decisionId);
-    if (running) return running;
+    if (running) return running.work;
     const work = (async (): Promise<PermissionOutcome> => {
       try {
         return this.recordedOutcome(decisionId, request) ?? await this.decideFresh(request, served.coverage, decisionId, reading, options);
@@ -248,7 +261,7 @@ export class HostPermissionPipeline implements PermissionPipeline {
         return { kind: "undeliverable", reason: "The permission agent could not record a decision for this request." };
       }
     })().finally(() => this.inFlight.delete(decisionId));
-    this.inFlight.set(decisionId, work);
+    this.inFlight.set(decisionId, { taskId: request.requester.taskId, work });
     return work;
   }
 

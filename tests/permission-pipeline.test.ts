@@ -705,6 +705,38 @@ test("an ended task closes its open rejects and ends its locks", () => withFixtu
   assert.equal(f.journal.isLocked(BUILDER), false);
 }));
 
+test("relay authority requires uninterrupted coverage and a clean journal across restarts", () => withFixture(async f => {
+  const project = "alpha-app";
+  const authority = (...runs: string[]) => f.pipeline.relayAuthority(project, runs);
+  assert.equal(authority(), undefined);
+  f.delegate();
+  const bound = authority("clean");
+  assert.ok(bound);
+  const pending = f.pipeline.decide(request());
+  assert.deepEqual(f.journal.decisions(), []);
+  assert.equal(authority("clean", "task-1"), undefined, "an in-flight request disqualifies its run before the first journal write");
+  assert.equal(authority("clean"), bound);
+  const allowed = decided(await pending, "allow");
+  f.pipeline.recordDelivery(allowed.decisionId, "receipt");
+  f.pipeline.taskEnded("task-1");
+  f.restart();
+  assert.equal(authority("clean"), bound);
+  assert.equal(authority("task-1", "clean"), undefined, "a completed delivery still disqualifies its run");
+  f.core.ready = false;
+  assert.equal(authority(), undefined);
+  f.core.ready = true;
+  f.core.rules = "rules-2";
+  assert.notEqual(authority(), bound);
+  f.core.rules = "rules-1";
+  f.halted.add(project);
+  assert.equal(authority(), undefined);
+  f.halted.delete(project);
+  assert.ok(authority());
+  assert.notEqual(authority(), bound, "releasing a halt cannot restore the old authority");
+  f.halted.unreadable = true;
+  assert.equal(authority(), undefined);
+}));
+
 test("a decision is applicable only under its own authority on a ready host, also after a restart", () => withFixture(async f => {
   f.delegate();
   const first = decided(await f.pipeline.decide(request()), "allow");

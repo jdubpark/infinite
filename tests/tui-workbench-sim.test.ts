@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import { isTargetLocked } from "../packages/tui/src/state/actions.js";
 import {
+  buildDecisionSubmitRequest, DECISION_DRIFT_NOTICE,
   activeQueueDecision, decisionTargetKey, isAcceptOptionRole, isDestructiveSessionDecision,
   isTerminalOnlyDecision, selectableOptions, selectionShape,
 } from "../packages/tui/src/state/decision-queue.js";
@@ -905,4 +906,23 @@ test("LiveSyncEngine blocks cross-source false recovery and schedules bounded SS
 
   engine.stop();
   assert.equal(scheduled.size, 0);
+});
+
+test("a session answer carries the revision of the request it was chosen from, and a choice is dropped when the revision changes", () => {
+  const prompt = { id: 77, kind: "permission" as const, title: "Run the report", options: [{ index: 0, label: "Yes", role: "accept" as const }, { index: 1, label: "No", role: "reject" as const }], acceptsText: false, source: "hook" as const };
+  const decision = (revision?: string): QueueDecision => ({
+    kind: "session", key: "session:s-1:77", since: "2026-12-16T00:00:00.000Z", origin: { id: "s-1", title: "Report" },
+    answerPath: "/api/sessions/s-1/answer", prompt: { ...prompt, ...(revision ? { revision } : {}) },
+  });
+  assert.deepEqual(buildDecisionSubmitRequest(decision("a".repeat(64)), ["1"], false).payload, { promptId: 77, revision: "a".repeat(64), option: 1 });
+  assert.deepEqual(buildDecisionSubmitRequest(decision(), ["1"], false).payload, { promptId: 77, option: 1 });
+
+  const live = reduceWorkbench(createInitialWorkbenchState({ role: "owner", focused: true, graceMs: STALE_GRACE_MS }), { type: "freshness-event", event: { type: "sync-ok", now: 1000 } });
+  const shown = (revision: string) => ({ type: "decision-queue-snapshot" as const, queue: { decisions: [decision(revision)] } });
+  const chosen = reduceWorkbench(reduceWorkbench(live, shown("a".repeat(64))), { type: "decision-key", input: { key: "1" }, now: 1200 });
+  assert.equal(chosen.decisions.selectedAnswers.length, 1);
+  assert.equal(reduceWorkbench(chosen, shown("a".repeat(64))).decisions.selectedAnswers.length, 1);
+  const changed = reduceWorkbench(chosen, shown("b".repeat(64)));
+  assert.deepEqual(changed.decisions.selectedAnswers, []);
+  assert.equal(changed.decisions.selectionResetNotice, DECISION_DRIFT_NOTICE);
 });

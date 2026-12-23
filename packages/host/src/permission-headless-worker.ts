@@ -282,6 +282,8 @@ export class HeadlessChannelWorker {
     return this.answers.has(requestId) || (this.deferred?.promptId === promptId && this.deferred.phase === "waiting");
   }
 
+  answered(requestId: string): boolean { return this.answers.has(requestId); }
+
   answer(request: OwnerAnswer): StoredAnswer["receipt"] {
     const digest = hash({ promptId: request.promptId, option: request.option, text: request.text });
     const previous = this.answers.get(request.requestId);

@@ -5,10 +5,11 @@ import { existsSync, writeFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { initialAttention } from "@infinite/attention";
+import { initialAttention, oneShotPermissionOption, type Prompt } from "@infinite/attention";
 import { publicAttention, withDefaultAttention } from "../packages/host/src/manager.js";
 import { socketPath } from "../packages/host/src/ipc.js";
 import type { QueueDecision } from "../packages/host/src/decision-queue.js";
+import { promptRevision, staleRevision } from "../packages/host/src/prompt-revision.js";
 import { claimControl, startHost, waitFor, type Host } from "./helpers.js";
 import { fixture } from "./team-fixture.js";
 
@@ -273,13 +274,13 @@ test("feedback text follows the reject option once the dialog closes; mismatched
   }
 });
 
-test("hook prompts merge only into their own dialog, and never while it is being answered", { timeout: 60000 }, async (t) => {
+test("hook prompts merge only into their own dialog, and never while it is being answered; an answer stops when its prompt is replaced", { timeout: 60000 }, async (t) => {
   const gate = await stepGate();
   t.after(() => gate.close());
   const agent = { command: process.execPath, args: [hookAgentScript, "--gate", gate.url] };
   const host = await startHost({ agents: { demo: agent }, config: { attention } });
   try {
-    const modes = ["mismatch", "hook-first", "two-hooks", "answer-race", "merge", "denied"];
+    const modes = ["mismatch", "hook-first", "two-hooks", "answer-race", "answer-replaced", "merge", "denied"];
     const ids: Record<string, string> = Object.fromEntries(modes.map((m) => [m, randomUUID()]));
     await Promise.all(modes.map((m) => host.fetchApi("/sessions", "owner", { requestId: ids[m], provider: "demo", projectId: "rehearsal", title: m, prompt: m })));
     const signals = async (mode: string) =>
@@ -313,6 +314,27 @@ test("hook prompts merge only into their own dialog, and never while it is being
     assert.ok(race.includes("notice/prompt-mismatch[rm -rf build](hook)"), race.join(" "));
     assert.ok(!race.some((s) => s.includes("superseded")), race.join(" "));
     assert.ok(race.includes("prompt-closed/answered-here(host)"), race.join(" "));
+
+    let stopped: string | undefined;
+    let row = 0;
+    for (const until = Date.now() + 15000; !stopped && Date.now() < until; ) {
+      const shown = await waitFor(
+        async () => (await host.fetchApi(`/sessions/${ids["answer-replaced"]}`)).body,
+        (s) => s.screen.includes(`❯ ${row + 1}.`) && !s.screen.includes(`❯ ${2 - row}.`) && s.attention.state === "needs-you" && s.attention.prompt?.hash,
+        20000,
+      );
+      const requestId = randomUUID();
+      const option = row === 0 ? 1 : 0;
+      const reply = await host.fetchApi(`/sessions/${ids["answer-replaced"]}/answer`, "controller", { requestId, promptId: shown.attention.prompt.id, option });
+      assert.notEqual(reply.body.result, "closed", JSON.stringify(reply.body));
+      const intents = (await host.fetchApi(`/sessions/${ids["answer-replaced"]}/events?types=input-intent`)).body.events as { data: { requestId?: string } }[];
+      const typed = intents.some((e) => e.data.requestId === requestId);
+      if (typed) row = option;
+      if (reply.status === 409 && typed) stopped = String(reply.body.error);
+    }
+    assert.equal(stopped, "prompt-changed");
+    assert.ok((await signals("answer-replaced")).includes("prompt-closed/resolved(hook)"));
+    assert.doesNotMatch((await host.fetchApi(`/sessions/${ids["answer-replaced"]}`)).body.screen, /Selected:/);
 
     const merged = await waitFor(() => attentionOf("merge"), (a) => a.prompt?.hash, 20000);
     assert.equal(merged.prompt.title, "Do you want to proceed?");
@@ -457,19 +479,25 @@ test("an answer accepted just before its lease expires does not revive the lease
   }
 });
 
-test("a dialog drawn before its hooks opens one prompt; rejecting it clears the running tool", { timeout: 60000 }, async (t) => {
+test("a dialog drawn before its hooks opens one prompt; an answer to the copy read before the hooks is refused; rejecting it clears the running tool", { timeout: 60000 }, async (t) => {
   const gate = await stepGate();
   t.after(() => gate.close());
   const host = await startHost({ agents: { demo: { command: process.execPath, args: [hookAgentScript, "--gate", gate.url] } }, config: { attention } });
   try {
     const id = randomUUID();
     await host.fetchApi("/sessions", "owner", { requestId: id, provider: "demo", projectId: "rehearsal", title: "Screen first", prompt: "dialog-first" });
-    await waitFor(() => host.fetchApi(`/sessions/${id}`), (r) => r.body.attention?.state === "needs-you" && r.body.attention.prompt?.source === "screen" && Boolean(r.body.attention.prompt?.hash), 20000);
+    const seen = (await waitFor(() => host.fetchApi(`/sessions/${id}`), (r) => r.body.attention?.state === "needs-you" && r.body.attention.prompt?.source === "screen" && Boolean(r.body.attention.prompt?.hash), 20000)).body.attention.prompt;
+    assert.match(seen.revision, /^[a-f0-9]{64}$/);
     gate.release("dialog-first-screen");
     const open = await waitFor(() => host.fetchApi(`/sessions/${id}`), (r) => r.body.attention?.state === "needs-you" && r.body.attention.prompt?.hash && r.body.attention.prompt?.tool && r.body.attention.lastTool, 20000);
     const prompt = open.body.attention.prompt;
     assert.equal(prompt.title, "Do you want to proceed?");
     assert.equal(open.body.attention.lastTool.summary, "rm -rf build");
+    assert.deepEqual([prompt.id, prompt.hash, prompt.source], [seen.id, seen.hash, "hook"]);
+    assert.match(prompt.revision, /^[a-f0-9]{64}$/);
+    assert.notEqual(prompt.revision, seen.revision);
+    const queue = await waitFor(() => host.fetchApi("/decision-queue"), (r) => r.body.decisions.some((d: QueueDecision) => d.kind === "session" && d.key === `session:${id}:${prompt.id}` && d.prompt.source === "hook"), 20000);
+    assert.equal(queue.body.decisions.find((d: QueueDecision) => d.key === `session:${id}:${prompt.id}`).prompt.revision, prompt.revision);
     const before = await signalsOf(host, id);
     const opens = before.filter((e) => e.data.kind === "prompt-open");
     assert.equal(opens.length, 1, JSON.stringify(before.map((e) => e.data)));
@@ -480,7 +508,15 @@ test("a dialog drawn before its hooks opens one prompt; rejecting it clears the 
       assert.ok(at && at.seq > opens[0].seq, `${kind} arrives after the screen's prompt-open`);
     }
 
-    const answer = await host.fetchApi(`/sessions/${id}/answer`, "controller", { requestId: randomUUID(), promptId: prompt.id, text: "Keep the build directory" });
+    const late = await host.fetchApi(`/sessions/${id}/answer`, "controller", { requestId: randomUUID(), promptId: prompt.id, revision: seen.revision, option: 0 });
+    assert.equal(late.status, 409);
+    assert.equal(late.body.error, "prompt-changed");
+    assert.equal(late.body.attention.prompt.revision, prompt.revision);
+    assert.deepEqual((await host.fetchApi(`/sessions/${id}/events?types=input-intent`)).body.events, []);
+    const malformed = await host.fetchApi(`/sessions/${id}/answer`, "controller", { requestId: randomUUID(), promptId: prompt.id, revision: "latest", option: 0 });
+    assert.equal(malformed.status, 400);
+
+    const answer = await host.fetchApi(`/sessions/${id}/answer`, "controller", { requestId: randomUUID(), promptId: prompt.id, revision: prompt.revision, text: "Keep the build directory" });
     assert.equal(answer.body.result, "closed");
     const after = (await host.fetchApi(`/sessions/${id}`)).body.attention;
     assert.equal(after.prompt, undefined);
@@ -533,6 +569,36 @@ test("public attention marks only complete Codex command dialogs as delegable", 
   const nonDelegable = publicAttention({ ...attention, state: "needs-you", source: "screen", prompt: { ...prompt, hash: undefined } });
   assert.equal(nonDelegable.prompt?.delegable, undefined);
   assert.equal(publicAttention({ ...attention, state: "needs-you", source: "screen", prompt: { ...prompt, pinned: false } }).prompt?.delegable, undefined);
+  assert.notEqual(promptRevision(prompt), promptRevision({ ...prompt, pinned: false }));
+});
+
+test("a prompt revision changes with each field a decider sees, and with no other field", () => {
+  const [yes, no] = [{ index: 0, label: "Yes", role: "accept" as const }, { index: 1, label: "No", role: "reject" as const }];
+  const base: Prompt = {
+    id: 7, kind: "permission", title: "Do you want to proceed?", detail: "Bash command\n  python3 report.py", options: [yes, no],
+    acceptsText: false, source: "screen", hash: "screen-hash", tool: { name: "Bash", input: { command: "python3 report.py" } },
+  };
+  const revision = promptRevision(base);
+  assert.match(revision, /^[a-f0-9]{64}$/);
+  for (const change of [
+    { id: 8 }, { hash: "other" }, { source: "hook" }, { kind: "menu" }, { title: "Proceed?" }, { detail: "Bash command\n  rm -rf build" },
+    { options: [no, yes] }, { options: [{ ...yes, label: "Yes, always" }, no] }, { options: [{ ...yes, role: "accept-always" }, no] },
+    { options: [{ ...yes, index: 2 }, no] }, { acceptsText: true }, { multiSelect: true }, { destructive: { pattern: "rm-recursive-force" } },
+    { tool: { name: "Edit", input: { command: "python3 report.py" } } }, { tool: { ...base.tool!, inputComplete: true } },
+  ]) assert.notEqual(promptRevision({ ...base, ...change } as Prompt), revision, JSON.stringify(change));
+  for (const change of [
+    { highlighted: 1 }, { pinned: true }, { commandPanel: "claude-bash" }, { revision: "f".repeat(64) }, { delegable: true },
+    { tool: { name: "Bash", input: { command: "python3 report.py && rm -rf build" } } },
+  ]) assert.equal(promptRevision({ ...base, ...change } as Prompt), revision, JSON.stringify(change));
+
+  const complete = (command: string): Prompt => ({ ...base, tool: { name: "Bash", input: { command }, inputComplete: true } });
+  assert.equal(oneShotPermissionOption(complete("python3 report.py")), 0);
+  assert.equal(promptRevision(complete("python3 report.py")), promptRevision(complete("python3 audit.py")));
+
+  assert.deepEqual(
+    [staleRevision({ revision }, base), staleRevision({}, undefined), staleRevision({ revision }, undefined), staleRevision({ revision }, { ...base, title: "Proceed?" })],
+    [false, false, true, true],
+  );
 });
 
 test("a plain session says what it is doing; one unreadable status never hides the other sessions", { timeout: 60000 }, async () => {

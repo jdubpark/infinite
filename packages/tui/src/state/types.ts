@@ -195,6 +195,7 @@ export type Prompt = {
   tool?: { name: string; input: Record<string, unknown>; inputComplete?: boolean };
   source: "hook" | "osc" | "screen" | "protocol";
   hash?: string;
+  revision?: string;
   pinned?: boolean;
   delegable?: boolean;
 };

@@ -22,6 +22,7 @@ export interface Prompt {
   tool?: { name: string; input: Record<string, unknown>; inputComplete?: boolean };
   source: PromptSource;
   hash?: string;
+  revision?: string;
   pinned?: boolean;
   commandPanel?: "claude-bash";
   delegable?: boolean;

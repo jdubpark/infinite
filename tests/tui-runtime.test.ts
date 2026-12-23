@@ -724,19 +724,23 @@ test("an inline text answer is held for review when the request changed after th
   const shown = "a".repeat(64);
   const changed = "b".repeat(64);
   const answerPath = "/sessions/sess-1/answer";
-  const sessionDecision = (revision: string): QueueDecision => ({
+  const changedQuestion = "Ship from the release branch?";
+  const sessionDecision = (revision: string, title: string): QueueDecision => ({
     kind: "session",
     key: "session:sess-1:prompt:7",
     since: "2026-12-16T00:00:00Z",
     origin: { id: "sess-1", title: "Shell worker", projectId: "repo-1" },
     answerPath: `/api${answerPath}`,
-    prompt: { id: 7, kind: "question", title: "Which branch?", options: [], acceptsText: true, source: "hook", revision },
+    prompt: {
+      id: 7, kind: "question", title, acceptsText: true, source: "hook", hash: `hash-${revision.slice(0, 4)}`, revision,
+      options: [{ index: 0, label: "Tell the agent what to do instead", role: "reject-with-feedback" }],
+    },
   });
-  let queued = sessionDecision(shown);
+  let queued = sessionDecision(shown, "Ship from main?");
   const board: BoardSnapshot = {
     items: [{
       kind: "session", id: "sess-1", title: "Shell worker", groupId: "proj-1", projectName: "Alpha",
-      column: "needs-input", status: "waiting", detail: "Which branch?",
+      column: "needs-input", status: "waiting", detail: "Waiting for an answer",
       createdAt: "2026-12-16T00:00:00Z", updatedAt: "2026-12-16T00:00:00Z",
     }],
   };
@@ -756,21 +760,26 @@ test("an inline text answer is held for review when the request changed after th
     stdin.send("c");
     await waitForCondition(() => latestState?.focus === "composer");
     stdin.send("Use the release branch");
-    queued = sessionDecision(changed);
+    queued = sessionDecision(changed, changedQuestion);
     await waitForCondition(() => {
       const listed = latestState?.decisions.decisions[0];
       return listed?.kind === "session" && listed.prompt.revision === changed;
     }, 6000);
-    stdin.send("\r");
+    stdin.send("\r\r");
     await waitForCondition(() => latestState?.statusMessage === DECISION_DRIFT_NOTICE || answers().length > 0);
     assert.deepEqual(answers().map(body => body.revision), []);
     await waitForCondition(() => latestState?.overlays.at(-1)?.kind === "decision-inline" && latestState.focus === "composer");
+    await waitForCondition(() => stdout.vt.text().includes(changedQuestion));
     stdin.send("\r");
     await waitForCondition(() => answers().length > 0);
     assert.deepEqual(answers().map(body => [body.promptId, body.revision, body.text]), [[7, changed, "Use the release branch"]]);
     await waitForCondition(() => latestState?.overlays.length === 0 && latestState.focus === "navigation");
     stdin.send("q");
-    await runPromise;
+    const quit = await Promise.race([
+      runPromise.then(result => result.exitReason),
+      new Promise<string>(resolve => { setTimeout(resolve, 2000, "timeout").unref(); }),
+    ]);
+    assert.equal(quit, "quit");
   } finally {
     abort.abort();
     await runPromise.catch(() => {});

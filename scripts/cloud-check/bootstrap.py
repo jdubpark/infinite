@@ -21,11 +21,18 @@ allowed = {"worker.py", "project.py", "npm-shell.sh", "toolchain.json", "snapsho
 interrupted = 0
 reading_frame = False
 capacity_socket = None
+slot = sys.argv[2] if len(sys.argv) > 2 else "full"
+job_deadline = None
+timed_out = False
 BUSY_LINE = "INFINITE-CHECK-BUSY-v1"
 READY_LINE = "INFINITE-CHECK-READY-v3"
 DEFAULT_FRAME_READ_TIMEOUT = 120.0
+FOCUSED_SLOTS = 2
+FOCUSED_FREE_KIB = 2 * 1024 * 1024
+JOB_SECONDS = {"full": 2 * 60 * 60, "focused": 30 * 60}
+TIMED_OUT = 124
 def admit_workspace():
-    if len(sys.argv) != 2:
+    if len(sys.argv) not in (2, 3) or slot not in JOB_SECONDS:
         raise RuntimeError("missing workspace selection")
     expected = sys.argv[1]
     if expected != "-" and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", expected):
@@ -44,18 +51,35 @@ def admit_workspace():
             if expected == "-" or marker.read(66) not in (label, label + b"\n"):
                 raise RuntimeError("runner does not belong to the selected workspace")
 
+def available_memory():
+    for row in pathlib.Path("/proc/meminfo").read_text().splitlines():
+        if row.startswith("MemAvailable:"):
+            return int(row.split()[1])
+    return 0
+
 def reserve_capacity(expected):
     """Hold a guest-wide, kernel-released reservation for this workspace."""
     name = "\0infinite-check-capacity-" + hashlib.sha256(expected.encode("ascii")).hexdigest()
-    reservation = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        reservation.bind(name)
-    except OSError as error:
-        reservation.close()
-        if error.errno == errno.EADDRINUSE:
+    names = [name]
+    if slot == "focused":
+        if available_memory() < FOCUSED_FREE_KIB:
             return None
-        raise
-    return reservation
+        names = [f"{name}-focused-{index}" for index in range(FOCUSED_SLOTS)]
+    for candidate in names:
+        reservation = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            reservation.bind(candidate)
+            return reservation
+        except OSError as error:
+            reservation.close()
+            if error.errno != errno.EADDRINUSE:
+                raise
+    return None
+
+def out_of_time():
+    global timed_out
+    timed_out = job_deadline is not None and time.monotonic() > job_deadline
+    return timed_out
 
 def on_signal(number, _frame):
     global interrupted
@@ -132,7 +156,7 @@ def await_fallback(child):
             stop_group(child.pid)
             child.wait()
             return code
-        if interrupted or disconnected():
+        if interrupted or disconnected() or out_of_time():
             number = interrupted or signal.SIGTERM
             try:
                 os.killpg(child.pid, signal.SIGTERM)
@@ -215,12 +239,13 @@ def launch_systemd(base, env, token, systemd):
     unit = "iv-" + token + ".service"
     command = [systemd_run, "--user", "--quiet", "--wait", "--collect", "--pipe",
                "--unit=" + unit, "--property=KillMode=control-group",
-               "--property=TimeoutStopSec=5s", "--working-directory=" + str(base)]
+               "--property=TimeoutStopSec=5s", f"--property=RuntimeMaxSec={JOB_SECONDS[slot] + 60}",
+               "--working-directory=" + str(base)]
     command.extend("--setenv=" + key + "=" + value for key, value in env.items())
     command.extend(["--", sys.executable, "worker.py"])
     child = subprocess.Popen(command, cwd=base, stdin=subprocess.DEVNULL)
     while child.poll() is None:
-        if interrupted or disconnected():
+        if interrupted or disconnected() or out_of_time():
             subprocess.run([systemctl, "--user", "stop", unit], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
             try:
                 return child.wait(timeout=7), True
@@ -283,6 +308,7 @@ try:
         env["INFINITE_CHECK_RUN_ID"] = run_id
         env["INFINITE_CHECK_HOME"] = private_home
         systemd = systemd_probe(token, base, env)
+        job_deadline = time.monotonic() + JOB_SECONDS[slot]
         try:
             if systemd:
                 code, cancelled = launch_systemd(base, env, token, systemd)
@@ -291,7 +317,10 @@ try:
                 cancelled = bool(interrupted)
         finally:
             cleanup_docker(run_id, base)
-        if cancelled and not code:
+        if timed_out:
+            sys.stderr.write(f"remote bootstrap: the {slot} job passed its {JOB_SECONDS[slot]} second limit\n")
+            code = TIMED_OUT
+        elif cancelled and not code:
             code = 128 + (interrupted or signal.SIGTERM)
         raise SystemExit(code)
 except (EOFError, OSError, RuntimeError, tarfile.TarError, subprocess.SubprocessError) as error:

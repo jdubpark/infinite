@@ -34,7 +34,7 @@ export const spritesConfigSchema = z.object({
   golden: goldenToolchainSchema.optional(),
   members: z.strictObject({
     projects: z.array(z.string().min(1)),
-    roles: z.array(z.enum(memberRoles)).default(() => [...memberRoles]),
+    roles: z.array(z.enum([...memberRoles, "intent-checker"])).default(() => [...memberRoles]),
     setup: z.record(z.string().regex(/^[a-z0-9-]+$/), teamCommandSchema).optional(),
     setupInputs: z.array(ownedPathSchema).optional(),
   }).optional(),

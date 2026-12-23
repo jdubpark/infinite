@@ -75,6 +75,12 @@ const STATUS_RANK: Record<Assumption["status"], number> = { refuted: 0, unchecke
 const CRITICALITY_RANK: Record<Assumption["criticality"], number> = { outcome: 0, plan: 1, detail: 2 };
 const idNumber = (id: string): number => Number(id.match(/\d+$/)?.[0] ?? 0);
 
+export function relayAssumptions({ assumptions, questions }: ObjectiveRecord): Assumption[] {
+  const linked = new Set(questions.filter(item => item.state !== "dismissed").flatMap(item => item.assumptions));
+  return assumptions.filter(item => item.origin !== "member" && (item.origin === "owner" ||
+    item.ownerPinned || item.criticality === "outcome" || linked.has(item.id) || item.evidence.some(ref => ref.startsWith("rating:"))));
+}
+
 export function registerDigestFor(record: ObjectiveRecord): RegisterDigest {
   const assumptions = record.assumptions.filter(item => item.origin !== "member")
     .sort((a, b) => STATUS_RANK[a.status] - STATUS_RANK[b.status] || CRITICALITY_RANK[a.criticality] - CRITICALITY_RANK[b.criticality] || idNumber(a.id) - idNumber(b.id))

@@ -14,6 +14,7 @@ import { intakeConfigSchema } from "./intake-types.js";
 import { missionLineupSchema } from "./mission-types.js";
 import { evalHostSchema } from "./eval-config.js";
 import { permissionAgentConfigSchema } from "./permission-agent-config.js";
+import { validateDecisionDirectory } from "./permission-decision-keys.js";
 import { mcpConfigSchema } from "./mcp-types.js";
 import { egressConfigSchema } from "./egress.js";
 import { MirroredProjects } from "./mirrored-projects.js";
@@ -300,6 +301,7 @@ function credentialInside(directory: string, file: string) {
 }
 
 export function validateReviewerDirectory(config: Config) {
+  validateDecisionDirectory(config);
   const reviewer = config.permissionAgent?.nanocode;
   if (!reviewer) return;
   const parent = dirname(reviewer.authFile);

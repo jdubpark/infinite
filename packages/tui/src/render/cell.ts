@@ -152,6 +152,8 @@ const EMOJI_RE = /\p{Emoji}/u;
 const REGIONAL_INDICATOR_PAIR_RE = /^\p{Regional_Indicator}{2}/u;
 const ZERO_WIDTH_CLUSTER_RE = /^[\p{Control}\p{Mark}\p{Format}\uFE00-\uFE0F]+$/u;
 const CONTROL_CHAR_STRIP_RE = /[\x00-\x1f\x7f-\x9f]/g;
+const LINK_SCHEME_RE = /^(?:https?|mailto):/i;
+const MAX_LINK_BYTES = 2_048;
 
 const EAST_ASIAN_WIDE_RANGES: readonly (readonly [number, number])[] = [
   [0x1100, 0x115f],
@@ -392,7 +394,8 @@ export function wrapWidth(text: string, maxWidth: number): string[] {
 }
 
 export function sanitizeHyperlinkUrl(url: string): string {
-  return url.replace(CONTROL_CHAR_STRIP_RE, "").trim();
+  const clean = url.replace(CONTROL_CHAR_STRIP_RE, "").trim();
+  return LINK_SCHEME_RE.test(clean) && Buffer.byteLength(clean, "utf8") <= MAX_LINK_BYTES ? clean : "";
 }
 
 export class CellGrid {
@@ -571,14 +574,6 @@ export class CellGrid {
       out += cell.grapheme;
     }
     return out;
-  }
-
-  toPlainLines(): string[] {
-    const lines: string[] = [];
-    for (let y = 0; y < this.height; y += 1) {
-      lines.push(this.rowText(y));
-    }
-    return lines;
   }
 }
 

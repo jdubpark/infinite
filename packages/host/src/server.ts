@@ -6,7 +6,6 @@ import { connectTerminals, terminalPages } from "./terminal-stream.js";
 import { connectNativeFrontends } from "./native-bridge.js";
 import { proxyNativeHttp } from "./native-http.js";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { existsSync, realpathSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
@@ -109,13 +108,14 @@ import { HostPermissionPipeline, PermissionOwnerControls, closeRejectsOnDirectio
 import { registerPermissionControlRoutes } from "./permission-control-routes.js";
 import { permissionRateFlags, registerPermissionReviewRoutes } from "./permission-review-routes.js";
 import { PermissionMeasurements, permissionMeasurementsModule } from "./evidence/permission-measurements.js";
-import { hostProtectedPaths, permissionAgentSettings } from "./permission-agent-config.js";
+import { hostReviewers } from "./permission-host-reviewers.js";
 import { createPermissionAgentCore } from "./permission-core.js";
 import { realHostPath } from "./permission-shell.js";
-import { createCliTurnLauncher, reviewerPathFacts, type PermissionTurnGate } from "./permission-reviewer.js";
+import type { PermissionTurnGate } from "./permission-reviewer.js";
 import { PermissionReplayJobs } from "./permission-replay.js";
 import { permissionWriteFence, type PermissionFence } from "./permission-write-fence.js";
 import { PERMISSION_REPLAY_PATH, permissionAgentStatus, registerPermissionAgentRoutes } from "./permission-agent-routes.js";
+import { DecisionMonitor } from "./permission-decision-monitor.js";
 import { LinearService } from "./linear.js";
 import { goalActionSchema, goalExtendSchema, goalSteerSchema, goalOutcomeSchema, goalParallelismSchema } from "./goal-types.js";
 import { createProjectGroupSchema, projectGroupIdSchema, updateProjectGroupSchema } from "./project-group-types.js";
@@ -337,28 +337,27 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     permissionMeasurements = new PermissionMeasurements(evidence);
   } catch { permissionMeasurements = undefined; }
   const permissionTurnGate: { hold?: PermissionTurnGate } = {};
+  const decisionMonitor = config.permissionAgent?.decisionReview?.mode === "live" ? new DecisionMonitor() : undefined;
+  const noSavedGrants = () => permissionDelegation?.statusFor("owner").savedProjectGrants === 0;
   const permissionCoreOptions = {
-    settings: () => permissionAgentSettings(config),
-    launcher: createCliTurnLauncher({ agents: config.agents, teams: config.teams, nanocode: config.permissionAgent?.nanocode, isolation: config.permissionAgent?.isolation, gate: turn => permissionTurnGate.hold?.(turn) ?? true, onUsage: usage => permissionMeasurements?.recordUsage(usage) }),
+    ...hostReviewers(config, options.configFile, turn => {
+      if (config.permissionAgent?.decisionReview && turn.purpose === "replay" && !noSavedGrants()) return false;
+      return permissionTurnGate.hold?.(turn) ?? true;
+    }, usage => permissionMeasurements?.recordUsage(usage)),
     results: permissionMeasurements,
-    facts: {
-      protectedPaths: hostProtectedPaths(config, fileURLToPath(new URL("../../../", import.meta.url)), options.configFile ? [options.configFile] : []),
-      ...reviewerPathFacts(config.permissionAgent?.nanocode),
-      releaseCommands: config.permissionAgent?.releaseCommands ?? [],
-    },
   };
   void permissionCoreOptions.launcher.prepare();
   const permissionCore = createPermissionAgentCore({ ...permissionCoreOptions, resolvePath: realHostPath });
   permissionAgent.core = permissionCore;
   const permissionReplays = permissionMeasurements
-    ? new PermissionReplayJobs({ core: () => createPermissionAgentCore({ ...permissionCoreOptions, purpose: "replay" }), measurements: permissionMeasurements,
+    ? new PermissionReplayJobs({ core: () => createPermissionAgentCore({ ...permissionCoreOptions, purpose: "replay" }), measurements: permissionMeasurements, noSavedGrants,
       onSettled: () => { void teams.permissionAuthorityChanged().catch(() => {}); } })
     : undefined;
   const permissionState = permissionJournal ? openPermissionPipelineState(evidence) : undefined;
   const permissionControls = permissionJournal && permissionState ? new PermissionOwnerControls(permissionJournal, permissionState) : undefined;
   if (permissionAgent.core && permissionJournal && permissionDelegation && permissionState)
     permissionAgent.pipeline = new HostPermissionPipeline({
-      core: permissionAgent.core, journal: permissionJournal, delegation: permissionDelegation, state: permissionState,
+      core: permissionAgent.core, journal: permissionJournal, delegation: permissionDelegation, state: permissionState, monitor: decisionMonitor,
       halted: projectId => halt.check({ projectId }).state === "halted",
       haltEpoch: projectId => halt.epoch(projectId),
     });
@@ -411,7 +410,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     backfillOutcomes(); syncCosts();
   };
   let outboxTimer: NodeJS.Timeout | undefined;
-  const closeEvidence = () => { baseScanner?.close(); clearInterval(evidenceSweep); clearInterval(outboxTimer); fuse.stop(); evalHost.close(); evidence.close(); };
+  const closeEvidence = () => { permissionCoreOptions.decisions?.transport.close(); baseScanner?.close(); clearInterval(evidenceSweep); clearInterval(outboxTimer); fuse.stop(); evalHost.close(); evidence.close(); };
   missions.useUsage(usage);
   usage.useResolvers({
     goalOfRun: runId => { const goal = goals.list().find(value => value.cycles.some(cycle => cycle.teamId === runId)); return goal ? { id: goal.id, title: goal.title } : undefined; },
@@ -1142,7 +1141,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     const rateWindow = (windowMs: number) => journal!.rates({ scope: "host", since: new Date(now - windowMs).toISOString(), until: new Date(now).toISOString() });
     let rates: { lastHour: ReturnType<PermissionJournal["rates"]>; lastDay: ReturnType<PermissionJournal["rates"]> } | null = null;
     if (journal) { try { rates = { lastHour: rateWindow(HOUR_MS), lastDay: rateWindow(DAY_MS) }; } catch { rates = null; } }
-    const agentStatus = permissionAgentStatus(permissionCore, permissionMeasurements, permissionReplays);
+    const agentStatus = permissionAgentStatus(permissionCore, permissionMeasurements, permissionReplays, res.locals.role === "owner" ? decisionMonitor : undefined);
     const agent = permissionAgent.pipeline && permissionDelivery.active() && agentStatus.readiness.ready ? "active" : "inactive";
     res.json({ agent, policyVersion: PERMISSION_POLICY_VERSION, interruptClasses: [...INTERRUPT_CLASSES],
       ...permissionDelegation.statusFor(res.locals.role), rates, rateFlags: permissionRateFlags(journal, now),
@@ -2037,13 +2036,13 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   app.use("/api", (_req, res) =>
     res.status(404).json({ code: "route-not-found", error: "Endpoint not found" }),
   );
-  const serveWeb = express.static(fileURLToPath(new URL("../../../apps/web/dist/", import.meta.url)));
-  app.use((req, res, next) => {
-    if (config.browserSessions === false) return res.status(503).type("html").send(
+  app.use((_req, res) => config.browserSessions === false
+    ? res.status(503).type("html").send(
       "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Browser sign-in disabled</title><main><h1>Browser sign-in is disabled</h1><p>Do not enter a device key here. Connect with a paired CLI or native app.</p></main></html>",
-    );
-    serveWeb(req, res, next);
-  });
+    )
+    : res.status(404).type("html").send(
+      "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>No browser client</title><main><h1>This host has no browser client</h1><p>Do not enter a device key here. Connect with a paired CLI, the phone app, or the Mac app.</p></main></html>",
+    ));
   app.use((error: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
       if (error instanceof TeamError) return res.status(error.status).json({ code: error.code, error: error.message });
       if (error instanceof CatalogError) return res.status(error.statusCode).json({ code: "understanding-catalog", error: error.message });

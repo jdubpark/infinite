@@ -23,7 +23,7 @@ Wave 3B eliminates remaining implicit state machines across the macOS core and d
   - `CmuxCreationState` (`idle`, `pending`, `clearing(previous:)`) and `creationReceiptLoaded` gate terminal creation until the persisted receipt loads, keep the pending creation banner visible while clearing is in flight, and restore the previous record if persistence fails.
   - `CmuxOutputBuffer` bounds queued events and bytes via `LockFreeInt64` counters from `InfiniteCore`, retaining queue budget until consumer delivery finishes.
 - **Mission, team, halt, usage, and core connection models**:
-  - `MutationState` (`idle`, `sending(pending:)`, `unconfirmed(TeamMutation)`) and `TeamModel.ReadCoverage` (`listSeedOnly`, `fullRead(latestListRow:)`) prevent unconfirmed mutations from drifting from `busy` and ensure `behind` applies only after a full team read.
+  - `MutationState` (`idle`, `sending(pending:)`, `unconfirmed(TeamMutation)`) and `TeamLoadState` (`loading(seed:error:)`, `listSeed(_:error:)`, `loaded(_:latestListRow:)`) prevent unconfirmed mutations from drifting from `busy` and ensure `behind` applies only after a full team read.
   - `HaltView.State` (`readable(host:projects:)`, `unreadable`) and `HaltState.Scope` (`host`, `project(String)`) discard any host/project halt fields fail-closed when `readable` is false and forbid empty project IDs.
   - `SessionList.SyncCursor` (`unversioned`, `versioned(String)`) admits only host-validated `[A-Za-z0-9_-]` version tokens (1–128 bytes).
   - `CmuxConnection.ConnectionState` (`disconnected`, `connected(CmuxClientOwner)`) and `CmuxClientOwner.Attachment` (`detached`, `attached(CmuxOutputRelay)`) ensure FFI output callbacks cannot outlive or float free of the client handle.

@@ -99,18 +99,6 @@ export function scopeState(
   return pending;
 }
 
-export function fuseCheck(
-  launches: readonly FuseLaunchRecord[],
-  trips: readonly FuseTripRecord[],
-  projectId: string,
-  limits: FuseLimits,
-  now: number,
-): FuseState {
-  const host = scopeState(launches, trips, "host", undefined, limits.host, now);
-  if (host.state === "open") return host;
-  return scopeState(launches, trips, "project", projectId, projectLimit(limits, projectId), now);
-}
-
 export function workLaunch(input: {
   launchId: string;
   projectId: string;

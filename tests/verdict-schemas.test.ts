@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { VERDICT_LIMITS, criteriaRowsSchema, runAssessmentSchema, verdictReportSchema } from "../packages/host/src/verdict-types.js";
+import { VERDICT_LIMITS, criteriaRowsSchema, verdictReportSchema } from "../packages/host/src/verdict-types.js";
 import { teamGoalContextSchema, teamProjectSchema, teamReportSchema } from "../packages/host/src/team-types.js";
 
 const criterion = (n: number, extra: Record<string, unknown> = {}) => ({
@@ -70,12 +70,4 @@ test("the evaluator setting and the run fields stand alone", () => {
     ["an unknown status", [row(1, { status: "achieved" })]],
   ];
   for (const [name, criteria] of refused) assert.equal(teamGoalContextSchema.safeParse({ ...context, criteria }).success, false, `${name} is refused in a context`);
-  const assessment = {
-    verdictId: "00000000-0000-4000-8000-000000000002", revision: 1, head: "a".repeat(40), kind: "reviewed", result: "met",
-    counts: { met: 1, notMet: 0, inconclusive: 0, pendingOwner: 1 },
-    criteria: [{ id: "c1", state: "met" }, { id: "c2", state: "pending-owner" }], at: "2030-01-01T00:00:00.000Z",
-  };
-  assert.equal(runAssessmentSchema.safeParse(assessment).success, true);
-  assert.equal(runAssessmentSchema.safeParse({ ...assessment, note: "text" }).success, false, "a key outside the type is refused");
-  assert.equal(runAssessmentSchema.safeParse({ ...assessment, reason: "other" }).success, false);
 });

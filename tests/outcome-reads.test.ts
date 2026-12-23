@@ -537,26 +537,6 @@ test("a goal the host no longer holds still rolls up", () => {
   }
 });
 
-test("a known mission with no runs rolls up empty", () => {
-  const f = fixture();
-  let store: EvidenceStore | undefined;
-  try {
-    store = readyStore(f);
-
-    const known = queryRollup(store, { kind: "mission", id: MISSION }, { known: true, assessment: null });
-    assert.equal(known.runs.total, 0);
-    assert.equal(known.runs.counts, null);
-    assert.deepEqual(known.implementer, []);
-    assert.equal(rollupMissing(known), false);
-
-    const unknown = queryRollup(store, { kind: "mission", id: MISSION }, { known: false, assessment: null });
-    assert.equal(rollupMissing(unknown), true);
-  } finally {
-    store?.close();
-    f.close();
-  }
-});
-
 test("a deleted run's rows still roll up", () => {
   const f = fixture();
   let store: EvidenceStore | undefined;

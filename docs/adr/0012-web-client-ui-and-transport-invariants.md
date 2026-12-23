@@ -1,6 +1,6 @@
 # ADR-0012: Web Client UI, Transport, Freshness, and Cost Accounting Invariants
 
-- **Status**: Accepted
+- **Status**: Retired on 2026-12-22, when the web client was removed. The decisions apply again if the client returns from Git history (commit `16d9f31a` and earlier).
 - **Scope**: `apps/web/src/`
 
 ## Context

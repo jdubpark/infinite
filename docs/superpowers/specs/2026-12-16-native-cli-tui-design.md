@@ -42,7 +42,7 @@ Create a workspace package at `packages/tui` with zero native dependencies. Lazy
 ```mermaid
 flowchart TB
   CLI["infinite CLI (client-entry.ts)"] --> Guard["TerminalSessionGuard (raw, alt-screen, Kitty, mouse, focus)"]
-  CLI --> Store["Workbench Store (reducers + IdempotentActionStore)"]
+  CLI --> Store["Workbench Store (reducers + mutation guard)"]
   Store --> Sync["LiveSyncEngine (SSE /api/events + bounded pollers)"]
   Store --> Drafts["localDraftStore (encrypted mode-0600 drafts)"]
   Sync --> Host["Infinite Host API + WebSocket terminal stream"]
@@ -102,7 +102,7 @@ The Workbench Store and View-Model layer stay strictly decoupled from the CellGr
 
    - Overrides are available via `/theme auto|paper|dark|ansi`, `INFINITE_THEME`, and `NO_COLOR`.
    - Every color state obeys `DESIGN.md`'s **State With Words** rule: every glyph pairs with a readable state label so `NO_COLOR` and colorblind users lose zero meaning.
-   - Uses OSC 8 hyperlinks for Linear URLs, PR links, and repository file paths, and OSC 52 for copy-to-clipboard (`y`) over both local terminals and SSH.
+   - Uses OSC 8 hyperlinks for Linear URLs and PR links, limited to `http`, `https`, and `mailto` addresses of at most 2,048 bytes, and OSC 52 for copy-to-clipboard (`y`) over both local terminals and SSH.
 5. **Embedded Color Terminal Preview (`@xterm/headless`)**:
    - Reuses `@xterm/headless` (already a dependency in [packages/host/package.json](../../../packages/host/package.json#L20)) to convert live PTY output and snapshots directly into `CellGrid` cells, so Team member logs and Session terminal previews preserve full ANSI colors, cursor placement, and box drawing.
 
@@ -335,7 +335,7 @@ stateDiagram-v2
 - **Fail-closed mutations**: entering `DegradedGrace` disables all submit, answer, and control actions immediately.
 - **No flicker or layout jump**: cached data stays rendered in place; the 3-second stale timer pauses while the terminal is unfocused (`CSI O`) and resets on focus (`CSI I`) with an immediate refresh. After 3 focused seconds, the fixed top-bar status slot transitions from `● live` to `▲ stale · last 14:22:08` and mutating surfaces dim without shifting any line.
 
-### Idempotent mutation and receipt guard (`IdempotentActionStore`)
+### Idempotent mutation and receipt guard (`state/actions.ts`)
 
 - Every mutating request allocates a `requestId` UUID before dispatch and records `{ targetKey, revision, payload, requestId, state: "in-flight" }`.
 - On HTTP `4xx`, the pending entry clears and the host's exact error prints in the fixed status slot.
@@ -354,7 +354,7 @@ packages/tui/
     terminal/
       guard.ts                    # TerminalSessionGuard (raw, alt-screen, Kitty, mouse, focus, suspend)
       probe.ts                    # OSC 11 background luminance + color depth detection
-      clipboard.ts                # OSC 52 copy + OSC 8 hyperlink builder
+      clipboard.ts                # OSC 52 copy
     render/
       cell.ts                     # CellGrid, grapheme width (Intl.Segmenter + wcwidth)
       diff.ts                     # Differential ANSI emitter + DEC 2026 sync output
@@ -369,7 +369,7 @@ packages/tui/
     state/
       store.ts                    # Pure reducer state tree + navigation stack
       sync.ts                     # LiveSyncEngine (SSE + bounded pollers + 3s focus-aware freshness)
-      actions.ts                  # IdempotentActionStore (requestId, revision pinning, uncertain hold)
+      actions.ts                  # Mutation reducers (requestId, revision pinning, uncertain hold)
       composer.ts                 # Multi-line buffer, cursor/word editing, paste pills, localDraftStore bridge
     views/
       frame.ts                    # Top bar, toggleable rail, docked composer, status footer, overlays
@@ -418,7 +418,7 @@ All verification runs on InfiniteBox via `npm run check` or `python3 scripts/clo
 ## 9. Phased rollout
 
 1. **Phase 1: `@infinite/tui` core engine.** Build `CellGrid`, the DEC 2026 diff emitter, the input decoder (Kitty, mouse, paste, focus), `TerminalSessionGuard`, adaptive themes, the multi-line composer with `localDraftStore`, and `VirtualTerminal` tests.
-2. **Phase 2: Workbench shell, Board `[1]`, and Decisions `[2]`.** Wire bare `infinite` launch, `infinite board`, `infinite decisions`, the `Ctrl+K` palette, `/` and `@` popups, `LiveSyncEngine`, `IdempotentActionStore`, and the seeded state-machine simulator.
+2. **Phase 2: Workbench shell, Board `[1]`, and Decisions `[2]`.** Wire bare `infinite` launch, `infinite board`, `infinite decisions`, the `Ctrl+K` palette, `/` and `@` popups, `LiveSyncEngine`, the mutation guard, and the seeded state-machine simulator.
 3. **Phase 3: Team and Mission split-pane inspectors.** Replace `team-watch-board.ts` and `mission-watch.ts` TTY loops with full Blackboard + Markdown Detail, Overview, `@xterm/headless` live member screens, Jevcode Brief, inline steering and answering, and Mission-to-Subteam drill-down.
 4. **Phase 4: Swarm `[3]` and Session Workbench `[4]`.** Add Swarm Lanes/Wall/Code Areas, Session Chat (Markdown, collapsible tool calls, delivery receipts), live terminal monitor preview, Files browser, and zero-flicker `Ctrl+G` / `Ctrl+]` handoff to full PTY and `--local-ui`.
 5. **Phase 5: System `[5]` and optional push topics.** Add Resources, Usage/Cost, Fuse & Halt, Owner Permissions Log, Workspace Understanding, and optional `decisions` and `board` SSE topics on `/api/events`.

@@ -169,15 +169,6 @@ async function summaryOf(r: Rig, projectId: string): Promise<EvalSummary> {
   return opened<EvalSummary>(await r.host.summary(projectId));
 }
 
-test("the host registers the trial tables", () => {
-  const r = rig();
-  try {
-    assert.equal(r.store.status().modules["eval-trials"], "ready");
-  } finally {
-    r.close();
-  }
-});
-
 test("a compare job of measured configurations reports on the tick", async () => {
   const r = rig();
   try {

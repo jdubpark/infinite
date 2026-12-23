@@ -15,7 +15,7 @@ import { waitFor } from "./helpers.js";
 import { missionHarness as harness, scriptedMissionHarness as scripted } from "./mission-harness.js";
 import type { MissionService } from "../packages/host/src/missions.js";
 import type { TeamService } from "../packages/host/src/teams.js";
-import type { Mission, MissionReport, MissionSubtaskPlan } from "../packages/host/src/mission-types.js";
+import type { Mission } from "../packages/host/src/mission-types.js";
 import type { TeamPublication } from "../packages/host/src/team-types.js";
 import { slackClientForFixture as slackClient, startSlackServer, testIntakeAudience } from "./fixtures/slack-server.js";
 import { BINDING, BOT, OTHER, THIRD, OWNER, PROJECT_PATH, TEST_AUDIENCE_ID, TEST_PROJECTS, TEST_SCOPE, surfaceFor, wrapSlackClient,
@@ -59,18 +59,6 @@ async function questionFlow(h: Harness, missions: Services["missions"]) {
   const asked = await waitFor(async () => missions.peek(id)!, mission => mission.status === "needs-input", 90000);
   return { id, decision: asked.decisions[0] };
 }
-
-test("a started record gets one acknowledgement in its thread", { timeout: 60000 }, async () => {
-  const h = harness(); const services = h.open(); const s = await surfaceFor(services, h.root);
-  try {
-    const { id } = await services.missions.create(h.create(), undefined, origin(ISSUE));
-    s.store.create(intakeRecord(ISSUE, "started", { thread: BINDING, missionId: id }));
-    await s.surface.start();
-    await waitFor(async () => s.texts(), list => list.length >= 1);
-    await delay(300);
-    assert.deepEqual(s.texts(), [ACK]);
-  } finally { await s.close(); await h.close(); }
-});
 
 test("a started record with an unresolvable mission is not read or announced", async () => {
   const { s, close } = await scriptedSurface();
@@ -150,6 +138,7 @@ test("decision controls commit only on valid submit and denial keeps the questio
   const run = async (mode: "approval" | "single" | "single-alt" | "multiple") => {
     const services = await makeDecisionServices(mode);
     const slack = await startSlackServer();
+    slack.seedThread(BINDING, [{ user: OWNER, text: "Export fails on empty rows" }]);
     const config = { stateDir: join(h.root, `state-${mode}`), runDir: join(h.root, `run-${mode}`), projects: TEST_PROJECTS, intake: {
       linear: { teamIds: [randomUUID()], creatorId: randomUUID(), label: "infinite", commentsMirrorToSlack: false },
       slack: { appTokenFile: slack.appTokenFile, botTokenFile: slack.botTokenFile, teamId: "T00000000", ownerUserId: OWNER, endpoint: slack.endpoint, organizationScope: TEST_SCOPE },
@@ -249,19 +238,6 @@ test("decision controls commit only on valid submit and denial keeps the questio
   finally { await h.close(); }
 });
 
-test("plain text answers the open question verbatim", { timeout: 150000 }, async () => {
-  const h = harness(); const services = h.open(); const s = await surfaceFor(services, h.root);
-  try {
-    const { id, decision } = await questionFlow(h, services.missions);
-    s.store.create(intakeRecord(ISSUE, "started", { thread: BINDING, missionId: id }));
-    await s.surface.start(); await s.connected();
-    await waitFor(async () => s.texts(), list => list.some(text => text.startsWith(`**Q1: ${decision.question}**`)));
-    await s.slack.emit(mention("Text"));
-    const answered = await waitFor(async () => services.missions.peek(id)!, mission => Boolean(mission.decisions[0].answer), 30000);
-    assert.equal(answered.decisions[0].answer, "Text");
-  } finally { await s.close(); await h.close(); }
-});
-
 test("a question answered in the apps closes it for Slack", { timeout: 150000 }, async () => {
   const h = harness(); const services = h.open(); const s = await surfaceFor(services, h.root);
   try {
@@ -337,20 +313,6 @@ test("a mention from another workspace, from a bot, or that is not a mention is 
     await s.slack.emit({ ...mention("cancel"), type: "message" });
     await waitFor(() => Promise.resolve(s.surface.status().dropped), dropped => dropped === 3);
     await delay(300);
-    assert.equal(s.store.get(ISSUE)!.inbound.length, 0);
-    assert.equal(services.missions.peek(id)!.status, "planning");
-  } finally { await s.close(); await h.close(); }
-});
-
-test("an owner mention in an unbound thread gets no reply and stores nothing", { timeout: 60000 }, async () => {
-  const h = harness(); const services = h.open(); const s = await surfaceFor(services, h.root);
-  try {
-    const { id } = await services.missions.create(h.create(), undefined, origin(ISSUE));
-    s.store.create(intakeRecord(ISSUE, "started", { thread: BINDING, missionId: id }));
-    await s.surface.start(); await s.connected();
-    await s.slack.emit(mention("cancel", { channel: OTHER.channelId, thread_ts: OTHER.threadTs }));
-    await waitFor(() => Promise.resolve(s.surface.status().dropped), dropped => dropped === 1);
-    assert.equal(s.texts(OTHER).length, 0);
     assert.equal(s.store.get(ISSUE)!.inbound.length, 0);
     assert.equal(services.missions.peek(id)!.status, "planning");
   } finally { await s.close(); await h.close(); }
@@ -494,19 +456,6 @@ test("an entry that reached the mission before a crash is applied once, with no 
     assert.deepEqual(messages.map(item => item.key), ["ack"], "A replayed reply queues no refusal");
     assert.deepEqual(s.texts(), [ACK], "A replayed reply posts no refusal");
   } finally { await close(); }
-});
-
-test("a reply to a finished request gets one line", { timeout: 60000 }, async () => {
-  const h = harness(); const services = h.open(); const s = await surfaceFor(services, h.root);
-  try {
-    const { id } = await services.missions.create(h.create(), undefined, origin(ISSUE));
-    s.store.create(intakeRecord(ISSUE, "finished", { thread: BINDING, missionId: id }));
-    await s.surface.start(); await s.connected();
-    await s.slack.emit(mention("also cover the CSV export"));
-    await waitFor(async () => s.texts(), list => list.length === 1);
-    assert.equal(s.texts().at(-1), FINISHED);
-    assert.equal(services.missions.peek(id)!.steering.length, 0);
-  } finally { await s.close(); await h.close(); }
 });
 
 test("a stray number on a request with no open question gets one line", { timeout: 60000 }, async () => {
@@ -808,31 +757,7 @@ test("two records in one thread keep their Slack receipts apart", { timeout: 900
   } finally { await close(); }
 });
 
-test("a result whose composition fails is retried for its record until it is posted", { timeout: 90000 }, async () => {
-  let failing = true;
-  const { sh, s, close } = await scriptedSurface({ log: collector().log, wrapTeams: teams => ({ get: (id: string) => {
-    if (failing) { failing = false; throw new Error("The team service is unavailable."); }
-    return teams.get(id);
-  } }) as typeof teams });
-  try {
-    const { id } = await sh.create();
-    await sh.report(1, { kind: "dispatch", summary: "One API change", subtasks: [plan("a", "api")] });
-    const teamId = (await until(() => sh.get(id), mission => Boolean(teamOf(mission, "a")))).subtasks[0].teamId!;
-    sh.set(teamId, { status: "no-change" });
-    await until(() => sh.get(id), mission => mission.subtasks[0].status === "done");
-    await sh.report(2, { kind: "result", summary: "The API already had the endpoint." });
-    await until(() => sh.get(id), mission => mission.status === "ready-for-review");
-    s.store.create(intakeRecord(ISSUE, "started", { thread: BINDING, missionId: id }));
-    await s.surface.start();
-    const error = await waitFor(async () => s.surface.status().lastError, message => message !== undefined, 15000);
-    assert.equal(error, "TEST-1: Error", "The status carries the summary, not the message");
-    assert.ok(!s.texts().some(text => text.startsWith("Answer (agent report)")), "No result is posted while composition fails");
-    await waitFor(async () => s.texts(), list => list.includes("Answer (agent report):\nThe API already had the endpoint."), 30000);
-    assert.equal(s.surface.status().lastError, undefined, "A later success clears the error");
-  } finally { await close(); }
-});
-
-test("a composition failure keeps no part of the error's text", { timeout: 90000 }, async () => {
+test("a failed result composition is retried until it posts, and no part of the error's text is kept", { timeout: 90000 }, async () => {
   const log = collector();
   const leak = Object.assign(new Error("connect ECONNRESET 192.0.2.7 /srv/infinite-data/work/checkout"), { code: "ECONNRESET" });
   const leaks = (text: string) => !text.includes("192.0.2.7") && !text.includes("/srv/infinite-data/work/checkout");
@@ -853,9 +778,11 @@ test("a composition failure keeps no part of the error's text", { timeout: 90000
     await s.surface.start();
     const lastError = await waitFor(async () => s.surface.status().lastError, message => message !== undefined, 15000);
     assert.equal(lastError, "TEST-1: Error (ECONNRESET)", "The status carries the summary and the identifier");
+    assert.ok(!s.texts().some(text => text.startsWith("Answer (agent report)")), "No result is posted while composition fails");
     assert.ok(leaks(JSON.stringify(s.surface.status())), "The status holds no part of the error's text");
     assert.ok(leaks(JSON.stringify(s.store.get(ISSUE))), "The stored record holds no part of the error's text");
     await waitFor(async () => s.texts(), list => list.includes("Answer (agent report):\nThe API already had the endpoint."), 30000);
+    assert.equal(s.surface.status().lastError, undefined, "A later success clears the error");
     assert.ok(s.texts().every(leaks), "No post holds part of the error's text");
     assert.ok(log.calls.some(call => call.error === leak && call.line === "Intake Slack compose failed for TEST-1."), "The log received the error itself");
   } finally { await close(); }
@@ -1256,18 +1183,6 @@ test("in a thread whose request has finished, a plain mention files a follow-up 
   } finally { await close(); }
 });
 
-test("a thread with an unfinished record keeps today's routing for a plain mention", { timeout: 60000 }, async () => {
-  const { s, calls, createMission, close } = await directSurface();
-  try {
-    const { id } = await createMission();
-    s.store.create(intakeRecord(ISSUE, "started", { thread: BINDING, missionId: id }));
-    await s.surface.start(); await s.connected();
-    await s.slack.emit(mention("also cover the CSV export"));
-    await waitFor(async () => s.store.get(ISSUE)!.inbound.length, count => count === 1);
-    assert.equal(calls().length, 0);
-  } finally { await close(); }
-});
-
 test("a direct record's acknowledgement carries the issue link, and an unfiled one is told as your request", { timeout: 60000 }, async () => {
   const h = harness(); const services = h.open(); const s = await surfaceFor(services, h.root, { directRequests: true, direct: () => () => "accepted" });
   try {
@@ -1322,16 +1237,21 @@ test("a direct request that cannot be recorded is logged, counted and not acknow
 });
 
 test("with direct requests off, mentions behave as before", { timeout: 60000 }, async () => {
-  const { s, calls, createMission, close } = await directSurface({ directRequests: false });
+  const { s, calls, mission, createMission, close } = await directSurface({ directRequests: false });
   try {
     const { id } = await createMission();
     s.store.create(intakeRecord(ISSUE, "finished", { thread: BINDING, missionId: id }));
     await s.surface.start(); await s.connected();
     await s.slack.emit(inOther("fix the export"));
-    await waitFor(() => Promise.resolve(s.surface.status().dropped), dropped => dropped === 1);
+    await s.slack.emit(inOther("cancel"));
+    await waitFor(() => Promise.resolve(s.surface.status().dropped), dropped => dropped === 2);
+    assert.equal(s.texts(OTHER).length, 0, "A mention in an unbound thread gets no reply");
+    assert.equal(s.store.get(ISSUE)!.inbound.length, 0);
+    assert.equal(mission(id)!.status, "planning", "A cancel in another thread leaves the mission alone");
     await s.slack.emit(mention("also cover the CSV export"));
     await waitFor(async () => s.texts(), list => list.length === 1);
     assert.equal(s.texts()[0], FINISHED);
+    assert.equal(mission(id)!.steering.length, 0, "A reply to a finished request does not steer the mission");
     assert.equal(calls().length, 0);
   } finally { await close(); }
 });

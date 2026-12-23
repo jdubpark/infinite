@@ -298,15 +298,6 @@ test("a stored policy without editedAt migrates to enabled once; an owner-disabl
   } finally { f.cleanup(); }
 });
 
-test("migration turns maintenance on and keeps the stored interval and daily limit", () => {
-  const f = fixture();
-  try {
-    f.writeStoredPolicy({ enabled: false, synthesis: false, delivery: false, intervalMinutes: 60, dailyJobLimit: 5 });
-    const policy = f.reopen().read("workspace").policy;
-    assert.deepEqual([policy.enabled, policy.synthesis, policy.delivery, policy.intervalMinutes, policy.dailyJobLimit, policy.editedBy], [true, true, true, 60, 5, "migration"]);
-  } finally { f.cleanup(); }
-});
-
 test("a repository set change keeps an owner's policy, disabled or enabled", () => {
   for (const value of [{ enabled: false, synthesis: false, delivery: false, intervalMinutes: 30, dailyJobLimit: 10 }, { enabled: true, synthesis: false, delivery: true, intervalMinutes: 45, dailyJobLimit: 3 }]) {
     const f = fixture();

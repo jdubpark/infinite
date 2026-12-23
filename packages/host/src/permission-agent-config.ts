@@ -14,6 +14,14 @@ const reviewerIsolation = z.strictObject({
 });
 export type ReviewerIsolationConfig = z.infer<typeof reviewerIsolation>;
 
+const decisionReview = z.strictObject({
+  mode: z.enum(["pilot", "live"]),
+  googleKeyFile: absolutePath,
+  jevKeyFile: absolutePath,
+}).refine(value => value.googleKeyFile !== value.jevKeyFile && dirname(value.googleKeyFile) === dirname(value.jevKeyFile),
+  "Use two distinct decision keys in one dedicated directory");
+export type DecisionReviewConfig = z.infer<typeof decisionReview>;
+
 const nanocodeReviewer = z.strictObject({
   binaryPath: absolutePath,
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
@@ -30,6 +38,7 @@ const strongProfile = z.union([teamModelProfileSchema, nanocodeProfile]);
 export type PermissionProfile = TeamModelProfile | (z.infer<typeof nanocodeProfile> & { sha256: string });
 
 export const permissionAgentConfigSchema = z.object({
+  decisionReview: decisionReview.optional(),
   isolation: reviewerIsolation.optional(),
   light: teamModelProfileSchema.optional(),
   nanocode: nanocodeReviewer.optional(),
@@ -41,6 +50,9 @@ export const permissionAgentConfigSchema = z.object({
   if (!block.nanocode && block.strong?.some(profile => profile.provider === "nanocode")) {
     context.addIssue({ code: "custom", path: ["nanocode"], message: "A strong Nanocode profile requires permissionAgent.nanocode" });
   }
+  if (block.decisionReview && (!block.strong?.some(profile => profile.provider === "claude") || !block.strong.some(profile => profile.provider === "nanocode"))) {
+    context.addIssue({ code: "custom", path: ["decisionReview"], message: "Decision review requires strong Claude and Nanocode reviewers" });
+  }
   const ids = new Set<string>();
   for (const [index, profile] of (block.strong ?? []).entries()) {
     if (ids.has(profile.id)) context.addIssue({ code: "custom", path: ["strong", index, "id"], message: "Strong profile IDs must be unique" });
@@ -50,6 +62,7 @@ export const permissionAgentConfigSchema = z.object({
 export type PermissionAgentConfig = z.infer<typeof permissionAgentConfigSchema>;
 
 export interface PermissionAgentSettings {
+  decisionReview?: DecisionReviewConfig;
   isolation?: ReviewerIsolationConfig;
   light?: TeamModelProfile;
   strong: PermissionProfile[];
@@ -79,6 +92,7 @@ export function permissionAgentSettings(config: {
 }): PermissionAgentSettings {
   const block = config.permissionAgent;
   return {
+    ...(block?.decisionReview ? { decisionReview: block.decisionReview } : {}),
     ...(block?.isolation ? { isolation: block.isolation } : {}),
     light: block?.light ?? config.teams?.lineup?.permissionReviewer,
     strong: (block?.strong ?? []).map(profile => {
@@ -95,12 +109,14 @@ export function hostProtectedPaths(config: {
   stateDir: string; runDir: string; socketDir?: string; keyFile: string;
   agents: Partial<Record<string, { command: string; args: string[]; appServerCommand?: string }>>;
   teams?: { commandPrefix?: { command: string } };
-  permissionAgent?: { nanocode?: NanocodeReviewerConfig; isolation?: ReviewerIsolationConfig };
+  permissionAgent?: { nanocode?: NanocodeReviewerConfig; isolation?: ReviewerIsolationConfig; decisionReview?: DecisionReviewConfig };
   cmux?: { hooksDir?: string };
 }, installRoot: string, extra: readonly string[] = []): string[] {
   const paths = [config.stateDir, config.runDir, config.socketDir, config.keyFile, protectedInstallPath(installRoot), config.cmux?.hooksDir, config.teams?.commandPrefix?.command, ...extra];
   const reviewer = config.permissionAgent?.nanocode;
   if (reviewer) paths.push(reviewer.binaryPath, dirname(reviewer.authFile));
+  const decisions = config.permissionAgent?.decisionReview;
+  if (decisions) paths.push(dirname(decisions.googleKeyFile));
   const isolation = config.permissionAgent?.isolation;
   if (isolation) paths.push(isolation.launcherDir, isolation.workRoot);
   for (const profile of Object.values(config.agents)) {

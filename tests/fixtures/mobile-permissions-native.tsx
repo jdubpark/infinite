@@ -46,14 +46,16 @@ export function Text({
   children,
   accessibilityRole,
   accessibilityLiveRegion,
+  numberOfLines,
 }: {
   children?: ReactNode;
   accessibilityRole?: string;
   accessibilityLiveRegion?: "none" | "polite" | "assertive";
+  numberOfLines?: number;
 }) {
   const role = accessibilityRole === "header" ? "heading" : accessibilityRole;
   const live = accessibilityLiveRegion === "none" ? "off" : accessibilityLiveRegion;
-  return <p role={role} aria-live={live}>{children}</p>;
+  return <p role={role} aria-live={live} data-lines={numberOfLines}>{children}</p>;
 }
 
 export function Pressable({

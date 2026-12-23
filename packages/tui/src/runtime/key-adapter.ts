@@ -1,4 +1,4 @@
-import { segmentGraphemes, stringWidth } from "../render/cell.js";
+import { segmentGraphemes } from "../render/cell.js";
 import {
   resolveInputAction,
   type KeymapContext,
@@ -85,16 +85,6 @@ export function keyEventToDecisionKeyInput(event: KeyEvent): DecisionKeyInput {
     metaKey: event.modifiers.meta,
     shiftKey: event.modifiers.shift,
   };
-}
-
-export function computeComposerDisplayColumn(composer: ComposerState): number {
-  const line = composer.displayLines[composer.cursor.line] ?? "";
-  if (line.length === 0 || composer.cursor.displayColumn <= 0) {
-    return 0;
-  }
-  const graphemes = segmentGraphemes(line);
-  const prefix = graphemes.slice(0, composer.cursor.displayColumn).join("");
-  return stringWidth(prefix);
 }
 
 export function isDecisionSurfaceActive(state: WorkbenchState): boolean {

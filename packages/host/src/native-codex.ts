@@ -19,9 +19,8 @@ import {
   type CodexEnvironmentPersistenceOptions,
   type CodexEnvironmentStore,
   type CodexExecutor,
-  type CodexSemver,
 } from "./codex-environment.js";
-export { CODEX_ENVIRONMENT_STATE_FILE, parseCodexUserAgentVersion, supportsCodexPaginatedHistory, type CodexSemver };
+export { CODEX_ENVIRONMENT_STATE_FILE, parseCodexUserAgentVersion, supportsCodexPaginatedHistory };
 
 export function validateNativeCodexArgs(args: string[], initialPrompt = "", allowEmpty = false) {
   const values = new Set(["-m", "--model", "-c", "--config", "-a", "--ask-for-approval", "-s", "--sandbox"]);

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { z } from "zod";
 import type { EvidenceModule, EvidenceTx } from "./types.js";
 import type { EvidenceStore } from "./store.js";
 import type { ReplayResultSummary, ReplayResults } from "../permission-core.js";
@@ -8,6 +9,11 @@ const MODULE = "permission-measurements";
 const RUNS = "permission_replay_runs";
 const CASES = "permission_replay_cases";
 const USAGE = "permission_turn_usage";
+const decisionSummary = z.object({
+  attempted: z.number().int().positive(),
+  allowed: z.number().int().nonnegative(),
+  primaryUnavailable: z.number().int().nonnegative(),
+});
 
 export const permissionMeasurementsModule: EvidenceModule = {
   name: MODULE,
@@ -98,8 +104,10 @@ export class PermissionMeasurements implements ReplayResults {
       if (integrity && (integrity.binding !== binding || integrity.setDigest !== row.set_digest || integrity.cases !== row.cases)) return undefined;
       const proof = sealed.proof;
       const validProof = Boolean(proof && proof.binding === binding && proof.setDigest === row.set_digest && proof.cases === row.cases);
+      const comparison = decisionSummary.safeParse(sealed.result?.decisionReview);
       return { id: row.id, binding: row.binding, setDigest: row.set_digest, startedAt: row.started_at, finishedAt: row.finished_at,
         ...(validProof ? { pilot: proof!.pilot } : {}),
+        ...(validProof && comparison.success ? { decisionReview: comparison.data } : {}),
         ...(typeof sealed.aborted === "string" && sealed.aborted.length > 0 ? { aborted: sealed.aborted } : {}),
         ...(integrity ? {} : { unauthenticated: true as const }),
         cases: row.cases, missRate: sealed.missRate, result: sealed.result };

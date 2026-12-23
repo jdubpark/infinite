@@ -294,7 +294,6 @@ export interface InspectorRenderContext {
   state: WorkbenchState;
   theme: ThemeTokens;
   composer: ComposerState;
-  composerDisplayColumn: number;
   nowMs: number;
   xtermPanes?: ReadonlyMap<string, XtermPane>;
   inspectorData?: InspectorDataBundle;

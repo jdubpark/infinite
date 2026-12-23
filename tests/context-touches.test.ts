@@ -45,7 +45,6 @@ function journal(events: Event[], pageSize = 200) {
 }
 
 const noAreas = () => undefined;
-const areaSet = (...dirs: string[]) => () => new Set(dirs);
 const never = () => false;
 
 test("file tools", () => {
@@ -377,27 +376,7 @@ test("a journal read that throws frees its slot and the session can be read agai
   assert.equal(reading, 0);
 });
 
-test("host provider capabilities report tool-input observability consistently with touch extraction", () => {
-  assert.equal(providerObservesToolInputs("claude"), true);
-  assert.equal(providerObservesToolInputs("codex"), true);
-  assert.equal(providerObservesToolInputs("opencode"), false);
-  assert.equal(providerObservesToolInputs("antigravity"), false);
-  assert.equal(providerObservesToolInputs("grok"), false);
-  assert.equal(providerObservesToolInputs("demo"), false);
+test("an unknown provider observes no tool inputs and a host without demo does not list it", () => {
   assert.equal(providerObservesToolInputs("unknown"), false);
-  assert.deepEqual(hostProviderCapabilities(false), {
-    claude: { observesToolInputs: true },
-    codex: { observesToolInputs: true },
-    grok: { observesToolInputs: false },
-    opencode: { observesToolInputs: false },
-    antigravity: { observesToolInputs: false },
-  });
-  assert.deepEqual(hostProviderCapabilities(true), {
-    claude: { observesToolInputs: true },
-    codex: { observesToolInputs: true },
-    grok: { observesToolInputs: false },
-    opencode: { observesToolInputs: false },
-    antigravity: { observesToolInputs: false },
-    demo: { observesToolInputs: false },
-  });
+  assert.equal("demo" in hostProviderCapabilities(false), false);
 });

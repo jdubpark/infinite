@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { TeamMember, TeamReport } from "../packages/host/src/team-types.js";
+import { memberLimit, type TeamMember, type TeamReport } from "../packages/host/src/team-types.js";
 import type { Stored, TeamServiceOptions } from "../packages/host/src/teams.js";
 import type { ReadRequest } from "../packages/host/src/read-request.js";
 import { memberEntryId, memberEntryPostSchema } from "../packages/host/src/evidence/member-entry.js";
@@ -222,6 +222,59 @@ test("a small scout stops at its cap and returns findings from its journal after
     assert.equal((await f.manager.state(reader.sessionId)).status, "exited");
     assert.equal(JSON.parse(readFileSync(join(reader.cwd, ".git", "infinite-team-context.json"), "utf8")).readOutput, "findings");
     await restarted.close(); await restarted.idle();
+  } finally { await close(); }
+});
+
+test("a damaged read record blocks only its own team after a restart, and a resume plans again within the limits", async () => {
+  const { f, teams, stored, report, nextReader, close } = openPool();
+  try {
+    report(stored.run.members[0]!, smallRead);
+    await nextReader();
+    await teams.close(); await teams.idle();
+    const saved = f.readRecord<Stored>("team", f.run.id);
+    const goal = saved.run.goal!, reads = structuredClone(saved.run.reads);
+    delete saved.run.goal;
+    saved.run.reads!.requests[0]!.phases[0]!.status = "settled";
+    const damaged = structuredClone(saved.run.reads);
+    f.writeRecord("team", f.run.id, saved);
+    const finished = randomUUID(), planned = randomUUID(), delivering = randomUUID(), healthy = randomUUID();
+    f.writeRecord("team", finished, { ...saved, run: { ...saved.run, id: finished, members: [], status: "ready-for-review" } });
+    f.writeRecord("team", healthy, { ...saved, run: { ...saved.run, id: healthy, reads } });
+    f.writeRecord("team", planned, { ...saved, run: { ...saved.run, id: planned, status: "needs-input",
+      tasks: [{ id: "edit", title: "Edit", instructions: "Edit.", acceptance: ["Done"], dependsOn: [], paths: ["src"], status: "integrated" }] } });
+    f.writeRecord("team", delivering, { ...saved, run: { ...saved.run, id: delivering, revision: 2, status: "planning" } });
+    const open = () => {
+      const service = f.openTeam();
+      return { service,
+        record: (id: string) => (service as unknown as { record(id: string): Stored }).record(id),
+        step: (item: Stored) => (service as unknown as { step(stored: Stored): Promise<void> }).step(item) };
+    };
+    const first = open();
+    const restored = first.record(f.run.id);
+    assert.deepEqual([restored.run.reads, restored.damagedReads?.value], [undefined, damaged]);
+    assert.equal(first.service.readPool.grantFor(restored, restored.run.members[0]!.memberId).allowanceLeft, 39);
+    assert.equal(memberLimit({ ...restored.run, goal }), goal.maxMembers + 1);
+    assert.equal(first.record(finished).run.status, "ready-for-review");
+    assert.deepEqual([first.record(healthy).run.reads, first.record(healthy).damagedReads], [reads, undefined]);
+    await first.step(restored);
+    assert.equal(restored.run.status, "blocked");
+    assert.match(restored.run.reason ?? "", /read requests is damaged/);
+    await waitFor(async () => { await first.step(restored); return !restored.halt; }, Boolean);
+    for (const id of [healthy, planned, delivering]) {
+      await first.step(first.record(id));
+      assert.equal(first.record(id).damagedReads?.planRevision, undefined);
+      assert.notEqual(first.record(id).run.blockCode, "damaged-read-state");
+    }
+    await first.service.close(); await first.service.idle();
+    const second = open();
+    const again = second.record(f.run.id);
+    assert.deepEqual([again.run.status, again.damagedReads?.value], ["blocked", damaged]);
+    assert.equal(second.service.statuses().find(item => item.id === f.run.id)?.resumable, true);
+    const launches = f.launches.length;
+    await second.service.resume(f.run.id, { requestId: randomUUID(), revision: 1 });
+    await waitFor(async () => { await second.step(again); return f.launches.length > launches; }, Boolean, 30000);
+    assert.deepEqual([again.run.revision, again.run.status, again.run.members.at(-1)?.role], [2, "planning", "project-manager"]);
+    await second.service.close(); await second.service.idle();
   } finally { await close(); }
 });
 

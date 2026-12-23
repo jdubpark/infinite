@@ -116,7 +116,7 @@ The journal keeps its format. `Event.type` gains the value `"signal"`. `output`,
 
 ```ts
 interface SignalData {
-  kind: SignalKind;
+  kind: Signal["kind"];
   source: "hook" | "osc" | "screen" | "host";
   provider: Provider;
   agent?: { id: string; type: string }; // Claude Code subagent, when present

@@ -4,6 +4,8 @@ import type { PermissionAgentCoreService } from "./permission-core.js";
 import type { PermissionMeasurements } from "./evidence/permission-measurements.js";
 import { REPLAY_SET_BYTES, replaySetSchema, type PermissionReplayJobs, type ReplayJob } from "./permission-replay.js";
 import type { PermissionReadiness } from "./permission-agent-types.js";
+import type { DecisionMonitor } from "./permission-decision-monitor.js";
+import { decisionProfile } from "./permission-decision-review.js";
 import { PILOT_CASES, requiresPilot, type PermissionPilotReport } from "./permission-pilot.js";
 
 export const PERMISSION_REPLAY_PATH = /^\/api\/permissions\/replays$/;
@@ -18,10 +20,14 @@ const jobView = (job: ReplayJob) => ({
   ...(job.finishedAt ? { finishedAt: job.finishedAt } : {}), ...(job.error ? { error: job.error } : {}),
   ...(job.result ? { result: { id: job.result.id, binding: job.result.binding, cases: job.result.cases, finishedAt: job.result.finishedAt,
     set: job.result.set, byClass: job.result.byClass, byTier: job.result.byTier,
+    ...(job.result.decisionReview ? { decisionReview: job.result.decisionReview } : {}),
     ...(job.result.pilot ? { pilot: job.result.pilot, mismatches: job.result.mismatches, issues: job.result.issues } : {}) } } : {}),
 });
 
 export interface PermissionAgentStatus {
+  decisionReview?: typeof decisionProfile | (Omit<typeof decisionProfile, "mode"> & {
+    mode: "live"; monitor?: ReturnType<DecisionMonitor["snapshot"]>;
+  });
   readiness: PermissionReadiness;
   replay: {
     pilot?: { cases: number };
@@ -30,13 +36,19 @@ export interface PermissionAgentStatus {
   };
 }
 
-export function permissionAgentStatus(core: PermissionAgentCoreService | undefined, measurements: PermissionMeasurements | undefined, jobs: PermissionReplayJobs | undefined): PermissionAgentStatus {
+export function permissionAgentStatus(core: PermissionAgentCoreService | undefined, measurements: PermissionMeasurements | undefined,
+  jobs: PermissionReplayJobs | undefined, monitor?: DecisionMonitor): PermissionAgentStatus {
   if (!core) return { readiness: { ready: false, reasons: ["The permission agent's decision core is unavailable on this host."] }, replay: { latest: null, running: null } };
   let readiness: PermissionReadiness;
   let latest: PermissionAgentStatus["replay"]["latest"] = null;
   let paired = false;
+  let decisionReview: PermissionAgentStatus["decisionReview"];
   try {
-    paired = requiresPilot(core.settings());
+    const settings = core.settings();
+    paired = requiresPilot(settings);
+    if (settings.decisionReview) decisionReview = settings.decisionReview.mode === "live"
+      ? { ...decisionProfile, mode: "live", ...(monitor && { monitor: monitor.snapshot() }) }
+      : decisionProfile;
     const snapshot = core.readinessSnapshot();
     readiness = snapshot.readiness;
     const stored = snapshot.hasResults ? snapshot.latest : measurements?.latest(snapshot.binding);
@@ -47,7 +59,7 @@ export function permissionAgentStatus(core: PermissionAgentCoreService | undefin
     readiness = { ready: false, reasons: ["The replay results cannot be read on this host."] };
   }
   const running = jobs?.current();
-  return { readiness, replay: { latest, running: running ? { id: running.id, done: running.done, total: running.total } : null,
+  return { readiness, ...(decisionReview && { decisionReview }), replay: { latest, running: running ? { id: running.id, done: running.done, total: running.total } : null,
     ...(paired ? { pilot: { cases: PILOT_CASES } } : {}) } };
 }
 

@@ -10,7 +10,7 @@ import {
   expandedTotal, readRequestSchema, readResultSchema, stepKey, validateReadRequest,
   type ReadGrant, type ReadOutput, type ReadRequest, type ReadRequestError, type ReadResult, type ReadStep,
 } from "./read-request.js";
-import { autoPinned, coversPoint, plannerReadsClosed, READ_CORRECTIONS, scoutPool, type TeamAssignment, type TeamEvidence, type TeamReport, type TeamRun, type TeamScout } from "./team-types.js";
+import { autoPinned, coversPoint, plannerReadsClosed, READ_CORRECTIONS, scoutPool, type TeamAssignment, type TeamEvidence, type TeamReport, type TeamMember, type TeamRun, type TeamScout } from "./team-types.js";
 import { unseal } from "./vault.js";
 
 export const READ_POOL_LIMITS = {
@@ -90,6 +90,9 @@ export function baseReadStepId(stepId: string): string {
 export function readStepTaskId(requestId: string, stepId: string): string {
   return `read-${createHash("sha256").update(`${requestId}:${stepId}`).digest("hex").slice(0, 32)}`;
 }
+export function isReadPoolMember(member: Pick<TeamMember, "role" | "taskId">): boolean {
+  return member.role === "scout" && typeof member.taskId === "string" && /^read-[0-9a-f]{32}$/.test(member.taskId);
+}
 
 const outputFields: Record<ReadOutput, string> = {
   findings: "a summary and 1 to 12 evidence items with source and observation",
@@ -158,7 +161,7 @@ function requestCharge(stored: ReadHolder, request: ReadRequestState): number {
 function allowanceLeft(stored: ReadHolder) {
   const requests = stored.run.reads?.requests ?? [];
   const committed = requests.filter(request => request.depth === 1).reduce((sum, request) => sum + requestCharge(stored, request), 0);
-  return Math.max(0, READ_POOL_LIMITS.runAttempts - committed);
+  return Math.max(0, READ_POOL_LIMITS.runAttempts - committed - (stored.run.setAsideReadAttempts ?? 0));
 }
 
 function activeSteps(run: TeamRun): ReadGrant["activeSteps"] {
@@ -430,11 +433,6 @@ export class TeamReadPool {
   failMemberStep(stored: ReadHolder, memberId: string, reason: string): boolean {
     const match = this.findMemberStep(stored.run, memberId);
     return !!match && this.settleStep(stored, match.request.id, match.step.id, "failed", undefined, undefined, { reason }).ok;
-  }
-
-  findingsFor(stored: ReadHolder, revision = stored.run.revision): ReadStepFinding[] {
-    const ids = new Set(stored.run.reads?.requests.filter(request => request.revision === revision).map(request => request.id));
-    return Object.values(stored.readFindings ?? {}).filter(item => ids.has(item.requestId));
   }
 
   private feedback(stored: ReadHolder, requests: ReadRequestState[], heading: string): string {

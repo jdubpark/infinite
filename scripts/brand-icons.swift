@@ -29,13 +29,6 @@ struct Mark {
     path.addArc(center: right, radius: radius, startAngle: -near, endAngle: end, clockwise: false)
     return path
   }
-
-  var svgPath: String {
-    func xy(_ p: CGPoint) -> String { String(format: "%.1f %.1f", p.x, p.y) }
-    let near = .pi / 2 + tangent, far = .pi / 2 - tangent, r = Int(radius)
-    return "M\(xy(point(1, start)))A\(r) \(r) 0 0 1 \(xy(point(1, near)))L\(xy(point(-1, -far)))"
-      + "A\(r) \(r) 0 1 0 \(xy(point(-1, far)))L\(xy(point(1, -near)))A\(r) \(r) 0 0 1 \(xy(point(1, end)))"
-  }
 }
 
 func color(_ hex: String) -> CGColor {
@@ -72,17 +65,6 @@ func png(_ file: String, size: Int, mark: Mark, scale: CGFloat = 1, tile: (inset
   try data.write(to: URL(fileURLWithPath: file))
 }
 
-func favicon(_ file: String) throws {
-  let mark = Mark.small
-  let svg = """
-  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><rect width="1024" height="1024" rx="230" fill="\(forest)"/>\
-  <path d="\(mark.svgPath)" fill="none" stroke="\(paper)" stroke-width="\(Int(mark.stroke))" stroke-linecap="round" stroke-linejoin="round"/>\
-  <circle cx="\(String(format: "%.1f", mark.dotCenter.x))" cy="\(String(format: "%.1f", mark.dotCenter.y))" r="\(Int(mark.dot))" fill="\(live)"/></svg>
-
-  """
-  try svg.write(toFile: file, atomically: true, encoding: .utf8)
-}
-
 let arguments = CommandLine.arguments
 if arguments.count == 3, arguments[1] == "--iconset" {
   for size in [16, 32, 128, 256, 512] {
@@ -92,15 +74,13 @@ if arguments.count == 3, arguments[1] == "--iconset" {
     }
   }
 } else if arguments.count == 1 {
-  let phone = "apps/mobile/assets", web = "apps/web/public"
+  let phone = "apps/mobile/assets"
   try png("\(phone)/icon.png", size: 1024, mark: .regular, tile: (0, 0))
   try png("\(phone)/android-icon-foreground.png", size: 1024, mark: .regular, scale: 0.62)
   try png("\(phone)/android-icon-monochrome.png", size: 1024, mark: .regular, scale: 0.62, line: white, dot: white)
   try png("\(phone)/notification-icon.png", size: 96, mark: .small, line: white, dot: white)
   try png("\(phone)/splash-icon.png", size: 1024, mark: .regular, scale: 0.62, line: forest, dot: "#5ac98f")
   try png("\(phone)/favicon.png", size: 48, mark: .small, tile: (0, 230))
-  try png("\(web)/apple-touch-icon.png", size: 180, mark: .regular, tile: (0, 0))
-  try favicon("\(web)/favicon.svg")
 } else {
   FileHandle.standardError.write(Data("Usage: swift scripts/brand-icons.swift [--iconset DIR]\n".utf8))
   exit(2)

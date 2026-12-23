@@ -460,7 +460,7 @@ test("a hangup, interrupt or quit sent to the anchor alone is handled like SIGTE
   }
 });
 
-test("the anchor keeps the command's stdin and default SIGINT and SIGQUIT, passes its exit status, and a second SIGTERM starts no second sleeper", { ...PREFIX_CASE, skip: process.platform !== "linux" && "the anchor runs under dash on Linux" }, async () => {
+test("the anchor keeps the command's stdin and default SIGINT and SIGQUIT, and passes its exit status", { ...PREFIX_CASE, skip: process.platform !== "linux" && "the anchor runs under dash on Linux" }, async () => {
   const report = nodeCommand([
     "const { readFileSync } = require('node:fs');",
     "let data = '';",

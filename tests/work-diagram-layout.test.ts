@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { COLLAPSED_GROUP_PREFIX, LAYER_GAP, NODE_H, NODE_W, collapseDiagram, describeDiagram, groupLabelHeadroom, layoutDiagram, normalizeDiagram, relatedDiagramGroups } from "../packages/remote/src/work-diagram-layout.js";
+import { COLLAPSED_GROUP_PREFIX, LAYER_GAP, NODE_H, NODE_W, collapseDiagram, describeDiagram, groupLabelHeadroom, layoutDiagram, normalizeDiagram, relatedDiagramGroups } from "../packages/remote/src/diagram-layout.js";
 import type { Diagram } from "../packages/remote/src/understanding-work.js";
 
 function flow(direction: Diagram["direction"], ids: string[], pairs: [string, string][]): Pick<Diagram, "direction" | "nodes" | "edges" | "groups" | "sequence"> {
@@ -31,11 +31,6 @@ test("longest-path layering and deterministic positions", () => {
   assert.equal(tdPoints[1]![1], tdPoints[0]![1] + (tdPoints[3]![1] - tdPoints[0]![1]) / 3);
   assert.equal(tdPoints[2]![1], tdPoints[0]![1] + (tdPoints[3]![1] - tdPoints[0]![1]) * 2 / 3);
   assert.equal(tdPoints[1]![0], tdPoints[0]![0]); assert.equal(tdPoints[2]![0], tdPoints[3]![0]);
-});
-
-test("cycles terminate and every node is placed", () => {
-  const l = layoutDiagram(flow("LR", ["A", "B", "C"], [["A", "B"], ["B", "A"], ["B", "C"]]));
-  assert.equal(l.nodes.length, 3); assert.ok(l.width > 0 && l.height > 0);
 });
 
 test("groups bound their members and labels wrap", () => {

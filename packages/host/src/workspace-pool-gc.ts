@@ -20,7 +20,7 @@ export {
 } from "./workspace-pool-leases.js";
 export {
   CLIENT_LAPTOP_STATE_FILE, collectHybridExportRoots, discoverClientWorkspaceScopes, discoverHostWorkspaceScopes,
-  hasLegacyClientWriters, hasLegacyHybridWriters, HYBRID_EXPORT_RETENTION_MS, HYBRID_POOL_LEASE_MARKER,
+  hasLegacyClientWriters, HYBRID_EXPORT_RETENTION_MS, HYBRID_POOL_LEASE_MARKER,
   inspectHybridSessions, manifestChunkHashes, recordClientLaptopState, recordHybridPoolLeaseCapability,
   removeClientLaptopState, writeHybridExportRoot,
   type HybridSessionLike, type HybridSessionsInspection,

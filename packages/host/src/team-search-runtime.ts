@@ -15,7 +15,6 @@ import { spareAttempts } from "./routing-rules.js";
 import {
   admit,
   isOpen,
-  outcomeSource,
   pendingChallengers,
   searchPolicy,
   step,
@@ -127,14 +126,6 @@ export class TeamSearchRuntime {
     return this.policyFor(run).mode !== "off";
   }
 
-  hasOpenSearch(run: TeamRun, memberId?: string): boolean {
-    return Boolean(run.searches?.some(item => isOpen(item) && (memberId === undefined || item.contestants.some(c => c.memberId === memberId))));
-  }
-
-  isOpenMember(run: TeamRun, memberId: string): boolean {
-    return this.findOpenMemberSearch(run, memberId) !== undefined;
-  }
-
   findMemberSearch(run: TeamRun, memberId: string, mode?: SearchState["mode"]): SearchState | undefined {
     return run.searches?.find(
       item => (mode === undefined || item.mode === mode) && item.contestants.some(c => c.memberId === memberId),
@@ -154,11 +145,6 @@ export class TeamSearchRuntime {
   hasPausedBrake(projectId: string): boolean {
     try { return this.pausedProjects.has(projectId) || this.projects?.window(projectId).paused === true; }
     catch { return true; }
-  }
-
-  outcomeSourceForTask(run: TeamRun, task: TeamTask): "search" | "production" {
-    const search = run.searches?.find(item => item.decisionKey === task.id && searchAssignment(run, item)?.revision === task.revision);
-    return outcomeSource(search);
   }
 
   widenedHistory(projectId: string): readonly SearchClass[] {

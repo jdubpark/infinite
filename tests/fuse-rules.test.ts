@@ -5,7 +5,6 @@ import {
   EXEMPT_ROLES,
   HOUR_MS,
   applyFuseReason,
-  fuseCheck,
   fuseReason,
   isFuseReason,
   projectLimit,
@@ -111,39 +110,21 @@ test("an owner-close trip wins over another open rate trip of its scope", () => 
   }
 });
 
-test("unmeasurable wins, then the host, then the project", () => {
-  const defaults: FuseLimits = { project: 30, host: 80, projects: {} };
+test("unmeasurable wins over a host rate trip, and host trips stay out of the project scope", () => {
   const project = trip({ tripId: "project-rate", scope: "project", projectId: "a", cause: "launch-rate", openedAt: now - 1_000 });
   const hostRate = trip({ tripId: "host-rate", scope: "host", cause: "launch-rate", openedAt: now - 1_000, ownerClose: true });
   const unmeasurable = trip({ tripId: "unmeasurable", scope: "host", cause: "unmeasurable", openedAt: now - 1_000 });
   const load = launches("a", 20, now - 1_000);
 
-  const allThree = fuseCheck(load, [project, hostRate, unmeasurable], "a", defaults, now);
-  assert.equal(allThree.state === "open" && allThree.cause, "unmeasurable");
-
-  const hostOnly = fuseCheck(load, [project, hostRate], "a", defaults, now);
-  assert.equal(hostOnly.state === "open" && hostOnly.scope, "host");
-  assert.equal(hostOnly.state === "open" && hostOnly.tripId, "host-rate");
-
-  const projectOnly = fuseCheck(load, [project], "a", defaults, now);
-  assert.equal(projectOnly.state === "open" && projectOnly.scope, "project");
-  assert.equal(projectOnly.state === "open" && projectOnly.tripId, "project-rate");
+  const host = scopeState(load, [project, hostRate, unmeasurable], "host", undefined, 80, now);
+  assert.equal(host.state === "open" && host.cause, "unmeasurable");
+  const rateOnly = scopeState(load, [project, hostRate], "host", undefined, 80, now);
+  assert.equal(rateOnly.state === "open" && rateOnly.tripId, "host-rate");
 
   for (const trips of [[project, hostRate, unmeasurable], [project, hostRate], [project]]) {
     const check = scopeState(load, trips, "project", "a", 30, now);
     assert.equal(check.state === "open" && check.tripId, "project-rate");
   }
-});
-
-test("a host rate trip closes for a project check when the host count falls", () => {
-  const defaults: FuseLimits = { project: 30, host: 80, projects: {} };
-  const hostTrip = trip({ tripId: "host-rate", scope: "host", cause: "launch-rate", openedAt: now - 1_000 });
-  const others = launches("b", 40, now - 1_000);
-  const open = fuseCheck(others, [hostTrip], "a", defaults, now);
-  assert.equal(open.state === "open" && open.scope, "host");
-  assert.equal(fuseCheck(others.slice(1), [hostTrip], "a", defaults, now).state, "closed");
-  assert.equal(scopeState(others, [hostTrip], "project", "a", 30, now).state, "closed");
-  assert.equal(scopeState(others.slice(1), [hostTrip], "project", "a", 30, now).state, "closed");
 });
 
 test("wait reasons name the scope and cause and hold no figure", () => {

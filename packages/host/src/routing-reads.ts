@@ -10,7 +10,7 @@ import type { EvidenceStore } from "./evidence/store.js";
 import { EvidenceError } from "./evidence/types.js";
 import { OUTCOMES_MODULE, selectRoutingEvidence } from "./outcome-store.js";
 import type { ProviderLimitEvent } from "./provider-limits.js";
-import { profileIdentity } from "./run-events.js";
+import { identityOf } from "./routing-auto.js";
 import { choose, expectedCost, RESCUE_USD, screen, TIER_COSTS, type Screened, type Scored } from "./routing-choice.js";
 import { overlayLimitedHeadrooms, readProviderHeadrooms, type ProviderHeadroomCache } from "./routing-headroom.js";
 import { effectiveRouting, type TeamRouting } from "./routing-policy.js";
@@ -21,10 +21,10 @@ import {
   appliedOutcomeIds, computedPeriodEnd, projectCells, projectDecisions, readProjectState, ROUTING_MODULE, shadowProgress, shareWindow, taskDecisions,
 } from "./routing-store.js";
 import type {
-  CostsBasis, DecisionRow, EvalPriorInput, ExplainedDecision, Identity, ProviderHeadroom, RoutingEvidenceRow, RoutingExplain, RoutingKnobs, RoutingMode, RoutingStatus, StatusCell,
+  CostsBasis, DecisionRow, EvalPriorInput, ExplainedDecision, ProviderHeadroom, RoutingEvidenceRow, RoutingExplain, RoutingKnobs, RoutingMode, RoutingStatus, StatusCell,
   StatusProfile,
 } from "./routing-types.js";
-import type { TeamLineup, TeamModelProfile } from "./team-types.js";
+import type { TeamLineup } from "./team-types.js";
 import type { Provider } from "./types.js";
 
 export const STATUS_CELL_LIMIT = 50, SHADOW_WINDOW_DAYS = 30;
@@ -59,11 +59,6 @@ const daysBefore = (now: string, days: number) => new Date(Date.parse(now) - day
 function requireReady(store: EvidenceStore, names: readonly string[]): void {
   const modules = store.status().modules;
   if (names.some(name => modules[name] !== "ready")) throw new EvidenceError("unavailable", "The evidence store is unavailable.");
-}
-
-function identityOf(profile: TeamModelProfile): Identity {
-  const identity = profileIdentity(profile, profile.provider);
-  return { provider: identity.provider, model: identity.model ?? profile.model, effort: identity.effort ?? null };
 }
 
 type Evidence = Map<string, { rows: RoutingEvidenceRow[]; epoch: number; applied: Set<string>; holdout: EvalPriorInput[] }>;

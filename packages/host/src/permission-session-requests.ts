@@ -133,7 +133,7 @@ export function sessionPermissionRequest(input: SessionPermissionRequestInput): 
     requester: {
       kind: "session", sessionId: session.id, projectId: session.projectId, taskId: session.id, assignment: session.id,
       provider: session.provider, ...(input.model ? { model: input.model } : {}),
-      sessionRoot: input.sessionRoot, scratchRoots: [], task: input.task,
+      sessionRoot: input.sessionRoot, localCwd: session.cwd, scratchRoots: [], task: input.task,
     },
     tool: prompt.tool?.name ?? "dialog",
     ...(prompt.tool?.inputComplete ? { input: prompt.tool.input } : {}),
@@ -315,9 +315,10 @@ export class SessionPermissionRequests {
       return nothing("The session root changed; nothing was collected.");
     const requested = (Array.isArray(paths) ? paths : []).map(path => typeof path === "string" ? resolve(sessionRoot, path) : path);
     const reviewer = this.config.permissionAgent?.nanocode;
+    const decisions = this.config.permissionAgent?.decisionReview;
     try {
       return collectPermissionEvidence({ prompt, cwd, root: sessionRoot, changedPaths: [], requestedPaths: requested,
-        reviewerAuthDir: reviewer && dirname(reviewer.authFile) });
+        decisionKeyDir: decisions && dirname(decisions.googleKeyFile), reviewerAuthDir: reviewer && dirname(reviewer.authFile) });
     }
     catch { return nothing("The session root could not be read; nothing was collected."); }
   }

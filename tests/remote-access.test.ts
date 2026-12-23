@@ -5,6 +5,9 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { WebSocket, WebSocketServer } from "ws";
 import { createRemoteClient, RemoteError, type RemoteClient } from "@infinite/remote";
 import { MAX_REQUEST_BYTES, MAX_EVENTS_BUFFERED_BYTES, MAX_EVENTS_EVENT_BYTES } from "@infinite/remote/protocol";
@@ -226,6 +229,36 @@ test("remote event streams replace oversized snapshots with refetch and keep del
   }
 });
 
+test("closed remote event streams free their slots after a garbage collection", { timeout: 30000 }, async () => {
+  setFlagsFromString("--expose-gc");
+  const collect = runInNewContext("gc") as () => void;
+  const host = await inProcessHost();
+  host.config.remote = { enabled: true };
+  const closeRemote = connectRemoteAccess(host.server, host.config);
+  const clients: RemoteClient[] = [];
+  const openEverySlot = async () => {
+    const client = createRemoteClient({ url: host.origin, token: host.tokens.owner });
+    clients.push(client);
+    try {
+      const streams = [];
+      for (let index = 0; index < 4; index++) streams.push(await client.openEvents({ topics: ["sessions"], onEvent: () => {}, onClose: () => {} }));
+      return { client, streams };
+    } catch { client.close(); return undefined; }
+  };
+  try {
+    let open = await openEverySlot();
+    for (const release of ["streams", "channel"] as const) {
+      assert.ok(open);
+      for (let round = 0; round < 5; round++) { collect(); await delay(20); }
+      if (release === "streams") open.streams.forEach(stream => stream.close()); else open.client.close();
+      open = await waitFor(openEverySlot, value => value !== undefined, 5000);
+    }
+  } finally {
+    for (const client of clients) client.close();
+    closeRemote(); await host.stop();
+  }
+});
+
 test("remote event parsing accepts coalesced frames within the outstanding event budget", { timeout: 15000 }, async () => {
   const token = randomBytes(32).toString("base64url"), machineId = randomUUID();
   const payloads = Array.from({ length: 3 }, (_, index) => JSON.stringify({ topic: "sessions", data: { value: `${index}${"x".repeat(87334)}` } }));
@@ -328,8 +361,10 @@ test("remote access rejects wrong keys, revoked keys, privileged paths and exces
     const hash = "a".repeat(64);
     for (const [method, path] of [["POST", "/projects/project/sync/begin"], ["POST", "/projects/project/sync/has"], ["PUT", `/projects/project/sync/blob/${hash}`], ["PUT", "/projects/project/sync/blobs"],
       ["GET", `/projects/project/sync/blob/${hash}`], ["POST", "/projects/project/sync/commit"], ["POST", "/projects/project/sync/export"], ["POST", "/outcomes/signals"],
-      ["GET", `/outcomes/rollup?goal=${randomUUID()}`], ["POST", "/outcomes/legacy"], ["GET", "/projects/project/main-check"]] as const)
-      await assert.rejects(client.request(path, { method, body: method === "GET" ? undefined : {} }), (error: RemoteError) => error.status === 403 && error.code === "remote-endpoint-denied");
+      ["GET", `/outcomes/rollup?goal=${randomUUID()}`], ["GET", `/outcomes/rollup?mission=${randomUUID()}`], ["POST", "/outcomes/legacy"], ["GET", "/projects/project/main-check"],
+      ["GET", "/routing/projects/rehearsal"], ["GET", `/teams/${randomUUID()}/routing/task-1`], ["POST", "/routing/projects/rehearsal/explore/pause"],
+      ["POST", "/routing/projects/rehearsal/explore/resume"], ["POST", `/teams/${randomUUID()}/routing/revoke`]] as const)
+      await assert.rejects(client.request(path, { method, body: method === "GET" ? undefined : {} }), (error: RemoteError) => error.status === 403 && error.code === "remote-endpoint-denied", `${method} ${path}`);
     await assert.rejects(client.request("/projects/project/context", { method: "PUT", body: { text: "x".repeat(MAX_REQUEST_BYTES) } }), (error: RemoteError) => error.status === 413);
     assert.equal(runner.requests.length, 1);
     assert.deepEqual(await client.request("/projects/project"), { count: 2, method: "GET", path: "/api/projects/project" });
@@ -451,39 +486,6 @@ test("a configured access token is sent as relay upgrade headers", { timeout: 15
   } finally { client.close(); sockets.close(); }
 });
 
-test("the relay refuses signal writes", { timeout: 20000 }, async () => {
-  const runner = await httpRunner();
-  const client = createRemoteClient({ url: runner.url, token: runner.token });
-  try {
-    await client.request("/me");
-    await assert.rejects(client.request("/outcomes/signals", { method: "POST", body: {} }), (error: RemoteError) => error.status === 403 && error.code === "remote-endpoint-denied");
-    assert.equal(runner.requests.length, 1, "a refused signal write does not reach the host");
-  } finally { client.close(); runner.close(); }
-});
-
-test("the relay refuses entry withdrawals", { timeout: 20000 }, async () => {
-  const runner = await httpRunner();
-  const client = createRemoteClient({ url: runner.url, token: runner.token });
-  try {
-    await client.request("/me");
-    await assert.rejects(client.request(`/teams/${randomUUID()}/entries/${randomUUID()}/withdraw`, { method: "POST", body: { requestId: randomUUID() } }),
-      (error: RemoteError) => error.status === 403 && error.code === "remote-endpoint-denied");
-    assert.equal(runner.requests.length, 1, "a refused withdrawal does not reach the host");
-  } finally { client.close(); runner.close(); }
-});
-
-test("the relay refuses roll-ups and imports", { timeout: 20000 }, async () => {
-  const runner = await httpRunner();
-  const client = createRemoteClient({ url: runner.url, token: runner.token });
-  try {
-    await client.request("/me");
-    for (const path of [`/outcomes/rollup?goal=${randomUUID()}`, `/outcomes/rollup?mission=${randomUUID()}`])
-      await assert.rejects(client.request(path), (error: RemoteError) => error.status === 403 && error.code === "remote-endpoint-denied");
-    await assert.rejects(client.request("/outcomes/legacy", { method: "POST", body: { dryRun: true, lines: [] } }), (error: RemoteError) => error.status === 403 && error.code === "remote-endpoint-denied");
-    assert.equal(runner.requests.length, 1, "a refused roll-up or import does not reach the host");
-  } finally { client.close(); runner.close(); }
-});
-
 test("the relay carries the permission decision log and a mark, and refuses the owner's delegation acts", { timeout: 20000 }, async () => {
   const runner = await httpRunner();
   const client = createRemoteClient({ url: runner.url, token: runner.token });
@@ -543,29 +545,7 @@ test("the relay carries the reported-numbers curve read and nothing beside it", 
   } finally { client.close(); runner.close(); }
 });
 
-test("the relay refuses routing reads", async () => {
-  const runner = await httpRunner();
-  const client = createRemoteClient({ url: runner.url, token: runner.token });
-  try {
-    await client.request("/me");
-    for (const path of [`/routing/projects/rehearsal`, `/teams/${randomUUID()}/routing/task-1`])
-      await assert.rejects(client.request(path), (error: RemoteError) => error.status === 403 && error.code === "remote-endpoint-denied");
-    assert.equal(runner.requests.length, 1, "a refused routing read does not reach the host");
-  } finally { client.close(); runner.close(); }
-});
-
-test("the relay refuses routing writes", async () => {
-  const runner = await httpRunner();
-  const client = createRemoteClient({ url: runner.url, token: runner.token });
-  try {
-    await client.request("/me");
-    for (const [method, path] of [["POST", `/routing/projects/rehearsal/explore/pause`], ["POST", `/routing/projects/rehearsal/explore/resume`], ["POST", `/teams/${randomUUID()}/routing/revoke`]] as const)
-      await assert.rejects(client.request(path, { method, body: {} }), (error: RemoteError) => error.status === 403 && error.code === "remote-endpoint-denied");
-    assert.equal(runner.requests.length, 1, "a refused routing write does not reach the host");
-  } finally { client.close(); runner.close(); }
-});
-
-test("the relay allows task ratings, source refresh and permission status only on their exact routes", async () => {
+test("the relay allows task ratings, source refresh, permission status and interrupted tasks only on their exact routes", async () => {
   const runner = await httpRunner();
   const client = createRemoteClient({ url: runner.url, token: runner.token });
   const tasks = `/teams/${randomUUID()}/tasks`;
@@ -576,6 +556,7 @@ test("the relay allows task ratings, source refresh and permission status only o
       ["POST", `${tasks}/scout%3Aread-2/rating`],
       ["POST", `${source}/refresh`],
       ["GET", "/permissions/status"],
+      ["GET", "/usage/interrupted-tasks?project=shop&days=14"],
     ] as const;
     for (const [index, [method, path]] of allowed.entries()) {
       assert.deepEqual(await client.request(path, { method, body: method === "GET" ? undefined : {} }),
@@ -589,6 +570,7 @@ test("the relay allows task ratings, source refresh and permission status only o
       ["GET", `${source}/refresh`], ["POST", "/projects/Shop/source/refresh"],
       ["POST", `${source}/refresh/extra`], ["POST", `${source}/apply`],
       ["POST", "/permissions/status"], ["GET", "/permissions/status/extra"], ["GET", "/permissions/delegations"],
+      ["POST", "/usage/interrupted-tasks"],
     ] as const) {
       await assert.rejects(client.request(path, { method, body: method === "GET" ? undefined : {} }),
         (error: RemoteError) => error.status === 403 && error.code === "remote-endpoint-denied", `${method} ${path}`);
@@ -880,25 +862,5 @@ test("the relay carries understanding work brief reads and refreshes, enforces r
     runnerClient?.close();
     runner?.close();
     await host.stop();
-  }
-});
-
-test("remote access allows GET /api/usage/interrupted-tasks and rejects mutations", async () => {
-  const runner = await httpRunner();
-  const client = createRemoteClient({ url: runner.url, token: runner.token });
-  try {
-    await client.request("/me");
-    assert.deepEqual(
-      await client.request("/usage/interrupted-tasks?project=shop&days=14"),
-      { count: 2, method: "GET", path: "/api/usage/interrupted-tasks?project=shop&days=14" },
-    );
-    await assert.rejects(
-      client.request("/usage/interrupted-tasks", { method: "POST", body: {} }),
-      (error: RemoteError) => error.status === 403 && error.code === "remote-endpoint-denied",
-    );
-    assert.equal(runner.requests.length, 2);
-  } finally {
-    client.close();
-    runner.close();
   }
 });

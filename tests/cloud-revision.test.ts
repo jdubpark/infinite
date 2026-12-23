@@ -501,6 +501,12 @@ async function createRevisionHarness(t: TestContext) {
     return sha;
   }
 
+  function commitSameFiles(refName: string, sha: string): string {
+    const copy = git("commit-tree", `${sha}^{tree}`, "-p", `${sha}~1`, "-m", `squash merge ${++commitSeq}`);
+    git("push", "-q", "-f", "origin", `${copy}:refs/heads/${refName}`);
+    return copy;
+  }
+
   const configDir = join(dir, "config");
   const state = join(dir, "state");
   const token = join(dir, "token");
@@ -509,6 +515,7 @@ async function createRevisionHarness(t: TestContext) {
   writeFileSync(secret, "webhook-secret-value\n", { mode: 0o600 });
   const launcherCalls = join(dir, "launcher-calls");
   const triggerPath = join(dir, "launcher-trigger.json");
+  const flakyPath = join(dir, "launcher-flaky");
   const installed = join(dir, "installed");
   const launcher = join(installed, "scripts", "cloud-check.py");
   mkdirSync(join(installed, "scripts/cloud-check"), { recursive: true });
@@ -569,8 +576,9 @@ for directory in (root.parent.parent, root.parent, root):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory.chmod(0o700)
 envelope = "fixture-envelope-" + head
-guest = {"base": head, "snapshot": "fixture-snapshot", "envelope": envelope, "exit": 0, "mode": "npm", "commandSha256": hashlib.sha256(json.dumps(${JSON.stringify(command)}, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest(), "profile": ${JSON.stringify(profileValue)}, "machine": "fixture-machine", "engine": "fixture-engine"}
-receipt = {"version": 1, "workspace": "fixture-workspace", "project": ${JSON.stringify(projectHash)}, "base": head, "archive": "fixture-archive", "envelope": envelope, "requiredTip": None, "current": True, "worktreeChanges": 0, "comparison": None, "runs": [{"runner": "fixture-runner", "exit": 0, "receipt": guest}], "exit": 0}
+exit_code = 19 if list(Path(".").glob("fail-*.txt")) or Path(${JSON.stringify(flakyPath)}).exists() else 0
+guest = {"base": head, "snapshot": "fixture-snapshot", "envelope": envelope, "exit": exit_code, "mode": "npm", "commandSha256": hashlib.sha256(json.dumps(${JSON.stringify(command)}, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest(), "profile": ${JSON.stringify(profileValue)}, "machine": "fixture-machine", "engine": "fixture-engine"}
+receipt = {"version": 1, "workspace": "fixture-workspace", "project": ${JSON.stringify(projectHash)}, "base": head, "archive": "fixture-archive", "envelope": envelope, "requiredTip": None, "current": True, "worktreeChanges": 0, "comparison": None, "runs": [{"runner": "fixture-runner", "exit": exit_code, "receipt": guest}], "exit": exit_code}
 with tempfile.NamedTemporaryFile(mode="w", dir=root, prefix=".run-", suffix=".tmp", delete=False, encoding="utf-8") as temp:
     json.dump(receipt, temp, sort_keys=True)
     temp.write("\\n")
@@ -578,7 +586,7 @@ path = root / (Path(temp.name).stem.lstrip(".") + ".json")
 os.chmod(temp.name, 0o600)
 os.replace(temp.name, path)
 print("RECEIPT " + str(path), flush=True)
-raise SystemExit(0)
+raise SystemExit(exit_code)
 `;
   writeFileSync(launcher, launcherSource, { mode: 0o700 });
   const config = {
@@ -675,8 +683,59 @@ raise SystemExit(0)
     const file = readdirSync(join(state, "jobs")).find(name => name.endsWith(".json") && JSON.parse(readFileSync(join(state, "jobs", name), "utf8")).sha === sha);
     return file ? JSON.parse(readFileSync(join(state, "jobs", file), "utf8")) : undefined;
   };
-  return { state, webhookUrl, triggerPath, commitOn, push, pullRequest, runOnce, ranShas, jobForSha, published };
+  return { state, webhookUrl, triggerPath, flakyPath, commitOn, commitSameFiles, push, pullRequest, runOnce, ranShas, jobForSha, published };
 }
+
+test("a merge commit with the files a pull request passed with reuses that pass, and a failure is never reused", async t => {
+  const h = await createRevisionHarness(t);
+  const passed = h.commitOn("feature", "pr-pass");
+  assert.equal((await h.pullRequest("opened", "feature", passed)).status, 202);
+  assert.equal((await h.runOnce()).status, 0);
+  const merged = h.commitSameFiles("main", passed);
+  assert.notEqual(merged, passed);
+  assert.equal((await h.push(merged)).status, 202);
+  const reuse = await h.runOnce();
+  assert.equal(reuse.status, 0, reuse.stderr);
+  assert.deepEqual(h.ranShas(), [passed]);
+  assert.equal(h.jobForSha(merged).reusedFrom, passed);
+  assert.equal(h.jobForSha(merged).receiptSha256, h.jobForSha(passed).receiptSha256);
+  assert.deepEqual(h.published.filter(row => row.sha === merged && row.state !== "pending"),
+    [{ sha: merged, state: "success", description: `Cloud verification passed on identical files at ${passed.slice(0, 12)}` }]);
+
+  const changed = h.commitOn("main", "next");
+  assert.equal((await h.push(changed)).status, 202);
+  assert.equal((await h.runOnce()).status, 0);
+  assert.deepEqual(h.ranShas(), [passed, changed]);
+
+  const failed = h.commitOn("broken", "fail");
+  assert.equal((await h.pullRequest("opened", "broken", failed)).status, 202);
+  await h.runOnce();
+  assert.equal(h.jobForSha(failed).result, "failure");
+  const failedCopy = h.commitSameFiles("main", failed);
+  assert.equal((await h.push(failedCopy)).status, 202);
+  await h.runOnce();
+  assert.deepEqual(h.ranShas(), [passed, changed, failed, failedCopy]);
+  assert.equal(h.jobForSha(failedCopy).result, "failure");
+});
+
+test("a pass is not reused once a job with the same files failed", async t => {
+  const h = await createRevisionHarness(t);
+  const flaky = h.commitOn("flaky", "sometimes");
+  writeFileSync(h.flakyPath, "");
+  assert.equal((await h.pullRequest("opened", "flaky", flaky)).status, 202);
+  await h.runOnce();
+  assert.equal(h.jobForSha(flaky).result, "failure");
+  rmSync(h.flakyPath);
+  const retried = h.commitSameFiles("flaky", flaky);
+  assert.equal((await h.pullRequest("synchronize", "flaky", retried)).status, 202);
+  await h.runOnce();
+  assert.equal(h.jobForSha(retried).result, "success");
+  const merged = h.commitSameFiles("main", retried);
+  assert.equal((await h.push(merged)).status, 202);
+  await h.runOnce();
+  assert.deepEqual(h.ranShas(), [flaky, retried, merged]);
+  assert.equal(h.jobForSha(merged).reusedFrom, undefined);
+});
 
 test("superseded push is skipped without passing status while active tip verifies, and redelivery does not regress heads", async t => {
   const h = await createRevisionHarness(t);

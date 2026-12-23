@@ -475,6 +475,8 @@ test("an unavailable store answers 503", async () => {
       await call(server.base, "POST", "/api/eval/jobs", "owner", validJob()),
       await call(server.base, "POST", `/api/eval/jobs/${jobId}/pause`, "owner"),
       await call(server.base, "POST", `/api/eval/tasks/${taskId}/retire`, "owner"),
+      await call(server.base, "GET", `/api/eval/jobs/${jobId}/report`, "viewer"),
+      await call(server.base, "GET", `/api/eval/projects/${PROJECT}/priors`, "viewer"),
     ];
     for (const reply of replies) {
       assert.equal(reply.status, 503);
@@ -806,21 +808,6 @@ test("a report and the priors hold no corpus text", async () => {
     for (const model of [MODEL, MODEL_OTHER]) {
       assert.ok(!report.text.includes(model), "the report names no model");
       assert.ok(priors.text.includes(model), "the priors name the model, as the spec's shape does");
-    }
-  } finally {
-    await server.close();
-    f.cleanup();
-  }
-});
-
-test("an unavailable store answers 503 on the two reads", async () => {
-  const f = fixture({ damaged: true });
-  const server = await serve(f.api);
-  try {
-    for (const path of [`/api/eval/jobs/${randomUUID()}/report`, `/api/eval/projects/${PROJECT}/priors`]) {
-      const reply = await call(server.base, "GET", path, "viewer");
-      assert.equal(reply.status, 503);
-      assert.equal(reply.body.code, "evidence-unavailable");
     }
   } finally {
     await server.close();

@@ -117,11 +117,11 @@ The loader rejects runtime startup and code-loading settings in all three file l
 
 After updating the release checkout, run `sudo sh deploy/ubuntu/install-agent-env.sh`. It installs the loader and patches member wrappers offline. It replaces the previous loader hook, keeps a timestamped backup, and leaves a current hook in place on subsequent runs. Reviewer turns skip the loader entirely. Reinstall the complete shipped wrappers and sudoers policy to enable them. [Permission reviewer CLIs](#permission-reviewer-clis)
 
-Add `INFINITE_PROJECT_ID` to sudoers `env_keep`, validate the policy with `visudo -cf`, and restart the host service for new sessions to receive the ID. Existing sessions retain their original environment until recreated.
+The shipped `infinite.sudoers` keeps `INFINITE_PROJECT_ID` in `env_keep`. After you install it, validate the policy with `visudo -cf` and restart the host service for new sessions to receive the ID. Existing sessions retain their original environment until recreated.
 
 ## Configure Infinite
 
-Build a release from this checkout using `npm ci --workspace @infinite/host --workspace @infinite/web --include-workspace-root` and `npm run build`. Build as an unprivileged build user, then install the resulting tree under `/opt/infinite` with root-owned files. Keep the pinned lockfile. Mobile dependencies are unnecessary on the execution server.
+Build a release from this checkout using `npm ci --workspace @infinite/host --include-workspace-root` and `npm run build`. Build as an unprivileged build user, then install the resulting tree under `/opt/infinite` with root-owned files. Keep the pinned lockfile. Mobile dependencies are unnecessary on the execution server.
 
 For an immutable, versioned install placed directly below a directory that
 holds releases, mark each release directory after copying the build and before

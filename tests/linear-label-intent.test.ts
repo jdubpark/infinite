@@ -45,59 +45,48 @@ async function setup() {
   };
 }
 
-test("a late remove acknowledgement preserves a renewed Blocked intent", { timeout: 30000 }, async () => {
-  const ctx = await setup();
-  let held: ReturnType<typeof ctx.linear.holdNextLabelChangeAcknowledgement> | undefined;
-  try {
-    ctx.update("blocked");
-    await waitFor(async () => ctx.labels().includes("Blocked"), Boolean, 15000);
-    ctx.current().updateTeam(ctx.run, true, true);
-    ctx.current().updateTeam(ctx.run, true, true);
-    await new Promise(resolve => setTimeout(resolve, 700));
-    assert.deepEqual(ctx.labelOps(), [add], "Repeated blocked updates do not duplicate a confirmed add");
+for (const answer of ["acknowledge", "fail"] as const) {
+  test(`a late remove answered with ${answer} preserves a renewed Blocked intent`, { timeout: 30000 }, async () => {
+    const ctx = await setup();
+    let held: ReturnType<typeof ctx.linear.holdNextLabelChangeAcknowledgement> | undefined;
+    try {
+      ctx.update("blocked");
+      await waitFor(async () => ctx.labels().includes("Blocked"), Boolean, 15000);
+      ctx.current().updateTeam(ctx.run, true, true);
+      ctx.current().updateTeam(ctx.run, true, true);
+      await new Promise(resolve => setTimeout(resolve, 700));
+      assert.deepEqual(ctx.labelOps(), [add], "Repeated blocked updates do not duplicate a confirmed add");
 
-    held = ctx.linear.holdNextLabelChangeAcknowledgement();
-    ctx.update("planning");
-    const request = await held.applied;
-    assert.equal(request.operation, remove);
-    assert.deepEqual(ctx.labels(), [], "The remove is committed before its response is released");
-    ctx.update("blocked");
-    held.acknowledge();
-    await waitFor(async () => ctx.labels().includes("Blocked"), Boolean, 7000);
-    assert.deepEqual(ctx.labelOps(), [add, remove, add]);
-  } finally { held?.acknowledge(); await ctx.close(); }
-});
+      held = ctx.linear.holdNextLabelChangeAcknowledgement();
+      ctx.update("planning");
+      const request = await held.applied;
+      assert.equal(request.operation, remove);
+      assert.deepEqual(ctx.labels(), [], "The remove is committed before its response is released");
+      ctx.update("blocked");
+      held[answer]();
+      await waitFor(async () => ctx.labels().includes("Blocked"), Boolean, 7000);
+      assert.deepEqual(ctx.labelOps(), [add, remove, add]);
+    } finally { held?.acknowledge(); await ctx.close(); }
+  });
+}
 
-test("a late add acknowledgement preserves a newer remove intent", { timeout: 30000 }, async () => {
-  const ctx = await setup();
-  let held: ReturnType<typeof ctx.linear.holdNextLabelChangeAcknowledgement> | undefined;
-  try {
-    held = ctx.linear.holdNextLabelChangeAcknowledgement();
-    ctx.update("blocked");
-    const request = await held.applied;
-    assert.equal(request.operation, add);
-    assert.deepEqual(ctx.labels(), ["Blocked"]);
-    ctx.update("planning");
-    held.acknowledge();
-    await waitFor(async () => !ctx.labels().includes("Blocked"), value => value, 7000);
-    assert.deepEqual(ctx.labelOps(), [add, remove]);
-  } finally { held?.acknowledge(); await ctx.close(); }
-});
-
-test("a failed stale add does not back off a newer remove", { timeout: 30000 }, async () => {
-  const ctx = await setup();
-  let held: ReturnType<typeof ctx.linear.holdNextLabelChangeAcknowledgement> | undefined;
-  try {
-    held = ctx.linear.holdNextLabelChangeAcknowledgement();
-    ctx.update("blocked");
-    const request = await held.applied;
-    assert.equal(request.operation, add);
-    ctx.update("planning");
-    held.fail();
-    await waitFor(async () => !ctx.labels().includes("Blocked"), value => value, 7000);
-    assert.deepEqual(ctx.labelOps(), [add, remove]);
-  } finally { held?.acknowledge(); await ctx.close(); }
-});
+for (const answer of ["acknowledge", "fail"] as const) {
+  test(`a late add answered with ${answer} preserves a newer remove intent`, { timeout: 30000 }, async () => {
+    const ctx = await setup();
+    let held: ReturnType<typeof ctx.linear.holdNextLabelChangeAcknowledgement> | undefined;
+    try {
+      held = ctx.linear.holdNextLabelChangeAcknowledgement();
+      ctx.update("blocked");
+      const request = await held.applied;
+      assert.equal(request.operation, add);
+      assert.deepEqual(ctx.labels(), ["Blocked"]);
+      ctx.update("planning");
+      held[answer]();
+      await waitFor(async () => !ctx.labels().includes("Blocked"), value => value, 7000);
+      assert.deepEqual(ctx.labelOps(), [add, remove]);
+    } finally { held?.acknowledge(); await ctx.close(); }
+  });
+}
 
 test("an ABA return to add is not backed off by an old generic error", { timeout: 30000 }, async () => {
   const ctx = await setup();
@@ -145,24 +134,6 @@ test("a stale label rate limit survives intent flips and restart", { timeout: 30
     assert.deepEqual(ctx.labels(), [], "No add was sent while the provider cooldown remained active");
     assert.ok((ctx.savedLabel().labelProviderRetryAt ?? 0) > Date.now());
   } finally { held?.release(); await ctx.close(); }
-});
-
-test("a failed stale remove does not back off a renewed Blocked intent", { timeout: 30000 }, async () => {
-  const ctx = await setup();
-  let held: ReturnType<typeof ctx.linear.holdNextLabelChangeAcknowledgement> | undefined;
-  try {
-    ctx.update("blocked");
-    await waitFor(async () => ctx.labels().includes("Blocked"), Boolean, 15000);
-    held = ctx.linear.holdNextLabelChangeAcknowledgement();
-    ctx.update("planning");
-    const request = await held.applied;
-    assert.equal(request.operation, remove);
-    assert.deepEqual(ctx.labels(), []);
-    ctx.update("blocked");
-    held.fail();
-    await waitFor(async () => ctx.labels().includes("Blocked"), Boolean, 7000);
-    assert.deepEqual(ctx.labelOps(), [add, remove, add]);
-  } finally { held?.acknowledge(); await ctx.close(); }
 });
 
 test("the latest pending label intent resumes from sealed state after restart", { timeout: 30000 }, async () => {

@@ -1,9 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { canonicalJson } from "./evidence/crypto.js";
-import { CRITERIA_ROWS_MAX, ID_RE, SHARED_INPUT_LIMITS, idSchema, isScopedPath } from "./schema-primitives.js";
-
-export { ID_RE };
+import { CRITERIA_ROWS_MAX, SHARED_INPUT_LIMITS, idSchema, isScopedPath } from "./schema-primitives.js";
 
 const UTF8_MAX_BYTES_PER_UTF16_UNIT = 3;
 const DIRECTION_CORRECTION_RESERVE = 20;

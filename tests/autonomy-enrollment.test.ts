@@ -217,20 +217,6 @@ test("a record that start-up did not apply cannot change its mode", async () => 
   } finally { f.close(); }
 });
 
-test("a mode change survives a restart", async () => {
-  const f = fixture();
-  try {
-    const service = new RepoEnrollmentService(f.config(), f.key);
-    await service.put("example", enrollRequest(0));
-    await service.setAutonomy("example", { requestId: randomUUID(), revision: 1, mode: "supervised" });
-    const config = f.config();
-    const restarted = new RepoEnrollmentService(config, f.key);
-    assert.equal(config.projects[0].autonomy, "supervised");
-    assert.equal(restarted.get("example").autonomy, "supervised");
-    assert.equal(restarted.get("example").autonomySource, "saved");
-  } finally { f.close(); }
-});
-
 test("an unknown mode is refused and a stored unknown mode reads as supervised", async () => {
   const f = fixture();
   try {

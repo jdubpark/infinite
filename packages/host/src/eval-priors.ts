@@ -7,7 +7,7 @@ import { VOID_ENDINGS, type EvalSet, type PromptOrigin, type ReplayPrior, type T
 import type { EvalPriorInput } from "./routing-types.js";
 import type { CapabilityTrack } from "./task-features.js";
 
-export const PRIOR_KEEP_DAYS = REPORT_KEEP_DAYS, PRIORS_MAX = 500;
+export const PRIOR_KEEP_DAYS = REPORT_KEEP_DAYS;
 const PROJECT_PRIORS = "SELECT * FROM eval_priors WHERE project_ref = ?";
 const NEWEST_PRIORS = " ORDER BY generated_at DESC, prior_id LIMIT 500";
 export const PRIORS_SQL = PROJECT_PRIORS + NEWEST_PRIORS;

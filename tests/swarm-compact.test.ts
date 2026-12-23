@@ -3,7 +3,7 @@ import test from "node:test";
 import { AGENT_STATES, MONKEY_COLORS, STATE_LABEL, STATE_MARK, monkeyFur, monkeyPixels, type MonkeyKind, type Rgb } from "@infinite/attention/swarm";
 import { handleSwarmClientCommand } from "../packages/host/src/swarm-cli.js";
 import { memberSeats, rosterOf, rosterOrder, swarmHome, type Monkey, type SwarmBranch } from "../packages/host/src/swarm-view.js";
-import { swarmFixture, type SwarmFixture } from "./fixtures/web-swarm-data";
+import { swarmFixture, type SwarmFixture } from "./fixtures/swarm-data";
 import {
   HOME_ANSWER_KEYS, HOME_KEYS, NOW, assertSprite, at, blockOf, boardOf, homeOf, hostApi, pixelsOf, sleep, snapshotOf, strip, teamOf, waitUntil, withScreen, withTerminal,
   withoutPrompt,

@@ -146,10 +146,6 @@ export function createBoardInputParser() {
   };
 }
 
-export function parseBoardInputChunk(input: string | Buffer): BoardInputToken[] {
-  return createBoardInputParser()(input);
-}
-
 export function appendBoardComposer(composer: string, text: string): string {
   return composer + text;
 }

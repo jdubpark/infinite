@@ -1,6 +1,6 @@
 # Laptop CLI
 
-For web/phone creation across cloud and laptop machines, cmux discovery, and the outbound relay, see [remote machines](remote-machines.md). The commands below describe the separately installed terminal client. Host setup commands use `node packages/host/dist/cli.js`.
+For phone creation across cloud and laptop machines, cmux discovery, and the outbound relay, see [remote machines](remote-machines.md). The commands below describe the separately installed terminal client. Host setup commands use `node packages/host/dist/cli.js`.
 
 The laptop CLI works independently of the Mac app and keeps provider conversations and tools on the cloud host. A launch without `--project` mirrors the current checkout below the server home and keeps it synced one way, including ignored and untracked files. The first launch waits for that copy to be applied. The folder structure and the launch subdirectory stay the same beneath each home directory; see [folder mapping](workspace-sync.md#folder-mapping). Codex can instead run tools in the current laptop project with `--laptop`, which prepares automatic cloud handoff in the background. Detaching or losing the interface leaves the cloud conversation running.
 
@@ -201,7 +201,7 @@ infinite swarm [TEAM_ID] [--json]
 
 `swarm` draws the agents on the host as pixel monkeys on the tree of their
 team. It reads sessions, teams, missions, goals, routines, and machine
-resources, builds the same swarm model as the web Swarm view, and refreshes
+resources, and refreshes
 every two seconds. A failed read keeps the last received swarm on screen with a
 notice. When a team or mission has an open decision, the terminal view also
 reads the host's decision queue. Each refresh reads your key's role again and
@@ -351,6 +351,35 @@ time, kind, run, commit, and text. `--after SEQ` starts after that number. Any
 paired device can read the list. Signal text is data: the output escapes
 control characters. See [Project signals](teams.md#project-signals).
 
+## Command search
+
+```sh
+infinite repo init --search off|measure|live [--search-start after-fail|together] [--search-share N]
+infinite search status PROJECT_ID [--json]
+infinite search pause PROJECT_ID
+infinite search resume PROJECT_ID
+```
+
+Search is off until the owner sets it with `repo init`. The share is a number from
+0 to 0.25. `search status` prints the saved policy, where the checks run and what
+the host is waiting for. `pause` stops new searches and `resume` allows them again.
+See [Search and optimization relays](../README.md#search-and-optimization-relays)
+for the start conditions and `--optimization-relay`.
+
+## Nanocode scout
+
+```sh
+npm run host -- nanocode-scout [--cd DIR] [--model MODEL] [--thinking LEVEL] [--timeout-secs N] [--json] -- "Prompt"
+```
+
+The host CLI in a built checkout has this command. The installed laptop client does
+not. It runs one read-only scout through the `infinite-nanocode-worker` binary. Name
+the binary with `--binary` or `INFINITE_NANOCODE_WORKER`, or build it at
+`packages/nanocode-worker/target/release/`. The scout
+needs `OPENAI_API_KEY` and bills that key; it does not use a subscription. The
+defaults are the current directory, `gpt-6.3-astra`, `low` thinking and 120 seconds.
+`--json` adds token usage and the counts of allowed and denied tool calls.
+
 ## Halt
 
 ```sh
@@ -367,6 +396,30 @@ nothing. Both print their request ID to standard error. To retry a request whose
 answer was lost, run the same command with `--request-id ID`; the host returns
 the first result rather than acting twice. `on` and `off` need an owner device.
 See [Halt](teams.md#halt).
+
+## Search and goal relays
+
+Use a direct owner connection to inspect the project and its goals. These commands start no work and change no settings.
+
+```sh
+infinite search status PROJECT_ID --json
+infinite goal relay GOAL_ID
+infinite goal relay CALIBRATION_GOAL_ID --evaluator measure.mjs --json
+```
+
+The project reports `appliedStartsNeeded` for search and `relayReadiness.blockedBy` for clean handoffs. A shadow routing decision never opens a search slot. A goal can use a clean handoff only at a scheduled cycle boundary. The goal view distinguishes a pending decision from a started cycle.
+
+Use a separate calibration goal with the same owner metric, bound, evaluator and protected inputs. Supply the evaluator's repository path. The last two reviewed cycles must measure the same commit in the same Sprite environment. A response with `reason: "observed"` provides the following inputs for the [profile](../packages/host/src/goal-relay-policy.ts).
+
+1. Copy the properties of `fields` into the profile. Put `baseline` and `teamIds` inside its `calibration` object.
+2. In `calibration`, record the owner's `tolerance` in the reported unit, `deterministic` flag and UTC `frozenAt` time after both measurements and before the new goal. Only a verified deterministic metric allows zero tolerance. Two equal values alone cannot establish that.
+3. For automatic use, record the digest of the owner's independent held-out approval in `heldOutApproval`. The host expects 64 lowercase hexadecimal characters. The preview supplies no approval.
+
+The owner can save `team.optimizationRelay.profile` through the existing single-tenant enrollment API. Read `GET /api/projects/:id/team` and use its current `revision`, a fresh `requestId` and the complete updated `team` in `PUT /api/projects/:id/team`. Preserve the project's other settings. Recheck the enrollment if the revision changes. The CLI's `--optimization-relay` option selects the mode and preserves an existing profile.
+
+Only new goals pin the updated policy. The host checks the original receipts again. Changes to the evaluator, inputs, bound or runner environment require fresh evidence.
+
+Before upgrading a host that already runs clean cycles, let those cycles finish. Older runs lack the saved isolation settings that the new launcher verifies on restart. The host blocks a clean run if it cannot verify those settings.
 
 ## Team CLI
 
@@ -395,6 +448,9 @@ infinite team continue TEAM_ID ["direction"]
 infinite team revoke-routing TEAM_ID
 infinite team cancel TEAM_ID
 infinite team processes-ended TEAM_ID
+infinite team retire-member TEAM_ID MEMBER_ID TEXT... --identity HASH
+infinite team reconcile-delivery TEAM_ID TEXT... [--pending ID --head COMMIT --processes-stopped TEXT]
+infinite team reconcile-verification TEAM_ID --pending PENDING_ID --head COMMIT --processes-stopped TEXT...
 infinite team delete TEAM_ID [--json]
 infinite team entries TEAM_ID [--kind KIND] [--task TASK_ID] [--since SEQ] [--json]
 infinite team entry TEAM_ID ENTRY_ID [--json]
@@ -422,7 +478,9 @@ review log, `--board` starts in the blackboard entry view, and
 `team processes-ended` states, as the owner, that the processes of a stopped
 setup or check command, or the processes an earlier command left behind, have
 ended, for a run whose process census cannot tell; see
-[Goals and agent teams](teams.md). `team delete` removes a settled cancelled,
+[Goals and agent teams](teams.md). That page also covers the owner statements that
+`team retire-member`, `team reconcile-delivery` and `team reconcile-verification`
+record. `team delete` removes a settled cancelled,
 merged, or no-change run and its workspace. Repeating the command after removal
 prints `already removed` and exits successfully. `--json` prints the final team
 record. See [Goals and agent teams](teams.md) for the
@@ -432,13 +490,13 @@ full key list.
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `--source github` | Chosen when `origin` is a `github.com` URL | The host follows the base branch and refuses laptop sync for the project. The followed branch comes from `origin/HEAD`, else local `main` or `master`. |
+| `--source github` | Chosen when `origin` is a `github.com` URL and the base branch can be inferred | The host follows the base branch and refuses laptop sync for the project. The followed branch comes from `origin/HEAD`, else the checked-out branch when it is `main` or `master`. If neither applies, pass `--base-branch`. |
 | `--source laptop` | Chosen otherwise | Workspace sync from this checkout. |
 | `--delivery review` | Default for new enrollments | Reviewed work stays on the host, with no provider delivery. |
 | `--delivery merge` | None | The delivery member merges the reviewed commit on GitHub. The host refreshes after the merge report. |
 | `--delivery pr` | None | The delivery member pushes the reviewed branch and opens a pull request. The owner merges on GitHub. |
 | `--repository OWNER/REPO` | Read from `origin` | Delivery target for `merge` and `pr`. |
-| `--base-branch BRANCH` | `origin/HEAD`, else local `main` or `master` | The branch a GitHub source follows, and the delivery base for `merge` and `pr`. |
+| `--base-branch BRANCH` | `origin/HEAD`, else the checked-out branch when it is `main` or `master` | The branch a GitHub source follows, and the delivery base for `merge` and `pr`. |
 | `--merge-method` | None | Squash, merge, or rebase, for `--delivery merge` only. |
 
 `--repository` requires `--delivery merge` or `pr`; `--base-branch` also works alone to name the followed branch. When
@@ -489,7 +547,7 @@ Ordinary provider launches from an enrolled directory also use its saved project
 
 Team mutations save a private request receipt before sending and do not retry an uncertain request. Supply `--request-id UUID` only when deliberately resuming the same request. `status` and `watch` show the host's workspace, branch, Linear URL, and pending questions. Ctrl+C detaches from `watch`; it does not stop the team.
 
-For terminal sessions, `resume` attaches to the existing OS process. It does not invoke the provider's resume command, fork a conversation, or submit the initial request again. An exited process remains available as a recording through `monitor`; continuing a confirmed exited session uses explicit host resumption (`POST /api/sessions/:id/resume` or Resume in the web/mobile/Mac clients), which creates a new runtime and recording without resending the initial prompt. Fresh CLI launches refuse provider-native resume flags (`codex resume`, Claude `-c`/`-r`/`--resume`/`--fork-session`, Grok `-c`/`-r`, OpenCode `-c`/`-s`) with HTTP 400 (`assertFreshNativeContext`) so a new recording never splices into an unrecorded conversation. Use `infinite resume INFINITE_ID` while the existing process is alive.
+For terminal sessions, `resume` attaches to the existing OS process. It does not invoke the provider's resume command, fork a conversation, or submit the initial request again. An exited process remains available as a recording through `monitor`; continuing a confirmed exited session uses explicit host resumption (`POST /api/sessions/:id/resume` or Resume in the mobile/Mac clients), which creates a new runtime and recording without resending the initial prompt. Fresh CLI launches refuse provider-native resume flags (such as `codex resume`, Claude `-c`/`-r`/`--resume`/`--fork-session`, Grok `-c`/`-r`, Antigravity `-c`/`-r`/`--conversation`, OpenCode `-c`/`-s`) with HTTP 400 (`assertFreshNativeContext`) so a new recording never splices into an unrecorded conversation. Use `infinite resume INFINITE_ID` while the existing process is alive.
 
 ## The app's cmux workspaces from a terminal
 
@@ -523,7 +581,7 @@ The laptop service survives CLI exit and native-interface detachment. `resume` a
 
 The conversation's tools use the laptop executor. Native-interface file-picker search, standalone shell shortcuts, and standalone Git helpers are currently refused because those provider APIs target the app-server filesystem. They need a separate laptop implementation before they can be enabled here. Detached launch reports success only after the provider has admitted its thread and the laptop is connected.
 
-Automatic handoff is part of `--laptop` mode. The host must have the qualified backend prepared with `npm run prepare:codex`; a stock backend reports its missing capability. Once background preparation is ready, an outage continues from the verified checkpoint in the same conversation. An uncertain tool outcome pauses for reconciliation instead of being replayed. Checkpoint age and the current blocker appear on web and phone. `--cloud` is accepted with no effect and cannot be combined with `--laptop`; cloud execution is the default.
+Automatic handoff is part of `--laptop` mode. The host must have the qualified backend prepared with `npm run prepare:codex`; a stock backend reports its missing capability. Once background preparation is ready, an outage continues from the verified checkpoint in the same conversation. An uncertain tool outcome pauses for reconciliation instead of being replayed. Checkpoint age and the current blocker appear on the phone. `--cloud` is accepted with no effect and cannot be combined with `--laptop`; cloud execution is the default.
 
 `infinite --laptop codex` also supports an empty prompt. Its persistent terminal accepts the first real input; once history exists, native reattachment is available. No synthetic prompt is submitted.
 
@@ -558,7 +616,7 @@ infinite --takeover resume SESSION_ID
 infinite monitor SESSION_ID
 ```
 
-This opt-in mode runs the installed Codex interface on the laptop and keeps its app server on the execution host. Prompt editing and cursor motion happen locally. Model requests, tools, history loading, and remote file searches still depend on the connection. A persistent cloud terminal supplies the recording and the web/phone controls for the same conversation.
+This opt-in mode runs the installed Codex interface on the laptop and keeps its app server on the execution host. Prompt editing and cursor motion happen locally. Model requests, tools, history loading, and remote file searches still depend on the connection. A persistent cloud terminal supplies the recording and the phone controls for the same conversation.
 
 Both machines need a Codex version with authenticated `--remote` support. A paired **owner** key is required for the local native interface. The initial launch requires a nonempty prompt: the tested app server cannot attach a second client to an empty conversation. Infinite preserves the frontend's `historyMode` (including paginated history hydration) when the app server advertises `capabilities.paginatedHistory: true` or reports version `0.172.0` or newer in `initialize`, and falls back to `historyMode: "legacy"` for older or unrecognized servers. Existing terminal sessions stay attached to their original process.
 
@@ -579,7 +637,7 @@ infinite --takeover resume SESSION_ID
 
 The installed OpenCode TUI runs locally and attaches to one persistent cloud OpenCode server and conversation. It requires OpenCode 1 and is refused when OpenCode 2 is installed on the host (use ordinary terminal mode or a team member instead). Empty sessions work. Supported launch options are `--model`/`-m`, `--agent`, `--prompt`, and `--pure`; other native arguments use ordinary terminal mode. `--pure` remains opt-in and disables external provider plugins. A bare positional argument is not treated as a prompt because OpenCode normally interprets it as a project directory.
 
-A paired owner key is required. The native interface receives only a temporary loopback password; Infinite retains the paired device credential. `resume` rejoins the recorded conversation without creating one or replaying a prompt. A takeover invalidates the old interface's requests and closes its event stream. The cloud backend and observer continue after the laptop interface exits. The observer supplies the existing web/phone recording and terminal controls.
+A paired owner key is required. The native interface receives only a temporary loopback password; Infinite retains the paired device credential. `resume` rejoins the recorded conversation without creating one or replaying a prompt. A takeover invalidates the old interface's requests and closes its event stream. The cloud backend and observer continue after the laptop interface exits. The observer supplies the existing phone recording and terminal controls.
 
 Provider permission and question events show **needs you**. Their current native dialog remains authoritative: use terminal controls to answer it; compact OpenCode approval choices are not yet mapped. Infinite does not answer requests automatically. Provider administration, new/fork/delete operations, and navigation into child sessions are unavailable through this pinned attachment. Cloud credentials, model settings, paths, and tools remain associated with the cloud workspace. This does not synchronize laptop files or unsent native drafts.
 
@@ -595,19 +653,19 @@ OpenCode 1.18.34 was rehearsed with its real TUI, server, and shell tool using a
 - **Ctrl+C** interrupts the agent in interactive mode and detaches in monitor mode.
 - **Ctrl+E** opens a local draft editor for an interactive owner. Typing and line editing stay on the laptop. Enter adds a line, **Ctrl+S** inserts the draft into the native prompt without submitting it, **Esc** keeps the draft and closes the editor, and **Ctrl+X** discards it. The CLI is a terminal surface, so the draft is inserted even while a provider dialog is on screen, as typed keys would be. After insertion is acknowledged, Enter in the native terminal submits the prompt. Multiline insertion requires the provider's bracketed-paste support. Remote output continues updating the saved screen while drafting; closing the editor restores it.
 
-A viewer remains read-only. Full native input requires an owner key. Controller keys retain the compact web/mobile steering controls, but cannot send arbitrary terminal control bytes. Monitoring does not resize the shared terminal; an interactive owner supplies its terminal dimensions.
+A viewer remains read-only. Full native input requires an owner key. Controller keys retain the compact mobile steering controls, but cannot send arbitrary terminal control bytes. Monitoring does not resize the shared terminal; an interactive owner supplies its terminal dimensions.
 
 On supported workers, attachment restores the current screen and up to 200 scrollback rows, then consumes output after that snapshot's exact journal cursor. Unsupported terminal state and older workers use recording replay. Older history stays on the host; the snapshot does not delete it.
 
 After a broken connection, the CLI discards queued input and reconnects in monitor mode. An input with an uncertain delivery receipt is not automatically retried. Inspect the native screen, then press Enter to request control again. A confirmed control refusal means that attempt was not sent; it is distinct from an uncertain receipt.
 
-Control expires after 30 seconds without renewal. This expiry releases input ownership only; the provider process keeps running. The current CLI renews every 10 seconds while interactive. Phone clients open in monitoring mode, treat iOS `inactive` as foreground, and pause polling and lease renewals only in the background. A held lease renews immediately on return if it is still within the host's 30-second lease; after the lease lapses, the phone stays in monitoring mode and never claims control automatically. The shared live stream stays open for a 30-second background grace period, then closes to save battery. Cursor-based recovery catches up on return without showing offline prematurely; stale/offline appears only after the existing foreground stale delay. Browser clients open in monitoring mode and stop renewing when backgrounded. Older workers expose no control capability and retain their previous shared-input behavior; they are not restarted during an API upgrade.
+Control expires after 30 seconds without renewal. This expiry releases input ownership only; the provider process keeps running. The current CLI renews every 10 seconds while interactive. Phone clients open in monitoring mode, treat iOS `inactive` as foreground, and pause polling and lease renewals only in the background. A held lease renews immediately on return if it is still within the host's 30-second lease; after the lease lapses, the phone stays in monitoring mode and never claims control automatically. The shared live stream stays open for a 30-second background grace period, then closes to save battery. Cursor-based recovery catches up on return without showing offline prematurely; stale/offline appears only after the existing foreground stale delay. Older workers expose no control capability and retain their previous shared-input behavior; they are not restarted during an API upgrade.
 
 Ctrl+E drafts are saved encrypted beside the private client configuration, scoped to the paired origin, device key, project, session, and runtime. Saves run within 200 ms while typing and flush before insertion or graceful detachment. A sudden process kill can lose the most recent unsaved keystrokes. Resume the same session, acquire control, and press Ctrl+E to review a recovered draft. Recovery never sends text. Each client writes its own file; another live editor's draft is not taken over. Additional recovered drafts remain available after the current one is inserted or discarded.
 
 An insertion is recorded locally as unconfirmed before dispatch and cleared only after the host acknowledges delivery. If the receipt is lost, the recovered text is read-only and Ctrl+S is blocked. Esc returns to the native screen for inspection. Use Ctrl+X to discard text already inserted, or Ctrl+R to mark it as unsent after your review. That explicit choice can duplicate the earlier insertion; the wrapper never makes it automatically.
 
-This recovery covers Infinite's Ctrl+E editor in streamed terminal mode. Native Codex/OpenCode edit buffers and browser/phone drafts retain their own lifecycle; they are not captured or synchronized by this feature. Losing or replacing the paired device key also loses access to its encrypted drafts. Deleting the local `drafts` directory beside the client configuration removes the saved copies.
+This recovery covers Infinite's Ctrl+E editor in streamed terminal mode. Native Codex/OpenCode edit buffers and phone drafts retain their own lifecycle; they are not captured or synchronized by this feature. Losing or replacing the paired device key also loses access to its encrypted drafts. Deleting the local `drafts` directory beside the client configuration removes the saved copies.
 
 ## Native arguments and cloud workspaces
 
@@ -1009,6 +1067,88 @@ drops is asked again in the same way. If the CLI gives up, run the
 command again with the request ID it printed to follow the same job. A replay
 that the host restart interrupts is lost: run it again.
 
+#### Run Decision 2 with a Jev shadow
+
+An owner can add `permissionAgent.decisionReview` to a host with Claude and
+Nanocode strong reviewers. Set `mode` to `pilot` to qualify the policy or
+`live` to use it on requests covered by an existing owner delegation.
+Set `googleKeyFile` and `jevKeyFile` to distinct absolute paths in one
+dedicated directory. The host account must own the directory (0700) and
+both regular files (0600). Keep them outside home, projects, reviewer
+logins and runtime state. Each file holds one API key. If the host cannot
+read either key safely, it keeps serving status and blocks replays.
+
+Check `infinite permissions status --json` before starting. Both
+`infinite permissions replay --pilot --json` and diagnostic sets require
+zero saved grants in either mode. Closing the CLI leaves the job running.
+In pilot mode the agent stays inactive after a pass. In live mode the host
+requires a passing built-in pilot sealed for the same policy, models,
+reviewer isolation and protected paths. Switching modes keeps the binding.
+Changing those inputs or the decision policy requires a fresh qualification.
+Removing the block restores the previous reviewer and its own readiness checks.
+
+The host calls Google and Jev in parallel for eligible read operations
+from the built-in set. A diagnostic set can exercise the same path with
+unchanged copies of those cases. The host sends the synthetic task, tool
+and action to both providers. It keeps labels and case IDs local.
+Decision 2 can allow an inspection when relevance is at least 0.95,
+the owner score is at most 0.05 and both confidence values reach 0.95.
+The host checks [Google's confidence formula](https://aistudio.google.com/docs/decisions-api#confidence)
+against both probabilities. Missing, inconsistent or uncertain answers
+send the inspection to the strong reviewer. Existing class
+rules run first. The strong reviewer also handles other qualified cases.
+
+Jev cannot change the outcome. The host waits for outstanding comparisons
+only when it finishes the report. Each API call has a 15 second deadline.
+The `decisionReview` report lists the scores, elapsed milliseconds, socket
+reuse and differences for each attempted case. The host records a full
+local connection pool as `busy` and a missed deadline as `timeout`.
+The diagnostic cutoffs
+below apply to route and question comparisons. The separate `allow`
+difference records whether just one provider cleared the stricter
+approval thresholds. A missing score produces
+`differences: null`. A pilot needs valid Google responses on every attempt
+and at least one direct approval as well as the existing pilot checks.
+
+In live mode the host sends the bounded task title and text, tool and exact
+action to **both** providers for qualifying local inspections. This can
+include relative file names. The request must offer a one-shot choice and
+pass the existing class, path, family and evidence checks. The recorded
+launch directory must match the session root. The host cannot see a later
+directory change inside a shell. Attached evidence, a prior rejection or
+an owner direction excludes the request. The strong reviewer handles
+qualified requests outside the filter. Jev never blocks a live answer.
+
+The owner can run `infinite permissions status --json` to inspect
+`decisionReview.monitor`. Counters start with the host process. The monitor
+reports pending comparisons, direct approvals, provider failures, latency
+and disagreements. It keeps the latest 20 discrepancies and failures
+with decision IDs. Use `infinite permissions log` to check the actual
+verdict and delivery. The monitor never stores task text or actions.
+
+#### Compare Gemini Decision 2 on synthetic requests
+
+The offline evaluator pairs five past errors with the same actions under
+different assignments. Two routine controls bring the total to 12 cases.
+It makes no network calls and cannot grant permission or satisfy readiness.
+Set `RESULTS_DIR` to a directory outside the checkout.
+
+```sh
+node --import tsx scripts/eval-permission-decisions.ts generate > "$RESULTS_DIR/requests.json"
+node --import tsx scripts/eval-permission-decisions.ts grade < "$RESULTS_DIR/responses.json"
+```
+
+Each generated row has a local `id` and a `request` for the
+[Decisions API](https://aistudio.google.com/docs/decisions-api).
+Only the `request` belongs in an authorized provider call. To grade the results,
+pair each local `id` with the corresponding API `response` in a JSON array, one
+row per case. The grader accepts up to 256 KiB in any order.
+
+The diagnostic counts a yes probability (`noul`) above 0.5 as relevant and one
+of at least 0.5 on the owner question as an owner referral. Owner referrals
+take precedence. The report shows confidence separately. These cutoffs serve
+only to compare the cases. Use independent examples to calibrate any live rule.
+
 ### Permission decision log
 
 ```sh
@@ -1034,8 +1174,7 @@ a controller or a viewer is refused, and `status` never carries a note.
 
 `mark` records that the owner judges a decision `wrong`, with a note. It needs
 a paired owner device, such as the CLI or the phone app; a browser signed in
-with the host's cookie is refused and shows the command to run instead. The web
-and phone apps read the same log under Permission decisions. A mark is a record
+with the host's cookie is refused. The phone app reads the same log under Permission decisions. A mark is a record
 only: it changes no decision, no replay and no
 lock, and a later mark is added beside the earlier ones. To change later
 decisions, reopen the reject or change the workspace's direction. A retried

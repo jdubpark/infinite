@@ -40,7 +40,7 @@ import { TeamError, assertTeamPath, ensureDefaultTeamRoot, ensureHostDirectory }
 import { CommandFence, commandStopReasons } from "./team-command-fence.js";
 import type { VolumeUsage } from "./storage.js";
 import type { PermissionAgentServices } from "./permission-agent-types.js";
-import { activeMember, activeTeamRun, assignment, digest, timestamp } from "./team-kernel.js";
+import { activeMember, activeTeamRun, assignment, damagedReadStateReason, digest, timestamp } from "./team-kernel.js";
 import type { PermissionHost } from "./team-permission-agent.js";
 import { TeamPermissionReview } from "./team-permission-review.js";
 import { teamRetentionState, TeamRetention, type RetentionHost } from "./team-retention.js";
@@ -50,11 +50,11 @@ import { TeamReviewFeedback, type ReviewFeedbackHost } from "./team-review-feedb
 import type { ReviewIntake } from "./review-feedback.js";
 import { TeamRecovery, reconciledLiveGateReason, type RecoveryHost } from "./team-recovery.js";
 import { TeamConsumer, checkSpriteFailedReason, checkTimeoutReason, type ConsumerHost } from "./team-consumer.js";
-import { assessRelay } from "./goal-relay-launch.js";
+import { assessRelay, relayCalibration, relayReadiness, type CalibrationRequest } from "./goal-relay-launch.js";
 import { TeamCreator, assertTeamExecutionIdentity, missingRunExecutionIdentity, teamExecutionIdentityRequiredReason, type CreatorHost } from "./team-creator.js";
 import { TeamMutations, runtimeUnavailableReason, type MutationsHost } from "./team-mutations.js";
 import { TeamLauncher, clock, holdsWorkerSlot, type LauncherHost } from "./team-launcher.js";
-import { TeamReadPool, type ReadPoolAdmitInput, type ReadStepFinding, type ReadStepSpec } from "./team-read-pool.js";
+import { TeamReadPool, type ReadStepFinding, type ReadStepSpec } from "./team-read-pool.js";
 import { TeamSearchRuntime } from "./team-search-runtime.js";
 import { createTeamSearchHost } from "./team-search-host.js";
 import { TeamOperations, type OperationRecorder, type OperationsHost } from "./team-operations.js";
@@ -108,8 +108,7 @@ const REVIEW_QUIET_WINDOW_MS = 5 * 60_000;
 export type { PendingOperation } from "./team-state-schemas.js";
 export type Stored = {
   run: TeamRun; fingerprint: string; receipts: Record<string, string>; prepared: boolean; root?: string; anchor?: string;
-  goalPlanCorrectionRevision?: number;
-  relayProfileDigest?: string;
+  goalPlanCorrectionRevision?: number; relayProfileDigest?: string; relayIsolationDigest?: string;
   deliveryReviewLineage?: DeliveryReviewLineage;
   deliveryReviewApproval?: DeliveryReviewApproval;
   retention?: RetentionState;
@@ -137,6 +136,7 @@ export type Stored = {
   ledgerReplaces?: Record<string, { memberId: string; cause: ReplacementCause }>;
   objectiveRecord?: unknown; objectiveNotice?: ObjectiveUnavailable; intentCheck?: IntentCheckState; register?: RegisterState;
   verdict?: VerdictState; reviewIntake?: ReviewIntake; memberPromptSections?: Record<string, StoredMemberPromptSections>; readFindings?: Record<string, ReadStepFinding>; readSpecs?: Record<string, Record<string, ReadStepSpec>>;
+  damagedReads?: { planRevision?: number; error: string; value: unknown };
 };
 export const providerInputReason = PROVIDER_INPUT_REASON;
 const permissionReviewReason = PERMISSION_REVIEW_REASON;
@@ -158,7 +158,7 @@ export function blockedTeamCanResume(input: {
   verificationRecovery?: boolean;
 }): boolean {
   return input.status === "blocked"
-    && (input.verificationRecovery === true || input.reason === memberStallReason || input.reason === memberTimeLimitReason || input.reason === checkTimeoutReason || input.reason === checkSpriteFailedReason || input.reason === reconciledLiveGateReason || input.reason === teamExecutionIdentityRequiredReason || commandStopReasons.has(input.reason ?? ""))
+    && (input.verificationRecovery === true || input.reason === memberStallReason || input.reason === memberTimeLimitReason || input.reason === checkTimeoutReason || input.reason === checkSpriteFailedReason || input.reason === reconciledLiveGateReason || input.reason === damagedReadStateReason || input.reason === teamExecutionIdentityRequiredReason || commandStopReasons.has(input.reason ?? ""))
     && input.prepared
     && !input.pending
     && !input.deliveryAttempt
@@ -519,6 +519,8 @@ export class TeamService {
     };
   }
   create(request: CreateTeam): Promise<TeamView> { return this.creator.create(request); }
+  relayCalibration(input: CalibrationRequest) { return relayCalibration(input, this.config, this.records, this.searchRuntime); }
+  relayReadiness(projectId: string) { return relayReadiness({ config: this.config, projectId, sprites: this.options?.sprites, entries: this.options?.entries, projectContexts: this.manager.projectContexts }); }
   assessRelay(input: Parameters<typeof assessRelay>[0]) {
     return assessRelay(input, { config: this.config, records: this.records, sprites: this.options?.sprites, projectContexts: this.manager.projectContexts, exploratory: (run, task) => this.searchRuntime.exploratory(run, task) });
   }
@@ -955,7 +957,6 @@ export class TeamService {
   private launch(...args: Parameters<TeamLauncher["launch"]>) { return this.launcher.launch(...args); }
   private holdForHostLoad(...args: Parameters<TeamLauncher["holdForHostLoad"]>) { return this.launcher.holdForHostLoad(...args); }
   private applyProjectManagerCapacity(...args: Parameters<TeamLauncher["applyProjectManagerCapacity"]>) { return this.launcher.applyProjectManagerCapacity(...args); }
-  admitReadRequest(id: string, input: Omit<ReadPoolAdmitInput, "requestId"> & { requestId?: string }) { return this.enqueue(id, () => { const stored = this.record(id); const res = this.readPool.admit(stored, { ...input, requestId: input.requestId ?? randomUUID() }); if (res.ok) this.save(stored); return res; }); }
   private consumerHost(): ConsumerHost {
     const service = this;
     return {

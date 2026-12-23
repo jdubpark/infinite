@@ -94,7 +94,6 @@ import InfiniteCore
         }
     }
     var busy: Bool { streamState.isAttaching || sending }
-    var rendererUnavailable: Bool { !rendererState.isReady }
     var rendererGeneration: UUID { rendererState.generation }
     var lease: JSON {
         get {

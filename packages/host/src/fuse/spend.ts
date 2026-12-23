@@ -245,14 +245,3 @@ export function evaluateSpendScope(
   }
   return { state: openState ?? { state: "closed" }, readings };
 }
-
-export function buildPeriodReadings(
-  trips: readonly FuseTripRecord[],
-  scope: FuseScope,
-  projectId: string | undefined,
-  limits: FuseSpendLimits,
-  reader: FuseSpendReader | undefined,
-  now: number,
-): { day?: FusePeriodReading; week?: FusePeriodReading } {
-  return evaluateSpendScope(trips, scope, projectId, limits, reader, now).readings;
-}

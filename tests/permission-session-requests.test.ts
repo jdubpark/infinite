@@ -107,12 +107,24 @@ test("a covered session outside a run hands its dialog to the delivery service o
     const { request } = delivery.targets[0];
     assert.deepEqual({ ...request.requester, task: undefined }, {
       kind: "session", sessionId: "s1", projectId: "covered", taskId: "s1", assignment: "s1", provider: "claude",
-      model: "claude-model-x", sessionRoot: h.checkout, scratchRoots: [], task: undefined,
+      model: "claude-model-x", sessionRoot: h.checkout, localCwd: h.checkout, scratchRoots: [], task: undefined,
     });
     assert.equal(request.evidenceHash, permissionEvidenceHash(h.sessions.get("s1")!.state.attention.prompt!));
     assert.ok(request.reuseKey, "a covered project's authority gives the request a reuse key");
     assert.deepEqual(request.shape, { completeEvidence: true, oneShotAccept: true, oneShotReject: true, persistentOnly: false, trustPrompt: false });
     assert.equal(h.service.holder("s1", 1), "agent", "the notifier now asks the delivery service");
+  } finally { h.close(); }
+});
+
+test("a session launched in a subdirectory keeps that directory distinct from the review root", async () => {
+  const h = harness({ serves: () => true });
+  try {
+    const cwd = join(h.checkout, "nested");
+    mkdirSync(cwd);
+    h.add("nested", "covered", { cwd });
+    const target = await h.service.target("nested");
+    assert.equal(target?.request.requester.sessionRoot, h.checkout);
+    assert.equal(target?.request.requester.localCwd, cwd);
   } finally { h.close(); }
 });
 

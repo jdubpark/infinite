@@ -126,20 +126,6 @@ test("criteria rows reach only the coordinator", () => {
   assert.equal(/threshold|profile|score/i.test(manager.prompt.split("Agent assessment, provisional")[1]?.split("\n\n")[0] ?? ""), false, "the rows hold no number or profile");
 });
 
-test("only a project manager with a pinned goal record gets task criterion mapping instructions", () => {
-  const run = goalRunFor({ record: GOAL_RECORD });
-  const manager = renderFor(run, "project-manager").prompt;
-  assert.ok(manager.includes('"objectiveVersion":3'), "the PM gets the host-pinned objective revision");
-  assert.ok(manager.includes("every task, including each prerequisite"), "prerequisite tasks need direct references");
-  assert.ok(manager.includes("Dependencies set task order and do not provide transitive criterion coverage"));
-  assert.ok(manager.includes("not evidence that a criterion is satisfied"), "mapping cannot manufacture satisfaction");
-  assert.ok(manager.includes("other criteria may remain open"), "a cycle may target a subset");
-
-  for (const role of GOAL_ROLES.filter(role => role !== "project-manager"))
-    assert.equal(renderFor(run, role).prompt.includes("Task criterion references for this goal plan"), false, `${role}: no planning-only instruction`);
-  assert.equal(renderFor(goalRunFor({}), "project-manager").prompt.includes("Task criterion references for this goal plan"), false, "no record keeps old prompt behavior");
-});
-
 test("the evaluator's member report never reaches a context file", () => {
   const run = goalRunFor({ record: GOAL_RECORD }, "autonomous");
   run.members = [

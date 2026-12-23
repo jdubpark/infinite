@@ -68,6 +68,8 @@ infinite routing resume-explore PROJECT
 infinite search status PROJECT [--json]
 infinite search pause PROJECT
 infinite search resume PROJECT
+infinite goal relay ID [--json]             Inspect recorded optimization relay decisions (owner, direct connection)
+infinite goal relay ID --evaluator PATH [--json]  Inspect observed calibration evidence
 infinite signal add --project ID TEXT [--request-id UUID] [--json]
 infinite signal list --project ID [--after SEQ] [--json]
 infinite understand [--workspace ID] [--json]  Read workspace Understanding

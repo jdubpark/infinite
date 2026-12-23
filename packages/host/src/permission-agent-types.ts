@@ -14,6 +14,7 @@ export interface PermissionRequester {
   provider: string;
   model?: string;
   sessionRoot: string;
+  localCwd?: string;
   scratchRoots: string[];
   task: { title: string; text: string };
 }
@@ -64,6 +65,7 @@ export interface PermissionRejectRef {
 }
 
 export interface PermissionReviewContext {
+  onDecisionComparison?: (result: Promise<import("./permission-decision-review.js").DecisionComparison>) => void;
   requesterFamily: string | undefined;
   interruptClasses: readonly string[];
   direction?: string;

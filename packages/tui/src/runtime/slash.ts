@@ -3,8 +3,6 @@ import { activeQueueDecision, decisionTargetKey } from "../state/decision-queue.
 import { canPerformMutation, currentDeepView, topOverlay } from "../state/store.js";
 import type {
   BeginMutationInput,
-  DeviceRole,
-  FreshnessState,
   MutationKind,
   OverlayState,
   PtyHandoffRequest,
@@ -13,22 +11,6 @@ import type {
   WorkbenchApi,
   WorkbenchState,
 } from "../state/types.js";
-
-export type SlashCommandCategory = "navigation" | "create" | "control" | "client";
-
-export interface SlashCommandSpec {
-  readonly name: string;
-  readonly syntax: string;
-  readonly category: SlashCommandCategory;
-  readonly description: string;
-  readonly requiredRole?: "owner" | "controller";
-  readonly requiresFresh?: boolean;
-}
-
-export interface SlashCommandMenuItem extends SlashCommandSpec {
-  readonly eligible: boolean;
-  readonly disabledReason?: string;
-}
 
 export interface ParsedSlashCommand {
   readonly name: string;
@@ -66,45 +48,7 @@ export type SlashExecutionPlan =
   | { kind: "brief-refresh"; targetKind: "team" | "session"; targetId: string }
   | { kind: "quit" };
 
-export const SLASH_COMMAND_SPECS: readonly SlashCommandSpec[] = Object.freeze([
-  { name: "board", syntax: "/board [project]", category: "navigation", description: "Open Board workspace" },
-  { name: "decisions", syntax: "/decisions", category: "navigation", description: "Open Decision Queue" },
-  { name: "swarm", syntax: "/swarm [lanes|wall|areas]", category: "navigation", description: "Open Swarm view" },
-  { name: "sessions", syntax: "/sessions", category: "navigation", description: "Open Sessions list" },
-  { name: "system", syntax: "/system", category: "navigation", description: "Open System workspace" },
-  { name: "usage", syntax: "/usage", category: "navigation", description: "Open Usage and Cost" },
-  { name: "resources", syntax: "/resources", category: "navigation", description: "Open Host Resources" },
-  { name: "permissions", syntax: "/permissions", category: "navigation", description: "Open Permissions" },
-  { name: "understand", syntax: "/understand", category: "navigation", description: "Open Workspace Understanding" },
-  { name: "mission", syntax: "/mission <objective|id>", category: "create", description: "Start or open a mission", requiredRole: "owner", requiresFresh: true },
-  { name: "team", syntax: "/team <objective|id>", category: "create", description: "Start or open a team", requiredRole: "owner", requiresFresh: true },
-  { name: "claude", syntax: "/claude [args...]", category: "create", description: "Launch Claude session", requiredRole: "owner", requiresFresh: true },
-  { name: "codex", syntax: "/codex [args...]", category: "create", description: "Launch Codex session", requiredRole: "owner", requiresFresh: true },
-  { name: "opencode", syntax: "/opencode [args...]", category: "create", description: "Launch OpenCode session", requiredRole: "owner", requiresFresh: true },
-  { name: "grok", syntax: "/grok [args...]", category: "create", description: "Launch Grok session", requiredRole: "owner", requiresFresh: true },
-  { name: "antigravity", syntax: "/antigravity [args...]", category: "create", description: "Launch Antigravity session", requiredRole: "owner", requiresFresh: true },
-  { name: "attach", syntax: "/attach [session-id]", category: "create", description: "Hand off to native provider PTY" },
-  { name: "local-ui", syntax: "/local-ui [session-id]", category: "create", description: "Hand off to local provider UI", requiredRole: "owner" },
-  { name: "resume", syntax: "/resume [id]", category: "control", description: "Resume current team, mission, or session", requiredRole: "owner", requiresFresh: true },
-  { name: "steer", syntax: "/steer <text>", category: "control", description: "Steer active team or mission", requiredRole: "controller", requiresFresh: true },
-  { name: "pause", syntax: "/pause [id]", category: "control", description: "Pause active team or mission", requiredRole: "owner", requiresFresh: true },
-  { name: "continue", syntax: "/continue [direction]", category: "control", description: "Continue blocked team run", requiredRole: "owner", requiresFresh: true },
-  { name: "cancel", syntax: "/cancel [id]", category: "control", description: "Cancel active team or mission", requiredRole: "owner", requiresFresh: true },
-  { name: "extend", syntax: "/extend [minutes]", category: "control", description: "Extend mission deadline", requiredRole: "owner", requiresFresh: true },
-  { name: "pull", syntax: "/pull [team-id]", category: "control", description: "Pull ready-for-review team branch", requiredRole: "owner" },
-  { name: "brief", syntax: "/brief [refresh]", category: "control", description: "Open or refresh repository Brief" },
-  { name: "halt", syntax: "/halt [on|off] [host|project ID]", category: "control", description: "View, engage, or release halt", requiredRole: "owner", requiresFresh: true },
-  { name: "fuse", syntax: "/fuse [close] [host|project ID]", category: "control", description: "View spend fuse or close tripped fuse", requiredRole: "owner", requiresFresh: true },
-  { name: "theme", syntax: "/theme auto|paper|dark|ansi|no-color", category: "client", description: "Switch terminal color theme" },
-  { name: "mouse", syntax: "/mouse [on|off|toggle]", category: "client", description: "Toggle mouse capture" },
-  { name: "pager", syntax: "/pager", category: "client", description: "Open current view in $PAGER" },
-  { name: "copy", syntax: "/copy [text]", category: "client", description: "Copy active content via OSC 52" },
-  { name: "keys", syntax: "/keys", category: "client", description: "Toggle keybinding cheat sheet" },
-  { name: "quit", syntax: "/quit", category: "client", description: "Exit the workbench" },
-]);
-
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const PROVIDER_COMMANDS = new Set(["claude", "codex", "opencode", "grok", "antigravity"]);
 const THEME_PREFERENCES = new Set<ThemePreference>(["auto", "paper", "dark", "ansi", "no-color"]);
 const SWARM_VIEWS = new Set<SwarmSubView>(["lanes", "wall", "areas"]);
 const MENTION_BOUNDARY_RE = /[\s(\[{]/;
@@ -221,41 +165,6 @@ export function parseSlashCommand(input: string): ParsedSlashCommand | null {
     args: rawArgs ? tokenizeArgs(rawArgs) : [],
     rawArgs,
   };
-}
-
-function roleSatisfies(role: DeviceRole, required?: "owner" | "controller"): boolean {
-  if (!required) return true;
-  if (required === "owner") return role === "owner";
-  return role === "owner" || role === "controller";
-}
-
-export function filterSlashCommands(
-  query: string,
-  role: DeviceRole,
-  freshness: FreshnessState,
-): SlashCommandMenuItem[] {
-  const normalized = query.trim().toLowerCase().replace(/^\//, "");
-  return SLASH_COMMAND_SPECS
-    .filter(spec => !normalized || spec.name.includes(normalized) || spec.description.toLowerCase().includes(normalized))
-    .map(spec => {
-      if (!roleSatisfies(role, spec.requiredRole)) {
-        return {
-          ...spec,
-          eligible: false,
-          disabledReason: spec.requiredRole === "owner"
-            ? "Owner role is required."
-            : "Viewer role cannot run this command.",
-        };
-      }
-      if (spec.requiresFresh && !freshness.mutationsAllowed) {
-        return {
-          ...spec,
-          eligible: false,
-          disabledReason: "Live feed is degraded or stale.",
-        };
-      }
-      return { ...spec, eligible: true };
-    });
 }
 
 function checkMutationGate(
@@ -788,10 +697,6 @@ export async function resolveMissingRevision(
     throw new Error(`Could not read current revision for ${targetKind} ${id}.`);
   }
   return record.revision;
-}
-
-export function isKnownProviderSlashCommand(name: string): boolean {
-  return PROVIDER_COMMANDS.has(name);
 }
 
 export type ComposerMutationPlan =

@@ -74,16 +74,6 @@ test("provider-limit sets attention.limit without changing state; corroborated i
   assert.equal(c.limit?.since, "t2");
 });
 
-test("a successful turn-end clears attention.limit; a failed one keeps it", () => {
-  const limited = applySignal(att(), limitEvent("corroborated", "t1"));
-  const end = (failed?: boolean): SignalEvent => ({
-    seq: 2, at: "t2", type: "signal",
-    data: { kind: "turn-end", ...(failed ? { failed } : {}), source: "hook", provider: "claude" },
-  });
-  assert.equal(applySignal(limited, end(true)).limit?.confidence, "corroborated");
-  assert.equal(applySignal(limited, end()).limit, undefined);
-});
-
 test("only a turn-end that can report failure clears attention.limit", () => {
   const limited = applySignal(att(), limitEvent("corroborated", "t1"));
   const end = (source: SignalData["source"], provider: SignalData["provider"], failed?: boolean): SignalEvent => ({
@@ -93,6 +83,7 @@ test("only a turn-end that can report failure clears attention.limit", () => {
   assert.equal(applySignal(limited, end("osc", "codex")).limit?.confidence, "corroborated", "A Codex OSC turn complete cannot say the turn failed");
   assert.equal(applySignal(limited, end("hook", "codex")).limit?.confidence, "corroborated", "Nor can a Codex Stop hook or notify");
   assert.equal(applySignal(limited, end("hook", "claude")).limit, undefined, "A Claude Stop hook is distinct from StopFailure");
+  assert.equal(applySignal(limited, end("hook", "claude", true)).limit?.confidence, "corroborated", "A failed turn keeps the limit");
   assert.equal(applySignal(limited, end("protocol", "codex")).limit, undefined, "A native adapter carries the turn status");
   assert.equal(applySignal(limited, end("protocol", "codex", true)).limit?.confidence, "corroborated");
   assert.deepEqual(

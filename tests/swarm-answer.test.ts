@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { HttpError } from "../packages/host/src/client-api.js";
-import { swarmFixture } from "./fixtures/web-swarm-data";
+import { swarmFixture } from "./fixtures/swarm-data";
 import { HOME_ANSWER_KEYS, HOME_KEYS, LEAVE_SCREEN, SENT_WARNING, STALE, hostApi, teamOf, waitUntil, withScreen, withoutPrompt } from "./swarm-harness.js";
 
 type Post = { requestId: string; text: string };

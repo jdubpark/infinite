@@ -33,7 +33,8 @@ MAX_BODY = 1_000_000
 MAX_ATTEMPTS = 2
 MAX_CAPACITY_OUTPUT = 1024 * 1024
 PREEMPT_POLL_SECONDS = 0.5
-LAUNCHER_TIMEOUT_SECONDS = 24 * 60 * 60
+LAUNCHER_TIMEOUT_SECONDS = 2 * 60 * 60
+REUSE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 
 
 class RevisionError(RuntimeError):
@@ -52,6 +53,8 @@ def launcher_digest(launcher: Path) -> str:
     runtime = launcher.parent / "cloud-check"
     inputs.extend(runtime / name for name in ("bootstrap.py", "worker.py", "project.py", "workspace_policy.py",
                                                "npm-shell.sh", "linux-runner.json"))
+    if (runtime / "line.py").is_file():
+        inputs.append(runtime / "line.py")
     hashes = [hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None for path in inputs]
     return canonical_digest(hashes)
 
@@ -447,11 +450,18 @@ def confirmed_capacity_wait(job_path: Path, job: dict, config: dict,
         lines = output.decode("ascii", "strict").splitlines(keepends=True)
     except UnicodeDecodeError:
         return False
-    if len(lines) < 3 or (len(lines) - 1) % 2 or len(lines) > 8193:
+    if len(lines) < 2 or len(lines) > 8193:
+        return False
+    waiting = re.compile(r"Waiting in line: [0-9]{1,6} ahead for ([A-Za-z0-9][A-Za-z0-9_.-]{0,99})\n\Z", re.ASCII)
+    waits = [waiting.fullmatch(line) for line in lines[:-1]]
+    if any(match and match.group(1) != runner for match in waits):
+        return False
+    lines = [line for line, match in zip(lines, [*waits, None]) if match is None]
+    if (len(lines) - 1) % 2:
         return False
     archive_digest = None
     dispatch = re.compile(r"Dispatch to ([A-Za-z0-9][A-Za-z0-9_.-]{0,99}) \(archive SHA-256 ([0-9a-f]{64})\)\n\Z", re.ASCII)
-    busy = re.compile(r"Runner ([A-Za-z0-9][A-Za-z0-9_.-]{0,99}) is busy; checkout not sent\n\Z", re.ASCII)
+    busy = re.compile(r"Runner ([A-Za-z0-9][A-Za-z0-9_.-]{0,99}) (?:is busy|was not reached \(attempt [1-4] of 5\)); checkout not sent\n\Z", re.ASCII)
     for index in range(0, len(lines) - 1, 2):
         dispatch_match = dispatch.fullmatch(lines[index])
         busy_match = busy.fullmatch(lines[index + 1])
@@ -590,6 +600,30 @@ def is_capacity_wait_recoverable(job_path: Path, job: dict, config: dict) -> boo
             and "receiptSha256" not in job and confirmed_capacity_wait(job_path, job, config))
 
 
+def command_sha256(check: list[str]) -> str:
+    return hashlib.sha256(json.dumps(check, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+
+
+def verified_tree(config: dict, state: Path, tree: str, command_digest: str) -> dict | None:
+    digest, oldest, verified = config_digest(config), int(time.time()) - REUSE_MAX_AGE_SECONDS, None
+    for path in sorted((state / "jobs").glob("*.json")):
+        try:
+            job = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(job, dict) or job.get("tree") != tree or job.get("configDigest") != digest:
+            continue
+        if job.get("result") == "failure":
+            return None
+        if (job.get("result") == "success" and job.get("launcherExit") == 0
+                and job.get("profileSha256") == config["profileSha256"] and job.get("commandSha256") == command_digest
+                and isinstance(job.get("sha"), str) and SHA.fullmatch(job["sha"])
+                and isinstance(job.get("receiptSha256"), str)
+                and type(job.get("completedAt")) is int and job["completedAt"] >= oldest):
+            verified = job
+    return verified
+
+
 def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner: str | None, leases: ExitStack) -> None:
     queue_lock_path = job_path.with_suffix(".queue.lock")
     with leases:
@@ -646,23 +680,33 @@ def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner
         try:
             if launcher_digest(Path(config["launcher"])) != config["launcherSha256"]:
                 raise RevisionError("installed launcher changed after enrollment")
-            snapshot = prepare_snapshot(config, state, sha)
             check, mode = check_argv(config)
             launcher_args = [config["launcher"], "--runner", assigned_runner]
             if mode == "command":
                 launcher_args.extend(["--project-command", "--", *check])
             receipt_dir = effective_state_home() / config["workspace"] / "cloud-check/receipts"
-            prior_receipts = {path.name for path in receipt_dir.iterdir()} if receipt_dir.is_dir() else set()
+            snapshot = prepare_snapshot(config, state, sha)
             try:
-                exit_code, output_bytes, preempted = execute_launcher(
-                    launcher_args, snapshot, config, state, job_path, queue_lock_path, job, digest,
-                )
+                job["tree"] = git(snapshot, "rev-parse", "HEAD^{tree}")
+                verified = verified_tree(config, state, job["tree"], command_sha256(check))
+                prior_receipts = {path.name for path in receipt_dir.iterdir()} if receipt_dir.is_dir() else set()
+                if verified is None:
+                    exit_code, output_bytes, preempted = execute_launcher(
+                        launcher_args, snapshot, config, state, job_path, queue_lock_path, job, digest,
+                    )
             finally:
                 shutil.rmtree(snapshot, ignore_errors=True)
-            if not preempted:
+            if verified is not None:
+                job["profileSha256"] = config["profileSha256"]
+                job["commandSha256"] = command_sha256(check)
+                job["result"] = "success"
+                job["description"] = f"Cloud verification passed on identical files at {verified['sha'][:12]}"
+                job["reusedFrom"] = verified["sha"]
+                job["receiptSha256"] = verified["receiptSha256"]
+            elif not preempted:
                 job["launcherExit"] = exit_code
                 job["profileSha256"] = config["profileSha256"]
-                job["commandSha256"] = hashlib.sha256(json.dumps(check, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+                job["commandSha256"] = command_sha256(check)
                 current_receipts = {path.name for path in receipt_dir.iterdir()} if receipt_dir.is_dir() else set()
                 candidate_receipts = {name for name in current_receipts - prior_receipts if name.endswith(".json")}
                 if confirmed_capacity_wait(job_path, job, config, candidate_receipts):

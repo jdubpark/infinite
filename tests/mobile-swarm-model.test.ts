@@ -9,7 +9,7 @@ import {
   type Feed, type FeedKey, type FeedRead, type FeedSource, type FeedState,
 } from "../apps/mobile/src/features/swarm/freshness.ts";
 import {
-  ALERT, BANANA, PIXEL_INK, SEAT, furInk, markColor, monkeySprite, nameRoom, pixelPaths, pixelRuns, rgbHex, seatRows, seatSpan, seatWidth, spriteBlinks, swarmPalette,
+  ALERT, BANANA, PIXEL_INK, SEAT, furInk, markColor, monkeySprite, nameRoom, pixelRuns, rgbHex, seatRows, seatSpan, seatWidth, spriteBlinks, swarmPalette,
   type PixelRun, type Scheme,
 } from "../apps/mobile/src/features/swarm/look.ts";
 import {
@@ -17,7 +17,7 @@ import {
   type SwarmRoutine, type SwarmTeamRow,
 } from "../apps/mobile/src/features/swarm/model.ts";
 import type { ProductGoal } from "../apps/mobile/src/features/teams/model.ts";
-import { swarmFixture } from "./fixtures/web-swarm-data.ts";
+import { swarmFixture } from "./fixtures/swarm-data.ts";
 
 const fixture = swarmFixture();
 const model = buildSwarm({ sessions: fixture.sessions, teams: fixture.teams, missions: fixture.missions, now: fixture.now });
@@ -124,7 +124,6 @@ test("pixel runs redraw every shared sprite pixel for pixel, and the sprite is r
     { x: 0, y: 0, width: 2, height: 2, fill: "#010203" }, { x: 3, y: 0, width: 1, height: 1, fill: "#010203" },
     { x: 3, y: 1, width: 1, height: 2, fill: "#090909" }, { x: 1, y: 2, width: 1, height: 1, fill: "#010203" },
   ]);
-  assert.deepEqual(pixelPaths(merged), [{ fill: "#010203", d: "M0 0h2v2h-2zM3 0h1v1h-1zM1 2h1v1h-1z" }, { fill: "#090909", d: "M3 1h1v2h-1z" }]);
   const cells = (kind: MonkeyKind) => monkeyPixels(kind, monkeyFur(0), "working").flat().filter(Boolean).length;
   for (const kind of ["member", "orchestrator"] satisfies MonkeyKind[]) assert.ok(monkeySprite(kind, 0, "working").runs.length * 3 < cells(kind) * 2, kind);
 });

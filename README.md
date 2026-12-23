@@ -1,6 +1,6 @@
 # Infinite
 
-Infinite is a persistent agent host and autonomous orchestration runtime for Claude Code, Codex, Grok Build, and OpenCode. Agent processes run in detached workers on the host rather than inside a client tab or terminal window. The laptop CLI, browser client, native macOS app, and React Native phone app attach to those same live processes, recover full recorded output after disconnects, and coordinate multi-agent runs across repositories.
+Infinite is a persistent agent host and autonomous orchestration runtime for Claude Code, Codex, Grok Build, OpenCode, and Antigravity. Agent processes run in detached workers on the host rather than inside a client tab or terminal window. The laptop CLI, native macOS app, and React Native phone app attach to those same live processes, recover full recorded output after disconnects, and coordinate multi-agent runs across repositories.
 
 Closing a laptop, losing Wi-Fi, or restarting the API server leaves running agent workers alive.
 
@@ -18,7 +18,7 @@ Infinite separates shipped runtime behavior from unattached foundations and unfi
 
 | Mode | Target | Runtime status | Operator confidentiality |
 | --- | --- | --- | --- |
-| `single-tenant` (default; legacy alias `personal`) | Owner-controlled Ubuntu 24.04 server running all four native providers | Active pilot. Commissioned checks verify authenticated tool runs for all four providers, API-restart continuity, encrypted local backups/restores, and paired laptop CLI plus desktop and phone-sized browser access over Tailscale Serve HTTPS (native Android validation excluded). Optional egress/GitHub proxies, blind relay, and native macOS/mobile clients are implemented and configurable separately. | Owner trusts the host and guest root. Roles (`owner`, `controller`, `viewer`) share one tenant bucket. |
+| `single-tenant` (default; legacy alias `personal`) | Owner-controlled Ubuntu 24.04 server running all four native providers | Active pilot. Commissioned checks verify authenticated tool runs for all four providers, API-restart continuity, encrypted local backups/restores, and paired laptop CLI access over Tailscale Serve HTTPS (native Android validation excluded). Optional egress/GitHub proxies, blind relay, and native macOS/mobile clients are implemented and configurable separately. | Owner trusts the host and guest root. Roles (`owner`, `controller`, `viewer`) share one tenant bucket. |
 | `tenant-development` | Multi-tenant Proxmox KVM development boundary (`npm run host -- plan-fleet`) | Synthetic rehearsal only. Accepts only the `demo` provider; refuses native providers, remote access, cmux, and workspace sync. | None (`operatorConfidential: false`, `dataPolicy: "synthetic-only"`). |
 | `confidential` | Managed multi-tenant confidential VMs (AMD SEV-SNP, Intel TDX, Confidential Space, or Nitro) | Hard-refused at init until hardware TEE attestation, measured immutable images, and user-controlled key release exist. | Target requires zero operator decryption. See [managed tenants](docs/multi-tenant.md). |
 
@@ -29,29 +29,30 @@ See the [commissioning record](deploy/ubuntu/commissioning.md) for verified host
 | Layer | Live-wired in host and clients | Implemented, not wired into live runtime | Spec-only or partial |
 | --- | --- | --- | --- |
 | Session Runtime and Transport | Detached PTY workers (`worker.ts`), macOS `node-pty` helper preflight (`pty-preflight.ts`, `doctor` + startup warning), AES-256-GCM vault and 256-record journals, `@infinite/attention` (verified Codex OSC 9/777 notices + Plan Mode dialog detection), verified answers, 30s control leases, bounded CLI resize retry on `resize-refused`/`resizeRefusal` (`terminal-stream.ts`, `client.ts`), SSE `/api/events`, `?since=` versioning, `infinite-remote-v1` E2E WS, blind relay, cmux bridge, `--laptop` Codex handoff with sealed placements (`codex-environment-store.ts`) and loopback tool fencing (`codex-environment-fence.ts`), `--local-ui` Codex (capability-gated `historyMode` & pinned paginated reads) and OpenCode (version 1), batched workspace sync with required publisher/generation headers and automatic shared blob pool GC (`workspace-pool-gc.ts`) | None | Claude/Grok native UI adapters; OpenCode 2 `--local-ui`; macOS terminal resize retry; automatic host-reboot worker recovery |
-| Orchestration and Intake | `TeamService` (14 states, 10 roles, `team-consumer.ts` `TeamConsumer`, `team-publisher.ts`, `team-recovery.ts`, `team-retention.ts`, structured `team-prompt-sections.ts`, OpenCode 1/2 member launch detection via `opencode-version.ts`, anchored prefixed commands in `group-supervisor.ts`, `team-command-fence.ts` stop fence with prefixed first-census retries, `team-leftover.ts` + `process-census.ts` direct-launcher and pre-removal directory census holds), `GoalService` (finite and standing, `goal-released-run.ts`, `goal-waiting-control.ts`, Reported numbers curves on web/mobile via `GET /api/goals/:id/metrics`), `MissionService` (cross-repo DAG, read-only Claude coordinator), `RoutineService` (30d authority-pinned), `HandoffService`, `ProjectGroups`, Blackboard (`evidence/blackboard.ts`), Linear + Slack Socket intake with mandatory pinned `organizationScope`, external `/mcp` connector + internal stdio `infinite-team` MCP | `read-phases.ts` / `read-request.ts` (read-pool models), `search-engine.ts` (Search Mode pure state machine) | None |
+| Orchestration and Intake | `TeamService` (14 states, 10 roles, `team-consumer.ts` `TeamConsumer`, `team-publisher.ts`, `team-recovery.ts`, `team-retention.ts`, structured `team-prompt-sections.ts`, OpenCode 1/2 member launch detection via `opencode-version.ts`, anchored prefixed commands in `group-supervisor.ts`, `team-command-fence.ts` stop fence with prefixed first-census retries, `team-leftover.ts` + `process-census.ts` direct-launcher and pre-removal directory census holds), `GoalService` (finite and standing, `goal-released-run.ts`, `goal-waiting-control.ts`, Reported numbers curves on mobile via `GET /api/goals/:id/metrics`), `MissionService` (cross-repo DAG, read-only Claude coordinator), `RoutineService` (30d authority-pinned), `HandoffService`, `ProjectGroupService`, Blackboard (`evidence/blackboard.ts`), project manager read pools (`team-read-pool.ts`), command search (`team-search-runtime.ts`, off by default), optional Fly Sprites members (`sprites/`), Linear + Slack Socket intake with mandatory pinned `organizationScope`, external `/mcp` connector + internal stdio `infinite-team` MCP | None | None |
 | Governance and Security | `HaltService` autonomous-work halt (preserving `needs-input` and answered queued-replacement runs in place), `FuseService` hourly launch fuse, `hostLoad` gate, 5-step `HostPermissionPipeline` (class rules v8, 2-tier tool-less cross-family review via Claude or OpenCode 1 — OpenCode 2 refused as `unsupported`, `permissionWriteFence`) plus legacy repository-level `permission-coordinator` fallback, 7-account Ubuntu isolation, 3 `nftables` tables, egress and GitHub credential proxies, provider ceilings, freeze-watchdog `age` backups | None | Standing-budget USD admission reservations for production runs (`FuseService` caps launch count; eval trials and judge calibrations enforce fail-closed provider USD spend budgets via `eval-budget.ts`) |
-| Evidence, Routing and Evaluation | Single-writer encrypted SQLite `EvidenceStore` (15 modules, 4 `EventOutbox` projectors), `ObjectiveRecord` + `TeamIntent` + `TeamRegister` + `TeamVerdicts` (definition-digest criterion receipts with `receipt-stale` check), `OutcomeLedger` + `BaseScanner` + `SignalService`, hierarchical Beta-Binomial Thompson `RoutingRecorder` (shadow/auto, observed `listUsd` + provider limit headroom), `EvalHost` + `Grader` + `TrialPump` + `eval-budget.ts` (provider USD + fuse gating) + Bootstrap/Holm comparisons + Phase 1 blind `JudgeCalibrations` | None | Live production duels (Phase 2), hindsight signal (`docs/superpowers/specs/2026-11-13-hindsight-signal-design.md`), Improvement Gate candidate registry, Class A automated lesson/prompt adoption |
-| Understanding, Telemetry and Memory | `RepositoryGraphs` (Graphify code maps), `RepositoryBriefings` (`jevcode auto`), `UnderstandingRuntime` + plan/source fence + `WorkBriefService`, finite BFS/TLA+ `BehaviorChecker`, TypeSafe Jev `Readings`, `UsageService` + `BalanceService` + `ProviderLimits` + `Scorecard` | `packages/host/src/memory/` (17-table encrypted SQLite store, Ed25519 witness recovery, Lexical and fail-closed `HonchoMemoryAdapter`), `deploy/ubuntu/memory/` Honcho v3.4.0 qualification suite | Honcho production ingestion and semantic recall (gated on AGPL-3.0 review and metered egress proxy) |
+| Evidence, Routing and Evaluation | Single-writer encrypted SQLite `EvidenceStore` with 4 `EventOutbox` projectors, `ObjectiveRecord` + `TeamIntent` + `TeamRegister` + `TeamVerdicts` (definition-digest criterion receipts with `receipt-stale` check), outcome ledger (`outcome-store.ts`) + `BaseScanner` + `SignalService`, revert signals from base scans (`hindsight-signal.ts`), hierarchical Beta-Binomial Thompson `RoutingRecorder` (shadow/auto, observed `listUsd` + provider limit headroom), `EvalHost` + `Grader` + `TrialPump` + `eval-budget.ts` (provider USD + fuse gating) + Bootstrap/Holm comparisons + Phase 1 blind `JudgeCalibrations` | None | Live production duels (Phase 2), the line-survival receipts and rewrite judge in the [hindsight design](docs/superpowers/specs/2026-11-13-hindsight-signal-design.md), Improvement Gate candidate registry, Class A automated lesson/prompt adoption |
+| Understanding, Telemetry and Memory | `RepositoryGraphs` (Graphify code maps), `RepositoryBriefings` (`jevcode auto`), `UnderstandingRuntime` + plan/source fence + `WorkBriefService`, finite BFS/TLA+ behavior checker (`behavior-checker.ts`), TypeSafe Jev `Readings`, `UsageService` + `BalanceService` + `ProviderLimits` + `Scorecard` | `packages/host/src/memory/` (19-table encrypted SQLite store, Ed25519 witness recovery, Lexical and fail-closed `HonchoMemoryAdapter`), `deploy/ubuntu/memory/` Honcho v3.4.0 qualification suite | Honcho production ingestion and semantic recall (gated on AGPL-3.0 review and metered egress proxy) |
 
 ---
 
 ## Core Architecture and Monorepo Map
 
-Infinite is a TypeScript and Swift npm-workspace monorepo built around one detached-worker host, two shared wire/protocol packages, three graphical clients, a laptop CLI, and Linux hardening templates.
+Infinite is a TypeScript and Swift npm-workspace monorepo built around one detached-worker host, two shared wire/protocol packages, a terminal UI package, mobile and macOS clients, a laptop CLI, and Linux hardening templates.
 
 ```text
 packages/
-  attention/   @infinite/attention (16 modules): pure attention reducer, terminal prompt parser,
+  attention/   @infinite/attention: pure attention reducer, terminal prompt parser,
                spinner-immune screen activity, hook mappers (Claude/Codex), destructive detector, delegation gate
-  remote/      @infinite/remote (13 modules): infinite-remote-v1 E2E WS cipher (HKDF + AES-GCM),
+  remote/      @infinite/remote: infinite-remote-v1 E2E WS cipher (HKDF + AES-GCM),
                ?since= list sync, data-only Markdown/Mermaid/diagram layouts, Understanding & Memory schemas
   host/        @infinite/host: Control API, detached PTY workers, vault/journals, encrypted SQLite
                EvidenceStore, Teams/Goals/Missions/Routines/Intake, Permissions/Halt/Fuse,
-               Adaptive Routing, Replay Eval, Judge Calibration, Understanding, Usage, Laptop CLI, Relay
+               Adaptive Routing, Replay Eval, Judge Calibration, Understanding, Usage, Laptop CLI, Relay,
+               Fly Sprites members, Feed
+  tui/         @infinite/tui: full-screen terminal workbench that the laptop CLI opens
+  nanocode-worker/  Rust binaries for the Nanocode scout and the tool-less permission reviewer
 apps/
-  web/         @infinite/web (React + Vite): Swarm (Lanes/Wall/Graph), Decision Queue, xterm.js,
-               Sessions, Teams + Blackboard Inspector, Goals (Reported numbers curves), Missions + Progress Inspector, Cost, Permissions, Halt, Dictation, Remote pairing
   mobile/      @infinite/mobile (Expo / React Native, Android-first, iOS config): Board, Decision Queue, Sessions Brief,
                Understand & Diagrams, Teams + Evidence Sheet, Goals (Reported numbers curves), Missions + Progress Inspector, Cost, Permissions, Dictation, Expo Push
   macos/       InfiniteDesktop (SwiftUI + CryptoKit): WKWebView xterm, split panes, Files & Sync,
@@ -82,7 +83,7 @@ verification/  Formal finite-state safety models (Understanding refresh fence) +
 
 ### Run a development host on a cloud runner
 
-Use a standing checkout on an owner-operated cloud server with the repository's pinned Node and npm versions and native build tools for `node-pty`. Open the browser on that server or forward its loopback port over SSH.
+Use a standing checkout on an owner-operated cloud server with the repository's pinned Node and npm versions and native build tools for `node-pty`.
 
 ```sh
 npm ci
@@ -90,7 +91,7 @@ npm run build
 npm run dev
 ```
 
-Open **http://127.0.0.1:4780**. First run writes private `.local/config.json`, `.local/devices.json`, and `.local/secrets/vault.key`. Paste the generated owner key from `.local/devices.json` into the browser sign-in. Start a Rehearsal (`demo`) session to verify continuity without model calls, or inspect the host directly:
+The host listens on `http://127.0.0.1:4780`. First run writes private `.local/config.json`, `.local/devices.json`, and `.local/secrets/vault.key`. Pair a client with a device key from `.local/devices.json` (see [Install and pair another laptop](docs/cli.md#install-and-pair-another-laptop)), or inspect the host directly:
 
 ```sh
 npm run host -- doctor --config .local/config.json
@@ -110,7 +111,7 @@ npm run host -- plan-fleet deploy/proxmox/fleet.example.json
 
 ## Client Surfaces
 
-All four clients authenticate against the same host API, respect `owner`, `controller`, and `viewer` roles, and enforce the worker's 30-second renewable input control lease (explicit takeover, never silent). See the [Understanding and Client Surface Matrix](docs/diagrams/understanding-and-clients.svg) for the full feature comparison.
+All three clients authenticate against the same host API, respect `owner`, `controller`, and `viewer` roles, and enforce the worker's 30-second renewable input control lease (explicit takeover, never silent). See the [Understanding and Client Surface Matrix](docs/diagrams/understanding-and-clients.svg) for the full feature comparison.
 
 ### Laptop CLI (`infinite`)
 
@@ -171,13 +172,21 @@ Both modes default to off. The owner can update an enrolled project with `infini
 
 Search requires automatic start routing and a new goal task with one owner-pinned command that fails on its base. The host verifies the files outside the task's write scope. A challenger must come from a different model family. At a 10% share, the first live reservation needs nine prior applied starts. Check `requiredMinutes` for the time the goal must have left. With two attempts and the default time limits, live search requires 165 minutes remaining. The host leaves shorter deadlines unchanged. The host pauses new searches after fewer than two rescues in the last ten widened searches. The owner can pause or resume with `infinite search pause PROJECT_ID` or `infinite search resume PROJECT_ID`. Resume clears the rescue window.
 
+The status command counts shadow decisions and applied starts separately. Shadow decisions count toward the observation period. Only applied starts count toward the live share. `appliedStartsNeeded` estimates how many ordinary starts would open the next slot if pending reservations stay fixed. Zero means the share allows one more search. A null value means ordinary starts alone cannot open a slot. The host still checks the task, available capacity and deadline at admission.
+
 The status command shows where the checks run. Projects configured for Sprite checks use a separate fork for the base and each candidate. The host verifies the candidate's commit, tree, parent and pinned files before sending it to the fork. Only the base can supply a new reusable image. If the selected service becomes unavailable, the host stops the search. It never moves those checks to the host. The final integration checks still run independently.
 
 A relay changes the context of an already scheduled goal cycle. It adds no workers. New goals pin the project policy. In `shadow` mode the host records a proposal and keeps the previous work. In `auto` mode it can omit prior strategy notes once per goal revision. This requires a calibrated owner metric, recorded approval of held-out results, two comparable reviewed misses, isolated Sprite workers and independent review. A missing profile or shared provider home keeps the ordinary handoff. The owner can read the decision and references at `GET /api/goals/:id/relay`. See the [decision rule](docs/superpowers/specs/2026-12-21-selective-optimization-relay-design.md#decision-at-the-cycle-boundary).
 
-### Browser (`apps/web`)
+For an automatic relay, `relayReadiness.blockedBy` lists missing project requirements. `staticEligible` covers the current settings only. The host rechecks the goal's history, scope, contributor families, evaluator pins and check receipts before a handoff. The host can narrow the pool of unassigned implementers to isolated workers. It keeps the approved reviewer, permission settings, delivery requirements and spend limits. An incompatible setting keeps the ordinary handoff. If isolation fails after a clean handoff, the host stops the launch.
 
-Opens on the read-only Swarm view (`#/swarm` Lanes, `#/swarm/wall` Tiles, `#/swarm/graph` Code Context Graph using Graphify code maps, with wait pills and spinner-only flags). Includes the Decision Queue (`#/decisions`, oldest-first prompts and decisions with keyboard selection), Sessions (Chat, Screen, full xterm.js Terminal, Project Files, Context), Teams (with blackboard evidence inspector, outcome groups, wait reasons, and spinner-only indicators), Goals (with Reported numbers curves), Missions (with live progress inspector), Cost, Permissions, Halt banner, Web Speech dictation cleanup, and paired remote machines over `@infinite/remote` encrypted WebSockets. Unsent drafts stay in tab memory and are never auto-sent on reconnect. See [Swarm view](docs/swarm.md).
+On a direct owner connection, `infinite goal relay ID` shows the recorded mode, pending decisions and which cycles used an ordinary, simulated or clean handoff. Use `infinite goal relay ID --evaluator measure.mjs` to inspect baseline measurements. Add `--json` to either command for the underlying evidence. Both commands are read-only.
+
+To inspect a baseline, the owner can call `GET /api/goals/:id/relay/calibration?evaluator=measure.mjs` on a separate calibration goal. Use the pinned evaluator path. The last two reviewed cycles must check the same commit with the same protected inputs and Sprite environment. The second cycle must inherit that commit without edits. A planned task can report a result without changes and still reach checks and review. A planner's `no-change` report ends the cycle before review. The response identifies the two checks and their observed difference, or explains which evidence is missing. This read starts no checks and saves no settings.
+
+Each intent check advances the goal record version. For calibration and handoffs, the host reconstructs both launch records and replays the completed checks. Only empty checks and nonbinding plan or detail assumptions can preserve the same objective. An owner edit, a new question, missing history or a changed criterion breaks the pair. A clean cycle retains owner decisions and open questions. The complete record stays available to the owner.
+
+An observed difference of zero does not establish determinism. Before starting a new goal, the owner must choose the tolerance and record when they froze it. The owner must separately approve held-out results for automatic handoffs. The host reopens both receipts before using the profile.
 
 ### Native macOS App (`apps/macos`)
 
@@ -197,7 +206,7 @@ Open **Feed → Opportunities** for up to three suggestions from recent project 
 
 The owner can save an idea for later or dismiss it until the evidence changes. **Discuss** opens a reply to the source post. **Prototype** and **Create goal** open editable drafts for that project. Work starts only when the owner chooses **Start team** or **Start goal**. The project’s usual checks and delivery settings apply.
 
-The owner can tap **Approve once** or **Reject** on a complete Claude Bash prompt with a clear one-time choice. The phone takes free control for that answer and checks the current request before sending. Another device keeps control until you choose **Take over**. Open **More options** to review a persistent permission. If delivery is uncertain, **Retry** sends the original answer with the same request ID.
+On the Decisions page a session request shows what is asked and at most three lines of the request. **Show all** expands the full text in place. A tap on an answer sends it. The phone takes free control for that answer, checks the current request, sends the answer and releases control. Another device keeps control until you choose **Take over**, and a request that only the terminal can answer stays read-only. An approval other than a plain one-time "Yes", and any answer to a destructive request other than a rejection, asks for confirmation first. If delivery is uncertain, **Retry** sends the original answer with the same request ID while the request keeps its options.
 
 ```sh
 npm run android -w @infinite/mobile
@@ -218,13 +227,17 @@ npm run check
 python3 scripts/cloud-check.py -- node --import tsx --test tests/chat.test.ts
 ```
 
-Process retirement tests need their own Linux process table. The normal `npm test` command runs failed-operation, leftover-process and main-check suites in disposable, digest-pinned containers on the enrolled guest. The team check-stop suite runs in a private PID and mount namespace on the Linux guest, preserving the enrolled user and real nested `sudo` cases. To run one group, use `infinite-check -- node scripts/run-tests.mjs` with `--team-operation-failure`, `--team-check-stop`, `--team-leftovers` or `--main-check-real`.
+Process retirement tests need their own Linux process table. The normal `npm test` command runs failed-operation, leftover-process, main-check and workspace pool suites in disposable, digest-pinned containers on the enrolled guest. The team check-stop suite runs in a private PID and mount namespace on the Linux guest, preserving the enrolled user and real nested `sudo` cases. To run one group, use `infinite-check -- node scripts/run-tests.mjs` with `--team-operation-failure`, `--team-check-stop`, `--team-leftovers`, `--main-check-real` or `--workspace-pool-gc`.
 
 Each run transfers the current Git revision, staged and unstaged edits, deletions, and eligible nonignored untracked files into a disposable cloud checkout. Git history stops at the captured commit. Ignored inputs, credentials, Git remotes and unrelated refs stay outside the snapshot. The runner installs dependencies with `npm ci` from that checkout's lockfile. The receipt identifies the source snapshot, lockfile, platform, tool versions, and exit status. Concurrent calls use separate directories. Keep commands that share build output, a service, or a browser session in a single invocation.
 
 Run `python3 scripts/install-cloud-check.py` once to install `infinite-check` for older worktrees as well. Run it again when upgrading the launcher. `infinite-check -- COMMAND ARG...` snapshots the calling worktree, including when invoked from a subdirectory. A checkout that predates both toolchain pins uses the installed launcher's pins.
 
 The first eligible alias is the default. Enroll additional owned boxes with the same launcher command. Use `--runner` to select a box by capability or run independent checks on different boxes. Docker jobs use a Linux runner with Docker installed. The launcher contains test services using a Linux user systemd service or a child subreaper. Xcode and iOS simulator checks require a separately provisioned owner-operated Mac environment.
+
+Each runner has one full slot and two focused slots per workspace. `npm run check`, `npm test`, a direct `scripts/run-tests.mjs` run, a `tests/*` glob, a list of more than 20 test files and Docker project jobs take the full slot. Every other command takes a focused slot, so a typecheck or a few test files run beside a full check. A focused slot opens only while the runner has 2 GiB of available memory. A job stops with exit 124 after 30 minutes in a focused slot or two hours in the full slot. Pass `--slot full` for a long custom job.
+
+Callers on one machine wait in arrival order for each runner and slot, for up to an hour. Only the first caller in line contacts the runner. A caller that stalls for ten minutes is passed until it runs again. If SSH fails before the runner answers, the launcher tries again up to five times, because no checkout was sent. Any later transport failure is final.
 
 Each job gets a unique `COMPOSE_PROJECT_NAME`. Use `docker run --rm` for disposable containers and label any other job-owned Docker resources with `io.infinite.check="$INFINITE_CHECK_RUN_ID"`. The runner cleans resources bearing that label or the job's Compose project label on its local Docker socket.
 
@@ -316,15 +329,14 @@ npm run export:android -w @infinite/mobile
 npm run export:ios -w @infinite/mobile
 ```
 
-`npm run check` enforces five gates in order:
+`npm run check` builds `@infinite/attention`, `@infinite/remote` and `@infinite/tui`, then enforces four gates in order:
 
-1. **`npm run check:size`** (`scripts/check-file-size.mjs`): 1,000-line cap on new source files; downward-only baseline across 24 grandfathered files.
+1. **`npm run check:size`** (`scripts/check-file-size.mjs`): 1,000-line cap on new source files; downward-only baseline across 20 grandfathered files.
 2. **`npm run check:comments`** (`scripts/check-comments.mjs`): zero-comment policy across `.ts/.tsx/.js/.mjs/.swift/.py/.sh/.c/.h/.kt/.css/.service/.timer/.socket` (`scripts/comments-baseline.json` is at `0`).
-3. **`npm run typecheck`** runs a strict TypeScript check across all workspaces plus `tsconfig.mcp-exact.json` and `tsconfig.type-tests.json` (`@ts-expect-error` state-machine and wire-contract tests).
-4. **`npm test`** discovers every top-level `tests/*.test.ts` file in the captured checkout. `scripts/run-tests.mjs` runs the private namespace stop suites first. It schedules independent files and batches on `4` to `8` workers by default, shares `NODE_COMPILE_CACHE` and limits concurrent heavy suites. On Linux, the isolated process tests share this pool. CLI, Sprite resume, spend fuse caller and worker flush tests run one file at a time to keep other tests from delaying their deadlines. Set `INFINITE_TEST_CONCURRENCY=1` on small runners or pass `--concurrency=N` directly to the test runner. The suite covers 12-PTY live API-restart continuity, vault and SQLite encryption, eval and grader process isolation, Playwright browser smoke, and seeded crash and differential simulations.
-5. **`npm run build`**: two-stage parallel build of `@infinite/attention` + `@infinite/remote`, followed by `@infinite/host` + `@infinite/web`.
+3. **`npm run typecheck`** runs alongside the `@infinite/host` build. It is a strict TypeScript check across all workspaces plus `tsconfig.mcp-exact.json` and `tsconfig.type-tests.json` (`@ts-expect-error` state-machine and wire-contract tests).
+4. **`npm test`** discovers every top-level `tests/*.test.ts` file in the captured checkout. `scripts/run-tests.mjs` schedules independent files and batches on `4` to `8` workers by default, shares `NODE_COMPILE_CACHE` and limits concurrent heavy suites. On Linux, the isolated process tests and the private namespace stop suites share this pool. Sprite resume, spend fuse caller, sync service and worker flush tests run one file at a time after the pool to keep other tests from delaying their deadlines. Set `INFINITE_TEST_CONCURRENCY=1` on small runners or pass `--concurrency=N` directly to the test runner. The suite covers 12-PTY live API-restart continuity, vault and SQLite encryption, eval and grader process isolation, Playwright browser smoke, and seeded crash and differential simulations.
 
-End-to-end browser verification against a disposable host uses `.agents/skills/verify-infinite/scripts/drive.mjs session --instance DIR`.
+To launch a disposable host, check it, read its state through the owner API or a paired CLI, and clean it up, follow `.agents/skills/verify-infinite/SKILL.md`.
 
 ---
 

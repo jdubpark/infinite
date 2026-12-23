@@ -68,7 +68,6 @@ export function resolveWorkbenchFrameLayout(
     {
       railOpen: ctx.state.railVisible,
       isDetailView: deepView !== null,
-      splitDetail: false,
       composerHeight,
       showReceiptSlot: true,
     },
@@ -552,7 +551,7 @@ function renderComposer(
     drawText(grid, rect.x + 1, rect.y, prefix, locked ? theme.styles.needsYou : theme.styles.accent, 2);
     const activeLine = composer.displayLines[composer.cursor.line] ?? "";
     const avail = Math.max(0, rect.width - 4);
-    const screenCol = computeComposerScreenColumn(composer, ctx.composerDisplayColumn);
+    const screenCol = computeComposerScreenColumn(composer);
     const scrollX = avail > 0 && screenCol >= avail ? screenCol - avail + 1 : 0;
     drawStyledComposerLine(
       grid,
@@ -600,7 +599,7 @@ function renderComposer(
   const scrollY = cursorLine >= inner.height ? cursorLine - inner.height + 1 : 0;
   const contentX = inner.x + 2;
   const contentWidth = Math.max(0, inner.width - 2);
-  const screenCol = computeComposerScreenColumn(composer, ctx.composerDisplayColumn);
+  const screenCol = computeComposerScreenColumn(composer);
   const activeScrollX = contentWidth > 0 && screenCol >= contentWidth ? screenCol - contentWidth + 1 : 0;
 
   const pillStyle = theme.colorEnabled

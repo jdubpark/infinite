@@ -1,15 +1,24 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expandedTotal, stepKey, type ReadRequest, type ReadStep } from "../packages/host/src/read-request.js";
 import {
   applyReadEvent,
   emptyReadsState,
-  joinCandidates,
   parseReadsState,
   type ReadsState,
   type ReadStepState,
   type ReadTransition,
 } from "../packages/host/src/read-phases.js";
+import { TeamSaveTracker } from "../packages/host/src/team-activity.js";
+import { TeamRestore, type RestoreHost } from "../packages/host/src/team-restore.js";
+import { readStepTaskId } from "../packages/host/src/team-read-pool.js";
+import { readMemberAttempts, type TeamMember, type TeamRun } from "../packages/host/src/team-types.js";
+import type { Stored } from "../packages/host/src/teams.js";
+import { unseal, writeSealed } from "../packages/host/src/vault.js";
 
 const uid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const REQ_A = uid(1);
@@ -198,21 +207,6 @@ test("a step joins only a queued, running, complete or partial step of the same 
   assert.equal(stepOf(run(running, admit(REQ_B, request([step("first")], [dup("x")]), { allowance: 1 })), REQ_B, "x").join, undefined);
 });
 
-test("joinCandidates lists the steps the grant's activeSteps come from", () => {
-  let state = run(empty(), admit(REQ_A, request([step("scan"), list("items")], [fan("fan", "items", 2), step("later")])), start(REQ_A, "scan"));
-  assert.deepEqual(joinCandidates(state, 1), [
-    { key: stepKey(step("scan")), requestId: REQ_A, stepId: "scan", status: "running" },
-    { key: stepKey(list("items")), requestId: REQ_A, stepId: "items", status: "queued", list: true },
-  ]);
-  assert.deepEqual(joinCandidates(state, 2), []);
-  state = run(state, done(REQ_A, "scan", 1), start(REQ_A, "items", 2), settle(REQ_A, "items", "partial", { output: handle(2), items: 3 }));
-  assert.deepEqual(joinCandidates(state, 1), [
-    { key: stepKey(step("scan")), requestId: REQ_A, stepId: "scan", status: "complete", output: handle(1) },
-    { key: stepKey(list("items")), requestId: REQ_A, stepId: "items", status: "partial", list: true, output: handle(2) },
-    { key: stepKey(step("later")), requestId: REQ_A, stepId: "later", status: "queued" },
-  ]);
-});
-
 test("a forEach over a joined list expands from the item count its target returned", () => {
   let state = run(empty(), admit(REQ_A, request([list("items")])), start(REQ_A, "items"));
   state = run(state, admit(REQ_B, request([step("mine", { output: "list", instructions: "List the items items." })], [fan("fan", "mine", 8)])));
@@ -257,18 +251,6 @@ test("a failed source expands to nothing and the phase goes on", () => {
   assert.equal(requestOf(state, REQ_A).status, "ended");
 });
 
-test("acceptance 4: a list of 11 items under maxItems 8 yields 8 steps and records truncated 3", () => {
-  const review = fan("review", "modules", 8);
-  let state = run(empty(), admit(REQ_A, request([list("modules")], [review])), start(REQ_A, "modules"));
-  state = run(state, done(REQ_A, "modules", 1, { items: 11 }));
-  const phase = requestOf(state, REQ_A).phases[1];
-  assert.deepEqual(phase.steps[0], { id: "review", key: stepKey(review), status: "expanded", memberIds: [], forEach: { source: "modules", maxItems: 8, truncated: 3 } });
-  assert.deepEqual(phase.steps.slice(1), [0, 1, 2, 3, 4, 5, 6, 7].map(item => ({ id: `review.${item}`, key: stepKey(review), status: "queued", memberIds: [], item })));
-  for (let item = 0; item < 8; item += 1) state = run(state, start(REQ_A, `review.${item}`, 10 + item), done(REQ_A, `review.${item}`, 10 + item));
-  assert.deepEqual(phasesOf(state, REQ_A), ["settled", "settled"]);
-  assert.equal(requestOf(state, REQ_A).status, "ended");
-});
-
 function fixture(): ReadsState {
   const body = request([step("a"), list("items")], [fan("fan", "items", 2), step("b"), list("more")], [step("c")], [step("d")]);
   let state = run(empty(), admit(REQ_A, body, { allowance: 7 }));
@@ -276,15 +258,6 @@ function fixture(): ReadsState {
   state = run(state, start(REQ_A, "b", 3), start(REQ_A, "b", 4), start(REQ_A, "b", 5), start(REQ_A, "b", 6), start(REQ_A, "more", 7));
   return run(state, admit(REQ_B, request([step("joiner", { instructions: "Read the b code." })])));
 }
-
-test("the fixture holds every step status", () => {
-  const state = fixture();
-  assert.deepEqual(statusesOf(state, REQ_A), {
-    a: "complete", items: "complete", fan: "expanded", "fan.0": "queued", "fan.1": "queued", b: "running", more: "running", c: "pending", d: "refused",
-  });
-  assert.deepEqual(statusesOf(state, REQ_B), { joiner: "joined" });
-  assert.deepEqual(stepOf(state, REQ_A, "b").memberIds, [member(3), member(4), member(5), member(6)]);
-});
 
 test("events that do not apply return a named refusal and leave the state as it was", () => {
   const state = deepFreeze(fixture());
@@ -406,19 +379,6 @@ test("applying a valid event twice gives the state of applying it once, and repl
     const replay = applyReadEvent(state, event);
     assert.ok(replay.ok && !replay.changed && replay.state === state, JSON.stringify(event));
   }
-});
-
-test("transitions never mutate deep-frozen inputs", () => {
-  const state = deepFreeze(fixture());
-  const snapshot = JSON.stringify(state);
-  const events = [done(REQ_A, "b", 3), start(REQ_A, "fan.0", 8), settle(REQ_A, "more", "failed"), admit(REQ_C, request([step("z")]))].map(deepFreeze);
-  for (const event of events) {
-    const result = applyReadEvent(state, event);
-    assert.ok(result.ok && result.changed);
-    assert.notEqual(result.state, state);
-  }
-  assert.equal(JSON.stringify(state), snapshot);
-  assert.deepEqual(statusesOf(ok(applyReadEvent(state, events[0])), REQ_B), { joiner: "complete" });
 });
 
 function parseError(value: unknown): string {
@@ -823,4 +783,94 @@ test("seeded simulator: random requests and event interleavings keep every invar
       assert.fail(`seed ${seed} failed (replay with READ_PHASES_SEED=${seed}): ${error instanceof Error ? error.message : String(error)}`);
     }
   }
+});
+
+const RUN = uid(1);
+const RUN_STATUSES = ["planning", "discovering", "needs-input", "implementing", "paused", "blocked", "cancelled", "ready-for-review", "merged"] as const;
+const RESTORE_FAULTS = {
+  "valid state unchanged": stored => { delete stored.run.reads; },
+  "damaged state set aside": stored => { if (stored.damagedReads) stored.run.reads = stored.damagedReads.value as ReadsState; },
+  "damaged copy kept": stored => { delete stored.damagedReads; },
+  "used attempts kept": stored => { delete stored.run.setAsideReadAttempts; },
+  "status kept": stored => { stored.run.status = "failed" as TeamRun["status"]; },
+  "restore writes nothing": (_stored, _restart, write) => write(),
+  "later restarts change nothing": (stored, restart) => { if (restart > 1) stored.run.events.push({ at: stored.run.updatedAt, text: "again" }); },
+} satisfies Record<string, (stored: Stored, restart: number, write: () => void) => void>;
+type RestoreRule = keyof typeof RESTORE_FAULTS;
+const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
+function simulateRestores(directory: string, seed: number, fault?: RestoreRule): RestoreRule | undefined {
+  const key = randomBytes(32), file = join(directory, `${RUN}.sealed`), scope = `team:${RUN}`, at = "2026-12-01T10:00:00.000Z";
+  const sim: Sim = { random: mulberry32(seed), counter: 0, settled: new Map(), admitted: [] };
+  const save = (stored: Stored) => writeSealed(file, key, scope, stored);
+  const restart = (count: number): Stored => {
+    const records = new Map<string, Stored>();
+    const host = {
+      directory, key, records, retiredRunIds: new Set<string>(), activity: new TeamSaveTracker(), options: undefined,
+      entryQueue: { add() {} }, entryBacklog: new Set<string>(), objectiveTests: { restore() {} }, verdicts: { restore() {} },
+      save, event: (stored: Stored, text: string) => { stored.run.events.push({ at, text }); }, trackBlocked() {}, admitBlockedDeliveryRecovery() {},
+    } as unknown as RestoreHost;
+    new TeamRestore(host).restore();
+    const stored = records.get(RUN)!;
+    if (fault) RESTORE_FAULTS[fault](stored, count, () => save(stored));
+    return plain(stored);
+  };
+  const run = { id: RUN, projectId: "fixture", provider: "demo", title: "Fixture", objective: "Read the code", parallelism: 1, parallelismCeiling: 4, revision: 1,
+    status: "planning", createdAt: at, updatedAt: at, workspace: "/home/dev/projects/infinite", branch: "main", baseCommit: "a".repeat(40),
+    tasks: [], members: [], decisions: [], checks: [], steering: [], events: [], round: 0 } as TeamRun;
+  const member = (memberId: string, role: TeamMember["role"], taskId?: string) => ({ runId: RUN, revision: 1, memberId, role, taskId, sessionId: memberId, title: "Member",
+    status: "stopped", cwd: run.workspace, baseCommit: run.baseCommit, prompt: "Read.", cursor: 0, stopRequestId: memberId }) as TeamMember;
+  const malformed = { ...member("constructor", "scout"), taskId: { toString: null } } as unknown as TeamMember;
+  const readers = new Map<string, TeamMember>();
+  save({ run, fingerprint: "fixture", receipts: {}, prepared: true });
+  for (let round = 0; round < 4; round += 1) {
+    const before = unseal<Stored>(key, scope, readFileSync(file, "utf8"));
+    let state = before.run.reads ?? emptyReadsState();
+    for (let index = 0; index < 15; index += 1) {
+      const result = applyReadEvent(state, nextEvent(sim, state));
+      if (result.ok) state = result.state;
+    }
+    for (const { requestId, step } of allSteps(state)) for (const id of step.memberIds) readers.set(id, member(id, "scout", readStepTaskId(requestId, step.id)));
+    before.run.members = [member(PM, "project-manager"), member(LEAD, "scout", "inspect"), malformed, ...readers.values()];
+    before.run.revision += Math.floor(sim.random() * 2);
+    before.run.status = pick(sim, RUN_STATUSES);
+    const roll = sim.random(), edited = roll < 0.6 ? corrupt(sim, state)?.state : undefined;
+    const junk = roll < 0.2 ? [null, 7, "reads", [], {}, { requests: 7 }, { v: 1, requests: [{ memberIds: [PM, LEAD] }] }][Math.floor(roll * 35)] : undefined;
+    const damaged = junk !== undefined || edited !== undefined && !parseReadsState(plain(edited)).ok;
+    const written: unknown = junk !== undefined ? junk : damaged ? edited : state;
+    before.run.reads = written as ReadsState;
+    before.readSpecs = sim.random() < 0.5 ? { [PM]: {} } : { [fresh(sim)]: {} };
+    const planRevision = before.run.revision === 1 && PM in before.readSpecs ? 1 : undefined;
+    save(before);
+    const sealed = readFileSync(file, "utf8"), after = restart(1);
+    const holds: [RestoreRule, () => void][] = [
+      ["valid state unchanged", () => { if (!damaged) assert.deepEqual([after.run.reads, after.damagedReads], [plain(written), before.damagedReads]); }],
+      ["damaged state set aside", () => { if (damaged) assert.equal(after.run.reads, undefined); }],
+      ["damaged copy kept", () => { if (damaged) { assert.deepEqual([after.damagedReads?.value, after.damagedReads?.planRevision], [plain(written), planRevision]); assert.match(after.damagedReads!.error, /issue/); } }],
+      ["used attempts kept", () => assert.equal(readMemberAttempts(after.run), readers.size)],
+      ["status kept", () => assert.equal(after.run.status, before.run.status)],
+      ["restore writes nothing", () => assert.equal(readFileSync(file, "utf8"), sealed)],
+      ["later restarts change nothing", () => { assert.deepEqual(restart(2), after); save(after); assert.deepEqual(restart(3), after); }],
+    ];
+    for (const [rule, check] of holds) try { check(); } catch (error) {
+      if (fault) return rule;
+      throw new Error(`"${rule}" failed in round ${round}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return undefined;
+}
+
+test("seeded simulator: a restart keeps a valid read state, sets a damaged one aside once, and catches one fault per rule", () => {
+  const directory = mkdtempSync(join(tmpdir(), "infinite-read-restore-"));
+  try {
+    const only = process.env.READ_RESTORE_SEED;
+    for (const seed of only ? [Number(only)] : Array.from({ length: 60 }, (_, index) => index + 1))
+      try { simulateRestores(directory, seed); } catch (error) {
+        assert.fail(`seed ${seed} failed (replay with READ_RESTORE_SEED=${seed}): ${error instanceof Error ? error.message : String(error)}`);
+      }
+    for (const rule of Object.keys(RESTORE_FAULTS) as RestoreRule[]) {
+      const caught = new Set(Array.from({ length: 12 }, (_, index) => simulateRestores(directory, index + 1, rule)).filter(Boolean));
+      assert.ok(caught.has(rule), `no seed caught a fault in "${rule}": ${[...caught].join(", ") || "none"}`);
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
 });

@@ -22,7 +22,6 @@ export type MainCheckCommand = {
 };
 export type MainCheckInterruptReason = "time-limit" | "halt" | "host-stop";
 export type MainCheckErrorReason = "workspace" | "copy-changed" | "command-unavailable" | "stop-unconfirmed";
-export type MainCheckReason = MainCheckInterruptReason | MainCheckErrorReason;
 
 type MainCheckResultBase = {
   head: string;

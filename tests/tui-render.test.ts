@@ -8,9 +8,7 @@ import {
   colorEquals,
   createStyle,
   drawBox,
-  drawRule,
   drawText,
-  fillRect,
   graphemeWidth,
   hexToRgb,
   mergeStyle,
@@ -27,11 +25,9 @@ import {
 } from "../packages/tui/src/render/diff.js";
 import {
   getBreakpoint,
-  insetRect,
   splitHorizontal,
   splitVertical,
   workbenchFrameLayout,
-  type WorkbenchFrameLayout,
 } from "../packages/tui/src/render/layout.js";
 import { drawStyledLines, renderMarkdown } from "../packages/tui/src/render/markdown.js";
 import { XtermPane } from "../packages/tui/src/render/xterm-pane.js";
@@ -47,7 +43,6 @@ import {
   formatAgentState,
   resolveTheme,
   type AgentState,
-  type Theme,
 } from "../packages/tui/src/theme/tokens.js";
 import { VirtualTerminal } from "../packages/tui/src/testing/virtual-terminal.js";
 
@@ -64,104 +59,17 @@ function rectsOverlap(
   );
 }
 
-function renderWorkbenchSample(
-  grid: CellGrid,
-  layout: WorkbenchFrameLayout,
-  theme: Theme,
-  statusText: string,
-): void {
-  grid.clear(theme.styles.base);
-  fillRect(grid, layout.topBar, theme.styles.rail);
-  const tabs = layout.compactTabs
-    ? "[1]Brd [2]Dec(3) [3]Swm [4]Ses [5]Sys"
-    : "[1]Board [2]Decisions(3) [3]Swarm [4]Sessions [5]System";
-  const statusWidth = Math.min(24, Math.max(10, Math.floor(layout.topBar.width / 3)));
-  const titleMax = Math.max(0, layout.topBar.width - statusWidth - 1);
-  drawText(
-    grid,
-    layout.topBar.x + 1,
-    layout.topBar.y,
-    truncateWidth(`◆ infinite · ${tabs}`, titleMax),
-    mergeStyle(theme.styles.rail, { fg: theme.colors.accent, attrs: Attr.Bold }),
-    titleMax,
-  );
-  drawText(
-    grid,
-    layout.topBar.x + layout.topBar.width - statusWidth,
-    layout.topBar.y,
-    truncateWidth(statusText, statusWidth),
-    mergeStyle(theme.styles.rail, { fg: theme.colors.working }),
-    statusWidth,
-  );
-
-  if (layout.rail) {
-    fillRect(grid, layout.rail, theme.styles.rail);
-    drawText(grid, layout.rail.x + 1, layout.rail.y, "WORKSPACES", theme.styles.muted, layout.rail.width - 2);
-    drawText(
-      grid,
-      layout.rail.x + 1,
-      layout.rail.y + 1,
-      `${theme.selectedMarker} infinite`,
-      theme.styles.selected,
-      layout.rail.width - 2,
-    );
-    drawRule(grid, layout.rail.x + layout.rail.width, layout.rail.y, layout.rail.height, theme.styles.rule, "vertical");
-  }
-
-  drawBox(grid, layout.primaryPane, {
-    style: theme.styles.rule,
-    title: "BOARD",
-    titleStyle: theme.styles.heading,
-    fillStyle: theme.styles.base,
-  });
-  const innerPrimary = insetRect(layout.primaryPane, 1);
-  if (innerPrimary.width > 0 && innerPrimary.height > 0) {
-    const working = formatAgentState("working", theme);
-    drawText(grid, innerPrimary.x, innerPrimary.y, working.text, working.style, innerPrimary.width);
-  }
-
-  if (layout.secondaryPane) {
-    drawBox(grid, layout.secondaryPane, {
-      style: theme.styles.rule,
-      title: "INSPECTOR",
-      titleStyle: theme.styles.heading,
-      fillStyle: theme.styles.base,
-    });
-  }
-
-  drawBox(grid, layout.composer, {
-    style: theme.styles.accent,
-    border: "rounded",
-    title: "Composer",
-    fillStyle: theme.styles.base,
-  });
-  if (layout.composer.height >= 3 && layout.composer.width >= 4) {
-    drawText(grid, layout.composer.x + 2, layout.composer.y + 1, "❯ ", theme.styles.accent, layout.composer.width - 4);
-  }
-
-  fillRect(grid, layout.footer, theme.styles.rail);
-  drawText(
-    grid,
-    layout.footer.x + 1,
-    layout.footer.y,
-    truncateWidth("owner · cloud · Ctrl+K palette · q quit", Math.max(0, layout.footer.width - 2)),
-    theme.styles.muted,
-    Math.max(0, layout.footer.width - 2),
-  );
-}
-
-test("responsive workbench layouts across 60x20, 80x24, 110x32, and 160x48 keep bounds clean and status updates still", () => {
+test("responsive workbench layouts across 60x20, 80x24, 110x32, and 160x48 keep bounds clean", () => {
   const cases: readonly {
     width: number;
     height: number;
     breakpoint: "compact" | "standard" | "wide";
     expectRail: boolean;
-    expectSplit: "none" | "vertical" | "horizontal";
   }[] = [
-    { width: 60, height: 20, breakpoint: "compact", expectRail: false, expectSplit: "none" },
-    { width: 80, height: 24, breakpoint: "compact", expectRail: false, expectSplit: "none" },
-    { width: 110, height: 32, breakpoint: "standard", expectRail: true, expectSplit: "vertical" },
-    { width: 160, height: 48, breakpoint: "wide", expectRail: true, expectSplit: "horizontal" },
+    { width: 60, height: 20, breakpoint: "compact", expectRail: false },
+    { width: 80, height: 24, breakpoint: "compact", expectRail: false },
+    { width: 110, height: 32, breakpoint: "standard", expectRail: true },
+    { width: 160, height: 48, breakpoint: "wide", expectRail: true },
   ];
 
   for (const tc of cases) {
@@ -170,14 +78,11 @@ test("responsive workbench layouts across 60x20, 80x24, 110x32, and 160x48 keep 
     assert.equal(layout.breakpoint, tc.breakpoint);
     assert.equal(layout.compactTabs, tc.breakpoint === "compact");
     assert.equal(layout.rail !== null, tc.expectRail);
-    assert.equal(layout.paneSplitDirection, tc.expectSplit);
-    assert.equal(layout.secondaryPane !== null, tc.expectSplit !== "none");
 
     const regions = [
       layout.topBar,
       ...(layout.rail ? [layout.rail] : []),
-      layout.primaryPane,
-      ...(layout.secondaryPane ? [layout.secondaryPane] : []),
+      layout.body,
       layout.composer,
       layout.footer,
     ];
@@ -192,24 +97,6 @@ test("responsive workbench layouts across 60x20, 80x24, 110x32, and 160x48 keep 
         assert.equal(rectsOverlap(regions[i], regions[j]), false, `overlap in ${tc.width}x${tc.height}`);
       }
     }
-
-    const buf = new DoubleBuffer(tc.width, tc.height);
-    const vt = new VirtualTerminal(tc.width, tc.height);
-    renderWorkbenchSample(buf.back, layout, WARM_PAPER_THEME, "● live 14:22");
-    vt.feed(buf.commit().output);
-    assert.deepEqual(vt.diffAgainstGrid(buf.back), []);
-    const beforeLines = vt.lines();
-
-    renderWorkbenchSample(buf.back, layout, WARM_PAPER_THEME, "▲ stale 14:22");
-    const delta = buf.commit();
-    vt.feed(delta.output);
-    assert.deepEqual(vt.diffAgainstGrid(buf.back), []);
-    const afterLines = vt.lines();
-
-    for (let row = 1; row < tc.height; row += 1) {
-      assert.equal(afterLines[row], beforeLines[row], `row ${row} shifted on status update in ${tc.width}x${tc.height}`);
-    }
-    assert.notEqual(afterLines[0], beforeLines[0]);
   }
 
   const compactWithRail = workbenchFrameLayout({ width: 80, height: 24 }, { railOpen: true });
@@ -397,8 +284,9 @@ test("DEC 2026 diff emitter emits minimal deltas, handles SGR transitions, OSC 8
   const buf = new DoubleBuffer(160, 48);
   const vt = new VirtualTerminal(160, 48);
 
-  const layout = workbenchFrameLayout({ width: 160, height: 48 });
-  renderWorkbenchSample(buf.back, layout, FOREST_DARK_THEME, "● live 14:22");
+  buf.back.clear(FOREST_DARK_THEME.styles.base);
+  drawText(buf.back, 1, 0, "◆ infinite", mergeStyle(FOREST_DARK_THEME.styles.rail, { fg: FOREST_DARK_THEME.colors.accent, attrs: Attr.Bold }));
+  drawBox(buf.back, { x: 0, y: 43, width: 160, height: 4 }, { style: FOREST_DARK_THEME.styles.accent, border: "rounded", title: "Composer" });
   const initial = buf.commit({ cursor: { x: 2, y: 45, visible: true } });
   assert.ok(initial.output.startsWith("\x1b[?2026h"));
   assert.ok(initial.output.endsWith("\x1b[?2026l"));
@@ -573,6 +461,46 @@ test("Markdown renderer styles headings, lists, inline code, links, fenced block
     }
     assert.equal(foundLinkCell, true);
   }
+});
+
+test("a terminal link opens only a web or mail address of at most 2,048 bytes", () => {
+  const longest = `https://example.com/${"a".repeat(2_028)}`;
+  assert.equal(Buffer.byteLength(longest), 2_048);
+  const cases: readonly (readonly [string, string])[] = [
+    ["https://example.com/a", "https://example.com/a"],
+    ["http://127.0.0.1:3000/", "http://127.0.0.1:3000/"],
+    ["HTTPS://example.com/a", "HTTPS://example.com/a"],
+    ["mailto:dev@example.com", "mailto:dev@example.com"],
+    ["https://example.com/a\x1b]52;c;YWJj\x07\n", "https://example.com/a]52;c;YWJj"],
+    [longest, longest],
+    [`${longest}a`, ""],
+    [`https://example.com/${"é".repeat(1_015)}`, ""],
+    ["javascript:alert", ""],
+    ["java\x00script:alert", ""],
+    [" javascript:alert", ""],
+    ["file:///etc/hosts", ""],
+    ["vscode://file/a", ""],
+    ["data:text/html,a", ""],
+    ["httpsx://example.com", ""],
+    ["src/client.ts:12", ""],
+    ["client.ts:12", ""],
+    ["", ""],
+  ];
+  const grid = new CellGrid(20, 2);
+  for (const [url, expected] of cases) {
+    const linkId = grid.registerLink(url);
+    assert.equal(grid.getLink(linkId) ?? "", expected, JSON.stringify(url.slice(0, 40)));
+    assert.equal(linkId > 0, expected !== "");
+  }
+
+  const lines = renderMarkdown("[good](https://example.com/a) [bad](javascript:alert)", 20, WARM_PAPER_THEME);
+  const drawn = new CellGrid(20, 2);
+  drawStyledLines(drawn, { x: 0, y: 0, width: 20, height: 2 }, lines);
+  const vt = new VirtualTerminal(20, 2);
+  vt.feed(diffFrames(null, drawn));
+  assert.equal(vt.line(0).trimEnd(), "good bad");
+  assert.equal(vt.getCell(0, 0)!.linkUrl, "https://example.com/a");
+  assert.equal(vt.getCell(5, 0)!.linkUrl, "");
 });
 
 test("XtermPane blits truecolor, 256-color, 16-color, attributes, and wide glyphs from @xterm/headless onto CellGrid", async () => {

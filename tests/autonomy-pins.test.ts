@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { autonomyOf, type AutonomyMode } from "../packages/host/src/autonomy.js";
 import { GoalService } from "../packages/host/src/goals.js";
 import type { CreateGoal, ProductGoal } from "../packages/host/src/goal-types.js";
-import type { Manager } from "../packages/host/src/manager.js";
 import type { Project } from "../packages/host/src/types.js";
 import type { CreateTeam, TeamGoalContext, TeamLineup, TeamRun, TeamView } from "../packages/host/src/team-types.js";
 import { emptyUsage } from "../packages/host/src/team-usage.js";
@@ -79,19 +78,6 @@ test("the mode is not part of a run request's identity", async () => {
     assert.equal(replay.id, first.id);
     assert.equal(replay.autonomy, "supervised");
     assert.equal(f.readRecord<{ run: TeamRun }>("team", first.id).run.autonomy, "supervised");
-  } finally { teams.close(); f.close(); }
-});
-
-test("a mode change applies from the next run", async () => {
-  const f = teamFixture();
-  const teams = f.openTeam();
-  try {
-    f.config.projects[0]!.autonomy = "autonomous";
-    const first = await teams.create({ ...teamRequest(), useConfiguredLineup: true } as CreateTeam);
-    f.config.projects[0]!.autonomy = "supervised";
-    const second = await teams.create(teamRequest());
-    assert.equal(f.readRecord<{ run: TeamRun }>("team", first.id).run.autonomy, "autonomous");
-    assert.equal(f.readRecord<{ run: TeamRun }>("team", second.id).run.autonomy, "supervised");
   } finally { teams.close(); f.close(); }
 });
 

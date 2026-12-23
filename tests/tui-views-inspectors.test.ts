@@ -61,7 +61,6 @@ function makeContext(
     state,
     theme,
     composer,
-    composerDisplayColumn: 0,
     nowMs: NOW_MS,
     ...(options?.xtermPanes ? { xtermPanes: options.xtermPanes } : {}),
     ...(options?.inspectorData ? { inspectorData: options.inspectorData } : {}),
@@ -397,14 +396,12 @@ test("inspector helpers enforce sanitization, honest money/balance formatting, a
     state: WorkbenchState;
     theme: Theme;
     composer: ReturnType<ComposerController["getState"]>;
-    composerDisplayColumn: number;
     nowMs: number;
     xtermPanes?: ReadonlyMap<string, XtermPane>;
   } = {
     state: createInitialWorkbenchState(),
     theme: WARM_PAPER_THEME,
     composer: new ComposerController().getState(),
-    composerDisplayColumn: 0,
     nowMs: NOW_MS,
   };
   const renderers: readonly ((grid: CellGrid, rect: Rect, ctx: typeof bareViewCtx) => void)[] = [

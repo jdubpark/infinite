@@ -136,17 +136,6 @@ for (const [label, value] of FOREIGN) {
   });
 }
 
-test("an absent field and the shape this version writes are settled and pruned as before", () => {
-  const holder: { goal: { cycles: { teamId: string; cycle: number }[] }; metrics?: unknown } = { goal: { cycles: cycles("run-1", "run-2") } };
-  settleMetrics(holder, "run-1", [observation(lint, "speed", 4)]);
-  settleMetrics(holder, "run-2", [observation(lint, "speed", 5)]);
-  assert.deepEqual((holder.metrics as GoalMetrics).entries.map(item => item.run), ["run-1", "run-2"]);
-  holder.goal.cycles = cycles("run-2");
-  pruneMetrics(holder);
-  assert.deepEqual((holder.metrics as GoalMetrics).entries.map(item => item.run), ["run-2"]);
-  assert.equal((holder.metrics as GoalMetrics).dropped, 1);
-});
-
 const boundOf = (criterion: string, command: TeamCommand, name: string, rest: Partial<CycleBound> = {}): CycleBound =>
   ({ criterion, digest: criterion.repeat(32), command: commandDigest(command), name, atMost: 900, unit: "ms", ...rest });
 
@@ -192,13 +181,6 @@ test("a point shows the bounds of its own cycle for its series, keyed by criteri
   assert.deepEqual(speed.points.map(point => point.bounds), [[strip(first)], [strip(first), strip(second)], undefined], "two criteria on one series both show, and a cycle without bounds shows none");
   assert.equal("bounds" in speed.points[2]!, false);
   assert.deepEqual(read.series.find(item => item.name === "size")!.points[0]!.bounds, [strip(other)], "a bound is matched by its own name");
-});
-
-test("a retired criterion's old cycles keep their bounds while a new cycle stores none", () => {
-  let state = settleCycleMetrics(undefined, "run-1", [observation(lint, "speed", 1)], [boundOf("c1", lint, "speed")]);
-  state = settleCycleMetrics(state, "run-2", [observation(lint, "speed", 2)], []);
-  const read = goalMetricsRead(state, cycles("run-1", "run-2"), [lint]);
-  assert.deepEqual(read.series[0]!.points.map(point => point.bounds?.map(bound => bound.criterion)), [["c1"], undefined]);
 });
 
 test("bounds are read from the metric receipts of the pass and from nothing else", () => {

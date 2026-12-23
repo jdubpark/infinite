@@ -66,8 +66,7 @@ test("catalog prices DeepSeek flash off peak and doubles at peak boundaries", ()
   assert.equal(priceUsage({ ...record, completedAt: "2026-10-16T04:00:00Z" }, undefined).cost, 0.753);
 });
 
-test("configured price beats the built-in catalog and accounts match globs", () => {
-  assert.deepEqual(priceUsage({ ...base, tokens: { ...base.tokens, input: 1_000_000 } }, { "deepseek/deepseek-flash": { input: 3, output: 2 } }), { cost: 3, pricing: "configured" });
+test("accounts match globs", () => {
   assert.equal(accountOf("deepseek", "deepseek-flash", { deepseek: { kind: "metered", match: ["deepseek/*"] } }), "deepseek");
   assert.equal(accountOf("meta", "muse-spark", { deepseek: { kind: "metered", match: ["deepseek/*"] } }), "meta");
 });

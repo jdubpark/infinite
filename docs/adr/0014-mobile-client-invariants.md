@@ -32,7 +32,7 @@ The Expo/React Native mobile client (`apps/mobile/`) manages encrypted remote ch
   - `useLayoutEffect` syncs `latest` at commit so async cleanup replies and native events never read stale lock state. `CLEANUP_TIMEOUT_MS` (28,000 ms) sits inside the encrypted channel's 30 s timeout while accommodating the host's 25 s model bound.
 
 ### 3. Session input control leases, steering, and idempotent retries
-- **Shared `SessionControl` store (`src/features/session/useSessionControl.ts`, `Brief.tsx`, `Terminal.tsx`, `TeamApprovals.tsx`)**:
+- **Shared `SessionControl` store (`src/features/session/useSessionControl.ts`, `Brief.tsx`, `Terminal.tsx`, `src/features/teams/TeamApprovals.tsx`)**:
   - Brief and Terminal share one `SessionControl` per `(url, token, sessionId)`. Focus teardown defers `if (this.focused === 0) this.forget(true)` via `setTimeout(..., 0)` so switching between Brief and Terminal does not drop the shared lease.
   - Leases (30 s host TTL) renew every 10 s while focused and foregrounded, pause in background and renew on return (never auto-claiming), and drop via `useControlSync` when `stale` becomes true.
   - A monotonic `revision` fences off polls started before local `claim`, `renew`, or `forget`. If foreground return occurs mid-renewal, `renewOnForeground` retries once in `finally` before dropping the lease.
@@ -74,5 +74,5 @@ The Expo/React Native mobile client (`apps/mobile/`) manages encrypted remote ch
 
 ## Consequences
 
-- Every tracked source file in `apps/mobile/` now carries 0 prose comments under `scripts/check-comments.mjs` (retaining only the three bare `eslint-disable-next-line` directives in `useLive.ts`, `usePoll.ts` from ADR-0005, and `KnowledgePanel.tsx`, plus the line-1 `/// <reference types="node" />` in `app.config.ts`).
+- Every tracked source file in `apps/mobile/` now carries 0 prose comments under `scripts/check-comments.mjs` (retaining only the four bare `eslint-disable-next-line` directives in `useLive.ts`, `usePoll.ts` from ADR-0005, `KnowledgePanel.tsx`, and `useLiveFeed.ts`, plus the line-1 `/// <reference types="node" />` in `app.config.ts`).
 - Mobile platform quirks, security boundaries, concurrency tickets, and honesty rules remain documented here rather than drifting out of date inline.

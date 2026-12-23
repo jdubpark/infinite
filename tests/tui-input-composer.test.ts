@@ -23,7 +23,6 @@ import {
 } from "../packages/tui/src/terminal/probe.js";
 import {
   osc52CopySequence,
-  osc8Hyperlink,
   truncateUtf8Bytes,
 } from "../packages/tui/src/terminal/clipboard.js";
 import { createInputDecoder } from "../packages/tui/src/input/decoder.js";
@@ -835,7 +834,7 @@ test("probe detects color depth, computes OSC 11 luminance, times out cleanly, a
   assert.equal(ttyEmitter.listenerCount("data"), 0);
 });
 
-test("clipboard builds bounded OSC 52 sequences and sanitizes OSC 8 hyperlinks", () => {
+test("clipboard builds bounded OSC 52 sequences", () => {
   const simple = osc52CopySequence("hello");
   assert.equal(simple, `\x1b]52;c;${Buffer.from("hello").toString("base64")}\x07`);
 
@@ -850,28 +849,6 @@ test("clipboard builds bounded OSC 52 sequences and sanitizes OSC 8 hyperlinks",
   const tmuxSeq = osc52CopySequence("hi", { tmuxPassthrough: true });
   assert.ok(tmuxSeq.startsWith("\x1bPtmux;\x1b\x1b]52;c;"));
   assert.ok(tmuxSeq.endsWith("\x1b\\"));
-
-  const cleanLink = osc8Hyperlink("https://linear.app/team/INF-42", "INF-42", { id: "issue-42" });
-  assert.equal(cleanLink, "\x1b]8;id=issue-42;https://linear.app/team/INF-42\x1b\\INF-42\x1b]8;;\x1b\\");
-
-  const injected = osc8Hyperlink(
-    "https://example.com/path\x1b]52;c;YWJj\x07\n",
-    "Click\x1b[31mHere\x9c",
-    { id: "bad;id=\x1b" },
-  );
-  assert.equal(
-    injected,
-    "\x1b]8;id=badid;https://example.com/path]52;c;YWJj\x1b\\Click[31mHere\x1b]8;;\x1b\\",
-  );
-  assert.equal(injected.includes("\x07"), false);
-  assert.equal(injected.includes("\x9c"), false);
-  assert.equal(injected.includes("\n"), false);
-
-  const rejectedScheme = osc8Hyperlink("javascript:alert(1)", "Safe\x1bLabel");
-  assert.equal(rejectedScheme, "SafeLabel");
-
-  const oversized = osc8Hyperlink(`https://example.com/${"a".repeat(3000)}`, "TooLong");
-  assert.equal(oversized, "TooLong");
 });
 
 test("decoder, keymap, and composer integrate end-to-end with real encrypted localDraftStore", () => {

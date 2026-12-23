@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { WorkNarrativeStatus } from "@infinite/remote";
@@ -8,7 +7,7 @@ import type { TeamRun } from "./team-types.js";
 import type { Config } from "./types.js";
 import type { TeamService } from "./teams.js";
 import { seal, unsealWith, writeSealed } from "./vault.js";
-import type { NarrativeRecord } from "./understanding-work.js";
+import { narrativeKey, type NarrativeRecord } from "./understanding-work.js";
 
 const STORE_SCOPE = "understanding-work-narrative";
 const MAX_RECORDS = 64;
@@ -99,10 +98,6 @@ export function workQuestion(run: TeamRun): string {
   const bounded = truncated ? `${question}${note}` : question;
   if (Buffer.byteLength(bounded) <= QUESTION_LIMIT_BYTES) return bounded;
   throw new Error("work-question-exceeded-byte-limit");
-}
-
-function narrativeKey(workId: string, baseCommit: string | null, headCommit: string | null) {
-  return createHash("sha256").update(JSON.stringify([workId, baseCommit, headCommit])).digest("hex");
 }
 
 function utcDay(now: Date) { return now.toISOString().slice(0, 10); }

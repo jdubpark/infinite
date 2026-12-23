@@ -666,10 +666,6 @@ export function permissionFollowUpPromptSpec(feedback: string, ownerDirection: s
   return built;
 }
 
-export function permissionFollowUpPrompt(feedback: string, ownerDirection: string[] = []): string {
-  return permissionFollowUpPromptSpec(feedback, ownerDirection).prompt;
-}
-
 export type MissionMessage = (
   | { type: "start" }
   | { type: "child-decision"; subtaskId: string; teamId: string; decisionId: string; question: string; options: string[]; answerMode?: "approval" | "single" | "multiple"; recommendation?: QuestionRecommendation }

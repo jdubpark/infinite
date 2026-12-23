@@ -13,7 +13,6 @@ export const SHORT_RESET_MAX_MS = 24 * 3_600_000;
 export const LIMIT_LOOKBACK_MS = 30 * 86_400_000;
 export const MIN_LIMIT_EVENTS = 2;
 export const PRESSURE_KNEE = 0.5;
-export const NEAR_HEADROOM = 0.2;
 const MICRO_DOLLARS = 1_000_000;
 
 export type HeadroomUsagePoint = {
@@ -30,10 +29,6 @@ export function limitPressure(headroom: number | null | undefined): number {
   if (headroom >= PRESSURE_KNEE) return 0;
   const clamped = Math.max(0, headroom);
   return (PRESSURE_KNEE - clamped) / PRESSURE_KNEE;
-}
-
-export function isNearLimit(headroom: number | null | undefined): boolean {
-  return headroom !== null && headroom !== undefined && Number.isFinite(headroom) && headroom < NEAR_HEADROOM;
 }
 
 function windowClass(detectedMs: number, resetsAt?: string): "short" | "long" {

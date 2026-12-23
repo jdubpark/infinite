@@ -10,12 +10,12 @@ import { SpriteInputs, type FrameRule, type StoredReceipt } from "../packages/ho
 import type { Event } from "../packages/host/src/types.js";
 
 const invariants = [
-  "bound-frame", "shown-dialog", "merged-hooks", "retired-silent", "honest-receipt", "current-delivered", "intact-replayed",
+  "written-at-once", "bound-frame", "merged-hooks", "retired-silent", "ordered-frames", "honest-receipt", "intact-replayed",
 ] as const;
 type Invariant = typeof invariants[number];
 type Answer = {
-  id: string; accepted: Prompt; cursor?: number; frames: Map<string, boolean>; unsent: Set<string>;
-  feedback?: () => Promise<void>; complete: boolean; disturbed: boolean; interrupted: boolean; spoiled: boolean;
+  id: string; accepted: Prompt; generation: number; cursor?: number; wrote: string[]; reviewed: Set<string>; applied: string[];
+  text?: () => Promise<void>; complete: boolean; spoiled: boolean;
 };
 
 const stamp = new Date(0).toISOString();
@@ -37,22 +37,22 @@ function rig(mutant?: Invariant) {
   const finals = new Map<string, string>();
   const answers: Answer[] = [];
   const seen = new Set<string>();
+  const written = new Set<string>();
   const broken: Partial<Record<"link" | Invariant, string>> = {};
-  const stats = { delivered: 0, replayed: 0, reconnects: 0, request: 0, screen: 0, hook: 0, cursor: 0 };
+  const stats = { delivered: 0, replayed: 0, reconnects: 0, refused: 0, request: 0, hook: 0, cursor: 0 };
   let live: Prompt | undefined;
   let shown: number | undefined;
-  let prompts = 0, merges = 0, redraws = 0, hooks = 0, activity = 0, outFrom = 0;
-  let welcomed = false, blocked = false, dropping = false;
+  let prompts = 0, merges = 0, redraws = 0, hooks = 0, serial = 0, welcomes = 0, activity = 0, outFrom = 0;
+  let welcomed = false, blocked = false, lagging = false, dropping = false;
   let replaying: "hook" | "cursor" | undefined;
   let held: { frame: HostFrame; done: () => void } | undefined;
+  let transit: HostFrame[] = [];
   let stream: Duplex | undefined;
   let greeted: (() => void) | undefined;
 
   const unmerged = () => [...runner.pending].some(id => !seen.has(id));
   const delivered = (entry: Answer) => inputs.receipts.get(entry.id)?.state === "delivered";
-  const waits = (entry: Answer) => [...entry.frames].filter(([text]) => !runner.typed.has(text));
-  const offScreen = (entry: Answer, reviewed: boolean) => reviewed ? shown !== entry.accepted.id : shown !== undefined;
-  const stale = (entry: Answer, reviewed: boolean) => offScreen(entry, reviewed) || (reviewed && !sameRevision(live, entry.accepted));
+  const waits = (entry: Answer) => entry.wrote.filter(text => !runner.typed.has(text));
 
   const append = (type: Event["type"], data: Event["data"]) => {
     const event = { seq: history.length + 1, at: stamp, type, data };
@@ -61,10 +61,8 @@ function rig(mutant?: Invariant) {
     retired.add(data.requestId);
     const entry = answers.find(answer => answer.id === data.requestId);
     if (!entry) return event;
-    const left = waits(entry);
-    stats[left.some(([, reviewed]) => reviewed && !sameRevision(live, entry.accepted)) ? "request"
-      : left.some(([, reviewed]) => offScreen(entry, reviewed)) ? "screen"
-      : replaying === "hook" && left.some(([, reviewed]) => reviewed) ? "hook" : "cursor"]++;
+    const reviewed = waits(entry).some(text => entry.reviewed.has(text));
+    stats[reviewed && !sameRevision(live, entry.accepted) ? "request" : reviewed && replaying === "hook" ? "hook" : "cursor"]++;
     return event;
   };
   const unrecorded = (type: Event["type"], data: Event["data"]) =>
@@ -76,15 +74,24 @@ function rig(mutant?: Invariant) {
       return;
     }
     runner.applied = frame.n;
-    if (frame.k === "i") runner.typed.add(typed(frame));
     if (frame.k === "hr") runner.pending.delete(frame.id);
+    if (frame.k === "i") {
+      runner.typed.add(typed(frame));
+      owners.get(typed(frame))?.applied.push(typed(frame));
+    }
     if (acknowledge) stream?.push(encodeLine({ ack: runner.applied }));
+  }
+
+  function pass(frame: HostFrame) {
+    if (lagging) transit.push(frame);
+    else receive(frame);
   }
 
   function connect() {
     const lines = new JsonLines();
-    welcomed = blocked = false;
+    welcomed = blocked = lagging = false;
     held = undefined;
+    transit = [];
     stream = new Duplex({
       read() {},
       writableHighWaterMark: 1,
@@ -101,15 +108,14 @@ function rig(mutant?: Invariant) {
           const text = typed(frame);
           const entry = owners.get(text);
           if (entry) {
-            const reviewed = entry.frames.get(text) === true;
-            if (reviewed && !sameRevision(live, entry.accepted)) broken["bound-frame"] ??= text + " was sent after its request changed";
-            if (offScreen(entry, reviewed)) broken["shown-dialog"] ??= text + " was sent to a screen that no longer passed its check";
-            if (reviewed && unmerged()) broken["merged-hooks"] ??= text + " was sent before the worker merged a pending hook";
+            const reviewed = entry.reviewed.has(text);
             if (retired.has(entry.id)) broken["retired-silent"] ??= text + " was sent after its answer was retired";
-            entry.unsent.delete(text);
+            if (reviewed && !sameRevision(live, entry.accepted)) broken["bound-frame"] ??= text + " was sent after its request changed";
+            if (reviewed && unmerged()) broken["merged-hooks"] ??= text + " was sent before the worker merged a pending hook";
+            written.add(text);
           }
           if (blocked) held = { frame, done };
-          else receive(frame);
+          else pass(frame);
         }
         if (!held) done();
       },
@@ -124,7 +130,7 @@ function rig(mutant?: Invariant) {
     async onHook({ id }) {
       activity++;
       seen.add(id);
-      if (live) change({ ...live, source: "hook", destructive: { pattern: "merge-" + ++merges } }, shown);
+      if (live) live = { ...live, source: "hook", destructive: { pattern: "merge-" + ++merges } };
       return { status: 204, type: "", body: "" };
     },
     onState(event) {
@@ -149,14 +155,6 @@ function rig(mutant?: Invariant) {
     return receipt;
   }
 
-  function change(next: Prompt | undefined, dialog: number | undefined) {
-    live = next;
-    shown = dialog;
-    for (const entry of answers) {
-      if ([...entry.unsent].some(text => stale(entry, entry.frames.get(text) === true))) entry.disturbed = true;
-    }
-  }
-
   function emit() {
     runner.out++;
     if (welcomed) stream?.push(encodeLine({ k: "o", n: runner.out, t: 1, d: "YQ==" }));
@@ -164,18 +162,26 @@ function rig(mutant?: Invariant) {
 
   function rule(entry: Answer, reviewed: boolean): FrameRule | undefined {
     if (mutant === "bound-frame") return undefined;
-    if (mutant === "current-delivered") return () => false;
-    const shows = (dialog: number | undefined) => mutant === "shown-dialog" || shown === dialog;
     return reviewed
-      ? unseenHook => !unseenHook && sameRevision(live, entry.accepted) && client.inputGeneration !== undefined && shows(entry.accepted.id)
-      : () => client.inputGeneration !== undefined && shows(undefined);
+      ? unseenHook => !unseenHook && sameRevision(live, entry.accepted) && client.inputGeneration !== undefined && shown === entry.accepted.id
+      : () => client.inputGeneration !== undefined && shown === undefined;
   }
 
-  function wrap(receipt: FrameReceipt, reviewed: boolean): FrameReceipt {
-    if (mutant === "retired-silent" && !reviewed) return { ...receipt, current: () => true };
+  function wrap(receipt: FrameReceipt, first: boolean, final: boolean): FrameReceipt {
+    if (mutant === "retired-silent" && !first) return { ...receipt, replay: () => true };
     if (mutant === "merged-hooks") return { ...receipt, replay: lastOut => receipt.replay?.(lastOut, false) ?? true };
+    if (mutant === "ordered-frames" && !final) return { ...receipt, replay: () => false };
     if (mutant === "intact-replayed") return { ...receipt, replay: () => receipt.replay?.() ?? false };
     return receipt;
+  }
+
+  const ready = () => mutant !== "written-at-once" ? client.answerGeneration
+    : client.connected && client.inputGeneration !== undefined ? welcomes : undefined;
+
+  function before(entry: Answer, reviewed: boolean) {
+    if ((rule(entry, reviewed)?.() ?? true) && ready() === entry.generation) return true;
+    stats.refused++;
+    return false;
   }
 
   const prompt = (): Prompt => ({
@@ -186,11 +192,13 @@ function rig(mutant?: Invariant) {
   async function welcome() {
     if (welcomed || !stream) return;
     welcomed = true;
+    welcomes++;
     const unseen = unmerged();
     const applied = (entry: Answer) => runner.typed.has(finals.get(entry.id) ?? "");
+    const holds = (entry: Answer, text: string) => entry.reviewed.has(text)
+      ? !unseen && sameRevision(live, entry.accepted) && shown === entry.accepted.id : shown === undefined;
     const intact = answers.filter(entry => entry.complete && !delivered(entry) && (applied(entry) ||
-      (!entry.spoiled && !entry.disturbed && entry.cursor === runner.out &&
-        waits(entry).every(([, reviewed]) => !stale(entry, reviewed) && !(reviewed && unseen)))));
+      (!entry.spoiled && entry.cursor === runner.out && waits(entry).every(text => holds(entry, text)))));
     const lost = intact.filter(entry => !applied(entry));
     for (const entry of answers) if (!delivered(entry) && !intact.includes(entry)) entry.spoiled = true;
     replaying = unseen ? "hook" : "cursor";
@@ -213,39 +221,51 @@ function rig(mutant?: Invariant) {
       await welcome();
     },
     async answer(keys: number, feedback: boolean) {
-      const accepted = live, generation = client.answerGeneration;
-      if (!accepted || shown !== accepted.id || generation === undefined) return;
-      const id = "answer-" + finals.size;
+      const accepted = live, generation = ready();
+      if (!accepted || shown !== accepted.id) return;
+      if (generation === undefined) {
+        if (welcomed) stats.refused++;
+        return;
+      }
+      const id = "answer-" + ++serial;
       const delivery = inputs.begin(intent(id, "answer"), mutant === "honest-receipt" ? unrecorded : append, undefined, client.screenCursor);
       const entry: Answer = {
-        id, accepted, cursor: client.screenCursor, frames: new Map(), unsent: new Set(),
-        complete: !feedback, disturbed: false, interrupted: false, spoiled: false,
+        id, accepted, generation, cursor: client.screenCursor, wrote: [], reviewed: new Set(), applied: [], complete: false, spoiled: false,
       };
       const press = (reviewed: boolean, final: boolean) => {
-        const text = id + "/" + entry.frames.size;
-        entry.frames.set(text, reviewed);
-        entry.unsent.add(text);
+        const text = id + "/" + entry.wrote.length;
+        entry.wrote.push(text);
+        if (reviewed) entry.reviewed.add(text);
         owners.set(text, entry);
         finals.set(id, text);
-        client.write(text, wrap(delivery.frame(final, rule(entry, reviewed)), reviewed));
+        client.write(text, wrap(delivery.frame(final, rule(entry, reviewed)), entry.wrote.length === 1, final));
+        if (!written.has(text)) broken["written-at-once"] ??= text + " waited unsent in the queue";
       };
       answers.push(entry);
-      for (let index = 1; index <= keys; index++) press(true, !feedback && index === keys);
-      if (!feedback) return delivery.finish("still-open", false);
-      entry.feedback = async () => {
-        entry.feedback = undefined;
-        if (shown !== undefined || client.answerGeneration !== generation) return;
-        press(false, false);
-        press(false, true);
+      for (let key = 1; key <= keys; key++) {
+        if (key > 1) await nextTurn();
+        if (!before(entry, true)) return;
+        press(true, !feedback && key === keys);
+      }
+      if (!feedback) {
+        entry.complete = true;
+        return delivery.finish("still-open", false);
+      }
+      entry.text = async () => {
+        entry.text = undefined;
+        for (const final of [false, true]) {
+          if (!before(entry, false)) return;
+          press(false, final);
+        }
         entry.complete = true;
         await delivery.finish("closed", false);
       };
     },
     async text() {
-      await answers.find(entry => entry.feedback)?.feedback?.();
+      await answers.find(entry => entry.text)?.text?.();
     },
     async key() {
-      const id = "key-" + finals.size;
+      const id = "key-" + ++serial;
       const delivery = inputs.begin(intent(id, "key"), append, undefined, client.screenCursor);
       finals.set(id, id);
       client.write(id, delivery.frame(true));
@@ -258,23 +278,23 @@ function rig(mutant?: Invariant) {
     },
     replace() {
       if (!welcomed) return;
-      const next = prompt();
-      change(next, next.id);
+      live = prompt();
+      shown = live.id;
       emit();
     },
     close() {
       if (!welcomed) return;
-      change(undefined, undefined);
+      live = shown = undefined;
       emit();
     },
     redraw() {
       if (!welcomed) return;
-      change(live, -(++redraws));
+      shown = -(++redraws);
       emit();
     },
     clear() {
       if (!welcomed) return;
-      change(live, undefined);
+      shown = undefined;
       emit();
     },
     output() {
@@ -288,13 +308,20 @@ function rig(mutant?: Invariant) {
       blocked = false;
       held = undefined;
       if (!waiting) return;
-      receive(waiting.frame);
+      pass(waiting.frame);
       waiting.done();
     },
-    async disconnect(arrives: boolean) {
+    lag() {
+      if (welcomed) lagging = true;
+    },
+    deliver() {
+      lagging = false;
+      for (const frame of transit.splice(0)) receive(frame);
+    },
+    async disconnect(arrivals: (flight: number) => number) {
       if (!welcomed || !stream) return;
-      for (const entry of answers) if (!delivered(entry)) entry.interrupted = true;
-      if (held && arrives) receive(held.frame, false);
+      const flight = held ? [...transit, held.frame] : transit;
+      for (const frame of flight.slice(0, arrivals(flight.length))) receive(frame, false);
       const reopened = new Promise<void>(resolve => { greeted = resolve; });
       dropping = true;
       stream.destroy();
@@ -304,8 +331,15 @@ function rig(mutant?: Invariant) {
     },
     stats: () => ({ ...stats, delivered: answers.filter(delivered).length }),
     verify(context = "") {
-      for (const name of ["link", "bound-frame", "shown-dialog", "merged-hooks", "retired-silent", "intact-replayed"] as const) {
+      for (const name of ["link", "written-at-once", "retired-silent", "bound-frame", "merged-hooks", "intact-replayed"] as const) {
         assert.ok(!broken[name], name + context + ": " + broken[name]);
+      }
+      for (const entry of answers) {
+        const unsent = entry.wrote.filter(text => !written.has(text));
+        assert.ok(!unsent.length, "written-at-once" + context + ": " + unsent.join(" ") + " is queued unsent");
+        const expected = delivered(entry) ? entry.wrote : entry.wrote.slice(0, entry.applied.length);
+        assert.ok(entry.applied.join() === expected.join(),
+          "ordered-frames" + context + ": the runner applied " + (entry.applied.join(" ") || "nothing") + " and the answer wrote " + entry.wrote.join(" "));
       }
       const recovered = new SpriteInputs();
       for (const event of history) recovered.restore(event, () => "");
@@ -316,11 +350,6 @@ function rig(mutant?: Invariant) {
             "honest-receipt" + context + ": the " + view + " reports " + id + " delivered and the runner never typed " + final);
         }
       }
-      if (!welcomed || blocked) return;
-      for (const entry of answers) {
-        assert.ok(!entry.complete || entry.disturbed || entry.interrupted || delivered(entry),
-          "current-delivered" + context + ": " + entry.id + " kept its request, its screen and its link and is not delivered");
-      }
     },
     stop() {
       dropping = true;
@@ -329,7 +358,7 @@ function rig(mutant?: Invariant) {
   };
 }
 
-test("a queued answer frame is withheld when a hook changes its request before the stream drains", async () => {
+test("an answer is refused while a held stream keeps an earlier frame, and ordinary keys still queue behind it", async () => {
   const sim = rig();
   try {
     await sim.start();
@@ -337,35 +366,46 @@ test("a queued answer frame is withheld when a hook changes its request before t
     await sim.key();
     await sim.answer(1, false);
     await sim.key();
-    sim.hook();
     await sim.settle();
+    assert.deepEqual([...sim.runner.typed], []);
+    assert.equal(sim.history.some(event => event.data.op === "answer"), false, "an answer was accepted while the link could not write");
     sim.drain();
     await sim.settle();
-    assert.deepEqual([...sim.runner.typed], ["key-0", "key-2"]);
-    assert.equal(sim.inputs.receipts.get("answer-1")?.state, "uncertain");
-    assert.equal(sim.inputs.receipts.get("key-2")?.state, "delivered");
-    assert.deepEqual(sim.history.filter(event => event.data.spriteRetired).map(event => event.data.requestId), ["answer-1"]);
+    assert.deepEqual([...sim.runner.typed], ["key-1", "key-2"]);
+    await sim.answer(1, false);
+    await sim.settle();
+    assert.deepEqual([...sim.runner.typed], ["key-1", "key-2", "answer-3/0"]);
+    assert.equal(sim.inputs.receipts.get("answer-3")?.state, "delivered");
+    assert.deepEqual(sim.stats(), { delivered: 1, replayed: 0, reconnects: 0, refused: 1, request: 0, hook: 0, cursor: 0 });
     sim.verify();
   } finally {
     sim.stop();
   }
 });
 
-test("a queued answer frame is withheld when another dialog replaces its dialog on screen", async () => {
+test("a reconnect replays an intact answer in the order it was written and holds back one whose request a hook changed", async () => {
   const sim = rig();
   try {
     await sim.start();
-    sim.block();
-    await sim.key();
+    sim.lag();
+    await sim.answer(2, false);
+    await sim.settle();
+    assert.deepEqual([...sim.runner.typed], []);
+    await sim.disconnect(() => 0);
+    await sim.welcome();
+    assert.deepEqual([...sim.runner.typed], ["answer-1/0", "answer-1/1"]);
+    assert.equal(sim.inputs.receipts.get("answer-1")?.state, "delivered");
+
+    sim.lag();
     await sim.answer(1, false);
-    sim.redraw();
+    sim.hook();
     await sim.settle();
-    sim.drain();
-    await sim.settle();
-    assert.deepEqual([...sim.runner.typed], ["key-0"]);
-    assert.equal(sim.inputs.receipts.get("answer-1")?.state, "uncertain");
-    assert.deepEqual(sim.history.filter(event => event.data.spriteRetired).map(event => event.data.requestId), ["answer-1"]);
-    assert.deepEqual(sim.stats(), { delivered: 0, replayed: 0, reconnects: 0, request: 0, screen: 1, hook: 0, cursor: 0 });
+    await sim.disconnect(() => 0);
+    await sim.welcome();
+    assert.deepEqual([...sim.runner.typed], ["answer-1/0", "answer-1/1"]);
+    assert.equal(sim.inputs.receipts.get("answer-2")?.state, "uncertain");
+    assert.deepEqual(sim.history.filter(event => event.data.spriteRetired).map(event => event.data.requestId), ["answer-2"]);
+    assert.deepEqual(sim.stats(), { delivered: 1, replayed: 1, reconnects: 2, refused: 0, request: 1, hook: 0, cursor: 0 });
     sim.verify();
   } finally {
     sim.stop();
@@ -374,21 +414,19 @@ test("a queued answer frame is withheld when another dialog replaces its dialog 
 
 const script = [
   "answer",
-  "block", "key", "answer", "key", "hook", "drain",
-  "block", "key", "answer", "redraw", "drain", "replace",
-  "block", "key", "feedback", "clear", "text", "drain", "replace",
-  "feedback", "clear", "block", "key", "text", "redraw", "drain", "replace",
+  "block", "key", "answer", "drain",
+  "block", "answer2", "drain",
   "feedback", "clear", "text", "replace",
-  "block", "answer", "disconnect", "welcome",
-  "block", "answer", "hook", "disconnect", "welcome",
-  "block", "answer", "disconnect", "hook", "welcome",
-  "block", "key", "hook", "answer", "disconnect", "welcome",
-  "block", "answer", "disconnect", "output", "welcome",
+  "lag", "answer2", "disconnect", "welcome",
+  "lag", "answer2", "hook", "disconnect", "welcome", "key",
+  "lag", "answer", "disconnect", "hook", "welcome",
+  "lag", "hook", "answer", "disconnect", "welcome",
+  "lag", "answer", "disconnect", "output", "welcome",
 ] as const;
 const mix = [
-  "answer", "answer", "answer", "answer", "feedback", "feedback", "text", "text", "key", "key", "hook", "hook",
-  "replace", "replace", "replace", "redraw", "clear", "output", "block", "block", "drain", "drain", "drain",
-  "disconnect", "welcome", "welcome", "welcome",
+  "answer", "answer", "answer", "answer", "answer", "feedback", "feedback", "text", "text", "key", "key", "hook", "hook",
+  "replace", "replace", "replace", "redraw", "clear", "output", "block", "drain", "drain", "lag", "lag", "deliver", "deliver",
+  "disconnect", "disconnect", "welcome", "welcome", "welcome",
 ] as const;
 
 async function simulate(seed: number, mutant?: Invariant) {
@@ -405,7 +443,8 @@ async function simulate(seed: number, mutant?: Invariant) {
       const scripted = step < script.length;
       const operation = scripted ? script[step] : mix[random(mix.length)];
       const pick = (bound: number) => scripted ? 0 : random(bound);
-      if (operation === "answer" || operation === "feedback") await sim.answer(1 + pick(3), operation === "feedback");
+      if (operation === "answer2") await sim.answer(2, false);
+      else if (operation === "answer" || operation === "feedback") await sim.answer(1 + pick(3), operation === "feedback");
       else if (operation === "text") await sim.text();
       else if (operation === "key") await sim.key();
       else if (operation === "hook") sim.hook();
@@ -416,7 +455,9 @@ async function simulate(seed: number, mutant?: Invariant) {
       else if (operation === "output") sim.output();
       else if (operation === "block") sim.block();
       else if (operation === "drain") sim.drain();
-      else if (operation === "disconnect") await sim.disconnect(pick(2) === 1);
+      else if (operation === "lag") sim.lag();
+      else if (operation === "deliver") sim.deliver();
+      else if (operation === "disconnect") await sim.disconnect(flight => pick(flight + 1));
       else await sim.welcome();
       await sim.settle(context);
       sim.verify(context);
@@ -427,7 +468,7 @@ async function simulate(seed: number, mutant?: Invariant) {
   }
 }
 
-test("a queued or replayed Sprite answer frame never reaches a request that changed", { timeout: 120_000 }, async t => {
+test("the Sprite link never holds an unsent answer frame and replays only an intact answer", { timeout: 120_000 }, async t => {
   const seed = Number(process.env.SPRITE_ANSWER_FRAME_SEED ?? 681);
   t.diagnostic("SPRITE_ANSWER_FRAME_SEED=" + seed);
   assert.ok(Number.isSafeInteger(seed));

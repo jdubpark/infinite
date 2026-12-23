@@ -316,13 +316,21 @@ test("hook prompts merge only into their own dialog, and never while it is being
     assert.ok(race.includes("prompt-closed/answered-here(host)"), race.join(" "));
 
     let stopped: string | undefined;
+    let row = 0;
     for (const until = Date.now() + 15000; !stopped && Date.now() < until; ) {
-      const shown = await waitFor(() => attentionOf("answer-replaced"), (a) => a.state === "needs-you" && a.prompt?.hash, 20000);
+      const shown = await waitFor(
+        async () => (await host.fetchApi(`/sessions/${ids["answer-replaced"]}`)).body,
+        (s) => s.screen.includes(`❯ ${row + 1}.`) && s.attention.state === "needs-you" && s.attention.prompt?.hash,
+        20000,
+      );
       const requestId = randomUUID();
-      const reply = await host.fetchApi(`/sessions/${ids["answer-replaced"]}/answer`, "controller", { requestId, promptId: shown.prompt.id, option: shown.prompt.highlighted === 1 ? 0 : 1 });
+      const option = row === 0 ? 1 : 0;
+      const reply = await host.fetchApi(`/sessions/${ids["answer-replaced"]}/answer`, "controller", { requestId, promptId: shown.attention.prompt.id, option });
       assert.notEqual(reply.body.result, "closed", JSON.stringify(reply.body));
       const intents = (await host.fetchApi(`/sessions/${ids["answer-replaced"]}/events?types=input-intent`)).body.events as { data: { requestId?: string } }[];
-      if (reply.status === 409 && intents.some((e) => e.data.requestId === requestId)) stopped = String(reply.body.error);
+      const typed = intents.some((e) => e.data.requestId === requestId);
+      if (typed) row = option;
+      if (reply.status === 409 && typed) stopped = String(reply.body.error);
     }
     assert.equal(stopped, "prompt-changed");
     assert.ok((await signals("answer-replaced")).includes("prompt-closed/resolved(hook)"));

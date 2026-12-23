@@ -109,7 +109,7 @@ struct PromptCard: View {
                 if acceptsText {
                     HStack {
                         TextField("Reply instead…", text: $reply).textFieldStyle(.roundedBorder).disabled(!canAnswer)
-                        Button("Send reply") { let text = reply, id = prompt["id"].int, seen = revision; reply = ""; Task { await model.answer(promptID: id, revision: seen, text: text) } }.disabled(!canAnswer || reply.trimmingCharacters(in: .whitespaces).isEmpty)
+                        Button("Send reply") { let text = reply, id = prompt["id"].int, seen = revision; reply = ""; Task { let delivered = await model.answer(promptID: id, revision: seen, text: text); if !delivered && reply.isEmpty { reply = text } } }.disabled(!canAnswer || reply.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                 }
             }

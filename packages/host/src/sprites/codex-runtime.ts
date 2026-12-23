@@ -7,7 +7,6 @@ import { openReviewThread } from "./codex-thread.js";
 import type { SpritesConfig } from "./config.js";
 
 export type CodexReviewerConfig = NonNullable<SpritesConfig["codexReviewer"]>;
-const wrapper = "/usr/local/libexec/infinite/codex-reviewer";
 const binary = "/opt/infinite-codex-reviewer/bin/codex";
 const shipped = "4c8bd556139aae3afaec826a8309fda59e89ffb78a13795093a9284dcd2943f2";
 
@@ -31,6 +30,8 @@ class ReviewerBusy extends Error {}
 export async function startCodexReviewer(config: CodexReviewerConfig, signal: AbortSignal,
   progress: "probe" | ((text: string) => void)): ReturnType<typeof openReviewThread> {
   const { binarySha256, accountSha256 } = config;
+  const wrapper = config.wrapper === "standalone"
+    ? "/usr/local/libexec/infinite-codex-reviewer" : "/usr/local/libexec/infinite/codex-reviewer";
   const verify = () => Promise.all([
     check(signal, "/usr/bin/sudo"), check(signal, wrapper, shipped), check(signal, binary, binarySha256),
   ]);

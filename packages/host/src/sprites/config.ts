@@ -35,6 +35,7 @@ export const spritesConfigSchema = z.object({
   codexReviewer: z.strictObject({
     binarySha256: z.string().regex(/^[a-f0-9]{64}$/),
     accountSha256: z.string().regex(/^[a-f0-9]{64}$/),
+    wrapper: z.literal("standalone").optional(),
   }).optional(),
   members: z.strictObject({
     projects: z.array(z.string().min(1)),

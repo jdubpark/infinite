@@ -263,6 +263,8 @@ test("independent review and current host authority fence every remote operation
     () => { stored.halt = "pause"; return () => { delete stored.halt; }; },
     () => { const pins = input.sprites.config.codexReviewer!, old = pins.accountSha256;
       pins.accountSha256 = "f".repeat(64); return () => { pins.accountSha256 = old; }; },
+    () => { const pins = input.sprites.config.codexReviewer!;
+      pins.wrapper = "standalone"; return () => { delete pins.wrapper; }; },
     () => { stored.deliveryReviewApproval!.headCommit = run.baseCommit; return () => { stored.deliveryReviewApproval!.headCommit = run.headCommit!; }; },
     () => { stored.deliveryReviewLineage!.families.push("gpt"); return () => { stored.deliveryReviewLineage!.families.pop(); }; },
     () => { approved.status = "running"; return () => { approved.status = "stopped"; }; },

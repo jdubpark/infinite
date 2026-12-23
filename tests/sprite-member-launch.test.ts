@@ -76,8 +76,12 @@ test("A Codex relay only starts the read-only viewer for an approved reviewer or
   const settings = spritesConfigSchema.parse({
     tokenPath: "/fixture/token", members: { projects: [projectId], roles: ["reviewer", "intent-checker", "implementer"] },
     pricing: { cpuPerHour: 1, ramPerGibHour: 1, hotStoragePerGibHour: 1, coldStoragePerGibHour: 1 },
-    codexReviewer: { binarySha256: "a".repeat(64), accountSha256: "b".repeat(64) },
+    codexReviewer: { binarySha256: "a".repeat(64), accountSha256: "b".repeat(64), wrapper: "standalone" },
   });
+  assert.equal(settings.codexReviewer?.wrapper, "standalone");
+  assert.deepEqual(spritesConfigSchema.parse({ ...settings, codexReviewer: { ...settings.codexReviewer } }), settings);
+  for (const wrapper of ["/bin/sh", "other"])
+    assert.throws(() => spritesConfigSchema.parse({ ...settings, codexReviewer: { ...settings.codexReviewer, wrapper } }));
   const relay = { ...stored.run, ...run, permissions, relayApplied: true, baseCommit: "1".repeat(40) } as const;
   const modelProfile = { id: "strong", label: "Reviewer", provider: "codex", tier: "strong", model: "gpt-6.3-astra", effort: "xhigh" } as const;
   const host = { ...config, sprites: settings, agents: { ...config.agents, codex: { command: "/usr/bin/sudo",
@@ -112,7 +116,7 @@ test("A Codex relay only starts the read-only viewer for an approved reviewer or
     assert.ok(prepared.spec.argv[1].endsWith("/codex-viewer.js"));
     assert.ok(!spriteLaunchSpecSchema.safeParse({ ...prepared.spec, argv: ["codex", "exec"] }).success);
     assert.ok(!spriteLaunchSpecSchema.safeParse({ ...prepared.spec, gateways: [{ env: "ANTHROPIC_BASE_URL", connector: connectors.claude }] }).success);
-    assert.doesNotMatch(JSON.stringify(prepared), /Call inspect|gpt-6|CODEX_HOME|accountSha256|binarySha256|infinite-agent/);
+    assert.doesNotMatch(JSON.stringify(prepared), /Call inspect|gpt-6|CODEX_HOME|accountSha256|binarySha256|standalone|infinite-agent/);
   }
 });
 

@@ -32,7 +32,7 @@ Without the last setting, Claude Code also opens direct connections to `api.anth
 
 ## Codex
 
-Codex team members run on the host. A project with a Codex reviewer keeps the ordinary handoff even when the owner enables automatic optimization relays. The [Sprite member design](sprite-members.md#scope) describes a future executor for Codex. The current launcher supports Claude Code and Antigravity in Sprites.
+Codex runs on the host. For an eligible clean optimization relay, the host can start a reviewer or intent checker with a dedicated ChatGPT login. A read-only Sprite viewer supplies the assigned snapshot and team context. The viewer receives no login or gateway credentials. The [clean relay settings](sprite-members.md#clean-relay-roles) describe the wrapper and account checks.
 
 ## Antigravity
 
@@ -66,7 +66,7 @@ The helper never writes the agent's real login file and never prints the refresh
 
 - From the administrator login, sign in to agy on the server as the agent account: `sudo -u infinite-agent -H /usr/local/libexec/infinite/agy login`. Sign in again only when an alert asks for it.
 - Run `claude setup-token` with the subscription that Sprite members should use, and store the token in the Claude connector. Repeat it when the token expires, about once a year.
-- Keep the ChatGPT login for Codex on the host as it already is.
+- Keep the regular Codex login on the host. If you enable isolated Codex review, sign in separately as the dedicated reviewer. Never copy the regular login into the reviewer's account.
 
 ## When a refresh fails
 

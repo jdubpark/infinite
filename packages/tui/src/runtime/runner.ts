@@ -5,7 +5,7 @@ import type { CellGrid } from "../render/cell.js";
 import { DoubleBuffer, FrameScheduler, type CursorDirective, type EmitColorDepth } from "../render/diff.js";
 import { XtermPane } from "../render/xterm-pane.js";
 import { ComposerController, type ComposerState, type DraftStoreAdapter } from "../state/composer.js";
-import { activeQueueDecision, answerRevision, DECISION_DRIFT_NOTICE, decisionTargetKey } from "../state/decision-queue.js";
+import { activeQueueDecision, answerRevision, decisionTargetKey } from "../state/decision-queue.js";
 import {
   boardItemIdentity, canPerformMutation, createInitialWorkbenchState, currentDeepView,
   deriveSyncContext, orderedBoardItems, reduceWorkbench, topOverlay,
@@ -303,6 +303,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     clearEscapeTimer();
     const events = decoder.feed(chunk);
     for (const event of events) {
+      if (reviewUnpainted) break;
       processInputEvent(event);
       if (exited) break;
     }
@@ -572,7 +573,6 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   };
 
   const handleComposerSubmit = () => {
-    if (reviewUnpainted) { setStatus(DECISION_DRIFT_NOTICE); return; }
     const composerState = composer.getState();
     if (composerState.lock === "uncertain") {
       const held = Object.values(state.mutations.entries).find(e => e.state === "uncertain" && e.requestId === composerState.uncertainRequestId);

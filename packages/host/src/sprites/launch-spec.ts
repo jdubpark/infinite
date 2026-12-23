@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { viewerArgs, viewerScript } from "./codex-viewer.js";
+import { viewerArgs, viewerScript } from "./codex-viewer-protocol.js";
 import { connectorId } from "./config.js";
 import { PING_MS, startedSchema } from "./link-protocol.js";
 

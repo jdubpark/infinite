@@ -11,7 +11,7 @@ import type { TeamRun } from "../team-types.js";
 import { isEvalSession, type Bootstrap, type Session, type WorkerState } from "../types.js";
 import { unseal, writeSealed } from "../vault.js";
 import { codexMember } from "./codex-profile.js";
-import { viewerScript } from "./codex-viewer.js";
+import { viewerScript } from "./codex-viewer-protocol.js";
 import { runnerDirectory } from "./launch-guest.js";
 import { isGeneratedSpriteName, SpriteLedger } from "./ledger.js";
 import { spriteProfile } from "./member-spec.js";

@@ -19,7 +19,7 @@ import { DEFAULT_TERMINAL_SIZE } from "../terminal-size.js";
 import type { AgentProfile, Bootstrap, Config, Provider } from "../types.js";
 import { addProjectIdToLaunchEnv } from "../worker-env.js";
 import { codexMember, codexViewerArgs, requireReviewModel } from "./codex-profile.js";
-import { viewerScript } from "./codex-viewer.js";
+import { viewerScript } from "./codex-viewer-protocol.js";
 import type { SpritesConfig } from "./config.js";
 import { assertGuestPaths, checkCredentials, pathDelimiter } from "./guest-input.js";
 import { SPRITE_TMP, SPRITE_WORK, spriteLaunchSpecSchema, type SpriteLaunchSpec, type SpriteUser } from "./launch-spec.js";

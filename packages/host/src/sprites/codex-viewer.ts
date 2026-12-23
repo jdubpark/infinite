@@ -5,23 +5,9 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { reviewRead, viewerArgs } from "./codex-viewer-protocol.js";
 import { checkCredentials } from "./guest-credentials.js";
 import { JsonLines } from "./link-protocol.js";
-
-export const viewerScript = "/opt/infinite/packages/host/dist/sprites/codex-viewer.js";
-
-export const viewerArgs = z.tuple([
-  z.string().regex(/^[a-f0-9]{40}$/), z.string().regex(/^[a-f0-9]{40}$/), z.string().regex(/^[a-f0-9]{64}$/),
-]);
-
-const path = z.string().min(1).max(1024).refine(name => !/[\x00-\x1f]/.test(name) &&
-  name.split("/").every(part => part && ![".", "..", ".git"].includes(part)));
-export const reviewRead = z.strictObject({
-  op: z.enum(["context", "diff", "list", "read", "search"]),
-  path: path.optional(),
-  query: z.string().min(1).max(256).regex(/^[^\x00-\x1f]+$/).optional(),
-  offset: z.int().nonnegative().optional(),
-}).refine(value => (value.op !== "read" || !!value.path) && (value.op === "search") === !!value.query);
 
 const run = promisify(execFile);
 

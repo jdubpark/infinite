@@ -161,6 +161,44 @@ test("the yes or no prompt can echo the reviewed key but cannot change before En
   assert.equal(spriteKeyEcho(before, "Prompt B [Y/n] n", "n"), false);
 });
 
+test("a queued frame asks the rule passed with its write before each send and each replay", async () => {
+  const { append, history, recover } = journal();
+  const begin = (requestId: string) => {
+    const intent = append("input-intent", { requestId, op: "answer", spriteDigest: requestId });
+    const receipt: StoredReceipt = { requestId, seq: intent.seq, state: "uncertain", digest: requestId };
+    return { receipt, delivery: new SpriteInputs().begin(receipt, append, undefined, 11) };
+  };
+  let shown = true, asked = 0;
+  const rule = () => { asked++; return shown; };
+
+  const queued = begin("queued");
+  const enter = queued.delivery.frame(true, rule);
+  enter.numbered(4);
+  await queued.delivery.finish("still-open", false);
+  assert.equal(enter.current?.(), true);
+  shown = false;
+  assert.equal(enter.current?.(), false, "the frame stayed current after its dialog left the screen");
+  shown = true;
+  assert.equal(enter.current?.(), false);
+  assert.equal(enter.replay?.(11), false);
+  enter.applied();
+  assert.equal(queued.receipt.state, "uncertain");
+  assert.equal(asked, 2);
+
+  const lost = begin("lost");
+  const key = lost.delivery.frame(true, rule);
+  key.numbered(4);
+  assert.equal(key.replay?.(11), true);
+  shown = false;
+  assert.equal(key.replay?.(11), false, "the frame was replayed after its dialog left the screen");
+  assert.deepEqual(history.filter(event => event.data.spriteRetired).map(event => event.data.requestId), ["queued", "lost"]);
+  for (const id of ["queued", "lost"]) assert.equal(recover(4).receipts.get(id)?.state, "uncertain");
+
+  const plain = begin("plain").delivery.frame(true);
+  assert.equal(plain.current?.(), true);
+  assert.equal(plain.replay?.(11), true);
+});
+
 test("losing the link releases a waiting receipt without waiting for the acknowledgment deadline", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { start } = journal();

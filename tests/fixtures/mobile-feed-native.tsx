@@ -1,8 +1,11 @@
-import { Fragment, useSyncExternalStore, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useSyncExternalStore, type ReactNode } from "react";
 export * from "./mobile-queue-answer-native";
 export { View as KeyboardAvoidingView } from "./mobile-permissions-native";
 
 export const useSafeAreaInsets = () => ({ top: 0, bottom: 0, left: 0, right: 0 });
+export const useWindowDimensions = () => ({
+  width: window.innerWidth, height: window.innerHeight, scale: window.devicePixelRatio, fontScale: 1,
+});
 export const Alert = { alert() {} };
 export const maxSpeechInputLength = 4000;
 export const getAvailableVoicesAsync = async () => [];
@@ -42,7 +45,13 @@ export function View({ children, style }: { children?: ReactNode; style?: Paint 
   return <div style={paint(style)}>{children}</div>;
 }
 
-export function Modal({ visible, children }: { visible: boolean; children: ReactNode }) {
+export function Modal({ visible, children, onDismiss }: { visible: boolean; children: ReactNode; onDismiss?: () => void }) {
+  const wasVisible = useRef(visible);
+  useEffect(() => {
+    const closed = wasVisible.current && !visible;
+    wasVisible.current = visible;
+    if (closed) onDismiss?.();
+  }, [visible, onDismiss]);
   return visible ? <section role="dialog">{children}</section> : null;
 }
 export function Text({ children, accessibilityRole, style }: { children: ReactNode; accessibilityRole?: string; style?: Paint | Paint[] }) {

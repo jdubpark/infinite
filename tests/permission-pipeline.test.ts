@@ -741,6 +741,19 @@ test("relay authority requires uninterrupted coverage and a clean journal across
   assert.equal(authority(), undefined);
 }));
 
+test("a revoke cannot hide a pending or completed review of a prior run", () => withFixture(async f => {
+  f.delegate();
+  const decision = f.pipeline.decide(request());
+  f.revoke();
+  assert.equal(f.pipeline.relayHistoryClean(["task-1"]), false);
+  const reviewed = decided(await decision, "allow");
+  assert.equal(f.pipeline.applicable(reviewed.decisionId), false);
+  f.restart();
+  assert.deepEqual(f.pipeline.serves("alpha-app"), { served: false, reason: "not-covered" });
+  assert.equal(f.pipeline.relayHistoryClean(["clean"]), true);
+  assert.equal(f.pipeline.relayHistoryClean(["clean", "task-1"]), false);
+}));
+
 test("a decision is applicable only under its own authority on a ready host, also after a restart", () => withFixture(async f => {
   f.delegate();
   const first = decided(await f.pipeline.decide(request()), "allow");

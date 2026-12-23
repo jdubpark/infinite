@@ -352,6 +352,7 @@ async function delegatedRelay(t: test.TestContext, policy: "coordinator" | "work
     run.permissions = structuredClone(configured.permissions);
   }
   run.relayApplied = true;
+  assert.equal(agent.relayAuthorityRequired(project.id, ["clean"]), policy === "coordinator");
   assert.equal(service.promptOwner(session.id, prompt), "user", "the coordinator cannot claim a relay without a permission agent");
   const f = permissionAgentFixture(project);
   t.after(() => f.close());
@@ -430,7 +431,8 @@ test("an applied relay honors owner interrupts and withholds a headless resume a
   assert.deepEqual(await channel.handle(resume), { result: "withheld", reason: "stale" });
   assert.deepEqual(await channel.handle({ ...request, op: "class", call }), { result: "not-served" });
   f.delegation.revoke("workspace-one", { requestId: randomUUID() }, { deviceId: "owner-device" });
-  assert.equal(agent.relayAuthorityRequired(project.id), false);
+  assert.equal(agent.relayAuthorityRequired(project.id, ["clean"]), false);
+  assert.equal(agent.relayAuthorityRequired(project.id, [id]), true, "revocation cannot hide a headless decision");
   assert.equal(agent.relayAuthority(project.id), undefined);
   assert.equal(service.permissionAgentLive(session), false);
 });

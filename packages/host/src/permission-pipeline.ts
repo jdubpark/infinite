@@ -224,15 +224,20 @@ export class HostPermissionPipeline implements PermissionPipeline {
     return result.served ? { served: true } : { served: false, reason: result.reason };
   }
 
+  relayHistoryClean(previous: readonly string[]): boolean {
+    try {
+      if (!previous.length) return true;
+      if (!this.state.ready()) return false;
+      for (const { taskId } of this.inFlight.values()) if (previous.includes(taskId)) return false;
+      return previous.every(taskId => this.journal.decisions({ taskId, limit: 1 }).length === 0);
+    } catch { return false; }
+  }
+
   relayAuthority(projectId: string, previous: readonly string[] = []): string | undefined {
     try {
       if (!this.haltEpochOf || this.haltedOf?.(projectId) !== false) return;
       const current = this.coverage(projectId);
-      if (!current.served) return;
-      if (previous.length) {
-        for (const { taskId } of this.inFlight.values()) if (previous.includes(taskId)) return;
-        for (const taskId of previous) if (this.journal.decisions({ taskId, limit: 1 }).length) return;
-      }
+      if (!current.served || !this.relayHistoryClean(previous)) return;
       return sha256(["relay-authority", current.coverage.workspaceId, current.coverage.authorityHash]);
     } catch { return undefined; }
   }

@@ -89,14 +89,14 @@ export class TeamPermissionAgent {
     const delivery = services.delivery as { addSource?(source: PermissionDeliverySource): () => void } | undefined;
     this.removeAgentSource = delivery?.addSource?.({ claims: (sessionId, promptId) => this.agentClaims(sessionId, promptId) });
   }
-  relayAuthorityRequired(projectId: string): boolean {
+  relayAuthorityRequired(projectId: string, previous: readonly string[] = []): boolean {
     try {
       const project = this.host.config.projects.find(item => item.id === projectId);
-      if (!project || project.team?.permissions !== undefined) return true;
+      if (!project || project.team?.permissions !== undefined || previous.some(id => this.agentBusy(id))) return true;
       const pipeline = this.permissionAgent?.pipeline;
       if (!pipeline) return false;
       const status = pipeline.serves(projectId);
-      return status.served || status.reason !== "not-covered";
+      return status.served || status.reason !== "not-covered" || previous.length > 0 && !pipeline.relayHistoryClean?.(previous);
     } catch { return true; }
   }
   relayAuthority(projectId: string, previous: readonly string[] = []): string | undefined {

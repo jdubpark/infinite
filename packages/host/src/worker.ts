@@ -889,7 +889,9 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
       if (!delivery) closePrompt();
       if (answerText !== undefined) {
         await sleep(150);
+        const drawn = pty instanceof SpritePty ? pty.screenCursor : undefined;
         for (const until = Math.min(Date.now() + 1000, started + 2700); pty instanceof SpritePty && pty.online && !pty.writesNow && Date.now() < until; ) await sleep(20);
+        if (pty instanceof SpritePty && pty.screenCursor !== drawn) throw new Refusal("prompt-changed");
         beforeWrite(false);
         write((terminal.modes.bracketedPasteMode ? `\x1b[200~${answerText}\x1b[201~` : answerText) + "\r", true);
       }

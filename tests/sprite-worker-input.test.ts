@@ -161,45 +161,37 @@ test("the yes or no prompt can echo the reviewed key but cannot change before En
   assert.equal(spriteKeyEcho(before, "Prompt B [Y/n] n", "n"), false);
 });
 
-test("a frame lost before a reconnect asks the rule passed with its write before it is replayed", async () => {
+test("a reconnect retires an answer frame and never replays it, and ordinary input keeps the cursor rule", async () => {
   const { append, history, recover } = journal();
-  const begin = (requestId: string) => {
-    const intent = append("input-intent", { requestId, op: "answer", spriteDigest: requestId });
+  const begin = (requestId: string, op: "answer" | "key") => {
+    const intent = append("input-intent", { requestId, op, spriteDigest: requestId });
     const receipt: StoredReceipt = { requestId, seq: intent.seq, state: "uncertain", digest: requestId };
     return { receipt, delivery: new SpriteInputs().begin(receipt, append, undefined, 11) };
   };
-  let shown = true;
-  const asked: (boolean | undefined)[] = [];
-  const rule = (unseenHook?: boolean) => { asked.push(unseenHook); return shown && !unseenHook; };
 
-  const lost = begin("lost");
-  const arrow = lost.delivery.frame(false, rule), enter = lost.delivery.frame(true, rule);
+  const lost = begin("lost", "answer");
+  const arrow = lost.delivery.frame(false, false), enter = lost.delivery.frame(true, false);
   arrow.numbered(4);
   enter.numbered(5);
   await lost.delivery.finish("still-open", false);
-  assert.equal(arrow.replay?.(11, false), true);
-  assert.equal(enter.replay?.(11, false), true);
-  shown = false;
-  assert.equal(arrow.replay?.(11, false), false, "the frame was replayed after its dialog left the screen");
-  shown = true;
-  assert.equal(enter.replay?.(11, false), false, "a later frame was replayed after its answer was retired");
+  assert.equal(arrow.replay?.(11), false, "an answer frame was replayed on an unchanged screen");
+  assert.equal(enter.replay?.(11), false, "the Enter of a retired answer was replayed");
   enter.applied();
   assert.equal(lost.receipt.state, "uncertain");
-  assert.deepEqual(asked, [false, false, false]);
+  assert.deepEqual(history.filter(event => event.data.spriteRetired).map(event => event.data.requestId), ["lost"]);
+  assert.equal(recover(5).receipts.get("lost")?.state, "uncertain");
 
-  const hooked = begin("hooked").delivery.frame(true, rule);
-  hooked.numbered(4);
-  assert.equal(hooked.replay?.(11, true), false, "the frame was replayed while the runner held a hook the worker had not seen");
-  const moved = begin("moved").delivery.frame(true, rule);
-  moved.numbered(4);
-  assert.equal(moved.replay?.(12, false), false, "the frame was replayed after the output cursor moved");
-  assert.deepEqual(asked, [false, false, false, true]);
-  assert.deepEqual(history.filter(event => event.data.spriteRetired).map(event => event.data.requestId), ["lost", "hooked", "moved"]);
-  for (const id of ["lost", "hooked", "moved"]) assert.equal(recover(5).receipts.get(id)?.state, "uncertain");
-
-  const plain = begin("plain").delivery.frame(true);
-  assert.equal(plain.replay?.(11, true), true);
-  assert.equal("current" in plain, false, "the receipt still offers a check at send time");
+  const key = begin("key", "key");
+  const tab = key.delivery.frame(true);
+  tab.numbered(4);
+  await key.delivery.finish(undefined, false);
+  assert.equal(tab.replay?.(11), true, "ordinary input was not replayed on an unchanged screen");
+  tab.applied();
+  assert.equal(key.receipt.state, "delivered");
+  const moved = begin("moved", "key").delivery.frame(true);
+  moved.numbered(5);
+  assert.equal(moved.replay?.(12), false, "ordinary input was replayed after the output cursor moved");
+  assert.deepEqual(history.filter(event => event.data.spriteRetired).map(event => event.data.requestId), ["lost", "moved"]);
 });
 
 test("losing the link releases a waiting receipt without waiting for the acknowledgment deadline", async t => {

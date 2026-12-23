@@ -249,12 +249,12 @@ import InfiniteCore
         summaryBusy = false
     }
     func dismissSummary() { summary = nil; summaryError = "" }
-    func answer(option: Int? = nil, text: String? = nil) async {
-        guard let prompt, !answering else { return }
+    func answer(promptID: Int, revision: String?, option: Int? = nil, text: String? = nil) async {
+        guard prompt != nil, !answering else { return }
         if !managed { guard await ensureControl() else { return } }
         answering = true
-        var body: [String: JSON] = ["requestId": .string(UUID().uuidString.lowercased()), "promptId": .number(Double(prompt["id"].int))]
-        if case .string(let revision) = prompt["revision"] { body["revision"] = .string(revision) }
+        var body: [String: JSON] = ["requestId": .string(UUID().uuidString.lowercased()), "promptId": .number(Double(promptID))]
+        if let revision { body["revision"] = .string(revision) }
         if let option { body["option"] = .number(Double(option)) }
         if let text, !text.isEmpty { body["text"] = .string(text) }
         do {

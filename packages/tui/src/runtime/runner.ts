@@ -5,7 +5,7 @@ import type { CellGrid } from "../render/cell.js";
 import { DoubleBuffer, FrameScheduler, type CursorDirective, type EmitColorDepth } from "../render/diff.js";
 import { XtermPane } from "../render/xterm-pane.js";
 import { ComposerController, type ComposerState, type DraftStoreAdapter } from "../state/composer.js";
-import { activeQueueDecision, answerRevision, decisionTargetKey } from "../state/decision-queue.js";
+import { activeQueueDecision, answerRevision, DECISION_DRIFT_NOTICE, decisionTargetKey } from "../state/decision-queue.js";
 import {
   boardItemIdentity, canPerformMutation, createInitialWorkbenchState, currentDeepView,
   deriveSyncContext, orderedBoardItems, reduceWorkbench, topOverlay,
@@ -216,6 +216,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   let suspended = false;
   let exited = false;
   let framesRendered = 0;
+  let reviewUnpainted = false;
   let exitReason: WorkbenchRunResult["exitReason"] = "quit";
   let escapeTimer: ReturnType<typeof setTimeout> | undefined;
   const loopAbort = new AbortController();
@@ -277,6 +278,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     if (diff.output.length > 0) {
       try { stdout.write(diff.output); framesRendered += 1; } catch { return; }
     }
+    reviewUnpainted = false;
   };
 
   const scheduler = new FrameScheduler(paintFrame, { frameIntervalMs, now });
@@ -570,6 +572,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   };
 
   const handleComposerSubmit = () => {
+    if (reviewUnpainted) { setStatus(DECISION_DRIFT_NOTICE); return; }
     const composerState = composer.getState();
     if (composerState.lock === "uncertain") {
       const held = Object.values(state.mutations.entries).find(e => e.state === "uncertain" && e.requestId === composerState.uncertainRequestId);
@@ -583,7 +586,12 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     const submitted = composer.submit();
     if (!submitted.ok) { setStatus(`Cannot submit draft (${submitted.reason}).`); return; }
     const planned = planComposerMutation(state, submitted.text, submitted.requestId, now());
-    if (!planned.ok) { composer.confirmRefused(submitted.requestId); if (planned.overlay) dispatch({ type: "update-overlay", overlay: planned.overlay }); setStatus(planned.message); return; }
+    if (!planned.ok) {
+      composer.confirmRefused(submitted.requestId);
+      if (planned.overlay) { reviewUnpainted = true; dispatch({ type: "update-overlay", overlay: planned.overlay }); }
+      setStatus(planned.message);
+      return;
+    }
     composerRequestTargets.set(submitted.requestId, planned.mutation.targetKey);
     const releaseUnstartedSubmit = (targetKey: string, requestId: string) => {
       if (state.mutations.entries[targetKey]?.requestId !== requestId) {

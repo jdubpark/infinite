@@ -11,7 +11,7 @@ import { readEvents, unseal, type Journal } from "../vault.js";
 import { CodexReviewLink } from "./codex-link.js";
 import { requireReviewModel } from "./codex-profile.js";
 import { startCodexReviewer } from "./codex-runtime.js";
-import { viewerArgs, viewerScript } from "./codex-viewer.js";
+import { viewerArgs, viewerScript } from "./codex-viewer-protocol.js";
 import { runnerDirectory } from "./launch-guest.js";
 import { SpritePty } from "./member-pty.js";
 import { SPRITE_MEMBER_PROVIDERS } from "./member-types.js";

@@ -5,7 +5,7 @@ import { replyDeadline } from "../deadline.js";
 import { teamReportSchema, type TeamReport } from "../team-types.js";
 import type { UsageRecord } from "../usage.js";
 import { reviewEffort, reviewModel } from "./codex-profile.js";
-import { reviewRead } from "./codex-viewer.js";
+import { reviewRead } from "./codex-viewer-protocol.js";
 import { JsonLines } from "./link-protocol.js";
 
 const dynamicTools = [

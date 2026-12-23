@@ -7,7 +7,7 @@ import { submitTeamReport } from "../team-report-client.js";
 import type { TeamAssignment } from "../team-types.js";
 import type { Event } from "../types.js";
 import type { openReviewThread } from "./codex-thread.js";
-import { viewerArgs } from "./codex-viewer.js";
+import { viewerArgs } from "./codex-viewer-protocol.js";
 import { checkCredentials } from "./guest-input.js";
 import { JsonLines } from "./link-protocol.js";
 

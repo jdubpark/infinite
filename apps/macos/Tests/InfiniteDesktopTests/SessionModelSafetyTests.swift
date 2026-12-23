@@ -575,12 +575,16 @@ private actor SessionRequestLog {
     }
 
     func testPromptAnswerReportsNotDeliveredWhenTheHostRefusesTheReply() async throws {
+        let requestLog = SessionRequestLog()
         let deps = SessionModelDependencies(
             readDraft: { _ in DraftRecord() },
             saveDraft: { _, _ in },
             acquireMutation: { _, _ in DraftRecord() },
             clearDraftIfMatching: { _, _ in },
-            sendRequest: { _, _, _, _ in throw DesktopError("The prompt changed.") },
+            sendRequest: { _, path, body, controlID in
+                await requestLog.record(path, body, controlID)
+                throw DesktopError("The prompt changed.", code: "prompt-changed", status: 409)
+            },
             openTerminal: { _, _, _ in "stream-1" },
             closeTerminal: { _, _ in },
             sendTerminal: { _, _, _ in }
@@ -589,6 +593,10 @@ private actor SessionRequestLog {
         let model = SessionModel(session: try waitingSession("r-shown"), client: makeClient(), profileID: "profile-a", role: "owner", supportsStream: true, deps: deps)
         let delivered = await model.answer(promptID: 7, revision: "r-shown", text: "Use the release branch")
 
+        let answers = await requestLog.requests.filter { $0.0.hasSuffix("/answer") }
+        XCTAssertEqual(answers.count, 1)
+        XCTAssertEqual(answers.first?.1?["revision"].string, "r-shown")
+        XCTAssertEqual(answers.first?.1?["text"].string, "Use the release branch")
         XCTAssertFalse(delivered)
         XCTAssertFalse(model.answering)
     }

@@ -3,7 +3,7 @@ import type { Event, Receipt } from "../types.js";
 import type { FrameReceipt } from "./link-client.js";
 
 export type StoredReceipt = Receipt & { digest: string; result?: AnswerResult };
-export type FrameRule = () => boolean;
+export type FrameRule = (unseenHook?: boolean) => boolean;
 type Append = (type: Event["type"], data: Event["data"]) => Event;
 type Delivery = {
   receipt: StoredReceipt;
@@ -102,8 +102,8 @@ export class SpriteInputs {
       record(append, pending, "delivered");
       notify?.();
     }
-    function keep(sameScreen: boolean, rule?: FrameRule) {
-      if (!retired && sameScreen && (!rule || rule())) return true;
+    function keep(sameScreen: boolean, rule?: FrameRule, unseenHook?: boolean) {
+      if (!retired && sameScreen && (!rule || rule(unseenHook))) return true;
       if (!retired) {
         retired = true;
         record(append, pending, "uncertain", true);
@@ -121,7 +121,7 @@ export class SpriteInputs {
             record(append, pending, "uncertain");
           },
           current: () => keep(true, rule),
-          replay: lastOut => keep(screenCursor !== undefined && screenCursor === lastOut, rule),
+          replay: (lastOut, unseenHook) => keep(screenCursor !== undefined && screenCursor === lastOut, rule, unseenHook),
           applied() {
             if (final) { applied = true; confirm(); }
           },

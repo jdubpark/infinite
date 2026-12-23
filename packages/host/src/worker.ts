@@ -829,7 +829,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     if (teamRequest && Date.parse(teamRequest.expiresAt) <= Date.now()) throw new Refusal("prompt-changed");
     if (teamRequest) checkControl(teamRequest);
     else if (controlChangeGeneration !== acceptedControlGeneration) throw new Refusal("control-lost");
-    still = () => (!reviewedScreen || sameRevision(attention.prompt, prompt)) &&
+    still = unseenHook => (!reviewedScreen || (!unseenHook && sameRevision(attention.prompt, prompt))) &&
       (!(pty instanceof SpritePty) || (pty.inputGeneration !== undefined &&
         (reviewedScreen ? Boolean(unchanged() || (beforeEcho && spriteKeyEcho(beforeEcho, screen(), keys[0]))) : !screenPrompt())));
     if (state.status !== "running" || child !== pty || !still()) throw new Refusal("prompt-changed");

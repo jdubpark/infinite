@@ -16,7 +16,7 @@ export interface FrameReceipt {
   numbered(n: number): void;
   applied(): void;
   current?(): boolean;
-  replay?(lastOut?: number): boolean;
+  replay?(lastOut?: number, unseenHook?: boolean): boolean;
 }
 
 interface Queued {
@@ -171,13 +171,14 @@ export class SpriteLinkClient {
     if (this.rejected?.frame === "hello") this.rejected = undefined;
     this.sent = lastApplied;
     const waiting = new Set(pending.map(frame => frame.id));
+    const unseen = pending.some(({ id }) => !this.jobs.has(id) && !this.replies.has(id));
     for (const id of this.jobs.keys()) if (!waiting.has(id)) this.cancel(id);
     for (const id of this.replies.keys()) if (!waiting.has(id)) this.replies.delete(id);
     const unsent = new Map<number, Queued>();
     for (const entry of this.queue.values()) {
       const { frame, receipt } = entry;
       if ((frame.k === "hr" && !waiting.has(frame.id)) ||
-          (frame.k === "i" && receipt?.replay && !receipt.replay(lastOut))) {
+          (frame.k === "i" && receipt?.replay && !receipt.replay(lastOut, unseen))) {
         if (this.rejected?.frame === frame.n) this.rejected = undefined;
         continue;
       }

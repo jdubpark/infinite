@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { lstatSync, readFileSync, realpathSync, readdirSync, statSync } from "node:fs";
-import { availableParallelism, constants } from "node:os";
+import { availableParallelism, constants, totalmem } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -101,7 +101,8 @@ const parallelFiles = selectedFiles
   .filter(name => !privateFiles.has(name) && !serialFiles.has(name))
   .sort(compareParallelFiles);
 const serial = selectedFiles.filter((name) => serialFiles.has(name));
-const defaultConcurrency = Math.min(8, Math.max(4, availableParallelism()));
+const workersPerCore = totalmem() >= 11 * 1024 ** 3 ? 2 : 1;
+const defaultConcurrency = Math.min(8 * workersPerCore, Math.max(4, availableParallelism() * workersPerCore));
 const requestedConcurrency = process.argv.find((arg) => arg.startsWith("--concurrency="))?.split("=", 2)[1]
   ?? process.env.INFINITE_TEST_CONCURRENCY;
 const concurrency = requestedConcurrency === undefined ? defaultConcurrency : Number(requestedConcurrency);

@@ -89,6 +89,39 @@ test("the owner can inspect calibration evidence without creating or approving a
   assert.deepEqual([calibrationOwner, first, second], snapshot);
 });
 
+test("a frozen profile cannot combine unrelated calibration cycles or replay a changed goal", { timeout: 120_000 }, async t => {
+  const { calibrationOwner, input, second } = await relayFixture(t);
+  assert.equal(relayEvidence(input).reason, "eligible");
+  const changed = structuredClone(second);
+  changed.run.goal!.id = randomUUID();
+  const lookup = (id: string) => id === changed.run.id ? changed : input.lookup(id);
+  assert.equal(relayEvidence({ ...input, lookup }).reason, "uncalibrated");
+  assert.equal(relayEvidence({ ...input, calibrationOwner: () => undefined }).reason, "uncalibrated");
+  calibrationOwner.goal.revision++;
+  assert.equal(relayEvidence(input).reason, "uncalibrated");
+});
+
+test("only two independent reviewed checks on the exact settled merge can calibrate delivery", { timeout: 120_000 }, async t => {
+  const { calibrationOwner, input, profile, anchor, first, second } = await relayFixture(t, { delivery: true });
+  assert.ok(anchor?.run.deliveryReceipt);
+  const baseline = anchor.run.deliveryReceipt.mergeCommit;
+  assert.notEqual(anchor.run.headCommit, baseline);
+  const source = { ...input, goal: calibrationOwner.goal, objective: calibrationOwner.objectiveRecord };
+  const pair = [first, second];
+  for (const row of pair) {
+    assert.equal(row.run.headCommit, baseline);
+    assert.deepEqual(row.deliveryReviewLineage?.families, []);
+    assert.equal(row.run.reason, "reviewer-family-required");
+    assert.equal(row.run.deliveryReceipt, undefined);
+  }
+  const result = calibrationPreview(source, profile.evaluator);
+  assert.equal(result.reason, "observed");
+  assert.equal(result.baseline, baseline);
+  assert.deepEqual(result.teamIds, profile.calibration.teamIds);
+  assert.deepEqual(result.measurements?.map(item => item.checkId), pair.map(item => item.run.checkReceipts![0]!.id));
+  assert.ok(relayEvidence(input).calibrationId);
+});
+
 test("the relay accepts only the final reviewed pair under the owner's frozen calibration", { timeout: 120_000 }, async t => {
   const { owner, input, first, older, current, profile, isolation } = await relayFixture(t);
   const result = relayEvidence(input);

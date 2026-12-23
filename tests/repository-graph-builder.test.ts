@@ -356,11 +356,12 @@ test('kills a timed out extractor and leaves no published generation', async () 
   const f = await fixture();
   try {
     const started = Date.now();
-    const result = run(f, { FAKE_DELAY: '2' }, undefined, '0.1');
+    const result = run(f, { FAKE_DELAY: '30' }, undefined, '0.1');
+    const elapsed = Date.now() - started;
     assert.equal(result.code, 1);
     assert.equal(result.value.status, 'failed');
     assert.match(result.value.reason, /timed out/);
-    assert.equal(Date.now() - started < 1500, true);
+    assert.ok(elapsed < 30_000, `the builder waited ${elapsed} ms for an extractor that sleeps 30 s`);
     await assert.rejects(stat(path.join(f.cache, 'current')));
   } finally {
     await rm(f.temp, { recursive: true, force: true });

@@ -53,6 +53,13 @@ const slowFileOrder = [
 ];
 const slowFileRank = new Map(slowFileOrder.map((name, index) => [name, index]));
 const PURE_BATCH_SIZE = 16;
+const FILE_LIMIT_MS = 15 * 60_000;
+const PROCESS_LIMIT_MS = FILE_LIMIT_MS + 60_000;
+const fileLimitFlag = `--test-timeout=${FILE_LIMIT_MS}`;
+const suiteLimitSeconds = (files) => Math.ceil((files * FILE_LIMIT_MS + 60_000) / 1000);
+const processFailure = (label, nodeArgs, child, code, signal) => new Error(child.killed
+  ? `${nodeArgs.filter(arg => arg.startsWith("tests/")).join(" ")}: stopped at the ${PROCESS_LIMIT_MS / 60_000} minute process limit`
+  : `${label} (${signal ?? code})`);
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 const isolationNoneFlag = nodeMajor > 23 || (nodeMajor === 23 && nodeMinor >= 6)
   ? "--test-isolation=none"
@@ -231,7 +238,7 @@ async function runInPrivateLinuxContainer(file, buffered = false, failed = undef
 [ "$(node --version)" = "$EXPECTED_NODE" ] || exit 82
 printf 'PROCESS VIEW image=%s distribution=%s/%s node=%s git=%s uid=%s\\n' "$PROCESS_IMAGE" "$ID" "$VERSION_ID" "$(node --version)" "$(git --version)" "$(id -u)"
 mkdir -p /tmp/home
-exec node --import tsx --test --test-concurrency=1 tests/${file}`;
+exec timeout -k 10 ${suiteLimitSeconds(1)} node --import tsx --test --test-concurrency=1 ${fileLimitFlag} tests/${file}`;
   const args = [
     "run", "--rm", "--init", "--platform", "linux/amd64",
     "--label", `io.infinite.check=${runId}`,
@@ -309,7 +316,7 @@ async function runTeamCheckStop(files, buffered = false, failed = undefined) {
   const args = [
     "-n", "--", "/usr/bin/unshare", "--pid", "--fork", "--mount-proc", "--propagation", "private", "--kill-child=KILL", "--",
     "/usr/bin/setpriv", `--reuid=${uid}`, `--regid=${gid}`, "--init-groups", "--",
-    "/usr/bin/env", "-i", ...userEnv, "/usr/bin/docker-init", "--", "/bin/sh", helper, nodePath, ...files.map(file => `tests/${file}`),
+    "/usr/bin/env", "-i", ...userEnv, "/usr/bin/docker-init", "--", "/bin/sh", helper, nodePath, String(suiteLimitSeconds(files.length)), fileLimitFlag, ...files.map(file => `tests/${file}`),
   ];
   await new Promise((resolve, reject) => {
     const child = spawn("/usr/bin/sudo", args, { cwd: checkout, stdio: buffered ? ["ignore", "pipe", "pipe"] : "inherit" });
@@ -345,6 +352,7 @@ async function runNodeTestArgs(label, nodeArgs, buffered, failed) {
     const report = !process.stdout.isTTY;
     const child = spawn(process.execPath, nodeArgs, {
       stdio: ["inherit", report ? "pipe" : "inherit", "inherit"],
+      timeout: PROCESS_LIMIT_MS,
     });
     const exited = new Promise((resolve, reject) => {
       child.once("error", reject);
@@ -375,12 +383,13 @@ async function runNodeTestArgs(label, nodeArgs, buffered, failed) {
       await linesClosed;
       clearTimeout(drainTimer);
     }
-    if (code !== 0) throw new Error(`${label} (${signal ?? code})`);
+    if (code !== 0 || child.killed) throw processFailure(label, nodeArgs, child, code, signal);
     return;
   }
 
   const child = spawn(process.execPath, nodeArgs, {
     stdio: ["ignore", "pipe", "pipe"],
+    timeout: PROCESS_LIMIT_MS,
   });
   const out = [];
   const err = [];
@@ -410,7 +419,7 @@ async function runNodeTestArgs(label, nodeArgs, buffered, failed) {
     collectTapFailures(text, failed);
   }
   if (err.length) await writeStream(process.stderr, Buffer.concat(err));
-  if (code !== 0) throw new Error(`${label} (${signal ?? code})`);
+  if (code !== 0 || child.killed) throw processFailure(label, nodeArgs, child, code, signal);
 }
 
 async function runWorkItems(items, fileConcurrency) {
@@ -449,14 +458,14 @@ async function runWorkItems(items, fileConcurrency) {
         } else if (item.kind === "batch") {
           await runNodeTestArgs(
             `batch[${item.files[0]}..${item.files[item.files.length - 1]}]`,
-            [tsx, "--test", isolationNoneFlag, "--test-concurrency=1", ...item.files.map(file => `tests/${file}`)],
+            [tsx, "--test", isolationNoneFlag, "--test-concurrency=1", fileLimitFlag, ...item.files.map(file => `tests/${file}`)],
             buffered,
             failed,
           );
         } else {
           await runNodeTestArgs(
             item.file,
-            [tsx, "--test", "--test-concurrency=1", `tests/${item.file}`],
+            [tsx, "--test", "--test-concurrency=1", fileLimitFlag, `tests/${item.file}`],
             buffered,
             failed,
           );

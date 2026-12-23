@@ -733,7 +733,11 @@ test("an inline text answer is held for review when the request changed after th
     answerPath: `/api${answerPath}`,
     prompt: {
       id: 7, kind: "question", title, acceptsText: true, source: "hook", hash: `hash-${revision.slice(0, 4)}`, revision,
-      options: [{ index: 0, label: "Tell the agent what to do instead", role: "reject-with-feedback" }],
+      options: [
+        { index: 0, label: "Yes", role: "accept" },
+        { index: 1, label: "No", role: "reject" },
+        { index: 2, label: "Tell the agent what to do instead", role: "reject-with-feedback" },
+      ],
     },
   });
   let queued = sessionDecision(shown, "Ship from main?");
@@ -759,17 +763,20 @@ test("an inline text answer is held for review when the request changed after th
     await waitForCondition(() => latestState?.overlays.at(-1)?.kind === "decision-inline");
     stdin.send("c");
     await waitForCondition(() => latestState?.focus === "composer");
+    const opened = (latestState as WorkbenchState | null)?.overlays.at(-1);
+    assert.equal(opened?.kind === "decision-inline" ? opened.revision : undefined, shown, "the overlay records the revision it opened on");
     stdin.send("Use the release branch");
     queued = sessionDecision(changed, changedQuestion);
     await waitForCondition(() => {
       const listed = latestState?.decisions.decisions[0];
       return listed?.kind === "session" && listed.prompt.revision === changed;
     }, 6000);
-    stdin.send("\r\r");
+    stdin.send("\r\r\x1b[27u2\r");
     await waitForCondition(() => latestState?.statusMessage === DECISION_DRIFT_NOTICE || answers().length > 0);
-    assert.deepEqual(answers().map(body => body.revision), []);
+    assert.deepEqual(answers(), [], "a second Enter, and Escape with an option key and Enter, typed ahead of the redraw send nothing");
     await waitForCondition(() => latestState?.overlays.at(-1)?.kind === "decision-inline" && latestState.focus === "composer");
-    await waitForCondition(() => stdout.vt.text().includes(changedQuestion));
+    await waitForCondition(() => stdout.vt.text().includes(changedQuestion) && stdout.vt.text().includes(DECISION_DRIFT_NOTICE.slice(0, 28)));
+    assert.deepEqual(answers(), []);
     stdin.send("\r");
     await waitForCondition(() => answers().length > 0);
     assert.deepEqual(answers().map(body => [body.promptId, body.revision, body.text]), [[7, changed, "Use the release branch"]]);

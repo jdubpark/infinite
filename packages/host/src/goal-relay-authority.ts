@@ -8,7 +8,8 @@ import type { TeamMember } from "./team-types.js";
 import type { Stored } from "./teams.js";
 import type { AgentProfile, Config } from "./types.js";
 
-export type RelayPermissions = Pick<TeamPermissionAgent, "relayAuthority" | "relayAuthorityRequired">;
+export type RelayPermissions = Pick<TeamPermissionAgent, "relayAuthority" | "relayAuthorityRequired"> &
+  Partial<Pick<TeamPermissionAgent, "relayPublicationClear">>;
 export type RelayPermissionHost = { readonly relayPermissions: RelayPermissions };
 type Prior = Pick<Stored, "run" | "relayAuthorityDigest" | "unfencedAnswers">;
 
@@ -33,6 +34,17 @@ export function permissionHistory(config: Config, projectId: string, permissions
     run.projectId === projectId && isDeepStrictEqual(run.permissions, policy) && relayAuthorityDigest === binding.digest &&
     !unfencedAnswers?.length && !run.permissionsRevokedAt && !run.permissionRecovery && !run.permissionDecisions?.length &&
     !run.permissionAgentDecisions?.length && !run.members.some(member => member.role === "permission-coordinator" || member.permissionBlocked));
+}
+
+export function publicationPermissions(config: Config, permissions: RelayPermissions, stored: Prior) {
+  const { run, relayAuthorityDigest } = stored;
+  if (!relayAuthorityDigest) return permissionHistory(config, run.projectId, permissions, [stored]);
+  if (stored.unfencedAnswers?.length || run.permissionRecovery || run.permissionsRevokedAt || run.permissionDecisions?.length ||
+      run.members.some(member => member.role === "permission-coordinator" || member.permissionBlocked) ||
+      run.permissionAgentDecisions?.some(result => result.result !== "allowed" || result.delivery !== "receipt" ||
+        !run.members.some(member => member.memberId === result.memberId && member.sessionId === result.sessionId &&
+          member.role === result.role && member.taskId === result.taskId && member.revision === run.revision))) return false;
+  return permissions.relayPublicationClear?.(run.projectId, run.id) === true;
 }
 
 export function relayPermissionProfile(provider: SpritePlan["provider"], profile: AgentProfile) {

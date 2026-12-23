@@ -625,6 +625,17 @@ test("a call retired at the resume is recorded as answered by the owner, and a n
   assert.deepEqual(late.closed.map(([id]) => id), [late.prompts[0]]);
 });
 
+test("only a current isolated relay acknowledges the one-shot verdict to the host", async () => {
+  const allowed = { result: "allow", decisionId: randomUUID(), deliveryKey: "b".repeat(64) } as const;
+  const ordinary = workerRig([allowed]);
+  assert.equal((await raise(ordinary, "git status")).decision, "allow");
+  assert.equal(ordinary.requests.length, 1);
+  const current = workerRig([{ ...allowed, acknowledge: true }]);
+  assert.equal((await raise(current, "git status")).decision, "allow");
+  const sent = current.requests.at(-1) as Record<string, unknown>;
+  assert.deepEqual([sent.op, sent.decisionId, sent.deliveryKey, sent.kind], ["delivery", allowed.decisionId, allowed.deliveryKey, "receipt"]);
+});
+
 test("a verdict that arrives after its provider exited is recorded as never returned, and the call is denied", async () => {
   const text = "Headless: the provider run that made the call ended while the call was decided; the verdict never reached the call, which was denied as unavailable.";
   for (const verdict of [{ result: "allow" }, { result: "deny", code: "needs-owner", notice: "MODEL TEXT" }]) {

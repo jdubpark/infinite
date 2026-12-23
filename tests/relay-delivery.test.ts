@@ -250,6 +250,36 @@ test("independent review and current host authority fence every remote operation
   assert.equal(run.status, "delivering");
 });
 
+test("only confirmed permissions on the active assignment let the host publish reviewed work", async t => {
+  const { input, stored, run, session, member, broker, proxy } = await fixture(t);
+  assert.equal(broker.requiresReceipt(session), true);
+  assert.equal(broker.requiresReceipt({ ...session, id: randomUUID() }), false);
+  const pin = "e".repeat(64);
+  let clear = false;
+  Object.assign(input.relayPermissions, {
+    relayAuthorityRequired: () => true,
+    relayAuthority: (_project: string, prior: string[] = []) => prior.length ? undefined : pin,
+    relayPublicationClear: (project: string, id: string) => project === run.projectId && id === run.id && clear,
+  });
+  stored.relayAuthorityDigest = pin;
+  stored.relayIsolationDigest = relayPlacement(input).isolationDigest;
+  const decision = { memberId: member.memberId, role: member.role, sessionId: member.sessionId, promptId: 1, at,
+    requestId: randomUUID(), decisionId: randomUUID(), result: "allowed", delivery: "receipt" } as const;
+  run.permissionAgentDecisions = [decision];
+  await assert.rejects(broker.request(session, "inspect"));
+  clear = true;
+  run.permissionAgentDecisions = [{ ...decision, sessionId: randomUUID() }];
+  await assert.rejects(broker.request(session, "inspect"));
+  run.permissionAgentDecisions = [{ ...decision, result: "undeliverable", delivery: "uncertain" }];
+  await assert.rejects(broker.request(session, "inspect"));
+  assert.equal(proxy.remote.reads, 0);
+  run.permissionAgentDecisions = [decision];
+  assert.equal((await broker.request(session, "inspect")).state, "absent");
+  proxy.remote.onRead = () => { clear = false; };
+  await assert.rejects(broker.request(session, "create"));
+  assert.equal(proxy.writes.length, 0);
+});
+
 test("clean delivery publishes only a reviewed head and a branch creation cannot fast-forward an occupied branch", async t => {
   const { stored, run, approved, broker, mirror, switches, publisher } = await reviewed(t);
   approved.status = "running";

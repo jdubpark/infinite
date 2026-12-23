@@ -458,6 +458,12 @@ export class PermissionJournal {
     })));
   }
 
+  taskVerdicts(taskId: string) {
+    requiredString(taskId, "taskId");
+    return this.store.read(db => db.all<{ id: string; verdict: PermissionVerdict; projectId: string }>(
+      `SELECT id, verdict, project_id AS projectId FROM ${DECISIONS} WHERE task_id=?`, taskId));
+  }
+
   decisions(query: PermissionDecisionQuery = {}): PermissionDecision[] {
     assertPlainObject(query, "A decision query must be an object.");
     assertOnlyKeys(query, [
@@ -469,11 +475,8 @@ export class PermissionJournal {
     if (query.verdict !== undefined && !["allow", "reject", "owner"].includes(query.verdict)) {
       throw new TypeError("A decision verdict filter is invalid.");
     }
-    if (query.rejectedOnly !== undefined && typeof query.rejectedOnly !== "boolean") {
-      throw new TypeError("rejectedOnly must be a boolean.");
-    }
-    if (query.raisedOnly !== undefined && typeof query.raisedOnly !== "boolean") {
-      throw new TypeError("raisedOnly must be a boolean.");
+    for (const key of ["rejectedOnly", "raisedOnly"] as const) {
+      if (query[key] !== undefined && typeof query[key] !== "boolean") throw new TypeError(`${key} must be a boolean.`);
     }
     const since = query.since === undefined ? undefined : requiredTimestamp(query.since, "since");
     const limit = query.limit ?? 100;
@@ -483,12 +486,9 @@ export class PermissionJournal {
     return this.store.read(db => {
       const clauses: string[] = [];
       const params: (string | number)[] = [];
-      for (const [field, column] of [
-        ["workspaceId", "workspace_id"],
-        ["projectId", "project_id"],
-        ["taskId", "task_id"],
-        ["sessionId", "session_id"],
-      ] as const) {
+      const scope = [["workspaceId", "workspace_id"], ["projectId", "project_id"],
+        ["taskId", "task_id"], ["sessionId", "session_id"]] as const;
+      for (const [field, column] of scope) {
         const value = query[field];
         if (value === undefined) continue;
         clauses.push(`${column}=?`);

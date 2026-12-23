@@ -245,7 +245,10 @@ export class HeadlessChannelWorker {
     catch { return this.deny("unavailable"); }
     if (this.stale(run)) return this.late(reply);
     if (reply.result === "not-served") return { decision: "none" };
-    if (reply.result === "allow") return { decision: "allow" };
+    if (reply.result === "allow") {
+      if (reply.acknowledge) this.delivery(reply, "receipt", "The worker received the allow for the current hook.");
+      return { decision: "allow" };
+    }
     if (reply.result !== "deny") return this.deny("unavailable");
     if (reply.interruptClass) this.tell(reply.interruptClass === "undeliverable" ? undefined : reply.interruptClass, reply.decisionId);
     return this.deny(reply.code);

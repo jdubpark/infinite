@@ -20,8 +20,11 @@ import { git, independentDeliveryLineup as lineup } from "./team-fixture.js";
 
 test("Live search reserves the fourth routed start and integrates a challenger after the champion fails", t => replay(t, "host"));
 test("Live search checks mixed host and Sprite candidates in fresh Sprites and integrates the passing challenger", t => replay(t, "sprite"));
+test("a ten percent share reserves the tenth applied start and verifies the winner in a Sprite", t => replay(t, "sprite", 10));
+test("a short goal keeps ordinary routing even when the live share permits a search", t => replay(t, "host", 10, 60));
 
-async function replay(t: TestContext, backend: "host" | "sprite") {
+async function replay(t: TestContext, backend: "host" | "sprite", period: 4 | 10 = 4, minutes = 180) {
+  const share = 1 / period, ordinary = period - 1;
   const f = schedulerFixture();
   const { config } = f, project = config.projects[0]!, source = project.path;
   const executions = join(dirname(source), "executions");
@@ -41,7 +44,7 @@ async function replay(t: TestContext, backend: "host" | "sprite") {
   config.teams!.stallMinutes = 60;
   config.teams!.workspaceDir = join(dirname(config.stateDir), "runs");
   project.team = { checks: [check], routing: { mode: "auto", maxExploreShare: 0 }, objective: { intentCheck: "off" },
-    search: { mode: "live", start: "after-fail", attempts: 2, share: 0.25 } };
+    search: { mode: "live", start: "after-fail", attempts: 2, share } };
 
   const remote = backend === "sprite" ? await searchSprites(t, f) : undefined;
   const store = openStore(f, f.key), events = new EventOutbox(store);
@@ -57,6 +60,8 @@ async function replay(t: TestContext, backend: "host" | "sprite") {
   teams.useRouter(new RoutingRecorder({ store, clock: () => 0 }));
   teams.useEvidence(store);
   bindSearchGoal(f.run, teams.searchRuntime, check, { path: "gate.cjs", mode: "100644", blob: git(source, "rev-parse", "HEAD:gate.cjs") });
+  const deadline = new Date(Date.now() + minutes * 60_000).toISOString();
+  f.run.goal!.deadlineAt = deadline;
   teams.useGoalRecords(teams.searchRuntime.goals!);
   const { id } = await teams.createForGoal({ requestId: randomUUID(), projectId: project.id, provider: lineup.coordinator.provider,
     title: "Prepare the inputs", objective: f.run.objective, parallelism: 2 }, f.run.goal!, lineup, false, "autonomous");
@@ -99,26 +104,38 @@ async function replay(t: TestContext, backend: "host" | "sprite") {
     brief: { title: run.title, problem: "The value is still at its default.", dataShape: "One value per file.",
       evidence: [{ source: "value", observation: "The file contains base." }], acceptance: ["The value is ready."],
       expectedOutcome: "The value check passes.", uiChanges: false },
-    tasks: ["first", "second", "third", "value"].map((id, index, ids) => ({
+    tasks: [...Array.from({ length: ordinary }, (_, i) => `input-${i + 1}`), "value"].map((id, index, ids) => ({
       id, title: `Set ${id}`, instructions: `Write ready to ${id}.`, paths: [id], dependsOn: index ? [ids[index - 1]!] : [],
       criterionRefs: { objectiveVersion, criteria: [id === "value" ? "c1" : "c0"] },
     })),
   });
-  await advance(() => run.tasks.length === 4);
-  for (const task of run.tasks.slice(0, 3)) {
+  await advance(() => run.tasks.length === period);
+  for (const [i, task] of run.tasks.slice(0, ordinary).entries()) {
+    assert.equal(searches.status(project.id, share).appliedStartsNeeded, ordinary - i);
     await advance(() => run.members.some(member => member.taskId === task.id && member.status === "running"));
     submit(run.members.find(member => member.memberId === task.memberId)!, "ready");
     await advance(() => task.status === "integrated");
   }
-  assert.deepEqual(usage(), { of: 3, live: 0, pending: 0 });
-  const base = git(run.workspace, "rev-parse", "HEAD"), task = run.tasks[3]!;
+  assert.deepEqual(usage(), { of: ordinary, live: 0, pending: 0 });
+  assert.equal(searches.status(project.id, share).appliedStartsNeeded, 0);
+  const base = git(run.workspace, "rev-parse", "HEAD"), task = run.tasks[ordinary]!;
   await advance(() => task.status === "running");
   const champion = run.members.find(member => member.memberId === task.memberId)!;
+  if (minutes === 60) {
+    await advance(() => champion.status === "running");
+    assert.equal(run.goal?.deadlineAt, deadline);
+    assert.equal(search(), undefined);
+    assert.deepEqual(usage(), { of: period, live: 0, pending: 0 });
+    assert.equal(existsSync(executions), false);
+    return;
+  }
   assert.equal(champion.status, "queued");
-  assert.deepEqual(usage(), { of: 3, live: 0, pending: 1 });
+  assert.deepEqual(usage(), { of: ordinary, live: 0, pending: 1 });
+  assert.equal(searches.status(project.id, share).appliedStartsNeeded, period);
   assert.equal(search()?.state, "armed");
   await advance(() => champion.status === "running");
-  assert.deepEqual(usage(), { of: 4, live: 1, pending: 0 });
+  assert.deepEqual(usage(), { of: period, live: 1, pending: 0 });
+  assert.equal(searches.status(project.id, share).appliedStartsNeeded, ordinary);
   submit(champion, "wrong");
   await advance(() => search()?.state === "wide" || task.status === "integrated");
   assert.equal(search()?.state, "wide");
@@ -159,7 +176,8 @@ async function replay(t: TestContext, backend: "host" | "sprite") {
   assert.equal(markers.at(-1)!.data.class, "rescued");
   const gates = markers.filter(event => event.kind === "search.gated").map(event => event.data.gate as { result: string; ms: number });
   assert.deepEqual(gates.map(gate => gate.result), ["fail-check", "pass"]);
-  assert.deepEqual(usage(), { of: 4, live: 1, pending: 0 });
+  assert.deepEqual(usage(), { of: period, live: 1, pending: 0 });
+  assert.equal(searches.status(project.id, share).appliedStartsNeeded, ordinary);
   const status = searches.status(project.id);
   assert.deepEqual(status.widened, ["rescued"]);
   assert.deepEqual(status.results.map(row => ({ ...row })), [

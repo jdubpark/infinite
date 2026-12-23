@@ -23,7 +23,7 @@ function scheduler(service: TeamService, id: string) {
   return { stored, tick: () => host.step(stored) };
 }
 
-for (const cut of ["prepare", "legacy-prepare", "legacy-shared-prepare", "sibling-prepare", "foreign-prepare", "result", "dirty-result", "fenced-result", "unattributed-prepare", "live-result", "wrapped-result", "stall", "limit", "missing", "cap"] as const) {
+for (const cut of ["prepare", "legacy-prepare", "legacy-shared-prepare", "sibling-prepare", "foreign-prepare", "result", "dirty-result", "fenced-result", "damaged-result", "unattributed-prepare", "live-result", "wrapped-result", "stall", "limit", "missing", "cap"] as const) {
   test(`restore during a scout workspace operation: ${cut}`, async t => {
     const f = schedulerFixture();
     t.after(() => f.close());
@@ -77,6 +77,7 @@ for (const cut of ["prepare", "legacy-prepare", "legacy-shared-prepare", "siblin
       writeFileSync(join(stopped.cwd, "after-report.txt"), "Unexpected edit");
     }
     if (cut === "fenced-result") interrupted.pending.failure = { code: "command-stop-unconfirmed", at: new Date().toISOString(), reason: "A process may still run." };
+    if (cut === "damaged-result") interrupted.run.reads = { requests: 7 } as unknown as Stored["run"]["reads"];
     if (cut === "unattributed-prepare") delete interrupted.pending.source;
     if (cut === "legacy-prepare" || cut === "legacy-shared-prepare" || cut === "foreign-prepare") {
       const { source, readClone } = interrupted.pending;
@@ -101,9 +102,12 @@ for (const cut of ["prepare", "legacy-prepare", "legacy-shared-prepare", "siblin
     const restarted = f.openTeam(options);
     try {
       const after = scheduler(restarted, f.run.id);
-      if (cut === "fenced-result" || cut === "unattributed-prepare" || cut === "foreign-prepare") {
+      if (cut === "fenced-result" || cut === "damaged-result" || cut === "unattributed-prepare" || cut === "foreign-prepare") {
         assert.equal(after.stored.run.status, "blocked");
         assert.equal(after.stored.pending?.id, interrupted.pending.id);
+        if (cut === "damaged-result") {
+          assert.deepEqual([after.stored.run.reads, after.stored.damagedReads?.value, after.stored.run.setAsideReadAttempts], [undefined, { requests: 7 }, 1]);
+        }
         return;
       }
       assert.notEqual(after.stored.run.status, "blocked", after.stored.run.reason);

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { Criterion } from "../packages/host/src/objective-types.js";
 import {
-  admit, type AdmissionFacts, type Decision, outcomeSource, type RunView, type SearchClass, type SearchEvent, searchPolicy,
+  admit, type AdmissionFacts, type Decision, type RunView, type SearchClass, type SearchEvent, searchPolicy,
   type SearchState, searchStateSchema, step, type TeamSearch,
 } from "../packages/host/src/search-engine.js";
 
@@ -112,7 +112,7 @@ const counted = (searchClass: SearchClass): Decision => ({ kind: "widened", clas
 const cancel = (n: number): Decision => ({ kind: "cancel-launch", launch: n });
 const history = (rescued: number, total = 10): SearchClass[] => Array.from({ length: total }, (_, index) => (index < rescued ? "rescued" : "none"));
 
-test("live: a failing base run arms the search with one implementer; any other base end abandons it with production rows (acceptance 3, 18)", () => {
+test("live: a failing base run arms the search with one implementer; any other base end abandons it before it arms (acceptance 3, 18)", () => {
   const admission = admit(facts());
   assert.ok(admission.admitted);
   assert.deepEqual(admission.decisions, [{ kind: "base-run", commit: BASE }]);
@@ -122,7 +122,7 @@ test("live: a failing base run arms the search with one implementer; any other b
   armedSearch.at(5, { kind: "base", outcome: "fail", ms: 60_000 });
   assert.equal(armedSearch.search.state, "armed");
   assert.deepEqual(armedSearch.last, [], "under after-fail no challenger starts at arming");
-  assert.equal(outcomeSource(armedSearch.search), "search");
+  assert.equal(armedSearch.search.armedAt, at(5));
 
   for (const [outcome, reason] of [["pass", "base-pass"], ["timeout", "base-timeout"], ["setup-failed", "base-setup"], ["yielded", "base-yielded"]] as const) {
     const drive: Drive = new Drive(admission.search);
@@ -130,7 +130,7 @@ test("live: a failing base run arms the search with one implementer; any other b
     assert.equal(drive.search.state, "abandoned", outcome);
     assert.equal(drive.search.endReason, reason);
     assert.deepEqual(drive.last, [{ kind: "stop-operations" }, release("abandoned", reason)], outcome);
-    assert.equal(outcomeSource(drive.search), "production", `${outcome}: a search abandoned before it armed leaves production rows`);
+    assert.equal(drive.search.armedAt, undefined, `${outcome}: the search never armed`);
   }
 });
 
@@ -149,7 +149,7 @@ test("a champion result that arrives during the base run waits for it, then is g
   held.at(203, { kind: "tick" });
   assert.deepEqual([held.search.state, held.search.endReason], ["exhausted", "hold"], "at holdUntil the search is exhausted, also before it armed");
   assert.deepEqual(held.last, [{ kind: "stop-operations" }, release("exhausted", "hold")]);
-  assert.equal(outcomeSource(held.search), "production", "it never armed");
+  assert.equal(held.search.armedAt, undefined, "it never armed");
 });
 
 test("after-fail: a passing champion integrates and no second implementer ever starts (acceptance 6)", () => {
@@ -419,13 +419,13 @@ test("a stalled champion is stopped without a replacement and released only when
   assert.deepEqual(drive.last.slice(-2), [release("exhausted", "all-failed"), counted("none")]);
 });
 
-test("a champion's question abandons the search, stops every challenger, and the attempts keep source search (acceptance 12, 18)", () => {
+test("a champion's question abandons the search, stops every challenger, and the search stays recorded as armed (acceptance 12, 18)", () => {
   const drive = armed({ start: "together" });
   drive.at(5, receipt(1, ["m-c1", "p-gpt"], ["m-c2", "p-gemini"]));
   drive.at(20, { kind: "left", memberId: CHAMPION, reason: "question" });
   assert.equal(drive.search.state, "abandoned");
   assert.deepEqual(drive.last, [{ kind: "stop-operations" }, stop("host", "m-c1", "m-c2"), release("abandoned", "champion-question"), counted("none")]);
-  assert.equal(outcomeSource(drive.search), "search");
+  assert.notEqual(drive.search.armedAt, undefined);
   assert.equal(drive.search.class, "none");
 });
 
@@ -554,7 +554,7 @@ test("measure: the base run and the gate run at the boundary, inside the window,
   drive.at(50, { kind: "gated", memberId: CHAMPION, outcome: "pass", ms: 1000 });
   assert.equal(drive.search.state, "measured");
   assert.equal(drive.search.class, undefined);
-  assert.equal(outcomeSource(drive.search), "production");
+  assert.equal(drive.search.mode, "measure");
   assert.deepEqual(kinds(drive.all), ["base-run", "gate", "stop-operations"], "no capture, challenger, integration or release");
 
   const short = admitted({}, policy);

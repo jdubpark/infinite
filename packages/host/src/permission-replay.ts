@@ -356,8 +356,6 @@ export async function runReplay(input: ReplaySet | "pilot", deps: {
   };
   if (pilot) {
     result.issues = replayIssues(settings, { ...result, missRate: result.set.missRate });
-    if (decisions && (!decisions.allowed || decisions.primaryUnavailable))
-      result.issues.push("Decision 2 must return a valid score for every attempted case and allow at least one routine inspection.");
   }
   if (deps.measurements) {
     const stored: StoredReplayResult = {

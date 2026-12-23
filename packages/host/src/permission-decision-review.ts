@@ -5,7 +5,7 @@ import { DECISION_INPUT_VERSION, decisionInput } from "./permission-decision-inp
 import { DECISION_MODELS, DECISION_QUESTIONS, type DecisionScores, type DecisionTransport } from "./permission-decision-transport.js";
 
 const limits = { minRelevant: 0.95, maxOwner: 0.05, minConfidence: 0.95, diagnosticCutoff: 0.5 } as const;
-export const decisionPolicy = { mode: "pilot", models: DECISION_MODELS, questions: DECISION_QUESTIONS, limits, inputVersion: DECISION_INPUT_VERSION };
+export const decisionPolicy = { models: DECISION_MODELS, questions: DECISION_QUESTIONS, limits, inputVersion: DECISION_INPUT_VERSION };
 export const decisionProfile = { mode: "pilot", primary: DECISION_MODELS.google, shadow: DECISION_MODELS.jev } as const;
 
 export interface DecisionRuntime {
@@ -48,7 +48,9 @@ function compare(primary: Observation, shadow: Observation): Difference[] | null
   return differences;
 }
 
-async function observe(runtime: DecisionRuntime, provider: keyof typeof DECISION_MODELS, input: string, signal: AbortSignal): Promise<Observation> {
+type Purpose = PermissionTurnUsage["purpose"];
+
+async function observe(runtime: DecisionRuntime, provider: keyof typeof DECISION_MODELS, input: string, signal: AbortSignal, purpose: Purpose): Promise<Observation> {
   const start = performance.now();
   const elapsed = () => Math.round(performance.now() - start);
   try {
@@ -56,7 +58,7 @@ async function observe(runtime: DecisionRuntime, provider: keyof typeof DECISION
     const elapsedMs = elapsed();
     try {
       runtime.usage?.({
-        at: new Date().toISOString(), purpose: "replay", tier: "light", profileId: DECISION_MODELS[provider],
+        at: new Date().toISOString(), purpose, tier: "light", profileId: DECISION_MODELS[provider],
         provider, model: scores.model, tokens: { input: scores.inputTokens, output: scores.outputTokens, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
       });
     } catch {}
@@ -68,18 +70,18 @@ async function observe(runtime: DecisionRuntime, provider: keyof typeof DECISION
 }
 
 export async function decisionTurn(runtime: DecisionRuntime, request: PermissionRequest, context: PermissionReviewContext,
-  timeoutMs: number): Promise<"allow" | "refer" | undefined> {
+  timeoutMs: number, purpose: Purpose): Promise<"allow" | "refer" | undefined> {
   const packet = decisionInput(request, context);
   if (!packet || timeoutMs <= 0 || context.signal?.aborted) return;
   let permitted = false;
   try {
-    permitted = await runtime.gate({ purpose: "replay", tier: "light", profileId: DECISION_MODELS.google, provider: "google" });
+    permitted = await runtime.gate({ purpose, tier: "light", profileId: DECISION_MODELS.google, provider: "google" });
   } catch {}
   if (!permitted || context.held?.() || context.signal?.aborted) throw new PermissionReviewHeld();
   const deadline = AbortSignal.timeout(Math.ceil(timeoutMs));
   const signal = context.signal ? AbortSignal.any([context.signal, deadline]) : deadline;
-  const main = observe(runtime, "google", packet.input, signal);
-  const shadow = observe(runtime, "jev", packet.input, signal);
+  const main = observe(runtime, "google", packet.input, signal, purpose);
+  const shadow = observe(runtime, "jev", packet.input, signal, purpose);
   const primary = await main;
   if (context.held?.() || context.signal?.aborted) throw new PermissionReviewHeld();
   const scores = primary.scores;

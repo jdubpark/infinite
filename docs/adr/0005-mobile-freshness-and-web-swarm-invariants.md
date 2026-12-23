@@ -1,6 +1,6 @@
 # ADR-0005: Mobile Freshness Hooks and Web Swarm View Contracts
 
-- **Status**: Accepted
+- **Status**: Accepted. The `apps/web/` parts describe the web client, which was removed on 2026-12-22. The Swarm model now lives in `packages/attention/src/swarm/`.
 - **Scope**: `apps/mobile/src/api/`, `apps/web/src/swarm/`
 
 ## Context

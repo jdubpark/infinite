@@ -351,6 +351,35 @@ time, kind, run, commit, and text. `--after SEQ` starts after that number. Any
 paired device can read the list. Signal text is data: the output escapes
 control characters. See [Project signals](teams.md#project-signals).
 
+## Command search
+
+```sh
+infinite repo init --search off|measure|live [--search-start after-fail|together] [--search-share N]
+infinite search status PROJECT_ID [--json]
+infinite search pause PROJECT_ID
+infinite search resume PROJECT_ID
+```
+
+Search is off until the owner sets it with `repo init`. The share is a number from
+0 to 0.25. `search status` prints the saved policy, where the checks run and what
+the host is waiting for. `pause` stops new searches and `resume` allows them again.
+See [Search and optimization relays](../README.md#search-and-optimization-relays)
+for the start conditions and `--optimization-relay`.
+
+## Nanocode scout
+
+```sh
+npm run host -- nanocode-scout [--cd DIR] [--model MODEL] [--thinking LEVEL] [--timeout-secs N] [--json] -- "Prompt"
+```
+
+The host CLI in a built checkout has this command. The installed laptop client does
+not. It runs one read-only scout through the `infinite-nanocode-worker` binary. Name
+the binary with `--binary` or `INFINITE_NANOCODE_WORKER`, or build it at
+`packages/nanocode-worker/target/release/`. The scout
+needs `OPENAI_API_KEY` and bills that key; it does not use a subscription. The
+defaults are the current directory, `gpt-6.3-astra`, `low` thinking and 120 seconds.
+`--json` adds token usage and the counts of allowed and denied tool calls.
+
 ## Halt
 
 ```sh
@@ -367,6 +396,30 @@ nothing. Both print their request ID to standard error. To retry a request whose
 answer was lost, run the same command with `--request-id ID`; the host returns
 the first result rather than acting twice. `on` and `off` need an owner device.
 See [Halt](teams.md#halt).
+
+## Search and goal relays
+
+Use a direct owner connection to inspect the project and its goals. These commands start no work and change no settings.
+
+```sh
+infinite search status PROJECT_ID --json
+infinite goal relay GOAL_ID
+infinite goal relay CALIBRATION_GOAL_ID --evaluator measure.mjs --json
+```
+
+The project reports `appliedStartsNeeded` for search and `relayReadiness.blockedBy` for clean handoffs. A shadow routing decision never opens a search slot. A goal can use a clean handoff only at a scheduled cycle boundary. The goal view distinguishes a pending decision from a started cycle.
+
+Use a separate calibration goal with the same owner metric, bound, evaluator and protected inputs. Supply the evaluator's repository path. The last two reviewed cycles must measure the same commit in the same Sprite environment. A response with `reason: "observed"` provides the following inputs for the [profile](../packages/host/src/goal-relay-policy.ts).
+
+1. Copy the properties of `fields` into the profile. Put `baseline` and `teamIds` inside its `calibration` object.
+2. In `calibration`, record the owner's `tolerance` in the reported unit, `deterministic` flag and UTC `frozenAt` time after both measurements and before the new goal. Only a verified deterministic metric allows zero tolerance. Two equal values alone cannot establish that.
+3. For automatic use, record the digest of the owner's independent held-out approval in `heldOutApproval`. The host expects 64 lowercase hexadecimal characters. The preview supplies no approval.
+
+The owner can save `team.optimizationRelay.profile` through the existing single-tenant enrollment API. Read `GET /api/projects/:id/team` and use its current `revision`, a fresh `requestId` and the complete updated `team` in `PUT /api/projects/:id/team`. Preserve the project's other settings. Recheck the enrollment if the revision changes. The CLI's `--optimization-relay` option selects the mode and preserves an existing profile.
+
+Only new goals pin the updated policy. The host checks the original receipts again. Changes to the evaluator, inputs, bound or runner environment require fresh evidence.
+
+Before upgrading a host that already runs clean cycles, let those cycles finish. Older runs lack the saved isolation settings that the new launcher verifies on restart. The host blocks a clean run if it cannot verify those settings.
 
 ## Team CLI
 
@@ -395,6 +448,9 @@ infinite team continue TEAM_ID ["direction"]
 infinite team revoke-routing TEAM_ID
 infinite team cancel TEAM_ID
 infinite team processes-ended TEAM_ID
+infinite team retire-member TEAM_ID MEMBER_ID TEXT... --identity HASH
+infinite team reconcile-delivery TEAM_ID TEXT... [--pending ID --head COMMIT --processes-stopped TEXT]
+infinite team reconcile-verification TEAM_ID --pending PENDING_ID --head COMMIT --processes-stopped TEXT...
 infinite team delete TEAM_ID [--json]
 infinite team entries TEAM_ID [--kind KIND] [--task TASK_ID] [--since SEQ] [--json]
 infinite team entry TEAM_ID ENTRY_ID [--json]
@@ -422,7 +478,9 @@ review log, `--board` starts in the blackboard entry view, and
 `team processes-ended` states, as the owner, that the processes of a stopped
 setup or check command, or the processes an earlier command left behind, have
 ended, for a run whose process census cannot tell; see
-[Goals and agent teams](teams.md). `team delete` removes a settled cancelled,
+[Goals and agent teams](teams.md). That page also covers the owner statements that
+`team retire-member`, `team reconcile-delivery` and `team reconcile-verification`
+record. `team delete` removes a settled cancelled,
 merged, or no-change run and its workspace. Repeating the command after removal
 prints `already removed` and exits successfully. `--json` prints the final team
 record. See [Goals and agent teams](teams.md) for the
@@ -432,13 +490,13 @@ full key list.
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `--source github` | Chosen when `origin` is a `github.com` URL | The host follows the base branch and refuses laptop sync for the project. The followed branch comes from `origin/HEAD`, else local `main` or `master`. |
+| `--source github` | Chosen when `origin` is a `github.com` URL and the base branch can be inferred | The host follows the base branch and refuses laptop sync for the project. The followed branch comes from `origin/HEAD`, else the checked-out branch when it is `main` or `master`. If neither applies, pass `--base-branch`. |
 | `--source laptop` | Chosen otherwise | Workspace sync from this checkout. |
 | `--delivery review` | Default for new enrollments | Reviewed work stays on the host, with no provider delivery. |
 | `--delivery merge` | None | The delivery member merges the reviewed commit on GitHub. The host refreshes after the merge report. |
 | `--delivery pr` | None | The delivery member pushes the reviewed branch and opens a pull request. The owner merges on GitHub. |
 | `--repository OWNER/REPO` | Read from `origin` | Delivery target for `merge` and `pr`. |
-| `--base-branch BRANCH` | `origin/HEAD`, else local `main` or `master` | The branch a GitHub source follows, and the delivery base for `merge` and `pr`. |
+| `--base-branch BRANCH` | `origin/HEAD`, else the checked-out branch when it is `main` or `master` | The branch a GitHub source follows, and the delivery base for `merge` and `pr`. |
 | `--merge-method` | None | Squash, merge, or rebase, for `--delivery merge` only. |
 
 `--repository` requires `--delivery merge` or `pr`; `--base-branch` also works alone to name the followed branch. When
@@ -489,7 +547,7 @@ Ordinary provider launches from an enrolled directory also use its saved project
 
 Team mutations save a private request receipt before sending and do not retry an uncertain request. Supply `--request-id UUID` only when deliberately resuming the same request. `status` and `watch` show the host's workspace, branch, Linear URL, and pending questions. Ctrl+C detaches from `watch`; it does not stop the team.
 
-For terminal sessions, `resume` attaches to the existing OS process. It does not invoke the provider's resume command, fork a conversation, or submit the initial request again. An exited process remains available as a recording through `monitor`; continuing a confirmed exited session uses explicit host resumption (`POST /api/sessions/:id/resume` or Resume in the mobile/Mac clients), which creates a new runtime and recording without resending the initial prompt. Fresh CLI launches refuse provider-native resume flags (`codex resume`, Claude `-c`/`-r`/`--resume`/`--fork-session`, Grok `-c`/`-r`, OpenCode `-c`/`-s`) with HTTP 400 (`assertFreshNativeContext`) so a new recording never splices into an unrecorded conversation. Use `infinite resume INFINITE_ID` while the existing process is alive.
+For terminal sessions, `resume` attaches to the existing OS process. It does not invoke the provider's resume command, fork a conversation, or submit the initial request again. An exited process remains available as a recording through `monitor`; continuing a confirmed exited session uses explicit host resumption (`POST /api/sessions/:id/resume` or Resume in the mobile/Mac clients), which creates a new runtime and recording without resending the initial prompt. Fresh CLI launches refuse provider-native resume flags (such as `codex resume`, Claude `-c`/`-r`/`--resume`/`--fork-session`, Grok `-c`/`-r`, Antigravity `-c`/`-r`/`--conversation`, OpenCode `-c`/`-s`) with HTTP 400 (`assertFreshNativeContext`) so a new recording never splices into an unrecorded conversation. Use `infinite resume INFINITE_ID` while the existing process is alive.
 
 ## The app's cmux workspaces from a terminal
 
@@ -1012,7 +1070,8 @@ that the host restart interrupts is lost: run it again.
 #### Run Decision 2 with a Jev shadow
 
 An owner can add `permissionAgent.decisionReview` to a host with Claude and
-Nanocode strong reviewers. Set `mode` to `pilot`, the only accepted value.
+Nanocode strong reviewers. Set `mode` to `pilot` to qualify the policy or
+`live` to use it on requests covered by an existing owner delegation.
 Set `googleKeyFile` and `jevKeyFile` to distinct absolute paths in one
 dedicated directory. The host account must own the directory (0700) and
 both regular files (0600). Keep them outside home, projects, reviewer
@@ -1021,8 +1080,12 @@ read either key safely, it keeps serving status and blocks replays.
 
 Check `infinite permissions status --json` before starting. Both
 `infinite permissions replay --pilot --json` and diagnostic sets require
-zero saved grants in this mode. Even a passing pilot leaves the agent
-inactive. Closing the CLI leaves the job running.
+zero saved grants in either mode. Closing the CLI leaves the job running.
+In pilot mode the agent stays inactive after a pass. In live mode the host
+requires a passing built-in pilot sealed for the same policy, models,
+reviewer isolation and protected paths. Switching modes keeps the binding.
+Changing those inputs or the decision policy requires a fresh qualification.
+Removing the block restores the previous reviewer and its own readiness checks.
 
 The host calls Google and Jev in parallel for eligible read operations
 from the built-in set. A diagnostic set can exercise the same path with
@@ -1046,6 +1109,22 @@ difference records whether just one provider cleared the stricter
 approval thresholds. A missing score produces
 `differences: null`. A pilot needs valid Google responses on every attempt
 and at least one direct approval as well as the existing pilot checks.
+
+In live mode the host sends the bounded task title and text, tool and exact
+action to **both** providers for qualifying local inspections. This can
+include relative file names. The request must offer a one-shot choice and
+pass the existing class, path, family and evidence checks. The recorded
+launch directory must match the session root. The host cannot see a later
+directory change inside a shell. Attached evidence, a prior rejection or
+an owner direction excludes the request. The strong reviewer handles
+qualified requests outside the filter. Jev never blocks a live answer.
+
+The owner can run `infinite permissions status --json` to inspect
+`decisionReview.monitor`. Counters start with the host process. The monitor
+reports pending comparisons, direct approvals, provider failures, latency
+and disagreements. It keeps the latest 20 discrepancies and failures
+with decision IDs. Use `infinite permissions log` to check the actual
+verdict and delivery. The monitor never stores task text or actions.
 
 #### Compare Gemini Decision 2 on synthetic requests
 

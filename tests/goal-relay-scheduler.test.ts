@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { GoalService } from "../packages/host/src/goals.js";
 import { beginRelay, type RelayDecision, type RelayJournal } from "../packages/host/src/goal-relay-launch.js";
+import { assertRelayPlacement, relayPlacement } from "../packages/host/src/goal-relay-placement.js";
+import { resolveLimitFallback, teamLineupSchema } from "../packages/host/src/team-types.js";
 import type { Stored } from "../packages/host/src/teams.js";
 import { waitFor } from "./helpers.js";
 import { relayFixture } from "./helpers/relay-fixture.js";
@@ -81,3 +83,88 @@ for (const mode of ["auto", "shadow", "revoked", "without-profile", "legacy"] as
     assert.equal(teams.get(id).goal?.previousWork.length, 0);
   });
 }
+
+test("the scheduler narrows only the clean worker pool and runs each checkout setup in an isolated guest", async t => {
+  const { f, openTeam, owner, streams, commands, current, sprites } = await relayFixture(t, { mixed: true, setup: true });
+  const { goal } = owner;
+  const project = f.config.projects[0]!, team = project.team!;
+  const relay = beginRelay(team.optimizationRelay);
+  f.writeRecord("goal", goal.id, { ...owner, fingerprint: "fixture", receipts: {}, relay });
+  const teams = openTeam(), goals = new GoalService(f.config, f.key, teams);
+  t.after(async () => { await goals.close(); await teams.close(); });
+  assert.deepEqual(teams.relayReadiness(project.id), { ready: true, reasons: [] });
+  assert.ok(commands.some(({ argv }) => argv[0] === "sh" && argv.includes("npm ci --ignore-scripts && npm rebuild node-pty --nodedir=/usr/local")));
+  const before = streams.length;
+  goals.start();
+  const started = await waitFor(async () => goals.get(goal.id), value => Boolean(value.activeTeamId) || value.status !== "running", 20000);
+  await goals.close();
+  assert.ok(started.activeTeamId, started.reason);
+  const id = started.activeTeamId;
+  const read = async () => f.readRecord<Stored>("team", id);
+  const stored = await waitFor(read, value => value.prepared || value.run.status === "blocked", 20000);
+  assert.equal(stored.run.relayApplied, true, JSON.stringify(goals.relayStatus(goal.id)));
+  assert.equal(current.run.goal?.record?.register?.assumptions[0]?.statement, "Private prior strategy");
+  assert.equal(stored.run.goal?.record?.version, current.run.goal!.record!.version + 1);
+  assert.equal(stored.run.goal?.record?.version, owner.objectiveRecord.version);
+  assert.deepEqual(stored.run.goal?.record?.register?.assumptions, []);
+  assert.equal(owner.objectiveRecord.assumptions[0]?.statement, "Private prior strategy");
+  assert.ok(stored.prepared, stored.run.reason);
+  assert.equal(stored.run.baseCommit, current.run.headCommit);
+  assert.deepEqual(stored.run.lineup!.implementers.map(worker => worker.id), ["worker"]);
+  assert.deepEqual(stored.run.lineup!.reviewer, goal.lineup.reviewer);
+  assert.equal(stored.run.intentCheck, "on");
+  assert.deepEqual(stored.run.lineup!.coordinator, goal.lineup.coordinator);
+  assert.deepEqual(started.lineup, goal.lineup);
+  assert.deepEqual(f.config.teams!.lineup!.implementers.map(worker => worker.id), ["worker", "sol"]);
+  assert.equal(stored.run.checks.length, 0);
+  await teams.close();
+  const placement = () => assertRelayPlacement(stored, f.config, sprites);
+  team.search = { mode: "measure", share: 0.1 };
+  team.routing = { headroomWeight: 2 };
+  team.features = { areas: [{ id: "engine", paths: ["src"] }] };
+  team.optimizationRelay = { mode: "off" };
+  team.setup = { args: team.setup!.args, command: team.setup!.command };
+  assert.doesNotThrow(placement);
+  team.routing.allowContributor = true;
+  assert.throws(placement, /changed after the handoff/);
+  delete team.routing.allowContributor;
+  team.features.elevated = ["src"];
+  assert.throws(placement, /changed after the handoff/);
+  delete team.features.elevated;
+  team.objective!.register = "off";
+  assert.throws(placement, /changed after the handoff/);
+  team.objective!.register = "on";
+  sprites.agy!.ready = () => false;
+  assert.doesNotThrow(placement);
+  const restored = openTeam();
+  t.after(() => restored.close());
+  restored.start();
+  const launched = await waitFor(read, value => value.run.members.some(member => member.status === "running") || value.run.status === "blocked", 30000);
+  assert.ok(launched.run.members[0]?.sprite?.name, launched.run.reason);
+  assert.equal(launched.run.members[0].role, "project-manager");
+  assert.equal(launched.relayIsolationDigest, stored.relayIsolationDigest);
+  const guestSetup = streams.slice(before).filter(({ command }) => command.argv[0] === "npm" && command.argv[1] === "ci");
+  assert.equal(guestSetup.length, 2);
+  assert.ok(guestSetup.every(({ command }) => command.user === "agent" && command.argv.includes("--ignore-scripts")));
+  const context = streams.slice(before).find(({ command }) => command.argv.at(-1) === ".git/infinite-team-context.json");
+  assert.ok(context);
+  const guest = JSON.parse(context.bytes.toString());
+  assert.deepEqual(guest.configuredProject, { checks: team.checks, setup: team.setup });
+  assert.deepEqual(guest.authority.lineup, stored.run.lineup);
+  assert.doesNotMatch(context.bytes.toString(), /isolationDigest|relayApplied|gpt-6.2-sol|infinite-metric latency|Private prior strategy/);
+});
+
+test("a coordinator limit switch uses the same configured profile in placement and fallback resolution", async t => {
+  const { isolation } = await relayFixture(t);
+  const { coordinator, reviewer } = isolation.lineup;
+  const lineup = teamLineupSchema.parse({
+    ...isolation.lineup,
+    coordinator: { ...coordinator, id: "primary", limitFallback: reviewer.id },
+    evaluators: [{ ...reviewer, label: "Evaluator" }],
+  });
+  const placement = relayPlacement({ ...isolation, lineup });
+  assert.deepEqual(placement.reasons, []);
+  const next = resolveLimitFallback(lineup, lineup.coordinator.id, new Set([coordinator.provider]));
+  assert.deepEqual(next, reviewer);
+  assert.deepEqual(placement.roles.get("project-manager"), [lineup.coordinator, next]);
+});

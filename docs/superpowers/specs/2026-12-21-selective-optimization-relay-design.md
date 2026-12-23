@@ -81,6 +81,8 @@ For this pilot, use the following ordered test. Record the first reason that pre
 4. Require evidence that the selected backend can isolate checkout and provider state, preserve complete contribution history and supply independent review. Require an intact authority record. If any mandatory context cannot be separated from strategy notes, use the ordinary handoff. Do not treat owner steering, denied actions or unresolved safety decisions as optional history.
 5. Propose one clean handoff per goal revision at most. After a real clean start, preserve ordinary context for subsequent cycles of that revision. In shadow, mark the first qualifying cycle as the simulated use so repeated misses do not inflate the projected launch count. Keep the count of all eligible boundaries separately.
 
+The host distinguishes the objective version from the record version. An intent check increments the record version even when it adds nothing. For each of the two reviewed cycles, reconstruct the exact record at launch. If the intent check was enabled, replay the completed independent check against that record. Accept only an empty check or advisory assumptions about a plan or detail. Require both launch digests, the replayed log entries and the complete current record to match. Any other write breaks the pair, including an owner edit that is later reversed. Keep the original versions on the stored records and receipts.
+
 These two observations and the one-use cap are proposed pilot settings. The rule chooses context at an existing boundary. Numeric stagnation cannot terminate an active session.
 
 For example, an owner requires at most 100 ms. Calibration gives a tolerance of 2 ms. Reviewed values of 114 and 113 qualify if the other checks pass. Values of 114 and 107 show progress. A current value of 101 is within the noise band and remains an unmet owner target. A current value of 100 meets the target. None of these decisions changes the owner's bound.
@@ -96,6 +98,10 @@ The goal service owns an optional, versioned decision on the existing pending cy
 | Disposition | Mode, first skip reason or eligible, proposed context, effective context, whether the team started and the one-use marker. |
 
 Revalidate the parent, revocation, pins and launch authority just before use. If only relay eligibility changed, use the ordinary handoff and record why. If the authorized base changed, let the goal service resolve it before launch. A crash after team creation must reconnect to that team by request ID. Never charge a second attempt or rebuild a different prompt for an existing team. Consume the one-use marker once the corresponding team creation is confirmed. A cancelled launch consumes no use. Keep the marker even after older cycle history is compacted.
+
+If a clean cycle requires an intent check, hold its plan until an independent evaluator completes the check. This also applies to supervised goals. A temporary provider limit can defer the checker or select another approved independent evaluator. If no independent evaluator exists, block the plan. Check the proposed assignment before saving a provider switch.
+
+Require live connectors before granting a clean handoff. After team creation, a connector refresh delays only starts that need it. Keep the reserved guest and its saved launch plan through recovery. Recheck the assignment before starting the provider.
 
 Alongside existing goal metrics, show the owner whether the host proposed or applied a clean start, the reason, parent and evidence references. Separate proposed decisions from actual starts. Show missing observations as unknown. Exclude these records from worker APIs, routing training and automatic completion. Keep outcomes from an applied experimental handoff out of production learning. An ordinary shadow run retains its original outcome source.
 

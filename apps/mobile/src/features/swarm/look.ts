@@ -72,14 +72,6 @@ export function pixelRuns(grid: PixelGrid): PixelRun[] {
   return runs;
 }
 
-export type PixelPath = { fill: string; d: string };
-
-export function pixelPaths(runs: readonly PixelRun[]): PixelPath[] {
-  const paths = new Map<string, string>();
-  for (const run of runs) paths.set(run.fill, `${paths.get(run.fill) ?? ""}M${run.x} ${run.y}h${run.width}v${run.height}h${-run.width}z`);
-  return [...paths].map(([fill, d]) => ({ fill, d }));
-}
-
 export type Sprite = { runs: PixelRun[]; columns: number; rows: number };
 const SPRITES = new Map<string, Sprite>();
 

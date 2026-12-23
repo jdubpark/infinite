@@ -1,5 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expandedTotal, stepKey, type ReadRequest, type ReadStep } from "../packages/host/src/read-request.js";
 import {
   applyReadEvent,
@@ -9,6 +13,12 @@ import {
   type ReadStepState,
   type ReadTransition,
 } from "../packages/host/src/read-phases.js";
+import { TeamSaveTracker } from "../packages/host/src/team-activity.js";
+import { TeamRestore, type RestoreHost } from "../packages/host/src/team-restore.js";
+import { readStepTaskId } from "../packages/host/src/team-read-pool.js";
+import { readMemberAttempts, type TeamMember, type TeamRun } from "../packages/host/src/team-types.js";
+import type { Stored } from "../packages/host/src/teams.js";
+import { unseal, writeSealed } from "../packages/host/src/vault.js";
 
 const uid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const REQ_A = uid(1);
@@ -773,4 +783,94 @@ test("seeded simulator: random requests and event interleavings keep every invar
       assert.fail(`seed ${seed} failed (replay with READ_PHASES_SEED=${seed}): ${error instanceof Error ? error.message : String(error)}`);
     }
   }
+});
+
+const RUN = uid(1);
+const RUN_STATUSES = ["planning", "discovering", "needs-input", "implementing", "paused", "blocked", "cancelled", "ready-for-review", "merged"] as const;
+const RESTORE_FAULTS = {
+  "valid state unchanged": stored => { delete stored.run.reads; },
+  "damaged state set aside": stored => { if (stored.damagedReads) stored.run.reads = stored.damagedReads.value as ReadsState; },
+  "damaged copy kept": stored => { delete stored.damagedReads; },
+  "used attempts kept": stored => { delete stored.run.setAsideReadAttempts; },
+  "status kept": stored => { stored.run.status = "failed" as TeamRun["status"]; },
+  "restore writes nothing": (_stored, _restart, write) => write(),
+  "later restarts change nothing": (stored, restart) => { if (restart > 1) stored.run.events.push({ at: stored.run.updatedAt, text: "again" }); },
+} satisfies Record<string, (stored: Stored, restart: number, write: () => void) => void>;
+type RestoreRule = keyof typeof RESTORE_FAULTS;
+const plain = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
+function simulateRestores(directory: string, seed: number, fault?: RestoreRule): RestoreRule | undefined {
+  const key = randomBytes(32), file = join(directory, `${RUN}.sealed`), scope = `team:${RUN}`, at = "2026-12-01T10:00:00.000Z";
+  const sim: Sim = { random: mulberry32(seed), counter: 0, settled: new Map(), admitted: [] };
+  const save = (stored: Stored) => writeSealed(file, key, scope, stored);
+  const restart = (count: number): Stored => {
+    const records = new Map<string, Stored>();
+    const host = {
+      directory, key, records, retiredRunIds: new Set<string>(), activity: new TeamSaveTracker(), options: undefined,
+      entryQueue: { add() {} }, entryBacklog: new Set<string>(), objectiveTests: { restore() {} }, verdicts: { restore() {} },
+      save, event: (stored: Stored, text: string) => { stored.run.events.push({ at, text }); }, trackBlocked() {}, admitBlockedDeliveryRecovery() {},
+    } as unknown as RestoreHost;
+    new TeamRestore(host).restore();
+    const stored = records.get(RUN)!;
+    if (fault) RESTORE_FAULTS[fault](stored, count, () => save(stored));
+    return plain(stored);
+  };
+  const run = { id: RUN, projectId: "fixture", provider: "demo", title: "Fixture", objective: "Read the code", parallelism: 1, parallelismCeiling: 4, revision: 1,
+    status: "planning", createdAt: at, updatedAt: at, workspace: "/home/dev/projects/infinite", branch: "main", baseCommit: "a".repeat(40),
+    tasks: [], members: [], decisions: [], checks: [], steering: [], events: [], round: 0 } as TeamRun;
+  const member = (memberId: string, role: TeamMember["role"], taskId?: string) => ({ runId: RUN, revision: 1, memberId, role, taskId, sessionId: memberId, title: "Member",
+    status: "stopped", cwd: run.workspace, baseCommit: run.baseCommit, prompt: "Read.", cursor: 0, stopRequestId: memberId }) as TeamMember;
+  const malformed = { ...member("constructor", "scout"), taskId: { toString: null } } as unknown as TeamMember;
+  const readers = new Map<string, TeamMember>();
+  save({ run, fingerprint: "fixture", receipts: {}, prepared: true });
+  for (let round = 0; round < 4; round += 1) {
+    const before = unseal<Stored>(key, scope, readFileSync(file, "utf8"));
+    let state = before.run.reads ?? emptyReadsState();
+    for (let index = 0; index < 15; index += 1) {
+      const result = applyReadEvent(state, nextEvent(sim, state));
+      if (result.ok) state = result.state;
+    }
+    for (const { requestId, step } of allSteps(state)) for (const id of step.memberIds) readers.set(id, member(id, "scout", readStepTaskId(requestId, step.id)));
+    before.run.members = [member(PM, "project-manager"), member(LEAD, "scout", "inspect"), malformed, ...readers.values()];
+    before.run.revision += Math.floor(sim.random() * 2);
+    before.run.status = pick(sim, RUN_STATUSES);
+    const roll = sim.random(), edited = roll < 0.6 ? corrupt(sim, state)?.state : undefined;
+    const junk = roll < 0.2 ? [null, 7, "reads", [], {}, { requests: 7 }, { v: 1, requests: [{ memberIds: [PM, LEAD] }] }][Math.floor(roll * 35)] : undefined;
+    const damaged = junk !== undefined || edited !== undefined && !parseReadsState(plain(edited)).ok;
+    const written: unknown = junk !== undefined ? junk : damaged ? edited : state;
+    before.run.reads = written as ReadsState;
+    before.readSpecs = sim.random() < 0.5 ? { [PM]: {} } : { [fresh(sim)]: {} };
+    const planRevision = before.run.revision === 1 && PM in before.readSpecs ? 1 : undefined;
+    save(before);
+    const sealed = readFileSync(file, "utf8"), after = restart(1);
+    const holds: [RestoreRule, () => void][] = [
+      ["valid state unchanged", () => { if (!damaged) assert.deepEqual([after.run.reads, after.damagedReads], [plain(written), before.damagedReads]); }],
+      ["damaged state set aside", () => { if (damaged) assert.equal(after.run.reads, undefined); }],
+      ["damaged copy kept", () => { if (damaged) { assert.deepEqual([after.damagedReads?.value, after.damagedReads?.planRevision], [plain(written), planRevision]); assert.match(after.damagedReads!.error, /issue/); } }],
+      ["used attempts kept", () => assert.equal(readMemberAttempts(after.run), readers.size)],
+      ["status kept", () => assert.equal(after.run.status, before.run.status)],
+      ["restore writes nothing", () => assert.equal(readFileSync(file, "utf8"), sealed)],
+      ["later restarts change nothing", () => { assert.deepEqual(restart(2), after); save(after); assert.deepEqual(restart(3), after); }],
+    ];
+    for (const [rule, check] of holds) try { check(); } catch (error) {
+      if (fault) return rule;
+      throw new Error(`"${rule}" failed in round ${round}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return undefined;
+}
+
+test("seeded simulator: a restart keeps a valid read state, sets a damaged one aside once, and catches one fault per rule", () => {
+  const directory = mkdtempSync(join(tmpdir(), "infinite-read-restore-"));
+  try {
+    const only = process.env.READ_RESTORE_SEED;
+    for (const seed of only ? [Number(only)] : Array.from({ length: 60 }, (_, index) => index + 1))
+      try { simulateRestores(directory, seed); } catch (error) {
+        assert.fail(`seed ${seed} failed (replay with READ_RESTORE_SEED=${seed}): ${error instanceof Error ? error.message : String(error)}`);
+      }
+    for (const rule of Object.keys(RESTORE_FAULTS) as RestoreRule[]) {
+      const caught = new Set(Array.from({ length: 12 }, (_, index) => simulateRestores(directory, index + 1, rule)).filter(Boolean));
+      assert.ok(caught.has(rule), `no seed caught a fault in "${rule}": ${[...caught].join(", ") || "none"}`);
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
 });

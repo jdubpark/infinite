@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { Attention, AttentionState } from "../packages/attention/src/types";
-import { type SwarmInput, type SwarmMember, type SwarmMission, type SwarmSession, type SwarmTeam, allAgents, buildSwarm, findAgent, findUnit, approvalOwner } from "@infinite/attention/swarm";
+import { type SwarmInput, type SwarmMember, type SwarmMission, type SwarmModel, type SwarmSession, type SwarmTeam, allAgents, buildSwarm, findUnit, approvalOwner } from "@infinite/attention/swarm";
 
 const NOW = Date.parse("2026-11-13T12:00:00.000Z");
 const HOUR = 3_600_000;
 const iso = (msAgo: number) => new Date(NOW - msAgo).toISOString();
+const findAgent = (model: SwarmModel, id: string) => model.live.flatMap(allAgents).find(agent => agent.id === id);
 
 function session(id: string, over: Record<string, unknown> = {}): SwarmSession {
   return { id, title: `${id} title`, provider: "claude", projectId: "api", status: "running", createdAt: iso(2 * HOUR), seq: 0, contextVersion: 1, ...over } as SwarmSession;

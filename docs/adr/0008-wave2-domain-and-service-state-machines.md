@@ -1,6 +1,6 @@
 # ADR-0008: Wave 2A Domain, Background Service, and Session Control State Machines
 
-- **Status**: Accepted
+- **Status**: Accepted. The `apps/web/` parts describe the web client, which was removed on 2026-12-22.
 - **Scope**: `packages/host/src/` (`intake*.ts`, `signals/types.ts`, `linear-types.ts`, `permission-agent-types.ts`, `fuse/types.ts`, `main-check*.ts`, `understanding-runtime.ts`, `repository-briefings.ts`, `repository-graphs.ts`), `apps/mobile/src/features/session/useSessionControl.ts`, `apps/web/src/session-control.ts`
 
 ## Context

@@ -725,12 +725,12 @@ test("an inline text answer is held for review when the request changed after th
   const changed = "b".repeat(64);
   const answerPath = "/sessions/sess-1/answer";
   const changedQuestion = "Ship from the release branch?";
-  const sessionDecision = (revision: string, title: string): QueueDecision => ({
+  const sessionDecision = (revision: string, title: string, session = "sess-1"): QueueDecision => ({
     kind: "session",
-    key: "session:sess-1:prompt:7",
+    key: `session:${session}:prompt:7`,
     since: "2026-12-16T00:00:00Z",
-    origin: { id: "sess-1", title: "Shell worker", projectId: "repo-1" },
-    answerPath: `/api${answerPath}`,
+    origin: { id: session, title: "Shell worker", projectId: "repo-1" },
+    answerPath: `/api/sessions/${session}/answer`,
     prompt: {
       id: 7, kind: "question", title, acceptsText: true, source: "hook", hash: `hash-${revision.slice(0, 4)}`, revision,
       options: [
@@ -761,6 +761,13 @@ test("an inline text answer is held for review when the request changed after th
     await waitForCondition(() => Boolean(latestState?.freshness.mutationsAllowed && latestState.board.snapshot.items.length === 1 && latestState.decisions.decisions.length === 1));
     stdin.send("a");
     await waitForCondition(() => latestState?.overlays.at(-1)?.kind === "decision-inline");
+    queued = sessionDecision(shown, "Deploy the other service?", "sess-2");
+    await waitForCondition(() => latestState?.decisions.decisions[0]?.key === queued.key, 6000);
+    stdin.send("z");
+    stdin.send("1\r");
+    assert.deepEqual(requests.filter(r => r.path.endsWith("/answer")), [], "keys under an inline request that left the queue answer no other request");
+    queued = sessionDecision(shown, "Ship from main?");
+    await waitForCondition(() => latestState?.decisions.decisions[0]?.key === queued.key, 6000);
     stdin.send("c");
     await waitForCondition(() => latestState?.focus === "composer");
     const opened = (latestState as WorkbenchState | null)?.overlays.at(-1);
@@ -777,17 +784,16 @@ test("an inline text answer is held for review when the request changed after th
     await waitForCondition(() => stdout.vt.text().includes(changedQuestion) && stdout.vt.text().includes(DECISION_DRIFT_NOTICE.slice(0, 28)));
     stdin.send("c");
     await waitForCondition(() => latestState?.focus === "composer");
-    stdin.send("\r\x1b[200~ today\x1b[201~\r");
-    await waitForCondition(() => {
-      const top = latestState?.overlays.at(-1);
-      return (top?.kind === "decision-inline" && top.revision === changed) || answers().length > 0;
-    });
-    assert.deepEqual(answers(), [], "a second Enter typed ahead of the redraw sends nothing");
+    stdin.send("\r\x1b[200~ today\x1b[201~\r\x1b[50;5uc\r");
+    await waitForCondition(() => latestState?.overlays.length === 0 || answers().length > 0);
+    assert.deepEqual(answers(), [], "a second Enter, and Enter from the Decisions page reached in the same chunk, send nothing");
+    assert.equal(latestState?.activeWorkspace, "decisions");
     assert.ok(stdout.vt.text().includes("release branch today"), "text pasted after the refused Enter stays in the draft");
     assert.ok(stdout.vt.text().includes(DECISION_DRIFT_NOTICE.slice(0, 28)));
     stdin.send("\r");
     await waitForCondition(() => answers().length > 0);
     assert.deepEqual(answers().map(body => [body.promptId, body.revision, body.text]), [[7, changed, "Use the release branch today"]]);
+    stdin.send("\x1b[27u");
     await waitForCondition(() => latestState?.overlays.length === 0 && latestState.focus === "navigation");
     stdin.send("q");
     const quit = await Promise.race([

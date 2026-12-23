@@ -5,7 +5,7 @@ import type { CellGrid } from "../render/cell.js";
 import { DoubleBuffer, FrameScheduler, type CursorDirective, type EmitColorDepth } from "../render/diff.js";
 import { XtermPane } from "../render/xterm-pane.js";
 import { ComposerController, type ComposerState, type DraftStoreAdapter } from "../state/composer.js";
-import { activeQueueDecision, answerRevision, decisionTargetKey } from "../state/decision-queue.js";
+import { activeQueueDecision, answerRevision, DECISION_DRIFT_NOTICE, decisionTargetKey } from "../state/decision-queue.js";
 import {
   boardItemIdentity, canPerformMutation, createInitialWorkbenchState, currentDeepView,
   deriveSyncContext, orderedBoardItems, reduceWorkbench, topOverlay,
@@ -216,7 +216,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   let suspended = false;
   let exited = false;
   let framesRendered = 0;
-  let reviewUnpainted = false;
+  let shown: string | undefined;
   let exitReason: WorkbenchRunResult["exitReason"] = "quit";
   let escapeTimer: ReturnType<typeof setTimeout> | undefined;
   const loopAbort = new AbortController();
@@ -266,8 +266,16 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     };
   };
 
+  const presented = () => {
+    const top = topOverlay(state);
+    const inline = top?.kind === "decision-inline" ? top : undefined;
+    const decision = inline ? state.decisions.decisions.find(item => item.key === inline.decisionKey) : top ? undefined : activeQueueDecision(state.decisions);
+    return decision && JSON.stringify([state.activeWorkspace, currentDeepView(state)?.kind, decision.key, answerRevision(decision), inline?.revision]);
+  };
+
   const paintFrame = () => {
     if (exited || suspended) return;
+    const presenting = presented();
     const w = currentCols(), h = currentRows();
     if (buffer.width !== w || buffer.height !== h) buffer.resize(w, h);
     const rendered = renderer(buffer.back, buildCurrentRenderContext());
@@ -276,9 +284,9 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
       : { x: 0, y: 0, visible: false };
     const diff = buffer.commit({ synchronized: true, colorDepth: theme.colorDepth, cursor });
     if (diff.output.length > 0) {
-      try { stdout.write(diff.output); framesRendered += 1; } catch { return; }
+      try { stdout.write(diff.output); framesRendered += 1; } catch { buffer.invalidate(); return; }
     }
-    reviewUnpainted = false;
+    shown = presenting;
   };
 
   const scheduler = new FrameScheduler(paintFrame, { frameIntervalMs, now });
@@ -303,7 +311,6 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     clearEscapeTimer();
     const events = decoder.feed(chunk);
     for (const event of events) {
-      if (reviewUnpainted) break;
       processInputEvent(event);
       if (exited) break;
     }
@@ -586,10 +593,10 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     const submitted = composer.submit();
     if (!submitted.ok) { setStatus(`Cannot submit draft (${submitted.reason}).`); return; }
     const planned = planComposerMutation(state, submitted.text, submitted.requestId, now());
-    if (!planned.ok) {
+    if (!planned.ok || (topOverlay(state)?.kind === "decision-inline" && presented() !== shown)) {
       composer.confirmRefused(submitted.requestId);
-      if (planned.overlay) { reviewUnpainted = true; dispatch({ type: "update-overlay", overlay: planned.overlay }); }
-      setStatus(planned.message);
+      if (!planned.ok && planned.overlay) dispatch({ type: "update-overlay", overlay: planned.overlay });
+      setStatus(planned.ok ? DECISION_DRIFT_NOTICE : planned.message);
       return;
     }
     composerRequestTargets.set(submitted.requestId, planned.mutation.targetKey);
@@ -835,7 +842,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   };
 
   const processInputEvent = (event: InputEvent): void => {
-    for (const effect of adaptInputEvent(event, state, composer.getState(), { now: now(), lastCtrlCAt })) {
+    for (const effect of adaptInputEvent(event, state, composer.getState(), { now: now(), lastCtrlCAt, unseen: presented() !== shown })) {
       applyEffect(effect);
       if (exited) break;
     }

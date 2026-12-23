@@ -564,6 +564,7 @@ export type WorkbenchAction =
       sessionStatus?: string;
       needsControl?: boolean;
       hasControlLease?: boolean;
+      unseen?: boolean;
     }
   | { type: "decision-mark-answered"; decisionKey: string }
   | { type: "swarm-cycle-subview" }

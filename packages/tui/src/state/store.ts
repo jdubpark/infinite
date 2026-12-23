@@ -602,6 +602,7 @@ export function reduceWorkbench(
         sessionStatus: action.sessionStatus,
         needsControl: action.needsControl,
         hasControlLease: action.hasControlLease,
+        unseen: action.unseen,
       });
       let nextState: WorkbenchState = {
         ...state,

@@ -31,6 +31,7 @@ export type DecisionEligibilityContext = {
   sessionStatus?: string;
   needsControl?: boolean;
   hasControlLease?: boolean;
+  unseen?: boolean;
 };
 
 export type DecisionEligibility = {
@@ -191,6 +192,9 @@ export function evaluateDecisionEligibility(
         reason: "Take control of the session before answering.",
       };
     }
+  }
+  if (context.unseen) {
+    return { canAnswer: false, readOnly: false, terminalOnly: false, destructive, multiple, reason: DECISION_DRIFT_NOTICE };
   }
   return { canAnswer: true, readOnly: false, terminalOnly: false, destructive, multiple };
 }

@@ -29,6 +29,8 @@ origin = subprocess.check_output(["git", "remote", "get-url", "origin"], text=Tr
 runner = sys.argv[sys.argv.index("--runner") + 1]
 other = "${primary}" if runner == "${secondary}" else "${secondary}"
 mode = (root / sha).read_text()
+if mode == "busy " + runner:
+    mode = "busy"
 with (root / "calls").open("a") as calls:
     print(sha, runner, file=calls)
 
@@ -63,16 +65,20 @@ command = json.dumps(["npm", "run", "check"], separators=(",", ":"))
 guest = {"base": sha, "snapshot": sha, "envelope": sha, "exit": 0, "mode": "npm",
          "commandSha256": hashlib.sha256(command.encode()).hexdigest(), "profile": {},
          "machine": "fixture-machine", "engine": "fixture-engine"}
-reported = other if mode in ("barrier-wrong", "barrier-busy", "busy") else runner
+reported = other if mode in ("barrier-wrong", "barrier-busy", "busy", "busy-once") else runner
 receipt = {"version": 1, "current": True, "base": sha, "workspace": "fixture-workspace",
            "project": hashlib.sha256(origin.encode()).hexdigest(), "exit": 0, "worktreeChanges": 0,
            "envelope": sha, "runs": [{"runner": reported, "receipt": guest}]}
 with tempfile.NamedTemporaryFile(mode="w", dir=receipts, delete=False) as temp:
     json.dump(receipt, temp)
-prefix = "other-check." if mode in ("barrier-busy", "busy") else ""
+prefix = "other-check." if mode in ("barrier-busy", "busy", "busy-once") else ""
 path = receipts / (prefix + sha + "." + reported + ".json")
 os.replace(temp.name, path)
-if mode in ("barrier-busy", "busy"):
+if mode == "barrier-busy":
+    (root / sha).write_text("busy " + runner)
+if mode == "busy-once":
+    (root / sha).write_text("pass")
+if mode in ("barrier-busy", "busy", "busy-once"):
     print("Dispatch to " + runner + " (archive SHA-256 " + "a" * 64 + ")")
     print("Runner " + runner + " is busy; checkout not sent")
     print("cloud-check: workspace runner pool remained busy until the capacity wait expired")
@@ -158,7 +164,7 @@ async function poolHarness(t: TestContext) {
   const git = (...args: string[]) => gitWith("", ...args);
   let sequence = 0;
   const treeOf = (sha: string) => git("rev-parse", `${sha}^{tree}`);
-  function revision(mode: "barrier" | "hold" | "pass" | "barrier-wrong" | "barrier-busy" | "busy", sameFilesAs?: string) {
+  function revision(mode: "barrier" | "hold" | "pass" | "barrier-wrong" | "barrier-busy" | "busy" | "busy-once" | `busy ${string}`, sameFilesAs?: string) {
     const label = `revision-${++sequence}`;
     const tree = sameFilesAs ? treeOf(sameFilesAs) : gitWith(`100644 blob ${gitWith(label, "hash-object", "-w", "--stdin")}\tfile\n`, "mktree");
     const sha = git("commit-tree", tree, "-m", label);
@@ -363,7 +369,57 @@ test("legacy same-owner job locks tighten to 0600 while unsafe runner or symlink
   assert.equal(h.job(main).attempts, 0);
 });
 
-test("a secondary guest capacity wait can retry on the primary and a different guest's receipt never passes", async t => {
+test("a check that a guest turned away starts on the next idle guest in the same round", async t => {
+  const h = await poolHarness(t);
+  const alone = h.revision(`busy ${primary}`);
+  await h.send(alone, "opened");
+  assert.deepEqual(await h.once(), { code: 0, stderr: "" });
+  assert.deepEqual(h.calls(), [`${alone} ${primary}`, `${alone} ${secondary}`]);
+  assert.equal(h.job(alone).admissionWaits, 1);
+  h.success(alone, secondary);
+
+  const main = h.revision("hold");
+  const pr = h.revision(`busy ${secondary}`);
+  await h.send(main);
+  const worker = h.once();
+  try {
+    await h.running(main);
+    await h.send(pr, "opened", "another-feature");
+    await waitFor("turned away check", () => h.job(pr).admissionWaits === 1);
+    h.release(main);
+  } finally {
+    h.release(main);
+    await worker;
+  }
+  assert.deepEqual(await worker, { code: 0, stderr: "" });
+  assert.deepEqual(h.calls().slice(2, 4), [`${main} ${primary}`, `${pr} ${secondary}`]);
+  h.success(main, primary);
+  h.success(pr, primary);
+});
+
+test("a guest that turned a check away gets it again after a pause while the other guest works", async t => {
+  const h = await poolHarness(t);
+  const main = h.revision("hold");
+  const pr = h.revision("busy-once");
+  await h.send(main);
+  const worker = h.once();
+  try {
+    await h.running(main);
+    await h.send(pr, "opened");
+    await waitFor("second offer", () => h.statuses(pr).includes("success"));
+    assert.deepEqual(h.statuses(main), ["pending"]);
+  } finally {
+    h.release(main);
+    await worker;
+  }
+  assert.deepEqual(await worker, { code: 0, stderr: "" });
+  assert.deepEqual(h.calls(), [`${main} ${primary}`, `${pr} ${secondary}`, `${pr} ${secondary}`]);
+  const retried = h.job(pr);
+  assert.ok(retried.startedAt - retried.lastAdmissionWaitAt >= 5, "the guest got the check again without a pause");
+  h.success(pr, secondary);
+});
+
+test("a secondary guest capacity wait retries on the primary and a different guest's receipt never passes", async t => {
   const h = await poolHarness(t);
   const main = h.revision("barrier-busy");
   const pr = h.revision("barrier-wrong");
@@ -373,13 +429,9 @@ test("a secondary guest capacity wait can retry on the primary and a different g
   assert.equal(h.job(pr).runner, primary);
   assert.match(h.job(pr).error, /receipt does not identify the enrolled guest/);
   assert.deepEqual(h.statuses(pr), ["pending", "error"]);
-  assert.equal(h.job(main).runner, secondary);
-  assert.equal(h.job(main).admissionWaits, 1);
-  assert.equal(h.job(main).attempts, 1);
-  assert.deepEqual(h.statuses(main), ["pending"]);
-  writeFileSync(join(h.dir, main), "pass");
-  assert.deepEqual(await h.once(), { code: 0, stderr: "" });
-  assert.equal(h.job(main).attempts, 2);
+  assert.deepEqual([...new Set(h.calls())].sort(), [`${pr} ${primary}`, `${main} ${secondary}`, `${main} ${primary}`].sort());
+  assert.ok(h.job(main).admissionWaits >= 1);
+  assert.equal(h.job(main).attempts, h.job(main).admissionWaits + 1);
   h.success(main, primary);
 });
 

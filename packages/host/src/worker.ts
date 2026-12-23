@@ -1292,7 +1292,7 @@ const server = createServer((socket) => {
             throw new Refusal("prompt-changed");
           if (!permissionChannel?.owns(request.promptId, request.requestId)) return answer(request);
           if (!request.missionManaged) checkControl(request);
-          if (attention.prompt?.id === request.promptId && staleRevision(request, attention.prompt)) throw new Refusal("prompt-changed");
+          if (!permissionChannel.answered(request.requestId) && staleRevision(request, attention.prompt?.id === request.promptId ? attention.prompt : undefined)) throw new Refusal("prompt-changed");
           return permissionChannel.answer(request);
         });
       } else if (request.op === "team-answer") {

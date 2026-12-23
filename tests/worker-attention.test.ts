@@ -5,11 +5,11 @@ import { existsSync, writeFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { initialAttention, type Prompt } from "@infinite/attention";
+import { initialAttention, oneShotPermissionOption, type Prompt } from "@infinite/attention";
 import { publicAttention, withDefaultAttention } from "../packages/host/src/manager.js";
 import { socketPath } from "../packages/host/src/ipc.js";
 import type { QueueDecision } from "../packages/host/src/decision-queue.js";
-import { promptRevision } from "../packages/host/src/prompt-revision.js";
+import { promptRevision, staleRevision } from "../packages/host/src/prompt-revision.js";
 import { claimControl, startHost, waitFor, type Host } from "./helpers.js";
 import { fixture } from "./team-fixture.js";
 
@@ -315,10 +315,16 @@ test("hook prompts merge only into their own dialog, and never while it is being
     assert.ok(!race.some((s) => s.includes("superseded")), race.join(" "));
     assert.ok(race.includes("prompt-closed/answered-here(host)"), race.join(" "));
 
-    const first = await waitFor(() => attentionOf("answer-replaced"), (a) => a.state === "needs-you" && a.prompt?.hash, 20000);
-    const swapped = await host.fetchApi(`/sessions/${ids["answer-replaced"]}/answer`, "controller", { requestId: randomUUID(), promptId: first.prompt.id, option: 1 });
-    assert.notEqual(swapped.body.result, "closed", JSON.stringify(swapped.body));
-    if (swapped.status !== 200) assert.equal(swapped.body.error, "prompt-changed");
+    let stopped: string | undefined;
+    for (const until = Date.now() + 15000; !stopped && Date.now() < until; ) {
+      const shown = await waitFor(() => attentionOf("answer-replaced"), (a) => a.state === "needs-you" && a.prompt?.hash, 20000);
+      const requestId = randomUUID();
+      const reply = await host.fetchApi(`/sessions/${ids["answer-replaced"]}/answer`, "controller", { requestId, promptId: shown.prompt.id, option: shown.prompt.highlighted === 1 ? 0 : 1 });
+      assert.notEqual(reply.body.result, "closed", JSON.stringify(reply.body));
+      const intents = (await host.fetchApi(`/sessions/${ids["answer-replaced"]}/events?types=input-intent`)).body.events as { data: { requestId?: string } }[];
+      if (reply.status === 409 && intents.some((e) => e.data.requestId === requestId)) stopped = String(reply.body.error);
+    }
+    assert.equal(stopped, "prompt-changed");
     assert.ok((await signals("answer-replaced")).includes("prompt-closed/resolved(hook)"));
     assert.doesNotMatch((await host.fetchApi(`/sessions/${ids["answer-replaced"]}`)).body.screen, /Selected:/);
 
@@ -555,6 +561,7 @@ test("public attention marks only complete Codex command dialogs as delegable", 
   const nonDelegable = publicAttention({ ...attention, state: "needs-you", source: "screen", prompt: { ...prompt, hash: undefined } });
   assert.equal(nonDelegable.prompt?.delegable, undefined);
   assert.equal(publicAttention({ ...attention, state: "needs-you", source: "screen", prompt: { ...prompt, pinned: false } }).prompt?.delegable, undefined);
+  assert.notEqual(promptRevision(prompt), promptRevision({ ...prompt, pinned: false }));
 });
 
 test("a prompt revision changes with each field a decider sees, and with no other field", () => {
@@ -575,6 +582,15 @@ test("a prompt revision changes with each field a decider sees, and with no othe
     { highlighted: 1 }, { pinned: true }, { commandPanel: "claude-bash" }, { revision: "f".repeat(64) }, { delegable: true },
     { tool: { name: "Bash", input: { command: "python3 report.py && rm -rf build" } } },
   ]) assert.equal(promptRevision({ ...base, ...change } as Prompt), revision, JSON.stringify(change));
+
+  const complete = (command: string): Prompt => ({ ...base, tool: { name: "Bash", input: { command }, inputComplete: true } });
+  assert.equal(oneShotPermissionOption(complete("python3 report.py")), 0);
+  assert.equal(promptRevision(complete("python3 report.py")), promptRevision(complete("python3 audit.py")));
+
+  assert.deepEqual(
+    [staleRevision({ revision }, base), staleRevision({}, undefined), staleRevision({ revision }, undefined), staleRevision({ revision }, { ...base, title: "Proceed?" })],
+    [false, false, true, true],
+  );
 });
 
 test("a plain session says what it is doing; one unreadable status never hides the other sessions", { timeout: 60000 }, async () => {

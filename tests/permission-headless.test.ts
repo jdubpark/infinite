@@ -272,8 +272,10 @@ test("the owner's answer is returned once, only to the call it was given for", a
   await w.pre("deploy production", "toolu_1");
   assert.equal(w.channel.exited(0), true);
   const promptId = w.prompts[0];
+  assert.equal(w.channel.answered("a1"), false);
   w.channel.answer({ requestId: "a1", promptId, option: 0 });
   assert.equal(w.resumed, 1);
+  assert.deepEqual([w.channel.answered("a1"), w.channel.answered("a2")], [true, false]);
   await assert.rejects(async () => w.channel.answer({ requestId: "a2", promptId, option: 1 }), /prompt-changed/);
   assert.deepEqual(await w.pre("ls", "toolu_9"), { decision: "deny", reason: PENDING_NOTICE });
   assert.deepEqual(await w.pre("deploy production", "toolu_1"), { decision: "allow" });

@@ -15,8 +15,8 @@ export function withPromptRevision(attention: Attention): Attention {
   return { ...attention, prompt: { ...attention.prompt, revision: promptRevision(attention.prompt) } };
 }
 
-export function staleRevision(request: { revision?: string }, prompt: Prompt): boolean {
-  return request.revision !== undefined && request.revision !== promptRevision(prompt);
+export function staleRevision(request: { revision?: string }, prompt: Prompt | undefined): boolean {
+  return request.revision !== undefined && (prompt === undefined || request.revision !== promptRevision(prompt));
 }
 
 export function sameRevision(live: Prompt | undefined, accepted: Prompt): boolean {

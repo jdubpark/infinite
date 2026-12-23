@@ -8,8 +8,8 @@ Infinite can launch a Claude Code or Antigravity team member in its own Fly Spri
 
 Phase 1 runs Claude Code and Antigravity members entirely inside a Sprite. It covers scouts, project managers, implementers, reviewers, integrators and optional intent checkers. Three kinds of session stay on the host:
 
-- ordinary delivery, which uses the host GitHub proxy,
-- permission coordinators and mission coordinators, because they decide for other sessions;
+- ordinary delivery, which uses the host GitHub proxy.
+- permission coordinators and mission coordinators, because they decide for other sessions.
 - interactive sessions.
 
 A clean optimization relay can place a Claude Code delivery member in a Sprite. Codex reviewers and intent checkers can use a read-only Sprite viewer. Both paths require the [clean relay settings](#clean-relay-roles).
@@ -40,20 +40,26 @@ Only a clean goal cycle can use these paths. The owner must separately approve t
 
 **Codex review.** The model runs in an ephemeral host app-server thread. A fresh Sprite exposes the assigned Git snapshot and team context. The only model tools are `inspect` and `report`. The viewer reads committed content without a shell tool. An approval requires all context pages and the whole unfiltered diff. A missing page, changed assignment or interrupted turn prevents approval. The viewer receives no ChatGPT login.
 
-The installation requires owner approval on Linux.
+A new cycle that assigns Codex requires a verified login. The host keeps an admitted worker queued if the login is unavailable before launch. A busy login cannot invalidate a completed review. Changing either digest in the host configuration still stops delivery.
+
+Only one thread uses the dedicated login at a time. A second worker can wait up to 31 minutes and reports confirmed contention every three minutes. The host can retain an existing verification for at most 36 minutes during contention. A busy login cannot establish the first verification.
+
+The owner must approve the Linux installation.
 
 1. Keep the existing standard Codex profile for `gpt-6.3-astra` at `xhigh`, strong tier, without a fallback. Include `reviewer` and, when required, `intent-checker` in the roles.
 2. Install the stock 0.179.0 executable at `/opt/infinite-codex-reviewer/bin/codex` and the shipped [wrapper](../deploy/ubuntu/codex-reviewer.sh) at `/usr/local/libexec/infinite/codex-reviewer`. Root must own both files and their parent directories. No group or other user may write them. Permit the host service to run only that wrapper with no arguments as the separate `infinite-codex-reviewer` user.
-3. Have the owner sign in separately to the approved ChatGPT account. Use the wrapper's dedicated file login directory and mode checks. Never copy an active provider home, share refresh tokens or add project rules there. The wrapper serializes access to the login and uses a fresh working directory, home, temporary files and database for each process.
+3. Have the owner sign in separately to the approved ChatGPT account. Use the wrapper's dedicated file login directory and mode checks. Never copy an active provider home, share refresh tokens or add project rules there. The wrapper creates a fresh working directory, home, temporary files and database for each process. Install the wrapper from the same release as the host.
 4. Pin the executable's SHA-256 in `sprites.codexReviewer.binarySha256`. Pin `accountSha256` in the same object to the lowercase SHA-256 of the UTF-8 bytes of `JSON.stringify([userId, account.workspaceName, account.planType])` from the approved `account/read` response. Keep both digests in private host configuration. The host checks the wrapper, binary, account, model and restricted thread before it offers the role.
 
 **Delivery.** Add `delivery` only for a strong Claude Code coordinator on a merge project. The source and delivery repository and base branch must agree. Enable host head publication, remove remote overrides and use the matching [GitHub proxy](../scripts/github-proxy.mjs) on the configured loopback boundary. A successful challenge proves that the proxy speaks the expected protocol. GitHub still decides whether the app may act on the repository.
 
-After checks and independent approval, the host can create the run branch at the reviewed head. The delivery member can request inspection, PR creation or merge through the `publication` tool. The host derives the target from the sealed assignment. It sends no GitHub credentials to the member. It records each write attempt before sending it and refuses to adopt an unexpected PR. If a create reply is lost, inspect the remote state before continuing. A lost merge reply needs a fresh observation of the recorded PR. The host also requires a delivery report and validates the resulting commit against the project mirror.
+After checks and independent approval, the host can create the run branch at the reviewed head. The delivery member can request inspection, PR creation or merge through the `publication` tool. The host derives the target from the sealed assignment. It sends no GitHub credentials to the member. It records each write attempt before sending it and refuses to adopt an unexpected PR.
+
+If the host loses a create reply, the member must report a blocker. The owner must check the repository for an existing PR and resolve it manually. This cycle cannot adopt an unconfirmed PR or retry creation. After a lost merge reply, the member can inspect the recorded PR once to confirm the merge. The host also requires a delivery report and validates the resulting commit against the project mirror.
 
 For a clean cycle with delegated permissions, the worker acknowledges each current one-shot allow. This receipt proves only that the worker received the decision. A pending request, a refusal, an owner interrupt, a missing receipt or a change of authority blocks publication. Delivery still requires the approved project policy and independent review. A cycle with any recorded permission decision cannot supply the history for another clean handoff.
 
-The proxy requires passing checks and a clean, mergeable PR without a merge queue. It rechecks the base and submits the reviewed head as GitHub's merge precondition. The base can still move during the write. Keep branch protection enabled. A conflicting result blocks the next cycle. The host bounds rebase verification to 32 commits.
+The host waits for a successful GitHub check summary on the reviewed commit. Repositories without GitHub checks cannot use this merge path. The host also requires a clean, mergeable PR without a merge queue. It rechecks the base and submits the reviewed head as GitHub's merge precondition. The base can still move during the write. Keep branch protection enabled. A conflicting result blocks the next cycle. The host bounds rebase verification to 32 commits.
 
 Inspect `relayReadiness.roleBlockers` in the [project status](cli.md) before starting a new goal. A missing role, unverified account or unavailable publisher keeps the ordinary goal policy in effect. Drain any active clean cycle before changing these settings.
 

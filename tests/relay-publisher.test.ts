@@ -60,6 +60,20 @@ test("a merge uses the configured method and exact head, then checks the resulti
   }
 });
 
+test("a clean PR waits for GitHub to report checks on the reviewed commit", async t => {
+  const f = await relayPublisherFixture(t, { phase: "open" });
+  f.scope.pullRequestUrl = pullRequestUrl;
+  f.remote.rollup = null;
+  const observed = await run(f, "inspect");
+  await assert.rejects(run(f, "merge"), refused);
+  assert.deepEqual(f.writes, []);
+  assert.equal(observed.state, "open");
+  assert.equal(observed.checks, "pending");
+  f.remote.rollup = { state: "SUCCESS" };
+  assert.equal((await run(f, "merge")).state, "merged");
+  assert.equal(f.writes.length, 1);
+});
+
 test("remote drift, ambiguous pull requests, failing checks and loss of authority refuse the write", async t => {
   const f = await relayPublisherFixture(t);
   const { state, remote, scope } = f;

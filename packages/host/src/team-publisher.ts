@@ -36,7 +36,7 @@ export class TeamPublisher {
   publicationTarget(stored: Stored) {
     if (!this.publishHeadsEnabled() || stored.run.replay) return undefined;
     const { run } = stored, project = this.host.config.projects.find(item => item.id === run.projectId);
-    if (run.relayApplied && !this.host.relayDelivery?.canPush(stored)) return undefined;
+    if (run.relayApplied && (run.delivery || project?.team?.delivery) && !this.host.relayDelivery?.canPush(stored)) return undefined;
     const repository = run.delivery?.repository ?? (project?.source?.mode === "github" ? project.source.repository : undefined);
     if (!repository) return undefined;
     return { repository, remoteUrl: mirrorRemoteUrl({ repository }, this.host.config.source?.remoteOverrides?.[run.projectId]) };
@@ -74,7 +74,7 @@ export class TeamPublisher {
     task = (async () => {
       let outcome: Awaited<ReturnType<typeof publishTeamHead>> = { published: false, category: "other" };
       let branch = checkpoint ?? runBranch, diverged = false;
-      const isolated = run.relayApplied === true;
+      const isolated = run.relayApplied === true && !!run.delivery;
       const grantEnv = (ref: string) => {
         const env = hostGithubGrantEnvironment(this.host.config, { sid: `publish:${id}`, project: run.projectId, repo: target.repository, ops: ["push"], refs: [ref] });
         if (isolated && (!env.INFINITE_GITHUB_GRANT || !env.INFINITE_GITHUB_PROXY || ref !== `refs/heads/${runBranch}` ||

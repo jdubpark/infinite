@@ -55,7 +55,7 @@ import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import { assertTeamExecutionIdentity } from "./team-creator.js";
 import type { StartInProject, Stored, TeamServiceOptions } from "./teams.js";
 import { plannerMemoryForRun } from "./memory/planner-context.js";
-import { assertRelayLaunch, relayStartGuard } from "./goal-relay-isolation.js";
+import { assertRelayLaunch, relayStartGuard, requireSpriteConnector } from "./goal-relay-isolation.js";
 import type { RelayPermissionHost } from "./goal-relay-authority.js";
 import { assertRelayPlan, relayWorkspaceSetup, separableProjectContext } from "./goal-relay-placement.js";
 
@@ -725,7 +725,8 @@ export class TeamLauncher {
     const { run } = stored, { manager, config } = this.host;
     const sprites = this.host.options?.sprites, agyReady = sprites?.agy?.ready() === true;
     const placement = searchPlacement(this.host, run, member);
-    if (placement === "waiting" || run.relayApplied && (member.provider ?? run.provider) === "antigravity" && !agyReady) throw new SpriteConnectorHeld();
+    if (placement === "waiting") throw new SpriteConnectorHeld();
+    if (run.relayApplied) requireSpriteConnector(sprites, member.provider ?? run.provider);
     const required = placement === "sprite";
     if (required && !firstLaunch && !member.sprite)
       throw new TeamError(409, "sprite-launch-failed", "The search member lost its Sprite placement.");
@@ -773,13 +774,13 @@ export class TeamLauncher {
       result = { status: "started", name: existing.name, record: existing.record };
     } else if (existing) {
       const { source, seed, spec, context } = existing;
-      if (run.relayApplied && existing.phase === "written" && spec.provider === "antigravity" && !sprites.agy?.ready()) throw new SpriteConnectorHeld();
+      if (run.relayApplied && existing.phase === "written") requireSpriteConnector(sprites, spec.provider);
       result = await sprites.operations.launch({ owner, source, seed, spec, context });
     } else {
       if (this.host.hasLaunch(member)) throw new Error("Missing Sprite operation for an existing session");
       if (!prepared) throw new Error("The Sprite launch has no plan or golden image");
       const { launch, image } = prepared;
-      if (launch.provider === "antigravity" && !sprites.agy?.ready()) throw new SpriteConnectorHeld();
+      requireSpriteConnector(sprites, launch.provider);
       const spec = memberSpec(launch, image.user, sprites.config.connectors);
       const prior = predecessor(run, member);
       const seed = prior ? await memberSeed(member, this.host.prefixFor(run), prior.sprite) : { baseCommit: member.baseCommit };

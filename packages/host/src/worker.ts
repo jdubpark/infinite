@@ -603,12 +603,12 @@ function requestDigest(request: DeliveryRequest | AnswerRequest | TeamAnswerRequ
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
 
-function inputWriter(pty: NonNullable<typeof child>, receipt: StoredReceipt, message?: string) {
+function inputWriter(pty: NonNullable<typeof child>, receipt: StoredReceipt, message?: string, prompt?: Prompt) {
   if (!(pty instanceof SpritePty)) return { delivery: undefined, write: (data: string) => pty.write(data), stop: () => pty.kill("SIGTERM") };
-  const delivery = inputs.begin(receipt, append, message, pty.screenCursor);
+  const delivery = inputs.begin(receipt, append, message, pty.screenCursor, prompt && { prompt, open: () => attention.prompt });
   return {
     delivery,
-    write: (data: string, final = true) => { if (data) pty.write(data, delivery.frame(final)); },
+    write: (data: string, final = true, reviewed = true) => { if (data) pty.write(data, delivery.frame(final, reviewed)); },
     stop: () => pty.kill("SIGTERM", delivery.frame(true)),
   };
 }
@@ -818,7 +818,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     ...(teamRequest || pty instanceof SpritePty ? {} : { result: "refused" as AnswerResult }),
   };
   receipts.set(request.requestId, receipt);
-  const { write, delivery } = inputWriter(pty, receipt);
+  const { write, delivery } = inputWriter(pty, receipt, undefined, prompt);
   const unchanged = () => {
     const now = screenPrompt();
     return now && hashOf(now.fingerprint) === prompt.hash ? now : null;
@@ -889,9 +889,9 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
       if (answerText !== undefined) {
         await sleep(150);
         beforeWrite(false);
-        write(terminal.modes.bracketedPasteMode ? `\x1b[200~${answerText}\x1b[201~` : answerText, false);
+        write(terminal.modes.bracketedPasteMode ? `\x1b[200~${answerText}\x1b[201~` : answerText, false, false);
         beforeWrite(false);
-        write("\r", true);
+        write("\r", true, false);
       }
     }
     const complete = () => {

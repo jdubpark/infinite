@@ -1,8 +1,10 @@
-import type { AnswerResult } from "@infinite/attention";
+import type { AnswerResult, Prompt } from "@infinite/attention";
+import { sameRevision } from "../prompt-revision.js";
 import type { Event, Receipt } from "../types.js";
 import type { FrameReceipt } from "./link-client.js";
 
 export type StoredReceipt = Receipt & { digest: string; result?: AnswerResult };
+export type AcceptedRequest = { prompt: Prompt; open(): Prompt | undefined };
 type Append = (type: Event["type"], data: Event["data"]) => Event;
 type Delivery = {
   receipt: StoredReceipt;
@@ -90,7 +92,7 @@ export class SpriteInputs {
 
   retryStop(id: string) { return this.stops.has(id); }
 
-  begin(receipt: StoredReceipt, append: Append, message?: string, screenCursor?: number) {
+  begin(receipt: StoredReceipt, append: Append, message?: string, screenCursor?: number, accepted?: AcceptedRequest) {
     this.stops.delete(receipt.requestId);
     const waiting = this.waiting;
     const pending: Delivery = { receipt, message };
@@ -101,8 +103,17 @@ export class SpriteInputs {
       record(append, pending, "delivered");
       notify?.();
     }
+    function keep(sameScreen: boolean, reviewed: boolean) {
+      if (!retired && sameScreen && (!reviewed || !accepted || sameRevision(accepted.open(), accepted.prompt))) return true;
+      if (!retired) {
+        retired = true;
+        record(append, pending, "uncertain", true);
+        notify?.();
+      }
+      return false;
+    }
     return {
-      frame(final: boolean): FrameReceipt {
+      frame(final: boolean, reviewed = true): FrameReceipt {
         issued = true;
         return {
           numbered(n) {
@@ -110,15 +121,8 @@ export class SpriteInputs {
             pending.final = final;
             record(append, pending, "uncertain");
           },
-          replay(lastOut) {
-            if (!retired && screenCursor !== undefined && screenCursor === lastOut) return true;
-            if (!retired) {
-              retired = true;
-              record(append, pending, "uncertain", true);
-              notify?.();
-            }
-            return false;
-          },
+          current: () => keep(true, reviewed),
+          replay: lastOut => keep(screenCursor !== undefined && screenCursor === lastOut, reviewed),
           applied() {
             if (final) { applied = true; confirm(); }
           },

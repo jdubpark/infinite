@@ -383,6 +383,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     catch { return "inactive" as const; }
   };
   const headlessChannel = new HeadlessPermissionChannel({ key, target: manager.socketTarget, legacySockets: () => manager.activePermissionSockets(), sessions: manager, services: permissionAgent,
+    requiresReceipt: session => teams.relayDelivery.requiresReceipt(session),
     publication: (session, action) => teams.relayDelivery.request(session, action),
     teamLive: session => teams.permissionAgentLive(session), teamTask: session => teams.permissionAgentTask(session) });
   permissionAgent.headless = headlessChannel;

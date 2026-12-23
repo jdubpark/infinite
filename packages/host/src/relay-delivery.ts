@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { permissionHistory } from "./goal-relay-authority.js";
+import { publicationPermissions } from "./goal-relay-authority.js";
 import { assertRelayLaunch, assertRelayReview } from "./goal-relay-isolation.js";
 import { relayContextReady } from "./goal-relay-placement.js";
 import {
@@ -65,7 +65,7 @@ export class RelayDelivery {
         run.revision !== 1 || run.steering.length || run.decisions.length || run.recovery || run.permissionRecovery ||
         !["reviewing", "delivering"].includes(run.status) || !run.branch.startsWith("infinite/team-") ||
         !run.branch.endsWith("-" + run.id.slice(0, 8)) || run.branch === run.delivery.baseBranch ||
-        !options?.source?.isGithub(run.projectId) || !permissionHistory(config, run.projectId, relayPermissions, [stored]) ||
+        !options?.source?.isGithub(run.projectId) || !publicationPermissions(config, relayPermissions, stored) ||
         !relayContextReady({ config, projectId: run.projectId, projectContexts: manager.projectContexts })) publicationRefused();
     const reviewer = assertRelayReview(stored, config);
     assertRelayLaunch(stored, reviewer, config, options.sprites, relayPermissions);
@@ -111,6 +111,13 @@ export class RelayDelivery {
     attempt.relay = structuredClone(state);
     try { this.host.save(stored); }
     catch (error) { attempt.relay = prior; throw error; }
+  }
+
+  requiresReceipt(session: Session): boolean {
+    const { team } = session;
+    const run = team && this.host.records.get(team.runId)?.run;
+    return !!(team && run?.relayApplied && run.delivery && run.projectId === session.projectId && run.revision === team.revision &&
+      session.runtime?.transport === "sprite" && run.members.some(member => member.memberId === team.memberId && member.sessionId === session.id));
   }
 
   async request(session: Session, action: RelayPublisherOperation) {

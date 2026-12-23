@@ -54,7 +54,7 @@ export type ChannelReply =
   | { result: "not-served" }
   | { result: "none" }
   | ({ result: "owner"; interruptClass: InterruptClass; rule: string; sessionRoot?: string } & Partial<IssuedDecision>)
-  | ({ result: "allow" } & IssuedDecision)
+  | ({ result: "allow"; acknowledge?: true } & IssuedDecision)
   | ({ result: "deny"; code: RejectCode; notice: string; interruptClass?: InterruptClass | "undeliverable" } & Partial<IssuedDecision>)
   | { result: "recorded" }
   | { result: "ok" }
@@ -167,6 +167,7 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
     sessions: Sessions;
     services: PermissionAgentServices;
     teamLive?: (session: Session) => boolean;
+    requiresReceipt?: (session: Session) => boolean;
     publication?: (session: Session, action: RelayPublisherOperation) => Promise<RelayPublication>;
     teamTask?: (session: Pick<Session, "team">) => { title: string; text: string } | undefined;
   }) {}
@@ -433,7 +434,7 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
       return { result: "deny", code: "uncertain", notice: requesterNotice("uncertain"), ...issued };
     }
     pipeline.recordDelivery(outcome.decisionId, "intent", "Headless allow returned to the session's hook.");
-    return { result: "allow", ...issued };
+    return { result: "allow", ...issued, ...(this.options.requiresReceipt?.(session) && { acknowledge: true }) };
   }
 
   async status(): Promise<HeadlessChannelStatus> {

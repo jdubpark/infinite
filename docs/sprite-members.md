@@ -51,6 +51,8 @@ The installation requires owner approval on Linux.
 
 After checks and independent approval, the host can create the run branch at the reviewed head. The delivery member can request inspection, PR creation or merge through the `publication` tool. The host derives the target from the sealed assignment. It sends no GitHub credentials to the member. It records each write attempt before sending it and refuses to adopt an unexpected PR. If a create reply is lost, inspect the remote state before continuing. A lost merge reply needs a fresh observation of the recorded PR. The host also requires a delivery report and validates the resulting commit against the project mirror.
 
+For a clean cycle with delegated permissions, the worker acknowledges each current one-shot allow. This receipt proves only that the worker received the decision. A pending request, a refusal, an owner interrupt, a missing receipt or a change of authority blocks publication. Delivery still requires the approved project policy and independent review. A cycle with any recorded permission decision cannot supply the history for another clean handoff.
+
 The proxy requires passing checks and a clean, mergeable PR without a merge queue. It rechecks the base and submits the reviewed head as GitHub's merge precondition. The base can still move during the write. Keep branch protection enabled. A conflicting result blocks the next cycle. The host bounds rebase verification to 32 commits.
 
 Inspect `relayReadiness.roleBlockers` in the [project status](cli.md) before starting a new goal. A missing role, unverified account or unavailable publisher keeps the ordinary goal policy in effect. Drain any active clean cycle before changing these settings.

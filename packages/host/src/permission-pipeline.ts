@@ -233,6 +233,23 @@ export class HostPermissionPipeline implements PermissionPipeline {
     } catch { return false; }
   }
 
+  relayPublicationClear(projectId: string, taskId: string): boolean {
+    try {
+      if (!this.haltEpochOf || this.haltedOf?.(projectId) !== false) return false;
+      const current = this.coverage(projectId);
+      if (!current.served) return false;
+      for (const request of this.inFlight.values()) if (request.taskId === taskId) return false;
+      return this.journal.taskVerdicts(taskId).every(decision => {
+        if (decision.projectId !== projectId || decision.verdict !== "allow") return false;
+        const recorded = this.state.decision(decision.id);
+        if (recorded?.authorityHash !== current.coverage.authorityHash || recorded.projectId !== projectId ||
+            recorded.taskId !== taskId) return false;
+        const deliveries = this.journal.deliveries(decision.id);
+        return deliveries.at(-1)?.kind === "receipt" && deliveries.every(d => d.kind === "intent" || d.kind === "receipt");
+      });
+    } catch { return false; }
+  }
+
   relayAuthority(projectId: string, previous: readonly string[] = []): string | undefined {
     try {
       if (!this.haltEpochOf || this.haltedOf?.(projectId) !== false) return;

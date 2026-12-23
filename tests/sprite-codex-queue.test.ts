@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import children from "node:child_process";
 import { createHash } from "node:crypto";
-import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import files from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
+import { initialAttention } from "@infinite/attention";
+import { WorkerScreenActivity } from "../packages/host/src/worker-screen-activity.js";
 import { CodexReviewer, startCodexReviewer } from "../packages/host/src/sprites/codex-runtime.js";
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -22,6 +24,7 @@ function install(t: TestContext) {
   writeFileSync(cli, source, { mode: 0o755 });
   writeFileSync(script, readFileSync(shipped, "utf8").replace("/var/lib/infinite-codex-reviewer", root)
     .replace("= infinite-codex-reviewer ]", '= "' + userInfo().username + '" ]')
+    .replace("seconds=15", "seconds=0.1")
     .replace(binary, cli), { mode: 0o755 });
   const { spawn } = children, { createReadStream } = fs, { lstat } = files;
   const workers = new Set<ReturnType<typeof spawn>>();
@@ -75,24 +78,58 @@ test("a waiting Codex worker can cancel and the next worker verifies a fresh thr
   skip: process.platform !== "linux", timeout: 30_000,
 }, async t => {
   const { config } = install(t);
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
   const first = await startCodexReviewer(config, new AbortController().signal, () => {});
   t.after(first.close);
-  const queue = () => {
+  const queue = (progress: (text: string) => void = () => {}) => {
     const stop = new AbortController();
     t.after(() => stop.abort());
     let signal!: () => void;
     const waiting = new Promise<void>(resolve => { signal = resolve; });
-    const thread = startCodexReviewer(config, stop.signal, signal);
+    const thread = startCodexReviewer(config, stop.signal, text => { progress(text); signal(); });
     return { stop, thread, waiting: Promise.race([waiting, thread.then(() => assert.fail("login was still locked"))]) };
   };
   const cancelled = queue();
   await cancelled.waiting;
   cancelled.stop.abort();
   await assert.rejects(cancelled.thread);
-  const next = queue();
+  const timed = queue();
+  await timed.waiting;
+  now += 31 * 60_000;
+  await assert.rejects(timed.thread, /unavailable/);
+  const screen = new WorkerScreenActivity(10_000, now);
+  let attention = initialAttention(new Date(now).toISOString(), true);
+  let notify!: () => void;
+  const renewed = new Promise<void>(resolve => { notify = resolve; });
+  const lines: string[] = [];
+  const next = queue(text => {
+    lines.push(text);
+    screen.noteRenderedOutput(lines, "codex", now);
+    attention = screen.evaluate(attention, lines, "codex", false, now).attention;
+    if (lines.length > 1) notify();
+  });
   await next.waiting;
+  now += 180_000;
+  await renewed;
+  assert.equal(Date.parse(attention.lastActivityAt), now, "the confirmed wait must reach the reviewer silence clock");
   first.close();
   const opened = await next.thread;
   t.after(opened.close);
   assert.notEqual(opened.id, first.id);
+});
+
+test("a queued worker refuses a login whose directory became readable during the wait", {
+  skip: process.platform !== "linux", timeout: 15_000,
+}, async t => {
+  const { config, login } = install(t);
+  const active = await startCodexReviewer(config, new AbortController().signal, () => {});
+  t.after(active.close);
+  let changed = false;
+  await assert.rejects(startCodexReviewer(config, new AbortController().signal, () => {
+    chmodSync(login, 0o755);
+    changed = true;
+    active.close();
+  }), /unavailable/);
+  assert.equal(changed, true);
 });

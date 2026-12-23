@@ -11,7 +11,7 @@ import { viewerArgs } from "./codex-viewer.js";
 import { checkCredentials } from "./guest-input.js";
 import { JsonLines } from "./link-protocol.js";
 
-type ReviewThread = Awaited<ReturnType<typeof openReviewThread>>;
+type StartThread = (signal: AbortSignal, progress: (text: string) => void) => ReturnType<typeof openReviewThread>;
 type ReadResult = { text: string; next: number | null };
 type Evidence = {
   hooks: { url: string; token: string };
@@ -25,12 +25,12 @@ const missing = z.strictObject({ id: z.uuid(), error: z.literal(true) });
 export class CodexReviewLink {
   private readonly lines = new JsonLines();
   private started = false;
-  private stopped = false;
+  private readonly controller = new AbortController();
   private pending?: { id: string; resolve(value?: ReadResult): void };
   private deadline?: NodeJS.Timeout;
   private confirmed = false;
 
-  constructor(private readonly thread: ReviewThread, private readonly team: TeamAssignment, private readonly pins: string[],
+  constructor(private readonly startThread: StartThread, private readonly team: TeamAssignment, private readonly pins: string[],
     private readonly prompt: string, private readonly evidence: Evidence) {}
 
   get completed() { return this.confirmed; }
@@ -40,15 +40,14 @@ export class CodexReviewLink {
   }
 
   close() {
-    this.stopped = true;
+    this.controller.abort();
     clearTimeout(this.deadline);
-    this.thread.close();
     this.pending?.resolve();
     this.pending = undefined;
   }
 
   receive(bytes: Buffer, channel: Channel) {
-    if (this.stopped) return;
+    if (this.controller.signal.aborted) return;
     try {
       for (const frame of this.lines.push(bytes)) {
         clearTimeout(this.deadline);
@@ -56,7 +55,11 @@ export class CodexReviewLink {
           const ready = z.strictObject({ pins: viewerArgs }).parse(frame);
           if (!isDeepStrictEqual(this.pins, ready.pins)) throw new Error("Unexpected Sprite checkout");
           this.started = true;
-          void this.review(channel).catch(() => { if (!this.stopped) channel.stop(); });
+          void this.review(channel).catch(() => {
+            if (this.controller.signal.aborted) return;
+            this.close();
+            channel.stop();
+          });
           continue;
         }
         const result = z.union([output, missing]).parse(frame);
@@ -69,7 +72,10 @@ export class CodexReviewLink {
   }
 
   private async review(channel: Channel) {
-    const { evidence, thread, team } = this;
+    const { evidence, team } = this;
+    const { signal } = this.controller;
+    const thread = await this.startThread(signal, channel.progress);
+    signal.throwIfAborted();
     const nativeId = thread.id;
     await thread.run(this.prompt, {
       started: turnId => {
@@ -77,7 +83,7 @@ export class CodexReviewLink {
         channel.progress("Codex started the isolated review.");
       },
       inspect: args => new Promise(resolve => {
-        if (this.stopped || this.pending) throw new Error("Unavailable Sprite viewer");
+        if (signal.aborted || this.pending) throw new Error("Unavailable Sprite viewer");
         const id = randomUUID();
         this.pending = { id, resolve };
         this.deadline = replyDeadline(20_000, () => { if (this.pending?.id === id) channel.stop(); });
@@ -88,7 +94,7 @@ export class CodexReviewLink {
         limit: "usage", confidence: "corroborated", message: "Codex reported usageLimitExceeded" }); },
       usage: record => { evidence.append("usage", { ...record }); },
       completed: async (turnId, report) => {
-        if (this.stopped || this.pending || !["question", "blocked", team.role === "reviewer" ? "review" : "intent-check"].includes(report.kind))
+        if (signal.aborted || this.pending || !["question", "blocked", team.role === "reviewer" ? "review" : "intent-check"].includes(report.kind))
           throw new Error("Invalid isolated report");
         checkCredentials(report);
         evidence.append("lifecycle", { nativeId, turnId, provider: "codex", turnCompleted: true });

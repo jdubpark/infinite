@@ -13,7 +13,7 @@ import { runnerDirectory } from "../packages/host/src/sprites/launch-guest.js";
 import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
 import {
   encodeLine, helloSchema, hostFrameSchema, JsonLines, pingSchema,
-  type Hello, type HookRequest, type HookResponseFrame, type OutEvent, type RunnerFrame, type Welcome,
+  type Hello, type HookRequest, type HookResponseFrame, type HostFrame, type OutEvent, type RunnerFrame, type Welcome,
 } from "../packages/host/src/sprites/link-protocol.js";
 import { spritePlan } from "../packages/host/src/sprites/member-spec.js";
 import { SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
@@ -42,9 +42,18 @@ function runner(directory: string) {
   let active: WebSocket | undefined;
   let held = false;
   let beat: NodeJS.Timeout | undefined;
+  let batch: HostFrame[] | undefined;
 
   function send(socket: WebSocket, frame: RunnerFrame | Welcome) {
     if (socket.readyState === WebSocket.OPEN) socket.send(Buffer.concat([Buffer.from([1]), Buffer.from(encodeLine(frame))]));
+  }
+  function accept(socket: WebSocket, frames: HostFrame[]) {
+    void store.accept(frames, actions, record => send(socket, record)).then(ack => {
+      if (drop.ack) return;
+      if (!latency.ms) return send(socket, { ack });
+      latency.peak = Math.max(latency.peak, ++latency.pending);
+      setTimeout(() => { latency.pending--; send(socket, { ack }); }, latency.ms);
+    });
   }
   function welcome(socket: WebSocket, hello: Hello["hello"]) {
     assert.ok(store.acceptEpoch(hello.epoch, hello.instance));
@@ -107,12 +116,9 @@ function runner(directory: string) {
                 inputs.push(Buffer.from(frame.d, "base64").toString("utf8"));
                 if (drop.input || drop.enter && inputs.at(-1) === "\r") continue;
               }
-              void store.accept([frame], actions, record => send(socket, record)).then(ack => {
-                if (drop.ack) return;
-                if (!latency.ms) return send(socket, { ack });
-                latency.peak = Math.max(latency.peak, ++latency.pending);
-                setTimeout(() => { latency.pending--; send(socket, { ack }); }, latency.ms);
-              });
+              const frames = batch;
+              if (!frames) accept(socket, [frame]);
+              else if (frames.push(frame) === 1) setImmediate(() => accept(socket, frames.splice(0)));
             }
           }
         }
@@ -135,8 +141,9 @@ function runner(directory: string) {
       clearInterval(beat);
       beat = setInterval(() => { if (active) send(active, { q: Date.now() }); }, 1000);
     },
-    resume() {
+    resume(batched = false) {
       clearInterval(beat);
+      if (batched) batch = [];
       for (const socket of connections) socket.resume();
     },
     hold() { held = true; },
@@ -696,8 +703,6 @@ test("feedback text and its Enter reach the Sprite runner in one frame, however 
   assert.deepEqual([receipt.state, receipt.result], ["delivered", "closed"]);
 }));
 
-const FLOOD = 480;
-
 async function blockAfterOptionKey(t: TestContext, env: Member) {
   const { manager, peer, team, sessionId, saved, output } = env;
   const until = async (reached: () => boolean | Promise<boolean>, failure: string) => {
@@ -716,7 +721,8 @@ async function blockAfterOptionKey(t: TestContext, env: Member) {
   await flood(1);
   await until(() => peer.replies.length === 1, "the runner received no hook reply");
   const size = Buffer.byteLength(encodeLine(peer.replies[0]));
-  assert.ok(size > 12_000, "a hook reply of " + size + " bytes cannot fill the stream");
+  const count = Math.ceil(10 * 1024 * 1024 / size);
+  assert.ok(count <= 1000, "hook replies of " + size + " bytes cannot fill the stream before the worker stops waiting for the dialog to close");
 
   const shown = output("\x1b[?2004h\x1b[2J\x1b[HBash command\r\n  rm -rf build\r\n\r\nDo you want to proceed?\r\n" +
     "  1. Yes\r\n  2. Yes, and don't ask again for rm commands\r\n❯ 3. No, and tell Claude what to do differently\r\n");
@@ -729,27 +735,27 @@ async function blockAfterOptionKey(t: TestContext, env: Member) {
   await until(() => peer.inputs.length === 1, "the option key did not reach the runner");
   const selected = Date.now();
   peer.pause();
-  await flood(FLOOD);
+  await flood(count);
   const closedAt = Date.now();
   const closed = output("\x1b[2J\x1b[HTell Claude what to do differently:\r\n> ");
   await waitFor(async () => saved().spriteOutSeq, cursor => cursor === closed, 20_000);
-  t.diagnostic("hook replies " + FLOOD + " x " + size + " bytes, dialog closed " + (closedAt - selected) + " ms after the option key");
-  return { feedback, call, pending, closedAt };
+  t.diagnostic("hook replies " + count + " x " + size + " bytes, dialog closed " + (closedAt - selected) + " ms after the option key");
+  return { feedback, call, pending, closedAt, replies: count + 1 };
 }
 
 test("feedback waits for a blocked Sprite stream that drains inside the bound, then goes out in one frame", { timeout: 90_000 }, t => withMember(t, async env => {
   const { manager, peer, sessionId } = env;
-  const { feedback, call, pending } = await blockAfterOptionKey(t, env);
+  const { feedback, call, pending, replies } = await blockAfterOptionKey(t, env);
   await new Promise(resolve => setTimeout(resolve, 400));
   assert.deepEqual(peer.inputs, ["\r"]);
   const released = Date.now();
-  peer.resume();
+  peer.resume(true);
   const first = await pending;
   assert.notEqual(first.state, "refused", "the answer was refused with " + first.result + " while its stream waited for a drain");
   const receipt = await waitFor(call, reply => reply.state === "delivered", 20_000);
   assert.deepEqual([receipt.state, receipt.result], ["delivered", "closed"]);
   assert.deepEqual(peer.inputs, ["\r", "\x1b[200~stop\x1b[201~\r"], "the feedback text and its Enter did not reach the runner in one frame");
-  assert.equal(peer.replies.length, FLOOD + 1, "the feedback frame reached the runner before a hook reply the worker wrote first");
+  assert.equal(peer.replies.length, replies, "the feedback frame reached the runner before a hook reply the worker wrote first");
   const frame = manager.events(sessionId, 0, 200, new Set(["input-result"])).events
     .find(event => event.data.requestId === feedback.requestId && event.data.spriteFinal === true);
   assert.ok(frame, "the journal holds no final frame for the answer");
@@ -760,18 +766,18 @@ test("feedback waits for a blocked Sprite stream that drains inside the bound, t
 
 test("feedback is refused when the Sprite stream stays blocked past the bound, and nothing follows the option key", { timeout: 90_000 }, t => withMember(t, async env => {
   const { peer, send } = env;
-  const { call, pending, closedAt } = await blockAfterOptionKey(t, env);
+  const { call, pending, closedAt, replies } = await blockAfterOptionKey(t, env);
   const refused = await pending;
   const waited = Date.now() - closedAt;
   t.diagnostic("answer returned " + waited + " ms after the dialog closed");
   assert.deepEqual([refused.state, refused.result], ["refused", "prompt-changed"], "the answer was not refused while its stream stayed blocked");
   assert.ok(waited >= 1000, "the answer was refused after " + waited + " ms, before the wait for a drain ran out");
   assert.equal(peer.hellos.length, 1, "the link reconnected, so the refusal does not show a blocked stream");
-  peer.resume();
+  peer.resume(true);
   const key = { op: "key", key: "tab", requestId: randomUUID() } as const;
   await waitFor(() => send(key), receipt => receipt.state === "delivered", 20_000);
   assert.deepEqual(peer.inputs, ["\r", "\t"], "a keystroke of the refused answer followed its option key");
-  assert.equal(peer.replies.length, FLOOD + 1);
+  assert.equal(peer.replies.length, replies);
   assert.equal((await call()).state, "uncertain");
   assert.equal(peer.hellos.length, 1);
 }));

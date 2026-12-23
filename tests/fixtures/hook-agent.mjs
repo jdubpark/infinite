@@ -33,6 +33,7 @@ process.stdin.on("data", async (chunk) => {
   const downs = chunk.match(/\x1b\[B/g)?.length ?? 0;
   const ups = chunk.match(/\x1b\[A/g)?.length ?? 0;
   if (downs || ups) {
+    if (mode === "answer-replaced") await post({ hook_event_name: "Stop" });
     highlighted = Math.max(0, Math.min(OPTIONS.length - 1, highlighted + downs - ups));
     process.stdout.write(`\x1b[${OPTIONS.length}A` + rows().map((row) => `\x1b[2K${row}\n`).join(""));
     if (mode === "answer-race") raceHook = permission("rm -rf build");
@@ -71,7 +72,7 @@ if (mode === "expiring-lease") {
     await permission("rm -rf build");
     await sleep(300);
     await permission("git push --force origin main");
-  } else if (mode === "answer-race") draw();
+  } else if (mode === "answer-race" || mode === "answer-replaced") draw();
   else if (mode === "merge") {
     await permission("rm -rf build");
     await sleep(400);

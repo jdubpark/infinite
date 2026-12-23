@@ -5,10 +5,11 @@ import { existsSync, writeFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { initialAttention } from "@infinite/attention";
+import { initialAttention, type Prompt } from "@infinite/attention";
 import { publicAttention, withDefaultAttention } from "../packages/host/src/manager.js";
 import { socketPath } from "../packages/host/src/ipc.js";
 import type { QueueDecision } from "../packages/host/src/decision-queue.js";
+import { promptRevision } from "../packages/host/src/prompt-revision.js";
 import { claimControl, startHost, waitFor, type Host } from "./helpers.js";
 import { fixture } from "./team-fixture.js";
 
@@ -273,13 +274,13 @@ test("feedback text follows the reject option once the dialog closes; mismatched
   }
 });
 
-test("hook prompts merge only into their own dialog, and never while it is being answered", { timeout: 60000 }, async (t) => {
+test("hook prompts merge only into their own dialog, and never while it is being answered; an answer stops when its prompt is replaced", { timeout: 60000 }, async (t) => {
   const gate = await stepGate();
   t.after(() => gate.close());
   const agent = { command: process.execPath, args: [hookAgentScript, "--gate", gate.url] };
   const host = await startHost({ agents: { demo: agent }, config: { attention } });
   try {
-    const modes = ["mismatch", "hook-first", "two-hooks", "answer-race", "merge", "denied"];
+    const modes = ["mismatch", "hook-first", "two-hooks", "answer-race", "answer-replaced", "merge", "denied"];
     const ids: Record<string, string> = Object.fromEntries(modes.map((m) => [m, randomUUID()]));
     await Promise.all(modes.map((m) => host.fetchApi("/sessions", "owner", { requestId: ids[m], provider: "demo", projectId: "rehearsal", title: m, prompt: m })));
     const signals = async (mode: string) =>
@@ -313,6 +314,13 @@ test("hook prompts merge only into their own dialog, and never while it is being
     assert.ok(race.includes("notice/prompt-mismatch[rm -rf build](hook)"), race.join(" "));
     assert.ok(!race.some((s) => s.includes("superseded")), race.join(" "));
     assert.ok(race.includes("prompt-closed/answered-here(host)"), race.join(" "));
+
+    const first = await waitFor(() => attentionOf("answer-replaced"), (a) => a.state === "needs-you" && a.prompt?.hash, 20000);
+    const swapped = await host.fetchApi(`/sessions/${ids["answer-replaced"]}/answer`, "controller", { requestId: randomUUID(), promptId: first.prompt.id, option: 1 });
+    assert.notEqual(swapped.body.result, "closed", JSON.stringify(swapped.body));
+    if (swapped.status !== 200) assert.equal(swapped.body.error, "prompt-changed");
+    assert.ok((await signals("answer-replaced")).includes("prompt-closed/resolved(hook)"));
+    assert.doesNotMatch((await host.fetchApi(`/sessions/${ids["answer-replaced"]}`)).body.screen, /Selected:/);
 
     const merged = await waitFor(() => attentionOf("merge"), (a) => a.prompt?.hash, 20000);
     assert.equal(merged.prompt.title, "Do you want to proceed?");
@@ -547,6 +555,26 @@ test("public attention marks only complete Codex command dialogs as delegable", 
   const nonDelegable = publicAttention({ ...attention, state: "needs-you", source: "screen", prompt: { ...prompt, hash: undefined } });
   assert.equal(nonDelegable.prompt?.delegable, undefined);
   assert.equal(publicAttention({ ...attention, state: "needs-you", source: "screen", prompt: { ...prompt, pinned: false } }).prompt?.delegable, undefined);
+});
+
+test("a prompt revision changes with each field a decider sees, and with no other field", () => {
+  const [yes, no] = [{ index: 0, label: "Yes", role: "accept" as const }, { index: 1, label: "No", role: "reject" as const }];
+  const base: Prompt = {
+    id: 7, kind: "permission", title: "Do you want to proceed?", detail: "Bash command\n  python3 report.py", options: [yes, no],
+    acceptsText: false, source: "screen", hash: "screen-hash", tool: { name: "Bash", input: { command: "python3 report.py" } },
+  };
+  const revision = promptRevision(base);
+  assert.match(revision, /^[a-f0-9]{64}$/);
+  for (const change of [
+    { id: 8 }, { hash: "other" }, { source: "hook" }, { kind: "menu" }, { title: "Proceed?" }, { detail: "Bash command\n  rm -rf build" },
+    { options: [no, yes] }, { options: [{ ...yes, label: "Yes, always" }, no] }, { options: [{ ...yes, role: "accept-always" }, no] },
+    { options: [{ ...yes, index: 2 }, no] }, { acceptsText: true }, { multiSelect: true }, { destructive: { pattern: "rm-recursive-force" } },
+    { tool: { name: "Edit", input: { command: "python3 report.py" } } }, { tool: { ...base.tool!, inputComplete: true } },
+  ]) assert.notEqual(promptRevision({ ...base, ...change } as Prompt), revision, JSON.stringify(change));
+  for (const change of [
+    { highlighted: 1 }, { pinned: true }, { commandPanel: "claude-bash" }, { revision: "f".repeat(64) }, { delegable: true },
+    { tool: { name: "Bash", input: { command: "python3 report.py && rm -rf build" } } },
+  ]) assert.equal(promptRevision({ ...base, ...change } as Prompt), revision, JSON.stringify(change));
 });
 
 test("a plain session says what it is doing; one unreadable status never hides the other sessions", { timeout: 60000 }, async () => {

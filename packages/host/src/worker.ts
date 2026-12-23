@@ -64,7 +64,7 @@ import { TerminalSnapshots } from "./terminal-snapshot.js";
 import { DEFAULT_TERMINAL_SIZE, isPtyTerminalSize, TERMINAL_SIZE_INDEX_FILE, TerminalBarrier, TerminalSizeIndex } from "./terminal-size.js";
 import { ptyTails } from "./pty-tail.js";
 import { describePtySpawnError } from "./pty-preflight.js";
-import { staleRevision, withPromptRevision } from "./prompt-revision.js";
+import { sameRevision, staleRevision, withPromptRevision } from "./prompt-revision.js";
 import { SignalIndex } from "./signal-index.js";
 import { CODEX_ENVIRONMENT_STATE_FILE, nativeCodexObserverArgs, prepareCodexWorkerExecution, startNativeCodex } from "./native-codex.js";
 import { startNativeOpenCode, validateNativeOpenCodeArgs } from "./native-opencode.js";
@@ -839,7 +839,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     if (teamRequest && Date.parse(teamRequest.expiresAt) <= Date.now()) throw new Refusal("prompt-changed");
     if (teamRequest) checkControl(teamRequest);
     else if (controlChangeGeneration !== acceptedControlGeneration) throw new Refusal("control-lost");
-    if (state.status !== "running" || child !== pty) throw new Refusal("prompt-changed");
+    if (state.status !== "running" || child !== pty || (reviewedScreen && !sameRevision(attention.prompt, prompt))) throw new Refusal("prompt-changed");
     if (teamRequest && (!session.team || session.team.runId !== teamRequest.assignment.runId ||
         session.team.memberId !== teamRequest.assignment.memberId || session.team.revision !== teamRequest.assignment.revision ||
         session.team.role !== teamRequest.assignment.role || session.team.taskId !== teamRequest.assignment.taskId))
@@ -1292,6 +1292,7 @@ const server = createServer((socket) => {
             throw new Refusal("prompt-changed");
           if (!permissionChannel?.owns(request.promptId, request.requestId)) return answer(request);
           if (!request.missionManaged) checkControl(request);
+          if (attention.prompt?.id === request.promptId && staleRevision(request, attention.prompt)) throw new Refusal("prompt-changed");
           return permissionChannel.answer(request);
         });
       } else if (request.op === "team-answer") {

@@ -199,6 +199,7 @@ export function selectionShape(decision: QueueDecision | undefined): string {
   if (decision.kind === "session") {
     return JSON.stringify([
       decision.prompt.id,
+      decision.prompt.revision ?? "",
       Boolean(decision.terminalOnly),
       Boolean(decision.prompt.destructive),
       decision.prompt.destructive?.pattern ?? "",

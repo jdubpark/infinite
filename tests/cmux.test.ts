@@ -267,6 +267,9 @@ test("cmux answers only a fresh explicit native approval and never approves on d
   await assert.rejects(f.sessions.call(f.id, { op: "answer", requestId: randomUUID(), promptId: originalPrompt, option: 0, ...control }), { code: "prompt-changed" });
   assert.equal(f.mutations().length, 0);
   const pending = await f.sessions.get(f.id);
+  assert.equal(pending.attention.prompt!.revision, undefined);
+  await assert.rejects(f.sessions.call(f.id, { op: "answer", requestId: randomUUID(), promptId: pending.attention.prompt!.id, revision: "a".repeat(64), option: 2, ...control }), { code: "prompt-changed" });
+  assert.equal(f.mutations().length, 0);
   const answered = await f.sessions.call<Receipt & { result: string }>(f.id, { op: "answer", requestId: randomUUID(), promptId: pending.attention.prompt!.id, option: 2, ...control });
   assert.equal(answered.state, "delivered"); assert.equal(answered.result, "closed");
   assert.deepEqual(f.mutations().filter(row => row.method.startsWith("feed.")).map(row => row.params), [{ request_id: "permission-one", mode: "deny" }]);

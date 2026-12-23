@@ -146,13 +146,13 @@ function rig(mutant?: Invariant) {
       if (!accepted || client.answerGeneration === undefined) return;
       const id = "answer-" + finals.size;
       const entry: Answer = { id, accepted, unsent: new Set(), changed: false, interrupted: false };
-      const delivery = inputs.begin(intent(id, "answer"), mutant === "honest-receipt" ? unrecorded : append, undefined, client.screenCursor,
-        mutant === "bound-frame" ? undefined : { prompt: accepted, open: () => mutant === "current-delivered" ? undefined : live });
+      const delivery = inputs.begin(intent(id, "answer"), mutant === "honest-receipt" ? unrecorded : append, undefined, client.screenCursor);
+      const rule = mutant === "bound-frame" ? undefined : () => mutant !== "current-delivered" && sameRevision(live, accepted);
       const total = keys + (feedback ? 2 : 0);
       answers.push(entry);
       for (let index = 0; index < total; index++) {
         const text = id + "/" + index, reviewed = index < keys;
-        const receipt = delivery.frame(index === total - 1, reviewed);
+        const receipt = delivery.frame(index === total - 1, reviewed ? rule : undefined);
         frames.set(text, { answer: entry, reviewed });
         finals.set(id, text);
         if (reviewed) entry.unsent.add(text);

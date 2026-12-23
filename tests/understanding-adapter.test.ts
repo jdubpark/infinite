@@ -165,8 +165,8 @@ const folders = {
   cache: join(process.env.XDG_CACHE_HOME || join(home, ".cache"), "gh"),
   data: join(process.env.XDG_DATA_HOME || join(home, ".local", "share"), "gh"),
 };
-for (const folder of Object.values(folders)) { mkdirSync(folder, { recursive: true }); writeFileSync(join(folder, "device-id"), "fixture"); }
 appendFileSync(${JSON.stringify(receipt)}, JSON.stringify({ read, home, telemetry: process.env.GH_TELEMETRY ?? null, ...folders }) + "\\n");
+for (const folder of Object.values(folders)) { mkdirSync(folder, { recursive: true }); writeFileSync(join(folder, "device-id"), "fixture"); }
 if (read === "pull requests") process.stdout.write("[]");
 else if (read === "deployments") process.stdout.write(JSON.stringify([{ id: 11, environment: "production", sha: "${"a".repeat(40)}", created_at: "2026-10-21T10:00:00Z" }]));
 else process.stdout.write(JSON.stringify([{ state: "success", environment: "production", created_at: "2026-10-21T10:01:00Z" }]));

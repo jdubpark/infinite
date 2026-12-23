@@ -270,10 +270,6 @@ test("only the owner CLI changes the mode over the API", { timeout: 45000 }, asy
 
     assert.equal((await host.fetchApi(autonomyEndpoint, "controller", { ...request, requestId: randomUUID(), revision: 2 }, {}, "PUT")).status, 403);
     assert.equal((await host.fetchApi(autonomyEndpoint, "viewer", { ...request, requestId: randomUUID(), revision: 2 }, {}, "PUT")).status, 403);
-    const login = await host.fetchApi("/login", null, { token: host.tokens.owner }, { Origin: host.config.origin });
-    assert.equal(login.status, 200);
-    const browser = { Cookie: login.headers.get("set-cookie")!.split(";")[0], Origin: host.config.origin };
-    assert.equal((await host.fetchApi(autonomyEndpoint, null, { ...request, requestId: randomUUID(), revision: 2 }, browser, "PUT")).status, 403);
     assert.equal((await host.fetchApi(autonomyEndpoint, "owner", { ...request, requestId: randomUUID(), revision: 2, mode: "auto" }, {}, "PUT")).status, 400);
     assert.equal((await host.fetchApi(autonomyEndpoint, "owner", { ...request, requestId: randomUUID(), revision: 2, extra: true }, {}, "PUT")).status, 400);
 

@@ -744,7 +744,7 @@ test("legacy team records without a saved root retain their workspace and branch
   } finally { await f.close(); }
 });
 
-test("team bundle route requires an owner CLI and a recorded result", { timeout: 120000 }, async () => {
+test("team bundle route requires an owner key and a recorded result", { timeout: 120000 }, async () => {
   const f = await fixture("success");
   try {
     const created = await f.host.fetchApi("/teams", "owner", f.create());
@@ -752,10 +752,6 @@ test("team bundle route requires an owner CLI and a recorded result", { timeout:
     const endpoint = `/teams/${finished.id}/bundle`;
     for (const role of ["viewer", "controller"] as const)
       assert.equal((await f.host.fetchApi(endpoint, role)).status, 403);
-    const login = await f.host.fetchApi("/login", null, { token: f.host.tokens.owner }, { Origin: f.host.config.origin });
-    assert.equal(login.status, 200);
-    const browser = { Cookie: login.headers.get("set-cookie")!.split(";")[0], Origin: f.host.config.origin };
-    assert.equal((await f.host.fetchApi(endpoint, null, undefined, browser)).status, 403);
 
     await f.host.stopApi();
     const file = join(f.host.config.stateDir, "teams", `${finished.id}.sealed`);

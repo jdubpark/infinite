@@ -157,7 +157,7 @@ const configSchema = z
     }).strict().optional(),
     port: z.number().int().min(0).max(65535),
     origin: z.url(),
-    browserSessions: z.boolean().default(true),
+    browserSessions: z.boolean().optional(),
     stateDir: z.string(),
     runDir: z.string(),
     socketDir: z.string().min(1).optional(),

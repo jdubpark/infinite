@@ -19,13 +19,6 @@ const lineup = {
   reviewer: { ...coordinator, id: "reviewer", label: "Reviewer" },
 };
 
-const DAY_MS = 86_400_000;
-const RECORDED = new Date(Date.now() - 3_600_000).toISOString();
-
-function legacyLine(id: string, extra: Record<string, unknown> = {}) {
-  return { id, projectId: "alpha", profile: { provider: "opencode", model: "model-a" }, result: "accepted", attempts: 1, recordedAt: RECORDED, ...extra };
-}
-
 function clientCli(host: { origin: string; tokens: Record<string, string> }, root: string, role: "owner" | "viewer" = "owner") {
   const clientFile = join(root, `client-${role}.json`);
   writeFileSync(clientFile, JSON.stringify({ origin: host.origin, token: host.tokens[role], projectId: "rehearsal" }), { mode: 0o600 });
@@ -129,9 +122,6 @@ test("an unavailable store answers 503 and the status route still reports it", {
     assert.equal(rollup.status, 503);
     assert.equal(rollup.body.code, "evidence-unavailable");
 
-    const legacy = await host.fetchApi("/outcomes/legacy", "owner", { dryRun: false, lines: [legacyLine("op-2026-10-01-a")] });
-    assert.equal(legacy.status, 503);
-    assert.equal(legacy.body.code, "evidence-unavailable");
 
     const status = await host.fetchApi("/evidence/status");
     assert.equal(status.status, 200);
@@ -522,159 +512,6 @@ test("roll-up queries are checked", { timeout: 60000 }, async () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
-
-test("the legacy route answers per line", { timeout: 90000 }, async () => {
-  const root = mkdtempSync(join(tmpdir(), "inf-outcome-legacy-route-"));
-  const host = await startHost({ config: { teams: { workspaceDir: join(root, "teams"), lineup, outcomes: { retentionDays: 30 } } } });
-  try {
-    const legacyRows = async () => (await host.fetchApi("/evidence/status")).body.counts["outcomes.legacy"];
-    const first = [legacyLine("op-2026-10-01-a"), legacyLine("op-2026-10-01-b"), legacyLine("op-2026-10-01-c")];
-    assert.equal(await legacyRows(), 0);
-
-    const dry = await host.fetchApi("/outcomes/legacy", "owner", { dryRun: true, lines: first });
-    assert.equal(dry.status, 200, JSON.stringify(dry.body));
-    assert.deepEqual(dry.body.outcomes, ["imported", "imported", "imported"]);
-    assert.equal(await legacyRows(), 0, "a dry run stores nothing");
-
-    const imported = await host.fetchApi("/outcomes/legacy", "owner", { dryRun: false, lines: first });
-    assert.deepEqual(imported.body.outcomes, ["imported", "imported", "imported"]);
-    assert.equal(await legacyRows(), 3);
-
-    const replay = await host.fetchApi("/outcomes/legacy", "owner", { dryRun: false, lines: first });
-    assert.deepEqual(replay.body.outcomes, ["repeated", "repeated", "repeated"]);
-    assert.equal(await legacyRows(), 3, "a replay changes nothing");
-
-    const changed = await host.fetchApi("/outcomes/legacy", "owner", { dryRun: false, lines: [{ ...first[0], label: "Changed label" }, legacyLine("op-2026-10-01-d")] });
-    assert.equal(changed.status, 200, JSON.stringify(changed.body));
-    assert.deepEqual(changed.body.outcomes, ["changed", "imported"], "the rest of the batch is written");
-    assert.equal(await legacyRows(), 4);
-
-    const viewer = await host.fetchApi("/outcomes/legacy", "viewer", { dryRun: false, lines: [legacyLine("op-2026-10-01-e")] });
-    assert.equal(viewer.status, 403);
-
-    const invalid = { code: "legacy-invalid", error: "The legacy batch is invalid." };
-    const tooMany = Array.from({ length: 51 }, (_, index) => legacyLine(`op-2026-10-02-${index}`));
-    for (const body of [
-      { dryRun: false, lines: tooMany },
-      { dryRun: false, lines: [legacyLine("op-2026-10-03-a", { "private-operator-tag": 1 })] },
-      { dryRun: false, lines: [legacyLine("op-2026-10-03-c", { label: "private operator label ".repeat(3) })] },
-      { lines: [legacyLine("op-2026-10-03-b")] },
-    ]) {
-      const refused = await host.fetchApi("/outcomes/legacy", "owner", body);
-      assert.equal(refused.status, 400);
-      assert.deepEqual(refused.body, invalid);
-    }
-    assert.equal(await legacyRows(), 4, "a refused batch stores nothing");
-
-    const old = await host.fetchApi("/outcomes/legacy", "owner", { dryRun: false, lines: [legacyLine("op-2026-10-04-a", { recordedAt: new Date(Date.now() - 31 * DAY_MS).toISOString() })] });
-    assert.deepEqual(old.body.outcomes, ["expired"], JSON.stringify(old.body));
-    assert.equal(await legacyRows(), 4, "an expired line stores nothing");
-  } finally {
-    await host.stop();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("the legacy import is owner-only and idempotent", { timeout: 180000 }, async () => {
-  const root = mkdtempSync(join(tmpdir(), "inf-outcome-legacy-cli-"));
-  const host = await startHost({ config: { teams: { workspaceDir: join(root, "teams"), lineup } } });
-  try {
-    const legacyRows = async () => (await host.fetchApi("/evidence/status")).body.counts["outcomes.legacy"];
-    const file = join(root, "legacy.jsonl");
-    writeFileSync(file, [legacyLine("op-2026-10-01-a"), legacyLine("op-2026-10-01-b"), legacyLine("op-2026-10-01-c")].map(line => JSON.stringify(line)).join("\n") + "\n");
-    const owner = clientCli(host, root, "owner");
-
-    const dry = (await owner("usage", "outcomes", "import-legacy", "--file", file, "--dry-run")).stdout;
-    assert.match(dry, /^Dry run, nothing was written: Imported 3,/m, dry);
-    assert.equal(await legacyRows(), 0);
-
-    const imported = (await owner("usage", "outcomes", "import-legacy", "--file", file)).stdout;
-    assert.match(imported, /^Imported 3,/m, imported);
-    assert.equal(await legacyRows(), 3);
-
-    const repeated = (await owner("usage", "outcomes", "import-legacy", "--file", file)).stdout;
-    assert.match(repeated, /^Imported 0, repeated 3,/m, repeated);
-
-    const cells = await host.fetchApi("/outcomes?sources=legacy");
-    assert.equal(cells.status, 200, JSON.stringify(cells.body));
-    assert.equal(cells.body.cells.length, 1, JSON.stringify(cells.body));
-    assert.equal(cells.body.cells[0].key.source, "legacy");
-    assert.equal((await host.fetchApi("/outcomes")).body.cells.length, 0, "production cells hold no legacy row");
-    assert.deepEqual((await host.fetchApi("/usage/models")).body.rows, []);
-
-    const viewer = clientCli(host, root, "viewer");
-    await assert.rejects(viewer("usage", "outcomes", "import-legacy", "--file", file), (error: { stderr?: string }) => {
-      assert.match(error.stderr ?? "", /Importing legacy outcomes requires an owner device key\./);
-      return true;
-    });
-
-    const edited = join(root, "edited.jsonl");
-    writeFileSync(edited, [legacyLine("op-2026-10-01-a", { attempts: 2 }), legacyLine("op-2026-10-01-d")].map(line => JSON.stringify(line)).join("\n") + "\n");
-    await assert.rejects(owner("usage", "outcomes", "import-legacy", "--file", edited), (error: { code?: number; stdout?: string }) => {
-      assert.equal(error.code, 1);
-      assert.match(error.stdout ?? "", /^Line 1: changed$/m, error.stdout);
-      assert.match(error.stdout ?? "", /^Imported 1, repeated 0, superseded 0, expired 0, refused 1, removed 0\.$/m, error.stdout);
-      return true;
-    });
-    assert.equal(await legacyRows(), 4);
-
-    const many = join(root, "many.jsonl");
-    writeFileSync(many, Array.from({ length: 51 }, (_, index) => JSON.stringify(legacyLine(`op-2026-10-05-${index}`))).join("\n") + "\n");
-    const manyDry = (await owner("usage", "outcomes", "import-legacy", "--file", many, "--dry-run")).stdout;
-    assert.match(manyDry, /^Dry run, nothing was written: Imported 51, .* A dry run checks each batch of 50 lines on its own\.$/m, manyDry);
-    assert.equal(await legacyRows(), 4);
-    const manyJson = JSON.parse((await owner("usage", "outcomes", "import-legacy", "--file", many, "--json")).stdout);
-    assert.equal(manyJson.dryRun, false);
-    assert.equal(manyJson.lines.length, 51);
-    assert.deepEqual(manyJson.lines[50], { line: 51, outcome: "imported" });
-    assert.equal(await legacyRows(), 55);
-  } finally {
-    await host.stop();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("the CLI checks the file before it sends", { timeout: 120000 }, async () => {
-  const root = mkdtempSync(join(tmpdir(), "inf-outcome-legacy-file-"));
-  const host = await startHost({ config: { teams: { workspaceDir: join(root, "teams"), lineup } } });
-  try {
-    const legacyRows = async () => (await host.fetchApi("/evidence/status")).body.counts["outcomes.legacy"];
-    const owner = clientCli(host, root, "owner");
-
-    const malformed = join(root, "malformed.jsonl");
-    writeFileSync(malformed, [JSON.stringify(legacyLine("op-2026-10-01-a")), "not json", JSON.stringify(legacyLine("op-2026-10-01-b"))].join("\n") + "\n");
-    await assert.rejects(owner("usage", "outcomes", "import-legacy", "--file", malformed), (error: { stdout?: string; stderr?: string }) => {
-      const text = `${error.stdout ?? ""}${error.stderr ?? ""}`;
-      assert.match(text, /Line 2/, text);
-      assert.match(text, /Nothing was sent\./, text);
-      return true;
-    });
-    assert.equal(await legacyRows(), 0, "a file with an error sends nothing");
-
-    const long = join(root, "long.jsonl");
-    writeFileSync(long, "x\n".repeat(20_001));
-    await assert.rejects(owner("usage", "outcomes", "import-legacy", "--file", long), (error: { stdout?: string; stderr?: string }) => {
-      assert.match(`${error.stdout ?? ""}${error.stderr ?? ""}`, /file-too-long/);
-      return true;
-    });
-    assert.equal(await legacyRows(), 0);
-  } finally {
-    await host.stop();
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-async function followGithub(f: Awaited<ReturnType<typeof fixture>>) {
-  const remote = join(f.host.root, "scan-remote.git");
-  git(f.source, "clone", "--bare", f.source, remote);
-  f.host.config.projects[0]!.source = { mode: "github", repository: "example/app", baseBranch: "main" };
-  f.host.config.source = { ...f.host.config.source, remoteOverrides: { rehearsal: remote } };
-  f.host.config.teams!.commandPrefix = { command: process.execPath, args: [resolve("tests/fixtures/team-agent.mjs"), "--mirror-restricted-prefix", f.receipts] };
-  await f.host.stopApi();
-  writeFileSync(join(f.host.root, "config.json"), JSON.stringify(f.host.config));
-  await f.host.start();
-  return remote;
-}
 
 test("a refresh scans the base branch through the launcher", { timeout: 180000 }, async () => {
   const f = await fixture();

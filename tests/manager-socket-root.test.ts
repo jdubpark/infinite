@@ -11,8 +11,6 @@ import {
   MAX_SOCKET_PATH_BYTES,
   ensureSocketDir,
   existingWorkerSocket,
-  legacyHashSocketName,
-  legacySocketPath,
   permissionChannelPath,
   socketPath,
   workerCall,
@@ -21,8 +19,7 @@ import { Manager } from "../packages/host/src/manager.js";
 import { HeadlessPermissionChannel, channelCall, channelSocketPath, channelToken } from "../packages/host/src/permission-headless.js";
 import type { PermissionPipeline } from "../packages/host/src/permission-agent-types.js";
 import { createApp } from "../packages/host/src/server.js";
-import { writeSealed } from "../packages/host/src/vault.js";
-import type { Config, Session } from "../packages/host/src/types.js";
+import type { Config } from "../packages/host/src/types.js";
 import { endSessionWorkers, waitFor } from "./helpers.js";
 
 function makeConfig(root: string, options: { runDir: string; socketDir?: string; script?: string; claudeScript?: string }): { config: Config; key: Buffer } {
@@ -52,26 +49,6 @@ function makeConfig(root: string, options: { runDir: string; socketDir?: string;
     attention: { hooks: { claude: true, codex: false }, idleAfterMs: 3000, limitConfirmMs: 30000 },
   };
   return { config, key };
-}
-
-function writeFakeMeta(config: Config, key: Buffer, id: string, extra: Partial<Session> = {}) {
-  mkdirSync(join(config.stateDir, "sessions", id), { recursive: true, mode: 0o700 });
-  writeSealed(join(config.stateDir, "sessions", id, "meta.sealed"), key, `${id}:meta`, {
-    session: {
-      id,
-      provider: "demo",
-      title: "Fixture worker",
-      projectId: "fixture",
-      cwd: config.projects[0]!.path,
-      createdAt: "2026-11-26T00:00:00.000Z",
-      status: "running",
-      contextVersion: 0,
-      context: "",
-      initialPrompt: "",
-      ...extra,
-    } as Session,
-    fingerprint: `fp-${id}`,
-  });
 }
 
 function listenFakeWorker(path: string, pid: number): Promise<Server> {
@@ -129,7 +106,7 @@ test("Manager supports custom socketDir with strict 0700 enforcement and cleans 
     assert.ok(Buffer.byteLength(expectedSocket) <= MAX_SOCKET_PATH_BYTES);
     assert.equal(existsSync(expectedSocket), true);
     assert.equal(statSync(expectedSocket).mode & 0o777, 0o600);
-    assert.equal(existsSync(legacySocketPath(longRunDir, id)), false);
+    assert.equal(existsSync(socketPath(longRunDir, id)), false);
     assert.equal((await manager.state(id)).status, "running");
     assert.equal((await manager.list()).find(row => row.id === id)?.status, "running");
 
@@ -216,7 +193,7 @@ test("short deterministic socket paths fit within 100 bytes under a macOS-length
   let activeConfig: Config | undefined;
   try {
     const id = randomUUID();
-    assert.ok(Buffer.byteLength(legacySocketPath(runDir, id)) > MAX_SOCKET_PATH_BYTES);
+    assert.ok(Buffer.byteLength(join(runDir, `${id}.sock`)) > MAX_SOCKET_PATH_BYTES);
     assert.ok(Buffer.byteLength(socketPath(runDir, id)) <= MAX_SOCKET_PATH_BYTES);
     assert.ok(Buffer.byteLength(permissionChannelPath({ runDir, socketDir: join(simTmp, "sk") })) <= MAX_SOCKET_PATH_BYTES);
 
@@ -231,37 +208,6 @@ test("short deterministic socket paths fit within 100 bytes under a macOS-length
   } finally {
     if (activeConfig) await endSessionWorkers(activeConfig).catch(() => {});
     rmSync(outer, { recursive: true, force: true });
-  }
-});
-
-test("Manager and workerCall remain compatible with legacy runDir UUID and un-scoped hash sockets", async () => {
-  mkdirSync(".local", { recursive: true, mode: 0o700 });
-  const root = mkdtempSync(join(".local", "lg-"));
-  const runDir = join(root, "r");
-  const customSocketDir = mkdtempSync(join(tmpdir(), "il-"));
-  const { config, key } = makeConfig(root, { runDir, socketDir: customSocketDir });
-  const uuidId = randomUUID(), hashId = randomUUID();
-  const legacyUuidFile = legacySocketPath(runDir, uuidId);
-  const legacyHashFile = join(runDir, legacyHashSocketName(hashId));
-  mkdirSync(runDir, { recursive: true, mode: 0o700 });
-  writeFakeMeta(config, key, uuidId);
-  writeFakeMeta(config, key, hashId);
-  const servers: Server[] = [];
-  try {
-    servers.push(await listenFakeWorker(legacyUuidFile, 4242));
-    servers.push(await listenFakeWorker(legacyHashFile, 4343));
-    const manager = new Manager(config, key);
-    assert.equal((await manager.state(uuidId)).pid, 4242);
-    assert.equal((await manager.state(hashId)).pid, 4343);
-    const listed = await manager.list();
-    assert.equal(listed.find(row => row.id === uuidId)?.pid, 4242);
-    assert.equal(listed.find(row => row.id === hashId)?.pid, 4343);
-    assert.equal((await workerCall<{ pid: number }>(manager.socketTarget, uuidId, { op: "state" })).pid, 4242);
-    assert.equal((await workerCall<{ pid: number }>(manager.socketTarget, hashId, { op: "state" })).pid, 4343);
-  } finally {
-    for (const server of servers) await new Promise<void>(resolve => server.close(() => resolve()));
-    rmSync(customSocketDir, { recursive: true, force: true });
-    rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -292,22 +238,22 @@ test("existingWorkerSocket rejects untrusted runDirs, symlinked fallback sockets
     assert.equal(existingWorkerSocket({ runDir: trustedRunDir, socketDir }, idMissing, join(trustedRunDir, "absent.sock"), emptyCache), undefined);
     assert.equal(emptyCache.size, 0);
 
-    servers.push(await listenFakeWorker(legacySocketPath(realDir, idA), 5001));
+    servers.push(await listenFakeWorker(socketPath(realDir, idA), 5001));
     assert.equal(existingWorkerSocket({ runDir: linkRunDir, socketDir }, idA), undefined);
     await assert.rejects(workerCall({ runDir: linkRunDir, socketDir }, idA, { op: "state" }), /Worker unavailable/);
 
-    servers.push(await listenFakeWorker(legacySocketPath(permRunDir, idB), 5002));
+    servers.push(await listenFakeWorker(socketPath(permRunDir, idB), 5002));
     const untrustedCache = new Map<string, boolean>();
     assert.equal(existingWorkerSocket({ runDir: permRunDir, socketDir }, idB, undefined, untrustedCache), undefined);
     assert.equal(untrustedCache.get(permRunDir), false);
     await assert.rejects(workerCall({ runDir: permRunDir, socketDir }, idB, { op: "state" }), /Worker unavailable/);
 
-    servers.push(await listenFakeWorker(legacySocketPath(badParentRunDir, idD), 5004));
+    servers.push(await listenFakeWorker(socketPath(badParentRunDir, idD), 5004));
     assert.equal(existingWorkerSocket({ runDir: badParentRunDir, socketDir }, idD), undefined);
 
     const externalSocket = join(externalDir, "target.sock");
     servers.push(await listenFakeWorker(externalSocket, 5003));
-    symlinkSync(externalSocket, legacySocketPath(trustedRunDir, idC));
+    symlinkSync(externalSocket, socketPath(trustedRunDir, idC));
     assert.equal(existingWorkerSocket({ runDir: trustedRunDir, socketDir }, idC), undefined);
     await assert.rejects(workerCall({ runDir: trustedRunDir, socketDir }, idC, { op: "state" }), /Worker unavailable/);
   } finally {

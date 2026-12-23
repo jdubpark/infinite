@@ -375,10 +375,13 @@ test("an evaluator whose working copy cannot be prepared settles the run without
     const kept = readFileSync(config, "utf8");
     writeFileSync(config, `${kept}\n[broken\n`);
     const teams = f.openTeam();
-    teams.start();
     const cause = (view: { events: { text: string }[] }) => view.events.filter(event => /working copy could not be prepared \([a-z-]+\)/.test(event.text));
-    await waitFor(() => Promise.resolve(teams.get(f.run.id)), current => cause(current).length > 0 || TERMINAL.includes(current.status), 60000);
-    writeFileSync(config, kept);
+    const loop = scheduler(teams), step = loop.step.bind(teams);
+    loop.step = async stored => {
+      if (cause(teams.get(f.run.id)).length > 0) writeFileSync(config, kept);
+      await step(stored);
+    };
+    teams.start();
     const view = await waitFor(() => Promise.resolve(teams.get(f.run.id)), current => TERMINAL.includes(current.status), 60000);
     teams.close();
     assert.equal(view.status, "ready-for-review", JSON.stringify(view.events.slice(-5)));

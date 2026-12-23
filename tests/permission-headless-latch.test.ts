@@ -11,6 +11,7 @@ import { live, rig } from "./headless-rig.js";
 import { waitFor } from "./helpers.js";
 
 async function failJournal(r: Awaited<ReturnType<typeof rig>>, id: string) {
+  await workerCall(r.config.runDir, id, { op: "snapshot" });
   const events = join(r.config.stateDir, "sessions", id, "events");
   const files = readdirSync(events).map(name => join(events, name));
   for (const file of files) chmodSync(file, 0o400);

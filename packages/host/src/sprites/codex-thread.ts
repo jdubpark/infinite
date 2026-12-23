@@ -34,6 +34,9 @@ const subscription = z.object({
   account: z.object({ type: z.literal("chatgpt"), planType: z.string().min(1), workspaceName: z.string().nullable() }),
   requiresOpenaiAuth: z.literal(true), userId: z.string().min(1),
 });
+const routingReady = z.strictObject({
+  reason: z.literal("workspaceRoutingReady"), authMode: z.literal("chatgpt"), planType: z.string().min(1),
+});
 const message = z.object({
   method: z.string().optional(), id: z.union([z.int(), z.string()]).optional(), params: z.record(z.string(), z.unknown()).optional(),
   result: z.unknown().optional(), error: z.unknown().optional(),
@@ -80,11 +83,22 @@ export async function openReviewThread(child: ChildProcessWithoutNullStreams, ac
     if (stopped || !child.stdin.writable) throw failed();
     child.stdin.write(JSON.stringify(value) + "\n");
   }
+  let awaitingRouting = false;
+  let planType: string | undefined;
+  function matchPlan(plan: string) {
+    if (planType !== undefined && plan !== planType) throw failed();
+    planType = plan;
+  }
   async function next() {
-    const { value } = await incoming.next();
-    if (!value || stopped || value.error !== undefined ||
-        ["model/rerouted", "account/updated", "error", "thread/closed", "account/login/completed"].includes(value.method ?? "")) throw failed();
-    return value;
+    for (;;) {
+      const { value } = await incoming.next();
+      if (!value || stopped || value.error !== undefined ||
+          ["model/rerouted", "error", "thread/closed", "account/login/completed"].includes(value.method ?? "")) throw failed();
+      if (value.method !== "account/updated") return value;
+      if (!awaitingRouting || value.id !== undefined || value.result !== undefined) throw failed();
+      matchPlan(routingReady.parse(value.params).planType);
+      awaitingRouting = false;
+    }
   }
   async function call(method: string, params: object) {
     const id = ++request;
@@ -100,12 +114,14 @@ export async function openReviewThread(child: ChildProcessWithoutNullStreams, ac
     const { account, userId } = subscription.parse(await call("account/read", { refreshToken: false }));
     const digest = createHash("sha256").update(JSON.stringify([userId, account.workspaceName, account.planType])).digest("hex");
     if (digest !== accountSha256) throw failed();
+    matchPlan(account.planType);
   }
   try {
     signal?.throwIfAborted();
     z.object({ userAgent: z.string().startsWith("infinite_reviewer/0.179.0 "), codexHome: z.literal("/var/lib/infinite-codex-reviewer/login") })
       .parse(await call("initialize", { clientInfo: { name: "infinite_reviewer", version: "1" }, capabilities: { experimentalApi: true } }));
     send({ method: "initialized" });
+    awaitingRouting = true;
     await verifyAccount();
     const { thread } = threadReceipt.parse(await call("thread/start", {
       model: reviewModel, modelProvider: "openai", allowProviderModelFallback: false,

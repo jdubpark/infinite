@@ -73,12 +73,12 @@ test("a first upload that outlasts the startup inactivity bound completes while 
     mkdirSync(join(laptop, `d${d}`), { recursive: true });
     for (let f = 0; f < 100; f++) writeFileSync(join(laptop, `d${d}`, `f${f}.txt`), `${d}:${f}\n`);
   }
-  const bound = 2000, commit = host.projectSync.commit.bind(host.projectSync);
-  host.projectSync.commit = (async (...args: Parameters<typeof commit>) => { await delay(3 * bound); return commit(...args); }) as typeof commit;
+  const bound = 8000, commit = host.projectSync.commit.bind(host.projectSync);
+  host.projectSync.commit = (async (...args: Parameters<typeof commit>) => { await delay(bound + 2000); return commit(...args); }) as typeof commit;
   try {
     const started = Date.now();
     await startSyncService({ kind: "direct", origin: host.origin, token: host.tokens.owner, projectId: "rehearsal", root: laptop, stateFile, storeDir: join(root, "sync", "rehearsal-store"), startupInactivityMs: bound });
-    assert.ok(Date.now() - started > 3 * bound, "the first upload outlasted the inactivity bound");
+    assert.ok(Date.now() - started > bound, "the first upload outlasted the inactivity bound");
     assert.equal(readFileSync(join(host.config.projects[0].path, "d1/f99.txt"), "utf8"), "1:99\n");
   } finally {
     if (existsSync(stateFile)) stopSyncService(stateFile);

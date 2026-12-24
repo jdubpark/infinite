@@ -20,6 +20,7 @@ import {
 } from "../render/layout.js";
 import { getKeyHints } from "../input/keymap.js";
 import { formatUncertainNotice, getUncertainMutations } from "../state/actions.js";
+import { DECISION_DRIFT_NOTICE } from "../state/decision-queue.js";
 import {
   currentDeepView,
   topOverlay,
@@ -378,17 +379,20 @@ function renderRailOverlay(
 
 function resolveReceiptSlotContent(ctx: ViewRenderContext): { text: string; style: Style } | null {
   const { state, theme, composer } = ctx;
+  const drift = state.statusMessage === DECISION_DRIFT_NOTICE
+    && (topOverlay(state)?.kind === "decision-inline" || (!currentDeepView(state) && state.activeWorkspace === "decisions"));
+  const prefix = drift ? `${DECISION_DRIFT_NOTICE} ` : "";
   if (composer.lock === "uncertain") {
     const reqPart = composer.uncertainRequestId ? ` (req ${composer.uncertainRequestId.slice(0, 8)})` : "";
     return {
-      text: `▲ Delivery unconfirmed${reqPart} · read-only lock · Ctrl+R mark unsent · Ctrl+X discard`,
+      text: `${prefix}▲ Delivery unconfirmed${reqPart} · read-only lock · Ctrl+R mark unsent · Ctrl+X discard`,
       style: theme.styles.needsYou,
     };
   }
   const uncertain = getUncertainMutations(state.mutations)[0];
   if (uncertain) {
     return {
-      text: `▲ ${formatUncertainNotice(uncertain)}`,
+      text: `${prefix}▲ ${formatUncertainNotice(uncertain)}`,
       style: theme.styles.needsYou,
     };
   }

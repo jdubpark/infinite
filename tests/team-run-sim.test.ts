@@ -6,6 +6,7 @@ import type { Counts } from "./outcome-sim-script.js";
 import { simulate, type Variant, Violation } from "./fixtures/team-run-sim.js";
 import { registerGoalPlanSimulator } from "./fixtures/goal-plan-sim.js";
 import "./fixtures/delivery-review-sim.js";
+import "./fixtures/plan-credential-sim.js";
 
 const DEFAULT_SEEDS = 50;
 const ONLY = process.env.TEAM_SIM_SEED;

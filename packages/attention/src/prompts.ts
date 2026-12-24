@@ -34,6 +34,35 @@ export function normalisedLines(text?: string): string[] {
   return (text ?? "").split("\n").map((l) => l.replace(/\s+/g, " ").trim()).filter(Boolean);
 }
 
+const CLOSERS: Record<string, string> = { "\"": "\"", "`": "`", "(": ")", "{": "}" };
+
+function fingerprintLines(lines: string[]): string[] {
+  const open: string[] = [];
+  const rows: string[] = [];
+  for (const line of lines) {
+    let row = "";
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i], top = open.at(-1);
+      if (top === "<<" || (top === "'" && c !== "'")) row += c;
+      else if (c === top || (c === "'" && (top === "'" || top === "$'"))) { row += c; open.pop(); }
+      else if (c === "\\") { row += line.slice(i, i + 2); i++; }
+      else if ((c === " " || c === "\t") && !open.length) {
+        while (line[i + 1] === " " || line[i + 1] === "\t") i++;
+        row += " ";
+      } else {
+        row += c;
+        if (top === "$'") continue;
+        const quoted = top === "\"", closer = CLOSERS[c];
+        if (c === "<" && line[i + 1] === "<" && !quoted) open.push("<<");
+        else if (c === "'" && !quoted) open.push(line[i - 1] === "$" ? "$'" : "'");
+        else if (closer && (!quoted || c === "`" || line[i - 1] === "$")) open.push(closer);
+      }
+    }
+    if (row.trim()) rows.push(row.trim());
+  }
+  return rows;
+}
+
 function isCleanBoundaryChar(code: number): boolean {
   return (
     code === 0x20 ||
@@ -134,7 +163,7 @@ export function detectPrompt(lines: string[], provider: Provider): DetectedPromp
     return {
       kind, title, detail, options, highlighted, acceptsText, multiSelect, pinned,
       ...(panel ? { commandPanel: "claude-bash" as const } : {}),
-      fingerprint: [title, ...(panel?.detailLines ?? normalisedLines(detail)), ...options.map((o) => o.label)].join("\n"),
+      fingerprint: [title, ...(panel?.detailLines ?? fingerprintLines(detailLines)), ...options.map((o) => o.label)].join("\n"),
       blockStart: start, blockEnd: end,
     };
   }

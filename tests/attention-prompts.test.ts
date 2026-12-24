@@ -251,3 +251,62 @@ test("an indented footer at the option column is not a continuation", () => {
   assert.ok(p);
   assert.deepEqual(p.options.map((o) => o.label), ["Alpha", "Beta"]);
 });
+
+const codexCommand = (...rows: string[]) =>
+  detectPrompt(screen("codex-command").flatMap(line => line === "  npm test" ? rows.map(row => `  ${row}`) : [line]), "codex")!;
+
+test("a screen-read command keeps the spacing that can change its arguments", () => {
+  const differ: Array<[string[], string[]]> = [
+    [['cat "report 1"'], ['cat "report  1"']],
+    [["cat 'report 1'"], ["cat 'report  1'"]],
+    [["cat report\\ 1"], ["cat report\\  1"]],
+    [['cat "$(printf \'%s\' "report 1")"'], ['cat "$(printf \'%s\' "report  1")"']],
+    [["cat $'it\\'s 1'"], ["cat $'it\\'s  1'"]],
+    [[`cat report${String.fromCharCode(0xa0)}1`], ["cat report 1"]],
+    [['git commit -m "first line', 'report 1"'], ['git commit -m "first line', 'report  1"']],
+    [["cat <<EOF", "report 1", "EOF"], ["cat <<EOF", "report  1", "EOF"]],
+  ];
+  for (const [a, b] of differ) {
+    assert.notEqual(codexCommand(...a).fingerprint, codexCommand(...b).fingerprint, a.join("\n"));
+  }
+  const same: Array<[string, string]> = [
+    ['cat   "report 1"   -n', 'cat "report 1" -n'],
+    ['cat "$(printf \'%s\' "report 1")"   -n', 'cat "$(printf \'%s\' "report 1")" -n'],
+    ["npm run  check", "npm run check"],
+  ];
+  for (const [a, b] of same) {
+    assert.equal(codexCommand(a).fingerprint, codexCommand(b).fingerprint, a);
+  }
+});
+
+test("a screen-read fingerprint reads the whole detail past the display limit", () => {
+  const long = "x".repeat(2100);
+  const a = codexCommand(`cat "${long}" "a  b" "c d"`);
+  const b = codexCommand(`cat "${long}" "a b" "c  d"`);
+  assert.equal(a.detail, b.detail);
+  assert.notEqual(a.fingerprint, b.fingerprint);
+});
+
+const boxedCommand = (rows: string[], options: { widen?: number; heading?: string; blankRows?: number } = {}) => {
+  const { widen = 0, heading = "Bash command", blankRows = 0 } = options;
+  const lines = screen("claude-permission").flatMap(line => {
+    if (line.startsWith("╭")) return [line, ...Array(blankRows).fill(`│${" ".repeat(line.length - 2)}│`)];
+    if (line.includes("Bash command")) return [`│ ${heading}`.padEnd(line.length - 1) + "│"];
+    if (line.includes("rm -rf build")) return rows.map(row => `│   ${row}`.padEnd(line.length - 1) + "│");
+    return [line];
+  });
+  return detectPrompt(lines.map(line => line.startsWith("│")
+    ? `${line.slice(0, -1)}${" ".repeat(widen)}│`
+    : /^[╭╰]/.test(line) ? `${line.slice(0, -1)}${"─".repeat(widen)}${line.slice(-1)}` : line), "claude")!;
+};
+
+test("a boxed dialog keeps its fingerprint when only its width changes and a moved row break is a new prompt", () => {
+  const command = 'cat "report  1"';
+  assert.equal(boxedCommand([command]).fingerprint, boxedCommand([command], { widen: 20 }).fingerprint);
+  const heading = "Bash command for the project's report";
+  const headed = boxedCommand([command], { heading }).fingerprint;
+  assert.equal(headed, boxedCommand([command], { heading, widen: 20 }).fingerprint);
+  assert.equal(headed, boxedCommand([command], { heading, blankRows: 2 }).fingerprint);
+  assert.notEqual(boxedCommand(["rm -rf build", "/"]).fingerprint, boxedCommand(["rm -rf build /"]).fingerprint);
+  assert.notEqual(boxedCommand([command]).fingerprint, boxedCommand(['cat "report 1"']).fingerprint);
+});

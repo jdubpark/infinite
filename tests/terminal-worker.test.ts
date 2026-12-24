@@ -8,6 +8,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import headless from "@xterm/headless";
 import { WebSocket } from "ws";
 import { hashToken } from "../packages/host/src/config.js";
+import { existingWorkerSocket } from "../packages/host/src/ipc.js";
 import { Manager } from "../packages/host/src/manager.js";
 import { connectTerminals, terminalPages } from "../packages/host/src/terminal-stream.js";
 import { writeSealed } from "../packages/host/src/vault.js";
@@ -819,4 +820,31 @@ test("a live terminal stream outlasts one unavailable state read and ends after 
   } finally {
     rmSync(stateDir, { recursive: true, force: true });
   }
+});
+
+test("a request split inside a multi-byte character across two socket reads is typed as sent", { timeout: 30_000 }, async () => {
+  const worker = await fixture("demo");
+  try {
+    const line = "한국어 漢字 테스트";
+    const bytes = Buffer.from(JSON.stringify({ op: "input", requestId: randomUUID(), text: line + "\n" }) + "\n");
+    const split = bytes.indexOf(Buffer.from("漢")) + 1;
+    const path = existingWorkerSocket(worker.runDir, worker.id);
+    assert.ok(path, "the worker socket exists");
+    const reply = await new Promise<string>((resolve, reject) => {
+      let received = "";
+      const socket = createConnection(path, () => {
+        socket.write(bytes.subarray(0, split), () => setTimeout(() => socket.write(bytes.subarray(split)), 300));
+      });
+      socket.setEncoding("utf8");
+      socket.on("data", chunk => { received += chunk; });
+      socket.on("end", () => resolve(received));
+      socket.on("error", reject);
+    });
+    const parsed = JSON.parse(reply) as { result?: Receipt; error?: string };
+    assert.equal(parsed.result?.state, "delivered", parsed.error);
+    const prefix = "RECEIVED \x1b[200~";
+    const output = await waitFor(async () => worker.output(), text => text.includes(prefix) && text.indexOf("\r\n", text.indexOf(prefix)) >= 0);
+    const start = output.indexOf(prefix) + prefix.length;
+    assert.equal(output.slice(start, output.indexOf("\r\n", start)), line, "the worker typed different text than the request carried");
+  } finally { await worker.stop(); }
 });

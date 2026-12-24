@@ -22,6 +22,7 @@ import { canonical, readSyncState, startSyncService, stopSyncService, syncServic
 import { localProjectPath } from "./mirrored-projects.js";
 import type { ProjectSourceStatus } from "./project-source.js";
 import { boundTeamProject, forgetBoundTeamProject, handleTeamClientCommand } from "./team-cli.js";
+import { handleProjectClientCommand } from "./project-cli.js";
 import { handleBoardClientCommand, projectsLines } from "./board-cli.js";
 import { handleSwarmClientCommand } from "./swarm-cli.js";
 import { handleUnderstandingCommand } from "./understanding-cli.js";
@@ -490,10 +491,10 @@ async function attach(api: ReturnType<typeof createClientApi>, config: ClientCon
     if (process.stdout.isTTY) process.stdout.write("\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l\x1b[?25h\x1b[0m\r\n");
   }
 }
-const CLIENT_COMMANDS = new Set(["pair", "resume", "monitor", "recover", "projects", "start", "mission", "board", "tui", "decisions", "swarm", "open", "understand", "list", "usage", "cost", "evidence", "fuse", "resources", "close", "sync", "pull", "team", "repo", "routine", "autonomy", "routing", "signal", "halt", "egress", "permissions", "goal", "eval", "duels", "search"]);
+const CLIENT_COMMANDS = new Set(["pair", "resume", "monitor", "recover", "projects", "start", "mission", "board", "tui", "decisions", "swarm", "open", "understand", "list", "usage", "cost", "evidence", "fuse", "resources", "close", "sync", "pull", "team", "repo", "add", "new", "routine", "autonomy", "routing", "signal", "halt", "egress", "permissions", "goal", "eval", "duels", "search"]);
 export interface ParsedClientArgs { command: string; args: string[]; options: Record<string, string | boolean>; includes: string[] }
 const CLIENT_STRING_OPTIONS = new Set(["--client-config", "--project", "--workspace", "--title", "--token-file", "--machine", "--access-id", "--access-secret-file", "--output", "--prd", "--provider", "--setup-json", "--check-json", "--linear-team", "--linear-project", "--handoff", "--request-id", "--pending", "--head", "--processes-stopped", "--identity", "--revision", "--file", "--relationship", "--delivery", "--source", "--repository", "--base-branch", "--merge-method", "--teamwork", "--permissions", "--permission-scope", "--permission-limit", "--role", "--autonomy", "--profile", "--run", "--by", "--sources", "--days", "--judge", "--pairs", "--judge-minutes", "--member", "--issue", "--commit", "--at", "--reason", "--withdraw", "--goal", "--mission", "--kind", "--task", "--since", "--direction", "--note", "--set", "--limit", "--before", "--after", "--version", "--evaluator", "--routing", "--routing-value", "--routing-contributor", "--routing-points", ...PILOT_OPTIONS]);
-const CLIENT_BOOLEAN_OPTIONS = new Set(["--pilot", "--detach", "--host", "--json", "--local-ui", "--takeover", "--laptop", "--cloud", "--stop", "--status", "--apply", "--force", "--watch", "--yes", "--logs", "--board", "--all", "--clear-direction", "--wrong", "--rejected", "--raised", "--keep-paused", "--no-mouse"]);
+const CLIENT_BOOLEAN_OPTIONS = new Set(["--pilot", "--detach", "--host", "--json", "--local-ui", "--takeover", "--laptop", "--cloud", "--stop", "--status", "--apply", "--force", "--watch", "--yes", "--logs", "--board", "--all", "--clear-direction", "--wrong", "--rejected", "--raised", "--keep-paused", "--no-mouse", "--public"]);
 export function clientCommandCandidate(args: readonly string[]): string | undefined {
   for (let index = 0; index < args.length; index++) {
     const token = args[index];
@@ -530,7 +531,8 @@ export function parseClientArgs(argv: string[]): ParsedClientArgs {
   if (command === "sync" && positional.length) throw new Error("infinite sync takes no arguments; run it inside the checkout and choose the project with --project ID");
   if (command === "pull" && positional.length > 1) throw new Error("infinite pull takes at most one project ID");
   if (options["--watch"] && command !== "resources") throw new Error("--watch applies to infinite resources");
-  if (options["--yes"] && command !== "close") throw new Error("--yes applies to infinite close");
+  if (options["--yes"] && command !== "close" && command !== "new") throw new Error("--yes applies to infinite close and infinite new");
+  if (options["--public"] && command !== "new") throw new Error("--public applies to infinite new");
   if (options["--logs"] && command !== "team") throw new Error("--logs applies to infinite team status or infinite team watch");
   if (options["--logs"] && options["--json"]) throw new Error("Use either --logs or --json"); if (options["--board"] && (command !== "team" || options["--logs"] || options["--json"])) throw new Error(command !== "team" ? "--board applies to infinite team watch" : options["--logs"] ? "Use either --board or --logs" : "Use either --board or --json");
   if (command === "resources" && positional.length) throw new Error("infinite resources takes no arguments");
@@ -766,6 +768,7 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
     } catch { console.error("[Infinite] The standalone infinite-cmux launcher is unavailable. Install and pair it before using infinite cmux."); process.exitCode = 1; }
     return true;
   }
+  if (clientCommandCandidate(argv) === "new" && argv.some(arg => /^--(?:config|provider)(?:=|$)/.test(arg))) return false;
   const progress = startupProgress();
   let transport: ClientTransport | undefined;
   try {
@@ -812,6 +815,7 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
     if (command === "eval") return await handleEvalClientCommand(positional, options, api);
     if (command === "duels") return await handleDuelClientCommand(positional, options, api);
     if (command === "team" || command === "repo") return await handleTeamClientCommand(command, positional, options, config, api, path, argv);
+    if (command === "add" || command === "new") return await handleProjectClientCommand(command, positional, options, config, api, path, argv);
     if (command === "swarm") return await handleSwarmClientCommand(positional, options, api);
     if (command === "tui" || command === "decisions" || command === "open") return await handleTuiClientCommand(command, positional, options, config, api, path);
     if (command === "list") {

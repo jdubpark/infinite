@@ -3,6 +3,7 @@ import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "r
 import { useRouter } from "expo-router";
 import { api, connectionKey, type Connection, type Me, type ProjectGroup, type ProjectGroupList, type ProjectGroupSuggestion } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
+import { Button } from "../../components/Button";
 import { GroupHeader, TopBar } from "../../components/Glass";
 import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
@@ -30,6 +31,7 @@ export function ProjectsList({ connection }: { connection: Connection }) {
       <Text style={s.title} accessibilityRole="header">Projects</Text>
       {sections.visible.map(group => <ProjectRow key={group.id} group={group} onPress={() => open(group)} />)}
       {!poll.loading && poll.online && !sections.visible.length ? <Text style={s.note}>No projects are available on this machine.</Text> : null}
+      {owner && poll.data?.me.capabilities?.projectSetup ? <View style={s.add}><Button secondary title="Add project" onPress={() => router.push({ pathname: "/projects/add", params: { machine } })} /></View> : null}
       {owner && sections.suggestions.length ? <View>
         <GroupHeader title="Suggestions" count={sections.suggestions.length} />
         {sections.suggestions.map((suggestion: ProjectGroupSuggestion) => <CombineRow key={suggestion.groupIds.join("+")} connection={connection}
@@ -69,6 +71,7 @@ const s = StyleSheet.create({
   main: { flex: 1, minWidth: 0, gap: 3 },
   rowTitle: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
   detail: { fontSize: 12, lineHeight: 17, color: theme.colors.mutedInk },
+  add: { marginVertical: 12 },
   note: { marginVertical: 12, fontSize: 12, lineHeight: 17, color: theme.colors.mutedInk },
   message: { marginVertical: 8, fontSize: 12, lineHeight: 17, color: theme.colors.error },
 });

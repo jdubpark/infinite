@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -12,15 +12,17 @@ import { restoreSprite } from "../packages/host/src/sprites/worker-recording.js"
 import { watchSpriteResume } from "../packages/host/src/sprites/worker-link-watch.js";
 import { SpriteWorkerStarts, workerGone } from "../packages/host/src/sprites/worker-resume-state.js";
 import { createEntryRoute, MAX_ATTEMPT_POSTS, MAX_ATTEMPT_READ_CALLS } from "../packages/host/src/team-entry-route.js";
+import { teamReportEnvelopeSchema } from "../packages/host/src/team-types.js";
 import { TerminalSnapshots } from "../packages/host/src/terminal-snapshot.js";
 import type { Bootstrap, Session, WorkerState } from "../packages/host/src/types.js";
 import { Journal, unseal } from "../packages/host/src/vault.js";
+import { createTeamReportRoute } from "../packages/host/src/worker-team-report.js";
 import { fixture } from "./sprite-launch-fake.js";
 
-async function interrupted(t: TestContext) {
+async function interrupted(t: TestContext, role: "implementer" | "project-manager" = "implementer") {
   const { dir, key, apiUrl, config } = await fixture(t);
   const id = randomUUID(), name = "member";
-  const team = { memberId: randomUUID(), runId: randomUUID(), revision: 1, role: "implementer", entryTools: true } as const;
+  const team = { memberId: randomUUID(), runId: randomUUID(), revision: 1, role, entryTools: true } as const;
   const session: Session = {
     id, team, provider: "claude", title: "Member", projectId: "fixture", cwd: dir, status: "starting",
     createdAt: new Date().toISOString(), contextVersion: 1, context: "", initialPrompt: "Work",
@@ -49,7 +51,7 @@ async function interrupted(t: TestContext) {
   t.after(() => terminal.dispose());
   const journal = new Journal(join(dir, "events"), key, id);
   const restore = () => restoreSprite(bootstrap, dir, journal, terminal, new TerminalSnapshots(terminal), () => "");
-  return { team, journal, restore };
+  return { team, journal, restore, bootstrap };
 }
 
 test("a published Sprite session can resume before the first worker writes its status or journal", async t => {
@@ -61,6 +63,42 @@ test("a published Sprite session can resume before the first worker writes its s
   assert.equal(recovered.recordedRunning, false);
   assert.equal(journal.seq, 0);
 });
+
+for (const kind of ["screened", "unscreened"] as const) {
+  test(`a replacement Sprite worker preserves the original receipt for ${kind} plans`, async t => {
+    const { team, journal, restore, bootstrap } = await interrupted(t, "project-manager");
+    const { runId, memberId, revision } = team;
+    const summary = kind === "screened" ? ["sk", "q".repeat(24)].join("-") : "Update the file.";
+    const envelope = teamReportEnvelopeSchema.parse({
+      requestId: randomUUID(), runId, memberId, revision,
+      report: { kind: "plan", summary, tasks: [
+        { id: "write", title: "Write a file", instructions: "Write a.txt", paths: ["a.txt"], dependsOn: [] },
+      ] },
+    });
+    const expected = { requestId: envelope.requestId, digest: createHash("sha256").update(JSON.stringify(envelope)).digest("hex") };
+    let liveReceipt: typeof expected | undefined;
+    const live = createTeamReportRoute(bootstrap, journal.key, {
+      running: () => true, receipt: () => liveReceipt, readRefusal: () => undefined,
+      record(value, receipt) {
+        assert.equal(value.report.kind, kind === "screened" ? "plan-credential-refusal" : "plan");
+        journal.append("team-report", value);
+        liveReceipt = receipt;
+      },
+    });
+    const accepted = await live(envelope);
+    assert.deepEqual(liveReceipt, expected);
+    const recovered = await restore();
+    assert.ok(recovered);
+    assert.deepEqual(recovered.report, expected);
+    const retry = createTeamReportRoute(bootstrap, journal.key, {
+      running: () => false, receipt: () => recovered.report, readRefusal: () => undefined,
+      record: () => assert.fail("A retry wrote a second report"),
+    });
+    assert.deepEqual(await retry(envelope), accepted);
+    await assert.rejects(retry({ ...envelope, report: { ...envelope.report, summary: "Changed plan." } }), { status: 409 });
+    assert.equal(journal.seq, 1);
+  });
+}
 
 test("a replacement worker keeps entry receipts and per-attempt post and read limits", async t => {
   const { team, journal, restore } = await interrupted(t);

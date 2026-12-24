@@ -5,12 +5,15 @@ import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
+import { EventOutbox } from "../packages/host/src/evidence/outbox.js";
+import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
+import { HookPayloadError } from "../packages/host/src/hooks.js";
 import { spritesConfigSchema } from "../packages/host/src/sprites/config.js";
 import { checkCredentials } from "../packages/host/src/sprites/guest-input.js";
 import type { SpritesService } from "../packages/host/src/sprites/service.js";
 import { assignment } from "../packages/host/src/team-kernel.js";
 import { TEAM_CONTEXT_PATH } from "../packages/host/src/team-prompts.js";
-import { teamReportEnvelopeSchema, type TeamMember, type TeamRun } from "../packages/host/src/team-types.js";
+import { PLAN_VERIFICATION_REFUSAL, teamReportEnvelopeSchema, type LiveTeamReport, type TeamMember, type TeamRun } from "../packages/host/src/team-types.js";
 import type { Stored, TeamService } from "../packages/host/src/teams.js";
 import { createTeamReportRoute } from "../packages/host/src/worker-team-report.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
@@ -36,6 +39,10 @@ function plan(label = marker) {
 }
 
 type Plan = ReturnType<typeof plan>;
+function withoutVerification({ verification: _verification, ...draft }: Plan) {
+  return draft;
+}
+
 function matchingPlan(text = header()) {
   const draft = plan();
   draft.tasks[1]!.instructions += " " + text;
@@ -48,14 +55,19 @@ function containsRejectedText(value: unknown) {
 }
 
 type Scheduler = { record(id: string): Stored; step(stored: Stored): Promise<void> };
-function fixture(ownerText?: string) {
+function fixture({ ownerText, configuredChecks }: { ownerText?: string; configuredChecks?: boolean } = {}) {
   const f = schedulerFixture();
   f.run.headCommit = f.run.baseCommit;
   f.run.parallelismCeiling = 2;
   f.run.titleSource = "request";
   f.config.teams!.stallMinutes = 60;
-  f.config.projects[0]!.team = { checks: [], establishChecks: true };
-  f.run.establishChecks = true;
+  if (configuredChecks) {
+    f.config.projects[0]!.team = { checks: [{ command: "node", args: ["--check", "configured.js"] }] };
+    f.run.members[0]!.verificationRefused = true;
+  } else {
+    f.config.projects[0]!.team = { checks: [], establishChecks: true };
+    f.run.establishChecks = true;
+  }
   let sprites: SpritesService | undefined;
   if (ownerText) {
     f.run.objective = ownerText;
@@ -101,7 +113,7 @@ function fixture(ownerText?: string) {
     const context: unknown = JSON.parse(readFileSync(join(member.cwd, TEAM_CONTEXT_PATH), "utf8"));
     return { prompt: request.prompt, context };
   };
-  async function submit(report: Plan, source: "project-manager" | "implementer" | "legacy" = "project-manager") {
+  async function submit(report: Extract<LiveTeamReport, { kind: "plan" }>, source: "project-manager" | "implementer" | "legacy" = "project-manager") {
     const { run } = stored();
     const member = run.members.at(-1)!;
     assert.equal(member.role, source === "legacy" ? "project-manager" : source);
@@ -229,8 +241,57 @@ test("a clean plan proceeds without a credential correction", async t => {
   assert.deepEqual(run.tasks.map(task => task.id), clean.tasks.map(task => task.id));
 });
 
+test("a live verification refusal takes precedence over a credential match", async t => {
+  const h = fixture({ configuredChecks: true });
+  t.after(h.close);
+  const planner = h.saved().run.members[0]!;
+  assert.equal(planner.verificationRefused, true);
+  await assert.rejects(h.submit(matchingPlan()), error =>
+    error instanceof HookPayloadError && error.status === 409 && error.message === PLAN_VERIFICATION_REFUSAL);
+  assert.equal(h.f.journal.seq, 0);
+  const { run } = h.saved();
+  assert.equal(run.members.length, 1);
+  assert.equal(run.members[0]!.status, "running");
+  assert.equal(run.credentialCorrections, undefined);
+  assert.equal(run.verificationCorrections, undefined);
+  assert.equal(containsRejectedText(h.saved()), false);
+  await h.submit(withoutVerification(plan("accepted")));
+  const accepted = h.saved().run;
+  assert.equal(accepted.status, "implementing");
+  assert.deepEqual(accepted.members.map(member => member.sessionId), [planner.sessionId]);
+  assert.equal(accepted.credentialCorrections, undefined);
+});
+
+test("credential and verification corrections are independent in the same revision", async t => {
+  const h = fixture({ configuredChecks: true });
+  t.after(h.close);
+  const journal = await h.submit(withoutVerification(matchingPlan()));
+  assert.deepEqual(h.saved().run.credentialCorrections, [1]);
+  assert.equal(h.saved().run.verificationCorrections, undefined);
+  const first = await h.launch();
+  assert.equal(first.verificationRefused, true);
+  assert.equal(containsRejectedText([journal, h.saved(), h.input(first)]), false);
+
+  await h.submit(plan("proposal"), "legacy");
+  assert.deepEqual(h.saved().run.verificationCorrections, [1]);
+  const second = await h.launch();
+  assert.match(second.contextFeedback ?? "", /Remove verification and submit a corrected plan/);
+  assert.equal(containsRejectedText([h.saved(), h.input(second)]), false);
+
+  const clean = withoutVerification(plan("accepted"));
+  await h.submit(clean);
+  const { run } = h.saved();
+  assert.equal(run.status, "implementing");
+  assert.equal(run.revision, 1);
+  assert.deepEqual(run.credentialCorrections, [1]);
+  assert.deepEqual(run.verificationCorrections, [1]);
+  assert.equal(run.verification, undefined);
+  assert.deepEqual(run.tasks.map(task => task.id), clean.tasks.map(task => task.id));
+  assert.equal(containsRejectedText(h.saved()), false);
+});
+
 test("an owner objective with a match still blocks as a Sprite launch failure", async t => {
-  const h = fixture(header());
+  const h = fixture({ ownerText: header() });
   t.after(h.close);
   await h.step();
   await h.step();
@@ -273,6 +334,29 @@ test("a steer after reload cannot carry an unconsumed legacy plan", async t => {
   checkCredentials(h.input(next));
   assert.equal(corrections(h.saved().run), undefined);
 });
+
+for (const status of ["blocked", "cancelled"] as const) {
+  test(`screening a pending plan on restore does not republish a ${status} run`, async t => {
+    const f = schedulerFixture();
+    const store = new EvidenceStore({ databasePath: evidenceDatabasePath(f.config.stateDir), vaultKey: f.key });
+    t.after(() => { store.close(); f.close(); });
+    f.run.status = status;
+    f.run.parallelismCeiling = 1;
+    if (status === "blocked") f.run.blockCode = "sprite-launch-failed";
+    const planner = f.run.members[0]!;
+    planner.status = "reported";
+    planner.report = matchingPlan();
+    planner.reportedAt = f.run.createdAt;
+    f.writeTeam();
+    const teams = f.openTeam({ events: new EventOutbox(store) });
+    await teams.close();
+    const saved = f.readRecord<Stored>("team", f.run.id);
+    assert.equal(containsRejectedText(saved), false);
+    assert.equal(saved.ledgerStatus, status);
+    const events = store.events({ runId: f.run.id, limit: 50 }).events;
+    assert.deepEqual(events.filter(event => event.kind === "run.blocked" || event.kind === "run.settled"), []);
+  });
+}
 
 test("a matching plan from an implementer stays a wrong-role report", async t => {
   const h = fixture();

@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import type { TeamProject } from "./team-types.js";
@@ -42,4 +42,55 @@ export function inferredProjectConfig(root: string, options: Options, allowUncon
   if (!checks.length && !allowUnconfiguredChecks && !preserveEstablishChecks) throw new Error("No package check script was found. Supply --check-json with a JSON array of command objects.");
   if (setup.length > 1) throw new Error("--setup-json contains one setup command at most.");
   return projectConfigSchema.parse({ ...(setup[0] ? { setup: setup[0] } : {}), checks, ...(!checks.length ? { establishChecks: true } : {}) });
+}
+
+const MAX_MANIFEST_BYTES = 1024 * 1024;
+function manifestText(root: string, name: string): string | undefined {
+  try {
+    const path = join(root, name), info = lstatSync(path);
+    return info.isFile() && info.size <= MAX_MANIFEST_BYTES ? readFileSync(path, "utf8") : undefined;
+  } catch { return undefined; }
+}
+function packageManifest(root: string): { packageManager?: unknown; scripts?: Record<string, unknown> } | undefined {
+  try {
+    const value: unknown = JSON.parse(manifestText(root, "package.json") ?? "null");
+    return value !== null && typeof value === "object" && !Array.isArray(value) ? value : undefined;
+  } catch { return undefined; }
+}
+const INSTALL: Record<string, string[]> = {
+  pnpm: ["install", "--frozen-lockfile"], npm: ["ci"], yarn: ["install", "--frozen-lockfile"], "yarn-berry": ["install", "--immutable"], bun: ["install", "--frozen-lockfile"],
+};
+
+export function detectedProjectConfig(root: string): z.infer<typeof projectConfigSchema> {
+  const has = (name: string) => manifestText(root, name) !== undefined;
+  const pkg = packageManifest(root);
+  const declared = typeof pkg?.packageManager === "string" ? pkg.packageManager : "";
+  const locked = has("pnpm-lock.yaml") ? "pnpm" : has("yarn.lock") ? "yarn" : has("bun.lock") ? "bun"
+    : has("package-lock.json") || has("npm-shrinkwrap.json") ? "npm" : undefined;
+  const manager = locked ?? /^(pnpm|yarn|bun|npm)@/.exec(declared)?.[1] ?? "npm";
+  const install = manager === "yarn" && /^yarn@(?!1\.)/.test(declared) ? "yarn-berry" : manager;
+  const script = (name: string) => {
+    const body = pkg?.scripts?.[name];
+    return typeof body === "string" && body.trim() && !body.includes("no test specified") ? { command: manager, args: ["run", name] } : undefined;
+  };
+  const makefile = manifestText(root, "Makefile") ?? "";
+  const target = (name: string) => new RegExp(`^${name}[ \\t]*:(?!=)`, "m").test(makefile) ? { command: "make", args: [name] } : undefined;
+  const check = script("check") ?? target("check") ?? script("test") ?? target("test")
+    ?? (has("Cargo.toml") ? { command: "cargo", args: ["test"] } : has("go.mod") ? { command: "go", args: ["test", "./..."] } : undefined);
+  return projectConfigSchema.parse({
+    ...(pkg && locked ? { setup: { command: manager, args: INSTALL[install] } } : {}),
+    ...(check ? { checks: [check] } : { checks: [], establishChecks: true }),
+  });
+}
+
+export function addedProjectLines(project: { id: string; name: string; origin: string; created?: boolean; team?: Pick<TeamProject, "setup" | "checks"> }): string[] {
+  const shown = (step: { command: string; args: string[] }) => [step.command, ...step.args].join(" ").replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
+  const { setup, checks = [] } = project.team ?? {};
+  return [
+    `${project.created === false ? "Already added" : "Added"} ${project.name} (${project.id})`,
+    `  Source  ${project.origin}`,
+    ...(setup ? [`  Setup   ${shown(setup)}`] : []),
+    `  Checks  ${checks.length ? checks.map(shown).join(" · ") : "none found; the first team run defines them"}`,
+    `Start work with: infinite start --project ${project.id} "task"`,
+  ];
 }

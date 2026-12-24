@@ -147,6 +147,48 @@ See [Workspace Understanding](repository-briefings.md#workspace-understanding).
 
 Existing `projects` commands continue to manage the same groups and checkouts.
 
+## Add or create a project
+
+```sh
+infinite add [DIRECTORY | OWNER/REPO | GITHUB_URL] [--base-branch BRANCH] [--delivery review|pr|merge] [--json]
+infinite new NAME | OWNER/NAME | DIRECTORY [--public] [--yes] [--delivery review|pr|merge] [--json]
+```
+
+Both commands need an owner device key and a host that reports the `projectSetup`
+capability. They work through the relay and through a direct pairing.
+
+`infinite add` turns an existing repository into a project. Without an argument
+it uses the current folder. When the folder has a GitHub origin, the host clones
+the repository from GitHub and follows its base branch, so uncommitted changes
+and unpushed commits stay on the laptop. The command prints a note when either
+exists. An `OWNER/REPO` name or a GitHub link needs no local checkout. A folder
+with that name takes precedence over the repository.
+
+A folder without a GitHub origin is uploaded as a snapshot of its last commit,
+the same way as `infinite repo init --source laptop`. This upload needs a direct
+pairing. To publish the folder to GitHub instead, run `infinite new DIRECTORY`.
+
+`infinite new` creates the folder, a first commit and a private GitHub
+repository, then adds the project. It uses the GitHub CLI, so run
+`gh auth login` once first. In a folder that already has files, it asks before
+it commits them, and `--yes` answers that question. It stops when a file name
+looks private, such as `.env` or `*.pem`, until `.gitignore` covers the file.
+Pass `--public` for a public repository.
+
+The host finds the setup command from the lockfile and the check command from
+the `check` or `test` script, the `check` or `test` Makefile target, `Cargo.toml`
+or `go.mod`, in that order: `check` in either place wins over `test`. When it
+finds none, the first team run defines the checks. Change these later with
+[`infinite repo init`](#team-cli).
+
+Running either command again is safe. The host keeps one project for each GitHub
+repository and answers a repeat with the existing project.
+
+If the host cannot read the repository, the command prints the page where you
+give the host's GitHub App access to it. In a terminal the command waits and
+continues when access arrives, for up to 15 minutes. The phone has the same
+operation under Projects, Add project.
+
 ## Projects, missions, and board
 
 ```sh

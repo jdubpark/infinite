@@ -25,9 +25,10 @@ import { formatSyncFailureLog, parseSyncGeneration, parseSyncPublisherId, Projec
 import { ProjectSourceError, ProjectSourceService } from "./project-source.js";
 import { pinReaderOf } from "./pin-reader.js";
 import { MirroredProjects } from "./mirrored-projects.js";
-import { RepoEnrollmentService, autonomyChangeSchema, repoEnrollmentRequestSchema } from "./repo-enrollment.js";
+import { ProjectSetup, addProjectRoute } from "./project-setup.js";
+import { RepoEnrollmentService, autonomyChangeSchema, repoEnrollmentRequestSchema, type RepoEnrollmentRequest } from "./repo-enrollment.js";
 import { evaluatorOverlaps } from "./evaluator-profiles.js";
-import { onboardingPermissions } from "./permission-onboarding.js";
+import { DELEGATION_UNAVAILABLE, onboardingPermissions } from "./permission-onboarding.js";
 import { HandoffService } from "./handoffs.js";
 import { handoffPathsOverlap } from "./handoff-types.js";
 import { WORKSPACE_LIMITS } from "./workspace-checkpoint.js";
@@ -726,7 +727,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       providerLimits: teams.providerLimits(),
       projects: config.projects.map(({ id, name, path, team, linear }) => ({ id, name, path, ...(team ? { team } : {}), ...(linear ? { linear: { enabled: true } } : {}) })),
       capabilities: {
-        ...(mirroredProjects ? { workspaceMirror: 1, mirrorForget: 1 } : {}),
+        ...(mirroredProjects ? { workspaceMirror: 1, mirrorForget: 1, projectSetup: 1 } : {}),
         signals: true,
         answer: ["owner", "controller"].includes(res.locals.role),
         push: Boolean(config.push?.enabled),
@@ -1313,21 +1314,24 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     res.json(enrollment.get(projectSchema.parse(req.params.id)));
   });
   app.put("/api/projects/:id/team", requireRole(["owner"]), async (req, res) => {
-    const projectId = projectSchema.parse(req.params.id);
-    const body = repoEnrollmentRequestSchema.parse(req.body);
+    res.json(await enrollRepository(projectSchema.parse(req.params.id), repoEnrollmentRequestSchema.parse(req.body), String(res.locals.deviceId)));
+  });
+  const enrollRepository = async (projectId: string, body: RepoEnrollmentRequest, deviceId: string) => {
     if (runtimeSecurity(config.deployment).tenancy !== "single-tenant")
       throw new TeamError(403, "single-tenant-required", "Repository enrollment requires a single-tenant host.");
     if (projectConfigChanges.has(projectId) || projectFileChanges.has(projectId))
       throw new TeamError(409, "project-busy", "Repository setup or files are being updated. Retry after the operation finishes.");
-    if (body.permissionOptOut && !permissionDelegation) return permissionsUnavailable(res);
-    const onboarding = onboardingPermissions(permissionDelegation, projectId, body, { deviceId: String(res.locals.deviceId) });
+    if (body.permissionOptOut && !permissionDelegation) throw new TeamError(503, "permissions-unavailable", DELEGATION_UNAVAILABLE);
+    const onboarding = onboardingPermissions(permissionDelegation, projectId, body, { deviceId });
     projectConfigChanges.add(projectId);
     try {
       const { view, first } = await enrollment.enroll(projectId, body, { beforeWrite: onboarding.beforeWrite });
       const coverage = onboarding.after(first);
-      res.json({ ...view, permissionAgent: coverage });
+      return { ...view, permissionAgent: coverage };
     } finally { projectConfigChanges.delete(projectId); }
-  });
+  };
+  app.post("/api/projects", requireRole(["owner"]), addProjectRoute(mirroredProjects
+    ? new ProjectSetup({ config, projects: mirroredProjects, source: projectSource, enrollment, enroll: enrollRepository }) : undefined));
   app.put("/api/projects/:id/autonomy", requireRole(["owner"]), async (req, res) => {
     const projectId = projectSchema.parse(req.params.id);
     const body = autonomyChangeSchema.parse(req.body);

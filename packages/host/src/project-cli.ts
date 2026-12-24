@@ -1,0 +1,173 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
+import { setTimeout as sleep } from "node:timers/promises";
+import { HttpError, NoAnswerError, type ClientApi, type ClientConfig } from "./client-api.js";
+import { localProjectPath } from "./mirrored-projects.js";
+import type { AddedProject, AddProjectReply, AddProjectRequest } from "./project-setup.js";
+import { addedProjectLines } from "./repo-init-config.js";
+import { bindTeamProject, directoryLinear, git, gitHubRepositoryFromUrl, gitRootOrNonGit, handleTeamClientCommand, inferBaseBranch, inferGitHubRepository, inspectSourceHead } from "./team-cli.js";
+import { gitBranchSchema, githubRepositorySchema } from "./team-types.js";
+
+type Options = Record<string, string | boolean>;
+const ADD_USAGE = "Usage: infinite add [DIRECTORY | OWNER/REPO | GITHUB_URL] [--base-branch BRANCH] [--delivery review|pr|merge] [--json]";
+const NEW_USAGE = "Usage: infinite new NAME | OWNER/NAME | DIRECTORY [--public] [--yes] [--delivery review|pr|merge] [--json]";
+const ADD_WITHIN_MS = 15 * 60_000, ACCESS_RETRY_MS = 10_000, REQUEST_MS = 40_000;
+const PRIVATE_FILE = /(?:^|\/)(?:\.env(?!\.(?:example|sample|template)$)(?:\..+)?|\.netrc|credentials(?:\.(?:json|txt|csv|ya?ml))?|id_(?:rsa|dsa|ecdsa|ed25519)|.+\.(?:pem|key|p12|pfx|keystore))$/i;
+const note = (text: string) => { process.stderr.write(`[Infinite] ${text}\n`); };
+const attempt = <T>(read: () => T): T | undefined => { try { return read(); } catch { return undefined; } };
+const isDirectory = (path: string) => attempt(() => statSync(path).isDirectory()) === true;
+
+function allowOnly(options: Options, allowed: string[], usage: string) {
+  const extra = Object.keys(options).filter(name => !["--client-config", "--json", "--delivery", ...allowed].includes(name));
+  if (extra.length) throw new Error(`${extra.join(", ")} cannot be used here. ${usage}`);
+  if (options["--delivery"] !== undefined && !["review", "pr", "merge"].includes(String(options["--delivery"]))) throw new Error("--delivery must be review, pr, or merge.");
+}
+
+export async function addOnHost(api: Pick<ClientApi, "json">, request: AddProjectRequest, waitForAccess: boolean): Promise<AddedProject> {
+  const deadline = Date.now() + ADD_WITHIN_MS;
+  let told = false;
+  const tell = (text: string) => { if (!told) note(text); told = true; };
+  for (;;) {
+    let pause = 1000;
+    try {
+      const reply = await api.json<AddProjectReply>("/projects", request, undefined, undefined, "POST", REQUEST_MS);
+      if (reply.state === "ready") return reply;
+      tell(`The host is cloning ${request.repository}.`);
+    } catch (error) {
+      if (Date.now() >= deadline) throw error;
+      if (waitForAccess && error instanceof HttpError && error.code === "github-access-required") {
+        tell(`${error.message} Waiting for access. Press Ctrl+C to stop; the same command continues later.`);
+        pause = ACCESS_RETRY_MS;
+      } else if (!(error instanceof NoAnswerError)) throw error;
+    }
+    if (Date.now() >= deadline) throw new Error(`The host is still adding ${request.repository}. Run the same command again to check it.`);
+    await sleep(pause);
+  }
+}
+
+type Host = { config: ClientConfig; api: ClientApi; configPath: string; rawArgs: string[]; options: Options; supportsAdd: boolean };
+
+async function addRepository(host: Host, repository: string, root?: string, baseBranch?: string) {
+  const { config, api, configPath, options } = host;
+  if (!host.supportsAdd) throw new Error("Upgrade the host to add a GitHub repository this way.");
+  const path = root && attempt(() => localProjectPath(root));
+  const linear = root ? directoryLinear(config, configPath, root) : undefined;
+  const added = await addOnHost(api, {
+    repository,
+    ...(baseBranch ? { baseBranch } : {}),
+    ...(path ? { path } : {}),
+    ...(options["--delivery"] ? { delivery: String(options["--delivery"]) as AddProjectRequest["delivery"] } : {}),
+    ...(linear ? { linear: { teamId: linear.teamId, ...(linear.projectId ? { projectId: linear.projectId } : {}) } } : {}),
+  }, process.stderr.isTTY === true && !options["--json"]);
+  if (root) bindTeamProject(config, configPath, root, added.id);
+  if (options["--json"]) console.log(JSON.stringify(added, null, 2));
+  else console.log(addedProjectLines({ ...added, origin: `${added.repository}, branch ${added.baseBranch}, on GitHub` }).join("\n"));
+}
+
+async function addDirectory(host: Host, directory: string) {
+  const found = gitRootOrNonGit(realpathSync(directory));
+  if ("nonGit" in found) throw new Error(`${directory} is not a Git repository. Run infinite new ${directory} to create one with a private GitHub repository.`);
+  const { root } = found;
+  const { options } = host;
+  const repository = attempt(() => inferGitHubRepository(root));
+  if (repository && host.supportsAdd) {
+    const branch = options["--base-branch"] === undefined ? attempt(() => inferBaseBranch(root)) : gitBranchSchema.parse(options["--base-branch"]);
+    const unpushed = Number(attempt(() => git(root, ["rev-list", "--count", "HEAD", "--not", "--remotes=origin"])) ?? 0);
+    if (unpushed) note(`${unpushed} local ${unpushed === 1 ? "commit is" : "commits are"} not on GitHub. The host sees them after you push.`);
+    if (attempt(() => git(root, ["status", "--porcelain"]))) note("Uncommitted changes stay on this laptop.");
+    return addRepository(host, repository, root, branch);
+  }
+  if (host.config.relay) throw new Error(`${root} has no GitHub origin, and this device reaches the host through the relay, which carries no uploads. Run infinite new ${directory} to publish it to a private GitHub repository, or use a direct pairing.`);
+  if (attempt(() => git(root, ["status", "--porcelain"]))) note("Uncommitted changes stay on this laptop. The host gets the last commit.");
+  await handleTeamClientCommand("repo", ["init", root], options, host.config, host.api, host.configPath, host.rawArgs, true);
+}
+
+function ownGit(cwd: string, args: string[]): string {
+  const { GIT_DIR: _dir, GIT_WORK_TREE: _tree, GIT_INDEX_FILE: _index, ...env } = process.env;
+  return execFileSync("git", args, { cwd, env, encoding: "utf8", timeout: 60_000, maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+}
+
+function gh(args: string[], cwd?: string): string {
+  try { return execFileSync("gh", args, { cwd, encoding: "utf8", timeout: 120_000, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GH_PROMPT_DISABLED: "1" } }).trim(); }
+  catch (error) {
+    const failure = error as NodeJS.ErrnoException & { stderr?: string };
+    if (failure.code === "ENOENT") throw new Error("infinite new creates the repository with the GitHub CLI. Install gh, run gh auth login, then try again.");
+    throw new Error(`GitHub CLI: ${String(failure.stderr || failure.message).replace(/[\x00-\x1f\x7f-\x9f]+/g, " ").trim()}`);
+  }
+}
+
+async function confirmFiles(directory: string, files: string[], yes: boolean) {
+  const secrets = files.filter(file => PRIVATE_FILE.test(file));
+  if (secrets.length) throw new Error(`These files look private: ${secrets.slice(0, 5).join(", ")}. Add them to .gitignore, then try again. Nothing was committed.`);
+  if (yes) return;
+  const question = `Commit ${files.length} ${files.length === 1 ? "file" : "files"} from ${directory} and push them to GitHub?`;
+  if (!process.stdin.isTTY) throw new Error(`${question} Pass --yes to confirm.`);
+  const input = createInterface({ input: process.stdin, output: process.stderr });
+  try { if (!/^(y|yes)$/i.test((await input.question(`${question} [y/N] `)).trim())) throw new Error("Cancelled. Nothing was committed or published."); }
+  finally { input.close(); }
+}
+
+async function firstCommit(directory: string, name: string, yes: boolean): Promise<string> {
+  const found = isDirectory(directory) ? gitRootOrNonGit(realpathSync(directory)) : { nonGit: true as const };
+  if ("root" in found && found.root !== realpathSync(directory)) throw new Error(`${directory} is inside the Git repository ${found.root}. Choose a folder outside it.`);
+  mkdirSync(directory, { recursive: true });
+  const root = realpathSync(directory);
+  if ("root" in found && inspectSourceHead(root).commit) return root;
+  if (!readdirSync(root).some(entry => entry !== ".git")) writeFileSync(join(root, "README.md"), `# ${name}\n`);
+  else await confirmFiles(directory, listedFiles(root, "root" in found), yes);
+  if (!("root" in found)) ownGit(root, ["init", "--quiet", "--initial-branch=main"]);
+  ownGit(root, ["add", "--all"]);
+  try { ownGit(root, ["commit", "--quiet", "-m", "Initial commit"]); }
+  catch { throw new Error(`Git could not create the first commit in ${directory}. Check git config user.name, user.email and any commit hook, then try again.`); }
+  return root;
+}
+
+function listedFiles(root: string, repository: boolean): string[] {
+  const scratch = repository ? undefined : mkdtempSync(join(tmpdir(), "infinite-new-"));
+  try {
+    if (scratch) ownGit(scratch, ["init", "--quiet"]);
+    return ownGit(root, [...(scratch ? ["--git-dir", join(scratch, ".git"), "--work-tree", root] : []), "ls-files", "-z", "--cached", "--others", "--exclude-standard"]).split("\0").filter(Boolean);
+  } finally { if (scratch) rmSync(scratch, { recursive: true, force: true }); }
+}
+
+async function createProject(host: Host, target: string) {
+  const { options } = host;
+  const slug = !existsSync(resolve(target)) && githubRepositorySchema.safeParse(target).data;
+  const directory = resolve(slug ? slug.split("/")[1] : target);
+  const name = basename(directory);
+  const existing = isDirectory(directory) ? attempt(() => inferGitHubRepository(directory)) : undefined;
+  if (existing) return addDirectory(host, directory);
+  const repository = githubRepositorySchema.safeParse(slug || `${gh(["api", "user", "--jq", ".login"])}/${name}`);
+  if (!repository.success) throw new Error(`${name} is not a valid GitHub repository name.`);
+  if (slug) gh(["auth", "status", "--hostname", "github.com"]);
+  const root = await firstCommit(directory, name, Boolean(options["--yes"]));
+  if (attempt(() => git(root, ["config", "--get", "remote.origin.url"]))) throw new Error(`${directory} already has an origin that is not on GitHub. Run infinite add ${directory} instead.`);
+  const visibility = options["--public"] ? "public" : "private";
+  gh(["repo", "create", repository.data, `--${visibility}`, "--source", root, "--remote", "origin", "--push"], root);
+  note(`Created the ${visibility} repository https://github.com/${repository.data}.`);
+  try { await addRepository(host, repository.data, root, git(root, ["symbolic-ref", "--short", "HEAD"])); }
+  catch (error) { throw new Error(`${(error as Error).message} The repository exists on GitHub. Run infinite add ${directory} to finish.`); }
+}
+
+export async function handleProjectClientCommand(command: "add" | "new", positional: string[], options: Options, config: ClientConfig, api: ClientApi, configPath: string, rawArgs: string[]): Promise<boolean> {
+  const usage = command === "add" ? ADD_USAGE : NEW_USAGE;
+  if (positional.length > 1 || (command === "new" && !positional[0])) throw new Error(usage);
+  allowOnly(options, command === "add" ? ["--base-branch"] : ["--public", "--yes"], usage);
+  const me = await api.json<{ role: string; capabilities?: { projectSetup?: number } }>("/me");
+  if (me.role !== "owner") throw new Error("Adding a project requires an owner device key.");
+  const host: Host = { config, api, configPath, rawArgs, options, supportsAdd: me.capabilities?.projectSetup === 1 };
+  const target = positional[0] ?? ".";
+  if (command === "new") {
+    if (!host.supportsAdd) throw new Error("Upgrade the host before creating a project.");
+    await createProject(host, target);
+    return true;
+  }
+  if (isDirectory(resolve(target))) { await addDirectory(host, resolve(target)); return true; }
+  const repository = gitHubRepositoryFromUrl(target) ?? githubRepositorySchema.safeParse(target).data;
+  if (!repository) throw new Error(`${target} is neither a folder here nor a GitHub repository. ${ADD_USAGE}`);
+  await addRepository(host, repository, undefined, options["--base-branch"] === undefined ? undefined : gitBranchSchema.parse(options["--base-branch"]));
+  return true;
+}

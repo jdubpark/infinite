@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Config } from "./types.js";
-import type { TeamCommand } from "./team-types.js";
+import { gitBranchSchema, type TeamCommand } from "./team-types.js";
 import { syncFailure, type SyncFailureCategory } from "./project-sync.js";
 import { TeamError, teamCommand, teamGitArgs } from "./team-workspace.js";
 import { hostGithubGrantEnvironment } from "./github-grants.js";
@@ -24,6 +24,19 @@ export function fetchCategory(output: string): SourceFetchCategory {
   if (/could not resolve|unable to access|timed out|connection/i.test(output)) return "network";
   if (/not found|repository .* does not exist/i.test(output)) return "not-found";
   return "other";
+}
+
+export const GITHUB_ACCESS_URL = "https://github.com/settings/installations";
+
+function adoptionFailure(repository: string, baseBranch: string | undefined, output: string): TeamError {
+  if (baseBranch && /couldn't find remote ref/i.test(output))
+    return new TeamError(409, "github-branch-missing", `${repository} has no branch named ${baseBranch} on GitHub.`);
+  const category = fetchCategory(output);
+  if (category === "auth" || category === "not-found")
+    return new TeamError(409, "github-access-required", `The host cannot read ${repository}. Check the name, then give the host's GitHub App access to it at ${GITHUB_ACCESS_URL}.`);
+  return category === "network"
+    ? new TeamError(503, "github-unreachable", "The host could not reach GitHub. Try again.")
+    : new TeamError(409, "github-fetch-failed", `The host could not fetch ${repository} from GitHub.`);
 }
 
 function commandSucceeded(result: { exitCode: number | null; interrupted: boolean; truncated: boolean }) {
@@ -251,6 +264,37 @@ export class ProjectSourceService {
     await this.git(parent, ["init", "--bare", mirror], signal);
     return mirror;
   }
+  private async defaultBranch(mirror: string, remote: string, repository: string, grant: Record<string, string>): Promise<string> {
+    const listed = await this.command(mirror, ["ls-remote", "--symref", remote, "HEAD"], undefined, COMMAND_TIMEOUT_MS, grant);
+    if (!commandSucceeded(listed)) throw adoptionFailure(repository, undefined, `${listed.output}${listed.interrupted ? " timed out" : ""}`);
+    const branch = gitBranchSchema.safeParse(/^ref: refs\/heads\/(\S+)\tHEAD$/m.exec(listed.stdout)?.[1]);
+    if (!branch.success || !/^[0-9a-f]{40,64}\tHEAD$/m.test(listed.stdout))
+      throw new TeamError(409, "github-empty", `${repository} has no commits on its default branch. Push a first commit, then add it again.`);
+    return branch.data;
+  }
+  adopt(projectId: string, wanted: { repository: string; baseBranch?: string }): Promise<{ repository: string; baseBranch: string }> {
+    return this.queued(projectId, async () => {
+      const { path } = this.project(projectId);
+      const { repository } = wanted;
+      const remote = mirrorRemoteUrl(wanted, this.config.source?.remoteOverrides?.[projectId]);
+      const mirror = await this.ensureMirror(projectId);
+      const grant = hostGithubGrantEnvironment(this.config, { sid: `source:${projectId}`, project: projectId, repo: repository, ops: ["fetch"] });
+      const baseBranch = wanted.baseBranch ?? await this.defaultBranch(mirror, remote, repository, grant);
+      const fetched = await this.command(mirror, ["fetch", "--no-tags", remote, `+refs/heads/${baseBranch}:refs/heads/${baseBranch}`], undefined, FETCH_TIMEOUT_MS, grant);
+      if (!commandSucceeded(fetched)) throw adoptionFailure(repository, baseBranch, `${fetched.output}${fetched.interrupted ? " timed out" : ""}`);
+      const head = await this.git(mirror, ["rev-parse", `refs/heads/${baseBranch}`]);
+
+      const inUse = () => new TeamError(409, "project-path-in-use", `The host folder ${path} already holds other work, so ${repository} was not added there.`);
+      if (!readdirSync(path).length) await this.git(path, ["init", "--quiet"]);
+      else if (await this.checkoutRootFailure(path)) throw inUse();
+      await this.git(path, ["fetch", "--no-tags", mirror, `+refs/heads/${baseBranch}:refs/remotes/origin/${baseBranch}`], undefined, FETCH_TIMEOUT_MS);
+      const current = await this.command(path, ["rev-parse", "HEAD"]);
+      if (current.interrupted || current.truncated) throw new TeamError(409, "workspace-operation-failed", "The host could not inspect the project folder. Try again.");
+      if (current.exitCode !== 0) await this.git(path, ["checkout", "--detach", head], undefined, FETCH_TIMEOUT_MS);
+      else if (!commandSucceeded(await this.command(path, ["merge-base", "--is-ancestor", current.stdout.trim(), head]))) throw inUse();
+      return { repository, baseBranch };
+    });
+  }
   private noteMirrorHead(projectId: string, status: ProjectSourceStatus, source: { repository: string; baseBranch: string }, head: string, fetched: boolean): ProjectSourceStatus {
     const now = new Date().toISOString();
     const lastStamp = status.fetchStamp === undefined ? Number.NaN : Date.parse(status.fetchStamp);
@@ -422,6 +466,16 @@ export class ProjectSourceService {
       if (moved) try { this.options.onApplied?.(projectId, fetchedHead); } catch {}
     }
   }
+  private queued<T>(projectId: string, run: () => Promise<T>): Promise<T> {
+    const previous = this.serial.get(projectId) ?? Promise.resolve();
+    const next = previous.then(run, run);
+    const done = next.catch(() => {});
+    this.serial.set(projectId, done);
+    void done.finally(() => {
+      if (this.serial.get(projectId) === done) this.serial.delete(projectId);
+    });
+    return next;
+  }
   refreshing(projectId: string): boolean {
     return this.changing.has(projectId);
   }
@@ -430,18 +484,11 @@ export class ProjectSourceService {
     if (signal?.aborted) {
       return Promise.reject(signal.reason ?? new DOMException("The operation was aborted", "AbortError"));
     }
-    const previous = this.serial.get(projectId) ?? Promise.resolve();
-    const run = () => {
+    const next = this.queued(projectId, () => {
       if (signal?.aborted) {
         throw signal.reason ?? new DOMException("The operation was aborted", "AbortError");
       }
       return this.refreshOne(projectId, options);
-    };
-    const next = previous.then(run, run);
-    const done = next.catch(() => {});
-    this.serial.set(projectId, done);
-    void done.finally(() => {
-      if (this.serial.get(projectId) === done) this.serial.delete(projectId);
     });
     if (!signal) return next;
     return new Promise<ProjectSourceStatus>((resolve, reject) => {

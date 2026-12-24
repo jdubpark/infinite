@@ -58,11 +58,12 @@ treated as the late rename and renamed back to the run's newest title.
 ## Start from a terminal
 
 The paired laptop CLI can enroll a repository and control the same Teams shown
-in the phone and Mac apps. See [CLI repository setup](cli.md) for command options.
+in the phone and Mac apps. See [adding or creating a project](cli.md#add-or-create-a-project) for the setup
+commands and [CLI repository setup](cli.md#team-cli) for every option.
 
 ```sh
 cd /path/to/project
-infinite repo init
+infinite add
 infinite team start "Implement the checkout retry behavior described in the issue"
 infinite team start --prd docs/checkout-prd.md
 infinite team status
@@ -285,7 +286,12 @@ agent, continue with direct repository search and report the coverage gap.
 A project in `github` source mode follows its base branch on GitHub. The host
 keeps that branch current without a laptop process, and team runs start from the
 current base. [Source modes](workspace-sync.md#source-modes) explains how a
-project gets this mode.
+project gets this mode. `POST /api/projects` with `{ "repository": "OWNER/REPO" }`
+creates one without a laptop checkout. The host fills the mirror, checks the base
+branch out into an empty project folder, and enrolls the project. It refuses a
+folder that holds other work, and a failed request leaves no project behind. The
+request answers `202` with `{ "state": "adding" }` after 20 seconds. Send the same
+request again until it answers `ready`.
 
 ### Host mirror
 

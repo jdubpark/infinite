@@ -216,6 +216,8 @@ export function createClientApi(config: ClientConfig, clientId = randomUUID()): 
         guidance = detailMessage ?? "Permission replays are unavailable on this host.";
       } else if (code === "permission-replay-not-found" && response.status === 404 && replayItem) {
         guidance = detailMessage ?? "Check infinite permissions status for the latest replay result.";
+      } else if (method === "POST" && path === "/projects" && code && detailMessage) {
+        guidance = detailMessage;
       } else if (code === "sync-failed" || code === "apply-failed") {
         guidance = detailMessage ?? "Inspect the cloud project sync status before retrying.";
       } else if (code === "sync-in-progress") {

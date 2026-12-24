@@ -12,7 +12,7 @@ import { HttpError, type ClientApi as Api, type ClientConfig } from "./client-ap
 import { beginSourceUploadAttempt, writePrivateJsonFile, type SourceUploadAttempt } from "./source-upload-receipt.js";
 import { assertRoutingSupport, requestedRouting, ROUTING_AUTO_NOTE } from "./routing-cli.js";
 import { autonomyModeSchema } from "./autonomy.js";
-import { inferredProjectConfig, projectConfigSchema } from "./repo-init-config.js";
+import { addedProjectLines, detectedProjectConfig, inferredProjectConfig, projectConfigSchema, type ManifestReader } from "./repo-init-config.js";
 import { assertPilotSupport, notePilotEnrollment, pilotPolicyPatch, PILOT_INIT_USAGE, PILOT_OPTIONS, enrollmentTeamSummary, requestedPilotSettings } from "./search-cli.js";
 import type { EntryPage } from "./evidence/blackboard.js";
 import type { EntryHead } from "./evidence/entry-types.js";
@@ -66,17 +66,14 @@ function gitEnv(overrides: NodeJS.ProcessEnv = {}) {
 function isolatedGitEnv(overrides: NodeJS.ProcessEnv = {}) {
   return gitEnv({ GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_OPTIONAL_LOCKS: "0", ...overrides });
 }
-function git(cwd: string, args: string[], timeout = 10000) {
+export function git(cwd: string, args: string[], timeout = 10000) {
   return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout, stdio: ["ignore", "pipe", "ignore"], env: gitEnv({ GIT_OPTIONAL_LOCKS: "0" }) }).trim();
 }
 function gitStatus(cwd: string, args: string[]) {
   try { execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout: 10000, stdio: ["ignore", "pipe", "pipe"], env: isolatedGitEnv({ LC_ALL: "C", GIT_OPTIONAL_LOCKS: "0" }) }); return 0; }
   catch (error) { return (error as NodeJS.ErrnoException & { status?: number }).status ?? 128; }
 }
-function inferGitHubRepository(root: string): string {
-  let remote: string;
-  try { remote = git(root, ["config", "--get", "remote.origin.url"]); }
-  catch { throw new Error("Could not infer a GitHub repository from origin; supply --repository OWNER/REPO."); }
+export function gitHubRepositoryFromUrl(remote: string): string | undefined {
   let ownerRepo: string | undefined;
   if (/^git@github\.com:[^/?#]+\/[^/?#]+$/.test(remote)) ownerRepo = remote.slice("git@github.com:".length);
   else {
@@ -90,11 +87,17 @@ function inferGitHubRepository(root: string): string {
     } catch {}
   }
   if (ownerRepo?.endsWith(".git")) ownerRepo = ownerRepo.slice(0, -4);
-  const parsed = githubRepositorySchema.safeParse(ownerRepo);
-  if (!parsed.success) throw new Error("Git origin must be an HTTPS or SSH github.com OWNER/REPO URL without credentials; supply --repository OWNER/REPO.");
-  return parsed.data;
+  return githubRepositorySchema.safeParse(ownerRepo).data;
 }
-function inferBaseBranch(root: string): string {
+export function inferGitHubRepository(root: string): string {
+  let remote: string;
+  try { remote = git(root, ["config", "--get", "remote.origin.url"]); }
+  catch { throw new Error("Could not infer a GitHub repository from origin; supply --repository OWNER/REPO."); }
+  const repository = gitHubRepositoryFromUrl(remote);
+  if (!repository) throw new Error("Git origin must be an HTTPS or SSH github.com OWNER/REPO URL without credentials; supply --repository OWNER/REPO.");
+  return repository;
+}
+export function inferBaseBranch(root: string): string {
   let ref: string | undefined;
   try { ref = git(root, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]); } catch {}
   if (ref !== undefined) {
@@ -148,7 +151,7 @@ export function requestedDelivery(root: string, options: Options, current: { rev
     mergeMethod: options["--merge-method"] === undefined ? (retained?.mode === "merge" ? retained.mergeMethod : undefined) : String(options["--merge-method"]),
   });
 }
-function inspectSourceHead(root: string): { commit: string; branch?: string } {
+export function inspectSourceHead(root: string): { commit: string; branch?: string } {
   try {
     const commit = execFileSync("git", ["-C", root, "rev-parse", "--verify", "HEAD^{commit}"], { encoding: "utf8", timeout: 10000, stdio: ["ignore", "pipe", "pipe"], env: gitEnv({ GIT_OPTIONAL_LOCKS: "0", LC_ALL: "C" }) }).trim();
     if (!/^[a-f0-9]{40,64}$/.test(commit)) throw new Error("Git did not report a valid commit.");
@@ -209,7 +212,7 @@ function canonicalTeamworkPath(value: string, cwd: string, repository: string) {
   if (within(repoRel) || within(targetRel)) throw new Error("The teamwork folder must be outside and separate from the repository.");
   return localProjectPath(canonical);
 }
-function gitRootOrNonGit(directory: string): { root: string } | { nonGit: true } {
+export function gitRootOrNonGit(directory: string): { root: string } | { nonGit: true } {
   let stderr = "";
   let reportedRoot = "";
   try {
@@ -280,13 +283,36 @@ export function nearestDirectoryDefault(path: string, directory: string) {
   }
   return undefined;
 }
+const clientStateDir = (config: ClientConfig, configPath: string) =>
+  join(dirname(configPath), "team-cli", createHash("sha256").update(`${new URL(config.origin).origin}\n${config.token}`).digest("hex"));
+export function bindTeamProject(config: ClientConfig, configPath: string, root: string, projectId: string): void {
+  const file = join(clientStateDir(config, configPath), "repo-mappings.json");
+  const mappings = readPrivateJson(file, {}) as Record<string, unknown>;
+  mappings[`${config.origin}\n${root}`] = { projectId, source: "project" };
+  privateJson(file, mappings);
+}
+export function stopLaptopSync(config: ClientConfig, configPath: string, projectId: string): void {
+  const file = join(dirname(configPath), "sync", `${projectId}.json`);
+  try {
+    const state = readSyncState(file);
+    if (state && state.origin === config.origin && syncServiceRunning(state) && stopSyncService(file))
+      process.stderr.write(`[Infinite] Stopped the laptop sync service for ${projectId}; this project now follows GitHub.\n`);
+  } catch (error) {
+    process.stderr.write(`[Infinite] Warning: local sync state could not be read: ${error instanceof Error ? clean(error.message) : "unknown error"}\n`);
+  }
+}
+const committedFiles = (root: string): ManifestReader => ({
+  has: name => gitStatus(root, ["cat-file", "-e", `HEAD:${name}`]) === 0,
+  text: name => { try { return git(root, ["show", `HEAD:${name}`]); } catch { return undefined; } },
+});
+export const directoryLinear = (config: ClientConfig, configPath: string, root: string) =>
+  nearestDirectoryDefault(join(clientStateDir(config, configPath), "directory-defaults.json"), root);
 export function boundTeamProject(config: ClientConfig, configPath: string, directory = process.cwd()): string | undefined {
   let root: string;
   try {
     root = canonicalRoot(directory);
   } catch { return undefined; }
-  const identity = createHash("sha256").update(`${new URL(config.origin).origin}\n${config.token}`).digest("hex");
-  const file = join(dirname(configPath), "team-cli", identity, "repo-mappings.json");
+  const file = join(clientStateDir(config, configPath), "repo-mappings.json");
   const stored = (readPrivateJson(file, {}) as Record<string, unknown>)[`${config.origin}\n${root}`];
   const projectId = typeof stored === "string" ? stored : (stored as { projectId?: unknown } | undefined)?.projectId;
   if (projectId === undefined) return undefined;
@@ -294,8 +320,7 @@ export function boundTeamProject(config: ClientConfig, configPath: string, direc
   return projectId;
 }
 export function forgetBoundTeamProject(config: ClientConfig, configPath: string, projectId: string): void {
-  const identity = createHash("sha256").update(`${new URL(config.origin).origin}\n${config.token}`).digest("hex");
-  const file = join(dirname(configPath), "team-cli", identity, "repo-mappings.json");
+  const file = join(clientStateDir(config, configPath), "repo-mappings.json");
   const mappings = readPrivateJson(file, {}) as Record<string, unknown>;
   let changed = false;
   for (const [key, value] of Object.entries(mappings)) {
@@ -486,9 +511,8 @@ async function uploadEmptyBaseline(
   } finally { rmSync(baseline, { recursive: true, force: true }); }
 }
 
-export async function handleTeamClientCommand(command: "repo" | "team", positional: string[], options: Options, config: ClientConfig, api: Api, configPath: string, rawArgs: string[]): Promise<boolean> {
-  const identity = createHash("sha256").update(`${new URL(config.origin).origin}\n${config.token}`).digest("hex");
-  const stateDir = join(dirname(configPath), "team-cli", identity);
+export async function handleTeamClientCommand(command: "repo" | "team", positional: string[], options: Options, config: ClientConfig, api: Api, configPath: string, rawArgs: string[], adding = false): Promise<boolean> {
+  const stateDir = clientStateDir(config, configPath);
   const mappingsPath = join(stateDir, "repo-mappings.json"), receiptsPath = join(stateDir, "receipts.json");
   if (command === "repo") {
     if (positional[0] === "refresh") {
@@ -552,11 +576,11 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
     const projectSource = inferProjectSource(root, options["--source"] === undefined ? undefined : String(options["--source"]), options["--base-branch"] === undefined ? undefined : String(options["--base-branch"]));
     const teamwork = options["--teamwork"] === undefined ? undefined : String(options["--teamwork"]) === "none" ? null : canonicalTeamworkPath(String(options["--teamwork"]), process.cwd(), root);
     const status = git(root, ["status", "--porcelain", "--untracked-files=all"]);
-    if (status) throw new Error("Repository must be clean before onboarding. Commit or remove tracked and untracked changes first.");
+    if (status && !adding) throw new Error("Repository must be clean before onboarding. Commit or remove tracked and untracked changes first.");
     const head = inspectSourceHead(root);
     const sourceRevision = head.commit || "unborn";
     const allowUnconfiguredChecks = !head.commit && options["--check-json"] === undefined;
-    const initialRepoConfig = pilotChoice ? undefined : inferredProjectConfig(root, options, allowUnconfiguredChecks);
+    const initialRepoConfig = pilotChoice || adding ? undefined : inferredProjectConfig(root, options, allowUnconfiguredChecks);
     let requestId = z.uuid().parse(String(options["--request-id"] ?? randomUUID()));
     const linearTeam = explicitLinearTeam;
     const linearProject = explicitLinearProject;
@@ -582,10 +606,10 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
     const target = await api.json<any>(`/projects/${selected}/team`);
     if (!target.hostSetup?.ready) throw new Error(`Host team configuration is incomplete: ${clean((target.hostSetup?.missing ?? ["teams.workspaceDir"]).join(", "))}. Configure the host before enrolling a repository.`);
     const detail = await api.json<any>(`/projects/${selected}`);
-    const preserve = Boolean(pilotChoice && target.team);
+    const preserve = Boolean((pilotChoice || adding) && target.team);
     const handoff = handoffOption ?? (preserve ? target.team.handoff : "auto");
     const autonomy = autonomyOption?.data ?? (preserve && target.revision === 0 && me.teams?.autonomyMode === 1 ? target.autonomy : undefined);
-    const repoConfig = initialRepoConfig ?? inferredProjectConfig(root, options, allowUnconfiguredChecks, preserve ? target.team : undefined);
+    const repoConfig = initialRepoConfig ?? (adding && !preserve ? detectedProjectConfig(root, committedFiles(root)) : inferredProjectConfig(root, options, allowUnconfiguredChecks, preserve ? target.team : undefined));
     const sourceKind = explicitProject ? "project" : localSource ? "local" : (stored as { source?: string } | undefined)?.source ?? "project";
     const preserveTargetChecks = Boolean(repoConfig.establishChecks && target.team?.checks?.length);
     const projectConfig = projectConfigSchema.parse(preserveTargetChecks
@@ -706,15 +730,7 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
     const agentLine = onboardingPermissionLine(saved?.permissionAgent);
     if (agentLine) process.stderr.write(`[Infinite] ${agentLine}\n`);
     if (sourceSupported && updateSource && projectSource.mode === "github") {
-      const syncStateFile = join(dirname(configPath), "sync", `${selected}.json`);
-      try {
-        const syncState = readSyncState(syncStateFile);
-        if (syncState && syncState.origin === config.origin && syncServiceRunning(syncState) && stopSyncService(syncStateFile))
-          process.stderr.write(`[Infinite] Stopped the laptop sync service for ${selected}; this project now follows GitHub.\n`);
-      } catch (error) {
-        const message = error instanceof Error ? clean(error.message) : "unknown error";
-        process.stderr.write(`[Infinite] Warning: local sync state could not be read: ${message}\n`);
-      }
+      stopLaptopSync(config, configPath, selected);
       try {
         const refreshed = await api.json<ProjectSourceStatus>(`/projects/${selected}/source/refresh`, {}, undefined, undefined, "POST");
         process.stderr.write(`[Infinite] ${describeSource(refreshed)}\n`);
@@ -730,7 +746,8 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
     }
     if (explicitProject || uploadSource) { config.projectId = selected; privateJson(configPath, config); }
     const sourceSnapshot = uploadSource && !head.commit ? "empty cloud baseline" : uploadSource ? `local commit ${head.commit}` : detail.sync?.appliedManifest ? "existing cloud checkout retained" : "configured project checkout";
-    console.log(JSON.stringify({ kind: "repository", id: selected, name: clean(output.name), path: clean(output.path), team: enrollmentTeamSummary(output.team), linear: output.linear, teamwork: output.teamwork, revision: output.revision, execution: output.execution, autonomy: output.autonomy, autonomySource: output.autonomySource, autonomyReady: output.autonomyReady, autonomyReason: output.autonomyReason, evaluatorOverlaps: output.evaluatorOverlaps, projectSource: enrolledSource, ...(linearDefaultsFrom ? { linearDefaultsFrom } : {}), source: sourceSnapshot }, null, 2));
+    if (adding && !options["--json"]) console.log(addedProjectLines({ id: selected, name: clean(output.name), origin: preserve ? "uploaded from this laptop; infinite sync sends later changes" : "a snapshot of the last commit on this laptop", created: !preserve, team: output.team }).join("\n"));
+    else console.log(JSON.stringify({ kind: "repository", id: selected, name: clean(output.name), path: clean(output.path), team: enrollmentTeamSummary(output.team), linear: output.linear, teamwork: output.teamwork, revision: output.revision, execution: output.execution, autonomy: output.autonomy, autonomySource: output.autonomySource, autonomyReady: output.autonomyReady, autonomyReason: output.autonomyReason, evaluatorOverlaps: output.evaluatorOverlaps, projectSource: enrolledSource, ...(linearDefaultsFrom ? { linearDefaultsFrom } : {}), source: sourceSnapshot }, null, 2));
     if (output.evaluatorOverlaps?.length) console.error(`Warning: an evaluator profile whose model an implementer or an escalation also uses never assesses a cycle with that model's work: ${clean(output.evaluatorOverlaps.join(", "))}.`);
     if (routingChoice?.mode === "auto") console.error(ROUTING_AUTO_NOTE);
     await notePilotEnrollment(pilotChoice, selected, api);

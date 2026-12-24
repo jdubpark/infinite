@@ -138,6 +138,8 @@ infinite --local-ui codex "Prompt"    # local Codex TUI over cloud backend
 infinite --local-ui opencode          # local OpenCode 1 TUI (supports empty sessions; refused on OpenCode 2)
 
 # Orchestration, governance, evaluation & understanding
+infinite add                          # add this repository, or infinite add OWNER/REPO
+infinite new NAME                     # create a private GitHub repository and its project
 infinite projects
 infinite board
 infinite start "Task"

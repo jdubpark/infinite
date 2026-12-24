@@ -362,6 +362,7 @@ test("remote access rejects wrong keys, revoked keys, privileged paths and exces
     for (const [method, path] of [["POST", "/projects/project/sync/begin"], ["POST", "/projects/project/sync/has"], ["PUT", `/projects/project/sync/blob/${hash}`], ["PUT", "/projects/project/sync/blobs"],
       ["GET", `/projects/project/sync/blob/${hash}`], ["POST", "/projects/project/sync/commit"], ["POST", "/projects/project/sync/export"], ["POST", "/outcomes/signals"],
       ["GET", `/outcomes/rollup?goal=${randomUUID()}`], ["GET", `/outcomes/rollup?mission=${randomUUID()}`], ["GET", "/projects/project/main-check"],
+      ["GET", "/projects"], ["PUT", "/projects"], ["POST", "/projects/resolve"], ["PUT", "/projects/project/team"],
       ["GET", "/routing/projects/rehearsal"], ["GET", `/teams/${randomUUID()}/routing/task-1`], ["POST", "/routing/projects/rehearsal/explore/pause"],
       ["POST", "/routing/projects/rehearsal/explore/resume"], ["POST", `/teams/${randomUUID()}/routing/revoke`]] as const)
       await assert.rejects(client.request(path, { method, body: method === "GET" ? undefined : {} }), (error: RemoteError) => error.status === 403 && error.code === "remote-endpoint-denied", `${method} ${path}`);
@@ -406,6 +407,7 @@ test("remote access rejects wrong keys, revoked keys, privileged paths and exces
     assert.deepEqual(await client.request("/routines"), { count: 24, method: "GET", path: "/api/routines" });
     for (const [method, path] of [["POST", "/routines"], ["GET", "/routines/routine-1"], ["POST", "/routines/routine-1/pause"]] as const)
       await assert.rejects(client.request(path, { method, body: method === "GET" ? undefined : {} }), (error: RemoteError) => error.status === 403 && error.code === "remote-endpoint-denied");
+    assert.deepEqual(await client.request("/projects", { body: { repository: "example/product" } }), { count: 25, method: "POST", path: "/api/projects" });
     runner.oversized();
     await assert.rejects(client.request("/me"), (error: RemoteError) => error.status === 413 && error.code === "response-too-large");
     const beforeRevoke = runner.requests.length;

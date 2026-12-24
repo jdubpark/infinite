@@ -20,7 +20,7 @@ import {
 } from "../render/layout.js";
 import { getKeyHints } from "../input/keymap.js";
 import { formatUncertainNotice, getUncertainMutations } from "../state/actions.js";
-import { DECISION_DRIFT_NOTICE } from "../state/decision-queue.js";
+import { presented } from "../runtime/decision-frames.js";
 import {
   currentDeepView,
   topOverlay,
@@ -379,20 +379,22 @@ function renderRailOverlay(
 
 function resolveReceiptSlotContent(ctx: ViewRenderContext): { text: string; style: Style } | null {
   const { state, theme, composer } = ctx;
-  const drift = state.statusMessage === DECISION_DRIFT_NOTICE
-    && (topOverlay(state)?.kind === "decision-inline" || (!currentDeepView(state) && state.activeWorkspace === "decisions"));
-  const changed = drift ? `${DECISION_DRIFT_NOTICE.slice(0, DECISION_DRIFT_NOTICE.indexOf(".") + 1)} ` : "";
+  const shown = presented(state);
+  const pending = getUncertainMutations(state.mutations);
+  const elsewhere = (entry: (typeof pending)[number] | undefined) => entry !== undefined && shown !== undefined
+    && entry.targetKey.startsWith("decision:") && (shown.targetKey !== entry.targetKey || shown.revision !== entry.payload.revision);
   if (composer.lock === "uncertain") {
     const reqPart = composer.uncertainRequestId ? ` (req ${composer.uncertainRequestId.slice(0, 8)})` : "";
+    const held = pending.find(entry => entry.requestId === composer.uncertainRequestId);
     return {
-      text: `▲ ${changed}Delivery unconfirmed${reqPart}${drift ? "" : " · read-only lock"} · Ctrl+R mark unsent · Ctrl+X discard`,
+      text: `▲ Delivery unconfirmed${reqPart} · ${elsewhere(held) ? "not the request shown here" : "read-only lock"} · Ctrl+R mark unsent · Ctrl+X discard`,
       style: theme.styles.needsYou,
     };
   }
-  const uncertain = getUncertainMutations(state.mutations)[0];
+  const uncertain = pending[0];
   if (uncertain) {
     return {
-      text: `▲ ${changed}${formatUncertainNotice(uncertain, drift)}`,
+      text: `▲ ${formatUncertainNotice(uncertain, elsewhere(uncertain))}`,
       style: theme.styles.needsYou,
     };
   }

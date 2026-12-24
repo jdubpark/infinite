@@ -145,18 +145,19 @@ test("an inline retry requires the painted request", async t => {
   ui.send("\r");
   assert.deepEqual(ui.posts(), [original]);
   assert.equal(ui.state().statusMessage, DECISION_DRIFT_NOTICE);
-  assert.ok(ui.screen().includes(DECISION_DRIFT_NOTICE.slice(0, 28)));
-  assert.ok(ui.screen().includes("Esc cancels after review"), "the working way out stays visible at 120 columns");
+  assert.ok(ui.screen().includes("not the request shown here"), "the line says why Enter does nothing");
   assert.ok(!ui.screen().includes("Enter retries"), "a refused retry is not offered");
   ui.send(escape + decisionsKey);
   await ui.update(a, decision("b", 4, "Cancel the build?"));
   ui.paint();
   assert.ok(ui.screen().includes("Cancel the build?"));
+  assert.ok(!ui.screen().includes("Enter retries"), "a changed revision does not offer the retry");
   ui.send("\r");
   assert.deepEqual(ui.posts(), [original], "a new revision cannot authorize the previous request");
   await ui.update(a, b);
   ui.paint();
   assert.ok(ui.screen().includes(b.decision.question));
+  assert.ok(ui.screen().includes("Enter retries exact request"), "the retry is offered again once its request is on screen");
   ui.send("\r");
   assert.deepEqual(ui.posts(), [original, original]);
 

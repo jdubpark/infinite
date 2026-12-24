@@ -495,7 +495,7 @@ test("permission evidence exceeding the full UTF-8 prompt budget escalates witho
   } finally { await f.close(); }
 });
 
-test("a Codex command redrawn with different spacing is not answered with the reviewed approval", { timeout: 120000 }, async () => {
+test("a Codex command redrawn with different spacing is a new request that the reviewed approval does not answer", { timeout: 120000 }, async () => {
   const f = await fixture("permissions-codex-respace", permissionLineup);
   try {
     const created = await f.host.fetchApi("/teams", "owner", f.create());
@@ -503,14 +503,19 @@ test("a Codex command redrawn with different spacing is not answered with the re
     const reviewing = await waitFor(() => f.get(created.body.id), run =>
       run.permissionDecisions?.some(decision => decision.status === "reviewing") &&
       existsSync(join(f.receipts, `${run.id}.judge-ready`)) && existsSync(join(f.receipts, `${run.id}.target-ready`)), 60000);
-    const target = reviewing.members.find(member => member.memberId === reviewing.permissionDecisions[0].targetMemberId)!;
+    const reviewed = reviewing.permissionDecisions[0];
+    const target = reviewing.members.find(member => member.memberId === reviewed.targetMemberId)!;
     writeFileSync(join(f.receipts, `${reviewing.id}.target-change`), "change", { mode: 0o600 });
-    await waitFor(async () => (await f.host.fetchApi(`/sessions/${target.sessionId}`)).body.screen ?? "", screen => screen.includes("$ npm run  check"), 10000);
+    const redrawn = await waitFor(async () => (await f.host.fetchApi(`/sessions/${target.sessionId}`)).body.attention?.prompt,
+      prompt => prompt !== undefined && prompt.id !== reviewed.promptId && (prompt.detail ?? "").includes("$ npm run  check"), 10000);
+    assert.notEqual(redrawn.hash, reviewed.promptHash);
     writeFileSync(join(f.receipts, `${reviewing.id}.judge-release`), "release", { mode: 0o600 });
-    const escalated = await waitFor(() => f.get(reviewing.id), run => run.permissionDecisions?.[0]?.status === "escalated", 30000);
-    assert.equal(escalated.permissionDecisions[0].receipt, undefined);
-    assert.match(escalated.permissionDecisions[0].reason ?? "", /nothing was sent/);
-    assert.equal(escalated.permissionDecisions.length, 1, "the redrawn prompt keeps its identity and stays with the user");
+    const fresh = await waitFor(() => f.get(reviewing.id), run =>
+      run.permissionDecisions?.[0]?.status === "escalated" && run.permissionDecisions.length > 1, 30000);
+    assert.equal(fresh.permissionDecisions[0].id, reviewed.id);
+    assert.equal(fresh.permissionDecisions[0].receipt, undefined);
+    assert.equal(fresh.permissionDecisions[1].promptId, redrawn.id, "the fresh review is bound to the redrawn request");
+    assert.equal(fresh.permissionDecisions[1].promptHash, redrawn.hash);
   } finally { await f.close(); }
 });
 

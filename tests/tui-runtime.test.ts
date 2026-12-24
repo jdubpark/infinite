@@ -807,6 +807,56 @@ test("an inline text answer is held for review when the request changed after th
   }
 });
 
+test("an option answer from the inline overlay names the decision it shows after j moves the queue", async () => {
+  const [stdin, stdout, abort] = [new MockTtyInput(), new MockTtyOutput(100, 30), new AbortController()];
+  const decide = (n: number, revision: number, question: string, options: string[]): QueueDecision => ({
+    kind: "team", key: `team:team-${n}:decision:q-${n}`, since: "2026-12-16T00:00:00Z",
+    origin: { id: `team-${n}`, title: `Team ${n}`, projectId: "repo-1" }, answerPath: `/teams/team-${n}/answer/q-${n}`, revision,
+    decision: { id: `q-${n}`, question, options, createdAt: "2026-12-16T00:00:00Z" },
+  });
+  const [first, second] = [decide(1, 4, "Pick rollout?", ["A", "B"]), decide(2, 9, "Pick region?", ["C", "D"])];
+  const item = (n: number): BoardSnapshot["items"][number] => ({
+    kind: "team", id: `team-${n}`, title: `Team ${n}`, groupId: "proj-1", projectName: "Alpha", column: "needs-input",
+    status: "waiting", detail: "Waiting", createdAt: "2026-12-16T00:00:00Z", updatedAt: "2026-12-16T00:00:00Z",
+  });
+  const { api, requests } = makeMockApi({ board: { items: [item(1), item(2)] }, decisions: { decisions: [first, second] } });
+  const answers = () => requests.filter(r => r.path.includes("/answer/")).map(r => [r.path, (r.body as Record<string, unknown>).revision, (r.body as Record<string, unknown>).text]);
+  let latestState: WorkbenchState | null = null;
+  const runPromise = runWorkbenchLoop({
+    api, stdin, stdout, role: "owner", activeProjectId: "proj-1",
+    projects: [{ id: "proj-1", name: "Alpha", repoProjectIds: ["repo-1"] }],
+    probeAppearance: false, syncEnabled: true, installSignalHandlers: false, signal: abort.signal,
+    onStateChange: next => { latestState = next; },
+  });
+  const shown = () => { const top = (latestState as WorkbenchState | null)?.overlays.at(-1); return top?.kind === "decision-inline" ? top.decisionKey : undefined; };
+  try {
+    await waitForCondition(() => Boolean(latestState?.freshness.mutationsAllowed && latestState.board.snapshot.items.length === 2 && latestState.decisions.decisions.length === 2));
+    stdin.send("a");
+    await waitForCondition(() => shown() !== undefined);
+    assert.equal(shown(), first.key);
+    stdin.send("j");
+    assert.equal(shown(), first.key, "j leaves the overlay on the decision it opened on");
+    for (const key of ["1", "\r"]) stdin.send(key);
+    await waitForCondition(() => latestState?.statusMessage === DECISION_DRIFT_NOTICE || answers().length > 0);
+    assert.equal(answers().some(([path]) => path === second.answerPath), false, "no answer reaches the decision the overlay does not show");
+    if (answers().length === 0) {
+      for (const key of ["k", "1", "\r"]) stdin.send(key);
+      await waitForCondition(() => answers().length > 0);
+    }
+    assert.deepEqual(answers(), [[first.answerPath, 4, "A"]]);
+    await waitForCondition(() => latestState?.overlays.length === 0 && latestState.focus === "navigation");
+    stdin.send("q");
+    const quit = await Promise.race([
+      runPromise.then(result => result.exitReason),
+      new Promise<string>(resolve => { setTimeout(resolve, 2000, "timeout").unref(); }),
+    ]);
+    assert.equal(quit, "quit");
+  } finally {
+    abort.abort();
+    await runPromise.catch(() => {});
+  }
+});
+
 test("composer unlocks cleanly when pre-send revision lookup fails or mutation-begin is refused", async () => {
   const stdin = new MockTtyInput();
   const stdout = new MockTtyOutput(100, 30);

@@ -8,6 +8,7 @@ import { collectScratch } from "./collect-scratch.js";
 import { memberCommands, SpriteLockdownError } from "./guest-boot.js";
 import type { SpriteLedger } from "./ledger.js";
 import type { LockdownStops } from "./lockdown-stops.js";
+import type { SpritesService } from "./service.js";
 import { assertSpriteOwner } from "./sweep.js";
 import type { SpritesApi } from "./types.js";
 
@@ -85,6 +86,12 @@ export class SpriteMemberWork {
   ) {}
 
   drain() { return this.queue.drain(); }
+
+  bind(sprites: SpritesService) {
+    sprites.reconcileMember = (name, missing) => this.reconcile(name, missing);
+    sprites.stopForLockdown = name => this.stopForLockdown(name);
+    sprites.stopReview = (stored, member, current) => this.stopReview(stored, member, current);
+  }
 
   private save(run: TeamRun, member?: TeamMember, failure?: TeamError) {
     if (!this.host) return;
@@ -247,6 +254,35 @@ export class SpriteMemberWork {
       const member = stored.run.members.find(item => item.memberId === memberId);
       if (!member) throw unavailable();
       await this.stopUnsafe(name, stored, member);
+    });
+  }
+
+  stopReview(stored: Holder, member: TeamMember, current: () => boolean) {
+    const name = member.sprite?.name;
+    if (!name) throw unavailable();
+    return this.queue.enqueue(name, async () => {
+      if (!current()) return false;
+      const { api, ownerLabel } = this.owned(stored, member, name);
+      member.status = "unavailable";
+      this.save(stored.run, member, new TeamError(409, "isolated-review-interrupted",
+        "The isolated Codex worker stopped. Inspect the session before starting another review."));
+      const readStopStatus = async () => {
+        const sprite = await api.getSprite(name, AbortSignal.timeout(3000));
+        if (!current() || this.owned(stored, member, name).state !== "live") throw unavailable();
+        if (!sprite) return "missing";
+        if (sprite.name !== name) throw unavailable();
+        assertSpriteOwner(sprite, ownerLabel);
+        return ["stopped", "cold"].includes(sprite.status) ? "stopped" : "unconfirmed";
+      };
+      let status = await readStopStatus();
+      if (status === "unconfirmed") {
+        if (!current()) return false;
+        await api.stopSprite(name, { cold: true }, AbortSignal.timeout(10_000)).catch(() => {});
+        status = await readStopStatus();
+      }
+      if (!current()) return false;
+      if (status === "missing") this.absent(stored, member, name);
+      return status === "stopped";
     });
   }
 

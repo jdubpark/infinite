@@ -163,7 +163,7 @@ export class HostPermissionPipeline implements PermissionPipeline {
   private readonly haltedOf: ((projectId: string) => boolean) | undefined;
   private readonly haltEpochOf: ((projectId: string) => string | undefined) | undefined;
   private readonly clock: () => number;
-  private readonly inFlight = new Map<string, Promise<PermissionOutcome>>();
+  private readonly inFlight = new Map<string, { taskId: string; work: Promise<PermissionOutcome> }>();
 
   constructor(options: HostPermissionPipelineOptions) {
     this.monitor = options.monitor;
@@ -211,7 +211,7 @@ export class HostPermissionPipeline implements PermissionPipeline {
   private coverage(projectId: string): { served: true; coverage: Covered } | { served: false; reason: "not-covered" | "not-ready" } {
     let coverage: CoverageResult;
     try { coverage = this.delegation.coverage(projectId); }
-    catch { return { served: false, reason: "not-covered" }; }
+    catch { return { served: false, reason: "not-ready" }; }
     if (!coverage.covered) return { served: false, reason: "not-covered" };
     if (!this.ready()) return { served: false, reason: "not-ready" };
     let current: Covered | undefined;
@@ -222,6 +222,41 @@ export class HostPermissionPipeline implements PermissionPipeline {
   serves(projectId: string): PermissionServed {
     const result = this.coverage(projectId);
     return result.served ? { served: true } : { served: false, reason: result.reason };
+  }
+
+  relayHistoryClean(previous: readonly string[]): boolean {
+    try {
+      if (!previous.length) return true;
+      if (!this.state.ready()) return false;
+      for (const { taskId } of this.inFlight.values()) if (previous.includes(taskId)) return false;
+      return previous.every(taskId => this.journal.decisions({ taskId, limit: 1 }).length === 0);
+    } catch { return false; }
+  }
+
+  relayPublicationClear(projectId: string, taskId: string): boolean {
+    try {
+      if (!this.haltEpochOf || this.haltedOf?.(projectId) !== false) return false;
+      const current = this.coverage(projectId);
+      if (!current.served) return false;
+      for (const request of this.inFlight.values()) if (request.taskId === taskId) return false;
+      return this.journal.taskVerdicts(taskId).every(decision => {
+        if (decision.projectId !== projectId || decision.verdict !== "allow") return false;
+        const recorded = this.state.decision(decision.id);
+        if (recorded?.authorityHash !== current.coverage.authorityHash || recorded.projectId !== projectId ||
+            recorded.taskId !== taskId) return false;
+        const deliveries = this.journal.deliveries(decision.id);
+        return deliveries.at(-1)?.kind === "receipt" && deliveries.every(d => d.kind === "intent" || d.kind === "receipt");
+      });
+    } catch { return false; }
+  }
+
+  relayAuthority(projectId: string, previous: readonly string[] = []): string | undefined {
+    try {
+      if (!this.haltEpochOf || this.haltedOf?.(projectId) !== false) return;
+      const current = this.coverage(projectId);
+      if (!current.served || !this.relayHistoryClean(previous)) return;
+      return sha256(["relay-authority", current.coverage.workspaceId, current.coverage.authorityHash]);
+    } catch { return undefined; }
   }
 
   classOf(request: PermissionRequest): PermissionClassMatch | undefined {
@@ -239,7 +274,7 @@ export class HostPermissionPipeline implements PermissionPipeline {
     catch { return { kind: "undeliverable", reason: "The permission agent could not read this request." }; }
     const decisionId = decisionIdFor(request, served.coverage.authorityHash, reading.inputs);
     const running = this.inFlight.get(decisionId);
-    if (running) return running;
+    if (running) return running.work;
     const work = (async (): Promise<PermissionOutcome> => {
       try {
         return this.recordedOutcome(decisionId, request) ?? await this.decideFresh(request, served.coverage, decisionId, reading, options);
@@ -248,7 +283,7 @@ export class HostPermissionPipeline implements PermissionPipeline {
         return { kind: "undeliverable", reason: "The permission agent could not record a decision for this request." };
       }
     })().finally(() => this.inFlight.delete(decisionId));
-    this.inFlight.set(decisionId, work);
+    this.inFlight.set(decisionId, { taskId: request.requester.taskId, work });
     return work;
   }
 

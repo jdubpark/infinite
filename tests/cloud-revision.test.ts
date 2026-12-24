@@ -9,18 +9,12 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { freePort } from "./helpers.js";
 
 const controller = fileURLToPath(new URL("../scripts/cloud-revision.py", import.meta.url));
 
 function listen(server: ReturnType<typeof createServer>): Promise<number> {
   return new Promise(resolve => server.listen(0, "127.0.0.1", () => resolve((server.address() as { port: number }).port)));
-}
-
-async function freePort(): Promise<number> {
-  const server = createServer();
-  const port = await listen(server);
-  await new Promise<void>(resolve => server.close(() => resolve()));
-  return port;
 }
 
 async function body(req: IncomingMessage): Promise<Buffer> {

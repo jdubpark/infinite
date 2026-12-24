@@ -3,7 +3,7 @@
 The proxy takes GitHub App installation tokens away from the agent account.
 Today the [renewal service](github-app.md) writes one-hour tokens into a cache
 that `infinite-agent` can read, so any agent session can push any branch and
-merge any pull request in every repository the App is installed on. With the
+merge any pull request in every repository that has a cached token. With the
 proxy, the cache is readable only by the proxy's own account. Sessions receive a
 host-signed grant instead, and the proxy checks every request against it before
 it adds the token.

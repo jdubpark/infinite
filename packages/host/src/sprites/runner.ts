@@ -26,7 +26,7 @@ const launchSchema = z.strictObject({
   }).optional(),
   testOwnAccount: z.literal(true).optional(),
   gateways: gatewaysSchema.optional(),
-  provider: z.enum(["claude", "antigravity"]).optional(),
+  provider: z.enum(["claude", "antigravity", "codex"]).optional(),
   env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string().refine(value => !value.includes("\0"))),
   ...terminalSize,
   hookToken: z.string().regex(/^[A-Za-z0-9._~-]{32,}$/).optional(),

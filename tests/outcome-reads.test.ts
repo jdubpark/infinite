@@ -109,10 +109,12 @@ test("rows are read by source and role, with their payload", () => {
     const production = outcomeRow({ outcomeId: "run-1:a", payload: payload({ projectId: "alpha" }) });
     const duel = outcomeRow({ outcomeId: "run-1:b", source: "duel", payload: payload({ projectId: "alpha" }) });
     const scout = outcomeRow({ outcomeId: "run-1:c", role: "scout", payload: payload({ projectId: "alpha" }) });
+    const legacy = outcomeRow({ outcomeId: "legacy:line-1", runId: "legacy:line-1", source: "legacy", payload: payload({ projectId: "alpha" }) });
     store.write(tx => {
       writeOutcome(tx, production);
       writeOutcome(tx, duel);
       writeOutcome(tx, scout);
+      writeOutcome(tx, legacy);
     });
 
     const result = queryCells(store, {
@@ -124,6 +126,9 @@ test("rows are read by source and role, with their payload", () => {
     assert.equal(result.cells.length, 1);
     assert.equal(result.cells[0].attempts, 1);
     assert.equal(result.unreadable, 0);
+
+    const imported = queryCells(store, { use: "display", sources: ["legacy"], by: [], role: "implementer" }, { now: NOW });
+    assert.deepEqual(imported.cells.map(cell => [cell.key.source, cell.attempts]), [["legacy", 1]]);
 
     const rows = productionRows(store, "implementer");
     assert.equal(rows.rows.length, 1);

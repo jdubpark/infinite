@@ -11,6 +11,8 @@ import type {
 } from "./types.js";
 
 export const ANSWERED_RESTORE_READ = 5;
+export const seenRevision = (prompt: { revision?: string }) => (prompt.revision === undefined ? {} : { revision: prompt.revision });
+export const answerRevision = (decision: QueueDecision) => (decision.kind === "session" ? decision.prompt.revision : decision.revision);
 export const DESTRUCTIVE_CONFIRM_PHRASE = "allow";
 export const DECISION_DRIFT_NOTICE = "The selected decision changed. Review the latest state before answering.";
 
@@ -29,6 +31,7 @@ export type DecisionEligibilityContext = {
   sessionStatus?: string;
   needsControl?: boolean;
   hasControlLease?: boolean;
+  unseen?: boolean;
 };
 
 export type DecisionEligibility = {
@@ -190,6 +193,9 @@ export function evaluateDecisionEligibility(
       };
     }
   }
+  if (context.unseen) {
+    return { canAnswer: false, readOnly: false, terminalOnly: false, destructive, multiple, reason: DECISION_DRIFT_NOTICE };
+  }
   return { canAnswer: true, readOnly: false, terminalOnly: false, destructive, multiple };
 }
 
@@ -198,6 +204,7 @@ export function selectionShape(decision: QueueDecision | undefined): string {
   if (decision.kind === "session") {
     return JSON.stringify([
       decision.prompt.id,
+      decision.prompt.revision ?? "",
       Boolean(decision.terminalOnly),
       Boolean(decision.prompt.destructive),
       decision.prompt.destructive?.pattern ?? "",
@@ -362,7 +369,7 @@ export function buildDecisionSubmitRequest(
       promptId: decision.prompt.id,
       answers: [String(optionIndex)],
       confirmedDestructive,
-      payload: { promptId: decision.prompt.id, option: optionIndex },
+      payload: { promptId: decision.prompt.id, ...seenRevision(decision.prompt), option: optionIndex },
     };
   }
   const text = formatDecisionAnswer(answers, decision.decision.answerMode);

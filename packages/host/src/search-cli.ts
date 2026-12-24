@@ -1,4 +1,5 @@
 import type { ClientApi } from "./client-api.js";
+import type { RelayRoleBlocker, RelayRoleBlockers } from "./goal-relay-placement.js";
 import { teamSearchSchema, type SearchPolicy, type TeamSearch } from "./search-engine.js";
 
 type Options = Record<string, string | boolean>;
@@ -25,7 +26,7 @@ interface SearchStatus {
   appliedStartsNeeded?: number | null;
   results: unknown[];
   relay: { mode: RelayMode; profile: boolean };
-  relayReadiness?: { staticEligible: boolean; blockedBy: string[]; goalEvidence: "required" };
+  relayReadiness?: { staticEligible: boolean; blockedBy: string[]; goalEvidence: "required"; roleBlockers?: RelayRoleBlockers };
 }
 
 export const PILOT_OPTIONS = ["--search", "--search-start", "--search-share", "--optimization-relay"];
@@ -105,6 +106,23 @@ const relayReasons = new Map([
   ["isolation-unavailable", "The host could not verify worker isolation."],
 ]);
 
+const roleBlockerMessages = new Map<RelayRoleBlocker, string>([
+  ["provider-unsupported", "A required provider is unsupported in Sprites."],
+  ["role-disabled", "The role is disabled in Sprite member settings."],
+  ["project-disabled", "The project is disabled in Sprite member settings."],
+  ["connectors-missing", "A required Sprite provider connector is missing."],
+  ["connector-unready", "A required Sprite provider connector is not ready."],
+  ["sprite-unavailable", "The Sprite service is unavailable."],
+  ["golden-unavailable", "The required Sprite golden toolchain is unavailable."],
+  ["profile-ineligible", "A required profile is ineligible for Sprite placement."],
+  ["no-independent-checker", "No independent checker covers every possible plan author."],
+  ["merge-required", "A clean cycle needs a verified merge baseline. Pull request projects keep ordinary handoffs."],
+  ["source-mismatch", "Delivery needs the configured GitHub source repository and base branch."],
+  ["publication-disabled", "Publishing reviewed heads is disabled."],
+  ["publisher-unavailable", "The host could not authenticate the isolated GitHub publisher."],
+  ["replay-ineligible", "Replay cannot use Sprite member placement."],
+]);
+
 function statusLines(status: SearchStatus): string[] {
   const { policy } = status;
   const lines = [`${clean(status.projectId)} · Search Mode ${policy.mode} · routing ${status.routing}`];
@@ -144,7 +162,14 @@ function statusLines(status: SearchStatus): string[] {
     if (readiness?.staticEligible) lines.push("The project settings allow a relay. The host checks each goal separately.");
     else if (readiness?.blockedBy.length) {
       lines.push("The host will keep the ordinary handoff.");
-      for (const reason of readiness.blockedBy) lines.push(`  ${relayReasons.get(reason) ?? clean(reason)}`);
+      for (const reason of readiness.blockedBy) {
+        lines.push(`  ${relayReasons.get(reason) ?? clean(reason)}`);
+        const role = reason === "delivery-isolation" ? "delivery" : reason === "reviewer-isolation" ? "reviewer" : reason === "intent-check-isolation" ? "intent-checker" : undefined;
+        for (const blocker of role ? readiness.roleBlockers?.[role] ?? [] : []) {
+          const message = roleBlockerMessages.get(blocker);
+          if (message) lines.push(`    ${message}`);
+        }
+      }
     }
     lines.push("Auto relay requires an eligible new goal, verified calibration, held-out approval, and reviewed goal history.");
   }

@@ -86,4 +86,4 @@ Extending `scripts/check-comments.mjs` to cover CSS stylesheets (`.css`) and sys
 ## Consequences
 
 - `scripts/check-comments.mjs` now enforces zero prose comments on all `.css`, `.service`, `.timer`, and `.socket` files in addition to existing code and script extensions.
-- All 6 tracked CSS files, all 12 tracked systemd unit files, and all cleared `tests/` files (every `tests/` file except concurrent `tests/halt.test.ts`) carry zero prose comments while preserving all non-obvious layout, security, firewall, and test-harness rationale here.
+- Every tracked CSS file, every tracked systemd unit file, and all cleared `tests/` files (every `tests/` file except concurrent `tests/halt.test.ts`) carry zero prose comments while preserving all non-obvious layout, security, firewall, and test-harness rationale here.

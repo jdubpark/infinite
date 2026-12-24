@@ -51,6 +51,7 @@ export function localProjectPath(root: string): string {
 export class MirroredProjects {
   private readonly entries: Entry[];
   private readonly file: string;
+  private readonly added = new Set<Project>();
   constructor(private readonly config: Config, private readonly key: Buffer) {
     this.file = join(config.stateDir, "mirrored-projects.sealed");
     if (!existsSync(this.file)) this.entries = [];
@@ -106,6 +107,7 @@ export class MirroredProjects {
     if (this.config.projects.some(project => project.id === id)) throw new ProjectSyncError("The mirrored project ID is already configured for another folder.", "cloud-changed");
     const project = { id, name: path, path: destination };
     this.config.projects.push(project);
+    this.added.add(project);
     return project;
   }
 
@@ -143,6 +145,10 @@ export class MirroredProjects {
       }
     } catch (error) { this.config.projects.splice(count); throw error; }
     return project;
+  }
+
+  registeredAt(path: string): Project | undefined {
+    return this.config.projects.find(project => project.name === path && this.added.has(project) && this.isMirrored(project.id));
   }
 
   isMirrored(id: string): boolean { return this.entries.some(value => value.id === id && !value.forgotten); }

@@ -47,20 +47,6 @@ test("owner delegation covers one workspace or all, ends on an owner regroup als
     assert.equal(controllerStatus.status, 200, "controllers may read the status");
     assert.equal("savedProjectGrants" in controllerStatus.body, false);
     assert.equal((await host.fetchApi("/permissions/status", "owner")).body.savedProjectGrants, 0);
-    const login = await fetch(`${host.origin}/api/login`, {
-      method: "POST", headers: { "Content-Type": "application/json", Origin: host.origin }, body: JSON.stringify({ token: host.tokens.owner }),
-    });
-    assert.equal(login.status, 200);
-    const cookie = login.headers.get("set-cookie")!.split(";")[0];
-    const browser = await fetch(`${host.origin}/api/permissions/delegations`, {
-      method: "POST", headers: { "Content-Type": "application/json", Cookie: cookie, Origin: host.origin }, body: JSON.stringify(oneWorkspace),
-    });
-    assert.equal(browser.status, 403, "an owner browser session without the CLI bearer cannot delegate");
-    const browserRevocation = await fetch(`${host.origin}/api/permissions/revocations`, {
-      method: "POST", headers: { "Content-Type": "application/json", Cookie: cookie, Origin: host.origin },
-      body: JSON.stringify({ requestId: randomUUID(), workspaceId: shopWorkspace }),
-    });
-    assert.equal(browserRevocation.status, 403, "an owner browser session without the CLI bearer cannot revoke");
 
     const first = await host.fetchApi("/permissions/delegations", "owner", oneWorkspace);
     assert.equal(first.status, 200, JSON.stringify(first.body));
@@ -225,16 +211,6 @@ test("the owner reads the decision log and marks a decision; no other role reads
     const mark = { requestId: randomUUID(), decisionId: "rejected", label: "wrong", note: "The build directory is the session's own." };
     assert.equal((await host.fetchApi("/permissions/marks", "controller", mark)).status, 403);
     assert.equal((await host.fetchApi("/permissions/marks", "viewer", mark)).status, 403);
-    const login = await fetch(`${host.origin}/api/login`, {
-      method: "POST", headers: { "Content-Type": "application/json", Origin: host.origin }, body: JSON.stringify({ token: host.tokens.owner }),
-    });
-    const cookie = login.headers.get("set-cookie")!.split(";")[0];
-    const browser = await fetch(`${host.origin}/api/permissions/marks`, {
-      method: "POST", headers: { "Content-Type": "application/json", Cookie: cookie, Origin: host.origin }, body: JSON.stringify(mark),
-    });
-    assert.equal(browser.status, 403, "an owner browser session without the CLI bearer cannot mark");
-    const browserLog = await fetch(`${host.origin}/api/permissions/log`, { headers: { Cookie: cookie } });
-    assert.equal(browserLog.status, 200, "the owner's browser session reads the log");
 
     const first = await host.fetchApi("/permissions/marks", "owner", mark);
     assert.equal(first.status, 200, JSON.stringify(first.body));

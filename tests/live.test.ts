@@ -328,9 +328,6 @@ test("HTTP live stream limits are per paired credential and recover after close"
   const host = await inProcessHost();
   const readers: ReadableStreamDefaultReader<Uint8Array>[] = [];
   try {
-    const login = await fetch(`${host.origin}/api/login`, { method: "POST", headers: { Origin: host.config.origin, "Content-Type": "application/json" }, body: JSON.stringify({ token: host.tokens.owner }) });
-    assert.equal(login.status, 200);
-    const cookie = login.headers.get("set-cookie")!.split(";")[0];
     async function open(token: string) {
       const response = await fetch(`${host.origin}/api/events?topics=sessions`, { headers: { Authorization: `Bearer ${token}` } });
       if (response.status === 200) {
@@ -339,7 +336,6 @@ test("HTTP live stream limits are per paired credential and recover after close"
       return response;
     }
     for (let i = 0; i < MAX_EVENTS_STREAMS; i++) assert.equal((await open(host.tokens.owner)).status, 200);
-    assert.equal((await fetch(`${host.origin}/api/events?topics=sessions`, { headers: { Cookie: cookie } })).status, 429, "browser cookies share their paired device's quota");
     assert.equal((await open(host.tokens.owner)).status, 429);
     for (let i = 0; i < MAX_EVENTS_STREAMS; i++) assert.equal((await open(host.tokens.controller)).status, 200, "a separate paired credential has its own quota");
     await readers[0].cancel();
@@ -351,17 +347,12 @@ test("HTTP live stream limits are per paired credential and recover after close"
   }
 });
 
-test("HTTP live streams stop after cookie logout or paired-token revocation", { timeout: 45000 }, async t => {
+test("HTTP live streams stop after paired-token revocation", { timeout: 45000 }, async t => {
   const host = await inProcessHost();
   const readers: ReadableStreamDefaultReader<Uint8Array>[] = [];
   let revision = 0;
   t.mock.method(host.teams, "list", () => [{ title: `Revision ${revision}` }] as ReturnType<typeof host.teams.list>);
   try {
-    async function cookieFor(token: string) {
-      const login = await fetch(`${host.origin}/api/login`, { method: "POST", headers: { Origin: host.config.origin, "Content-Type": "application/json" }, body: JSON.stringify({ token }) });
-      assert.equal(login.status, 200);
-      return login.headers.get("set-cookie")!.split(";")[0];
-    }
     async function open(headers: Record<string, string>) {
       const response = await fetch(`${host.origin}/api/events?topics=teams`, { headers });
       assert.equal(response.status, 200);
@@ -375,11 +366,6 @@ test("HTTP live streams stop after cookie logout or paired-token revocation", { 
         assert.equal(result, true, "revoked stream closes before another live update is delivered");
       } finally { clearTimeout(timer); }
     }
-    const cookie = await cookieFor(host.tokens.owner);
-    const loggedOut = await open({ Cookie: cookie });
-    assert.equal((await fetch(`${host.origin}/api/logout`, { method: "POST", headers: { Origin: host.config.origin, Cookie: cookie } })).status, 200);
-    await expectClosed(loggedOut);
-
     const ownerReader = await open({ Authorization: `Bearer ${host.tokens.owner}` });
     host.config.tokens = host.config.tokens.filter(token => token.id !== "owner");
     await expectClosed(ownerReader);
@@ -388,8 +374,7 @@ test("HTTP live streams stop after cookie logout or paired-token revocation", { 
     host.config.tokens = host.config.tokens.filter(token => token.id !== "controller");
     await expectClosed(controllerReader);
 
-    const deviceCookie = await cookieFor(host.tokens.viewer);
-    const deviceReader = await open({ Cookie: deviceCookie });
+    const deviceReader = await open({ Authorization: `Bearer ${host.tokens.viewer}` });
     host.config.tokens = host.config.tokens.filter(token => token.id !== "viewer");
     await expectClosed(deviceReader);
   } finally {
@@ -398,23 +383,11 @@ test("HTTP live streams stop after cookie logout or paired-token revocation", { 
   }
 });
 
-test("disabled browser sessions reject login, ignore existing cookies, and keep bearer SSE", { timeout: 15000 }, async () => {
+test("the host refuses browser sign-in, ignores cookies, and keeps bearer SSE", { timeout: 15000 }, async () => {
   const host = await inProcessHost();
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
-    const login = await fetch(`${host.origin}/api/login`, { method: "POST", headers: { Origin: host.config.origin, "Content-Type": "application/json" }, body: JSON.stringify({ token: host.tokens.owner }) });
-    assert.equal(login.status, 200);
-    const cookie = login.headers.get("set-cookie")!.split(";")[0];
-
-    const openPage = await fetch(host.origin);
-    assert.equal(openPage.status, 404);
-    assert.match(openPage.headers.get("content-type")!, /text\/html/);
-    const openHtml = await openPage.text();
-    assert.match(openHtml, /This host has no browser client/);
-    assert.match(openHtml, /Do not enter a device key here/);
-    assert.doesNotMatch(openHtml, /<script|<form|type=\"password\"/i);
-
-    host.config.browserSessions = false;
+    const cookie = `infinite=${host.tokens.owner}`;
     for (const path of ["/api/login", "/api/login/", "/API/LOGIN/"]) {
       const blockedLogin = await fetch(host.origin + path, { method: "POST", headers: { Origin: host.config.origin, "Content-Type": "application/json" }, body: "not-json" });
       assert.equal(blockedLogin.status, 403, `${path} is blocked before parsing the invalid body`);
@@ -422,8 +395,8 @@ test("disabled browser sessions reject login, ignore existing cookies, and keep 
       assert.equal(blockedLogin.headers.get("set-cookie"), null);
     }
 
-    assert.equal((await fetch(`${host.origin}/api/me`, { headers: { Cookie: cookie } })).status, 401, "a still-live server cookie is ignored when browser sessions are disabled");
-    assert.equal((await fetch(`${host.origin}/api/me`, { headers: { Cookie: cookie, Authorization: "Bearer invalid" } })).status, 401, "an invalid bearer cannot fall back to a browser cookie");
+    assert.equal((await fetch(`${host.origin}/api/me`, { headers: { Cookie: cookie } })).status, 401, "a cookie never authenticates a request");
+    assert.equal((await fetch(`${host.origin}/api/me`, { headers: { Cookie: cookie, Authorization: "Bearer invalid" } })).status, 401, "an invalid bearer cannot fall back to a cookie");
     assert.equal((await fetch(`${host.origin}/api/me`, { headers: { Authorization: `Bearer ${host.tokens.owner}` } })).status, 200);
 
     const page = await fetch(host.origin);
@@ -438,19 +411,15 @@ test("disabled browser sessions reject login, ignore existing cookies, and keep 
     assert.equal(stream.status, 200);
     reader = stream.body!.getReader();
     assert.match(new TextDecoder().decode((await reader.read()).value), /: connected/);
-    const logout = await fetch(`${host.origin}/api/logout`, { method: "POST", headers: { Origin: host.config.origin, Cookie: cookie, Authorization: `Bearer ${host.tokens.owner}` } });
-    assert.equal(logout.status, 200);
-    assert.equal(logout.headers.get("set-cookie"), null, "disabled browser sessions do not set or clear cookies");
   } finally {
     await reader?.cancel().catch(() => {});
     await host.stop();
   }
 });
 
-test("HTTP live heartbeats recheck revoked owner and device credentials and expired cookies", { timeout: 45000 }, async t => {
+test("HTTP live heartbeats recheck revoked owner and device credentials", { timeout: 45000 }, async t => {
   const host = await inProcessHost();
   t.mock.timers.enable({ apis: ["setInterval"] });
-  const originalNow = Date.now;
   try {
     async function stream(headers: Record<string, string>) {
       const response = await fetch(`${host.origin}/api/events?topics=teams`, { headers });
@@ -466,26 +435,12 @@ test("HTTP live heartbeats recheck revoked owner and device credentials and expi
     t.mock.timers.tick(15000);
     assert.equal((await ownerWaiting).done, true, "heartbeat closes a bearer stream after owner-key removal");
 
-    async function login(token: string) {
-      const response = await fetch(`${host.origin}/api/login`, { method: "POST", headers: { Origin: host.config.origin, "Content-Type": "application/json" }, body: JSON.stringify({ token }) });
-      assert.equal(response.status, 200);
-      return response.headers.get("set-cookie")!.split(";")[0];
-    }
-    const deviceCookie = await login(host.tokens.viewer);
-    const deviceReader = await stream({ Cookie: deviceCookie });
+    const deviceReader = await stream({ Authorization: `Bearer ${host.tokens.viewer}` });
     const deviceWaiting = deviceReader.read();
     host.config.tokens = host.config.tokens.filter(token => token.id !== "viewer");
     t.mock.timers.tick(15000);
-    assert.equal((await deviceWaiting).done, true, "heartbeat closes a cookie stream after viewer-key removal");
-
-    const expiringCookie = await login(host.tokens.controller);
-    const expiringReader = await stream({ Cookie: expiringCookie });
-    const expiryWaiting = expiringReader.read();
-    Date.now = () => originalNow() + 13 * 60 * 60 * 1000;
-    t.mock.timers.tick(15000);
-    assert.equal((await expiryWaiting).done, true, "heartbeat closes an expired browser-cookie stream");
+    assert.equal((await deviceWaiting).done, true, "heartbeat closes a bearer stream after viewer-key removal");
   } finally {
-    Date.now = originalNow;
     t.mock.timers.reset();
     await host.stop();
   }

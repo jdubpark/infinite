@@ -5,7 +5,9 @@ import {
   advanceDeliveryReviewLineage, deliveryReviewLineageAtBase, inheritDeliveryReviewLineage, workspaceContributorFamilies,
 } from "../packages/host/src/delivery-review.js";
 import { chooseIntentChecker } from "../packages/host/src/evaluator-profiles.js";
-import { relayPlacement, relayReadiness } from "../packages/host/src/goal-relay-placement.js";
+import { seal, unseal } from "../packages/host/src/vault.js";
+import { TeamError } from "../packages/host/src/team-workspace.js";
+import { assertRelayPlacement, relayPlacement, relayReadiness } from "../packages/host/src/goal-relay-placement.js";
 import { assertRelayLaunch, goalRelayIsolation } from "../packages/host/src/goal-relay-isolation.js";
 import { intentCheckerPromptSpec } from "../packages/host/src/intent-prompt.js";
 import { SpriteLaunches } from "../packages/host/src/sprites/launch-operation.js";
@@ -66,7 +68,7 @@ async function setup(t: TestContext) {
   const history = chain();
   const agy = { ready: () => true };
   Object.assign(sprites, { agy });
-  const input = { config, projectContexts: slots.projectContexts, sprites,
+  const input = { config, projectContexts: slots.projectContexts, sprites, relayPermissions: fixture.relayPermissions,
     history, projectId, lineup };
   const run = stored.run;
   stored.relayIsolationDigest = relayPlacement(input).isolationDigest;
@@ -80,6 +82,98 @@ async function setup(t: TestContext) {
     revision: 1, memberId: member.memberId, status: "running" });
   return { ...fixture, input, run, agy };
 }
+
+type BindingFault = "persistence" | "launch" | "history" | "availability";
+type RelaySetup = Awaited<ReturnType<typeof setup>>;
+
+function bindingTrace({ input, run }: RelaySetup, seed: number, mutation?: BindingFault) {
+  const key = Buffer.alloc(32, 5);
+  let n = seed;
+  const next = () => (n = (Math.imul(1664525, n) + 1013904223) >>> 0);
+  const config = input.config, team = config.projects[0].team!;
+  delete team.permissions;
+  for (let step = 0; step < 8; step++) {
+    const unavailable = (next() & 4) === 0;
+    const prior = { ...input.history[0], ...(unavailable && { relayAuthorityDigest: null }) };
+    const restored = unseal<typeof prior>(key, "record", seal(key, "record", prior));
+    if (mutation === "availability") delete restored.relayAuthorityDigest;
+    const result = goalRelayIsolation({ ...input, history: [restored, input.history[1]] });
+    assert.equal(result.authorityIntact, !unavailable, "availability");
+  }
+  const policy = { mode: "coordinator", scope: "Read only the assigned files.", maxDecisions: 2 } as const;
+  team.permissions = { ...policy };
+  const bound = "a".repeat(64);
+  let current: string | undefined = bound, busy = false;
+  const permissions = {
+    relayAuthorityRequired: () => true,
+    relayAuthority: (id: string, prior: readonly string[] = []) => {
+      assert.equal(id, projectId);
+      return busy && prior.includes(input.history[0].run.id) ? undefined : current;
+    },
+  };
+  const placement = relayPlacement({ ...input, relayPermissions: permissions });
+  assert.ok(placement.isolationDigest);
+  const original = { run: { ...run, permissions: { ...policy } }, relayAuthorityDigest: bound, relayIsolationDigest: placement.isolationDigest };
+  const prior = input.history.map(item => ({ ...item, run: { ...item.run, permissions: { ...policy } }, relayAuthorityDigest: bound }));
+  let active = structuredClone(original);
+  let lost = false;
+  for (let step = 0; step < 64; step++) {
+    switch (next() % 8) {
+      case 0: current = undefined; break;
+      case 1: current = "b".repeat(64); break;
+      case 2: current = bound; break;
+      case 3: busy = !busy; break;
+      case 4: team.permissions.maxDecisions = team.permissions.maxDecisions === 2 ? 3 : 2; break;
+      case 5: active.run.permissionsRevokedAt = at; break;
+      case 6: active = structuredClone(original); lost = false; break;
+      case 7: active.relayAuthorityDigest = ""; lost = true; break;
+    }
+    active = unseal(key, "record", seal(key, "record", active));
+    if (mutation === "persistence") active.relayAuthorityDigest = "c".repeat(64);
+    assert.equal(active.relayAuthorityDigest, lost ? "" : bound, "persistence");
+    const same: boolean = current === bound && team.permissions.maxDecisions === 2;
+    const allowed = () => {
+      try { assertRelayPlacement(active, config, input.sprites, permissions); return true; }
+      catch (error) {
+        assert.ok(error instanceof TeamError && error.code === "relay-isolation-required");
+        return false;
+      }
+    };
+    assert.equal(mutation === "launch" || allowed(), same && !lost && !active.run.permissionsRevokedAt, "launch");
+    const authority = goalRelayIsolation({ ...input, history: prior, relayPermissions: permissions }).authorityIntact;
+    assert.equal(mutation === "history" || authority, same && !busy, "history");
+  }
+}
+
+test("grant changes and saved permission bindings survive restart", async t => {
+  t.diagnostic("seeds 1 through 8");
+  const fixture = await setup(t);
+  for (let seed = 1; seed <= 8; seed++) bindingTrace(fixture, seed);
+  for (const fault of ["persistence", "launch", "history", "availability"] as const)
+    assert.throws(() => bindingTrace(fixture, 1, fault), new RegExp(fault));
+});
+
+test("a delegated handoff rejects preapproved provider arguments and changed permission modes", async t => {
+  const { input } = await setup(t);
+  const relayPermissions = { relayAuthorityRequired: () => true, relayAuthority: () => "a".repeat(64) };
+  const project = input.config.projects[0];
+  input.config.agents = { ...input.config.agents };
+  project.team!.permissions = { mode: "coordinator", scope: "Read only the assigned files.", maxDecisions: 2 };
+  const launch = () => relayPlacement({ ...input, relayPermissions });
+  assert.ok(launch().isolationDigest);
+  for (const args of [
+    ["--permission-mode=default", "--permission-mode", "bypassPermissions"], ["--allowedTools", "Bash"],
+    ["--allowed-tools=Bash"], ["--mode", "auto"], ["--allow-dangerously-skip-permissions"], ["--yolo"],
+    ["--print", "--no-session-persistence"],
+  ]) {
+    input.config.agents.claude = { command: "claude", args };
+    assert.equal(launch().isolationDigest, undefined, args.join(" "));
+  }
+  input.config.agents.claude = { command: "claude", args: ["--permission-mode", "default"] };
+  assert.ok(launch().isolationDigest);
+  project.team!.permissions.scope = "Read /opt/private/config.";
+  assert.ok(launch().reasons.includes("permission-isolation"));
+});
 
 test("the guest receives only the approved goal and current assignment after a launch retry", async t => {
   const { input, run, member, launch, state, f } = await setup(t);
@@ -183,7 +277,8 @@ test("a cold Antigravity refresher blocks new handoffs while an admitted Claude 
   input.config.teams = { workspaceDir: "work", lineup };
   agy.ready = () => false;
   assert.equal(goalRelayIsolation(input).isolatedProvider, false);
-  assert.deepEqual(relayReadiness(input), { ready: false, reasons: ["reviewer-isolation"] });
+  assert.deepEqual(relayReadiness(input), { ready: false, reasons: ["reviewer-isolation"],
+    roleBlockers: { reviewer: ["connector-unready"] } });
   const connectors = { ...sprites.config.connectors };
   delete sprites.config.connectors.agyUserInfo;
   await assert.rejects(launch, /isolated/);
@@ -224,7 +319,7 @@ test("a queued Antigravity relay waits before reservation and resumes its writte
   assert.equal(member.status, "queued");
   assert.equal(sprites.operations.store.get(owner)?.phase, "written");
   assert.equal(puts().length, 0);
-  assert.deepEqual(state.sessions, []);
+  assert.equal(state.sessions.length, 0);
   ready = true;
   await launch();
   assert.equal(member.status, "running");
@@ -275,10 +370,24 @@ test("owner readiness distinguishes incompatible roles and preserves the default
   delete config.teams.blackboard;
   project.autonomy = "autonomous";
   project.team = { checks };
-  assert.deepEqual(relayReadiness(input), { ready: false, reasons: ["intent-check-isolation"] });
+  assert.deepEqual(relayReadiness(input), { ready: false, reasons: ["intent-check-isolation"],
+    roleBlockers: { "intent-checker": ["role-disabled"] } });
   sprites.config.members!.roles.push("intent-checker");
   assert.deepEqual(relayReadiness(input), { ready: true, reasons: [] });
   const astra = { ...prior, id: "review", model: "gpt-6.3-astra", effort: "xhigh" } as const;
+  config.teams.lineup = { ...lineup, reviewer: astra, implementers: [author, { ...prior, tier: "light" }] };
+  assert.deepEqual(relayReadiness(input).roleBlockers, { reviewer: ["connectors-missing"], "intent-checker": ["connectors-missing"] });
+  const fallback = { ...astra, id: "review-backup" };
+  config.teams.lineup = { ...lineup, reviewer: { ...reviewer, limitFallback: fallback.id }, fallbacks: [fallback], evaluators: [fallback] };
+  assert.deepEqual(relayReadiness(input).roleBlockers, { reviewer: ["connectors-missing"], "intent-checker": ["connectors-missing"] });
+  config.teams.lineup = { ...lineup, evaluators: [author] };
+  project.team.objective = { intentCheck: "on" };
+  assert.deepEqual(relayReadiness(input).roleBlockers, { "intent-checker": ["no-independent-checker"] });
+  const connectors = { ...sprites.config.connectors };
+  delete sprites.config.connectors.agyUserInfo;
+  config.teams.lineup = lineup;
+  assert.deepEqual(relayReadiness(input).roleBlockers, { reviewer: ["connectors-missing"], "intent-checker": ["connectors-missing"] });
+  sprites.config.connectors = connectors;
   config.teams.lineup = { ...lineup, reviewer: astra, implementers: [author, { ...prior, tier: "light" }] };
   project.team = { checks, objective: { register: "on" }, delivery: { mode: "merge", repository: "example/engine",
     baseBranch: "main", mergeMethod: "squash" }, permissions: { mode: "coordinator", scope: "Inspect only", maxDecisions: 3 } };
@@ -288,6 +397,9 @@ test("owner readiness distinguishes incompatible roles and preserves the default
   const blocked = relayReadiness(input);
   assert.equal(blocked.ready, false);
   assert.deepEqual(blocked.reasons.sort(), ["delivery-isolation", "intent-check-isolation", "permission-isolation", "reviewer-isolation"]);
+  assert.deepEqual(blocked.roleBlockers, { delivery: ["role-disabled", "source-mismatch", "publisher-unavailable"],
+    reviewer: ["connectors-missing", "role-disabled"],
+    "intent-checker": ["connectors-missing", "role-disabled"] });
   const before = structuredClone(config);
   const { reasons } = relayReadiness({ ...input, projectContexts: { snapshot: () => { throw new Error("missing binding"); } } });
   assert.ok(reasons.includes("project-context"));
@@ -319,9 +431,16 @@ test("a held relay refuses a changed check, setup or unapproved writer without a
   assert.deepEqual(state.hosts, []);
 });
 
-test("an admitted Sprite cannot start a provider after its project binding changes", async t => {
-  const { launch, f, slots, state } = await setup(t);
-  f.state.onFork = () => slots.projectContexts.setContext(projectId, "Additional owner instructions", 2);
+for (const change of ["project binding", "workspace delegation"] as const)
+test(`an admitted Sprite cannot start a provider after its ${change} changes`, async t => {
+  const { launch, f, slots, state, relayPermissions } = await setup(t);
+  f.state.onFork = () => {
+    if (change === "project binding") slots.projectContexts.setContext(projectId, "Additional owner instructions", 2);
+    else {
+      relayPermissions.relayAuthorityRequired = () => true;
+      relayPermissions.relayAuthority = () => "d".repeat(64);
+    }
+  };
   await assert.rejects(launch, /isolated assignment changed/);
   assert.equal(f.calls.some(call => call.method === "PUT" && call.url.includes("/services/")), false);
   assert.deepEqual(state.sessions, []);
@@ -342,7 +461,7 @@ test("a restored intent check still requires the current plan and an independent
   member.provider = reviewer.provider;
   member.modelProfile = reviewer;
   stored.intentCheck = { status: "checking", planMemberId: plan.memberId, checkerMemberId: member.memberId, revision: run.revision, failures: 0 };
-  const launch = () => assertRelayLaunch(structuredClone(stored), member, config, sprites);
+  const launch = () => assertRelayLaunch(structuredClone(stored), member, config, sprites, input.relayPermissions);
   launch();
   plan.provider = reviewer.provider;
   plan.modelProfile = reviewer;
@@ -387,11 +506,49 @@ test("a relay accepts the configured fallback label of an independent intent che
     new Set([primary.provider]), plan.memberId, built.promptSections);
   assert.equal(decision.kind, "switch");
   assert.deepEqual(decision.fallback, author);
-  const launch = (profile: TeamModelProfile) => assertRelayLaunch(stored, { ...member, provider: profile.provider, modelProfile: profile }, config, sprites);
+  const launch = (profile: TeamModelProfile) => assertRelayLaunch(stored, { ...member, provider: profile.provider, modelProfile: profile }, config, sprites, input.relayPermissions);
   launch(decision.fallback);
   launch(alternate);
   assert.throws(() => launch({ ...author, model: "claude-haiku" }), /role assignment/);
   assert.throws(() => launch({ ...author, label: "Unconfigured" }), /role assignment/);
   assert.throws(() => launch(reviewer), /independent/);
   assert.throws(() => launch(other), /independent/);
+});
+
+test("an admitted Codex reviewer waits for the login before reservation and again before starting its viewer", async t => {
+  const { f, stored, member, run, input, sprites, launch, state } = await setup(t);
+  const profile = { ...prior, id: "review", model: "gpt-6.3-astra", effort: "xhigh" } as const;
+  const config = input.config;
+  config.teams = { workspaceDir: "work", commandPrefix: { command: "env", args: [] } };
+  config.agents = { ...config.agents, codex: { command: "/usr/bin/sudo", args: ["-n", "-H", "-u", "agent", "--", "/usr/local/libexec/infinite/codex"] } };
+  sprites.config.codexReviewer = { binarySha256: "a".repeat(64), accountSha256: "b".repeat(64) };
+  let ready = true;
+  Object.assign(sprites, { codex: { ready: () => ready } });
+  run.lineup = { ...lineup, reviewer: profile };
+  stored.relayIsolationDigest = relayPlacement({ ...input, lineup: run.lineup }).isolationDigest;
+  assert.ok(stored.relayIsolationDigest);
+  stored.deliveryReviewLineage!.families = ["claude"];
+  member.role = "reviewer";
+  member.provider = profile.provider;
+  member.modelProfile = profile;
+  stored.checkHead = member.baseCommit;
+  const owner = { kind: "team-member", runId: run.id, memberId: member.memberId } as const;
+  ready = false;
+  await launch();
+  assert.equal(member.status, "queued");
+  assert.match(run.reason ?? "", /Codex/);
+  assert.equal(sprites.operations.store.get(owner), undefined);
+  ready = true;
+  f.state.onFork = () => { ready = false; };
+  await launch();
+  assert.equal(sprites.operations.store.get(owner)?.phase, "written");
+  const name = member.sprite?.name;
+  assert.ok(name);
+  assert.equal(state.sessions.length, 0);
+  ready = true;
+  await launch();
+  assert.equal(state.sessions[0]?.sprite?.name, name);
+  assert.equal(state.sessions[0]?.spritePlan?.provider, "codex");
+  assert.equal(f.calls.filter(call => call.url.endsWith("/fork")).length, 1);
+  assert.deepEqual(state.hosts, []);
 });

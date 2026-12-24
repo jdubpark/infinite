@@ -1,7 +1,8 @@
 import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { parseMermaid, type Diagram, type UnderstandingBrief, type KnowledgeClaim, type KnowledgeComponent, type KnowledgeDelivery, type KnowledgeEnvironment, type KnowledgePlan, type KnowledgePullRequest } from "@infinite/remote";
 import { expectedIdentity, normalizeRemote, readGit } from "./checkout-identity.js";
@@ -13,6 +14,7 @@ import type { Config } from "./types.js";
 
 const MAX_STDOUT = 1024 * 1024;
 const STOP_GRACE_MS = 500;
+const PROCESS_CANCELLED = "understanding-process-cancelled";
 
 const hash = (value: unknown) => createHash("sha1").update(JSON.stringify(value)).digest("hex");
 const citationSchema = z.object({ source: z.string().min(1).max(1024), line: z.number().int().positive() }).strict();
@@ -68,7 +70,24 @@ export function validateBrief(value: unknown, root: string, context: RepoContext
   };
 }
 
+async function withGithubCli<T>(signal: AbortSignal, read: (cliEnvironment: () => NodeJS.ProcessEnv) => Promise<T>): Promise<T> {
+  let folder: string | undefined;
+  const cliEnvironment = () => {
+    folder ??= mkdtempSync(join(resolve(tmpdir()), "infinite-gh-"));
+    return { ...process.env, GH_TELEMETRY: "false", XDG_STATE_HOME: join(folder, "state"), XDG_CACHE_HOME: join(folder, "cache"), XDG_DATA_HOME: join(folder, "data") };
+  };
+  try {
+    const observed = await read(cliEnvironment);
+    if (signal.aborted) throw new Error(PROCESS_CANCELLED);
+    return observed;
+  } finally {
+    try { if (folder) rmSync(folder, { recursive: true, force: true }); }
+    catch { console.warn("[Infinite] Understanding could not remove the GitHub CLI's temporary folder."); }
+  }
+}
+
 function run(command: string, args: string[], options: UnderstandingAdapterOptions & { cwd: string; timeoutMs?: number; maxBytes?: number; env?: NodeJS.ProcessEnv }): Promise<string> {
+  if (options.signal.aborted) return Promise.reject(new Error(PROCESS_CANCELLED));
   return new Promise((resolvePromise, rejectPromise) => {
     let child: ChildProcess;
     try { child = spawnGroup(command, args, { cwd: options.cwd, env: options.env ?? agentModelClientEnvironment(), stdio: ["ignore", "pipe", "pipe"] }, STOP_GRACE_MS); }
@@ -101,7 +120,7 @@ function run(command: string, args: string[], options: UnderstandingAdapterOptio
     };
     const timer = setTimeout(() => stop("understanding-process-timeout"), options.timeoutMs);
     timer.unref();
-    const abort = () => stop("understanding-process-cancelled");
+    const abort = () => stop(PROCESS_CANCELLED);
     options.signal.addEventListener("abort", abort, { once: true });
     child.stdout!.on("data", (chunk: Buffer) => {
       if (reason || settled) return;
@@ -260,13 +279,13 @@ export function createUnderstandingAdapter(config: Config): UnderstandingAdapter
       };
       return output;
     } } : {}),
-    delivery: async (input, options) => {
+    delivery: (input, options) => withGithubCli(options.signal, async cliEnvironment => {
       const identity = githubRepository(config, input.repositoryId, input.root);
       if (!identity) return unavailableDelivery(input.repositoryId, ["Read-only GitHub observations require an enrolled GitHub source bound to this exact checkout."]);
       const common = ["--repo", `${identity.owner}/${identity.repo}`];
       let prs: KnowledgePullRequest[];
       try {
-        const raw = await run("gh", ["pr", "list", ...common, "--state", "all", "--limit", "20", "--json", "number,title,url,state,headRefOid,mergeCommit,statusCheckRollup"], { ...options, env: process.env, cwd: input.root, maxBytes: 256 * 1024 });
+        const raw = await run("gh", ["pr", "list", ...common, "--state", "all", "--limit", "20", "--json", "number,title,url,state,headRefOid,mergeCommit,statusCheckRollup"], { ...options, env: cliEnvironment(), cwd: input.root, maxBytes: 256 * 1024 });
         const parsed = prSchema.parse(JSON.parse(raw));
         prs = parsed.filter(item => githubUrl(item.url, identity.owner, identity.repo)).slice(0, 20).map(item => ({
           repositoryId: input.repositoryId, number: item.number, title: item.title, url: item.url,
@@ -278,7 +297,7 @@ export function createUnderstandingAdapter(config: Config): UnderstandingAdapter
       const coverage: string[] = [];
       let environments: KnowledgeEnvironment[] = [];
       try {
-        const raw = await run("gh", ["api", "--method", "GET", `repos/${identity.owner}/${identity.repo}/deployments?per_page=10`], { ...options, env: process.env, cwd: input.root, maxBytes: 128 * 1024 });
+        const raw = await run("gh", ["api", "--method", "GET", `repos/${identity.owner}/${identity.repo}/deployments?per_page=10`], { ...options, env: cliEnvironment(), cwd: input.root, maxBytes: 128 * 1024 });
         const deployments = deploymentsSchema.parse(JSON.parse(raw));
         const newestDeployment = new Map<string, (typeof deployments)[number]>();
         for (const deployment of deployments) {
@@ -288,7 +307,7 @@ export function createUnderstandingAdapter(config: Config): UnderstandingAdapter
         const newest = new Map<string, KnowledgeEnvironment>();
         for (const deployment of newestDeployment.values()) {
           try {
-            const statusRaw = await run("gh", ["api", "--method", "GET", `repos/${identity.owner}/${identity.repo}/deployments/${deployment.id}/statuses?per_page=1`], { ...options, env: process.env, cwd: input.root, maxBytes: 32 * 1024 });
+            const statusRaw = await run("gh", ["api", "--method", "GET", `repos/${identity.owner}/${identity.repo}/deployments/${deployment.id}/statuses?per_page=1`], { ...options, env: cliEnvironment(), cwd: input.root, maxBytes: 32 * 1024 });
             const status = statusSchema.parse(JSON.parse(statusRaw))[0];
             if (!status) { coverage.push(`Deployment ${deployment.id} has no reported status.`); continue; }
             const environment = status.environment || deployment.environment;
@@ -299,6 +318,6 @@ export function createUnderstandingAdapter(config: Config): UnderstandingAdapter
         coverage.push("Environments summarize the newest deployment among at most 10 returned records; status is provider reported and no live probe was performed.");
       } catch { coverage.push("GitHub deployment observations are unavailable; repository deployments permission may be missing."); }
       return { repositoryId: input.repositoryId, state: "ready", observedAt: new Date().toISOString(), pullRequests: prs, environments, coverage: coverage.slice(0, 100) };
-    },
+    }),
   };
 }

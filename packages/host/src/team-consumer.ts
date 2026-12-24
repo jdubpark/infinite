@@ -5,6 +5,7 @@ import { setStoredMemberPrompt, teamDeliveryBranch, teamPromptSpec, type BuiltPr
 import { reviewEvidenceProblems } from "./team-acceptance.js";
 import { checkFeedback } from "./team-check-output.js";
 import { runCheckCommands, type CheckBatch, type CheckIdentity } from "./team-check-batch.js";
+import type { RelayPermissionHost } from "./goal-relay-authority.js";
 import { assertRelayPlacement } from "./goal-relay-placement.js";
 import { spriteChecksEnabled } from "./sprites/check-run.js";
 import { runSpriteChecks, spriteImageSetup } from "./team-sprite-checks.js";
@@ -19,6 +20,7 @@ import { ENRICH_LIMIT, isBenignEnrichError, type TeamDiagnostics } from "./team-
 import { deliveryBranchMatches, deliveryInspectionHash, type DeliveryReconciliationReport } from "./team-recovery.js";
 import { planRunObjective, runObjectiveNote } from "./objective-runs.js";
 import { applyTeamBriefTitle, assertPlannerCapacity, plannedTasks, plannerCorrectionFeedback } from "./team-planning.js";
+import { planCredentialRefusal, requestPlanRewrite } from "./team-plan-credentials.js";
 import { validateGoalTaskCriterionRefs } from "./team-goal-criteria.js";
 import { advanceDeliveryReviewLineage, rebaseDeliveryReviewLineage, workspaceContributorFamilies } from "./delivery-review.js";
 import { carryReviewedHead, isAncestorCommit, recordCarriedMerge } from "./team-carry.js";
@@ -48,8 +50,9 @@ export const invalidNoChangeReason = "A no-change report is valid only before im
 export const agentQuestionReason = (role: TeamMember["role"], report: Extract<TeamReport, { kind: "question" }>) =>
   `The ${role} requested an owner decision: ${report.question}${report.recommendation ? ` ${recommendationLine(report.recommendation)}` : ""}`;
 
-export type ConsumerHost = Pick<TeamKernel, "records" | "config" | "closed" | "save" | "event" | "enqueue" | "operation" | "assertRunPath" | "assertBudget" | "block"> & {
+export type ConsumerHost = RelayPermissionHost & Pick<TeamKernel, "records" | "config" | "closed" | "save" | "event" | "enqueue" | "operation" | "assertRunPath" | "assertBudget" | "block"> & {
   readonly options: TeamServiceOptions | undefined;
+  readonly relayDelivery?: Pick<import("./relay-delivery.js").RelayDelivery, "confirm">;
   readonly diag: Pick<TeamDiagnostics, "warnUnexpected" | "warnEnrichSkip">;
   readonly router: Pick<RoutingRecorder, "routeEscalation"> | undefined;
   readonly replays: Pick<TeamReplay, "consume">;
@@ -263,7 +266,7 @@ export class TeamConsumer {
       }
       return;
     }
-    const expected = member.role === "project-manager" ? ["plan", "explore", "no-change"] : member.role === "scout" ? ["findings"] : member.role === "reviewer" ? ["review"] : member.role === "delivery" ? ["delivery", "delivery-repair", "delivery-reconciliation", "pull-request"] : member.role === "implementer" ? ["result", "escalate"] : ["result"];
+    const expected = member.role === "project-manager" ? ["plan", "plan-credential-refusal", "explore", "no-change"] : member.role === "scout" ? ["findings"] : member.role === "reviewer" ? ["review"] : member.role === "delivery" ? ["delivery", "delivery-repair", "delivery-reconciliation", "pull-request"] : member.role === "implementer" ? ["result", "escalate"] : ["result"];
     if (!expected.includes(report.kind)) { this.host.block(stored, new TeamError(409, "wrong-agent-report", "An agent's report does not match its assigned role."), member); return; }
     if (report.kind === "no-change") {
       if (this.host.verdicts.holdNoChange(stored, member)) return;
@@ -344,6 +347,8 @@ export class TeamConsumer {
         this.host.event(stored, `${task.title} escalated to ${profile.label}; the stopped member's partial work was preserved.`);
       }, member); return;
     }
+    const refusal = planCredentialRefusal(report);
+    if (refusal) return requestPlanRewrite(this.host, stored, member, refusal);
     if (report.kind === "plan") {
       validateTeamPlan(report.tasks);
       try { validateGoalTaskCriterionRefs(report.tasks, member.goalCriteriaPlan, run.goal?.record); }
@@ -397,6 +402,8 @@ export class TeamConsumer {
         }
       }, member); return;
     }
+    if (run.relayApplied && (report.kind === "delivery-reconciliation" || report.kind === "delivery-repair"))
+      throw new TeamError(409, "delivery-reconciliation-required", "Keep the isolated delivery attempt for owner inspection.");
     if (report.kind === "delivery-reconciliation") {
       const { run } = stored;
       const attempt = stored.deliveryAttempt;
@@ -565,6 +572,10 @@ export class TeamConsumer {
       this.host.operation(stored, "result", async signal => {
         await assertMemberReadOnly(member.cwd, member.baseCommit, this.host.prefixFor(run), signal);
         await assertMemberReadOnly(run.workspace, member.baseCommit, this.host.prefixFor(run), signal, "integration");
+        if (run.relayApplied) {
+          if (!this.host.relayDelivery) throw new TeamError(409, "relay-publication-refused", "The isolated publisher is unavailable.");
+          await this.host.relayDelivery.confirm(stored, member, report, signal);
+        }
         if (report.kind === "delivery") {
           await this.host.enqueue(stored.run.id, () => {
             if (this.host.closed) return;
@@ -573,7 +584,17 @@ export class TeamConsumer {
               method: "merge", headCommit: report.headCommit, mergeCommit: report.mergeCommit }));
             this.host.save(stored);
           });
-          await captureDeliveryBaseline(run.workspace, member.cwd, member.baseCommit, report.mergeCommit, this.host.prefixFor(run), signal);
+          let sourcePath = member.cwd;
+          if (run.relayApplied) {
+            const source = this.host.options?.source;
+            if (!source) throw new TeamError(409, "delivery-baseline-source-mismatch", "The project mirror is unavailable.");
+            const refreshed = await this.host.startInProject(run.projectId, () => source.refresh(run.projectId, { maxAgeMs: 0, signal }));
+            if (refreshed.mode !== "github" || refreshed.repository !== run.delivery!.repository || refreshed.baseBranch !== run.delivery!.baseBranch ||
+                refreshed.pending?.reason === "fetch-failed" || !refreshed.mirrorHead)
+              throw new TeamError(409, "delivery-baseline-source-mismatch", "The host could not verify the project mirror after the merge.");
+            sourcePath = source.mirrorPath(run.projectId);
+          }
+          await captureDeliveryBaseline(run.workspace, sourcePath, member.baseCommit, report.mergeCommit, this.host.prefixFor(run), signal);
         }
       }, () => {
         if (report.kind === "delivery-repair") {
@@ -809,7 +830,7 @@ export class TeamConsumer {
     run.status = "verifying";
     const sprites = this.host.options?.sprites;
     const onSprite = sprites && spriteChecksEnabled(sprites.config, run) ? sprites : undefined;
-    assertRelayPlacement(stored, this.host.config, onSprite);
+    assertRelayPlacement(stored, this.host.config, onSprite, this.host.relayPermissions);
     this.host.operation(stored, "check", async (signal): Promise<CheckBatch> => {
       if (onSprite) {
         const configured = run.handoff?.project ?? this.host.config.projects.find(project => project.id === run.projectId)?.team;

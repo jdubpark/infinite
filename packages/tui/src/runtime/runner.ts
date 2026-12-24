@@ -5,7 +5,7 @@ import type { CellGrid } from "../render/cell.js";
 import { DoubleBuffer, FrameScheduler, type CursorDirective, type EmitColorDepth } from "../render/diff.js";
 import { XtermPane } from "../render/xterm-pane.js";
 import { ComposerController, type ComposerState, type DraftStoreAdapter } from "../state/composer.js";
-import { activeQueueDecision, decisionTargetKey } from "../state/decision-queue.js";
+import { activeQueueDecision, answerRevision, DECISION_DRIFT_NOTICE, decisionTargetKey } from "../state/decision-queue.js";
 import {
   boardItemIdentity, canPerformMutation, createInitialWorkbenchState, currentDeepView,
   deriveSyncContext, orderedBoardItems, reduceWorkbench, topOverlay,
@@ -27,6 +27,7 @@ import { resolveTheme, type Theme, type ThemePreference } from "../theme/tokens.
 import type { InspectorDataBundle, TeamInspectorData } from "../views/inspector-helpers.js";
 import type { BoardItemMeta, HostStatusSummary, SwarmRenderData, ViewRenderContext } from "../views/view-types.js";
 import { createWorkbenchScreenRenderer } from "../views/workbench-screen.js";
+import { DecisionFrames, presented, type DecisionFrame } from "./decision-frames.js";
 import {
   adaptInputEvent, selectedBoardItem, type AdaptedRuntimeEffect,
 } from "./key-adapter.js";
@@ -216,6 +217,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   let suspended = false;
   let exited = false;
   let framesRendered = 0;
+  const decisionFrames = new DecisionFrames();
   let exitReason: WorkbenchRunResult["exitReason"] = "quit";
   let escapeTimer: ReturnType<typeof setTimeout> | undefined;
   const loopAbort = new AbortController();
@@ -267,6 +269,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
 
   const paintFrame = () => {
     if (exited || suspended) return;
+    const presenting = presented(state);
     const w = currentCols(), h = currentRows();
     if (buffer.width !== w || buffer.height !== h) buffer.resize(w, h);
     const rendered = renderer(buffer.back, buildCurrentRenderContext());
@@ -275,8 +278,9 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
       : { x: 0, y: 0, visible: false };
     const diff = buffer.commit({ synchronized: true, colorDepth: theme.colorDepth, cursor });
     if (diff.output.length > 0) {
-      try { stdout.write(diff.output); framesRendered += 1; } catch { return; }
+      try { stdout.write(diff.output); framesRendered += 1; } catch { buffer.invalidate(); return; }
     }
+    decisionFrames.paint(presenting);
   };
 
   const scheduler = new FrameScheduler(paintFrame, { frameIntervalMs, now });
@@ -295,13 +299,14 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     if (escapeTimer !== undefined) { clearTimeout(escapeTimer); escapeTimer = undefined; }
   };
 
-  const decoder = createInputDecoder();
+  const decoder = createInputDecoder<DecisionFrame>();
   const onStdinData = (chunk: Buffer | string) => {
     if (exited || suspended) return;
     clearEscapeTimer();
-    const events = decoder.feed(chunk);
+    const origin = decisionFrames.painted;
+    const events = decoder.feed(chunk, origin);
     for (const event of events) {
-      processInputEvent(event);
+      processInputEvent(event, event.type === "paste" ? event.pasteStart : origin);
       if (exited) break;
     }
     if (!exited && decoder.hasPendingEscape()) {
@@ -464,6 +469,10 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     const prevDeep = currentDeepView(prev);
     state = reduceWorkbench(state, action, generateId);
     if (state === prev) return;
+    if (state.decisions.decisions !== prev.decisions.decisions) decisionFrames.retain(state.decisions.decisions);
+    if (action.type === "decision-key" && action.unseen && state.decisions === prev.decisions && state.statusMessage === DECISION_DRIFT_NOTICE) {
+      decisionFrames.refuse(state);
+    }
     options.onStateChange?.(state);
     switchComposerScopeIfNeeded();
     const nextDeep = currentDeepView(state);
@@ -569,11 +578,21 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     dispatch({ type: "mutation-begin", mutation: { ...plan.mutation, now: now() } });
   };
 
+  const retryMutation = (entry: MutationEntry) => {
+    if (!decisionFrames.canRetry(state, entry)) {
+      decisionFrames.refuse(state);
+      setStatus(DECISION_DRIFT_NOTICE);
+      return;
+    }
+    dispatch({ type: "mutation-retry", targetKey: entry.targetKey, now: now() });
+  };
+
   const handleComposerSubmit = () => {
+    if (decisionFrames.holdEnter(composerScopeKey)) return;
     const composerState = composer.getState();
     if (composerState.lock === "uncertain") {
       const held = Object.values(state.mutations.entries).find(e => e.state === "uncertain" && e.requestId === composerState.uncertainRequestId);
-      if (held) dispatch({ type: "mutation-retry", targetKey: held.targetKey, now: now() });
+      if (held) retryMutation(held);
       else setStatus("Draft send is unconfirmed. Press Ctrl+R to mark unsent or Ctrl+X to discard.");
       return;
     }
@@ -583,7 +602,13 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     const submitted = composer.submit();
     if (!submitted.ok) { setStatus(`Cannot submit draft (${submitted.reason}).`); return; }
     const planned = planComposerMutation(state, submitted.text, submitted.requestId, now());
-    if (!planned.ok) { composer.confirmRefused(submitted.requestId); setStatus(planned.message); return; }
+    if (!planned.ok || !decisionFrames.canSubmit(state, planned.mutation.targetKey, submitted.text)) {
+      composer.confirmRefused(submitted.requestId);
+      if (!planned.ok && planned.overlay) dispatch({ type: "update-overlay", overlay: planned.overlay });
+      if (planned.ok || planned.overlay) decisionFrames.refuse(state, submitted.text);
+      setStatus(planned.ok ? DECISION_DRIFT_NOTICE : planned.message);
+      return;
+    }
     composerRequestTargets.set(submitted.requestId, planned.mutation.targetKey);
     const releaseUnstartedSubmit = (targetKey: string, requestId: string) => {
       if (state.mutations.entries[targetKey]?.requestId !== requestId) {
@@ -652,14 +677,14 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         const activeDecision = activeQueueDecision(state.decisions);
         if (activeDecision) {
           const key = decisionTargetKey(activeDecision.key);
-          const uncertain = state.mutations.entries[key]?.state === "uncertain";
-          if (uncertain && effect.action.type === "pop-view" && state.overlays.length === 0 && state.activeWorkspace === "decisions") {
+          const entry = state.mutations.entries[key];
+          if (entry?.state === "uncertain" && effect.action.type === "pop-view" && state.overlays.length === 0 && state.activeWorkspace === "decisions") {
             dispatch({ type: "mutation-discard", targetKey: key });
             return;
           }
-          if (uncertain && effect.action.type === "decision-key" && effect.action.input.key === "Enter") {
-            dispatch({ type: "mutation-retry", targetKey: key, now: now() });
-            return;
+          if (effect.action.type === "decision-key" && effect.action.input.key === "Enter") {
+            if (decisionFrames.holdEnter(key)) return;
+            if (entry?.state === "uncertain") { retryMutation(entry); return; }
           }
         }
         dispatch(effect.action);
@@ -758,7 +783,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         const matched = state.decisions.decisions.find(d => d.kind === target.kind && d.origin.id === target.id);
         if (!matched) { dispatch({ type: "set-status-message", message: "No open decision for the selected item." }); return; }
         state = { ...state, decisions: { ...state.decisions, activeKey: matched.key, selectedAnswers: [], destructiveConfirm: null } };
-        dispatch({ type: "push-overlay", overlay: { kind: "decision-inline", decisionKey: matched.key, targetKind: target.kind, targetId: target.id } });
+        dispatch({ type: "push-overlay", overlay: { kind: "decision-inline", decisionKey: matched.key, targetKind: target.kind, targetId: target.id, revision: answerRevision(matched) } });
         return;
       }
       case "custom-answer": dispatch({ type: "set-focus-area", focus: "composer" }); return;
@@ -826,10 +851,16 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     }
   };
 
-  const processInputEvent = (event: InputEvent): void => {
-    for (const effect of adaptInputEvent(event, state, composer.getState(), { now: now(), lastCtrlCAt })) {
+  const processInputEvent = (event: InputEvent, origin?: DecisionFrame): void => {
+    const editing = composer;
+    const before = editing.getState();
+    const unseen = decisionFrames.unseen(state, true);
+    for (const effect of adaptInputEvent(event, state, before, { now: now(), lastCtrlCAt, unseen })) {
       applyEffect(effect);
       if (exited) break;
+    }
+    if (editing === composer && composerScopeKey.startsWith("decision:")) {
+      decisionFrames.edit(composerScopeKey, before.serializedText, composer.getSerializedText(), origin);
     }
   };
 

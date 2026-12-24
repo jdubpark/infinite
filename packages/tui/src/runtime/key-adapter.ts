@@ -73,6 +73,7 @@ export interface AdaptInputOptions {
   sessionStatus?: string;
   needsControl?: boolean;
   hasControlLease?: boolean;
+  unseen?: boolean;
 }
 
 export function keyEventToDecisionKeyInput(event: KeyEvent): DecisionKeyInput {
@@ -152,6 +153,7 @@ function decisionKeyEffect(input: DecisionKeyInput, options: AdaptInputOptions):
       ...(options.sessionStatus !== undefined ? { sessionStatus: options.sessionStatus } : {}),
       ...(options.needsControl !== undefined ? { needsControl: options.needsControl } : {}),
       ...(options.hasControlLease !== undefined ? { hasControlLease: options.hasControlLease } : {}),
+      ...(options.unseen ? { unseen: true } : {}),
     },
   };
 }
@@ -594,7 +596,7 @@ export function mapResolvedActionToEffects(
     case "decision.select-option":
       return [decisionKeyEffect({ key: String(resolved.index + 1) }, options)];
     case "decision.confirm-destructive":
-      return [decisionKeyEffect({ key: "A", shiftKey: true }, options)];
+      return isDecisionSurfaceActive(state) ? [decisionKeyEffect({ key: "A", shiftKey: true }, options)] : [];
     case "view.cycle-filter":
       if (deep?.kind === "team") return [{ kind: "store", action: { type: "team-cycle-kind-filter" } }];
       if (deep === null && state.activeWorkspace === "system" && state.system.tab === "permissions") {

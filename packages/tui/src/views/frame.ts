@@ -20,6 +20,7 @@ import {
 } from "../render/layout.js";
 import { getKeyHints } from "../input/keymap.js";
 import { formatUncertainNotice, getUncertainMutations } from "../state/actions.js";
+import { presented } from "../runtime/decision-frames.js";
 import {
   currentDeepView,
   topOverlay,
@@ -378,17 +379,22 @@ function renderRailOverlay(
 
 function resolveReceiptSlotContent(ctx: ViewRenderContext): { text: string; style: Style } | null {
   const { state, theme, composer } = ctx;
+  const shown = presented(state);
+  const pending = getUncertainMutations(state.mutations);
+  const elsewhere = (entry: (typeof pending)[number] | undefined) => entry !== undefined && shown !== undefined
+    && entry.targetKey.startsWith("decision:") && (shown.targetKey !== entry.targetKey || shown.revision !== entry.payload.revision);
   if (composer.lock === "uncertain") {
     const reqPart = composer.uncertainRequestId ? ` (req ${composer.uncertainRequestId.slice(0, 8)})` : "";
+    const held = pending.find(entry => entry.requestId === composer.uncertainRequestId);
     return {
-      text: `▲ Delivery unconfirmed${reqPart} · read-only lock · Ctrl+R mark unsent · Ctrl+X discard`,
+      text: `▲ Delivery unconfirmed${reqPart} · ${elsewhere(held) ? "not the request shown here" : "read-only lock"} · Ctrl+R mark unsent · Ctrl+X discard`,
       style: theme.styles.needsYou,
     };
   }
-  const uncertain = getUncertainMutations(state.mutations)[0];
+  const uncertain = pending[0];
   if (uncertain) {
     return {
-      text: `▲ ${formatUncertainNotice(uncertain)}`,
+      text: `▲ ${formatUncertainNotice(uncertain, elsewhere(uncertain))}`,
       style: theme.styles.needsYou,
     };
   }

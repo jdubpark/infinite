@@ -106,7 +106,7 @@ export type OverlayState =
   | { kind: "palette"; query: string; selectedIndex: number }
   | { kind: "slash"; query: string; selectedIndex: number }
   | { kind: "mention"; query: string; selectedIndex: number; scope?: "project" | "session" | "team" | "file" }
-  | { kind: "decision-inline"; decisionKey: string; targetKind: "mission" | "team" | "session"; targetId: string }
+  | { kind: "decision-inline"; decisionKey: string; targetKind: "mission" | "team" | "session"; targetId: string; revision?: string | number }
   | {
       kind: "confirm";
       id: string;
@@ -195,6 +195,7 @@ export type Prompt = {
   tool?: { name: string; input: Record<string, unknown>; inputComplete?: boolean };
   source: "hook" | "osc" | "screen" | "protocol";
   hash?: string;
+  revision?: string;
   pinned?: boolean;
   delegable?: boolean;
 };
@@ -563,6 +564,7 @@ export type WorkbenchAction =
       sessionStatus?: string;
       needsControl?: boolean;
       hasControlLease?: boolean;
+      unseen?: boolean;
     }
   | { type: "decision-mark-answered"; decisionKey: string }
   | { type: "swarm-cycle-subview" }

@@ -477,23 +477,15 @@ test("goal pause and cancellation survive restart without allowing child control
   } finally { await f.close(); }
 });
 
-test("goal capacity ignores the legacy owner value and rejects owner capacity changes", { timeout: 60000 }, async () => {
+test("goal capacity ignores the owner value and a team rejects owner capacity changes", { timeout: 60000 }, async () => {
   const f = await fixture("cycles");
   try {
     const request = f.create();
     const created = await f.host.fetchApi("/goals", "owner", request);
     assert.equal(created.status, 200, JSON.stringify(created.body));
-    assert.equal(created.body.parallelism, 4, "The legacy goal create value does not set worker capacity");
+    assert.equal(created.body.parallelism, 4, "The goal create value does not set worker capacity");
     const active = await f.held(created.body.id), child = active.team!;
     assert.equal(child.workers?.max, 4);
-    const change = { requestId: randomUUID(), revision: active.goal.revision, parallelism: 4 };
-    assert.equal((await f.host.fetchApi(`/goals/${request.requestId}/parallelism`, "controller", change)).status, 403);
-    assert.equal((await f.host.fetchApi(`/goals/${request.requestId}/parallelism`, "viewer", change)).status, 403);
-    const changed = await f.host.fetchApi(`/goals/${request.requestId}/parallelism`, "owner", change);
-    assert.deepEqual([changed.status, changed.body.code], [409, "agent-managed-capacity"]);
-    const after = await f.goal(request.requestId);
-    assert.equal(after.revision, active.goal.revision, "The rejected owner action does not revise the goal");
-    assert.equal((await f.team(child.id)).parallelism, child.parallelism, "The rejected owner action does not mutate the active team");
     const direct = await f.host.fetchApi(`/teams/${child.id}/parallelism`, "owner", { requestId: randomUUID(), revision: child.revision, parallelism: 1 });
     assert.deepEqual([direct.status, direct.body.code], [409, "agent-managed-capacity"]);
   } finally { await f.close(); }
@@ -765,24 +757,6 @@ test("a deleted cancelled goal cycle keeps its measured usage in the goal total"
     assert.deepEqual(deleted.usage?.byProvider, usage.byProvider);
     assert.equal(deleted.usage?.unmeasuredMembers, usage.unmeasuredMembers);
   } finally { goals?.close(); teams?.close(); f.close(); }
-});
-
-test("a persisted legacy owner capacity control is discarded instead of changing the active team", async () => {
-  const f = extensionFixture();
-  let goals: GoalService | undefined;
-  try {
-    f.run.parallelismCeiling = 4;
-    f.run.parallelism = 1;
-    f.writeTeam();
-    const control = { action: "parallelism" as const, requestId: randomUUID(), teamId: f.run.id, revision: 1, parallelism: 4 };
-    f.writeGoal({ control });
-    const teams = f.openTeam();
-    goals = new GoalService(f.config, f.key, teams);
-    goals.start();
-    const saved = await waitFor(async () => f.readRecord<{ goal: ProductGoal; control?: unknown }>("goal", f.goal.id), value => !value.control);
-    assert.equal(teams.get(f.run.id).parallelism, 1);
-    assert.ok(saved.goal.events.some(event => /legacy owner worker-limit change was discarded/.test(event.text)));
-  } finally { goals?.close(); f.close(); }
 });
 
 for (const recovering of [false, true])

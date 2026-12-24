@@ -138,6 +138,8 @@ infinite --local-ui codex "Prompt"    # local Codex TUI over cloud backend
 infinite --local-ui opencode          # local OpenCode 1 TUI (supports empty sessions; refused on OpenCode 2)
 
 # Orchestration, governance, evaluation & understanding
+infinite add                          # add this repository, or infinite add OWNER/REPO
+infinite new NAME                     # create a private GitHub repository and its project
 infinite projects
 infinite board
 infinite start "Task"
@@ -180,9 +182,15 @@ A relay changes the context of an already scheduled goal cycle. It adds no worke
 
 For an automatic relay, `relayReadiness.blockedBy` lists missing project requirements. `staticEligible` covers the current settings only. The host rechecks the goal's history, scope, contributor families, evaluator pins and check receipts before a handoff. The host can narrow the pool of unassigned implementers to isolated workers. It keeps the approved reviewer, permission settings, delivery requirements and spend limits. An incompatible setting keeps the ordinary handoff. If isolation fails after a clean handoff, the host stops the launch.
 
+When a reviewer or intent checker cannot run in isolation, `relayReadiness.roleBlockers` lists the reasons for each role. A disabled role and an unsupported provider can both apply. Enabling the role alone leaves the provider requirement in place.
+
+A project that delegates permissions needs an active workspace grant and the same project policy across all relevant cycles. The host checks that authority again before each clean launch. A changed scope, a permission decision in a prior cycle or a pending decision keeps the ordinary handoff. A clean run cannot switch to coordinator approval if the service stops. The owner retains control of unresolved requests.
+
 On a direct owner connection, `infinite goal relay ID` shows the recorded mode, pending decisions and which cycles used an ordinary, simulated or clean handoff. Use `infinite goal relay ID --evaluator measure.mjs` to inspect baseline measurements. Add `--json` to either command for the underlying evidence. Both commands are read-only.
 
 To inspect a baseline, the owner can call `GET /api/goals/:id/relay/calibration?evaluator=measure.mjs` on a separate calibration goal. Use the pinned evaluator path. The last two reviewed cycles must check the same commit with the same protected inputs and Sprite environment. The second cycle must inherit that commit without edits. A planned task can report a result without changes and still reach checks and review. A planner's `no-change` report ends the cycle before review. The response identifies the two checks and their observed difference, or explains which evidence is missing. This read starts no checks and saves no settings.
+
+For automatic merge projects, start with a reviewed change that the host has verified as merged. Run two independently reviewed cycles without edits on that same merge commit. The host checks the original delivery record and both measurements before it accepts the pair. A squash merge has different commit IDs for the reviewed head and the next checkout. The host records both. Automatic delivery still requires an isolated publisher, so these projects keep ordinary handoffs.
 
 Each intent check advances the goal record version. For calibration and handoffs, the host reconstructs both launch records and replays the completed checks. Only empty checks and nonbinding plan or detail assumptions can preserve the same objective. An owner edit, a new question, missing history or a changed criterion breaks the pair. A clean cycle retains owner decisions and open questions. The complete record stays available to the owner.
 
@@ -334,7 +342,7 @@ npm run export:ios -w @infinite/mobile
 1. **`npm run check:size`** (`scripts/check-file-size.mjs`): 1,000-line cap on new source files; downward-only baseline across 20 grandfathered files.
 2. **`npm run check:comments`** (`scripts/check-comments.mjs`): zero-comment policy across `.ts/.tsx/.js/.mjs/.swift/.py/.sh/.c/.h/.kt/.css/.service/.timer/.socket` (`scripts/comments-baseline.json` is at `0`).
 3. **`npm run typecheck`** runs alongside the `@infinite/host` build. It is a strict TypeScript check across all workspaces plus `tsconfig.mcp-exact.json` and `tsconfig.type-tests.json` (`@ts-expect-error` state-machine and wire-contract tests).
-4. **`npm test`** discovers every top-level `tests/*.test.ts` file in the captured checkout. `scripts/run-tests.mjs` schedules independent files and batches on `4` to `8` workers by default, shares `NODE_COMPILE_CACHE` and limits concurrent heavy suites. On Linux, the isolated process tests and the private namespace stop suites share this pool. Sprite resume, spend fuse caller, sync service and worker flush tests run one file at a time after the pool to keep other tests from delaying their deadlines. Set `INFINITE_TEST_CONCURRENCY=1` on small runners or pass `--concurrency=N` directly to the test runner. The suite covers 12-PTY live API-restart continuity, vault and SQLite encryption, eval and grader process isolation, Playwright browser smoke, and seeded crash and differential simulations.
+4. **`npm test`** discovers every top-level `tests/*.test.ts` file in the captured checkout. `scripts/run-tests.mjs` schedules independent files and batches on `4` to `8` workers by default, or on up to `16` when the machine has at least 11 GiB of memory, shares `NODE_COMPILE_CACHE` and limits concurrent heavy suites. On Linux, the isolated process tests and the private namespace stop suites share this pool. Sprite resume, spend fuse caller, sync service, terminal runtime and worker flush tests run one file at a time after the pool to keep other tests from delaying their deadlines. Set `INFINITE_TEST_CONCURRENCY=1` on small runners or pass `--concurrency=N` directly to the test runner. The suite covers 12-PTY live API-restart continuity, vault and SQLite encryption, eval and grader process isolation, Playwright browser smoke, and seeded crash and differential simulations.
 
 To launch a disposable host, check it, read its state through the owner API or a paired CLI, and clean it up, follow `.agents/skills/verify-infinite/SKILL.md`.
 

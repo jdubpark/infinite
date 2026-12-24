@@ -38,9 +38,6 @@ type ActiveUploadLease = { value: UploadLease; expiresAt: number; lastActivityAt
 export type RunningCheck = () => Promise<boolean>;
 type Applied = { manifest: WorkspaceManifest; appliedAt: string; baseline?: WorkspaceManifest };
 type ExportRootRecord = { version: 1; manifestId: string; hashes: string[]; exportedAt: number; expiresAt: number };
-type LegacyExportEntry = { manifest: WorkspaceManifest; exportedAt: string; expiresAt: number };
-type LegacyExportedStore = { version: 2; entries: LegacyExportEntry[] };
-type LegacyExported = { manifest: WorkspaceManifest; exportedAt: string };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -63,13 +60,6 @@ function parseApplied(raw: unknown): Applied {
     throw new Error("Invalid project applied record");
   }
   return raw as unknown as Applied;
-}
-
-function parseLegacyExported(raw: unknown): LegacyExportedStore | LegacyExported {
-  if (!isRecord(raw)) {
-    throw new Error("Invalid legacy export record");
-  }
-  return raw as unknown as LegacyExportedStore | LegacyExported;
 }
 
 function parseExportRootRecord(manifestId: string): (raw: unknown) => ExportRootRecord {
@@ -261,20 +251,20 @@ export class ProjectSync {
     mkdirSync(join(dir, "blobs"), { recursive: true, mode: 0o700 });
     return dir;
   }
-  private read<T>(projectId: string, name: "received" | "applied" | "exported", parse: (value: unknown) => T): T | undefined {
+  private read<T>(projectId: string, name: "received" | "applied", parse: (value: unknown) => T): T | undefined {
     return this.readAt(this.dir(projectId), projectId, name, parse);
   }
-  private readAt<T>(syncDir: string, projectId: string, name: "received" | "applied" | "exported" | "upload-lease", parse: (value: unknown) => T): T | undefined {
+  private readAt<T>(syncDir: string, projectId: string, name: "received" | "applied" | "upload-lease", parse: (value: unknown) => T): T | undefined {
     const file = join(syncDir, `${name}.sealed`);
     return existsSync(file) ? unsealWith(this.key, `project-sync:${projectId}:${name}`, readFileSync(file, "utf8"), parse) : undefined;
   }
   private store(projectId: string) {
     return { directory: join(this.dir(projectId), "blobs"), sharedPoolDirectory: join(this.config.stateDir, "workspace-pool") };
   }
-  private write(projectId: string, name: "received" | "applied" | "exported", value: unknown) {
+  private write(projectId: string, name: "received" | "applied", value: unknown) {
     this.writeAt(this.dir(projectId), projectId, name, value);
   }
-  private writeAt(syncDir: string, projectId: string, name: "received" | "applied" | "exported", value: unknown) {
+  private writeAt(syncDir: string, projectId: string, name: "received" | "applied", value: unknown) {
     writeSealed(join(syncDir, `${name}.sealed`), this.key, `project-sync:${projectId}:${name}`, value);
   }
   private async readExportRoots(
@@ -282,7 +272,7 @@ export class ProjectSync {
     projectId: string,
     nowMs: number,
     exportRetentionMs?: number,
-  ): Promise<{ liveHashes: Set<string>; expiredFiles: string[]; legacyRewrite?: LegacyExportedStore | "delete" }> {
+  ): Promise<{ liveHashes: Set<string>; expiredFiles: string[] }> {
     const liveHashes = new Set<string>();
     const expiredFiles: string[] = [];
     const exportsDir = join(syncDir, "exports");
@@ -308,31 +298,7 @@ export class ProjectSync {
         }
       }
     }
-    let legacyRewrite: LegacyExportedStore | "delete" | undefined;
-    const rawLegacy = this.readAt(syncDir, projectId, "exported", parseLegacyExported);
-    if (rawLegacy) {
-      const legacyEntries: LegacyExportEntry[] = "version" in rawLegacy && rawLegacy.version === 2 && Array.isArray(rawLegacy.entries)
-        ? rawLegacy.entries
-        : "manifest" in rawLegacy && rawLegacy.manifest && typeof rawLegacy.exportedAt === "string"
-          ? [{ manifest: rawLegacy.manifest, exportedAt: rawLegacy.exportedAt, expiresAt: Date.parse(rawLegacy.exportedAt) + EXPORT_RETENTION_MS }]
-          : (() => { throw new Error("Invalid legacy export record"); })();
-      const keptLegacy: LegacyExportEntry[] = [];
-      for (const entry of legacyEntries) {
-        const exportedAtMs = Date.parse(entry.exportedAt);
-        if (!entry.manifest || !Number.isFinite(exportedAtMs) || !Number.isFinite(entry.expiresAt)) {
-          throw new Error("Invalid legacy export entry");
-        }
-        const deadline = exportRetentionMs !== undefined ? exportedAtMs + exportRetentionMs : entry.expiresAt;
-        if (nowMs < deadline) {
-          keptLegacy.push(entry);
-          for (const hash of manifestChunkHashes([entry.manifest])) liveHashes.add(hash);
-        }
-      }
-      if (keptLegacy.length !== legacyEntries.length) {
-        legacyRewrite = keptLegacy.length === 0 ? "delete" : { version: 2, entries: keptLegacy };
-      }
-    }
-    return { liveHashes, expiredFiles, legacyRewrite };
+    return { liveHashes, expiredFiles };
   }
   private async withProjectAccess<T>(projectId: string, run: () => Promise<T>): Promise<T> {
     while (this.pruningProjects.has(projectId)) {
@@ -820,7 +786,7 @@ export class ProjectSync {
         if (lastRead !== undefined && nowMs - lastRead < activeReadGraceMs) return 0;
         let received: Received | undefined;
         let applied: Applied | undefined;
-        let exportRoots: { liveHashes: Set<string>; expiredFiles: string[]; legacyRewrite?: LegacyExportedStore | "delete" };
+        let exportRoots: { liveHashes: Set<string>; expiredFiles: string[] };
         try {
           this.flushPendingLeaseClear(projectId);
           if (this.diskLeaseActive(syncDir, projectId, nowMs)) return 0;
@@ -831,8 +797,6 @@ export class ProjectSync {
           return 0;
         }
         for (const file of exportRoots.expiredFiles) rmSync(file, { force: true });
-        if (exportRoots.legacyRewrite === "delete") rmSync(join(syncDir, "exported.sealed"), { force: true });
-        else if (exportRoots.legacyRewrite) this.writeAt(syncDir, projectId, "exported", exportRoots.legacyRewrite);
         const keepHashes = new Set([
           ...manifestChunkHashes([received?.manifest, applied?.manifest, applied?.baseline]),
           ...exportRoots.liveHashes,

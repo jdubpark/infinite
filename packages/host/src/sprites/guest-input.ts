@@ -1,4 +1,4 @@
-import { findSecret } from "../evidence/secret-scan.js";
+import { checkCredentials } from "./guest-credentials.js";
 import type { TeamCommand } from "../schema-primitives.js";
 import { SPRITE_HOME } from "./launch-spec.js";
 
@@ -17,11 +17,7 @@ export function assertGuestPaths(text: string) {
   for (const word of local.split(pathDelimiter)) check(word.replace(/^-[a-zA-Z](?=\/)/, ""));
 }
 
-export function checkCredentials(visible: object) {
-  const encoded = JSON.stringify(visible);
-  if (findSecret(visible, { token: "", url: "" }) || /fm2_[A-Za-z0-9_-]{16,}/.test(encoded))
-    throw new Error("Sprite launch contains private credentials");
-}
+export { checkCredentials };
 
 export function redactCheckCommand(command: TeamCommand): TeamCommand {
   const safe = (field: string) => {

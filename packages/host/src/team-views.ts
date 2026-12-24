@@ -11,6 +11,7 @@ import { leftoverView } from "./team-leftover.js";
 import { validVerificationRecovery } from "./team-lifecycle.js";
 import { heldWaiting } from "./team-mutations.js";
 import { selectPermissionRecoveryHistory } from "./team-permissions.js";
+import { relayCoordinatorReason } from "./team-permission-agent.js";
 import { capacityCeiling } from "./team-planning.js";
 import type { TeamPublisher } from "./team-publisher.js";
 import { missingAgentReportReason, verificationRecoveryReason } from "./team-restore.js";
@@ -126,6 +127,7 @@ export class TeamViews {
       const run = stored.run;
       const member = run.members.find(item => item.sessionId === sessionId && item.revision === run.revision);
       if (!member) continue;
+      if (run.relayApplied) return user(relayCoordinatorReason);
       const teamReview = (reason: string) => {
         if (!run.permissions || run.permissionsRevokedAt || this.host.agentEligible(stored) || !Number.isSafeInteger(run.permissions.maxDecisions)
           || stored.halt || ["paused", "cancelled", "blocked"].includes(run.status) || !activeMember(member)) return user(reason);

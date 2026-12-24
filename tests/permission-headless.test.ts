@@ -272,8 +272,10 @@ test("the owner's answer is returned once, only to the call it was given for", a
   await w.pre("deploy production", "toolu_1");
   assert.equal(w.channel.exited(0), true);
   const promptId = w.prompts[0];
+  assert.equal(w.channel.answered("a1"), false);
   w.channel.answer({ requestId: "a1", promptId, option: 0 });
   assert.equal(w.resumed, 1);
+  assert.deepEqual([w.channel.answered("a1"), w.channel.answered("a2")], [true, false]);
   await assert.rejects(async () => w.channel.answer({ requestId: "a2", promptId, option: 1 }), /prompt-changed/);
   assert.deepEqual(await w.pre("ls", "toolu_9"), { decision: "deny", reason: PENDING_NOTICE });
   assert.deepEqual(await w.pre("deploy production", "toolu_1"), { decision: "allow" });
@@ -623,6 +625,17 @@ test("a call retired at the resume is recorded as answered by the owner, and a n
   assert.deepEqual([late.records.at(-1)?.callId, late.records.at(-1)?.reason, ...lastDelivery(late)], ["toolu_1", "resume-ended", "refusal", text]);
   assert.equal(late.channel.waiting(), true);
   assert.deepEqual(late.closed.map(([id]) => id), [late.prompts[0]]);
+});
+
+test("only a current isolated relay acknowledges the one-shot verdict to the host", async () => {
+  const allowed = { result: "allow", decisionId: randomUUID(), deliveryKey: "b".repeat(64) } as const;
+  const ordinary = workerRig([allowed]);
+  assert.equal((await raise(ordinary, "git status")).decision, "allow");
+  assert.equal(ordinary.requests.length, 1);
+  const current = workerRig([{ ...allowed, acknowledge: true }]);
+  assert.equal((await raise(current, "git status")).decision, "allow");
+  const sent = current.requests.at(-1) as Record<string, unknown>;
+  assert.deepEqual([sent.op, sent.decisionId, sent.deliveryKey, sent.kind], ["delivery", allowed.decisionId, allowed.deliveryKey, "receipt"]);
 });
 
 test("a verdict that arrives after its provider exited is recorded as never returned, and the call is denied", async () => {

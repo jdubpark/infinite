@@ -5,7 +5,9 @@ import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { autonomyOf, type AutonomyMode } from "./autonomy.js";
+import { relayBinding, type RelayPermissionHost } from "./goal-relay-authority.js";
 import { relayPlacement, relayWorkspaceSetup } from "./goal-relay-placement.js";
+import { relayedMergeLineage } from "./goal-relay-isolation.js";
 import type { RelayGate } from "./goal-relay-launch.js";
 import { createTeamSchema, currentPermissions, DEFAULT_STORAGE_FLOOR, lineupProfiles, teamGoalContextSchema, teamLineupSchema, type CreateTeam, type TeamGoalContext, type TeamLineup, type TeamRun, type TeamView } from "./team-types.js";
 import { teamModelLaunch } from "./launch.js";
@@ -22,7 +24,7 @@ import { autonomyStartEvent, intentCheckPin, startMode, verdictPin } from "./eva
 import { deliveryReviewLineageAtBase, inheritDeliveryReviewLineage } from "./delivery-review.js";
 import type { MissionReservationLookup, StartInProject, Stored, TeamServiceOptions } from "./teams.js";
 
-export type CreatorHost = Pick<TeamKernel, "records" | "config" | "closed" | "save" | "event" | "record" | "enqueue" | "operation" | "assertRunPath" | "assertBudget"> & {
+export type CreatorHost = RelayPermissionHost & Pick<TeamKernel, "records" | "config" | "closed" | "save" | "event" | "record" | "enqueue" | "operation" | "assertRunPath" | "assertBudget"> & {
   readonly options: TeamServiceOptions | undefined;
   readonly diag: Pick<TeamDiagnostics, "warnUnexpected">;
   readonly router: Pick<RoutingRecorder, "pin"> | undefined;
@@ -188,11 +190,12 @@ export class TeamCreator {
         if (initialParallelism > ceiling)
           throw new TeamError(409, "team-parallelism-limit", "The initial worker limit exceeds this run's capacity ceiling.");
         const run: TeamRun = { linearTracking: internal ? linearTracking : Boolean(project.linear), id: parsed.requestId, projectId: parsed.projectId, provider: parsed.provider, ...(lineup ? { lineup } : {}), ...(project.team.permissions ? { permissions: currentPermissions(structuredClone(project.team.permissions)), permissionDecisions: [] } : {}), ...(goal ? { goal } : {}), ...(internal?.missionId ? { missionId: internal.missionId } : {}), ...(internal?.requestSource ? { requestSource: internal.requestSource } : {}), ...(internal?.handoff ? { handoff: structuredClone(internal.handoff) } : {}), ...(titleSource ? { titleSource } : {}), title: parsed.title, objective: parsed.objective, parallelismCeiling: ceiling, parallelism: initialParallelism, revision: 1, status: "planning", createdAt: at, updatedAt: at, lastActivityAt: at, workspace: teamWorkspacePath(root, directoryName), branch, baseCommit: "", tasks: [], members: [], decisions: [], checks: [], steering: [], events: [], round: 0 };
-        const relay = goal && gate?.(source.head);
-        if (goal?.record && relay?.clean && relay.register) {
-          const placement = lineup && relayPlacement({ config: this.host.config, sprites: this.host.options?.sprites,
+        const relay = goal && gate?.(source.head, source.startCommit);
+        const binding = goal && relayBinding(this.host.config, run.projectId, this.host.relayPermissions);
+        if (goal?.record && relay?.clean && relay.register && binding?.ready) {
+          const placement = lineup && relayPlacement({ config: this.host.config, sprites: this.host.options?.sprites, relayPermissions: this.host.relayPermissions,
             projectId: run.projectId, lineup, autonomy: autonomyOf(internal) });
-          if (placement?.isolationDigest && placement.isolationDigest === relay.isolationDigest) {
+          if (placement?.isolationDigest && placement.isolationDigest === relay.isolationDigest && placement.authorityDigest === binding.digest) {
             run.lineup = placement.lineup;
             run.relayApplied = true;
             goal.record.register = relay.register;
@@ -223,6 +226,7 @@ export class TeamCreator {
           ensureHostDirectory(anchor, root, 0o750);
         } else ensureDefaultTeamRoot(root, true);
         const stored: Stored = { run, fingerprint, receipts: {}, prepared: false, root, retention: { status: run.status, statusAt: at, integratedAt: {}, removalErrors: {} }, ...(anchor ? { anchor } : {}), source, ...(internal?.handoffPolicy ? { handoffPolicy: structuredClone(internal.handoffPolicy) } : {}) };
+        if (binding) stored.relayAuthorityDigest = binding.ready ? binding.digest : null;
         if (relay?.profileDigest) stored.relayProfileDigest = relay.profileDigest;
         if (run.relayApplied) stored.relayIsolationDigest = relay?.isolationDigest;
         this.host.records.set(run.id, stored); this.host.event(stored, "Team created; preparing an isolated copy of the configured project.");
@@ -234,7 +238,8 @@ export class TeamCreator {
         if (run.titleSource === "request" && this.host.titler) void this.nameRequest(run.id, parsed.objective).catch(error => console.warn("Best-effort team naming failed.", error));
         this.host.operation(stored, "prepare", async signal => {
           const assertParent = () => {
-            if (parent && (parent.workspaceRemovedAt || !["ready-for-review", "merged", "no-change"].includes(parent.status) || parent.revision !== parentRevision || parent.headCommit !== source.head))
+            if (parent && (parent.workspaceRemovedAt || !["ready-for-review", "merged", "no-change"].includes(parent.status) || parent.revision !== parentRevision ||
+              parent.headCommit !== source.head || (parent.status === "merged" ? parent.deliveryReceipt?.mergeCommit : undefined) !== source.startCommit))
               throw new TeamError(409, "parent-workspace-changed", "The predecessor run changed while its continuation was being prepared.");
           };
           assertParent();
@@ -292,7 +297,9 @@ export class TeamCreator {
           return this.host.startInProject(run.projectId, prepareWorkspace);
         }, workspace => {
           Object.assign(run, workspace); run.headCommit = workspace.baseCommit; stored.prepared = true;
-          stored.deliveryReviewLineage = internal?.handoff || (parent && parent.status !== "merged")
+          stored.deliveryReviewLineage = run.relayApplied && run.delivery
+            ? relayedMergeLineage(stored, this.host.config, this.host.records)
+            : internal?.handoff || (parent && parent.status !== "merged")
             ? inheritDeliveryReviewLineage(parent && this.host.record(parent.id).deliveryReviewLineage, workspace.baseCommit)
             : deliveryReviewLineageAtBase(workspace.baseCommit);
           this.host.emit(stored, "run.prepared", [], {}, { baseCommit: run.baseCommit }); this.host.event(stored, "Isolated project ready. Starting the project manager.");

@@ -387,6 +387,7 @@ function defaultLog(record) {
 
 export function createGithubProxy({ config, key, log = defaultLog, now = () => Date.now(), maxConcurrent = 32, broker, extendedAcl = getfaclProbe() } = {}) {
   const tokenFor = tokenStore(config, now);
+  const relayPublisher = createRelayPublisher(config, key, tokenFor, now);
   let active = 0;
   const server = http.createServer((req, res) => {
     const record = { time: new Date(now()).toISOString(), id: randomUUID(), method: req.method };
@@ -425,6 +426,7 @@ export function createGithubProxy({ config, key, log = defaultLog, now = () => D
 
   async function handle(req, res, record, reply, done, hold) {
     if (!loopbackHost(req.headers.host)) return reply(403, "host-refused");
+    if (req.url === "/relay-publisher") return relayPublisher(req, res, record, reply, done);
     if (req.method === "GET" && req.url === "/health") {
       const tokenCache = await agentTokenAccess(config, extendedAcl);
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
@@ -771,6 +773,118 @@ export function createGhBroker(config, { maxConcurrent = 4 } = {}) {
     res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
     res.end(JSON.stringify(result));
     done({ decision: "allow", reason: "ran", status: 200, exitCode: result.code });
+  };
+}
+
+const RELAY_QUERY = `query RelayPublisher($owner:String!, $repo:String!, $head:String!, $base:String!, $branch:String!, $oid:GitObjectID!, $depth:Int!) {
+  repository(owner:$owner, name:$repo) {
+    nameWithOwner
+    base: ref(qualifiedName:$base) { name prefix target { oid ... on Commit { history(first:32) { nodes { oid } } } } }
+    head: ref(qualifiedName:$head) { name prefix target { oid } }
+    reviewed: object(oid:$oid) { ... on Commit { oid tree { oid } statusCheckRollup { state } } }
+    pullRequests(first:2, headRefName:$branch) {
+      totalCount nodes {
+        number state isCrossRepository headRepository { nameWithOwner } headRefName headRefOid baseRefName baseRefOid
+        isDraft isInMergeQueue isMergeQueueEnabled autoMergeRequest { enabledAt } mergeStateStatus mergeable reviewDecision
+        commits(first:1) { totalCount }
+        mergeCommit { oid tree { oid } history(first:$depth) { nodes { oid parents(first:2) { totalCount nodes { oid } } } } }
+      }
+    }
+  }
+}`;
+
+function relayAllowed(body, claims) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  if (claims.sub !== `relay:${createHash("sha256").update(JSON.stringify(body)).digest("hex")}`) return false;
+  const { nonce, action, branch, baseBranch, headCommit, baseCommit, method, number } = body;
+  const keys = "action,baseBranch,baseCommit,branch,headCommit,method,nonce";
+  if (Object.keys(body).sort().join(",") !== (action === "merge" ? `${keys},number` : keys) ||
+      typeof nonce !== "string" || !/^[a-f0-9]{64}$/.test(nonce) || ![null, "squash", "merge", "rebase"].includes(method) ||
+      branch === baseBranch || ![branch, baseBranch].every(value => typeof value === "string" && validBranch(value)) ||
+      headCommit === baseCommit || ![headCommit, baseCommit].every(value => typeof value === "string" && SHA.test(value))) return false;
+  const ops = claims.ops.join(",");
+  if (action === "inspect") return ops === "fetch,pr" && !claims.refs;
+  if (claims.refs?.length !== 1 || claims.refs[0] !== `refs/heads/${branch}`) return false;
+  if (action === "create") return ops === "push,pr";
+  return action === "merge" && ops === "push,pr,merge" && method && Number.isSafeInteger(number) && number > 0;
+}
+
+async function relayUpstream(config, token, repository, request, signal) {
+  const { action, branch, baseBranch, headCommit, baseCommit, method, number } = request;
+  const origin = config.upstream === "https://github.com" ? "https://api.github.com" : config.upstream;
+  const pulls = `/repos/${repository}/pulls`;
+  const [owner, repo] = repository.split("/");
+  const path = action === "inspect" ? "/graphql" : action === "create" ? pulls : `${pulls}/${number}/merge`;
+  const body = action === "inspect" ? { query: RELAY_QUERY, variables: {
+    owner, repo, branch, head: `refs/heads/${branch}`, base: `refs/heads/${baseBranch}`, oid: headCommit, depth: method === "rebase" ? 32 : 1,
+  } } : action === "create" ? {
+    head: branch, base: baseBranch, title: `Reviewed changes from ${branch}`,
+    body: `The team reviewed commit ${headCommit} against ${baseCommit}.`,
+  } : { sha: headCommit, merge_method: method };
+  const response = await fetch(new URL(path, origin), {
+    method: action === "merge" ? "PUT" : "POST", body: JSON.stringify(body), signal, redirect: "error",
+    headers: { authorization: `Bearer ${token}`, "user-agent": "infinite-github-proxy", accept: "application/vnd.github+json", "content-type": "application/json" },
+  });
+  if (response.status !== (action === "create" ? 201 : 200) || !response.body) {
+    await response.body?.cancel();
+    throw new ProxyError("upstream-refused");
+  }
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of response.body) {
+    size += chunk.length;
+    if (size > 512 * 1024) throw new ProxyError("upstream-oversize");
+    chunks.push(chunk);
+  }
+  const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  if (action === "inspect" && !data.errors && data.data?.repository) return data.data.repository;
+  if (action === "merge" && data.merged === true && typeof data.sha === "string" && SHA.test(data.sha)) return { merged: true, sha: data.sha };
+  if (action === "create" && Number.isSafeInteger(data.number) && data.number > 0 && data.state === "open" &&
+      data.head?.ref === branch && data.head.sha === headCommit && data.base?.ref === baseBranch && data.base.sha === baseCommit &&
+      [data.head, data.base].every(ref => ref.repo?.full_name?.toLowerCase() === repository.toLowerCase())) return { number: data.number };
+  throw new ProxyError("upstream-invalid");
+}
+
+function createRelayPublisher(config, key, tokenFor, now) {
+  const instance = randomUUID(), seen = new Map();
+  const grantKey = createHmac("sha256", key).update(`relay-publisher:v1:grant:${instance}`).digest();
+  const headers = { "content-type": "application/json", "cache-control": "no-store" };
+  return async (req, res, record, reply, done) => {
+    record.service = "relay-publisher";
+    if (req.method === "GET") {
+      const challenge = req.headers["x-infinite-challenge"];
+      if (typeof challenge !== "string" || !/^[a-f0-9]{64}$/.test(challenge)) return reply(400, "challenge-invalid");
+      const proof = createHmac("sha256", key).update(`relay-publisher:v1:ready:${challenge}:${instance}`).digest("hex");
+      res.writeHead(200, headers);
+      res.end(JSON.stringify({ instance, proof }));
+      return done({ decision: "allow", reason: "capability", status: 200 });
+    }
+    if (req.method !== "POST" || req.headers["content-type"] !== "application/json") return reply(400, "request-invalid");
+    const verified = verifyGrant(bearerGrant(req.headers.authorization), grantKey, Math.floor(now() / 1000));
+    if (!verified.ok) return reply(401, verified.reason);
+    const { claims } = verified;
+    let body;
+    try { body = await readJsonBody(req, 4096); } catch { return reply(400, "request-invalid"); }
+    const seconds = Math.floor(now() / 1000);
+    if (!relayAllowed(body, claims) || claims.exp <= seconds || claims.exp > seconds + 45) return reply(403, "relay-refused");
+    Object.assign(record, { sid: claims.sid, project: claims.project, repo: claims.repo, sub: "relay", command: body.action });
+    const token = tokenFor(claims.repo);
+    if (!token) return reply(403, "repository-not-covered");
+    for (const [id, exp] of seen) if (exp <= seconds) seen.delete(id);
+    if (seen.size >= 4096 || seen.has(claims.sub)) return reply(403, "relay-refused");
+    seen.set(claims.sub, claims.exp);
+    if (res.destroyed) return;
+    const controller = new AbortController();
+    res.once("close", () => controller.abort());
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout((claims.exp - seconds) * 1000)]);
+    try {
+      const text = JSON.stringify(await relayUpstream(config, token, claims.repo, body, signal));
+      if (text.includes(token)) return reply(502, "upstream-refused");
+      const proof = createHmac("sha256", grantKey).update(`reply:${claims.sub}:${text}`).digest("hex");
+      res.writeHead(200, { ...headers, "x-infinite-proof": proof });
+      res.end(text);
+      done({ decision: "allow", status: 200 });
+    } catch { return reply(502, "upstream-refused"); }
   };
 }
 

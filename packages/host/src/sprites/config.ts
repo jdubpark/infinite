@@ -32,9 +32,14 @@ export const spritesConfigSchema = z.object({
     coldStoragePerGibHour: rate,
   }).strict(),
   golden: goldenToolchainSchema.optional(),
+  codexReviewer: z.strictObject({
+    binarySha256: z.string().regex(/^[a-f0-9]{64}$/),
+    accountSha256: z.string().regex(/^[a-f0-9]{64}$/),
+    wrapper: z.literal("standalone").optional(),
+  }).optional(),
   members: z.strictObject({
     projects: z.array(z.string().min(1)),
-    roles: z.array(z.enum([...memberRoles, "intent-checker"])).default(() => [...memberRoles]),
+    roles: z.array(z.enum([...memberRoles, "intent-checker", "delivery"])).default(() => [...memberRoles]),
     setup: z.record(z.string().regex(/^[a-z0-9-]+$/), teamCommandSchema).optional(),
     setupInputs: z.array(ownedPathSchema).optional(),
   }).optional(),

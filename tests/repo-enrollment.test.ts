@@ -154,7 +154,7 @@ test("repository enrollment rejects stale revisions, dirty worktrees, and in-fli
   } finally { f.close(); }
 });
 
-test("owner CLI enrolls a mirrored repository, while other roles and browser owners cannot change it", { timeout: 45000 }, async () => {
+test("owner CLI enrolls a mirrored repository, while other roles cannot change it", { timeout: 45000 }, async () => {
   const external = mkdtempSync(join(tmpdir(), "infinite-enrollment-route-"));
   const homeDir = join(external, "home");
   const teamWorkspace = join(external, "team-workspaces");
@@ -199,11 +199,6 @@ test("owner CLI enrolls a mirrored repository, while other roles and browser own
       assert.equal((await host.fetchApi(endpoint, role)).status, 403);
       assert.equal((await host.fetchApi(endpoint, role, { ...request, requestId: randomUUID() }, {}, "PUT")).status, 403);
     }
-    const login = await host.fetchApi("/login", null, { token: host.tokens.owner }, { Origin: host.config.origin });
-    assert.equal(login.status, 200);
-    const browser = { Cookie: login.headers.get("set-cookie")!.split(";")[0], Origin: host.config.origin };
-    assert.equal((await host.fetchApi(endpoint, null, undefined, browser)).status, 403);
-    assert.equal((await host.fetchApi(endpoint, null, request, browser, "PUT")).status, 403);
     assert.equal((await host.fetchApi(endpoint, "owner", { ...request, requestId: randomUUID(), agents: { codex: { command: "sudo", args: [] } } }, {}, "PUT")).status, 400);
 
     await host.stopApi();

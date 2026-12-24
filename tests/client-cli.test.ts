@@ -10,7 +10,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { spawn as ptySpawn, type IPty } from "node-pty";
 import { createApp } from "../packages/host/src/server.js";
 import { hashToken } from "../packages/host/src/config.js";
-import { workerCall } from "../packages/host/src/ipc.js";
+import { socketPath, workerCall } from "../packages/host/src/ipc.js";
 import type { Config } from "../packages/host/src/types.js";
 import { homedir, tmpdir } from "node:os";
 import { claimControl, hostEntryArgs, startHost, waitFor } from "./helpers.js";
@@ -971,7 +971,7 @@ test("native cloud CLI preserves argv, enforces monitor mode, and reconnects wit
   const cli = [...hostEntryArgs("cli"), "--client-config", clientFile];
   const clients: IPty[] = [];
   const start = (args: string[]) => { const process = ptySpawn(globalThis.process.execPath, [...cli, ...args], { cols: 110, rows: 30, cwd: root, env: { ...globalThis.process.env } }); clients.push(process); let output = ""; let exited = false; process.onData(s => output += s); process.onExit(() => exited = true); return { process, output: () => output, exited: () => exited }; };
-  const call = async (path: string, role: keyof typeof tokens, body?: unknown, cookie?: string) => fetch(config.origin + "/api" + path, { method: body === undefined ? "GET" : "POST", headers: { ...(cookie ? { Cookie: cookie, Origin: config.origin } : { Authorization: `Bearer ${tokens[role]}` }), "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
+  const call = async (path: string, role: keyof typeof tokens, body?: unknown) => fetch(config.origin + "/api" + path, { method: body === undefined ? "GET" : "POST", headers: { Authorization: `Bearer ${tokens[role]}`, "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
   try {
     await exec(process.execPath, [...cli, "pair", clientOrigin, "--token-file", tokenFile]);
     app.manager.projectContexts.setContext("project", "Do not append me to native argv", 0);
@@ -983,9 +983,6 @@ test("native cloud CLI preserves argv, enforces monitor mode, and reconnects wit
     const before = await app.manager.state(sid);
     assert.equal((await call(`/sessions/${sid}/raw`, "viewer", { requestId: randomUUID(), text: "X" })).status, 403);
     assert.equal((await call(`/sessions/${sid}/raw`, "controller", { requestId: randomUUID(), text: "X" })).status, 403);
-    const login = await fetch(config.origin + "/api/login", { method: "POST", headers: { Origin: config.origin, "Content-Type": "application/json" }, body: JSON.stringify({ token: tokens.owner }) });
-    const cookie = login.headers.get("set-cookie")!.split(";")[0];
-    assert.equal((await call(`/sessions/${sid}/raw`, "owner", { requestId: randomUUID(), text: "X" }, cookie)).status, 403);
     const terminalUrl = config.origin.replace("http:", "ws:") + `/api/sessions/${sid}/terminal`;
     for (const role of ["viewer", "controller"] as const) {
       const socket = new WebSocket(terminalUrl);
@@ -995,12 +992,12 @@ test("native cloud CLI preserves argv, enforces monitor mode, and reconnects wit
       socket.on("message", data => { if (!sawState && JSON.parse(data.toString()).state) { sawState = true; socket.send(JSON.stringify({ op: "raw", requestId: randomUUID(), text: "FORBIDDEN" })); } });
       assert.equal(await closed, 1008); assert.equal(sawState, true, "read-only roles can monitor but cannot send native keys");
     }
-    const unauthenticated = new WebSocket(terminalUrl, { headers: { Cookie: cookie } });
+    const unauthenticated = new WebSocket(terminalUrl);
     const unauthenticatedClosed = new Promise<number>(r => unauthenticated.once("close", r));
     let leakedOutput = false;
     unauthenticated.on("message", () => leakedOutput = true);
     unauthenticated.on("open", () => unauthenticated.send(JSON.stringify({ token: "x".repeat(40) })));
-    assert.equal(await unauthenticatedClosed, 1008); assert.equal(leakedOutput, false, "cookies cannot authorize a native socket or reveal output");
+    assert.equal(await unauthenticatedClosed, 1008); assert.equal(leakedOutput, false, "an unknown key cannot authorize a native socket or reveal output");
     const crossOrigin = new WebSocket(terminalUrl, { origin: "https://untrusted.example" });
     crossOrigin.on("error", () => {});
     const rejected = new Promise<number>(resolve => crossOrigin.once("unexpected-response", (_req, res) => { resolve(res.statusCode!); res.resume(); crossOrigin.terminate(); }));
@@ -1142,7 +1139,7 @@ test("a new API lists and streams a pre-attention worker without replacing it", 
         ? { result: oldReceipt } : { error: "Request ID already belongs to different input" };
     socket.end(JSON.stringify(response) + "\n");
   }));
-  await new Promise<void>(r => legacy.listen(join(config.runDir, id + ".sock"), r));
+  await new Promise<void>(r => legacy.listen(socketPath(config, id), r));
   const app = createApp(config, key); const server = app.server.listen(0, "127.0.0.1"); await new Promise<void>(r => server.once("listening", r));
   config.port = (server.address() as { port: number }).port;
   const origin = `http://127.0.0.1:${config.port}`;

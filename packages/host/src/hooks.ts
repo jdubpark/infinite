@@ -12,6 +12,7 @@ export class HookPayloadError extends Error {
 }
 
 export interface HookReply {
+  publication?: import("./relay-publisher.js").RelayPublication;
   transcript?: { path: string; after: number; drain?: number; secondaries?: boolean };
   after?: number;
   secondaries?: SecondaryRequest[];

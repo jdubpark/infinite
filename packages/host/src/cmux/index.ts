@@ -702,7 +702,7 @@ export class CmuxSessions {
 
   private prepareAnswer(record: Stored, request: Extract<Delivery, { op: "answer" }>): () => Promise<StoredReceipt["result"]> {
     const pending = record.prompt;
-    if (!pending || pending.id !== request.promptId) throw new CmuxError("prompt-changed");
+    if (!pending || pending.id !== request.promptId || request.revision !== undefined) throw new CmuxError("prompt-changed");
     if (request.text !== undefined) this.validText(request.text);
     if (request.option !== undefined && (!Number.isInteger(request.option) || request.option < 0)) throw new CmuxError("invalid-option");
     if (request.option === undefined && request.text === undefined) throw new CmuxError("invalid-option");

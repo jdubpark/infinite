@@ -32,10 +32,17 @@ from it:
 | Data root | `/srv/infinite-data/` | `/srv/infinite-data/instances/work/` |
 
 The data root holds `control`, `control-home`, `agent-home`, `workspaces`,
-`team-workspaces`, `tmp/control`, `tmp/agent`, and `agents` (the provider tools
+`team-workspaces`, `source-mirrors`, `repository-graphs`, `github-app`,
+`github-app-tokens`, `tmp/control`, `tmp/agent`, and `agents` (the provider tools
 prefix). The first instance's accounts belong to none of the new groups, and
 the new accounts belong to none of the first instance's groups. The name limit
 keeps socket paths below the Unix socket path limit.
+
+The host's own GitHub CLI calls, which read pull requests and deployments for
+the System tab, turn the CLI's telemetry off and keep the CLI's state, cache and
+data folders in a temporary folder under `tmp/control`. The host removes that
+folder when the read ends, so the calls leave `control-home` empty. The
+temporary folder can remain if the host stops during a read or cannot remove it.
 
 Shared, read-only: root-owned release directories, the Node runtime, the
 existing relay, and the host storage watchdog. Never share the vault key, device
@@ -107,19 +114,11 @@ sudo setfacl -d -m g::rwx,m::rwx "/srv/infinite-data/instances/$NAME/source-mirr
 `source-mirrors` sits beside the team workspace root; the host keeps one bare
 mirror there for each GitHub-tracked project.
 
-After a write, the host's blob store syncs every directory from its store up
-to the filesystem root, and it opens each one for reading. Mode `0711` lets the
-host account pass through `/srv/infinite-data/instances` but not open it, so
-every source upload fails and the client reports only `sync-failed`. Grant
-read access on that one directory to this instance's host account, and to no
-other account:
-
-```sh
-sudo setfacl -m "u:infinite-$NAME-host:r-x" /srv/infinite-data/instances
-```
-
-Confirm that the agent account and the other instance's accounts still cannot
-list the directory.
+After a write, the host's blob store syncs each directory from its store upward
+and stops at the first one it cannot open. Mode `0711` on
+`/srv/infinite-data/instances` stops it there, and the upload succeeds. A release
+from before 2026-12-09 fails every source upload at that directory with
+`sync-failed`. Upgrade such a release instead of widening the directory's access.
 
 Project directories are owned by the host account, so the agent account must
 trust repositories beneath this instance's workspace directory. Without the
@@ -182,9 +181,8 @@ node scripts/render-instance.mjs --out ".local/instance-$NAME" --instance "$NAME
 ```
 
 Review the rendered config and paths. Keep the API bound to loopback. Set
-`origin` to the instance's own private HTTPS origin before enabling browser
-access. Cloud configuration requires an HTTPS origin even when only the CLI
-uses the instance. [Port, origin, and relay registration](#port-origin-and-relay-registration)
+`origin` to the instance's own private HTTPS origin. Cloud configuration requires
+an HTTPS origin even when only the CLI uses the instance. [Port, origin, and relay registration](#port-origin-and-relay-registration)
 
 Validate and install the sudoers policy before restarting either service:
 
@@ -284,12 +282,14 @@ tools.
 
 ## Port, origin, and relay registration
 
-Give each API its own loopback port and each browser-facing instance its own
-private HTTPS hostname. Infinite sets the same host-only `infinite` cookie at
-`/api` on every instance. A browser sends that cookie to matching paths on
-every HTTPS port of the hostname, and signing in on one port can replace the
-cookie for the other. [Host login handler](../../packages/host/src/server.ts)
-and [RFC 6265 §8.5](https://www.rfc-editor.org/rfc/rfc6265.html#section-8.5)
+Give each API its own loopback port and its own `origin`. The API accepts a
+request only when its `Host` header matches the `origin`, `127.0.0.1` or
+`localhost` on the instance's port. Every HTTP route under `/api`
+except `POST /api/login` needs a paired device key in the `Authorization`
+header.
+The API sets no cookie and reads none, so instances that share a hostname on
+different ports cannot replace each other's sign-in.
+[API server](../../packages/host/src/server.ts)
 
 If the tailnet uses Tailscale Services, have its administrator define a
 dedicated service on `tcp:443` and restrict access to the intended clients.
@@ -310,21 +310,17 @@ with its pre-change configuration. The three-port limit (443, 8443, and
 [Serve](https://tailscale.com/docs/reference/tailscale-cli/serve) and
 [Funnel](https://tailscale.com/docs/reference/tailscale-cli/funnel)
 
-Until a distinct browser hostname is provisioned, leave the service
-unpublished. For CLI access, bind an SSH local forward to loopback and use
+Until the service has its hostname, leave it unpublished. For CLI access, bind an SSH local forward to loopback and use
 the instance's API port at both ends so the HTTP `Host` header matches.
 Pair the bearer-authenticated CLI in a second shell with this instance's
-device key and a separate client config. Reserve browser login for the
-dedicated HTTPS hostname. [OpenSSH local forwarding](https://man.openbsd.org/ssh.1#L)
+device key and a separate client config. [OpenSSH local forwarding](https://man.openbsd.org/ssh.1#L)
 and [Infinite CLI pairing](../../packages/host/src/client.ts)
 
-If a legacy service must remain on a shared hostname, set
-`"browserSessions": false` in its private config and restart it. Browser login
-then stops before body parsing, existing cookies are ignored, and a request
-outside the API returns a static unavailable page. Paired bearer APIs, event streams,
-native sockets, and machine access remain enabled. The in-memory cookie
-sessions end when the service restarts. Keep browser sessions disabled until
-the service has its own private HTTPS hostname.
+The API has no browser sign-in. `POST /api/login` answers `403` with
+`code: "browser-sessions-disabled"` before it parses a body, and a request
+outside `/api` returns a static page with status `503`. A deploy check can
+probe both. A private config that still contains `browserSessions` stays valid;
+the host ignores the value.
 
 ```sh
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:4781:127.0.0.1:4781 SSH_HOST
@@ -606,7 +602,7 @@ without recording credentials.
    read, write and execute or traverse access to every owning and peer account.
    Keep the count-only success receipt with the private inventory. The shared
    kernel and privileged operators remain trusted. Verify key uniqueness,
-   browser sessions, provider and API credentials, source audiences and
+   provider and API credentials, source audiences and
    destinations separately.
    [Boundary verifier](verify-instance-boundaries.py)
 

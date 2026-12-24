@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,20 +18,17 @@ import {
 import {
   formatExitReceipt,
   runWorkbenchLoop,
-  type WorkbenchInputStream,
-  type WorkbenchOutputStream,
 } from "../packages/tui/src/runtime/runner.js";
 import { ComposerController } from "../packages/tui/src/state/composer.js";
+import { DECISION_DRIFT_NOTICE } from "../packages/tui/src/state/decision-queue.js";
 import { createInitialWorkbenchState, reduceWorkbench } from "../packages/tui/src/state/store.js";
 import { createFreshnessState } from "../packages/tui/src/state/sync.js";
 import type {
   BoardSnapshot,
-  DecisionQueueSnapshot,
   QueueDecision,
-  WorkbenchApi,
   WorkbenchState,
 } from "../packages/tui/src/state/types.js";
-import { VirtualTerminal } from "../packages/tui/src/testing/virtual-terminal.js";
+import { makeDestructiveDecision, makeMockApi, MockTtyInput, MockTtyOutput, waitForCondition } from "./fixtures/tui-runtime.js";
 import {
   adaptClientApiToWorkbenchApi,
   formatUnpairedTtyHint,
@@ -44,134 +40,6 @@ import {
 import { parseClientArgs } from "../packages/host/src/client.js";
 import type { ClientApi, ClientConfig } from "../packages/host/src/client-api.js";
 
-class MockTtyInput extends EventEmitter implements WorkbenchInputStream {
-  isTTY = true;
-  rawMode = false;
-  paused = false;
-  resumed = false;
-  encoding: BufferEncoding | null = null;
-
-  setRawMode(mode: boolean): void {
-    this.rawMode = mode;
-  }
-
-  resume(): void {
-    this.paused = false;
-    this.resumed = true;
-  }
-
-  pause(): void {
-    this.paused = true;
-  }
-
-  setEncoding(encoding: BufferEncoding): void {
-    this.encoding = encoding;
-  }
-
-  send(chunk: string): void {
-    this.emit("data", chunk);
-  }
-}
-
-class MockTtyOutput extends EventEmitter implements WorkbenchOutputStream {
-  isTTY = true;
-  columns: number;
-  rows: number;
-  readonly chunks: string[] = [];
-  readonly vt: VirtualTerminal;
-  onWriteHook?: (chunk: string) => void;
-
-  constructor(cols = 100, rows = 30) {
-    super();
-    this.columns = cols;
-    this.rows = rows;
-    this.vt = new VirtualTerminal(cols, rows);
-  }
-
-  write(chunk: string): boolean {
-    this.chunks.push(chunk);
-    this.vt.feed(chunk);
-    this.onWriteHook?.(chunk);
-    return true;
-  }
-
-  allOutput(): string {
-    return this.chunks.join("");
-  }
-}
-
-interface RecordedRequest {
-  method: string;
-  path: string;
-  body: unknown;
-}
-
-function makeMockApi(options: {
-  board?: BoardSnapshot;
-  decisions?: DecisionQueueSnapshot;
-  sessions?: unknown[];
-  delayMs?: number;
-  onGet?: (path: string) => Promise<unknown> | unknown;
-  onPost?: (path: string, body: unknown, attempt: number) => Promise<unknown> | unknown;
-} = {}): { api: WorkbenchApi; requests: RecordedRequest[] } {
-  const requests: RecordedRequest[] = [];
-  const postAttempts = new Map<string, number>();
-  const wait = async (ms: number, signal?: AbortSignal) => {
-    if (ms <= 0) return;
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(resolve, ms);
-      timer.unref?.();
-      if (signal) {
-        const onAbort = () => { clearTimeout(timer); reject(new Error("aborted")); };
-        if (signal.aborted) { onAbort(); return; }
-        signal.addEventListener("abort", onAbort, { once: true });
-      }
-    });
-  };
-  const api: WorkbenchApi = {
-    async request(path, body, signal, _headers, method) {
-      requests.push({ method: method ?? (body === undefined ? "GET" : "POST"), path, body });
-      if (options.delayMs) await wait(options.delayMs, signal);
-      if (path.startsWith("/events")) {
-        const encoder = new TextEncoder();
-        const stream = new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(encoder.encode(": keepalive\n\n"));
-            const close = () => { try { controller.close(); } catch { return; } };
-            if (signal?.aborted) close();
-            else signal?.addEventListener("abort", close, { once: true });
-          },
-        });
-        return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
-      }
-      return new Response("", { status: 200 });
-    },
-    async json<T>(path: string, body?: unknown, signal?: AbortSignal, _headers?: Record<string, string>, method?: string): Promise<T> {
-      const resolvedMethod = method ?? (body === undefined ? "GET" : "POST");
-      requests.push({ method: resolvedMethod, path, body });
-      if (options.delayMs) await wait(options.delayMs, signal);
-      if (resolvedMethod !== "GET") {
-        const attempt = (postAttempts.get(path) ?? 0) + 1;
-        postAttempts.set(path, attempt);
-        if (options.onPost) {
-          return (await options.onPost(path, body, attempt)) as T;
-        }
-        return { ok: true, id: `created-${attempt}` } as T;
-      }
-      if (options.onGet) {
-        const custom = await options.onGet(path);
-        if (custom !== undefined) return custom as T;
-      }
-      if (path === "/board") return (options.board ?? { items: [] }) as T;
-      if (path === "/decision-queue" || path === "/decisions") return (options.decisions ?? { decisions: [] }) as T;
-      if (path === "/sessions") return ({ sessions: options.sessions ?? [] }) as T;
-      if (path === "/resources") return ({ capturedAt: "2026-12-16T00:00:00Z", cpuPercent: 12.5 }) as T;
-      return {} as T;
-    },
-  };
-  return { api, requests };
-}
-
 function makeLiveState(overrides: Partial<Parameters<typeof createInitialWorkbenchState>[0]> = {}): WorkbenchState {
   const base = createInitialWorkbenchState({
     role: "owner",
@@ -180,36 +48,6 @@ function makeLiveState(overrides: Partial<Parameters<typeof createInitialWorkben
     ...overrides,
   });
   return reduceWorkbench(base, { type: "freshness-event", event: { type: "sync-ok", now: 1000 } });
-}
-
-function makeDestructiveDecision(): QueueDecision {
-  return {
-    kind: "session",
-    key: "session:sess-1:prompt:7",
-    since: "2026-12-16T00:00:00Z",
-    origin: { id: "sess-1", title: "Shell worker", projectId: "proj-1" },
-    answerPath: "/sessions/sess-1/prompt",
-    prompt: {
-      id: 7,
-      kind: "permission",
-      title: "Run rm -rf /tmp/build?",
-      options: [
-        { index: 0, label: "Allow once", role: "accept" },
-        { index: 1, label: "Reject", role: "reject" },
-      ],
-      acceptsText: false,
-      destructive: { pattern: "rm -rf" },
-      source: "hook",
-    },
-  };
-}
-
-async function waitForCondition(predicate: () => boolean, timeoutMs = 1500): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!predicate()) {
-    if (Date.now() > deadline) throw new Error("Timed out waiting for condition");
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
 }
 
 test("key-adapter maps lowercase decoder names to DOM decision keys and routes destructive confirmation typing", () => {
@@ -710,6 +548,216 @@ test("decision-inline overlay supports c custom answer typing, Escape unfocus, s
     await waitForCondition(() => latestState?.overlays.length === 0 && latestState.focus === "navigation");
     stdin.send("q");
     await runPromise;
+  } finally {
+    abort.abort();
+    await runPromise.catch(() => {});
+  }
+});
+
+test("an inline text answer is held for review when the request changed after the owner opened it", async () => {
+  const stdin = new MockTtyInput();
+  const stdout = new MockTtyOutput(100, 30);
+  const abort = new AbortController();
+  const shown = "a".repeat(64);
+  const changed = "b".repeat(64);
+  const answerPath = "/sessions/sess-1/answer";
+  const changedQuestion = "Ship from the release branch?";
+  const sessionDecision = (revision: string, title: string, session = "sess-1"): QueueDecision => ({
+    kind: "session",
+    key: `session:${session}:prompt:7`,
+    since: "2026-12-16T00:00:00Z",
+    origin: { id: session, title: "Shell worker", projectId: "repo-1" },
+    answerPath: `/api/sessions/${session}/answer`,
+    prompt: {
+      id: 7, kind: "question", title, acceptsText: true, source: "hook", hash: `hash-${revision.slice(0, 4)}`, revision,
+      options: [
+        { index: 0, label: "Yes", role: "accept" },
+        { index: 1, label: "No", role: "reject" },
+        { index: 2, label: "Tell the agent what to do instead", role: "reject-with-feedback" },
+      ],
+    },
+  });
+  let queued = sessionDecision(shown, "Ship from main?");
+  const board: BoardSnapshot = {
+    items: [{
+      kind: "session", id: "sess-1", title: "Shell worker", groupId: "proj-1", projectName: "Alpha",
+      column: "needs-input", status: "waiting", detail: "Waiting for an answer",
+      createdAt: "2026-12-16T00:00:00Z", updatedAt: "2026-12-16T00:00:00Z",
+    }],
+  };
+  const { api, requests } = makeMockApi({ board, onGet: path => (path === "/decision-queue" ? { decisions: [queued] } : undefined) });
+  const answers = () => requests.filter(r => r.path === answerPath).map(r => r.body as Record<string, unknown>);
+  let latestState: WorkbenchState | null = null;
+  const runPromise = runWorkbenchLoop({
+    api, stdin, stdout, role: "owner", activeProjectId: "proj-1",
+    projects: [{ id: "proj-1", name: "Alpha", repoProjectIds: ["repo-1"] }],
+    probeAppearance: false, syncEnabled: true, installSignalHandlers: false, signal: abort.signal, frameIntervalMs: 60_000,
+    onStateChange: next => { latestState = next; },
+  });
+  try {
+    await waitForCondition(() => Boolean(latestState?.freshness.mutationsAllowed && latestState.board.snapshot.items.length === 1 && latestState.decisions.decisions.length === 1));
+    stdin.send("a");
+    await waitForCondition(() => latestState?.overlays.at(-1)?.kind === "decision-inline");
+    queued = sessionDecision(shown, "Deploy the other service?", "sess-2");
+    await waitForCondition(() => latestState?.decisions.decisions[0]?.key === queued.key, 6000);
+    stdin.send("z");
+    stdin.send("1\r");
+    assert.deepEqual(requests.filter(r => r.path.endsWith("/answer")), [], "keys under an inline request that left the queue answer no other request");
+    queued = sessionDecision(shown, "Ship from main?");
+    await waitForCondition(() => latestState?.decisions.decisions[0]?.key === queued.key, 6000);
+    stdin.send("c");
+    await waitForCondition(() => latestState?.focus === "composer");
+    const opened = (latestState as WorkbenchState | null)?.overlays.at(-1);
+    assert.equal(opened?.kind === "decision-inline" ? opened.revision : undefined, shown, "the overlay records the revision it opened on");
+    stdin.send("Use the release branch");
+    queued = sessionDecision(changed, changedQuestion);
+    await waitForCondition(() => {
+      const listed = latestState?.decisions.decisions[0];
+      return listed?.kind === "session" && listed.prompt.revision === changed;
+    }, 6000);
+    stdin.send("\x1b[27u2\r");
+    await waitForCondition(() => latestState?.statusMessage === DECISION_DRIFT_NOTICE || answers().length > 0);
+    assert.deepEqual(answers(), [], "an option key and Enter typed before any frame showed the changed request send nothing");
+    await waitForCondition(() => stdout.vt.text().includes(changedQuestion) && stdout.vt.text().includes(DECISION_DRIFT_NOTICE.slice(0, 28)));
+    stdin.send("c");
+    await waitForCondition(() => latestState?.focus === "composer");
+    stdin.send("\r\x1b[200~ today\x1b[201~\r\x1b[50;5uc\r");
+    await waitForCondition(() => latestState?.overlays.length === 0 || answers().length > 0);
+    assert.deepEqual(answers(), [], "a second Enter, and Enter from the Decisions page reached in the same chunk, send nothing");
+    assert.equal(latestState?.activeWorkspace, "decisions");
+    assert.ok(stdout.vt.text().includes("release branch today"), "text pasted after the refused Enter stays in the draft");
+    assert.ok(stdout.vt.text().includes(DECISION_DRIFT_NOTICE.slice(0, 28)));
+    stdin.send("\r");
+    await waitForCondition(() => answers().length > 0);
+    assert.deepEqual(answers().map(body => [body.promptId, body.revision, body.text]), [[7, changed, "Use the release branch today"]]);
+    stdin.send("\x1b[27u");
+    await waitForCondition(() => latestState?.overlays.length === 0 && latestState.focus === "navigation");
+    stdin.send("q");
+    const quit = await Promise.race([
+      runPromise.then(result => result.exitReason),
+      new Promise<string>(resolve => { setTimeout(resolve, 2000, "timeout").unref(); }),
+    ]);
+    assert.equal(quit, "quit");
+  } finally {
+    abort.abort();
+    await runPromise.catch(() => {});
+  }
+});
+
+test("an option answer from the inline overlay names the decision it shows after j moves the queue", async () => {
+  const [stdin, stdout, abort] = [new MockTtyInput(), new MockTtyOutput(100, 30), new AbortController()];
+  const decide = (n: number, revision: number, question: string, options: string[]): QueueDecision => ({
+    kind: "team", key: `team:team-${n}:decision:q-${n}`, since: "2026-12-16T00:00:00Z",
+    origin: { id: `team-${n}`, title: `Team ${n}`, projectId: "repo-1" }, answerPath: `/teams/team-${n}/answer/q-${n}`, revision,
+    decision: { id: `q-${n}`, question, options, createdAt: "2026-12-16T00:00:00Z" },
+  });
+  const [first, second] = [decide(1, 4, "Pick rollout?", ["A", "B"]), decide(2, 9, "Pick region?", ["C", "D"])];
+  const item = (n: number): BoardSnapshot["items"][number] => ({
+    kind: "team", id: `team-${n}`, title: `Team ${n}`, groupId: "proj-1", projectName: "Alpha", column: "needs-input",
+    status: "waiting", detail: "Waiting", createdAt: "2026-12-16T00:00:00Z", updatedAt: "2026-12-16T00:00:00Z",
+  });
+  const { api, requests } = makeMockApi({ board: { items: [item(1), item(2)] }, decisions: { decisions: [first, second] } });
+  const answers = () => requests.filter(r => r.path.includes("/answer/")).map(r => [r.path, (r.body as Record<string, unknown>).revision, (r.body as Record<string, unknown>).text]);
+  let latestState: WorkbenchState | null = null;
+  const runPromise = runWorkbenchLoop({
+    api, stdin, stdout, role: "owner", activeProjectId: "proj-1",
+    projects: [{ id: "proj-1", name: "Alpha", repoProjectIds: ["repo-1"] }],
+    probeAppearance: false, syncEnabled: true, installSignalHandlers: false, signal: abort.signal,
+    onStateChange: next => { latestState = next; },
+  });
+  const shown = () => { const top = (latestState as WorkbenchState | null)?.overlays.at(-1); return top?.kind === "decision-inline" ? top.decisionKey : undefined; };
+  try {
+    await waitForCondition(() => Boolean(latestState?.freshness.mutationsAllowed && latestState.board.snapshot.items.length === 2 && latestState.decisions.decisions.length === 2));
+    stdin.send("a");
+    await waitForCondition(() => shown() !== undefined);
+    assert.equal(shown(), first.key);
+    stdin.send("j");
+    assert.equal(shown(), first.key, "j leaves the overlay on the decision it opened on");
+    for (const key of ["1", "\r"]) stdin.send(key);
+    await waitForCondition(() => latestState?.statusMessage === DECISION_DRIFT_NOTICE || answers().length > 0);
+    assert.equal(answers().some(([path]) => path === second.answerPath), false, "no answer reaches the decision the overlay does not show");
+    if (answers().length === 0) {
+      for (const key of ["k", "1", "\r"]) stdin.send(key);
+      await waitForCondition(() => answers().length > 0);
+    }
+    assert.deepEqual(answers(), [[first.answerPath, 4, "A"]]);
+    await waitForCondition(() => latestState?.overlays.length === 0 && latestState.focus === "navigation");
+    stdin.send("q");
+    const quit = await Promise.race([
+      runPromise.then(result => result.exitReason),
+      new Promise<string>(resolve => { setTimeout(resolve, 2000, "timeout").unref(); }),
+    ]);
+    assert.equal(quit, "quit");
+  } finally {
+    abort.abort();
+    await runPromise.catch(() => {});
+  }
+});
+
+test("a Decisions page text answer carries the revision on screen when typing began, or waits for review", async () => {
+  const [stdin, stdout, abort] = [new MockTtyInput(), new MockTtyOutput(100, 30), new AbortController()];
+  const [first, second] = ["c".repeat(64), "d".repeat(64)];
+  const [firstTitle, secondTitle] = ["Ship from main?", "Ship from the release branch?"];
+  const sessionDecision = (revision: string, title: string): QueueDecision => ({
+    kind: "session",
+    key: "session:sess-1:prompt:7",
+    since: "2026-12-16T00:00:00Z",
+    origin: { id: "sess-1", title: "Shell worker", projectId: "repo-1" },
+    answerPath: "/api/sessions/sess-1/answer",
+    prompt: {
+      id: 7, kind: "question", title, acceptsText: true, source: "hook", hash: `hash-${revision.slice(0, 4)}`, revision,
+      options: [
+        { index: 0, label: "Yes", role: "accept" },
+        { index: 1, label: "No", role: "reject" },
+        { index: 2, label: "Tell the agent what to do instead", role: "reject-with-feedback" },
+      ],
+    },
+  });
+  let queued = sessionDecision(first, firstTitle);
+  const board: BoardSnapshot = {
+    items: [{
+      kind: "session", id: "sess-1", title: "Shell worker", groupId: "proj-1", projectName: "Alpha",
+      column: "needs-input", status: "waiting", detail: "Waiting for an answer",
+      createdAt: "2026-12-16T00:00:00Z", updatedAt: "2026-12-16T00:00:00Z",
+    }],
+  };
+  const { api, requests } = makeMockApi({ board, onGet: path => (path === "/decision-queue" ? { decisions: [queued] } : undefined) });
+  const answers = () => requests.filter(r => r.path === "/sessions/sess-1/answer").map(r => r.body as Record<string, unknown>);
+  let latestState: WorkbenchState | null = null;
+  const runPromise = runWorkbenchLoop({
+    api, stdin, stdout, role: "owner", activeProjectId: "proj-1",
+    projects: [{ id: "proj-1", name: "Alpha", repoProjectIds: ["repo-1"] }],
+    probeAppearance: false, syncEnabled: true, installSignalHandlers: false, signal: abort.signal, frameIntervalMs: 60_000,
+    initialWorkspace: "decisions",
+    onStateChange: next => { latestState = next; },
+  });
+  try {
+    await waitForCondition(() => Boolean(latestState?.freshness.mutationsAllowed && latestState.decisions.decisions.length === 1));
+    stdin.send("c");
+    await waitForCondition(() => latestState?.focus === "composer" && stdout.vt.text().includes(firstTitle));
+    queued = sessionDecision(second, secondTitle);
+    await waitForCondition(() => {
+      const listed = latestState?.decisions.decisions[0];
+      return listed?.kind === "session" && listed.prompt.revision === second;
+    }, 6000);
+    assert.ok(stdout.vt.text().includes(firstTitle) && !stdout.vt.text().includes(secondTitle), "no frame has shown the changed request yet");
+    stdin.send("Use the release branch");
+    assert.ok(stdout.vt.text().includes(secondTitle), "typing paints the changed request");
+    stdin.send("\r\r");
+    await waitForCondition(() => latestState?.statusMessage === DECISION_DRIFT_NOTICE || answers().length > 0);
+    assert.deepEqual(answers(), [], "Enter held for review sends nothing");
+    await waitForCondition(() => stdout.vt.text().includes(DECISION_DRIFT_NOTICE.slice(0, 28)));
+    stdin.send("\r");
+    await waitForCondition(() => answers().length > 0);
+    assert.deepEqual(answers().map(body => [body.promptId, body.revision, body.text]), [[7, second, "Use the release branch"]]);
+    stdin.send("\x1b[27u");
+    await waitForCondition(() => latestState?.focus === "navigation");
+    stdin.send("q");
+    const quit = await Promise.race([
+      runPromise.then(result => result.exitReason),
+      new Promise<string>(resolve => { setTimeout(resolve, 2000, "timeout").unref(); }),
+    ]);
+    assert.equal(quit, "quit");
   } finally {
     abort.abort();
     await runPromise.catch(() => {});

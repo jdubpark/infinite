@@ -3,7 +3,7 @@ import { TeamError } from "./teams.js";
 import { HALT_CENSUS_MS } from "./team-command-fence.js";
 
 export type WaitingControl = {
-  action: "pause" | "resume" | "cancel" | "steer" | "parallelism";
+  action: "pause" | "resume" | "cancel" | "steer";
   teamId: string;
   text?: string;
   halt?: { token: string; reason: string };

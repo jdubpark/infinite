@@ -17,6 +17,7 @@ import type { WorkerError } from "./ipc.js";
 import { PROVIDER_NAMES, recoveryTurnEnd, type AttentionState, type SignalData } from "@infinite/attention";
 import { activeStageForRole, clearStopRefusedReason, STOP_REFUSED_REASON, type LivePromptRef, type StallRecoveryDecision, type StopRefusalBackoff } from "./stall-recovery.js";
 import { SESSION_SLOT_REASON } from "./team-wait-reasons.js";
+import { planCredentialRefusal } from "./team-plan-credentials.js";
 import { autoPinned, decisionAnswerLabel, memberLimit, hostProfilesFor, recordedTeamReportEnvelopeSchema, resolveLimitFallback, selectLineupRoleProfile, switchFallback, type TeamCommand, type TeamMember, type TeamModelProfile, type TeamPermissionRecoveryView, type TeamRun, type TeamScout, type TeamTask } from "./team-types.js";
 import { memberConfiguration, type MemberConfiguration } from "./config-identity.js";
 import { appendBuiltPrompt, appendStoredMemberPrompt, assertPromptWithinLimit, attachMemberScratchPrompt, builtPromptForMember, commitMemberPromptStore, deliveryPromptStale, getMemberPromptSections, pullRequestBranch, refreshBuiltPrompt, refreshMemberPromptForLaunch, setMemberPromptSections, setStoredMemberPrompt, takeMemberPromptStore, TEAM_CONTEXT_PATH, TEAM_PROMPT_LIMIT_BYTES, teamContext, teamDeliveryBranch, teamPromptSpec, type BuiltPrompt, type MemberPromptSectionStore, type TeamPromptSection } from "./team-prompts.js";
@@ -45,6 +46,7 @@ import type { TeamIntent } from "./team-intent.js";
 import { objectivePromptOf } from "./team-register.js";
 import type { TeamReplay } from "./team-replay.js";
 import { capacityCeiling } from "./team-planning.js";
+import { deliveryAttempt } from "./relay-delivery.js";
 import { automaticMergeReviewReason } from "./delivery-review.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
 import { READ_POOL_LIMITS, type TeamReadPool } from "./team-read-pool.js";
@@ -54,8 +56,9 @@ import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import { assertTeamExecutionIdentity } from "./team-creator.js";
 import type { StartInProject, Stored, TeamServiceOptions } from "./teams.js";
 import { plannerMemoryForRun } from "./memory/planner-context.js";
-import { assertRelayLaunch, relayStartGuard } from "./goal-relay-isolation.js";
-import { relayImageSetupMatches, relayWorkspaceSetup, separableProjectContext } from "./goal-relay-placement.js";
+import { assertRelayLaunch, relayStartGuard, requireSpriteConnector } from "./goal-relay-isolation.js";
+import type { RelayPermissionHost } from "./goal-relay-authority.js";
+import { assertRelayPlan, relayWorkspaceSetup, separableProjectContext } from "./goal-relay-placement.js";
 
 export type LimitSwitch = LimitObservation & { at: string; seq: number };
 const stopRefused = (error: unknown) => error instanceof TeamStopRefused ||
@@ -83,7 +86,7 @@ const configuredData = (data: MemberConfiguration) => ({
   promptVersion: data.promptVersion, guidance: data.guidance, knowledge: data.knowledge, routing: data.routing, shape: data.shape,
 });
 
-export type LauncherHost = Pick<TeamKernel, "records" | "manager" | "config" | "save" | "event" | "operation" | "assertRunPath" | "assertBudget" | "block"> & {
+export type LauncherHost = RelayPermissionHost & Pick<TeamKernel, "records" | "manager" | "config" | "save" | "event" | "operation" | "assertRunPath" | "assertBudget" | "block"> & {
   readonly options: TeamServiceOptions | undefined;
   readonly limits: Pick<ProviderLimits, "active" | "limited" | "history" | "observe">;
   readonly linear: Pick<LinearService, "updateTeam"> | undefined;
@@ -258,7 +261,7 @@ export class TeamLauncher {
         if (!parsed.success) continue;
         const envelope = parsed.data;
         if (envelope.runId !== run.id || envelope.memberId !== member.memberId || envelope.revision !== member.revision) continue;
-        member.report = member.role === "intent-checker" ? this.host.intentChecks.screen(stored, member, envelope.report) : member.role === "evaluator" ? this.host.verdicts.screen(stored, member, envelope.report) : envelope.report; member.status = "reported"; member.reportedAt = timestamp(); member.stalledAt = undefined; member.spinnerOnlySince = undefined;
+        member.report = member.role === "intent-checker" ? this.host.intentChecks.screen(stored, member, envelope.report) : member.role === "evaluator" ? this.host.verdicts.screen(stored, member, envelope.report) : planCredentialRefusal(envelope.report) ?? envelope.report; member.status = "reported"; member.reportedAt = timestamp(); member.stalledAt = undefined; member.spinnerOnlySince = undefined;
         if (member.stoppedReason?.startsWith("No activity for ")) member.stoppedReason = undefined;
         if (member.role !== "permission-coordinator") this.host.emitWith(stored, "member.reported", [member.memberId],
           { memberId: member.memberId, taskId: member.taskId, revision: member.revision }, () => ({ role: member.role, reportKind: envelope.report.kind }));
@@ -723,7 +726,8 @@ export class TeamLauncher {
     const { run } = stored, { manager, config } = this.host;
     const sprites = this.host.options?.sprites, agyReady = sprites?.agy?.ready() === true;
     const placement = searchPlacement(this.host, run, member);
-    if (placement === "waiting" || run.relayApplied && (member.provider ?? run.provider) === "antigravity" && !agyReady) throw new SpriteConnectorHeld();
+    if (placement === "waiting") throw new SpriteConnectorHeld();
+    if (run.relayApplied) requireSpriteConnector(sprites, member.provider ?? run.provider);
     const required = placement === "sprite";
     if (required && !firstLaunch && !member.sprite)
       throw new TeamError(409, "sprite-launch-failed", "The search member lost its Sprite placement.");
@@ -743,8 +747,7 @@ export class TeamLauncher {
     if (run.relayApplied && !separableProjectContext(projectContext, run.projectId, config.projects.find(p => p.id === run.projectId)!.path))
       throw new TeamError(409, "relay-isolation-required", "The isolated assignment cannot accept shared project context.");
     const plan = spritePlan(config, run, member, assignment(member), projectContext, context, manager.headlessChannel);
-    if (run.relayApplied && (!plan || !relayImageSetupMatches(config, run.projectId, member.role, plan.setup)))
-      throw new TeamError(409, "relay-isolation-required", "The assignment cannot run in an isolated Sprite.");
+    assertRelayPlan(stored, member.role, config, plan);
     if (!plan) {
       if (required) throw new TeamError(409, "sprite-launch-failed", "The search member's Sprite cannot use a private host path.");
       delete member.sprite;
@@ -772,13 +775,13 @@ export class TeamLauncher {
       result = { status: "started", name: existing.name, record: existing.record };
     } else if (existing) {
       const { source, seed, spec, context } = existing;
-      if (run.relayApplied && existing.phase === "written" && spec.provider === "antigravity" && !sprites.agy?.ready()) throw new SpriteConnectorHeld();
+      if (run.relayApplied && existing.phase === "written") requireSpriteConnector(sprites, spec.provider);
       result = await sprites.operations.launch({ owner, source, seed, spec, context });
     } else {
       if (this.host.hasLaunch(member)) throw new Error("Missing Sprite operation for an existing session");
       if (!prepared) throw new Error("The Sprite launch has no plan or golden image");
       const { launch, image } = prepared;
-      if (launch.provider === "antigravity" && !sprites.agy?.ready()) throw new SpriteConnectorHeld();
+      requireSpriteConnector(sprites, launch.provider);
       const spec = memberSpec(launch, image.user, sprites.config.connectors);
       const prior = predecessor(run, member);
       const seed = prior ? await memberSeed(member, this.host.prefixFor(run), prior.sprite) : { baseCommit: member.baseCommit };
@@ -843,11 +846,8 @@ export class TeamLauncher {
     if (member.role === "delivery") {
       this.host.assertDelivery(stored);
       if (!this.host.hasLaunch(member) && this.holdAutomaticMerge(stored, member)) return;
-      const attempt = stored.deliveryAttempt;
-      if (attempt && (attempt.memberId !== member.memberId || attempt.revision !== member.revision || attempt.headCommit !== member.baseCommit))
-        throw new TeamError(409, "delivery-reconciliation-required", "A different delivery attempt is unresolved; inspect the remote pull request before continuing.");
       await assertMemberReadOnly(stored.run.workspace, member.baseCommit, this.host.prefixFor(run), undefined, "integration");
-      stored.deliveryAttempt = { memberId: member.memberId, revision: member.revision, headCommit: member.baseCommit };
+      stored.deliveryAttempt = deliveryAttempt(run, member, stored.deliveryAttempt);
       if (stored.run.deliveryRecovery && ["planning", "replanning"].includes(stored.run.deliveryRecovery.status)) {
         stored.run.deliveryRecovery.revision = member.revision;
         stored.run.deliveryRecovery.headCommit = member.baseCommit;
@@ -859,7 +859,7 @@ export class TeamLauncher {
     }
     const firstLaunch = !member.sprite && !member.scratchDirectory && !member.startedAt && !this.host.hasLaunch(member);
     const proposed = run.relayApplied && pendingSwitch ? { ...member, provider: pendingSwitch.fallback.provider, modelProfile: pendingSwitch.fallback } : member;
-    assertRelayLaunch(stored, proposed, this.host.config, sprites);
+    assertRelayLaunch(stored, proposed, this.host.config, sprites, this.host.relayPermissions);
     const rollback = pendingSwitch ? commitProviderLimitSwitch(run, member, pendingSwitch, text => this.host.event(stored, text), stored) : () => false;
     const notes: RunEvent[] = [], note = (text: string) => { notes.push(...eventsAppendedBy(run, () => this.host.event(stored, text))); };
     const undoSwitch = () => {

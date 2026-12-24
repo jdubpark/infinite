@@ -46,6 +46,7 @@ export function ProjectsList({ connection }: { connection: Connection }) {
       {everyGroup.length >= 8 || query ? <SearchField label="Search projects" value={query} onChange={setQuery} /> : null}
       {visible.map(group => <ProjectRow key={group.id} group={group} onPress={() => open(group)} />)}
       {poll.data && !visible.length ? <Text style={s.note}>{query.trim() ? "No matching visible projects." : sections.hidden.length ? "No visible projects." : "No projects."}</Text> : null}
+      {owner && poll.data?.me.capabilities?.projectSetup ? <View style={s.add}><Button secondary title="Add project" onPress={() => router.push({ pathname: "/projects/add", params: { machine } })} /></View> : null}
       {owner && sections.suggestions.length ? <View>
         <GroupHeader title="Combine suggestions" count={sections.suggestions.length} collapsed={!suggestionsOpen} onToggle={() => setSuggestionsOpen(value => !value)} />
         <View style={!suggestionsOpen && s.closed}>
@@ -88,6 +89,7 @@ const s = StyleSheet.create({
   main: { flex: 1, minWidth: 0, gap: 3 },
   rowTitle: { fontSize: 16, fontWeight: "600", color: theme.colors.ink },
   detail: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
+  add: { marginVertical: 12 },
   note: { marginVertical: 12, fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
   empty: { alignItems: "center", gap: 8, paddingVertical: 24 },
   message: { marginVertical: 8, fontSize: 13, lineHeight: 18, color: theme.colors.error },

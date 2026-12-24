@@ -36,7 +36,7 @@ All six diagrams share Infinite's `DESIGN.md` visual vocabulary and distinguish 
 
 | Question / Subsystem | Primary Source Files | Governing ADR(s) | Doc Section |
 | --- | --- | --- | --- |
-| HTTP API, cookies, roles, middleware order | `packages/host/src/server.ts`, `permission-write-fence.ts`, `live.ts` | [0021](adr/0021-host-core-runtime-integrations-invariants.md) | [architecture.md](architecture.md#api-surface-index) |
+| HTTP API, roles, middleware order | `packages/host/src/server.ts`, `permission-write-fence.ts`, `live.ts` | [0021](adr/0021-host-core-runtime-integrations-invariants.md) | [architecture.md](architecture.md#api-surface-index) |
 | Detached PTY worker, IPC, 30s control lease, resize refusals, PTY preflight | `packages/host/src/{worker,manager,ipc,terminal-stream,terminal-snapshot,terminal-size,pty-tail,pty-preflight}.ts` | [0009](adr/0009-wave2-lockfree-services-and-swift-actors.md), [0011](adr/0011-build-watch-graph-and-test-tooling.md), [0021](adr/0021-host-core-runtime-integrations-invariants.md) | [architecture.md](architecture.md#session-runtime-transport-and-continuity-protocol) |
 | Attention reducer, prompt parsing, verified answers | `packages/attention/src/{attention,prompts,delegation,destructive,claude,codex,screen-activity}.ts`, `packages/host/src/hooks.ts` | [0001](adr/0001-attention-prompt-lifecycle-and-screen-authority.md) | [architecture.md](architecture.md#signals-attention-and-verified-answers) |
 | AES-GCM vault & 256-record segmented journals | `packages/host/src/vault.ts`, `storage.ts` | [0006](adr/0006-host-concurrency-and-lock-free-storage.md), [0021](adr/0021-host-core-runtime-integrations-invariants.md) | [security.md](security.md) |

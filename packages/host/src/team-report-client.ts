@@ -21,6 +21,24 @@ export function hookCapability(env: NodeJS.ProcessEnv, route: "team-report" | "t
   catch { throw new ReportError("Invalid team assignment."); }
   return { endpoint, token, binding };
 }
+export const publicationRequestSchema = bindingSchema.extend({ publication: z.enum(["inspect", "create", "merge"]) }).strict();
+
+export async function requestPublication(action: string, env: NodeJS.ProcessEnv = process.env) {
+  const { endpoint, token, binding } = hookCapability(env, "team-report");
+  const request = publicationRequestSchema.parse({ ...binding, publication: action });
+  try {
+    const response = await fetch(endpoint, {
+      method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(request), signal: AbortSignal.timeout(60_000), redirect: "error",
+    });
+    if (response.status === 200) {
+      const reply = await response.json() as { publication?: unknown };
+      if (reply.publication) return reply.publication;
+    } else await response.body?.cancel();
+  } catch {}
+  throw new ReportError("Publication is unconfirmed. Inspect once and report blocked if the host cannot confirm the result. Do not repeat a write.");
+}
+
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
   if (value !== null && typeof value === "object") {

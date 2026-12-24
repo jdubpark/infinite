@@ -126,6 +126,7 @@ test("a request is the same only when its identity, text, destructive flag and e
     { options: [yes, { ...always, role: "accept" as const }, no] },
     { kind: "menu" as const }, { title: "Proceed?" }, { detail: "python3 other.py" },
     { source: "hook" as const }, { destructive: { pattern: "git-reset-hard" } }, { options: [yes, { ...always, index: 5 }, no] },
+    { revision: "b".repeat(64) },
   ]) assert.equal(samePrompt(prompt, { ...prompt, ...change } as Prompt), false, JSON.stringify(change));
 });
 
@@ -198,8 +199,9 @@ describe("phone queue permission answers", () => {
     return { page, errors };
   }
 
-  test("the linked queue shows the reason, answers the selected request and advances only on closure", async () => {
-    const machine = host();
+  test("the linked queue shows the reason, answers the selected request with its revision and advances only on closure", async () => {
+    const machine = host(), revision = "a".repeat(64);
+    machine.prompt = { ...prompt, revision };
     const { page, errors } = await open(machine, true);
     try {
       await page.getByText("This team reached its limit of 25 permission reviews.").waitFor();
@@ -210,6 +212,8 @@ describe("phone queue permission answers", () => {
       assert.equal(await action(page, "Permission agent status").count(), 0);
       await action(page, "Continue").click({ trial: true });
       assert.deepEqual(actions(machine), ["claim", "answer", "release"]);
+      const sent = machine.writes[1].body;
+      assert.deepEqual([sent.promptId, sent.revision, sent.option], [prompt.id, revision, 2]);
       assert.deepEqual(errors, []);
     } finally { await page.close(); }
   });

@@ -720,6 +720,7 @@ export type WorkerRequest =
       missionManaged?: true;
       requestId: string;
       promptId: number;
+      revision?: string;
       option?: number;
       text?: string;
     } & InputControl)

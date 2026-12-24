@@ -44,6 +44,7 @@ import { activeMember, activeTeamRun, assignment, damagedReadStateReason, digest
 import type { PermissionHost } from "./team-permission-agent.js";
 import { TeamPermissionReview } from "./team-permission-review.js";
 import { teamRetentionState, TeamRetention, type RetentionHost } from "./team-retention.js";
+import { RelayDelivery, type DeliveryAttempt } from "./relay-delivery.js";
 import { TeamPublisher, type PublisherHost } from "./team-publisher.js";
 import { TeamDiagnostics, TrackedTaskSet, type TeamDiagnosticsSnapshot } from "./team-diagnostics.js";
 import { TeamReviewFeedback, type ReviewFeedbackHost } from "./team-review-feedback.js";
@@ -108,7 +109,7 @@ const REVIEW_QUIET_WINDOW_MS = 5 * 60_000;
 export type { PendingOperation } from "./team-state-schemas.js";
 export type Stored = {
   run: TeamRun; fingerprint: string; receipts: Record<string, string>; prepared: boolean; root?: string; anchor?: string;
-  goalPlanCorrectionRevision?: number; relayProfileDigest?: string; relayIsolationDigest?: string;
+  goalPlanCorrectionRevision?: number; relayProfileDigest?: string; relayIsolationDigest?: string; relayAuthorityDigest?: string | null;
   deliveryReviewLineage?: DeliveryReviewLineage;
   deliveryReviewApproval?: DeliveryReviewApproval;
   retention?: RetentionState;
@@ -125,7 +126,7 @@ export type Stored = {
   ownerHalt?: { haltId?: string; reason: string; waiting?: true; resumeStage?: TeamRun["status"] };
   unfencedAnswers?: string[];
   answersMarked?: true;
-  deliveryAttempt?: { memberId: string; revision: number; headCommit: string };
+  deliveryAttempt?: DeliveryAttempt;
   continuationHead?: { revision: number; headCommit: string };
   checkHead?: string;
   checkObservations?: unknown;
@@ -187,6 +188,7 @@ export class TeamService {
   private readonly fence = new CommandFence(this.retentionHost(), (stored, pending) => this.recorderOf(stored, pending));
   private readonly memberWork: SpriteMemberWork;
   private readonly retention = new TeamRetention(this.retentionHost());
+  readonly relayDelivery = new RelayDelivery(this.launcherHost());
   private readonly publisher = new TeamPublisher(this.publisherHost());
   private readonly recovery = new TeamRecovery(this.recoveryHost());
   private readonly consumer = new TeamConsumer(this.consumerHost());
@@ -235,8 +237,7 @@ export class TeamService {
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     this.retention.findMemberTraces();
     this.restore.restore();
-    if (options?.sprites) { manager.useSpriteWorkers?.(this.outboxHost()); options.sprites.reconcileMember = (name, missing) => this.memberWork.reconcile(name, missing); }
-    if (options?.sprites) options.sprites.stopForLockdown = name => this.memberWork.stopForLockdown(name);
+    if (options?.sprites) { this.memberWork.bind(options.sprites); manager.useSpriteWorkers?.(this.outboxHost()); }
   }
   useUsage(service: UsageService) { this.usage = service; }
   useMissionReservations(lookup: MissionReservationLookup) { this.missionReservations = lookup; }
@@ -449,12 +450,10 @@ export class TeamService {
   private publisherHost(): PublisherHost {
     const service = this;
     return {
-      get records() { return service.records; },
-      get config() { return service.config; },
-      save: stored => service.save(stored),
-      event: (stored, text) => service.event(stored, text),
+      get records() { return service.records; }, get config() { return service.config; },
+      get options() { return service.options; }, get relayDelivery() { return service.relayDelivery; },
+      save: stored => service.save(stored), event: (stored, text) => service.event(stored, text),
       enqueue: (runId, task) => service.enqueue(runId, task),
-      get options() { return service.options; },
       retentionNow: () => service.retentionNow(),
       onBackgroundTask: () => service.diag.idle.bump(),
     };
@@ -500,7 +499,7 @@ export class TeamService {
   private creatorHost(): CreatorHost {
     const service = this;
     return {
-      get records() { return service.records; }, get config() { return service.config; }, get closed() { return service.closed; },
+      get records() { return service.records; }, get relayPermissions() { return service.permissions; }, get config() { return service.config; }, get closed() { return service.closed; },
       save: stored => service.save(stored), event: (stored, text) => service.event(stored, text),
       record: id => service.record(id), enqueue: (runId, task) => service.enqueue(runId, task),
       operation: (stored, kind, perform, complete, sourceMember, sourceWorkspace) => service.operation(stored, kind, perform, complete, sourceMember, sourceWorkspace),
@@ -519,10 +518,10 @@ export class TeamService {
     };
   }
   create(request: CreateTeam): Promise<TeamView> { return this.creator.create(request); }
-  relayCalibration(input: CalibrationRequest) { return relayCalibration(input, this.config, this.records, this.searchRuntime); }
-  relayReadiness(projectId: string) { return relayReadiness({ config: this.config, projectId, sprites: this.options?.sprites, entries: this.options?.entries, projectContexts: this.manager.projectContexts }); }
+  relayCalibration(input: CalibrationRequest) { return relayCalibration(input, this.config, this.records, this.searchRuntime, this.permissions); }
+  relayReadiness(projectId: string) { return relayReadiness({ config: this.config, projectId, relayPermissions: this.permissions, sprites: this.options?.sprites, entries: this.options?.entries, projectContexts: this.manager.projectContexts }); }
   assessRelay(input: Parameters<typeof assessRelay>[0]) {
-    return assessRelay(input, { config: this.config, records: this.records, sprites: this.options?.sprites, projectContexts: this.manager.projectContexts, exploratory: (run, task) => this.searchRuntime.exploratory(run, task) });
+    return assessRelay(input, { config: this.config, relayPermissions: this.permissions, records: this.records, sprites: this.options?.sprites, projectContexts: this.manager.projectContexts, exploratory: (run, task) => this.searchRuntime.exploratory(run, task) });
   }
   createForGoal(...args: Parameters<TeamCreator["createForGoal"]>) { return this.creator.createForGoal(...args); }
   createForMission(request: CreateTeam, missionId: string, lineup: TeamLineup, options: { baseRunId?: string; parallelismCeiling?: number; linearTracking?: boolean; requestSource?: ConnectorSource } = {}): Promise<TeamView> { return this.creator.createForMission(request, missionId, lineup, options); }
@@ -695,7 +694,7 @@ export class TeamService {
     this.timer = setInterval(tick, 500); this.timer.unref(); tick();
     void this.reviewFeedback.start(listener => this.options?.source?.onTick?.(listener) ?? (() => {}));
   }
-  async close(): Promise<void> { const reviewFeedback = this.reviewFeedback.close(); this.closed = true; this.running = false; if (this.timer) clearInterval(this.timer); for (const timer of this.sampleTimers) clearTimeout(timer); this.sampleTimers.clear(); for (const controller of this.commands.values()) controller.abort(); for (const controller of this.publicationControllers.values()) controller.abort(); for (const controller of this.memberWorkSaveControllers.values()) controller.abort(); for (const controller of this.agentControllers.values()) controller.abort(); this.searchRuntime.close(); this.objectiveTests.close(); this.removeAgentSource?.(); while (this.activeTicks.size > 0) await Promise.allSettled([...this.activeTicks]); await Promise.allSettled([reviewFeedback, this.queues.drain(), ...this.retention.retiringSprites.values()]); await this.memberWork.drain(); }
+  async close(): Promise<void> { this.relayDelivery.close(); const reviewFeedback = this.reviewFeedback.close(); this.closed = true; this.running = false; if (this.timer) clearInterval(this.timer); for (const timer of this.sampleTimers) clearTimeout(timer); this.sampleTimers.clear(); for (const controller of this.commands.values()) controller.abort(); for (const controller of this.publicationControllers.values()) controller.abort(); for (const controller of this.memberWorkSaveControllers.values()) controller.abort(); for (const controller of this.agentControllers.values()) controller.abort(); this.searchRuntime.close(); this.objectiveTests.close(); this.removeAgentSource?.(); while (this.activeTicks.size > 0) await Promise.allSettled([...this.activeTicks]); await Promise.allSettled([reviewFeedback, this.queues.drain(), ...this.retention.retiringSprites.values()]); await this.memberWork.drain(); }
   async idle() {
     await this.diag.idle.drain({
       reviewFeedback: () => this.reviewFeedback.settled(),
@@ -916,7 +915,7 @@ export class TeamService {
   private launcherHost(): LauncherHost {
     const service = this;
     return {
-      get records() { return service.records; }, get manager() { return service.manager; }, get config() { return service.config; },
+      get records() { return service.records; }, get relayPermissions() { return service.permissions; }, get manager() { return service.manager; }, get config() { return service.config; },
       save: stored => service.save(stored), event: (stored, text) => service.event(stored, text),
       operation: (stored, kind, perform, complete, sourceMember, sourceWorkspace) => service.operation(stored, kind, perform, complete, sourceMember, sourceWorkspace),
       assertRunPath: (stored, path, create) => service.assertRunPath(stored, path, create),
@@ -960,7 +959,8 @@ export class TeamService {
   private consumerHost(): ConsumerHost {
     const service = this;
     return {
-      get records() { return service.records; }, get config() { return service.config; }, get closed() { return service.closed; },
+      get relayDelivery() { return service.relayDelivery; },
+      get records() { return service.records; }, get relayPermissions() { return service.permissions; }, get config() { return service.config; }, get closed() { return service.closed; },
       save: stored => service.save(stored), event: (stored, text) => service.event(stored, text),
       enqueue: (runId, task) => service.enqueue(runId, task),
       operation: (stored, kind, perform, complete, sourceMember, sourceWorkspace) => service.operation(stored, kind, perform, complete, sourceMember, sourceWorkspace),

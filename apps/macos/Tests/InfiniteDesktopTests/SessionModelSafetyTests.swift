@@ -544,4 +544,64 @@ private actor SessionRequestLog {
         XCTAssertEqual(model.draft.text, "unlocked draft")
         XCTAssertTrue(model.canSend)
     }
+
+    func testPromptAnswerSendsTheRevisionOfTheCardTheOwnerClickedAfterASessionRefresh() async throws {
+        let requestLog = SessionRequestLog()
+        let deps = SessionModelDependencies(
+            readDraft: { _ in DraftRecord() },
+            saveDraft: { _, _ in },
+            acquireMutation: { _, _ in DraftRecord() },
+            clearDraftIfMatching: { _, _ in },
+            sendRequest: { _, path, body, controlID in
+                await requestLog.record(path, body, controlID)
+                return .object(["result": .string("closed")])
+            },
+            openTerminal: { _, _, _ in "stream-1" },
+            closeTerminal: { _, _ in },
+            sendTerminal: { _, _, _ in }
+        )
+        let model = SessionModel(session: try waitingSession("r-shown"), client: makeClient(), profileID: "profile-a", role: "owner", supportsStream: true, deps: deps)
+        let card = try XCTUnwrap(model.prompt)
+        model.session = try waitingSession("r-refreshed")
+        let delivered = await model.answer(promptID: card["id"].int, revision: card["revision"].string, option: 1)
+
+        XCTAssertTrue(delivered)
+        let requests = await requestLog.requests
+        let answers = requests.filter { $0.0.hasSuffix("/answer") }
+        XCTAssertEqual(answers.count, 1)
+        XCTAssertEqual(answers.first?.1?["promptId"].int, 7)
+        XCTAssertEqual(answers.first?.1?["revision"].string, "r-shown")
+        XCTAssertEqual(answers.first?.1?["option"].int, 1)
+    }
+
+    func testPromptAnswerReportsNotDeliveredWhenTheHostRefusesTheReply() async throws {
+        let requestLog = SessionRequestLog()
+        let deps = SessionModelDependencies(
+            readDraft: { _ in DraftRecord() },
+            saveDraft: { _, _ in },
+            acquireMutation: { _, _ in DraftRecord() },
+            clearDraftIfMatching: { _, _ in },
+            sendRequest: { _, path, body, controlID in
+                await requestLog.record(path, body, controlID)
+                throw DesktopError("The prompt changed.", code: "prompt-changed", status: 409)
+            },
+            openTerminal: { _, _, _ in "stream-1" },
+            closeTerminal: { _, _ in },
+            sendTerminal: { _, _, _ in }
+        )
+
+        let model = SessionModel(session: try waitingSession("r-shown"), client: makeClient(), profileID: "profile-a", role: "owner", supportsStream: true, deps: deps)
+        let delivered = await model.answer(promptID: 7, revision: "r-shown", text: "Use the release branch")
+
+        let answers = await requestLog.requests.filter { $0.0.hasSuffix("/answer") }
+        XCTAssertEqual(answers.count, 1)
+        XCTAssertEqual(answers.first?.1?["revision"].string, "r-shown")
+        XCTAssertEqual(answers.first?.1?["text"].string, "Use the release branch")
+        XCTAssertFalse(delivered)
+        XCTAssertFalse(model.answering)
+    }
+
+    private func waitingSession(_ revision: String) throws -> AgentSession {
+        AgentSession(value: try JSON.parse(Data(#"{"id":"sess-1","status":"running","managedBy":{"kind":"mission","missionId":"m-1"},"attention":{"state":"needs-you","prompt":{"id":7,"revision":"\#(revision)"}}}"#.utf8)))
+    }
 }

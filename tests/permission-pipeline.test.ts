@@ -12,6 +12,7 @@ import {
   PermissionOwnerControls,
   closeRejectsOnDirectionChange,
   openPermissionPipelineState,
+  type PermissionPipelineState,
 } from "../packages/host/src/permission-pipeline.js";
 import type {
   PermissionAgentCore,
@@ -703,6 +704,77 @@ test("an ended task closes its open rejects and ends its locks", () => withFixtu
   f.pipeline.taskEnded("task-1");
   assert.deepEqual(f.journal.openRejects("task-1"), []);
   assert.equal(f.journal.isLocked(BUILDER), false);
+}));
+
+test("relay authority requires uninterrupted coverage and a clean journal across restarts", () => withFixture(async f => {
+  const project = "alpha-app";
+  const authority = (...runs: string[]) => f.pipeline.relayAuthority(project, runs);
+  assert.equal(authority(), undefined);
+  f.delegate();
+  const bound = authority("clean");
+  assert.ok(bound);
+  const pending = f.pipeline.decide(request());
+  assert.deepEqual(f.journal.decisions(), []);
+  assert.equal(authority("clean", "task-1"), undefined, "an in-flight request disqualifies its run before the first journal write");
+  assert.equal(authority("clean"), bound);
+  const allowed = decided(await pending, "allow");
+  f.pipeline.recordDelivery(allowed.decisionId, "receipt");
+  f.pipeline.taskEnded("task-1");
+  f.restart();
+  assert.equal(authority("clean"), bound);
+  assert.equal(authority("task-1", "clean"), undefined, "a completed delivery still disqualifies its run");
+  f.core.ready = false;
+  assert.equal(authority(), undefined);
+  f.core.ready = true;
+  f.core.rules = "rules-2";
+  assert.notEqual(authority(), bound);
+  f.core.rules = "rules-1";
+  f.halted.add(project);
+  assert.equal(authority(), undefined);
+  f.halted.delete(project);
+  assert.ok(authority());
+  assert.notEqual(authority(), bound, "releasing a halt cannot restore the old authority");
+  f.halted.unreadable = true;
+  assert.equal(authority(), undefined);
+  f.halted.unreadable = false;
+  f.groups.ownerMoveMark = () => { throw new Error("Workspace records are unavailable."); };
+  assert.deepEqual(f.pipeline.serves(project), { served: false, reason: "not-ready" });
+  assert.equal(authority(), undefined);
+}));
+
+test("publication accepts only confirmed allows for the current run and keeps prior history ineligible", () => withFixture(async f => {
+  f.delegate();
+  const clear = () => f.pipeline.relayPublicationClear("alpha-app", "task-1");
+  assert.equal(clear(), true);
+  const pending = f.pipeline.decide(request());
+  assert.equal(clear(), false);
+  const allowed = decided(await pending, "allow");
+  assert.equal(clear(), false);
+  f.pipeline.recordDelivery(allowed.decisionId, "intent");
+  assert.equal(clear(), false);
+  f.pipeline.recordDelivery(allowed.decisionId, "receipt");
+  assert.equal(clear(), true);
+  f.restart();
+  assert.equal(clear(), true);
+  assert.equal(f.pipeline.relayHistoryClean(["task-1"]), false);
+  f.pipeline.recordDelivery(allowed.decisionId, "refusal");
+  assert.equal(clear(), false);
+  assert.equal(f.pipeline.relayPublicationClear("alpha-app", "other"), true);
+  f.revoke();
+  assert.equal(f.pipeline.relayPublicationClear("alpha-app", "other"), false);
+}));
+
+test("a revoke cannot hide a pending or completed review of a prior run", () => withFixture(async f => {
+  f.delegate();
+  const decision = f.pipeline.decide(request());
+  f.revoke();
+  assert.equal(f.pipeline.relayHistoryClean(["task-1"]), false);
+  const reviewed = decided(await decision, "allow");
+  assert.equal(f.pipeline.applicable(reviewed.decisionId), false);
+  f.restart();
+  assert.deepEqual(f.pipeline.serves("alpha-app"), { served: false, reason: "not-covered" });
+  assert.equal(f.pipeline.relayHistoryClean(["clean"]), true);
+  assert.equal(f.pipeline.relayHistoryClean(["clean", "task-1"]), false);
 }));
 
 test("a decision is applicable only under its own authority on a ready host, also after a restart", () => withFixture(async f => {

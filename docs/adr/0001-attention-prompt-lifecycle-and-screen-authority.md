@@ -10,7 +10,7 @@
 ## Decisions
 
 ### 1. Screen-owned prompts and single-close journaling
-- A prompt carrying a terminal screen `hash` belongs to the screen detector loop. Only its dialog block disappearing from the screen or an explicit answer closes it; late `turn-start` or `tool-start` hooks for the same dialog leave it open.
+- A prompt carrying a terminal screen `hash` belongs to the screen detector loop. It closes when its dialog block disappears or is replaced, when the user answers it, or when a `turn-end` drops it. Late `turn-start` or `tool-start` hooks for the same dialog leave it open.
 - `dropsPrompt` identifies signals that discard an open prompt without emitting `prompt-closed` (`turn-end` always drops it; `turn-start` and `tool-start` drop hook-only prompts without a screen hash). The worker journals `prompt-closed` before the dropping signal so every opened prompt is closed once.
 - When Claude hook events emit a close with `promptId: 0`, the worker binds that close to the currently open prompt while preserving the notice reason.
 - When hooks are active, a `turn-finished` state only returns to `working` on a `turn-start` or `tool-start` hook; terminal redraws or late output after the Stop hook do not restart work.
@@ -19,11 +19,11 @@
 
 ### 2. Bidirectional hook/screen merge rules
 - **Screen arrives for an open hook prompt (`mergeScreenIntoPrompt`)**: The phone displays what the terminal dialog shows, so `title`, `detail`, `options`, `highlighted`, `acceptsText`, `pinned`, and `hash` come from the screen block. The hook retains its `tool`, its non-generic `kind` (replacing only `"menu"`), and its `destructive` flag.
-- **Hook arrives for an open screen prompt (`mergeHookIntoPrompt`)**: The open prompt retains its `id`, `title`, `detail`, `options`, and `hash` (what the answer path verifies). The hook overlays only its specific `kind`, `tool`, `destructive`, and `multiSelect`.
+- **Hook arrives for an open screen prompt (`mergeHookIntoPrompt`)**: The open prompt retains its `id`, `title`, `detail`, `options`, and `hash` (what the answer path verifies). The hook overlays only its specific `kind`, `tool`, `destructive`, and `multiSelect`, and the merged prompt takes `source: "hook"`.
 - Safety flags (`destructive`, `multiSelect`) are monotonic: once set from either side, a merge never clears them.
 
 ### 3. Terminal dialog detection and transcript anti-spoofing
-- `detectPrompt` claims only a dialog anchored at the bottom of the screen (followed solely by blank lines and known key hints) so historical menus scrolled into the transcript are never treated as active prompts.
+- `detectPrompt` returns the last option block on the screen and sets `pinned` only when blank lines, rules, and known key hints alone follow it. The worker opens an unpinned block as a prompt with `pinned: false`. A prompt without hook tool evidence must be pinned before the host delegates it, so a menu scrolled into the transcript cannot be approved that way.
 - Box top edges and top-anchored headers (such as Codex command/edit dialogs) bound the dialog header; transcript text above them is excluded.
 - Title selection prefers a top-anchored dialog title over a permission question, and a permission question over a generic trailing `?`, preventing reason prose from replacing the dialog title.
 - Claude's first-run Code Mode dialog and folder trust prompt are matched explicitly as unnumbered two-option menus. For Code Mode, only its specific footer/key hint (whitespace stripped, optional narrow-wrap separator rule) may follow so an unrelated prompt's key hint cannot resurrect an older menu.
@@ -43,7 +43,7 @@
 - A leading `echo ...` prints words only, so destructive matching still inspects commands following shell chaining operators (`;`, `&&`, `||`, `|`).
 
 ### 6. Provider limit detection, reset parsing, and recovery proof
-- Reset hints (`resets 3:45pm`, `resets Mon 12:00am`, `Try again at ...`) parse clock times in UTC (matching host timezone) and resolve to the next occurrence after `now`.
+- Reset hints parse clock times in UTC. `resets 3:45pm` and `resets Mon 12:00am` resolve to the next occurrence after `now`. A dated hint (`Try again at Dec 1, 2026 3:45pm`) resolves to that instant as written.
 - Screen-based Codex usage-limit detection inspects only Codex's own status row (the final non-empty row, as a whole `·`-separated segment) so printed transcript text (`cat`/`grep`) cannot spoof a usage limit.
 - Only a non-failed `turn-end` from a source capable of reporting failure (`protocol` adapters or Claude `hook` `Stop`/`StopFailure`) clears an active `limit`. Codex terminal turn-end signals (`Stop` hook, `notify`, OSC 9/777) do not distinguish failure and therefore never clear a limit.
 - A `quota_auto_resume_fired` notice clears `limit` as a notice-only signal that the wait ended.
@@ -55,9 +55,9 @@
 
 ### 8. Timeline moments and provenance labels
 - Provider-submitted turns (`turn-start` with `automatic: true`, such as continuing after an owner's answer) are labeled as provider prompts rather than owner requests.
-- Timeline moments sort by latest activity timestamp so a completed tool surfaces above decisions opened while it ran.
+- Timeline moments keep event order, newest first. A `tool-end` moves its moment to the newest place, so a completed tool surfaces above decisions opened while it ran.
 
 ## Consequences
 
-- `Attention` and `ScreenDecision` are encoded as compile-time discriminated unions (`packages/attention/src/types.ts`, `packages/attention/src/attention.ts`), making states like `needs-you` without a `prompt` or simultaneous `open`/`close` decisions unrepresentable.
+- `Attention` and `ScreenDecision` are encoded as compile-time discriminated unions (`packages/attention/src/types.ts`, `packages/attention/src/attention.ts`), so `needs-you` without a `prompt` is representable only with `source: "lifecycle"`, and simultaneous `open`/`close` decisions are unrepresentable.
 - All anti-spoofing, monotonicity, and provenance invariants are documented here rather than repeated in inline comments.

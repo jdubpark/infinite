@@ -1,14 +1,19 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { applyLifecycle } from "@infinite/attention";
 import { DEFAULT_HOOKS } from "../config.js";
 import { removeWorkerSockets, trustedWorkerSocket, workerCall, workerCallAt } from "../ipc.js";
 import { ContentError } from "../session-content.js";
+import { hasActiveControl, StopRefusalBackoff } from "../stall-recovery.js";
 import { activeMember, activeTeamRun, type TeamKernel } from "../team-kernel.js";
 import type { TeamRun } from "../team-types.js";
 import { isEvalSession, type Bootstrap, type Session, type WorkerState } from "../types.js";
-import { unseal } from "../vault.js";
+import { unseal, writeSealed } from "../vault.js";
+import { codexMember } from "./codex-profile.js";
+import { viewerScript } from "./codex-viewer-protocol.js";
 import { runnerDirectory } from "./launch-guest.js";
-import { SpriteLedger } from "./ledger.js";
+import { isGeneratedSpriteName, SpriteLedger } from "./ledger.js";
 import { spriteProfile } from "./member-spec.js";
 import type { SpritesService } from "./service.js";
 import { assertSpriteOwner } from "./sweep.js";
@@ -27,7 +32,8 @@ type Resume = Pick<Bootstrap, "session" | "profile" | "permissionChannel"> & {
 function assigned(run: TeamRun | undefined, session: Session) {
   const { team, runtime } = session;
   if (!team || runtime?.transport !== "sprite" || !run || run.id !== team.runId || run.revision !== team.revision ||
-      run.projectId !== session.projectId || run.replay || !activeTeamRun(run.status)) return;
+      run.projectId !== session.projectId || run.replay || !activeTeamRun(run.status) ||
+      session.provider === "codex" && !codexMember(run, team.role)) return;
   const member = run.members.find(item => item.memberId === team.memberId);
   if (!member || member.runId !== run.id || member.revision !== team.revision || member.role !== team.role ||
       member.sessionId !== session.id || member.taskId !== team.taskId || !member.sprite || member.sprite.name !== runtime.sprite.name ||
@@ -38,6 +44,7 @@ function assigned(run: TeamRun | undefined, session: Session) {
 
 export class SpriteWorkerRecovery {
   private readonly pending = new Map<string, Promise<void>>();
+  private readonly failedStops = new StopRefusalBackoff();
 
   constructor(private readonly host: RecoveryHost, private readonly sprites: SpritesService,
     private readonly start: (input: Resume) => Promise<void>, private readonly gone = workerGone) {}
@@ -54,7 +61,7 @@ export class SpriteWorkerRecovery {
     return attempt;
   }
 
-  private eligible(session: Session) {
+  private eligible(session: Session, viewerPid?: number) {
     const { team, runtime } = session;
     if (this.host.closed || !team || runtime?.transport !== "sprite" || isEvalSession(session) ||
         !assigned(this.host.records.get(team.runId)?.run, session) || !assigned(this.host.sealedRun(team.runId), session)) return false;
@@ -64,7 +71,7 @@ export class SpriteWorkerRecovery {
     if (record?.state !== "live" || record.owner.kind !== "team-member" ||
         record.owner.runId !== team.runId || record.owner.memberId !== team.memberId || this.sprites.launches.active.has(name)) return false;
     const operation = this.sprites.operations.store.get(record.owner);
-    return operation?.phase === "started" && operation.name === name;
+    return operation?.phase === "started" && operation.name === name && (viewerPid === undefined || operation.record.pid === viewerPid);
   }
 
   private async answering(id: string, recorded?: string) {
@@ -82,7 +89,7 @@ export class SpriteWorkerRecovery {
     const { session } = manager.meta(id);
     const dir = join(manager.config.stateDir, "sessions", id);
     const retry = new SpriteWorkerRetry(dir, manager.key, id);
-    if (!this.eligible(session)) throw new ContentError("This session cannot resume a Sprite worker");
+    if (session.provider === "codex" || !this.eligible(session)) throw new ContentError("This session cannot resume a Sprite worker");
     if (retry.read().resets.includes(request)) return;
     let restart = false;
     const locked = await new SpriteWorkerStarts(dir, manager.key, id).exclusive(async () => {
@@ -104,7 +111,7 @@ export class SpriteWorkerRecovery {
     const { manager } = this.host;
     const dir = join(manager.config.stateDir, "sessions", id);
     const retry = new SpriteWorkerRetry(dir, manager.key, id);
-    if (retry.waiting()) return;
+    if (retry.waiting() || this.failedStops.isActive(id, Date.now())) return;
     const { session } = manager.meta(id);
     const { team, runtime } = session;
     if (!team || runtime?.transport !== "sprite" || !assigned(this.host.records.get(team.runId)?.run, session)) return;
@@ -134,8 +141,30 @@ export class SpriteWorkerRecovery {
           throw new Error("Missing Sprite worker identity");
         stage = "census";
         if (!await this.gone(identity, state.workerPid)) return;
-        const current = () => this.eligible(session) && readFileSync(file, "utf8") === raw;
+        const current = () => this.eligible(session, session.provider === "codex" ? state.spritePid : undefined) && readFileSync(file, "utf8") === raw;
         if (!current()) return;
+        if (session.provider === "codex") {
+          if (hasActiveControl(state, Date.now()) || !isGeneratedSpriteName(this.sprites.config.namePrefix, name) ||
+              identity?.epoch !== 1 || identity.phase || identity.profile.command !== "/usr/local/bin/node" || identity.profile.args[0] !== viewerScript ||
+              state.workerPid !== undefined && state.workerPid !== identity.worker?.pid) return;
+          const unchanged = () => current() && isDeepStrictEqual(starts.read(), identity) && isDeepStrictEqual(manager.meta(id).session, session);
+          return this.host.enqueue(team.runId, async () => {
+            const stored = this.host.records.get(team.runId);
+            const member = assigned(stored?.run, session);
+            if (!stored || !member || !this.sprites.stopReview) return;
+            this.failedStops.record(id, Date.now());
+            if (!await this.sprites.stopReview(stored, member, unchanged) || !unchanged()) return;
+            const at = new Date().toISOString();
+            writeSealed(file, manager.key, id + ":status", {
+              ...state, status: "exited", exitCode: 1, outputTailIncomplete: true, control: null,
+              attention: applyLifecycle(state.attention, "exited", at),
+            } satisfies WorkerState);
+            member.status = "stopped";
+            member.exitConfirmedAt = at;
+            this.host.save(stored);
+            this.failedStops.clear(id);
+          });
+        }
         stage = "claim";
         const prior = starts.read();
         budget = retry.workerGone(budget, prior);
@@ -174,7 +203,10 @@ export class SpriteWorkerRecovery {
       };
       if (!budget.exhaustion) {
         try { await attempt(); }
-        catch { budget = retry.preparationFailed(budget, stage); }
+        catch (error) {
+          if (session.provider === "codex") throw error;
+          budget = retry.preparationFailed(budget, stage);
+        }
       }
       const { exhaustion } = budget;
       if (!exhaustion) return;

@@ -2,9 +2,9 @@
 
 This runbook installs the grader account. The grader runs the focused tests of a replay candidate, so that no test runs as the host or the agent account. Each step is a root step, and each one says how to undo it.
 
-Mining needs steps 5 and 6. Validation needs steps 1 to 4 and 6, and it also reads the mirror through the forms of step 5. Until step 6 is set, the grader state is `not-configured`, a validate job waits `grader`, and the summary says so. Replay trials need launcher version 2 (section 2.2) and the eval member account of [eval.md](eval.md). While version 1 is installed, the summary shows `grader ready (version 1: no trials)`. The design is in [eval mining and validation](../../docs/teams.md#eval-mining-and-validation), and the boundary is in [the eval grader account](../../docs/security.md#eval-grader-account).
+Mining needs steps 5 and 6. Validation needs steps 1 to 4 and 6, and it also reads the mirror through the forms of step 5. Until step 6 is set, the grader state is `not-configured`, a validate job waits `grader`, and the summary says so. Replay trials need launcher version 2 (section 2.2) and the eval member account of [eval.md](eval.md). Version 1 reports no version, so the summary shows `grader ready` while no trial can start. The design is in [eval mining and validation](../../docs/teams.md#eval-mining-and-validation), and the boundary is in [the eval grader account](../../docs/security.md#eval-grader-account).
 
-Use the account name `infinite-grader`. A second instance uses `infinite-NAME-grader`, as [instances](instances.md) names accounts. Every command below uses the default names. If a name differs, change it in every step.
+Use the account name `infinite-grader`. A second instance uses `infinite-NAME-grader`, after the account pattern in [instances](instances.md). The instance renderer does not create this account. Every command below uses the default names. If a name differs, change it in every step.
 
 ## 1. Account and root
 
@@ -56,7 +56,7 @@ Undo: `sudo rm -f /usr/local/libexec/infinite/grader-command`.
 
 Each `run` and `export` starts the child from an empty environment with the fixed list of step 7.2. It runs under `setsid`, `timeout`, and `prlimit`. The limits are 512 processes, a 4 GiB file size, no core files, and 4,096 open files. The time limit is the `SECONDS` argument, from 1 to 3,600.
 
-The probe checks that these tools exist: `setsid`, `timeout`, `prlimit`, `env`, `sha256sum`, `realpath`, and `find`.
+The probe checks that these tools exist: `setsid`, `timeout`, `prlimit`, `env`, `sha256sum`, `realpath`, `find`, `mkdir`, and `bash`.
 
 ### 2.2 Version 2
 
@@ -85,7 +85,7 @@ Install version 2 over version 1:
 
 5. Resume each paused job with `infinite eval resume JOB`.
 
-While version 1 is installed, validation runs as before, and no trial starts. Baseline jobs wait `grader`, and the summary shows `grader ready (version 1: no trials)`. Mining is not affected. The host sends `export` and `result.patch` only to version 2.
+While version 1 is installed, validation runs as before, and no trial starts. Baseline jobs wait `grader`, and the summary shows `grader ready`. Mining is not affected. The host sends `export` and `result.patch` only to version 2.
 
 Undo: install the file of the release before version 2 with the command of step 2, and check that the probe prints no `version` field. Trials then stop, and so does everything that needs version 2.
 
@@ -131,8 +131,8 @@ Undo: `sudo systemctl disable --now infinite-grader-firewall.service`, which del
 
 Validation and mining read the source mirror through the production launcher of `teams.commandPrefix`. Add the Git forms that [the eval section](../../docs/teams.md#git-forms-of-mining-and-validation) lists to that launcher:
 
-- E1 and E2, the change counts and the message of one commit. Limit 35 seconds.
-- E3, the base-branch bundle. Limit 660 seconds.
+- E1 and E2, the change counts and the message of one commit. The launcher ends each after 35 seconds. The host's own limit is 30 seconds.
+- E3, the base-branch bundle. The launcher ends it after 660 seconds. The host sets no limit of its own.
 - Forms 1 to 4 of the base scan, if their launcher audit is still pending.
 
 Each form sets `GIT_NO_LAZY_FETCH=1`. Until a form is added, its reads are refused. The mining pass then ends `failing`, and a validation waits `mirror`.
@@ -153,7 +153,7 @@ Set the grader in the host configuration. The host reads it from `eval.grader`. 
 }
 ```
 
-The host also probes its own paths on every probe: the evidence database, the vault key file, the state, run, and team workspace directories, and the mirror of each GitHub project. The grader must not read any of them.
+The host also probes its own paths on every probe: the evidence database, the vault key file, the state, run, and team workspace directories, the socket directory when one is configured, and the mirror of each GitHub project. The grader must not read any of them.
 
 Put in `canaries` every other path that holds a secret. Each entry must be absolute, and the list holds at most 32 entries. Include:
 
@@ -164,10 +164,10 @@ Put in `canaries` every other path that holds a secret. Each entry must be absol
 
 The probe reads each canary as the grader. Any canary it can read gives `exposed`, and no task starts.
 
-Turn mining or validation on in a project's team block, through `PUT /api/projects/PROJECT_ID/team` or the configuration file:
+Turn mining or validation on in the `eval` block of a project's `team` settings. Use the configuration file, or `PUT /api/projects/PROJECT_ID/team` with the current `revision`, a new `requestId`, and the complete `team`:
 
 ```json
-{ "team": { "eval": { "mine": true } } }
+{ "eval": { "mine": true } }
 ```
 
 For validation, also set `focusedTest`, `reportFormat`, and, as needed, `gradingPaths` and `guardChecks`. See [settings](../../docs/teams.md#eval-mining-and-validation).

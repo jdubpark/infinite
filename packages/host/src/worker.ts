@@ -45,7 +45,8 @@ import { evidenceDatabasePath } from "./evidence/store.js";
 import { BLACKBOARD_READ_VERSION } from "./evidence/blackboard.js";
 import { createEntryRoute, ENTRY_REFUSALS } from "./team-entry-route.js";
 import { sessionCredentials } from "./evidence/secret-scan.js";
-import { reportRefusal, teamReportEnvelopeSchema, type TeamAssignment } from "./team-types.js";
+import type { TeamAssignment } from "./team-types.js";
+import { createTeamReportRoute } from "./worker-team-report.js";
 import { workerReadReportGuard } from "./team-read-pool.js";
 import { missionReportEnvelopeSchema } from "./mission-types.js";
 import { agentAcceptOption, isCollapsedPermissionPrompt, oneShotRejectOption, permissionEvidenceHash, oneShotPermissionOption } from "./team-permissions.js";
@@ -64,6 +65,7 @@ import { TerminalSnapshots } from "./terminal-snapshot.js";
 import { DEFAULT_TERMINAL_SIZE, isPtyTerminalSize, TERMINAL_SIZE_INDEX_FILE, TerminalBarrier, TerminalSizeIndex } from "./terminal-size.js";
 import { ptyTails } from "./pty-tail.js";
 import { describePtySpawnError } from "./pty-preflight.js";
+import { sameRevision, staleRevision, withPromptRevision } from "./prompt-revision.js";
 import { SignalIndex } from "./signal-index.js";
 import { CODEX_ENVIRONMENT_STATE_FILE, nativeCodexObserverArgs, prepareCodexWorkerExecution, startNativeCodex } from "./native-codex.js";
 import { startNativeOpenCode, validateNativeOpenCodeArgs } from "./native-opencode.js";
@@ -119,7 +121,7 @@ const invalidatedSessionPermissionDecisions = new Set<string>();
 const publicReceipt = ({ digest: _digest, ...receipt }: StoredReceipt) =>
   receipt;
 const initial = recovery?.state.attention ?? initialAttention(new Date().toISOString(), Boolean(config.prompt));
-let attention: Attention = { ...initial, now: describeNow(initial, provider) };
+let attention: Attention = withPromptRevision({ ...initial, now: describeNow(initial, provider) });
 let state: WorkerState & { status: WorkerLifecycleStatus } = recovery?.state ?? {
   status: "starting", seq: 0, screen: "", attention,
   capabilities: { terminalSnapshot: 1, inputControl: 1 },
@@ -210,7 +212,7 @@ async function snapshot(): Promise<TerminalSnapshot> {
   } catch { throw new Refusal("snapshot-unavailable"); }
 }
 function publish(next: Attention) {
-  attention = { ...next, now: describeNow(next, provider) };
+  attention = withPromptRevision({ ...next, now: describeNow(next, provider) });
   state = { ...state, attention };
 }
 function recordingFailure() {
@@ -300,7 +302,12 @@ function blockShown(open: Prompt) {
 
 let drainOpen = false;
 let teamReportReceipt = recovery?.report;
-const readReportRefusal = workerReadReportGuard(stateDir, key, session.team, session.id);
+const teamReports = createTeamReportRoute(config, key, {
+  running: () => state.status === "running",
+  receipt: () => teamReportReceipt,
+  readRefusal: workerReadReportGuard(stateDir, key, session.team, session.id),
+  record: (report, receipt) => { append("team-report", report); teamReportReceipt = receipt; },
+});
 const issuedCredentials = new Set<string>();
 let evidenceReader: EvidenceReader | undefined;
 const entryRoute = session.team?.entryTools
@@ -369,24 +376,7 @@ async function onHook(route: HookRoute, body: unknown, run?: string): Promise<Ho
     finally { handoffInFlight = false; }
     return;
   }
-  if (route === "team-report") {
-    const parsed = teamReportEnvelopeSchema.safeParse(body);
-    if (!parsed.success || !session.team || session.team.role === "mission-coordinator") throw new HookPayloadError(400);
-    const report = parsed.data;
-    if (report.runId !== session.team.runId || report.memberId !== session.team.memberId || report.revision !== session.team.revision)
-      throw new HookPayloadError(403);
-    const digest = createHash("sha256").update(JSON.stringify(report)).digest("hex");
-    if (teamReportReceipt) {
-      if (teamReportReceipt.requestId !== report.requestId || teamReportReceipt.digest !== digest) throw new HookPayloadError(409);
-      return;
-    }
-    if (state.status !== "running") throw new HookPayloadError(409);
-    const refusal = reportRefusal(session.team, report.report) ?? readReportRefusal(report.report);
-    if (refusal) throw new HookPayloadError(409, refusal);
-    append("team-report", report);
-    teamReportReceipt = { requestId: report.requestId, digest };
-    return;
-  }
+  if (route === "team-report") return teamReports(body);
   if (route === "mission-report") {
     const parsed = missionReportEnvelopeSchema.safeParse(body);
     if (!parsed.success || session.team?.role !== "mission-coordinator") throw new HookPayloadError(400);
@@ -613,12 +603,12 @@ function requestDigest(request: DeliveryRequest | AnswerRequest | TeamAnswerRequ
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
 
-function inputWriter(pty: NonNullable<typeof child>, receipt: StoredReceipt, message?: string) {
+function inputWriter(pty: NonNullable<typeof child>, receipt: StoredReceipt, message?: string, replayable = true) {
   if (!(pty instanceof SpritePty)) return { delivery: undefined, write: (data: string) => pty.write(data), stop: () => pty.kill("SIGTERM") };
   const delivery = inputs.begin(receipt, append, message, pty.screenCursor);
   return {
     delivery,
-    write: (data: string, final = true) => { if (data) pty.write(data, delivery.frame(final)); },
+    write: (data: string, final = true) => { if (data) pty.write(data, delivery.frame(final, replayable)); },
     stop: () => pty.kill("SIGTERM", delivery.frame(true)),
   };
 }
@@ -742,16 +732,18 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     checkControl(teamRequest);
   } else if (request.op === "answer" && !request.missionManaged) checkControl(request);
   const acceptedControlGeneration = controlChangeGeneration;
-  const pty = child;
+  const pty = child, started = Date.now();
   if (state.status !== "running" || !pty)
     throw new Error("Session is not running");
   const generation = pty instanceof SpritePty ? pty.answerGeneration : undefined;
+  if (pty instanceof SpritePty && !pty.writesNow) throw new Refusal("prompt-changed", "The Sprite link has input it has not written. Nothing was typed.");
   const prompt = attention.prompt;
   if (
     attention.state !== "needs-you" ||
     !prompt ||
     prompt.id !== request.promptId ||
-    !prompt.hash
+    !prompt.hash ||
+    (request.op === "answer" && staleRevision(request, prompt))
   )
     throw new Refusal("prompt-changed");
   const current = screenPrompt();
@@ -827,7 +819,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     ...(teamRequest || pty instanceof SpritePty ? {} : { result: "refused" as AnswerResult }),
   };
   receipts.set(request.requestId, receipt);
-  const { write, delivery } = inputWriter(pty, receipt);
+  const { write, delivery } = inputWriter(pty, receipt, undefined, false);
   const unchanged = () => {
     const now = screenPrompt();
     return now && hashOf(now.fingerprint) === prompt.hash ? now : null;
@@ -837,13 +829,13 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     if (teamRequest && Date.parse(teamRequest.expiresAt) <= Date.now()) throw new Refusal("prompt-changed");
     if (teamRequest) checkControl(teamRequest);
     else if (controlChangeGeneration !== acceptedControlGeneration) throw new Refusal("control-lost");
-    if (state.status !== "running" || child !== pty) throw new Refusal("prompt-changed");
+    if (state.status !== "running" || child !== pty || (reviewedScreen && !sameRevision(attention.prompt, prompt))) throw new Refusal("prompt-changed");
     if (teamRequest && (!session.team || session.team.runId !== teamRequest.assignment.runId ||
         session.team.memberId !== teamRequest.assignment.memberId || session.team.revision !== teamRequest.assignment.revision ||
         session.team.role !== teamRequest.assignment.role || session.team.taskId !== teamRequest.assignment.taskId))
       throw new Refusal("unsupported");
     if (pty instanceof SpritePty) {
-      if (generation === undefined || generation !== pty.answerGeneration) throw new Refusal("prompt-changed");
+      if (generation === undefined || generation !== pty.answerGeneration || !pty.writesNow) throw new Refusal("prompt-changed");
       const echoed = beforeEcho && spriteKeyEcho(beforeEcho, screen(), keys[0]);
       if (reviewedScreen ? !unchanged() && !echoed : screenPrompt()) throw new Refusal("prompt-changed");
     }
@@ -897,10 +889,11 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
       if (!delivery) closePrompt();
       if (answerText !== undefined) {
         await sleep(150);
+        const drawn = pty instanceof SpritePty ? pty.screenCursor : undefined;
+        for (const until = Math.min(Date.now() + 1000, started + 2700); pty instanceof SpritePty && pty.online && !pty.writesNow && Date.now() < until; ) await sleep(20);
+        if (pty instanceof SpritePty && pty.screenCursor !== drawn) throw new Refusal("prompt-changed");
         beforeWrite(false);
-        write(terminal.modes.bracketedPasteMode ? `\x1b[200~${answerText}\x1b[201~` : answerText, false);
-        beforeWrite(false);
-        write("\r", true);
+        write((terminal.modes.bracketedPasteMode ? `\x1b[200~${answerText}\x1b[201~` : answerText) + "\r", true);
       }
     }
     const complete = () => {
@@ -1172,6 +1165,7 @@ function validTeamAnswer(request: TeamAnswerRequest) {
 }
 
 const server = createServer((socket) => {
+  socket.setEncoding("utf8");
   socket.setTimeout(5000, () => socket.destroy());
   let data = "";
   socket.on("error", () => {});
@@ -1290,6 +1284,7 @@ const server = createServer((socket) => {
             throw new Refusal("prompt-changed");
           if (!permissionChannel?.owns(request.promptId, request.requestId)) return answer(request);
           if (!request.missionManaged) checkControl(request);
+          if (!permissionChannel.answered(request.requestId) && staleRevision(request, attention.prompt?.id === request.promptId ? attention.prompt : undefined)) throw new Refusal("prompt-changed");
           return permissionChannel.answer(request);
         });
       } else if (request.op === "team-answer") {
@@ -1517,7 +1512,7 @@ server.listen(workerSocket, async () => {
     if (provider === "antigravity" && session.team?.role === "mission-coordinator" && !/(^|\/)sudo$/.test(profile.command))
       assertAntigravityMissionHome(env);
     for (const credential of sessionCredentials(env)) issuedCredentials.add(credential);
-    const sprite = remote ? attachSprite(config, {
+    const sprite = remote ? await attachSprite(config, {
       dir, journal, inputs, hooks: hooks!, channelRun: () => permissionChannel?.run, recovery, terminal, terminalBarrier,
       state: () => state, append, flush, checkScreen, persist, recordingFailure, publish, exit: exitWorker,
       checkpoint: () => { spriteJournalSeq = journal.seq; },

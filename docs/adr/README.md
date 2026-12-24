@@ -2,7 +2,7 @@
 
 Non-obvious architectural, protocol, security, concurrency, and compatibility decisions migrated out of inline code comments live here. New and cleaned source files carry zero prose comments under `npm run check:comments` (`scripts/check-comments.mjs`).
 
-The web client (`apps/web/`) was removed on 2026-12-22. ADR 0012 and the `apps/web/` sections of ADRs 0005, 0008 and 0022 describe code that now exists only in Git history, at commit `16d9f31a` and earlier. The same holds for the browser journeys of the verification harness in ADR 0011, the stylesheet test in ADR 0018, and the web consumers that ADRs 0001, 0002 and 0020 name. The harness rules in ADR 0011 for isolation, port reservation and process identity still apply to `.agents/skills/verify-infinite`.
+The web client (`apps/web/`) was removed on 2026-12-22. ADR 0012 and the `apps/web/` sections of ADRs 0005, 0008 and 0022 describe code that now exists only in Git history, at commit `16d9f31a` and earlier. The same holds for the browser journeys of the verification harness in ADR 0011, the stylesheet test in ADR 0018, and the web list views that ADR 0020 names. The harness rules in ADR 0011 for isolation, port reservation and process identity still apply to `.agents/skills/verify-infinite`.
 
 | ADR | Title | Scope | Status |
 | --- | --- | --- | --- |
@@ -25,6 +25,6 @@ The web client (`apps/web/`) was removed on 2026-12-22. ADR 0012 and the `apps/w
 | [0017](0017-host-eval-evidence-outcome-routing-invariants.md) | Host Eval, Evidence, Objective, Outcome, and Routing Invariants | `packages/host/` | Accepted |
 | [0018](0018-test-harness-and-verification-invariants.md) | Test Harness, Simulator, and Verification Invariants | `tests/` | Accepted |
 | [0019](0019-orchestration-wire-and-domain-type-invariants.md) | Orchestration Wire and Domain State-Machine Type Invariants | `packages/host/` | Accepted |
-| [0020](0020-host-orchestration-permissions-judges-invariants.md) | Host Orchestration, Permissions, Verdicts, Goals, and Judges Invariants | `packages/host/` | Accepted |
+| [0020](0020-host-orchestration-permissions-judges-invariants.md) | Host orchestration, permissions, verdicts, goal calibration and judge invariants | `packages/host/` | Accepted |
 | [0021](0021-host-core-runtime-integrations-invariants.md) | Host Core Runtime, Security, Telemetry, Memory, and Integration Invariants | `packages/host/` | Accepted |
 | [0022](0022-css-systemd-and-remaining-tests-invariants.md) | CSS, Systemd Unit, and Remaining Test Harness Invariants | `apps/web/`, `deploy/ubuntu/`, `scripts/`, `tests/` | Accepted |

@@ -97,8 +97,10 @@ const KITTY_FUNCTIONAL_CODEPOINTS: Record<number, KeyName> = {
   57414: "enter",
 };
 
-export interface InputDecoder {
-  feed(chunk: string | Buffer): InputEvent[];
+type DecodedInput<Context> = InputEvent & { pasteStart?: Context };
+
+export interface InputDecoder<Context = never> {
+  feed(chunk: string | Buffer, context?: Context): DecodedInput<Context>[];
   flushEscape(): InputEvent[];
   hasPendingEscape(): boolean;
   reset(): void;
@@ -519,21 +521,23 @@ function decodePrintableGrapheme(grapheme: string): KeyEvent {
   };
 }
 
-export function createInputDecoder(): InputDecoder {
+export function createInputDecoder<Context = never>(): InputDecoder<Context> {
   let utf8Decoder = new StringDecoder("utf8");
   let pending = "";
+  let escapeStart: Context | undefined;
   let inPaste = false;
   let pasteBuffer = "";
 
   return {
-    feed(chunk: string | Buffer): InputEvent[] {
+    feed(chunk: string | Buffer, context?: Context): DecodedInput<Context>[] {
       const incoming = typeof chunk === "string" ? chunk : utf8Decoder.write(chunk);
       if (incoming.length === 0) {
         return [];
       }
+      const pendingLength = pending.length;
       const source = pending + incoming;
       pending = "";
-      const events: InputEvent[] = [];
+      const events: DecodedInput<Context>[] = [];
 
       let i = 0;
       while (i < source.length) {
@@ -546,6 +550,7 @@ export function createInputDecoder(): InputDecoder {
               type: "paste",
               text: normalized,
               raw: PASTE_START + pasteBuffer + PASTE_END,
+              ...(escapeStart === undefined ? {} : { pasteStart: escapeStart }),
             });
             pasteBuffer = "";
             inPaste = false;
@@ -565,6 +570,7 @@ export function createInputDecoder(): InputDecoder {
 
         const ch = source[i]!;
         if (ch === "\x1b") {
+          if (i >= pendingLength) escapeStart = context;
           if (i === source.length - 1) {
             pending = "\x1b";
             break;
@@ -712,12 +718,14 @@ export function createInputDecoder(): InputDecoder {
         i = runEnd;
       }
 
+      if (!inPaste && !pending) escapeStart = undefined;
       return events;
     },
 
     flushEscape(): InputEvent[] {
       if (!inPaste && pending === "\x1b") {
         pending = "";
+        escapeStart = undefined;
         return [
           {
             type: "key",
@@ -738,6 +746,7 @@ export function createInputDecoder(): InputDecoder {
     reset(): void {
       utf8Decoder = new StringDecoder("utf8");
       pending = "";
+      escapeStart = undefined;
       inPaste = false;
       pasteBuffer = "";
     },

@@ -61,6 +61,7 @@ type Dependencies = {
   projects: MirroredProjects;
   source: ProjectSourceService;
   enrollment: RepoEnrollmentService;
+  hold: (projectId: string) => () => void;
   enroll: (projectId: string, body: RepoEnrollmentRequest, deviceId: string, beforeWrite: () => void) => Promise<unknown>;
 };
 
@@ -105,7 +106,7 @@ export class ProjectSetup {
   }
 
   private async run(request: AddProjectRequest, deviceId: string): Promise<AddedProject> {
-    const { projects, journal, source, enrollment, enroll } = this.host;
+    const { projects, journal, source, enrollment, enroll, hold } = this.host;
     const known = this.following(request.repository);
     if (known?.team) {
       journal.end(known.name);
@@ -116,9 +117,10 @@ export class ProjectSetup {
     const fresh = !known && !projects.registeredAt(path);
     if (fresh) journal.begin(path);
     let project: Project | undefined = known;
-    let revision: number | undefined, clone: string | undefined;
+    let revision: number | undefined, clone: string | undefined, release: (() => void) | undefined;
     try {
       project ??= projects.resolve(path);
+      release = hold(project.id);
       enrollment.restore(project.id);
       const current = enrollment.get(project.id);
       revision = current.revision;
@@ -160,7 +162,7 @@ export class ProjectSetup {
         journal.end(path);
       }
       throw error;
-    }
+    } finally { release?.(); }
     if (fresh) journal.end(path);
     await source.refresh(project.id).catch(() => {});
     return this.answer(project, true, request);

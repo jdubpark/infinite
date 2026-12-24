@@ -301,7 +301,7 @@ export class ProjectSourceService {
   discardClone(projectId: string, head: string): Promise<void> {
     return this.queued(projectId, async () => {
       const { path } = this.project(projectId);
-      if (await this.git(path, ["rev-parse", "HEAD"]) !== head || await this.git(path, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])) return;
+      if (await this.git(path, ["rev-parse", "HEAD"]) !== head || await this.git(path, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored"])) return;
       const aside = join(dirname(path), `.${basename(path)}.infinite-setup-${randomUUID().slice(0, 8)}`);
       renameSync(path, aside);
       rmSync(aside, { recursive: true, force: true });

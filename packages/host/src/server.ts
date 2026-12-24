@@ -1320,22 +1320,28 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     const view = await enrollRepository(projectSchema.parse(req.params.id), body, String(res.locals.deviceId));
     return view ? res.json(view) : permissionsUnavailable(res);
   });
+  const holdProject = (projectId: string) => {
+    if (projectConfigChanges.has(projectId) || projectFileChanges.has(projectId))
+      throw new TeamError(409, "project-busy", "Repository setup or files are being updated. Retry after the operation finishes.");
+    projectConfigChanges.add(projectId);
+    return () => { projectConfigChanges.delete(projectId); };
+  };
   const enrollRepository = async (projectId: string, body: RepoEnrollmentRequest, deviceId: string, guard?: () => void) => {
     if (runtimeSecurity(config.deployment).tenancy !== "single-tenant")
       throw new TeamError(403, "single-tenant-required", "Repository enrollment requires a single-tenant host.");
-    if (projectConfigChanges.has(projectId) || projectFileChanges.has(projectId))
+    if (!guard && projectConfigChanges.has(projectId) || projectFileChanges.has(projectId))
       throw new TeamError(409, "project-busy", "Repository setup or files are being updated. Retry after the operation finishes.");
     if (body.permissionOptOut && !permissionDelegation) return undefined;
     const onboarding = onboardingPermissions(permissionDelegation, projectId, body, { deviceId });
-    projectConfigChanges.add(projectId);
+    const release = guard ? undefined : holdProject(projectId);
     try {
       const { view, first } = await enrollment.enroll(projectId, body, { beforeWrite: guard ? () => { guard(); onboarding.beforeWrite?.(); } : onboarding.beforeWrite });
       const coverage = onboarding.after(first);
       return { ...view, permissionAgent: coverage };
-    } finally { projectConfigChanges.delete(projectId); }
+    } finally { release?.(); }
   };
   app.post("/api/projects", requireRole(["owner"]), addProjectRoute(mirroredProjects && setupJournal
-    ? new ProjectSetup({ config, journal: setupJournal, projects: mirroredProjects, source: projectSource, enrollment, enroll: enrollRepository }) : undefined));
+    ? new ProjectSetup({ config, journal: setupJournal, projects: mirroredProjects, source: projectSource, enrollment, enroll: enrollRepository, hold: holdProject }) : undefined));
   app.put("/api/projects/:id/autonomy", requireRole(["owner"]), async (req, res) => {
     const projectId = projectSchema.parse(req.params.id);
     const body = autonomyChangeSchema.parse(req.body);

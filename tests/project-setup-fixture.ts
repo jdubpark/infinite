@@ -34,7 +34,9 @@ export function setupFixture() {
     if (recover) journal.recover();
     const source = new ProjectSourceService(config, { running: async () => false });
     const enroll = async (projectId: string, body: RepoEnrollmentRequest, _device: string, beforeWrite?: () => void) => (await enrollment.enroll(projectId, body, { beforeWrite })).view;
-    const host = { config, journal, projects, enrollment, source, enroll };
+    const held = new Set<string>();
+    const hold = (id: string) => { held.add(id); return () => { held.delete(id); }; };
+    const host = { config, held, hold, journal, projects, enrollment, source, enroll };
     return { ...host, setup: (changes: Partial<typeof host> = {}) => new ProjectSetup({ ...host, ...changes }) };
   };
   return {

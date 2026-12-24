@@ -144,9 +144,12 @@ test("a failed add keeps a project the owner configured and removes only its own
     assert.deepEqual(host.config.projects.map(project => project.id), ["owned"]);
 
     f.remoteOverrides.product = f.originOf(REPOSITORY);
-    const setup = host.setup({ enroll: async () => { throw new Error("refused"); } });
+    const heldAt: string[][] = [], forget = host.projects.forget.bind(host.projects);
+    host.projects.forget = id => { heldAt.push([...host.held]); return forget(id); };
+    const setup = host.setup({ enroll: async () => { heldAt.push([...host.held]); throw new Error("refused"); } });
     await assert.rejects(setup.add({ repository: REPOSITORY }, "owner"), /refused/);
     assert.equal(existsSync(join(f.home, REPOSITORY)), false);
+    assert.deepEqual([...heldAt, [...host.held]], [["product"], ["product"], []], "sessions stay blocked until the clone and registration are gone");
     assert.deepEqual(host.config.projects.map(project => project.id), ["owned"]);
   } finally { f.close(); }
 });
@@ -167,6 +170,19 @@ test("a project that finished survives a leftover journal entry and an add that 
   } finally { f.close(); }
 });
 
+test("a failed add keeps its clone when files appeared in it", async () => {
+  const f = setupFixture();
+  try {
+    f.publish(REPOSITORY, { "README.md": "hello\n", ".gitignore": ".env\n" });
+    f.remoteOverrides.product = f.originOf(REPOSITORY);
+    const host = f.boot(), kept = join(f.home, REPOSITORY, ".env");
+    const setup = host.setup({ enroll: async () => { writeFileSync(kept, "TOKEN=placeholder\n"); throw new Error("refused"); } });
+    await assert.rejects(setup.add({ repository: REPOSITORY }, "owner"), /refused/);
+    assert.equal(readFileSync(kept, "utf8"), "TOKEN=placeholder\n");
+    assert.deepEqual(host.config.projects, []);
+  } finally { f.close(); }
+});
+
 test("a requested folder stays below the home directory and outside Git metadata", () => {
   for (const path of ["../other", "/srv/product", "work/product/.git/hooks", "work/.GIT"])
     assert.equal(addProjectSchema.safeParse({ repository: REPOSITORY, path }).success, false, path);
@@ -180,6 +196,7 @@ test("command detection prefers a declared check and never guesses from an unusa
     [{ "package.json": '{"scripts":{"test":"echo \\"Error: no test specified\\" && exit 1"}}' }, { checks: [], establishChecks: true }],
     [{ "package.json": '{"scripts":{"test":"node --test"}}', Makefile: "check: build\n\ttrue\n" }, { checks: [{ command: "make", args: ["check"] }] }],
     [{ Makefile: "test := 1\nall:\n\ttrue\n", "Cargo.toml": "" }, { checks: [{ command: "cargo", args: ["test"] }] }],
+    [{ "package.json": '{"scripts":{"check":"tsc"}}', "pnpm-lock.yaml": "#".repeat(1_500_000) }, { setup: { command: "pnpm", args: ["install", "--frozen-lockfile"] }, checks: [{ command: "pnpm", args: ["run", "check"] }] }],
     [{ "go.mod": "module example\n" }, { checks: [{ command: "go", args: ["test", "./..."] }] }],
     [{ "package.json": "not json", "package-lock.json": "{}" }, { checks: [], establishChecks: true }],
   ];
@@ -187,7 +204,7 @@ test("command detection prefers a declared check and never guesses from an unusa
     const root = mkdtempSync(join(tmpdir(), "infinite-detect-"));
     try {
       for (const [name, text] of Object.entries(files)) writeFileSync(join(root, name), text);
-      assert.deepEqual(detectedProjectConfig(root), expected, JSON.stringify(files));
+      assert.deepEqual(detectedProjectConfig(root), expected, Object.keys(files).join(", "));
     } finally { rmSync(root, { recursive: true, force: true }); }
   }
   const root = mkdtempSync(join(tmpdir(), "infinite-detect-"));

@@ -217,6 +217,8 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   let exited = false;
   let framesRendered = 0;
   let shown: string | undefined;
+  let painted: { key: string; revision: string | number | undefined } | undefined;
+  const drafted = new Map<string, string | number | undefined | false>();
   let exitReason: WorkbenchRunResult["exitReason"] = "quit";
   let escapeTimer: ReturnType<typeof setTimeout> | undefined;
   const loopAbort = new AbortController();
@@ -266,13 +268,17 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     };
   };
 
-  const presented = (forKeys = false) => {
+  const presentedDecision = () => {
     const top = [...state.overlays].reverse().find(item => item.kind !== "slash" && item.kind !== "mention");
     const inline = top?.kind === "decision-inline" ? top : undefined;
     const active = activeQueueDecision(state.decisions);
     const decision = inline ? state.decisions.decisions.find(item => item.key === inline.decisionKey) : top ? undefined : active;
+    return { inline, active, decision };
+  };
+  const presented = (forKeys = false) => {
+    const { inline, active, decision } = presentedDecision();
     if (!decision || (forKeys && decision.key !== active?.key)) return undefined;
-    return JSON.stringify([state.activeWorkspace, currentDeepView(state)?.kind, decision.key, answerRevision(decision), inline?.revision]);
+    return JSON.stringify([state.activeWorkspace, currentDeepView(state)?.kind, decision.key, answerRevision(decision), inline?.revision, drafted.has(decision.key) ? drafted.get(decision.key) : answerRevision(decision)]);
   };
   const unseen = (forKeys = false) => {
     const current = presented(forKeys);
@@ -282,6 +288,8 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   const paintFrame = () => {
     if (exited || suspended) return;
     const presenting = presented();
+    const { decision: onScreen } = presentedDecision();
+    const presentingDecision = onScreen ? { key: onScreen.key, revision: answerRevision(onScreen) } : undefined;
     const w = currentCols(), h = currentRows();
     if (buffer.width !== w || buffer.height !== h) buffer.resize(w, h);
     const rendered = renderer(buffer.back, buildCurrentRenderContext());
@@ -293,6 +301,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
       try { stdout.write(diff.output); framesRendered += 1; } catch { buffer.invalidate(); return; }
     }
     shown = presenting;
+    painted = presentingDecision;
   };
 
   const scheduler = new FrameScheduler(paintFrame, { frameIntervalMs, now });
@@ -599,9 +608,16 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     const submitted = composer.submit();
     if (!submitted.ok) { setStatus(`Cannot submit draft (${submitted.reason}).`); return; }
     const planned = planComposerMutation(state, submitted.text, submitted.requestId, now());
-    if (!planned.ok || (planned.mutation.targetKey.startsWith("decision:") && unseen())) {
+    const targetKey = planned.ok ? planned.mutation.targetKey : undefined;
+    const answered = targetKey?.startsWith("decision:") ? state.decisions.decisions.find(d => decisionTargetKey(d.key) === targetKey) : undefined;
+    const moved = answered !== undefined && (!drafted.has(answered.key) || drafted.get(answered.key) !== answerRevision(answered));
+    if (!planned.ok || (targetKey?.startsWith("decision:") && (unseen() || moved))) {
       composer.confirmRefused(submitted.requestId);
-      if (!planned.ok && planned.overlay) dispatch({ type: "update-overlay", overlay: planned.overlay });
+      if (answered) drafted.set(answered.key, answerRevision(answered));
+      if (!planned.ok && planned.overlay) {
+        dispatch({ type: "update-overlay", overlay: planned.overlay });
+        drafted.set(planned.overlay.decisionKey, planned.overlay.revision);
+      }
       setStatus(planned.ok ? DECISION_DRIFT_NOTICE : planned.message);
       return;
     }
@@ -847,9 +863,19 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     }
   };
 
+  const bindDraft = (typed: boolean): void => {
+    if (!composerScopeKey.startsWith("decision:")) return;
+    const key = composerScopeKey.slice("decision:".length);
+    if (composer.getSerializedText().trim() === "") drafted.delete(key);
+    else if (!drafted.has(key)) drafted.set(key, typed && painted?.key === key ? painted.revision : false);
+  };
+
   const processInputEvent = (event: InputEvent): void => {
     for (const effect of adaptInputEvent(event, state, composer.getState(), { now: now(), lastCtrlCAt, unseen: unseen(true) })) {
+      const scope = composerScopeKey;
+      bindDraft(false);
       applyEffect(effect);
+      bindDraft(scope === composerScopeKey);
       if (exited) break;
     }
   };

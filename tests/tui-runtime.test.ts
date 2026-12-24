@@ -857,6 +857,76 @@ test("an option answer from the inline overlay names the decision it shows after
   }
 });
 
+test("a Decisions page text answer carries the revision on screen when typing began, or waits for review", async () => {
+  const [stdin, stdout, abort] = [new MockTtyInput(), new MockTtyOutput(100, 30), new AbortController()];
+  const [first, second] = ["c".repeat(64), "d".repeat(64)];
+  const [firstTitle, secondTitle] = ["Ship from main?", "Ship from the release branch?"];
+  const sessionDecision = (revision: string, title: string): QueueDecision => ({
+    kind: "session",
+    key: "session:sess-1:prompt:7",
+    since: "2026-12-16T00:00:00Z",
+    origin: { id: "sess-1", title: "Shell worker", projectId: "repo-1" },
+    answerPath: "/api/sessions/sess-1/answer",
+    prompt: {
+      id: 7, kind: "question", title, acceptsText: true, source: "hook", hash: `hash-${revision.slice(0, 4)}`, revision,
+      options: [
+        { index: 0, label: "Yes", role: "accept" },
+        { index: 1, label: "No", role: "reject" },
+        { index: 2, label: "Tell the agent what to do instead", role: "reject-with-feedback" },
+      ],
+    },
+  });
+  let queued = sessionDecision(first, firstTitle);
+  const board: BoardSnapshot = {
+    items: [{
+      kind: "session", id: "sess-1", title: "Shell worker", groupId: "proj-1", projectName: "Alpha",
+      column: "needs-input", status: "waiting", detail: "Waiting for an answer",
+      createdAt: "2026-12-16T00:00:00Z", updatedAt: "2026-12-16T00:00:00Z",
+    }],
+  };
+  const { api, requests } = makeMockApi({ board, onGet: path => (path === "/decision-queue" ? { decisions: [queued] } : undefined) });
+  const answers = () => requests.filter(r => r.path === "/sessions/sess-1/answer").map(r => r.body as Record<string, unknown>);
+  let latestState: WorkbenchState | null = null;
+  const runPromise = runWorkbenchLoop({
+    api, stdin, stdout, role: "owner", activeProjectId: "proj-1",
+    projects: [{ id: "proj-1", name: "Alpha", repoProjectIds: ["repo-1"] }],
+    probeAppearance: false, syncEnabled: true, installSignalHandlers: false, signal: abort.signal, frameIntervalMs: 60_000,
+    initialWorkspace: "decisions",
+    onStateChange: next => { latestState = next; },
+  });
+  try {
+    await waitForCondition(() => Boolean(latestState?.freshness.mutationsAllowed && latestState.decisions.decisions.length === 1));
+    stdin.send("c");
+    await waitForCondition(() => latestState?.focus === "composer" && stdout.vt.text().includes(firstTitle));
+    queued = sessionDecision(second, secondTitle);
+    await waitForCondition(() => {
+      const listed = latestState?.decisions.decisions[0];
+      return listed?.kind === "session" && listed.prompt.revision === second;
+    }, 6000);
+    assert.ok(stdout.vt.text().includes(firstTitle) && !stdout.vt.text().includes(secondTitle), "no frame has shown the changed request yet");
+    stdin.send("Use the release branch");
+    assert.ok(stdout.vt.text().includes(secondTitle), "typing paints the changed request");
+    stdin.send("\r\r");
+    await waitForCondition(() => latestState?.statusMessage === DECISION_DRIFT_NOTICE || answers().length > 0);
+    assert.deepEqual(answers(), [], "Enter held for review sends nothing");
+    await waitForCondition(() => stdout.vt.text().includes(DECISION_DRIFT_NOTICE.slice(0, 28)));
+    stdin.send("\r");
+    await waitForCondition(() => answers().length > 0);
+    assert.deepEqual(answers().map(body => [body.promptId, body.revision, body.text]), [[7, second, "Use the release branch"]]);
+    stdin.send("\x1b[27u");
+    await waitForCondition(() => latestState?.focus === "navigation");
+    stdin.send("q");
+    const quit = await Promise.race([
+      runPromise.then(result => result.exitReason),
+      new Promise<string>(resolve => { setTimeout(resolve, 2000, "timeout").unref(); }),
+    ]);
+    assert.equal(quit, "quit");
+  } finally {
+    abort.abort();
+    await runPromise.catch(() => {});
+  }
+});
+
 test("composer unlocks cleanly when pre-send revision lookup fails or mutation-begin is refused", async () => {
   const stdin = new MockTtyInput();
   const stdout = new MockTtyOutput(100, 30);

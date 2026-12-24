@@ -3,7 +3,8 @@ import { HookPayloadError, type HookReply } from "./hooks.js";
 import { permissionChannelPath } from "./ipc.js";
 import { channelCall, publicationToken } from "./permission-headless.js";
 import { publicationRequestSchema } from "./team-report-client.js";
-import { reportRefusal, teamReportEnvelopeSchema, type TeamReport } from "./team-types.js";
+import { planCredentialRefusal } from "./team-plan-credentials.js";
+import { reportRefusal, teamReportEnvelopeSchema, type recordedTeamReportEnvelopeSchema, type TeamReport } from "./team-types.js";
 import type { Bootstrap } from "./types.js";
 
 type Receipt = { requestId: string; digest: string };
@@ -13,7 +14,7 @@ export function createTeamReportRoute(config: Pick<Bootstrap, "runDir" | "socket
     running(): boolean;
     receipt(): Receipt | undefined;
     readRefusal(report: TeamReport): string | undefined;
-    record(report: ReturnType<typeof teamReportEnvelopeSchema.parse>, receipt: Receipt): void;
+    record(report: ReturnType<typeof recordedTeamReportEnvelopeSchema.parse>, receipt: Receipt): void;
   }) {
   const { session } = config, { team } = session;
   let publishing = false;
@@ -51,6 +52,7 @@ export function createTeamReportRoute(config: Pick<Bootstrap, "runDir" | "socket
     if (!host.running()) throw new HookPayloadError(409);
     const refusal = reportRefusal(team, report.report) ?? host.readRefusal(report.report);
     if (refusal) throw new HookPayloadError(409, refusal);
-    host.record(report, { requestId: report.requestId, digest });
+    const rejected = planCredentialRefusal(report.report);
+    host.record(rejected ? { ...report, report: rejected, refusedPlanDigest: digest } : report, { requestId: report.requestId, digest });
   };
 }

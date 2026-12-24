@@ -52,7 +52,7 @@ test("permission recovery wakes the mission once with bounded observations and p
 
 for (const scenario of [
   { name: "a large mission delivers a compact recovery outcome", objectiveLength: 23240, summary: "One API change", held: false },
-  { name: "a full mission blocks and cancels its subteam when recovery evidence cannot fit", objectiveLength: 23140, summary: "S".repeat(900), held: true },
+  { name: "a full mission blocks and cancels its subteam when recovery evidence cannot fit", objectiveLength: 23140, summary: "S".repeat(778), held: true },
 ]) test(scenario.name, { timeout: 30000 }, async () => {
   const h = scripted();
   try {

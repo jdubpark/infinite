@@ -622,7 +622,12 @@ const publishedReports = () => z.discriminatedUnion("kind", [...sharedTeamReport
 const publishedReportSchema = z.lazy(publishedReports);
 export const teamReportSchema = Object.defineProperty(publishedReportSchema, "options", { get: () => publishedReportSchema.unwrap().options }) as
   typeof publishedReportSchema & Pick<ReturnType<typeof publishedReports>, "options">;
-export const recordedTeamReportSchema = z.lazy(() => z.discriminatedUnion("kind", [...sharedTeamReportVariants, readRequestSchema, readResultSchema,
+const refusedPlanSchema = z.strictObject({
+  kind: z.literal("plan-credential-refusal"),
+  field: z.string().max(120).regex(/^[a-zA-Z0-9. \[\]]+$/),
+  credential: z.enum(["private key header", "access token", "Sprite token", "credential"]),
+});
+export const recordedTeamReportSchema = z.lazy(() => z.discriminatedUnion("kind", [...sharedTeamReportVariants, refusedPlanSchema, readRequestSchema, readResultSchema,
   recordedDeliveryReconciliationReportSchema,
   z.object({ ...questionReportShape, recommendation: questionRecommendationSchema.optional() }).strict().superRefine(refineQuestion)]));
 export type LiveTeamReport =
@@ -631,7 +636,8 @@ export type LiveTeamReport =
   | PermissionDecisionReport;
 export type TeamReport = z.infer<typeof recordedTeamReportSchema>;
 export const teamReportEnvelopeSchema = z.object({ requestId: z.uuid(), runId: z.uuid(), memberId: z.uuid(), revision: z.number().int().min(1), report: liveTeamReportSchema }).strict();
-export const recordedTeamReportEnvelopeSchema = z.object({ requestId: z.uuid(), runId: z.uuid(), memberId: z.uuid(), revision: z.number().int().min(1), report: recordedTeamReportSchema }).strict();
+export const recordedTeamReportEnvelopeSchema = z.object({ requestId: z.uuid(), runId: z.uuid(), memberId: z.uuid(), revision: z.number().int().min(1),
+  report: recordedTeamReportSchema, refusedPlanDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict();
 export interface TeamReportEnvelope {
   requestId: string;
   runId: string;
@@ -744,6 +750,7 @@ export interface TeamRun {
   establishChecks?: true;
   verification?: TeamVerification;
   verificationCorrections?: number[];
+  credentialCorrections?: number[];
   reviewCorrections?: number[];
   verificationReconciliations?: { requestId: string; pendingId: string; revision: number; round: number; headCommit: string; interruptedChecks: number; attestation: string; at: string }[];
   changes?: { headCommit: string; recordedAt: string; files: { path: string; status: "added" | "modified" | "removed" | "renamed"; added: number | null; removed: number | null }[]; truncated: boolean };

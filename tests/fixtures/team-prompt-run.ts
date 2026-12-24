@@ -16,6 +16,18 @@ export const ENTRY_PROFILE: TeamModelProfile = {
 export const READ_POOL_INSTRUCTION_LEAD = "When a repository read would change your decision, send a phased request through the report tool. Example: ";
 const READ_POOL_EXAMPLE_TAIL = ". Read readGrant in ";
 
+export const CREDENTIAL_GUIDANCE = "The host scans member inputs for credentials, so describe credential-shaped test data in words and build it at run time.";
+
+export function beforeCredentialGuidance(prompt: string, role: TeamMember["role"]): string {
+  const paragraphs = prompt.split("\n\n");
+  const index = paragraphs.indexOf(CREDENTIAL_GUIDANCE);
+  assert.equal(prompt.split(CREDENTIAL_GUIDANCE).length - 1, role === "project-manager" ? 1 : 0, role);
+  if (role !== "project-manager") return prompt;
+  assert.ok(index > 0 && paragraphs[index - 1]!.startsWith("Resolve product and shared-interface decisions before dispatch."));
+  paragraphs.splice(index, 1);
+  return paragraphs.join("\n\n");
+}
+
 export function withoutReadPoolInstructions(prompt: string): string {
   const paragraphs = prompt.split("\n\n");
   const matches = paragraphs.filter(paragraph => paragraph.startsWith(READ_POOL_INSTRUCTION_LEAD));

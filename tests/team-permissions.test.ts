@@ -500,26 +500,18 @@ test("a Codex command redrawn with different spacing is a new request that the r
   try {
     const created = await f.host.fetchApi("/teams", "owner", f.create());
     assert.ok([200, 201].includes(created.status), JSON.stringify(created.body));
-    const reviewing = await waitFor(() => f.get(created.body.id), run =>
-      run.permissionDecisions?.some(decision => decision.status === "reviewing") &&
+    const reviewing = await waitFor(() => f.get(created.body.id), run => run.permissionDecisions?.some(decision => decision.status === "reviewing") &&
       existsSync(join(f.receipts, `${run.id}.judge-ready`)) && existsSync(join(f.receipts, `${run.id}.target-ready`)), 60000);
-    const reviewed = reviewing.permissionDecisions[0];
-    const target = reviewing.members.find(member => member.memberId === reviewed.targetMemberId)!;
+    const reviewed = reviewing.permissionDecisions[0], target = reviewing.members.find(member => member.memberId === reviewed.targetMemberId)!;
     writeFileSync(join(f.receipts, `${reviewing.id}.target-change`), "change", { mode: 0o600 });
-    const redrawn = await waitFor(async () => (await f.host.fetchApi(`/sessions/${target.sessionId}`)).body.attention?.prompt,
-      prompt => prompt !== undefined && prompt.id !== reviewed.promptId && (prompt.detail ?? "").includes("$ npm run  check"), 10000);
-    assert.notEqual(redrawn.hash, reviewed.promptHash);
+    const redrawn = await waitFor(async () => (await f.host.fetchApi(`/sessions/${target.sessionId}`)).body.attention?.prompt, prompt =>
+      prompt !== undefined && prompt.id !== reviewed.promptId && prompt.hash !== reviewed.promptHash && (prompt.detail ?? "").includes("$ npm run  check"), 10000);
     writeFileSync(join(f.receipts, `${reviewing.id}.judge-release`), "release", { mode: 0o600 });
     const fresh = await waitFor(() => f.get(reviewing.id), run =>
       run.permissionDecisions?.[0]?.status === "escalated" && Boolean(run.permissionDecisions[1]?.coordinatorMemberId), 30000);
-    assert.equal(fresh.permissionDecisions[0].id, reviewed.id);
-    assert.equal(fresh.permissionDecisions[0].receipt, undefined);
-    const second = fresh.permissionDecisions[1];
-    assert.equal(second.promptId, redrawn.id, "the fresh review is bound to the redrawn request");
-    assert.equal(second.promptHash, redrawn.hash);
-    assert.equal(second.evidenceHash, permissionEvidenceHash(redrawn));
-    assert.notEqual(second.evidenceHash, reviewed.evidenceHash);
-    assert.equal(second.reusedFromDecisionId, undefined, "the reviewed approval is not reused for the redrawn request");
+    const [first, second] = fresh.permissionDecisions;
+    assert.deepEqual([first.id, first.receipt, second.reusedFromDecisionId], [reviewed.id, undefined, undefined], "the reviewed approval is neither delivered nor reused");
+    assert.deepEqual([second.promptId, second.promptHash, second.evidenceHash], [redrawn.id, redrawn.hash, permissionEvidenceHash(redrawn)], "the fresh review is bound to the redrawn request");
   } finally { await f.close(); }
 });
 

@@ -251,3 +251,53 @@ test("an indented footer at the option column is not a continuation", () => {
   assert.ok(p);
   assert.deepEqual(p.options.map((o) => o.label), ["Alpha", "Beta"]);
 });
+
+const codexDialog = (rows: string[]) => [
+  "Would you like to run the following command?", "",
+  ...rows.map((row) => `  ${row}`), "",
+  "› 1. Yes, proceed",
+  "  2. No, and tell Codex what to do differently",
+];
+
+const commandPrint = (...rows: string[]) => {
+  const p = detectPrompt(codexDialog(rows), "codex");
+  assert.ok(p);
+  assert.equal(p.commandPanel, undefined);
+  return p.fingerprint;
+};
+
+test("a screen-read command keeps the whitespace that can change it in the fingerprint", () => {
+  const nbsp = String.fromCharCode(0xa0);
+  const pairs: [string, string[], string[]][] = [
+    ["one space inside double quotes", ['cat "report 1"'], ['cat "report  1"']],
+    ["one space inside single quotes", ["cat 'report 1'"], ["cat 'report  1'"]],
+    ["one space after a backslash", ["cat report\\ 1"], ["cat report\\  1"]],
+    ["one space after a backtick escape", ["Get-Content report` 1"], ["Get-Content report`  1"]],
+    ["one space inside a substitution inside quotes", ['echo "$(cat "report 1")"'], ['echo "$(cat "report  1")"']],
+    ["one space on the next row of a quoted string", ['cat "first', 'report 1"'], ['cat "first', 'report  1"']],
+    ["one space in a heredoc body", ["cat <<EOF", "report 1", "EOF"], ["cat <<EOF", "report  1", "EOF"]],
+    ["one space in quotes after an apostrophe in prose", ["Read the user's file", "cat 'report 1'"], ["Read the user's file", "cat 'report  1'"]],
+    ["one space in a parameter default before any quote", ['f=${file:-report 1}; cat "$f"'], ['f=${file:-report  1}; cat "$f"']],
+    ["an unquoted non-breaking space", [`cat report${nbsp}1`], ["cat report 1"]],
+  ];
+  for (const [name, one, two] of pairs) assert.notEqual(commandPrint(...one), commandPrint(...two), name);
+  assert.equal(commandPrint('cat   "report 1"'), commandPrint('cat "report 1"'));
+  assert.equal(commandPrint("rm   -rf  build"), commandPrint("rm -rf build"));
+});
+
+test("a screen-read command keeps its fingerprint through a reflow until its rows break differently", () => {
+  const boxed = (width: number, indent: string, rows: string[]) => {
+    const row = (text: string) => `${indent}│ ${text.padEnd(width)} │`;
+    return [
+      `${indent}╭${"─".repeat(width + 2)}╮`, row("Would you like to run the following command?"), row(""),
+      ...rows.map(row), row(""), row("› 1. Yes, proceed"), row("  2. No, and tell Codex what to do differently"),
+      `${indent}╰${"─".repeat(width + 2)}╯`,
+    ];
+  };
+  const print = (lines: string[]) => detectPrompt(lines, "codex")!.fingerprint;
+  const rows = ["Read the user's file", 'cat "report  1"'];
+  const narrow = print(boxed(50, "", rows));
+  assert.equal(print(boxed(70, "    ", rows)), narrow);
+  assert.equal(print(["", "", ...boxed(50, "  ", rows)]), narrow);
+  assert.notEqual(print(boxed(50, "", ["Read the user's file", 'cat "report', ' 1"'])), narrow);
+});

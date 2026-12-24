@@ -38,6 +38,7 @@ import { CommandStopUnconfirmed, TeamError, assertMemberReadOnly, assertMemberSc
 import { hostProcesses, type ProcessIdentity, type ProcessWitness } from "./process-census.js";
 import { isReadOnlyPinnedScoutProvider, isSharedReadWorkspace, prepareSharedReadWorkspace, sharedReadStagingPath } from "./scout-workspace.js";
 import { LaunchHeldError } from "./host-load.js";
+import { plannerCredentialRefusal, spriteLaunchFailure } from "./team-plan-credentials.js";
 import { assignment, canReuseMemberPrompt, digest, permissionCoordinatorDecision, teamRunDirectory, timestamp, type TeamKernel } from "./team-kernel.js";
 import { applyLaunchHoldReason, commitProviderLimitSwitch, evaluateLaunchAdmission, evaluateLaunchAdmissionAsync, isDeferredWorkerMember, limitFallbackEligibility, resolveLaunchHoldReason, resolveProviderLimitLaunch, retargetForFallback, roleRoutingOptions } from "./team-diagnostics.js";
 import type { TeamReviewFeedback } from "./team-review-feedback.js";
@@ -142,11 +143,6 @@ function predecessor(run: TeamRun, member: TeamMember) {
     other.role === member.role && other.taskId === member.taskId && other.baseCommit === member.baseCommit);
 }
 
-function spriteLaunchFailure(error: unknown): never {
-  if (error instanceof TeamError || error instanceof LaunchHeldError) throw error;
-  const detail = error instanceof Error ? error.message.slice(0, 300) : "unknown error";
-  throw new TeamError(409, "sprite-launch-failed", `The member's Sprite could not launch: ${detail}`);
-}
 export class TeamLauncher {
   private readonly startingReaders = new Set<string>();
   private readonly startingWorkers = new Set<string>();
@@ -745,7 +741,9 @@ export class TeamLauncher {
     const projectContext = manager.projectContexts.snapshot(run.projectId);
     if (run.relayApplied && !separableProjectContext(projectContext, run.projectId, config.projects.find(p => p.id === run.projectId)!.path))
       throw new TeamError(409, "relay-isolation-required", "The isolated assignment cannot accept shared project context.");
-    const plan = spritePlan(config, run, member, assignment(member), projectContext, context, manager.headlessChannel);
+    let plan: SpritePlan | undefined;
+    try { plan = spritePlan(config, run, member, assignment(member), projectContext, context, manager.headlessChannel); }
+    catch (error) { throw plannerCredentialRefusal(error, run, member, projectContext, config); }
     assertRelayPlan(stored, member.role, config, plan);
     if (!plan) {
       if (required) throw new TeamError(409, "sprite-launch-failed", "The search member's Sprite cannot use a private host path.");

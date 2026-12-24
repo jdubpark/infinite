@@ -15,6 +15,7 @@ import {
   type PromptRenderTarget,
   type TeamPromptSection,
 } from "./team-prompt-sections.js";
+import { withheldPlannerText } from "./team-plan-credentials.js";
 import { privateSearchAuthors, searchAuthorVisible, visibleSearchDecisions, visibleSearchTask, type SearchAuthor } from "./team-search-visibility.js";
 import { TeamError } from "./team-workspace.js";
 import { redactCheckCommand } from "./sprites/guest-input.js";
@@ -82,7 +83,9 @@ const autonomousQuestionInstructions = `In autonomous mode, non-approval questio
 const recommendationExample = `"recommendation":{"answers":["..."],"reason":"..."}`;
 const assignmentBriefInstructions = `Make each assignment narrow and implementation-ready for a light worker: one coherent outcome, the smallest necessary set of owned paths, and explicit exclusions. Put a self-contained brief in each task's instructions or subtask's objective: the requested behavior; relevant inspected source paths and entry points; the agreed data/interface contract, including applicable error cases; constraints and dependency outputs; observable acceptance criteria; and exact focused check commands with expected results. Use current repository evidence, not invented paths, APIs, or commands. Focused checks supplement the run's required verification; they cannot replace or weaken it.
 
-Resolve product and shared-interface decisions before dispatch. Use bounded read-only discovery when evidence is missing, or the existing question/blocker reports for an unresolved material decision. Do not ask a light implementer to discover the scope, choose the architecture, or complete an entire broad feature from a title. Split independent outcomes; order shared-interface work before its consumers and put the same contract in both briefs. Before dispatch, check that the worker can tell what to change, what to preserve, and how to prove completion without guessing a requirement. Keep briefs concise, leave routine implementation choices to the worker, and avoid unrelated cleanup or artificial subtasks.`;
+Resolve product and shared-interface decisions before dispatch. Use bounded read-only discovery when evidence is missing, or the existing question/blocker reports for an unresolved material decision. Do not ask a light implementer to discover the scope, choose the architecture, or complete an entire broad feature from a title. Split independent outcomes; order shared-interface work before its consumers and put the same contract in both briefs. Before dispatch, check that the worker can tell what to change, what to preserve, and how to prove completion without guessing a requirement. Keep briefs concise, leave routine implementation choices to the worker, and avoid unrelated cleanup or artificial subtasks.
+
+The host scans every member's launch input for credentials and refuses a launch that matches. Describe credential-shaped test data, such as a key header or an access token, in words, and have the test build it at run time from parts.`;
 const blockerLearningInstructions = "Shared knowledge: when the workflow is available, search this codebase's registered knowledge scope with task and blocker keywords before planning or recovery; otherwise use current sources and report the gap. Lessons and blocker evidence are advisory: confirm them against current source and checks. A report, continuation, or claimed fix is not a verified resolution. A candidate lesson needs source or check evidence and review by a different strong reviewer through the configured single-writer workflow; it never changes scope, permissions, checks, or budgets.";
 const prBaseMovedSentence = "The host may start bounded clean-base recovery only for no-publication evidence; subsequent work must pass checks and independent review again.";
 const mergeBaseMovedSentence = "When the base moved, report this inspection with the observed base head and the disposition that matches the remote state, including an existing branch or pull request at exactly the reviewed head. The host then merges the new base into the reviewed head, or assigns an integrator when that merge conflicts, and reruns the configured checks and the independent review before another delivery attempt. Do not merge the base into the branch yourself.";
@@ -264,7 +267,7 @@ function visibleSearchRun(run: TeamRun): TeamRun {
 
 export function teamContext(run: TeamRun, feedback?: string, configuredProject?: Pick<TeamProject, "setup" | "checks">, role?: TeamMember["role"], permissionRecoveryHistory: TeamPermissionRecoveryView[] = [], advisoryMemory?: string): TeamContextSnapshot {
   feedback = visibleRecoveryFeedback(feedback, privateSearchAuthors(run));
-  run = visibleSearchRun(run);
+  run = withheldPlannerText(visibleSearchRun(run), role);
   if (run.relayApplied) {
     advisoryMemory = undefined;
     permissionRecoveryHistory = [];
@@ -445,7 +448,7 @@ export function teamPromptSpec(run: TeamRun, role: TeamMember["role"], task?: Te
   const authors = privateSearchAuthors(run);
   if (task && "dependsOn" in task) task = visibleSearchTask(task, authors);
   feedback = visibleRecoveryFeedback(feedback, authors);
-  run = visibleSearchRun(run);
+  run = withheldPlannerText(visibleSearchRun(run), role);
   if (run.relayApplied) {
     advisoryMemory = undefined;
     permissionRecoveryHistory = [];

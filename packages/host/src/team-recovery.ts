@@ -4,6 +4,7 @@ import { includeDeliveryReviewContributors, potentialRecoveryContributorFamilies
 import { randomUUID } from "node:crypto";
 import { dirname, join, relative } from "node:path";
 import { commandDigest } from "./objective-input.js";
+import { withheldPlannerValue } from "./team-plan-credentials.js";
 import { privateSearchAuthors, searchAuthorVisible } from "./team-search-visibility.js";
 import { pullRequestBranch, recoveryAuthorityGuidance, teamDeliveryBranch, UNREPORTED_ROLES } from "./team-prompts.js";
 import type { LinearService } from "./linear.js";
@@ -566,7 +567,7 @@ export class TeamRecovery {
       const privateAuthors = privateSearchAuthors(run);
       const sourceVisible = searchAuthorVisible(privateAuthors, source.memberId, source.revision);
       const retainedMemberWorkspaces = run.members.filter(member => member.revision === source.revision && !UNREPORTED_ROLES.has(member.role) && searchAuthorVisible(privateAuthors, member.memberId, member.revision)).slice(0, 60)
-        .map(member => `${member.memberId} (${member.role}${member.taskId ? `, task ${member.taskId}` : ""}; ${member.status}; base ${member.baseCommit}): ${member.cwd}`);
+        .map(member => `${member.memberId} (${member.role}${member.taskId ? `, task ${withheldPlannerValue(member.taskId)}` : ""}; ${member.status}; base ${member.baseCommit}): ${member.cwd}`);
       const memberCopies = retainedMemberWorkspaces.length
         ? `Retained member workspaces for affected revision ${source.revision} are listed below. Inspect them read-only at their recorded base commits; preserve the original copies and use a new assignment to carry only approved work forward.\n${retainedMemberWorkspaces.join("\n")}`
         : "No non-permission member workspace was recorded for the affected revision.";

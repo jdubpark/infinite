@@ -8,13 +8,14 @@ import { CommandStopUnconfirmed, TeamError, commandScope, type CommandScope } fr
 import type { CommandFence } from "./team-command-fence.js";
 import { automaticRecoveryLimit, commitId, deliveredAtRevision, livePermissionRecoveryStatuses, timestamp, type TeamKernel } from "./team-kernel.js";
 import { genericOperationFailureReason, recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
+import { PlanCredentialRefusal } from "./team-plan-credentials.js";
 import type { TeamReplay } from "./team-replay.js";
 import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import type { PendingOperation, Stored, TeamServiceOptions } from "./teams.js";
 
 const WITNESS_SAVE_MS = 200;
 export type OperationRecorder = { pendingId: string; inFlight: number; spawning: number; sampling?: true; save?: NodeJS.Timeout };
-export const automaticRecoveryCodes = new Set(["agent-blocked", "agent-question", "missing-agent-report", "invalid-no-change", "wrong-agent-report"]);
+export const automaticRecoveryCodes = new Set(["agent-blocked", "agent-question", "missing-agent-report", "invalid-no-change", "wrong-agent-report", "plan-credential-refused"]);
 export function completedChecks(stored: Stored, revision: number) {
   const checks = stored.run.checks.filter(check => check.revision === revision);
   return checks.length > 0 && checks.every(check => (check.status === "passed" || check.status === "failed") && Boolean(check.finishedAt));
@@ -202,6 +203,7 @@ export class TeamOperations {
   block(stored: Stored, error: unknown, sourceMember?: TeamMember) {
     if (stored.run.replay) return void this.host.replays.blocked(stored, error);
     const pending = stored.pending, run = stored.run;
+    if (!sourceMember && error instanceof PlanCredentialRefusal) sourceMember = run.members.find(member => member.memberId === error.memberId);
     const code = error instanceof TeamError ? error.code : undefined;
     if (!pending && sourceMember?.role === "delivery" && sourceMember.report?.kind === "blocked" &&
         this.host.queueAutomaticDeliveryRecovery(stored, sourceMember, sourceMember.report.summary)) return;
@@ -238,7 +240,8 @@ export class TeamOperations {
         this.host.commands.get(run.id)?.abort();
         void this.host.invalidatePermissionDecisions(stored, "The team is stopping members before an automatic PM recovery.").catch(error => console.warn("Team permission invalidation failed during automatic recovery.", error));
         run.status = "planning"; stored.halt = "block"; run.blockCode = code; run.reason = source.reason;
-        this.host.event(stored, `The project manager will diagnose ${sourceMember.title}'s ${code} report after all active members stop.`);
+        this.host.event(stored, code === "plan-credential-refused" ? "The project manager will rewrite the plan after all active members stop. The refused input was not sent to the Sprite."
+          : `The project manager will diagnose ${sourceMember.title}'s ${code} report after all active members stop.`);
         this.host.save(stored); return;
       }
       run.recovery = { attempts, status: "exhausted", source };

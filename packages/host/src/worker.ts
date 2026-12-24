@@ -1165,6 +1165,7 @@ function validTeamAnswer(request: TeamAnswerRequest) {
 }
 
 const server = createServer((socket) => {
+  socket.setEncoding("utf8");
   socket.setTimeout(5000, () => socket.destroy());
   let data = "";
   socket.on("error", () => {});

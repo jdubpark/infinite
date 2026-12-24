@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { EventOutbox } from "../packages/host/src/evidence/outbox.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
-import { teamReportSchema, type TeamReport } from "../packages/host/src/team-types.js";
+import { teamReportSchema, type LiveTeamReport } from "../packages/host/src/team-types.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 
 const HASH = "a".repeat(40), MERGE = "b".repeat(40), BASE = "c".repeat(40);
-const REPORT_SAMPLES: Record<TeamReport["kind"], TeamReport> = {
+const REPORT_SAMPLES: Record<LiveTeamReport["kind"], LiveTeamReport> = {
   "permission-decision": { kind: "permission-decision", decisionId: randomUUID(), verdict: "approve-once", summary: "The check needs the file." },
   plan: { kind: "plan", summary: "One task", tasks: [{ id: "a", title: "Write a", instructions: "Write a.txt", paths: ["a.txt"], dependsOn: [] }] },
   explore: { kind: "explore", summary: "One scout", tasks: [{ id: "scout", title: "Survey", instructions: "Read the module", agentProfileId: "scout-profile" }] },
@@ -44,7 +44,7 @@ test("every report kind reaches member.reported", async () => {
       f.writeTeam();
       const pm = f.run.members[0]!;
       f.report(pm.sessionId, { requestId: randomUUID(), runId: f.run.id, memberId: pm.memberId, revision: pm.revision,
-        report: REPORT_SAMPLES[kind as TeamReport["kind"]] });
+        report: REPORT_SAMPLES[kind as LiveTeamReport["kind"]] });
       const teams = f.openTeam({ events: new EventOutbox(store) });
       const scheduler = teams as unknown as { step(stored: unknown): Promise<void>; record(id: string): unknown };
       await scheduler.step(scheduler.record(f.run.id));

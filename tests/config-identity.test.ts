@@ -22,7 +22,7 @@ import { intentCheckerPrompt } from "../packages/host/src/intent-prompt.js";
 import { judgePromptSpec } from "../packages/host/src/judge-prompt.js";
 import { refreshBuiltPrompt, reportCommand } from "../packages/host/src/team-prompts.js";
 import type { TeamModelProfile } from "../packages/host/src/team-types.js";
-import { READ_POOL_INSTRUCTION_LEAD, beforeFamilySteering, withoutReadPoolInstructions } from "./fixtures/team-prompt-run.js";
+import { READ_POOL_INSTRUCTION_LEAD, beforeCredentialGuidance, beforeFamilySteering, withoutReadPoolInstructions } from "./fixtures/team-prompt-run.js";
 
 const HEX64 = /^[0-9a-f]{64}$/;
 
@@ -410,7 +410,10 @@ test("family steering changes only the expected legacy prompt versions", () => {
     assert.equal(current === withoutSteeringVersion, provider === "opencode" || role === "permission-coordinator", `${role} ${provider}`);
     assert.equal(withoutSteering[0]!.includes(READ_POOL_INSTRUCTION_LEAD), false, `${role} ${provider} planned fixture`);
     assert.equal(withoutSteering[1]!.includes(READ_POOL_INSTRUCTION_LEAD), role === "project-manager", `${role} ${provider} planning fixture`);
-    const legacy = withoutSteering.map((prompt, index) => index === 1 && role === "project-manager" ? withoutReadPoolInstructions(prompt) : prompt);
+    const legacy = withoutSteering.map((prompt, index) => {
+      const prior = beforeCredentialGuidance(prompt, role);
+      return index === 1 && role === "project-manager" ? withoutReadPoolInstructions(prior) : prior;
+    });
     return createHash("sha256").update(JSON.stringify(legacy)).digest("hex");
   };
   const versions = PIN_ROLES.flatMap(role => PIN_PROVIDERS.map(provider => previousVersion(role, provider)));

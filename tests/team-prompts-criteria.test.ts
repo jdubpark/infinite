@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { teamContext, teamPrompt } from "../packages/host/src/team-prompts.js";
 import type { TeamRun } from "../packages/host/src/team-types.js";
-import { ENTRY_PROFILE, READ_POOL_INSTRUCTION_LEAD, beforeFamilySteering, smallRun, withoutReadPoolInstructions } from "./fixtures/team-prompt-run.js";
+import { ENTRY_PROFILE, READ_POOL_INSTRUCTION_LEAD, beforeCredentialGuidance, beforeFamilySteering, smallRun, withoutReadPoolInstructions } from "./fixtures/team-prompt-run.js";
 
 const GOAL_ROLES = ["permission-coordinator", "project-manager", "scout", "implementer", "integrator", "reviewer", "delivery", "intent-checker", "evaluator"] as const;
 const GOAL_BASE = { id: "00000000-0000-4000-8000-000000000021", revision: 1, cycle: 2, successCriteria: "Fixture success criteria.", nonGoals: [], allowedPaths: ["."], evidence: [], previousWork: [],
@@ -80,7 +80,7 @@ test("without criteria rows the prompts are byte for byte", () => {
       let normalized = shouldAutonomousQuestion ? withoutAutonomousQuestionInstruction(rendered.prompt) : rendered.prompt;
       if (shouldRequestReaders) normalized = withoutReadPoolInstructions(normalized);
       const prompt = beforeFamilySteering(
-        normalized,
+        beforeCredentialGuidance(normalized, role),
         role,
         "claude",
         ENTRY_PROFILE,

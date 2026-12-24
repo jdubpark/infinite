@@ -2,6 +2,7 @@ import test, { mock } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { waitFor } from "./helpers.js";
+import { CREDENTIAL_GUIDANCE } from "./fixtures/team-prompt-run.js";
 import { TeamError } from "../packages/host/src/teams.js";
 import { missionBoard } from "../packages/host/src/missions.js";
 import { missionFollowUpPromptWithMessageCount, missionPromptWithMessageCount, subteamReport } from "../packages/host/src/team-prompts.js";
@@ -842,6 +843,20 @@ test("a mission without a mode still refuses a result before any subtask finishe
     const refusal = (await h.messages(2)).find((message: { type: string }) => message.type === "refused");
     assert.match(refusal.reason, /^No subtask has finished/);
     assert.equal(h.get(id).mode, undefined);
+  } finally { h.close(); }
+});
+
+test("work mission coordinators get credential guidance on initial and follow-up prompts", async () => {
+  const h = scripted();
+  try {
+    const work = await h.create();
+    const answer = await h.missions.create(answerRequest());
+    for (const build of [missionPromptWithMessageCount, missionFollowUpPromptWithMessageCount]) {
+      for (const mission of [work, answer]) {
+        const { prompt } = build(mission, [], [], 1, "claude", lineup.coordinator, { openChildDecisions: [], waiting: 0 });
+        assert.equal(prompt.split(CREDENTIAL_GUIDANCE).length - 1, mission === work ? 1 : 0);
+      }
+    }
   } finally { h.close(); }
 });
 

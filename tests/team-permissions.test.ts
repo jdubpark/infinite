@@ -511,11 +511,15 @@ test("a Codex command redrawn with different spacing is a new request that the r
     assert.notEqual(redrawn.hash, reviewed.promptHash);
     writeFileSync(join(f.receipts, `${reviewing.id}.judge-release`), "release", { mode: 0o600 });
     const fresh = await waitFor(() => f.get(reviewing.id), run =>
-      run.permissionDecisions?.[0]?.status === "escalated" && run.permissionDecisions.length > 1, 30000);
+      run.permissionDecisions?.[0]?.status === "escalated" && Boolean(run.permissionDecisions[1]?.coordinatorMemberId), 30000);
     assert.equal(fresh.permissionDecisions[0].id, reviewed.id);
     assert.equal(fresh.permissionDecisions[0].receipt, undefined);
-    assert.equal(fresh.permissionDecisions[1].promptId, redrawn.id, "the fresh review is bound to the redrawn request");
-    assert.equal(fresh.permissionDecisions[1].promptHash, redrawn.hash);
+    const second = fresh.permissionDecisions[1];
+    assert.equal(second.promptId, redrawn.id, "the fresh review is bound to the redrawn request");
+    assert.equal(second.promptHash, redrawn.hash);
+    assert.equal(second.evidenceHash, permissionEvidenceHash(redrawn));
+    assert.notEqual(second.evidenceHash, reviewed.evidenceHash);
+    assert.equal(second.reusedFromDecisionId, undefined, "the reviewed approval is not reused for the redrawn request");
   } finally { await f.close(); }
 });
 

@@ -170,9 +170,11 @@ pairing. To publish the folder to GitHub instead, run `infinite new DIRECTORY`.
 
 `infinite new` creates the folder, a first commit and a private GitHub
 repository, then adds the project. It uses the GitHub CLI, so run
-`gh auth login` once first. In a folder that already has files, it asks before
-it commits them, and `--yes` answers that question. It stops when a file name
-looks private, such as `.env` or `*.pem`, until `.gitignore` covers the file.
+`gh auth login` once first. In a folder that already has files or commits, it
+lists the files and asks before it commits or pushes them. `--yes` answers that
+question. It commits exactly the listed files. It stops when a file name looks
+private, such as `.env` or `*.pem`, in the folder or anywhere in the history it
+would push.
 Pass `--public` for a public repository.
 
 The host finds the setup command from the lockfile and the check command from
@@ -182,7 +184,9 @@ finds none, the first team run defines the checks. Change these later with
 [`infinite repo init`](#team-cli).
 
 Running either command again is safe. The host keeps one project for each GitHub
-repository and answers a repeat with the existing project.
+repository and answers a repeat with the existing project and its settings. If
+the host restarts while it adds a project, it removes the unfinished project at
+startup, and the same command starts it again.
 
 If the host cannot read the repository, the command prints the page where you
 give the host's GitHub App access to it. In a terminal the command waits and

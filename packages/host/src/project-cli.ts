@@ -1,14 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { HttpError, NoAnswerError, type ClientApi, type ClientConfig } from "./client-api.js";
 import { localProjectPath } from "./mirrored-projects.js";
 import type { AddedProject, AddProjectReply, AddProjectRequest } from "./project-setup.js";
 import { addedProjectLines } from "./repo-init-config.js";
-import { bindTeamProject, directoryLinear, git, gitHubRepositoryFromUrl, gitRootOrNonGit, handleTeamClientCommand, inferBaseBranch, inferGitHubRepository, inspectSourceHead } from "./team-cli.js";
+import { bindTeamProject, directoryLinear, git, gitHubRepositoryFromUrl, gitRootOrNonGit, handleTeamClientCommand, inferBaseBranch, inferGitHubRepository, inspectSourceHead, stopLaptopSync } from "./team-cli.js";
 import { gitBranchSchema, githubRepositorySchema } from "./team-types.js";
 
 type Options = Record<string, string | boolean>;
@@ -16,6 +16,8 @@ const ADD_USAGE = "Usage: infinite add [DIRECTORY | OWNER/REPO | GITHUB_URL] [--
 const NEW_USAGE = "Usage: infinite new NAME | OWNER/NAME | DIRECTORY [--public] [--yes] [--delivery review|pr|merge] [--json]";
 const ADD_WITHIN_MS = 15 * 60_000, ACCESS_RETRY_MS = 10_000, REQUEST_MS = 40_000;
 const PRIVATE_FILE = /(?:^|\/)(?:\.env(?!\.(?:example|sample|template)$)(?:\..+)?|\.netrc|credentials(?:\.(?:json|txt|csv|ya?ml))?|id_(?:rsa|dsa|ecdsa|ed25519)|.+\.(?:pem|key|p12|pfx|keystore))$/i;
+const SHOWN_FILES = 30;
+const printable = (value: string) => value.replace(/[\x00-\x1f\x7f-\x9f]/g, "?");
 const note = (text: string) => { process.stderr.write(`[Infinite] ${text}\n`); };
 const attempt = <T>(read: () => T): T | undefined => { try { return read(); } catch { return undefined; } };
 const isDirectory = (path: string) => attempt(() => statSync(path).isDirectory()) === true;
@@ -63,6 +65,9 @@ async function addRepository(host: Host, repository: string, root?: string, base
     ...(linear ? { linear: { teamId: linear.teamId, ...(linear.projectId ? { projectId: linear.projectId } : {}) } } : {}),
   }, process.stderr.isTTY === true && !options["--json"]);
   if (root) bindTeamProject(config, configPath, root, added.id);
+  if (!added.created && options["--delivery"] && options["--delivery"] !== (added.team?.delivery?.mode ?? "review"))
+    note("The project was already added, so its delivery setting did not change. Change it with infinite repo init --delivery.");
+  stopLaptopSync(config, configPath, added.id);
   if (options["--json"]) console.log(JSON.stringify(added, null, 2));
   else console.log(addedProjectLines({ ...added, origin: `${added.repository}, branch ${added.baseBranch}, on GitHub` }).join("\n"));
 }
@@ -81,13 +86,14 @@ async function addDirectory(host: Host, directory: string) {
     return addRepository(host, repository, root, branch);
   }
   if (host.config.relay) throw new Error(`${root} has no GitHub origin, and this device reaches the host through the relay, which carries no uploads. Run infinite new ${directory} to publish it to a private GitHub repository, or use a direct pairing.`);
-  if (attempt(() => git(root, ["status", "--porcelain"]))) note("Uncommitted changes stay on this laptop. The host gets the last commit.");
+  if (!inspectSourceHead(root).commit) throw new Error(`${root} has no commits yet. Commit first, or run infinite new ${directory} to publish it to GitHub.`);
+  if (attempt(() => git(root, ["status", "--porcelain"]))) note("Uncommitted changes stay on this laptop.");
   await handleTeamClientCommand("repo", ["init", root], options, host.config, host.api, host.configPath, host.rawArgs, true);
 }
 
-function ownGit(cwd: string, args: string[]): string {
+function ownGit(cwd: string, args: string[], input?: string): string {
   const { GIT_DIR: _dir, GIT_WORK_TREE: _tree, GIT_INDEX_FILE: _index, ...env } = process.env;
-  return execFileSync("git", args, { cwd, env, encoding: "utf8", timeout: 60_000, maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+  return execFileSync("git", args, { cwd, env, input: input ?? "", encoding: "utf8", timeout: 60_000, maxBuffer: 256 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] });
 }
 
 function gh(args: string[], cwd?: string): string {
@@ -99,27 +105,50 @@ function gh(args: string[], cwd?: string): string {
   }
 }
 
-async function confirmFiles(directory: string, files: string[], yes: boolean) {
-  const secrets = files.filter(file => PRIVATE_FILE.test(file));
-  if (secrets.length) throw new Error(`These files look private: ${secrets.slice(0, 5).join(", ")}. Add them to .gitignore, then try again. Nothing was committed.`);
+function refusePrivate(files: string[], advice: string) {
+  const secrets = [...new Set(files.filter(file => PRIVATE_FILE.test(file)))];
+  if (secrets.length) throw new Error(`These files look private: ${secrets.slice(0, 5).join(", ")}. ${advice}`);
+}
+
+async function confirm(question: string, files: string[], yes: boolean) {
+  for (const file of files.slice(0, SHOWN_FILES)) process.stderr.write(`  ${printable(file)}\n`);
+  if (files.length > SHOWN_FILES) process.stderr.write(`  and ${files.length - SHOWN_FILES} more\n`);
   if (yes) return;
-  const question = `Commit ${files.length} ${files.length === 1 ? "file" : "files"} from ${directory} and push them to GitHub?`;
   if (!process.stdin.isTTY) throw new Error(`${question} Pass --yes to confirm.`);
   const input = createInterface({ input: process.stdin, output: process.stderr });
   try { if (!/^(y|yes)$/i.test((await input.question(`${question} [y/N] `)).trim())) throw new Error("Cancelled. Nothing was committed or published."); }
   finally { input.close(); }
 }
 
-async function firstCommit(directory: string, name: string, yes: boolean): Promise<string> {
-  const found = isDirectory(directory) ? gitRootOrNonGit(realpathSync(directory)) : { nonGit: true as const };
-  if ("root" in found && found.root !== realpathSync(directory)) throw new Error(`${directory} is inside the Git repository ${found.root}. Choose a folder outside it.`);
+function enclosingRepository(directory: string): string | undefined {
+  let existing = directory;
+  while (!existsSync(existing)) existing = dirname(existing);
+  const found = attempt(() => gitRootOrNonGit(realpathSync(existing)));
+  return found && "root" in found ? found.root : undefined;
+}
+
+async function prepareCommit(directory: string, name: string, enclosing: string | undefined, visibility: string, yes: boolean): Promise<string> {
   mkdirSync(directory, { recursive: true });
   const root = realpathSync(directory);
-  if ("root" in found && inspectSourceHead(root).commit) return root;
-  if (!readdirSync(root).some(entry => entry !== ".git")) writeFileSync(join(root, "README.md"), `# ${name}\n`);
-  else await confirmFiles(directory, listedFiles(root, "root" in found), yes);
-  if (!("root" in found)) ownGit(root, ["init", "--quiet", "--initial-branch=main"]);
-  ownGit(root, ["add", "--all"]);
+  if (enclosing && inspectSourceHead(root).commit) {
+    const history = [...new Set(ownGit(root, ["-c", "core.quotePath=false", "rev-list", "--objects", "HEAD"]).split("\n").map(line => line.slice(line.indexOf(" ") + 1 || line.length)).filter(Boolean))];
+    refusePrivate(history, "They are in the commit history, which would be published. Nothing was published.");
+    const commits = Number(ownGit(root, ["rev-list", "--count", "HEAD"]));
+    await confirm(`Push ${commits} existing ${commits === 1 ? "commit" : "commits"} from ${directory} to a new ${visibility} GitHub repository?`, ownGit(root, ["ls-tree", "-r", "-z", "--name-only", "HEAD"]).split("\0").filter(Boolean), yes);
+    return root;
+  }
+  const created = !readdirSync(root).some(entry => entry !== ".git");
+  if (created) writeFileSync(join(root, "README.md"), `# ${name}\n`);
+  const files = listedFiles(root, Boolean(enclosing));
+  if (!files.length) throw new Error(`${directory} has no files to commit. Check .gitignore, then try again.`);
+  refusePrivate(files, "Add them to .gitignore, then try again. Nothing was committed.");
+  const nested = files.find(file => file.endsWith("/"));
+  if (nested) throw new Error(`${nested} is another Git repository inside ${directory}. Move it or add it to .gitignore, then try again.`);
+  if (!created) await confirm(`Commit ${files.length === 1 ? "this file" : `these ${files.length} files`} from ${directory} and push to a new ${visibility} GitHub repository?`, files, yes);
+  if (!enclosing) ownGit(root, ["init", "--quiet", "--initial-branch=main"]);
+  ownGit(root, ["--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"], files.join("\0"));
+  if (ownGit(root, ["ls-files", "-z", "--cached"]).split("\0").filter(Boolean).sort().join("\0") !== [...files].sort().join("\0"))
+    throw new Error(`The files in ${directory} changed during setup. Nothing was committed. Run the command again.`);
   try { ownGit(root, ["commit", "--quiet", "-m", "Initial commit"]); }
   catch { throw new Error(`Git could not create the first commit in ${directory}. Check git config user.name, user.email and any commit hook, then try again.`); }
   return root;
@@ -135,17 +164,22 @@ function listedFiles(root: string, repository: boolean): string[] {
 
 async function createProject(host: Host, target: string) {
   const { options } = host;
-  const slug = !existsSync(resolve(target)) && githubRepositorySchema.safeParse(target).data;
-  const directory = resolve(slug ? slug.split("/")[1] : target);
-  const name = basename(directory);
-  const existing = isDirectory(directory) ? attempt(() => inferGitHubRepository(directory)) : undefined;
-  if (existing) return addDirectory(host, directory);
-  const repository = githubRepositorySchema.safeParse(slug || `${gh(["api", "user", "--jq", ".login"])}/${name}`);
+  const named = isDirectory(resolve(target)) ? undefined : githubRepositorySchema.safeParse(target).data;
+  const directory = resolve(named ? named.split("/")[1]! : target);
+  const name = basename(directory), enclosing = enclosingRepository(directory);
+  if (enclosing && !(existsSync(directory) && realpathSync(directory) === enclosing))
+    throw new Error(`${directory} is inside the Git repository ${enclosing}. Choose a folder outside it.`);
+  if (enclosing && attempt(() => git(enclosing, ["config", "--get", "remote.origin.url"]))) {
+    const existing = attempt(() => inferGitHubRepository(enclosing));
+    if (!existing) throw new Error(`${directory} already has an origin that is not on GitHub. Run infinite add ${directory} instead.`);
+    if (named && named.toLowerCase() !== existing.toLowerCase()) throw new Error(`${directory} is a checkout of ${existing}, so it cannot become ${named}. Choose another name.`);
+    return addDirectory(host, directory);
+  }
+  const repository = githubRepositorySchema.safeParse(named ?? `${gh(["api", "user", "--jq", ".login"])}/${name}`);
   if (!repository.success) throw new Error(`${name} is not a valid GitHub repository name.`);
-  if (slug) gh(["auth", "status", "--hostname", "github.com"]);
-  const root = await firstCommit(directory, name, Boolean(options["--yes"]));
-  if (attempt(() => git(root, ["config", "--get", "remote.origin.url"]))) throw new Error(`${directory} already has an origin that is not on GitHub. Run infinite add ${directory} instead.`);
+  if (named) gh(["auth", "status", "--hostname", "github.com"]);
   const visibility = options["--public"] ? "public" : "private";
+  const root = await prepareCommit(directory, name, enclosing, visibility, Boolean(options["--yes"]));
   gh(["repo", "create", repository.data, `--${visibility}`, "--source", root, "--remote", "origin", "--push"], root);
   note(`Created the ${visibility} repository https://github.com/${repository.data}.`);
   try { await addRepository(host, repository.data, root, git(root, ["symbolic-ref", "--short", "HEAD"])); }

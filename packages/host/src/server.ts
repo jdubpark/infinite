@@ -25,10 +25,10 @@ import { formatSyncFailureLog, parseSyncGeneration, parseSyncPublisherId, Projec
 import { ProjectSourceError, ProjectSourceService } from "./project-source.js";
 import { pinReaderOf } from "./pin-reader.js";
 import { MirroredProjects } from "./mirrored-projects.js";
-import { ProjectSetup, addProjectRoute } from "./project-setup.js";
+import { ProjectSetup, SetupJournal, addProjectRoute } from "./project-setup.js";
 import { RepoEnrollmentService, autonomyChangeSchema, repoEnrollmentRequestSchema, type RepoEnrollmentRequest } from "./repo-enrollment.js";
 import { evaluatorOverlaps } from "./evaluator-profiles.js";
-import { DELEGATION_UNAVAILABLE, onboardingPermissions } from "./permission-onboarding.js";
+import { onboardingPermissions } from "./permission-onboarding.js";
 import { HandoffService } from "./handoffs.js";
 import { handoffPathsOverlap } from "./handoff-types.js";
 import { WORKSPACE_LIMITS } from "./workspace-checkpoint.js";
@@ -223,6 +223,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   validateSpritesTokenPath(config);
   const sprites = config.sprites ? new SpritesService(config.sprites, config.stateDir, key) : undefined;
   let intakeAudience: ReturnType<typeof createIntakeAudienceGuard> | undefined;
+  const setupJournal = mirroredProjects && new SetupJournal(config, key, mirroredProjects);
+  setupJournal?.recover();
   const manager = new Manager(config, key, undefined, { sprites, projectContexts: new ProjectContexts(config, key, () => intakeAudience?.workspaceBindings()) });
   const projectSync = new ProjectSync(config, key, { inspectHybridSessions: () => inspectHybridSessions(config.stateDir, listSessions) });
   const desktopFiles = new DesktopFiles(config);
@@ -1314,14 +1316,16 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     res.json(enrollment.get(projectSchema.parse(req.params.id)));
   });
   app.put("/api/projects/:id/team", requireRole(["owner"]), async (req, res) => {
-    res.json(await enrollRepository(projectSchema.parse(req.params.id), repoEnrollmentRequestSchema.parse(req.body), String(res.locals.deviceId)));
+    const body = repoEnrollmentRequestSchema.parse(req.body);
+    const view = await enrollRepository(projectSchema.parse(req.params.id), body, String(res.locals.deviceId));
+    return view ? res.json(view) : permissionsUnavailable(res);
   });
   const enrollRepository = async (projectId: string, body: RepoEnrollmentRequest, deviceId: string) => {
     if (runtimeSecurity(config.deployment).tenancy !== "single-tenant")
       throw new TeamError(403, "single-tenant-required", "Repository enrollment requires a single-tenant host.");
     if (projectConfigChanges.has(projectId) || projectFileChanges.has(projectId))
       throw new TeamError(409, "project-busy", "Repository setup or files are being updated. Retry after the operation finishes.");
-    if (body.permissionOptOut && !permissionDelegation) throw new TeamError(503, "permissions-unavailable", DELEGATION_UNAVAILABLE);
+    if (body.permissionOptOut && !permissionDelegation) return undefined;
     const onboarding = onboardingPermissions(permissionDelegation, projectId, body, { deviceId });
     projectConfigChanges.add(projectId);
     try {
@@ -1330,8 +1334,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       return { ...view, permissionAgent: coverage };
     } finally { projectConfigChanges.delete(projectId); }
   };
-  app.post("/api/projects", requireRole(["owner"]), addProjectRoute(mirroredProjects
-    ? new ProjectSetup({ config, projects: mirroredProjects, source: projectSource, enrollment, enroll: enrollRepository }) : undefined));
+  app.post("/api/projects", requireRole(["owner"]), addProjectRoute(mirroredProjects && setupJournal
+    ? new ProjectSetup({ config, journal: setupJournal, projects: mirroredProjects, source: projectSource, enrollment, enroll: enrollRepository }) : undefined));
   app.put("/api/projects/:id/autonomy", requireRole(["owner"]), async (req, res) => {
     const projectId = projectSchema.parse(req.params.id);
     const body = autonomyChangeSchema.parse(req.body);

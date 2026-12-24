@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { addProjectSchema } from "../packages/host/src/project-setup.js";
 import { detectedProjectConfig } from "../packages/host/src/repo-init-config.js";
 import { git, setupFixture } from "./project-setup-fixture.js";
 
@@ -75,6 +76,12 @@ test("a folder that holds other work is refused and left as it was", async () =>
     assert.equal(git(folder, "rev-parse", "HEAD"), mine);
     assert.equal(readFileSync(join(folder, "notes.txt"), "utf8"), "mine\n");
     assert.equal(existsSync(join(folder, "README.md")), false);
+    git(folder, "update-ref", "refs/remotes/origin/main", mine);
+    await assert.rejects(host.setup().add({ repository: REPOSITORY }, "owner"), refused("project-path-in-use"));
+    assert.equal(git(folder, "rev-parse", "refs/remotes/origin/main"), mine);
+    git(folder, "checkout", "--quiet", "--orphan", "unborn");
+    await assert.rejects(host.setup().add({ repository: REPOSITORY }, "owner"), refused("project-path-in-use"));
+    assert.equal(git(folder, "symbolic-ref", "HEAD"), "refs/heads/unborn");
     assert.deepEqual(host.config.projects, []);
   } finally { f.close(); }
 });
@@ -95,6 +102,40 @@ test("a slow clone answers that it is still adding, and requests made meanwhile 
     assert.ok(reply.state === "ready");
     assert.deepEqual([enrolled, host.config.projects.length], [1, 1]);
   } finally { f.close(); }
+});
+
+test("a request with different options waits for the running one and is judged on its own", async () => {
+  const f = setupFixture();
+  try {
+    f.publish(REPOSITORY, { "README.md": "hello\n" });
+    f.remoteOverrides.product = f.originOf(REPOSITORY);
+    const setup = f.boot().setup();
+    const [first, second] = await Promise.allSettled([setup.add({ repository: REPOSITORY }, "owner"), setup.add({ repository: REPOSITORY, baseBranch: "dev" }, "owner")]);
+    assert.equal(first.status, "fulfilled");
+    assert.equal(second.status === "rejected" && (second.reason as { code?: string }).code, "project-follows-other-branch");
+  } finally { f.close(); }
+});
+
+test("a forgotten project is cloned again when its folder is gone, and keeps its settings", async () => {
+  const f = setupFixture();
+  try {
+    const head = f.publish(REPOSITORY, { "README.md": "hello\n" });
+    f.remoteOverrides.product = f.originOf(REPOSITORY);
+    const host = f.boot();
+    await host.setup().add({ repository: REPOSITORY, delivery: "pr" }, "owner");
+    host.projects.forget("product");
+    rmSync(join(f.home, REPOSITORY), { recursive: true });
+    const again = await host.setup().add({ repository: REPOSITORY }, "owner");
+    assert.ok(again.state === "ready");
+    assert.deepEqual([again.source.appliedHead, again.team?.delivery?.mode], [head, "pr"]);
+    assert.equal(git(join(f.home, REPOSITORY), "rev-parse", "HEAD"), head);
+  } finally { f.close(); }
+});
+
+test("a requested folder stays below the home directory and outside Git metadata", () => {
+  for (const path of ["../other", "/srv/product", "work/product/.git/hooks", "work/.GIT"])
+    assert.equal(addProjectSchema.safeParse({ repository: REPOSITORY, path }).success, false, path);
+  assert.equal(addProjectSchema.safeParse({ repository: REPOSITORY, path: "work/product" }).success, true);
 });
 
 test("command detection prefers a declared check and never guesses from an unusable manifest", () => {

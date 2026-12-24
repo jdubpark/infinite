@@ -291,6 +291,16 @@ export function bindTeamProject(config: ClientConfig, configPath: string, root: 
   mappings[`${config.origin}\n${root}`] = { projectId, source: "project" };
   privateJson(file, mappings);
 }
+export function stopLaptopSync(config: ClientConfig, configPath: string, projectId: string): void {
+  const file = join(dirname(configPath), "sync", `${projectId}.json`);
+  try {
+    const state = readSyncState(file);
+    if (state && state.origin === config.origin && syncServiceRunning(state) && stopSyncService(file))
+      process.stderr.write(`[Infinite] Stopped the laptop sync service for ${projectId}; this project now follows GitHub.\n`);
+  } catch (error) {
+    process.stderr.write(`[Infinite] Warning: local sync state could not be read: ${error instanceof Error ? clean(error.message) : "unknown error"}\n`);
+  }
+}
 export const directoryLinear = (config: ClientConfig, configPath: string, root: string) =>
   nearestDirectoryDefault(join(clientStateDir(config, configPath), "directory-defaults.json"), root);
 export function boundTeamProject(config: ClientConfig, configPath: string, directory = process.cwd()): string | undefined {
@@ -716,15 +726,7 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
     const agentLine = onboardingPermissionLine(saved?.permissionAgent);
     if (agentLine) process.stderr.write(`[Infinite] ${agentLine}\n`);
     if (sourceSupported && updateSource && projectSource.mode === "github") {
-      const syncStateFile = join(dirname(configPath), "sync", `${selected}.json`);
-      try {
-        const syncState = readSyncState(syncStateFile);
-        if (syncState && syncState.origin === config.origin && syncServiceRunning(syncState) && stopSyncService(syncStateFile))
-          process.stderr.write(`[Infinite] Stopped the laptop sync service for ${selected}; this project now follows GitHub.\n`);
-      } catch (error) {
-        const message = error instanceof Error ? clean(error.message) : "unknown error";
-        process.stderr.write(`[Infinite] Warning: local sync state could not be read: ${message}\n`);
-      }
+      stopLaptopSync(config, configPath, selected);
       try {
         const refreshed = await api.json<ProjectSourceStatus>(`/projects/${selected}/source/refresh`, {}, undefined, undefined, "POST");
         process.stderr.write(`[Infinite] ${describeSource(refreshed)}\n`);
@@ -740,7 +742,7 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
     }
     if (explicitProject || uploadSource) { config.projectId = selected; privateJson(configPath, config); }
     const sourceSnapshot = uploadSource && !head.commit ? "empty cloud baseline" : uploadSource ? `local commit ${head.commit}` : detail.sync?.appliedManifest ? "existing cloud checkout retained" : "configured project checkout";
-    if (adding && !options["--json"]) console.log(addedProjectLines({ id: selected, name: clean(output.name), origin: "a snapshot of the last commit on this laptop", team: output.team }).join("\n"));
+    if (adding && !options["--json"]) console.log(addedProjectLines({ id: selected, name: clean(output.name), origin: preserve ? "uploaded from this laptop; infinite sync sends later changes" : "a snapshot of the last commit on this laptop", created: !preserve, team: output.team }).join("\n"));
     else console.log(JSON.stringify({ kind: "repository", id: selected, name: clean(output.name), path: clean(output.path), team: enrollmentTeamSummary(output.team), linear: output.linear, teamwork: output.teamwork, revision: output.revision, execution: output.execution, autonomy: output.autonomy, autonomySource: output.autonomySource, autonomyReady: output.autonomyReady, autonomyReason: output.autonomyReason, evaluatorOverlaps: output.evaluatorOverlaps, projectSource: enrolledSource, ...(linearDefaultsFrom ? { linearDefaultsFrom } : {}), source: sourceSnapshot }, null, 2));
     if (output.evaluatorOverlaps?.length) console.error(`Warning: an evaluator profile whose model an implementer or an escalation also uses never assesses a cycle with that model's work: ${clean(output.evaluatorOverlaps.join(", "))}.`);
     if (routingChoice?.mode === "auto") console.error(ROUTING_AUTO_NOTE);

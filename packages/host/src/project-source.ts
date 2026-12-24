@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { Config } from "./types.js";
 import { gitBranchSchema, type TeamCommand } from "./team-types.js";
 import { syncFailure, type SyncFailureCategory } from "./project-sync.js";
-import { TeamError, teamCommand, teamGitArgs } from "./team-workspace.js";
+import { TeamError, chmodDirectoryNoFollow, teamCommand, teamGitArgs } from "./team-workspace.js";
 import { hostGithubGrantEnvironment } from "./github-grants.js";
 
 const FETCH_TIMEOUT_MS = 120_000;
@@ -285,15 +285,32 @@ export class ProjectSourceService {
       const head = await this.git(mirror, ["rev-parse", `refs/heads/${baseBranch}`]);
 
       const inUse = () => new TeamError(409, "project-path-in-use", `The host folder ${path} already holds other work, so ${repository} was not added there.`);
-      if (!readdirSync(path).length) await this.git(path, ["init", "--quiet"]);
-      else if (await this.checkoutRootFailure(path)) throw inUse();
-      await this.git(path, ["fetch", "--no-tags", mirror, `+refs/heads/${baseBranch}:refs/remotes/origin/${baseBranch}`], undefined, FETCH_TIMEOUT_MS);
+      if (!readdirSync(path).length) {
+        await this.cloneIntoEmpty(path, mirror, baseBranch, head).catch((error: NodeJS.ErrnoException) => {
+          throw error.code === "ENOTEMPTY" || error.code === "EEXIST" ? inUse() : error;
+        });
+        return { repository, baseBranch };
+      }
+      if (await this.checkoutRootFailure(path)) throw inUse();
       const current = await this.command(path, ["rev-parse", "HEAD"]);
       if (current.interrupted || current.truncated) throw new TeamError(409, "workspace-operation-failed", "The host could not inspect the project folder. Try again.");
-      if (current.exitCode !== 0) await this.git(path, ["checkout", "--detach", head], undefined, FETCH_TIMEOUT_MS);
-      else if (!commandSucceeded(await this.command(path, ["merge-base", "--is-ancestor", current.stdout.trim(), head]))) throw inUse();
+      if (current.exitCode !== 0 || !commandSucceeded(await this.command(mirror, ["merge-base", "--is-ancestor", current.stdout.trim(), head]))) throw inUse();
       return { repository, baseBranch };
     });
+  }
+  private async cloneIntoEmpty(path: string, mirror: string, baseBranch: string, head: string): Promise<void> {
+    const parent = dirname(path), prefix = `.${basename(path)}.infinite-setup-`;
+    const discard = (name: string) => { try { rmSync(join(parent, name), { recursive: true, force: true }); } catch { return; } };
+    for (const name of readdirSync(parent)) if (name.startsWith(prefix)) discard(name);
+    const name = `${prefix}${randomUUID().slice(0, 8)}`, staging = join(parent, name), mode = this.config.sync?.sharedGroup ? 0o2770 : 0o700;
+    mkdirSync(staging, { mode });
+    try {
+      chmodDirectoryNoFollow(staging, mode);
+      await this.git(staging, ["init", "--quiet"]);
+      await this.git(staging, ["fetch", "--no-tags", mirror, `+refs/heads/${baseBranch}:refs/remotes/origin/${baseBranch}`], undefined, FETCH_TIMEOUT_MS);
+      await this.git(staging, ["checkout", "--detach", head], undefined, FETCH_TIMEOUT_MS);
+      renameSync(staging, path);
+    } catch (error) { discard(name); throw error; }
   }
   private noteMirrorHead(projectId: string, status: ProjectSourceStatus, source: { repository: string; baseBranch: string }, head: string, fetched: boolean): ProjectSourceStatus {
     const now = new Date().toISOString();

@@ -114,11 +114,28 @@ test("infinite new publishes nothing from a folder with private files or without
     writeFileSync(join(folder, ".env.example"), "TOKEN=\n");
     await assert.rejects(f.run("new", folder, "--yes"), /look private: \.env\. /);
     writeFileSync(join(folder, ".gitignore"), ".env\n");
-    await assert.rejects(f.run("new", folder), /Commit 2 files .* Pass --yes/);
+    await assert.rejects(f.run("new", folder), /Commit these 2 files .* Pass --yes/);
     assert.equal(existsSync(join(folder, ".git")), false);
     assert.equal(f.calls().some(call => call.startsWith("repo create")), false);
     f.remoteOverrides.folder = f.originOf("example/folder");
     await f.run("new", folder, "--yes");
     assert.deepEqual(git(folder, "ls-files").split("\n"), [".env.example", ".gitignore"]);
+
+    const history = join(f.laptop, "history");
+    mkdirSync(history);
+    git(history, "init", "--quiet", "--initial-branch=main");
+    writeFileSync(join(history, "server.pem"), "placeholder\n");
+    git(history, "add", "--all");
+    git(history, "commit", "--quiet", "-m", "First");
+    git(history, "rm", "--quiet", "server.pem");
+    git(history, "commit", "--quiet", "--allow-empty", "-m", "Second");
+    await assert.rejects(f.run("new", history, "--yes"), /look private: server\.pem\. .*commit history/);
+    const plain = join(f.laptop, "plain");
+    mkdirSync(join(plain, "nested"), { recursive: true });
+    git(plain, "init", "--quiet", "--initial-branch=main");
+    git(plain, "commit", "--quiet", "--allow-empty", "-m", "First");
+    await assert.rejects(f.run("new", plain), /Push 1 existing commit .* Pass --yes/);
+    for (const inside of ["nested", "missing/child"]) await assert.rejects(f.run("new", join(plain, inside)), /is inside the Git repository/);
+    assert.deepEqual(f.calls().filter(call => call.startsWith("repo create")).length, 1);
   } finally { await f.close(); }
 });

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { MirroredProjects } from "../packages/host/src/mirrored-projects.js";
-import { ProjectSetup } from "../packages/host/src/project-setup.js";
+import { ProjectSetup, SetupJournal } from "../packages/host/src/project-setup.js";
 import { ProjectSourceService } from "../packages/host/src/project-source.js";
 import { RepoEnrollmentService, type RepoEnrollmentRequest } from "../packages/host/src/repo-enrollment.js";
 import type { Config } from "../packages/host/src/types.js";
@@ -25,13 +25,15 @@ export function setupFixture() {
     teams: { workspaceDir: join(root, "team-workspaces") },
     sync: { homeDir: home }, source: { mirrorDir: join(root, "mirrors"), remoteOverrides },
   });
-  const boot = () => {
+  const boot = (recover = true) => {
     const config = freshConfig();
     const projects = new MirroredProjects(config, key);
     const enrollment = new RepoEnrollmentService(config, key);
+    const journal = new SetupJournal(config, key, projects);
+    if (recover) journal.recover();
     const source = new ProjectSourceService(config, { running: async () => false });
     const enroll = (projectId: string, body: RepoEnrollmentRequest) => enrollment.put(projectId, body);
-    const host = { config, projects, enrollment, source, enroll };
+    const host = { config, journal, projects, enrollment, source, enroll };
     return { ...host, setup: (changes: Partial<typeof host> = {}) => new ProjectSetup({ ...host, ...changes }) };
   };
   return {

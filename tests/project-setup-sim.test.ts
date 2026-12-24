@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ProjectSetup } from "../packages/host/src/project-setup.js";
 import { git, setupFixture } from "./project-setup-fixture.js";
@@ -13,7 +14,7 @@ const REPOSITORIES = ["example/alpha", "example/beta"];
 const PATHS = ["work/one", "work/two", "work/three"];
 
 type Invariant = "one-project-per-repository" | "a-failed-add-leaves-no-project" | "a-ready-project-is-at-the-base-head";
-type Mutation = "ignores-known-projects" | "keeps-failed-registrations" | "skips-the-adoption-check";
+type Mutation = "forgets-no-interrupted-add" | "ignores-known-projects" | "keeps-failed-registrations" | "skips-the-adoption-check";
 class Broken extends Error { constructor(readonly invariant: Invariant, detail: string) { super(`${invariant}: ${detail}`); } }
 
 function random(seed: number) {
@@ -30,7 +31,8 @@ async function simulate(seed: number, mutation?: Mutation) {
   const next = random(seed), f = setupFixture(), trace: string[] = [];
   try {
     const heads = new Map(REPOSITORIES.map(repository => [repository, f.publish(repository, { "README.md": `${repository}\n` })]));
-    let host = f.boot();
+    const boot = () => f.boot(mutation !== "forgets-no-interrupted-add");
+    let host = boot();
     const ready = new Set<string>();
     const setup = (enroll = host.enroll): ProjectSetup => {
       const projects = mutation === "keeps-failed-registrations" ? Object.assign(Object.create(host.projects) as typeof host.projects, { forget: () => ({ id: "", name: "", path: "" }) }) : host.projects;
@@ -50,6 +52,8 @@ async function simulate(seed: number, mutation?: Mutation) {
     const verify = () => {
       for (const repository of REPOSITORIES) {
         const mine = host.config.projects.filter(project => project.source?.mode === "github" && project.source.repository === repository);
+        const unfinished = host.config.projects.find(project => !project.team);
+        if (unfinished) throw new Broken("a-failed-add-leaves-no-project", unfinished.id);
         if (mine.length > 1) throw new Broken("one-project-per-repository", `${repository} has ${mine.length}`);
         if (ready.has(repository) && mine.length !== 1) throw new Broken("one-project-per-repository", `${repository} was lost`);
       }
@@ -59,15 +63,25 @@ async function simulate(seed: number, mutation?: Mutation) {
       for (const id of ["one", "two", "three", "work-one", "work-two", "work-three"]) f.remoteOverrides[id] = f.originOf(repository);
       const action = ["add", "add", "add", "refuse", "crash", "advance", "restart"][next(7)]!;
       trace.push(`${action} ${repository} ${path}`);
-      if (action === "restart") { host = f.boot(); verify(); continue; }
+      if (action === "restart") { host = boot(); verify(); continue; }
       if (action === "advance") { heads.set(repository, f.advance(repository)); continue; }
       const count = host.config.projects.length;
       if (action === "crash") {
         let reached!: () => void;
-        const atEnroll = new Promise<void>(resolve => { reached = resolve; });
-        const work = setup(() => { reached(); return new Promise(() => {}); }).add({ repository, path }, "owner", 60_000).catch(() => {});
-        await Promise.race([atEnroll, work]);
-        host = f.boot(); verify(); continue;
+        const stopped = new Promise<void>(resolve => { reached = resolve; });
+        const stop = () => { reached(); return new Promise<never>(() => {}); };
+        let left = next(9);
+        trace.push(`  stopped at step ${left}`);
+        const source = host.source as unknown as { command: (cwd: string, args: string[], ...rest: unknown[]) => Promise<unknown> };
+        const command = source.command.bind(host.source);
+        source.command = (cwd, args, ...rest) => {
+          if (left-- > 0) return command(cwd, args, ...rest);
+          if (args[0] === "checkout") writeFileSync(join(cwd, "README.md"), "half");
+          return stop();
+        };
+        const work = setup(stop).add({ repository, path }, "owner", 60_000).catch(() => {});
+        await Promise.race([stopped, work]);
+        host = boot(); verify(); continue;
       }
       const reply = await setup(action === "refuse" ? async () => { throw new Error("refused"); } : undefined).add({ repository, path }, "owner", 60_000).catch((error: Error & { code?: string }) => error);
       if (reply instanceof Error) {
@@ -94,6 +108,7 @@ for (const seed of SEEDS) test(`project setup keeps one project per repository t
 });
 
 const MUTATIONS: [Mutation, Invariant][] = [
+  ["forgets-no-interrupted-add", "a-failed-add-leaves-no-project"],
   ["ignores-known-projects", "one-project-per-repository"],
   ["keeps-failed-registrations", "a-failed-add-leaves-no-project"],
   ["skips-the-adoption-check", "a-ready-project-is-at-the-base-head"],

@@ -305,3 +305,20 @@ test("a screen-read command keeps its fingerprint through a reflow until its row
   assert.equal(print(["", "", ...boxed(50, "  ", rows)]), narrow);
   assert.notEqual(print(boxed(50, "", ["Read the user's file", 'cat "repo', 'rt  1"'])), narrow);
 });
+
+test("a row that moves between the detail and the options changes the fingerprint", () => {
+  const read = (rows: string[], options: string[]) => {
+    const p = detectPrompt(["Would you like to run the following command?", "", ...rows.map((row) => `  ${row}`), "", ...options], "codex");
+    assert.ok(p);
+    return p;
+  };
+  for (const label of ["No, cancel", "No,  cancel"]) {
+    const option = read(["cat file"], [`› 1. ${label}`, "  2. Yes, proceed", "  3. Other"]);
+    const detail = read(["cat file", label], ["› 1. Yes, proceed", "  2. Other"]);
+    assert.deepEqual(option.options.map((o) => o.label), [label, "Yes, proceed", "Other"]);
+    assert.equal(option.detail, "cat file");
+    assert.deepEqual(detail.options.map((o) => o.label), ["Yes, proceed", "Other"]);
+    assert.equal(detail.detail, `cat file\n${label}`);
+    assert.notEqual(option.fingerprint, detail.fingerprint, label);
+  }
+});

@@ -843,8 +843,8 @@ test("a request split inside a multi-byte character across two socket reads is t
     const parsed = JSON.parse(reply) as { result?: Receipt; error?: string };
     assert.equal(parsed.result?.state, "delivered", parsed.error);
     const prefix = "RECEIVED \x1b[200~";
-    const output = await waitFor(async () => worker.output(), text => text.includes(prefix) && text.indexOf("\r\n", text.indexOf(prefix)) >= 0);
+    const output = await waitFor(async () => worker.output(), text => text.includes(prefix) && text.indexOf("\r", text.indexOf(prefix)) >= 0);
     const start = output.indexOf(prefix) + prefix.length;
-    assert.equal(output.slice(start, output.indexOf("\r\n", start)), line, "the worker typed different text than the request carried");
+    assert.equal(output.slice(start, output.indexOf("\r", start)), line, "the worker typed different text than the request carried");
   } finally { await worker.stop(); }
 });

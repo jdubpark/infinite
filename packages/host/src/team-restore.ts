@@ -320,6 +320,7 @@ export class TeamRestore {
       const id = file.slice(0, -7);
       const stored = unsealWith(this.host.key, `team:${id}`, readFileSync(join(this.host.directory, file), "utf8"), parseStoredTeam(id));
       pruneMemberPromptSections(stored, stored.run.members); this.host.records.set(id, stored); this.host.activity.seed(stored);
+      if (this.host.options?.events && stored.ledgerStatus === undefined) stored.ledgerStatus = stored.run.status;
       let screened = false;
       for (const member of stored.run.members) {
         if (member.report?.kind !== "plan" || member.status === "stopped") continue;
@@ -329,7 +330,6 @@ export class TeamRestore {
       if (screened) this.host.save(stored);
       this.setAsideDamagedReads(stored);
       if (stored.run.blackboard?.tools === true) for (const member of stored.run.members) if (member.entryTools === true) this.host.entryQueue.add(stored.run.id, member.memberId);
-      if (this.host.options?.events && stored.ledgerStatus === undefined) stored.ledgerStatus = stored.run.status;
       for (const request of stored.run.permissionRecovery?.requests ?? []) if (request.status === "expanding" &&
           (request.expansion?.status === "intent" || request.expansion?.status === "uncertain")) {
         request.expansion.status = "uncertain";

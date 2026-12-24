@@ -50,10 +50,9 @@ export function createTeamReportRoute(config: Pick<Bootstrap, "runDir" | "socket
       return;
     }
     if (!host.running()) throw new HookPayloadError(409);
-    const rejected = planCredentialRefusal(report.report);
-    const screened = rejected ?? report.report;
-    const refusal = reportRefusal(team, screened) ?? host.readRefusal(screened);
+    const refusal = reportRefusal(team, report.report) ?? host.readRefusal(report.report);
     if (refusal) throw new HookPayloadError(409, refusal);
+    const rejected = planCredentialRefusal(report.report);
     host.record(rejected ? { ...report, report: rejected, refusedPlanDigest: digest } : report, { requestId: report.requestId, digest });
   };
 }

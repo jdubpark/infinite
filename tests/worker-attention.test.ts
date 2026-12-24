@@ -386,7 +386,7 @@ test("an answer to a command that was redrawn with different spacing is refused,
     assert.notEqual(reopened.prompt.hash, shown.prompt.hash);
     const answer = await host.fetchApi(`/sessions/${id}/answer`, "controller", { requestId: randomUUID(), promptId: reopened.prompt.id, option: 1 });
     assert.equal(answer.body.result, "closed", JSON.stringify(answer.body));
-    assert.match((await host.fetchApi(`/sessions/${id}`)).body.screen, /Selected: No/);
+    await waitFor(async () => (await host.fetchApi(`/sessions/${id}`)).body.screen ?? "", (screen) => screen.includes("Selected: No"), 20000);
   } finally {
     await gate.close();
     await host.stop();

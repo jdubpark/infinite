@@ -36,7 +36,7 @@ export function normalisedLines(text?: string): string[] {
 
 function commandLines(text?: string): string[] {
   const value = text ?? "";
-  const at = value.search(/['"`\\]|<</);
+  const at = value.search(/['"`\\]|<<|\$\{/);
   const head = at < 0 ? value : value.slice(0, at);
   return (head.replace(/[ \t]+/g, " ") + (at < 0 ? "" : value.slice(at))).split("\n").map((l) => l.trim()).filter(Boolean);
 }

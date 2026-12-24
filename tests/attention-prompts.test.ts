@@ -277,6 +277,7 @@ test("a screen-read command keeps the whitespace that can change it in the finge
     ["one space on the next row of a quoted string", ['cat "first', 'report 1"'], ['cat "first', 'report  1"']],
     ["one space in a heredoc body", ["cat <<EOF", "report 1", "EOF"], ["cat <<EOF", "report  1", "EOF"]],
     ["one space in quotes after an apostrophe in prose", ["Read the user's file", "cat 'report 1'"], ["Read the user's file", "cat 'report  1'"]],
+    ["one space in a parameter default before any quote", ['f=${file:-report 1}; cat "$f"'], ['f=${file:-report  1}; cat "$f"']],
     ["an unquoted non-breaking space", [`cat report${nbsp}1`], ["cat report 1"]],
   ];
   for (const [name, one, two] of pairs) assert.notEqual(commandPrint(...one), commandPrint(...two), name);

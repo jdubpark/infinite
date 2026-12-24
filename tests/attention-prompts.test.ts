@@ -207,12 +207,14 @@ test("fingerprint ignores position, not content", () => {
   assert.notEqual(a.fingerprint, c.fingerprint);
 });
 
-test("fingerprint includes the dialog's detail, normalised", () => {
+test("fingerprint includes the dialog's detail and ignores only the whitespace at a row's edge", () => {
   const a = detectPrompt(screen("demo-dialog"), "demo")!;
   const other = detectPrompt(screen("demo-dialog").map((l) => l.replace("rm -rf build", "rm -rf /data")), "demo")!;
-  const respaced = detectPrompt(screen("demo-dialog").map((l) => l.replace("  rm -rf build", "    rm   -rf  build ")), "demo")!;
+  const shifted = detectPrompt(screen("demo-dialog").map((l) => l.replace("  rm -rf build", "    rm -rf build ")), "demo")!;
+  const respaced = detectPrompt(screen("demo-dialog").map((l) => l.replace("rm -rf build", "rm   -rf  build")), "demo")!;
   assert.notEqual(a.fingerprint, other.fingerprint);
-  assert.equal(a.fingerprint, respaced.fingerprint);
+  assert.equal(a.fingerprint, shifted.fingerprint);
+  assert.notEqual(a.fingerprint, respaced.fingerprint);
 });
 
 test("idle and non-idle screens", () => {
@@ -266,7 +268,7 @@ const commandPrint = (...rows: string[]) => {
   return p.fingerprint;
 };
 
-test("a screen-read command keeps the whitespace that can change it in the fingerprint", () => {
+test("a screen-read command keeps the whitespace inside its rows in the fingerprint", () => {
   const nbsp = String.fromCharCode(0xa0);
   const pairs: [string, string[], string[]][] = [
     ["one space inside double quotes", ['cat "report 1"'], ['cat "report  1"']],
@@ -279,10 +281,12 @@ test("a screen-read command keeps the whitespace that can change it in the finge
     ["one space in quotes after an apostrophe in prose", ["Read the user's file", "cat 'report 1'"], ["Read the user's file", "cat 'report  1'"]],
     ["one space in a parameter default before any quote", ['f=${file:-report 1}; cat "$f"'], ['f=${file:-report  1}; cat "$f"']],
     ["an unquoted non-breaking space", [`cat report${nbsp}1`], ["cat report 1"]],
+    ["one space inside typographic quotes", ["Get-Content \u201creport 1\u201d"], ["Get-Content \u201creport  1\u201d"]],
+    ["one space in an array key", ['declare -A a; a[report 1]=x; cat "${!a[@]}"'], ['declare -A a; a[report  1]=x; cat "${!a[@]}"']],
+    ["one space in a command with no quoting at all", ["echo report 1"], ["echo report  1"]],
+    ["one character past the length the detail shows", ["x".repeat(2100) + "a"], ["x".repeat(2100) + "b"]],
   ];
   for (const [name, one, two] of pairs) assert.notEqual(commandPrint(...one), commandPrint(...two), name);
-  assert.equal(commandPrint('cat   "report 1"'), commandPrint('cat "report 1"'));
-  assert.equal(commandPrint("rm   -rf  build"), commandPrint("rm -rf build"));
 });
 
 test("a screen-read command keeps its fingerprint through a reflow until its rows break differently", () => {
@@ -299,5 +303,5 @@ test("a screen-read command keeps its fingerprint through a reflow until its row
   const narrow = print(boxed(50, "", rows));
   assert.equal(print(boxed(70, "    ", rows)), narrow);
   assert.equal(print(["", "", ...boxed(50, "  ", rows)]), narrow);
-  assert.notEqual(print(boxed(50, "", ["Read the user's file", 'cat "report', ' 1"'])), narrow);
+  assert.notEqual(print(boxed(50, "", ["Read the user's file", 'cat "repo', 'rt  1"'])), narrow);
 });

@@ -34,13 +34,6 @@ export function normalisedLines(text?: string): string[] {
   return (text ?? "").split("\n").map((l) => l.replace(/\s+/g, " ").trim()).filter(Boolean);
 }
 
-function commandLines(text?: string): string[] {
-  const value = text ?? "";
-  const at = value.search(/['"`\\]|<<|\$\{/);
-  const head = at < 0 ? value : value.slice(0, at);
-  return (head.replace(/[ \t]+/g, " ") + (at < 0 ? "" : value.slice(at))).split("\n").map((l) => l.trim()).filter(Boolean);
-}
-
 function isCleanBoundaryChar(code: number): boolean {
   return (
     code === 0x20 ||
@@ -141,7 +134,7 @@ export function detectPrompt(lines: string[], provider: Provider): DetectedPromp
     return {
       kind, title, detail, options, highlighted, acceptsText, multiSelect, pinned,
       ...(panel ? { commandPanel: "claude-bash" as const } : {}),
-      fingerprint: [title, ...(panel?.detailLines ?? commandLines(detail)), ...options.map((o) => o.label)].join("\n"),
+      fingerprint: [title, ...detailLines, ...options.map((o) => o.label)].join("\n"),
       blockStart: start, blockEnd: end,
     };
   }

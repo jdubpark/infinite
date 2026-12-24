@@ -596,7 +596,7 @@ export function mapResolvedActionToEffects(
     case "decision.select-option":
       return [decisionKeyEffect({ key: String(resolved.index + 1) }, options)];
     case "decision.confirm-destructive":
-      return [decisionKeyEffect({ key: "A", shiftKey: true }, options)];
+      return isDecisionSurfaceActive(state) ? [decisionKeyEffect({ key: "A", shiftKey: true }, options)] : [];
     case "view.cycle-filter":
       if (deep?.kind === "team") return [{ kind: "store", action: { type: "team-cycle-kind-filter" } }];
       if (deep === null && state.activeWorkspace === "system" && state.system.tab === "permissions") {

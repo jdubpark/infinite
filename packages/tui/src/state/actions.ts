@@ -43,9 +43,9 @@ export function getUncertainMutations(state: ActionStoreState): MutationEntry[] 
   return Object.values(state.entries).filter(entry => entry.state === "uncertain");
 }
 
-export function formatUncertainNotice(entry: MutationEntry): string {
+export function formatUncertainNotice(entry: MutationEntry, retryRefused = false): string {
   const shortId = entry.requestId.slice(0, 8);
-  return `Delivery unconfirmed (req ${shortId}) · Enter retries exact request · Esc cancels after review`;
+  return `Delivery unconfirmed (req ${shortId})${retryRefused ? "" : " · Enter retries exact request"} · Esc cancels after review`;
 }
 
 function buildPinnedPayload(input: BeginMutationInput, requestId: string): Record<string, unknown> {

@@ -381,18 +381,18 @@ function resolveReceiptSlotContent(ctx: ViewRenderContext): { text: string; styl
   const { state, theme, composer } = ctx;
   const drift = state.statusMessage === DECISION_DRIFT_NOTICE
     && (topOverlay(state)?.kind === "decision-inline" || (!currentDeepView(state) && state.activeWorkspace === "decisions"));
-  const prefix = drift ? `${DECISION_DRIFT_NOTICE} ` : "";
+  const changed = drift ? `${DECISION_DRIFT_NOTICE.slice(0, DECISION_DRIFT_NOTICE.indexOf(".") + 1)} ` : "";
   if (composer.lock === "uncertain") {
     const reqPart = composer.uncertainRequestId ? ` (req ${composer.uncertainRequestId.slice(0, 8)})` : "";
     return {
-      text: `${prefix}▲ Delivery unconfirmed${reqPart} · read-only lock · Ctrl+R mark unsent · Ctrl+X discard`,
+      text: `▲ ${changed}Delivery unconfirmed${reqPart}${drift ? "" : " · read-only lock"} · Ctrl+R mark unsent · Ctrl+X discard`,
       style: theme.styles.needsYou,
     };
   }
   const uncertain = getUncertainMutations(state.mutations)[0];
   if (uncertain) {
     return {
-      text: `${prefix}▲ ${formatUncertainNotice(uncertain)}`,
+      text: `▲ ${changed}${formatUncertainNotice(uncertain, drift)}`,
       style: theme.styles.needsYou,
     };
   }

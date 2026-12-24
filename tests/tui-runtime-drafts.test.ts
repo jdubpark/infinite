@@ -146,6 +146,8 @@ test("an inline retry requires the painted request", async t => {
   assert.deepEqual(ui.posts(), [original]);
   assert.equal(ui.state().statusMessage, DECISION_DRIFT_NOTICE);
   assert.ok(ui.screen().includes(DECISION_DRIFT_NOTICE.slice(0, 28)));
+  assert.ok(ui.screen().includes("Esc cancels after review"), "the working way out stays visible at 120 columns");
+  assert.ok(!ui.screen().includes("Enter retries"), "a refused retry is not offered");
   ui.send(escape + decisionsKey);
   await ui.update(a, decision("b", 4, "Cancel the build?"));
   ui.paint();
@@ -253,6 +255,7 @@ test("a System frame cannot bind a Decisions draft", async t => {
   const hidden = await openWorkbench(t, [makeDestructiveDecision()], { workspace: "system" });
   hidden.send("A");
   assert.equal(hidden.state().decisions.destructiveConfirm, null);
+  assert.notEqual(hidden.state().statusMessage, DECISION_DRIFT_NOTICE, "a page that shows no decision reports no drift");
   hidden.send(decisionsKey);
   hidden.send("Aallow\r");
   assert.equal(hidden.posts().length, 1, "confirmation still works on the visible decision");

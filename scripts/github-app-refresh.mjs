@@ -385,6 +385,7 @@ async function requestUnrestrictedInstallationToken(installationId, jwt) {
 async function discoverInstallationRepositories(installation, jwt, limit) {
   const token = await requestUnrestrictedInstallationToken(installation.installationId, jwt);
   const repositories = [];
+  let seen = 0;
   let totalCount;
   for (let page = 1; page <= Math.max(1, Math.ceil(limit / 100)); page += 1) {
     let response;
@@ -412,19 +413,24 @@ async function discoverInstallationRepositories(installation, jwt, limit) {
     if (!Number.isSafeInteger(body.total_count) || body.total_count < 0 || body.total_count > limit) fail("discovery-failed");
     if (totalCount !== undefined && body.total_count !== totalCount) fail("discovery-failed");
     totalCount = body.total_count;
-    const expectedPageSize = Math.min(100, totalCount - repositories.length);
+    const expectedPageSize = Math.min(100, totalCount - seen);
     if (expectedPageSize < 0 || body.repositories.length !== expectedPageSize) fail("discovery-failed");
     for (const repository of body.repositories) {
       if (!repository || !Number.isSafeInteger(repository.id) || repository.id <= 0) fail("discovery-failed");
+      if (typeof repository.full_name !== "string") fail("discovery-failed");
+      seen += 1;
+      if (seen > limit) fail("discovery-failed");
       let name;
-      try { name = validateRepositoryName(typeof repository.full_name === "string" ? repository.full_name.toLowerCase() : ""); } catch { fail("discovery-failed"); }
+      try { name = validateRepositoryName(repository.full_name.toLowerCase()); } catch {
+        console.error(`repository ${repository.id}: skipped (repository-name)`);
+        continue;
+      }
       repositories.push({ repository: name, repositoryId: repository.id, installationId: installation.installationId });
-      if (repositories.length > limit) fail("discovery-failed");
     }
-    if (repositories.length === totalCount) break;
+    if (seen === totalCount) break;
   }
-  if (repositories.length !== totalCount) fail("discovery-failed");
-  return repositories;
+  if (seen !== totalCount) fail("discovery-failed");
+  return { repositories, seen };
 }
 
 async function discoverRepositories(config, jwt) {
@@ -434,8 +440,8 @@ async function discoverRepositories(config, jwt) {
   let totalDiscovered = 0;
   for (const installation of config.installations) {
     const remaining = Math.max(0, 500 - totalDiscovered);
-    const repositories = await discoverInstallationRepositories(installation, jwt, remaining);
-    totalDiscovered += repositories.length;
+    const { repositories, seen } = await discoverInstallationRepositories(installation, jwt, remaining);
+    totalDiscovered += seen;
     for (const repository of repositories) {
       if (explicit.has(repository.repository)) continue;
       const previous = discovered.get(repository.repository);

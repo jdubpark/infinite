@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, chownSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, statSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { createHash, generateKeyPairSync } from "node:crypto";
@@ -337,6 +337,20 @@ test("accepts GitHub's special .github repository name during discovery", { time
     const result = f.run();
     assert.equal(result.status, 0, result.stderr);
     assert.equal(JSON.parse(readFileSync(f.tokenFile("example/.github"), "utf8")).repository, "example/.github");
+  } finally { f.close(); }
+});
+
+test("discovery skips a repository name the token cache cannot hold and still refreshes the rest", { timeout: 60_000 }, () => {
+  const odd = ["example/.dotfiles", "example/notes-"].map((repository, index) => ({ repository, repositoryId: 900 + index, installationId: 101 }));
+  const plain = Array.from({ length: 99 }, (_, index) => ({ repository: `example/product-${index}`, repositoryId: index + 1, installationId: 101 }));
+  const f = fixture([], [{ installationId: 101 }], [...odd, ...plain]);
+  try {
+    const result = f.run();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, "repository 900: skipped (repository-name)\nrepository 901: skipped (repository-name)\n");
+    assert.equal(f.requests().filter(call => call.url.includes("/installation/repositories")).length, 2);
+    for (const { repository } of plain) assert.equal(existsSync(f.tokenFile(repository)), true, repository);
+    for (const { repository } of odd) assert.equal(existsSync(f.tokenFile(repository)), false, repository);
   } finally { f.close(); }
 });
 

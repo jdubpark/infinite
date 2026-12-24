@@ -71,7 +71,9 @@ example IDs and group ID with the app, installation, repository, and agent group
 Discover every repository granted to one or more installations by adding
 `installations`. `repositories` may be used by itself or together with
 `installations`; an explicit repository entry takes precedence over a discovered
-entry with the same slug.
+entry with the same slug. Discovery skips a repository whose name starts or ends
+with a character other than a letter or digit, except `.github`, and logs its
+repository ID. The other repositories still get tokens.
 
 ```json
 {

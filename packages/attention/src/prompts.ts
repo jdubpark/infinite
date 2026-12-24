@@ -134,7 +134,9 @@ export function detectPrompt(lines: string[], provider: Provider): DetectedPromp
     return {
       kind, title, detail, options, highlighted, acceptsText, multiSelect, pinned,
       ...(panel ? { commandPanel: "claude-bash" as const } : {}),
-      fingerprint: [title, ...(panel?.detailLines ?? normalisedLines(detail)), ...options.map((o) => o.label)].join("\n"),
+      fingerprint: panel
+        ? [title, ...detailLines, ...options.map((o) => o.label)].join("\n")
+        : JSON.stringify([title, detailLines, options.map((o) => o.label)]),
       blockStart: start, blockEnd: end,
     };
   }

@@ -207,12 +207,14 @@ test("fingerprint ignores position, not content", () => {
   assert.notEqual(a.fingerprint, c.fingerprint);
 });
 
-test("fingerprint includes the dialog's detail, normalised", () => {
+test("fingerprint includes the dialog's detail and ignores only the whitespace at a row's edge", () => {
   const a = detectPrompt(screen("demo-dialog"), "demo")!;
   const other = detectPrompt(screen("demo-dialog").map((l) => l.replace("rm -rf build", "rm -rf /data")), "demo")!;
-  const respaced = detectPrompt(screen("demo-dialog").map((l) => l.replace("  rm -rf build", "    rm   -rf  build ")), "demo")!;
+  const shifted = detectPrompt(screen("demo-dialog").map((l) => l.replace("  rm -rf build", "    rm -rf build ")), "demo")!;
+  const respaced = detectPrompt(screen("demo-dialog").map((l) => l.replace("rm -rf build", "rm   -rf  build")), "demo")!;
   assert.notEqual(a.fingerprint, other.fingerprint);
-  assert.equal(a.fingerprint, respaced.fingerprint);
+  assert.equal(a.fingerprint, shifted.fingerprint);
+  assert.notEqual(a.fingerprint, respaced.fingerprint);
 });
 
 test("idle and non-idle screens", () => {
@@ -250,4 +252,73 @@ test("an indented footer at the option column is not a continuation", () => {
   const p = detectPrompt(["Pick one", "❯ 1. Alpha", "  2. Beta", "  Tab to amend"], "demo");
   assert.ok(p);
   assert.deepEqual(p.options.map((o) => o.label), ["Alpha", "Beta"]);
+});
+
+const codexDialog = (rows: string[]) => [
+  "Would you like to run the following command?", "",
+  ...rows.map((row) => `  ${row}`), "",
+  "› 1. Yes, proceed",
+  "  2. No, and tell Codex what to do differently",
+];
+
+const commandPrint = (...rows: string[]) => {
+  const p = detectPrompt(codexDialog(rows), "codex");
+  assert.ok(p);
+  assert.equal(p.commandPanel, undefined);
+  return p.fingerprint;
+};
+
+test("a screen-read command keeps the whitespace inside its rows in the fingerprint", () => {
+  const nbsp = String.fromCharCode(0xa0);
+  const pairs: [string, string[], string[]][] = [
+    ["one space inside double quotes", ['cat "report 1"'], ['cat "report  1"']],
+    ["one space inside single quotes", ["cat 'report 1'"], ["cat 'report  1'"]],
+    ["one space after a backslash", ["cat report\\ 1"], ["cat report\\  1"]],
+    ["one space after a backtick escape", ["Get-Content report` 1"], ["Get-Content report`  1"]],
+    ["one space inside a substitution inside quotes", ['echo "$(cat "report 1")"'], ['echo "$(cat "report  1")"']],
+    ["one space on the next row of a quoted string", ['cat "first', 'report 1"'], ['cat "first', 'report  1"']],
+    ["one space in a heredoc body", ["cat <<EOF", "report 1", "EOF"], ["cat <<EOF", "report  1", "EOF"]],
+    ["one space in quotes after an apostrophe in prose", ["Read the user's file", "cat 'report 1'"], ["Read the user's file", "cat 'report  1'"]],
+    ["one space in a parameter default before any quote", ['f=${file:-report 1}; cat "$f"'], ['f=${file:-report  1}; cat "$f"']],
+    ["an unquoted non-breaking space", [`cat report${nbsp}1`], ["cat report 1"]],
+    ["one space inside typographic quotes", ["Get-Content \u201creport 1\u201d"], ["Get-Content \u201creport  1\u201d"]],
+    ["one space in an array key", ['declare -A a; a[report 1]=x; cat "${!a[@]}"'], ['declare -A a; a[report  1]=x; cat "${!a[@]}"']],
+    ["one space in a command with no quoting at all", ["echo report 1"], ["echo report  1"]],
+    ["one character past the length the detail shows", ["x".repeat(2100) + "a"], ["x".repeat(2100) + "b"]],
+  ];
+  for (const [name, one, two] of pairs) assert.notEqual(commandPrint(...one), commandPrint(...two), name);
+});
+
+test("a screen-read command keeps its fingerprint through a reflow until its rows break differently", () => {
+  const boxed = (width: number, indent: string, rows: string[]) => {
+    const row = (text: string) => `${indent}│ ${text.padEnd(width)} │`;
+    return [
+      `${indent}╭${"─".repeat(width + 2)}╮`, row("Would you like to run the following command?"), row(""),
+      ...rows.map(row), row(""), row("› 1. Yes, proceed"), row("  2. No, and tell Codex what to do differently"),
+      `${indent}╰${"─".repeat(width + 2)}╯`,
+    ];
+  };
+  const print = (lines: string[]) => detectPrompt(lines, "codex")!.fingerprint;
+  const rows = ["Read the user's file", 'cat "report  1"'];
+  const narrow = print(boxed(50, "", rows));
+  assert.equal(print(boxed(70, "    ", rows)), narrow);
+  assert.equal(print(["", "", ...boxed(50, "  ", rows)]), narrow);
+  assert.notEqual(print(boxed(50, "", ["Read the user's file", 'cat "repo', 'rt  1"'])), narrow);
+});
+
+test("a row that moves between the detail and the options changes the fingerprint", () => {
+  const read = (rows: string[], options: string[]) => {
+    const p = detectPrompt(["Would you like to run the following command?", "", ...rows.map((row) => `  ${row}`), "", ...options], "codex");
+    assert.ok(p);
+    return p;
+  };
+  for (const label of ["No, cancel", "No,  cancel"]) {
+    const option = read(["cat file"], [`› 1. ${label}`, "  2. Yes, proceed", "  3. Other"]);
+    const detail = read(["cat file", label], ["› 1. Yes, proceed", "  2. Other"]);
+    assert.deepEqual(option.options.map((o) => o.label), [label, "Yes, proceed", "Other"]);
+    assert.equal(option.detail, "cat file");
+    assert.deepEqual(detail.options.map((o) => o.label), ["Yes, proceed", "Other"]);
+    assert.equal(detail.detail, `cat file\n${label}`);
+    assert.notEqual(option.fingerprint, detail.fingerprint, label);
+  }
 });

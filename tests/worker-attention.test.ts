@@ -359,6 +359,40 @@ test("hook prompts merge only into their own dialog, and never while it is being
   }
 });
 
+test("an answer to a command that was redrawn with different spacing is refused, and the redrawn command opens as a new prompt", { timeout: 60000 }, async (t) => {
+  const gate = await stepGate();
+  t.after(() => gate.close());
+  const agent = { command: process.execPath, args: [hookAgentScript, "--gate", gate.url] };
+  const host = await startHost({ agents: { demo: agent }, config: { attention } });
+  try {
+    const id = randomUUID();
+    await host.fetchApi("/sessions", "owner", { requestId: id, provider: "demo", projectId: "rehearsal", title: "respaced", prompt: "respaced" });
+    const attentionNow = async () => (await host.fetchApi(`/sessions/${id}`)).body.attention;
+    const command = "rm -rf build", respaced = command.replace("rm ", "rm  ");
+    const shown = await waitFor(attentionNow, (a) => a.state === "needs-you" && a.prompt?.source === "screen" && Boolean(a.prompt?.hash), 20000);
+    assert.equal(shown.prompt.detail, `Bash command\n${command}`);
+
+    gate.release("respace");
+    await waitFor(async () => (await host.fetchApi(`/sessions/${id}`)).body.screen ?? "", (screen) => screen.includes(respaced), 20000);
+    const requestId = randomUUID();
+    const refused = await host.fetchApi(`/sessions/${id}/answer`, "controller", { requestId, promptId: shown.prompt.id, option: 1 });
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.equal(refused.body.error, "prompt-changed");
+    const intents = (await host.fetchApi(`/sessions/${id}/events?types=input-intent`)).body.events as { data: { requestId?: string } }[];
+    assert.equal(intents.some((e) => e.data.requestId === requestId), false, "the refused answer typed nothing");
+
+    const reopened = await waitFor(attentionNow, (a) => a.state === "needs-you" && a.prompt?.id !== undefined && a.prompt.id !== shown.prompt.id, 20000);
+    assert.equal(reopened.prompt.detail, `Bash command\n${respaced}`);
+    assert.notEqual(reopened.prompt.hash, shown.prompt.hash);
+    const answer = await host.fetchApi(`/sessions/${id}/answer`, "controller", { requestId: randomUUID(), promptId: reopened.prompt.id, option: 1 });
+    assert.equal(answer.body.result, "closed", JSON.stringify(answer.body));
+    await waitFor(async () => (await host.fetchApi(`/sessions/${id}`)).body.screen ?? "", (screen) => screen.includes("Selected: No"), 20000);
+  } finally {
+    await gate.close();
+    await host.stop();
+  }
+});
+
 test("composer text over an open dialog is refused unless a terminal surface forces it", { timeout: 60000 }, async () => {
   const host = await startHost({ config: { attention } });
   try {

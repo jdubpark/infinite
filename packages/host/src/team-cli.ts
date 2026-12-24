@@ -301,6 +301,9 @@ export function stopLaptopSync(config: ClientConfig, configPath: string, project
     process.stderr.write(`[Infinite] Warning: local sync state could not be read: ${error instanceof Error ? clean(error.message) : "unknown error"}\n`);
   }
 }
+const committedFile = (root: string) => (name: string) => {
+  try { return git(root, ["show", `HEAD:${name}`]); } catch { return undefined; }
+};
 export const directoryLinear = (config: ClientConfig, configPath: string, root: string) =>
   nearestDirectoryDefault(join(clientStateDir(config, configPath), "directory-defaults.json"), root);
 export function boundTeamProject(config: ClientConfig, configPath: string, directory = process.cwd()): string | undefined {
@@ -605,7 +608,7 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
     const preserve = Boolean((pilotChoice || adding) && target.team);
     const handoff = handoffOption ?? (preserve ? target.team.handoff : "auto");
     const autonomy = autonomyOption?.data ?? (preserve && target.revision === 0 && me.teams?.autonomyMode === 1 ? target.autonomy : undefined);
-    const repoConfig = initialRepoConfig ?? (adding && !preserve ? detectedProjectConfig(root) : inferredProjectConfig(root, options, allowUnconfiguredChecks, preserve ? target.team : undefined));
+    const repoConfig = initialRepoConfig ?? (adding && !preserve ? detectedProjectConfig(root, committedFile(root)) : inferredProjectConfig(root, options, allowUnconfiguredChecks, preserve ? target.team : undefined));
     const sourceKind = explicitProject ? "project" : localSource ? "local" : (stored as { source?: string } | undefined)?.source ?? "project";
     const preserveTargetChecks = Boolean(repoConfig.establishChecks && target.team?.checks?.length);
     const projectConfig = projectConfigSchema.parse(preserveTargetChecks

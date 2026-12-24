@@ -93,6 +93,7 @@ test("infinite add uploads the last commit of a repository without GitHub, and a
     git(local, "add", "--all");
     git(local, "commit", "--quiet", "-m", "First");
     writeFileSync(join(local, "draft.txt"), "unfinished\n");
+    writeFileSync(join(local, "Makefile"), "check:\n\ttrue\n");
     assert.match(await f.run("add", local), /^Added .*\(local\)[\s\S]*Checks {2}make test/);
     const hostCopy = join(f.home, basename(f.laptop), "local");
     assert.equal(existsSync(join(hostCopy, "Makefile")), true);
@@ -127,8 +128,8 @@ test("infinite new publishes nothing from a folder with private files or without
     writeFileSync(join(history, "server.pem"), "placeholder\n");
     git(history, "add", "--all");
     git(history, "commit", "--quiet", "-m", "First");
-    git(history, "rm", "--quiet", "server.pem");
-    git(history, "commit", "--quiet", "--allow-empty", "-m", "Second");
+    git(history, "mv", "server.pem", "notes.txt");
+    git(history, "commit", "--quiet", "-m", "Second");
     await assert.rejects(f.run("new", history, "--yes"), /look private: server\.pem\. .*commit history/);
     const plain = join(f.laptop, "plain");
     mkdirSync(join(plain, "nested"), { recursive: true });

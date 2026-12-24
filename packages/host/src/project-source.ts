@@ -272,7 +272,7 @@ export class ProjectSourceService {
       throw new TeamError(409, "github-empty", `${repository} has no commits on its default branch. Push a first commit, then add it again.`);
     return branch.data;
   }
-  adopt(projectId: string, wanted: { repository: string; baseBranch?: string }): Promise<{ repository: string; baseBranch: string }> {
+  adopt(projectId: string, wanted: { repository: string; baseBranch?: string }): Promise<{ repository: string; baseBranch: string; cloned?: string }> {
     return this.queued(projectId, async () => {
       const { path } = this.project(projectId);
       const { repository } = wanted;
@@ -289,13 +289,22 @@ export class ProjectSourceService {
         await this.cloneIntoEmpty(path, mirror, baseBranch, head).catch((error: NodeJS.ErrnoException) => {
           throw error.code === "ENOTEMPTY" || error.code === "EEXIST" ? inUse() : error;
         });
-        return { repository, baseBranch };
+        return { repository, baseBranch, cloned: head };
       }
       if (await this.checkoutRootFailure(path)) throw inUse();
       const current = await this.command(path, ["rev-parse", "HEAD"]);
       if (current.interrupted || current.truncated) throw new TeamError(409, "workspace-operation-failed", "The host could not inspect the project folder. Try again.");
       if (current.exitCode !== 0 || !commandSucceeded(await this.command(mirror, ["merge-base", "--is-ancestor", current.stdout.trim(), head]))) throw inUse();
       return { repository, baseBranch };
+    });
+  }
+  discardClone(projectId: string, head: string): Promise<void> {
+    return this.queued(projectId, async () => {
+      const { path } = this.project(projectId);
+      if (await this.git(path, ["rev-parse", "HEAD"]) !== head || await this.git(path, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])) return;
+      const aside = join(dirname(path), `.${basename(path)}.infinite-setup-${randomUUID().slice(0, 8)}`);
+      renameSync(path, aside);
+      rmSync(aside, { recursive: true, force: true });
     });
   }
   private async cloneIntoEmpty(path: string, mirror: string, baseBranch: string, head: string): Promise<void> {

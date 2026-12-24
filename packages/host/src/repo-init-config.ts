@@ -51,9 +51,10 @@ function manifestText(root: string, name: string): string | undefined {
     return info.isFile() && info.size <= MAX_MANIFEST_BYTES ? readFileSync(path, "utf8") : undefined;
   } catch { return undefined; }
 }
-function packageManifest(root: string): { packageManager?: unknown; scripts?: Record<string, unknown> } | undefined {
+type ManifestReader = (name: string) => string | undefined;
+function packageManifest(read: ManifestReader): { packageManager?: unknown; scripts?: Record<string, unknown> } | undefined {
   try {
-    const value: unknown = JSON.parse(manifestText(root, "package.json") ?? "null");
+    const value: unknown = JSON.parse(read("package.json") ?? "null");
     return value !== null && typeof value === "object" && !Array.isArray(value) ? value : undefined;
   } catch { return undefined; }
 }
@@ -61,9 +62,9 @@ const INSTALL: Record<string, string[]> = {
   pnpm: ["install", "--frozen-lockfile"], npm: ["ci"], yarn: ["install", "--frozen-lockfile"], "yarn-berry": ["install", "--immutable"], bun: ["install", "--frozen-lockfile"],
 };
 
-export function detectedProjectConfig(root: string): z.infer<typeof projectConfigSchema> {
-  const has = (name: string) => manifestText(root, name) !== undefined;
-  const pkg = packageManifest(root);
+export function detectedProjectConfig(root: string, read: ManifestReader = name => manifestText(root, name)): z.infer<typeof projectConfigSchema> {
+  const has = (name: string) => read(name) !== undefined;
+  const pkg = packageManifest(read);
   const declared = typeof pkg?.packageManager === "string" ? pkg.packageManager : "";
   const locked = has("pnpm-lock.yaml") ? "pnpm" : has("yarn.lock") ? "yarn" : has("bun.lock") ? "bun"
     : has("package-lock.json") || has("npm-shrinkwrap.json") ? "npm" : undefined;
@@ -73,7 +74,7 @@ export function detectedProjectConfig(root: string): z.infer<typeof projectConfi
     const body = pkg?.scripts?.[name];
     return typeof body === "string" && body.trim() && !body.includes("no test specified") ? { command: manager, args: ["run", name] } : undefined;
   };
-  const makefile = manifestText(root, "Makefile") ?? "";
+  const makefile = read("Makefile") ?? "";
   const target = (name: string) => new RegExp(`^${name}[ \\t]*:(?!=)`, "m").test(makefile) ? { command: "make", args: [name] } : undefined;
   const check = script("check") ?? target("check") ?? script("test") ?? target("test")
     ?? (has("Cargo.toml") ? { command: "cargo", args: ["test"] } : has("go.mod") ? { command: "go", args: ["test", "./..."] } : undefined);

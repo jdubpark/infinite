@@ -94,7 +94,7 @@ test("a slow clone answers that it is still adding, and requests made meanwhile 
     const host = f.boot();
     let release!: () => void, enrolled = 0;
     const held = new Promise<void>(resolve => { release = resolve; });
-    const setup = host.setup({ enroll: async (id, body) => { enrolled += 1; await held; return host.enroll(id, body); } });
+    const setup = host.setup({ enroll: async (id, body, device) => { enrolled += 1; await held; return host.enroll(id, body, device); } });
     assert.deepEqual(await setup.add({ repository: REPOSITORY }, "owner", 10), { state: "adding", repository: REPOSITORY });
     const joined = setup.add({ repository: REPOSITORY.toUpperCase() }, "owner");
     release();
@@ -129,6 +129,41 @@ test("a forgotten project is cloned again when its folder is gone, and keeps its
     assert.ok(again.state === "ready");
     assert.deepEqual([again.source.appliedHead, again.team?.delivery?.mode], [head, "pr"]);
     assert.equal(git(join(f.home, REPOSITORY), "rev-parse", "HEAD"), head);
+  } finally { f.close(); }
+});
+
+test("a failed add keeps a project the owner configured and removes only its own clone", async () => {
+  const f = setupFixture();
+  try {
+    f.publish(REPOSITORY, { "README.md": "hello\n" });
+    f.remoteOverrides.owned = join(f.root, "repository not found");
+    f.configured.push({ id: "owned", name: "owned", path: join(f.home, "owned") });
+    mkdirSync(join(f.home, "owned"));
+    const host = f.boot();
+    await assert.rejects(host.setup().add({ repository: REPOSITORY, path: "owned" }, "owner"), refused("github-access-required"));
+    assert.deepEqual(host.config.projects.map(project => project.id), ["owned"]);
+
+    f.remoteOverrides.product = f.originOf(REPOSITORY);
+    const setup = host.setup({ enroll: async () => { throw new Error("refused"); } });
+    await assert.rejects(setup.add({ repository: REPOSITORY }, "owner"), /refused/);
+    assert.equal(existsSync(join(f.home, REPOSITORY)), false);
+    assert.deepEqual(host.config.projects.map(project => project.id), ["owned"]);
+  } finally { f.close(); }
+});
+
+test("a project that finished survives a leftover journal entry and an add that loses to another enrollment", async () => {
+  const f = setupFixture();
+  try {
+    f.publish(REPOSITORY, { "README.md": "hello\n" });
+    f.remoteOverrides.product = f.originOf(REPOSITORY);
+    const host = f.boot();
+    const setup = host.setup({ enroll: async (id, body, device) => { await host.enroll(id, body, device); throw new Error("lost the answer"); } });
+    await assert.rejects(setup.add({ repository: REPOSITORY }, "owner"), /lost the answer/);
+    assert.deepEqual(host.config.projects.map(project => project.id), ["product"]);
+    host.journal.begin(REPOSITORY);
+    const restarted = f.boot();
+    const again = await restarted.setup().add({ repository: REPOSITORY }, "owner");
+    assert.deepEqual([again.state === "ready" && again.created, restarted.config.projects.length], [false, 1]);
   } finally { f.close(); }
 });
 

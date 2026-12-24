@@ -123,15 +123,15 @@ async function confirm(question: string, files: string[], yes: boolean) {
 function enclosingRepository(directory: string): string | undefined {
   let existing = directory;
   while (!existsSync(existing)) existing = dirname(existing);
-  const found = attempt(() => gitRootOrNonGit(realpathSync(existing)));
-  return found && "root" in found ? found.root : undefined;
+  const found = gitRootOrNonGit(realpathSync(existing));
+  return "root" in found ? found.root : undefined;
 }
 
 async function prepareCommit(directory: string, name: string, enclosing: string | undefined, visibility: string, yes: boolean): Promise<string> {
   mkdirSync(directory, { recursive: true });
   const root = realpathSync(directory);
   if (enclosing && inspectSourceHead(root).commit) {
-    const history = [...new Set(ownGit(root, ["-c", "core.quotePath=false", "rev-list", "--objects", "HEAD"]).split("\n").map(line => line.slice(line.indexOf(" ") + 1 || line.length)).filter(Boolean))];
+    const history = ownGit(root, ["-c", "log.showRoot=true", "log", "-m", "--no-renames", "--no-ext-diff", "--format=", "--name-only", "-z", "HEAD"]).split("\0").map(name => name.replace(/^\n+/, "")).filter(Boolean);
     refusePrivate(history, "They are in the commit history, which would be published. Nothing was published.");
     const commits = Number(ownGit(root, ["rev-list", "--count", "HEAD"]));
     await confirm(`Push ${commits} existing ${commits === 1 ? "commit" : "commits"} from ${directory} to a new ${visibility} GitHub repository?`, ownGit(root, ["ls-tree", "-r", "-z", "--name-only", "HEAD"]).split("\0").filter(Boolean), yes);

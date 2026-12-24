@@ -768,6 +768,7 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
     } catch { console.error("[Infinite] The standalone infinite-cmux launcher is unavailable. Install and pair it before using infinite cmux."); process.exitCode = 1; }
     return true;
   }
+  if (clientCommandCandidate(argv) === "new" && argv.some(arg => /^--(?:config|provider)(?:=|$)/.test(arg))) return false;
   const progress = startupProgress();
   let transport: ClientTransport | undefined;
   try {

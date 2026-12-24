@@ -1320,7 +1320,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     const view = await enrollRepository(projectSchema.parse(req.params.id), body, String(res.locals.deviceId));
     return view ? res.json(view) : permissionsUnavailable(res);
   });
-  const enrollRepository = async (projectId: string, body: RepoEnrollmentRequest, deviceId: string) => {
+  const enrollRepository = async (projectId: string, body: RepoEnrollmentRequest, deviceId: string, guard?: () => void) => {
     if (runtimeSecurity(config.deployment).tenancy !== "single-tenant")
       throw new TeamError(403, "single-tenant-required", "Repository enrollment requires a single-tenant host.");
     if (projectConfigChanges.has(projectId) || projectFileChanges.has(projectId))
@@ -1329,7 +1329,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     const onboarding = onboardingPermissions(permissionDelegation, projectId, body, { deviceId });
     projectConfigChanges.add(projectId);
     try {
-      const { view, first } = await enrollment.enroll(projectId, body, { beforeWrite: onboarding.beforeWrite });
+      const { view, first } = await enrollment.enroll(projectId, body, { beforeWrite: guard ? () => { guard(); onboarding.beforeWrite?.(); } : onboarding.beforeWrite });
       const coverage = onboarding.after(first);
       return { ...view, permissionAgent: coverage };
     } finally { projectConfigChanges.delete(projectId); }

@@ -33,22 +33,22 @@ const journalSchema = z.array(z.string());
 export class SetupJournal {
   private readonly file: string;
   private paths: string[];
-  constructor(private readonly config: Config, private readonly key: Buffer, private readonly projects: MirroredProjects) {
+  constructor(config: Config, private readonly key: Buffer, private readonly projects: MirroredProjects) {
     this.file = join(config.stateDir, "project-setup.sealed");
     this.paths = existsSync(this.file) ? unsealWith(key, "project-setup", readFileSync(this.file, "utf8"), raw => journalSchema.parse(raw)) : [];
   }
-  registered(path: string): Project | undefined {
-    return this.config.projects.find(project => project.name === path && this.projects.isMirrored(project.id));
-  }
   recover(): void {
     for (const path of this.paths) {
-      const project = this.registered(path);
-      if (project) this.projects.forget(project.id);
+      const project = this.projects.registeredAt(path);
+      if (project && !(project.team && project.source && existsSync(join(project.path, ".git")))) this.projects.forget(project.id);
     }
     if (this.paths.length) this.save([]);
   }
   begin(path: string): void { this.save([...this.paths.filter(value => value !== path), path]); }
-  end(path: string): void { if (this.paths.includes(path)) this.save(this.paths.filter(value => value !== path)); }
+  end(path: string): void {
+    if (!this.paths.includes(path)) return;
+    try { this.save(this.paths.filter(value => value !== path)); } catch { return; }
+  }
   private save(paths: string[]) {
     writeSealed(this.file, this.key, "project-setup", paths);
     this.paths = paths;
@@ -61,26 +61,29 @@ type Dependencies = {
   projects: MirroredProjects;
   source: ProjectSourceService;
   enrollment: RepoEnrollmentService;
-  enroll: (projectId: string, body: RepoEnrollmentRequest, deviceId: string) => Promise<unknown>;
+  enroll: (projectId: string, body: RepoEnrollmentRequest, deviceId: string, beforeWrite: () => void) => Promise<unknown>;
 };
 
 export class ProjectSetup {
-  private readonly adding = new Map<string, { asked: string; work: Promise<AddedProject> }>();
+  private readonly adding = new Map<string, Promise<AddedProject>>();
+  private readonly last = new Map<string, Promise<unknown>>();
   constructor(private readonly host: Dependencies) {}
 
   async add(request: AddProjectRequest, deviceId: string, answerWithinMs = ANSWER_WITHIN_MS): Promise<AddProjectReply> {
     const key = request.repository.toLowerCase();
     const { baseBranch, path, delivery, linear } = request;
     const asked = JSON.stringify([baseBranch, path, delivery, linear?.teamId, linear?.projectId]);
-    let entry = this.adding.get(key);
-    if (entry?.asked !== asked) {
-      const before = entry?.work.catch(() => {});
-      const started = { asked, work: (before ?? Promise.resolve()).then(() => this.run(request, deviceId)) };
-      const done = () => { if (this.adding.get(key) === started) this.adding.delete(key); };
-      started.work.then(done, done);
-      this.adding.set(key, entry = started);
+    const job = `${key}\n${asked}`;
+    let work = this.adding.get(job);
+    if (!work) {
+      const started = (this.last.get(key) ?? Promise.resolve()).then(() => this.run(request, deviceId));
+      const settled = started.then(() => {}, () => {}).then(() => {
+        this.adding.delete(job);
+        if (this.last.get(key) === settled) this.last.delete(key);
+      });
+      this.adding.set(job, work = started);
+      this.last.set(key, settled);
     }
-    const { work } = entry;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const waiting = new Promise<AddProjectReply>(resolve => {
       timer = setTimeout(() => resolve({ state: "adding", repository: request.repository }), answerWithinMs);
@@ -104,25 +107,32 @@ export class ProjectSetup {
   private async run(request: AddProjectRequest, deviceId: string): Promise<AddedProject> {
     const { projects, journal, source, enrollment, enroll } = this.host;
     const known = this.following(request.repository);
-    if (known?.team) return this.answer(known, false, request);
+    if (known?.team) {
+      journal.end(known.name);
+      return this.answer(known, false, request);
+    }
 
     const path = request.path ?? request.repository;
-    const fresh = !known && !journal.registered(path);
+    const fresh = !known && !projects.registeredAt(path);
     if (fresh) journal.begin(path);
     let project: Project | undefined = known;
+    let revision: number | undefined, clone: string | undefined;
     try {
       project ??= projects.resolve(path);
       enrollment.restore(project.id);
       const current = enrollment.get(project.id);
+      revision = current.revision;
       if (!current.hostSetup.ready)
         throw new TeamError(409, "teams-not-configured", `Host team configuration is incomplete: ${current.hostSetup.missing.join(", ")}.`);
       const followed = project.source?.mode === "github" ? project.source : undefined;
       if (followed && followed.repository.toLowerCase() !== request.repository.toLowerCase())
         throw new TeamError(409, "project-path-in-use", `The host folder ${project.path} already follows ${followed.repository}.`);
-      const target = await source.adopt(project.id, { repository: request.repository, baseBranch: request.baseBranch ?? followed?.baseBranch });
-      const other = this.following(request.repository);
-      if (other && other !== project)
-        throw new TeamError(409, "project-changed", `${request.repository} was added as ${other.id} meanwhile. Try again.`);
+      const { cloned, ...target } = await source.adopt(project.id, { repository: request.repository, baseBranch: request.baseBranch ?? followed?.baseBranch });
+      clone = cloned;
+      const only = () => {
+        const other = this.following(request.repository);
+        if (other && other !== project) throw new TeamError(409, "project-changed", `${request.repository} was added as ${other.id} meanwhile. Try again.`);
+      };
       const team = project.team ?? {
         ...detectedProjectConfig(project.path),
         handoff: "auto" as const,
@@ -139,11 +149,14 @@ export class ProjectSetup {
         team: { ...rest, ...(delivery ? { delivery } : {}) },
         source: { mode: "github", ...target },
         ...(request.linear && !project.linear ? { linear: request.linear } : {}),
-      }, deviceId);
+      }, deviceId, only);
     } catch (error) {
       if (fresh) {
-        const left = journal.registered(path);
-        if (left) projects.forget(left.id);
+        const left = projects.registeredAt(path);
+        if (left && (revision === undefined || enrollment.get(left.id).revision === revision)) {
+          if (clone) await source.discardClone(left.id, clone).catch(() => {});
+          projects.forget(left.id);
+        }
         journal.end(path);
       }
       throw error;

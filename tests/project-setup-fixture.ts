@@ -19,9 +19,10 @@ export function setupFixture() {
   const key = randomBytes(32);
   const remoteOverrides: Record<string, string> = {};
   const originOf = (repository: string) => join(root, "github", `${repository}.git`);
+  const configured: Config["projects"] = [];
   const freshConfig = (): Config => ({
     port: 0, origin: "http://localhost", stateDir, runDir: join(root, "runs"), keyFile: join(root, "key"), tokens: [],
-    projects: [], agents: {}, environment: "local", enableDemo: false, maxSessions: 1,
+    projects: configured.map(project => ({ ...project })), agents: {}, environment: "local", enableDemo: false, maxSessions: 1,
     teams: { workspaceDir: join(root, "team-workspaces") },
     sync: { homeDir: home }, source: { mirrorDir: join(root, "mirrors"), remoteOverrides },
   });
@@ -32,12 +33,12 @@ export function setupFixture() {
     const journal = new SetupJournal(config, key, projects);
     if (recover) journal.recover();
     const source = new ProjectSourceService(config, { running: async () => false });
-    const enroll = (projectId: string, body: RepoEnrollmentRequest) => enrollment.put(projectId, body);
+    const enroll = async (projectId: string, body: RepoEnrollmentRequest, _device: string, beforeWrite?: () => void) => (await enrollment.enroll(projectId, body, { beforeWrite })).view;
     const host = { config, journal, projects, enrollment, source, enroll };
     return { ...host, setup: (changes: Partial<typeof host> = {}) => new ProjectSetup({ ...host, ...changes }) };
   };
   return {
-    root, home, boot, originOf, remoteOverrides,
+    root, home, boot, configured, originOf, remoteOverrides,
     publish(repository: string, files: Record<string, string>, branch = "main") {
       const origin = originOf(repository), seed = join(seeds, repository);
       mkdirSync(dirname(origin), { recursive: true });

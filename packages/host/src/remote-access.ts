@@ -128,6 +128,7 @@ function allowedPath(method: RemoteMethod, path: string): boolean {
     return raw.length === 6 && method === "POST" && raw[3] === "decisions" && UUID.test(decoded[4]) && raw[5] === "answer";
   }
   if (["POST", "DELETE"].includes(method) && rawPathname === "/api/devices/push") return true;
+  if (method === "POST" && rawPathname === "/api/projects") return true;
   if (method === "POST" && rawPathname === "/api/dictation/cleanup") return true;
   if (raw[1] === "projects" && raw.length >= 3 && PROJECT_ID.test(decoded[2])) {
     if (raw.length === 3) return method === "GET";

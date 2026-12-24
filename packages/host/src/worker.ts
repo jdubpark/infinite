@@ -603,12 +603,12 @@ function requestDigest(request: DeliveryRequest | AnswerRequest | TeamAnswerRequ
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
 
-function inputWriter(pty: NonNullable<typeof child>, receipt: StoredReceipt, message?: string) {
+function inputWriter(pty: NonNullable<typeof child>, receipt: StoredReceipt, message?: string, replayable = true) {
   if (!(pty instanceof SpritePty)) return { delivery: undefined, write: (data: string) => pty.write(data), stop: () => pty.kill("SIGTERM") };
   const delivery = inputs.begin(receipt, append, message, pty.screenCursor);
   return {
     delivery,
-    write: (data: string, final = true) => { if (data) pty.write(data, delivery.frame(final)); },
+    write: (data: string, final = true) => { if (data) pty.write(data, delivery.frame(final, replayable)); },
     stop: () => pty.kill("SIGTERM", delivery.frame(true)),
   };
 }
@@ -732,10 +732,11 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     checkControl(teamRequest);
   } else if (request.op === "answer" && !request.missionManaged) checkControl(request);
   const acceptedControlGeneration = controlChangeGeneration;
-  const pty = child;
+  const pty = child, started = Date.now();
   if (state.status !== "running" || !pty)
     throw new Error("Session is not running");
   const generation = pty instanceof SpritePty ? pty.answerGeneration : undefined;
+  if (pty instanceof SpritePty && !pty.writesNow) throw new Refusal("prompt-changed", "The Sprite link has input it has not written. Nothing was typed.");
   const prompt = attention.prompt;
   if (
     attention.state !== "needs-you" ||
@@ -818,7 +819,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     ...(teamRequest || pty instanceof SpritePty ? {} : { result: "refused" as AnswerResult }),
   };
   receipts.set(request.requestId, receipt);
-  const { write, delivery } = inputWriter(pty, receipt);
+  const { write, delivery } = inputWriter(pty, receipt, undefined, false);
   const unchanged = () => {
     const now = screenPrompt();
     return now && hashOf(now.fingerprint) === prompt.hash ? now : null;
@@ -834,7 +835,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
         session.team.role !== teamRequest.assignment.role || session.team.taskId !== teamRequest.assignment.taskId))
       throw new Refusal("unsupported");
     if (pty instanceof SpritePty) {
-      if (generation === undefined || generation !== pty.answerGeneration) throw new Refusal("prompt-changed");
+      if (generation === undefined || generation !== pty.answerGeneration || !pty.writesNow) throw new Refusal("prompt-changed");
       const echoed = beforeEcho && spriteKeyEcho(beforeEcho, screen(), keys[0]);
       if (reviewedScreen ? !unchanged() && !echoed : screenPrompt()) throw new Refusal("prompt-changed");
     }
@@ -888,10 +889,11 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
       if (!delivery) closePrompt();
       if (answerText !== undefined) {
         await sleep(150);
+        const drawn = pty instanceof SpritePty ? pty.screenCursor : undefined;
+        for (const until = Math.min(Date.now() + 1000, started + 2700); pty instanceof SpritePty && pty.online && !pty.writesNow && Date.now() < until; ) await sleep(20);
+        if (pty instanceof SpritePty && pty.screenCursor !== drawn) throw new Refusal("prompt-changed");
         beforeWrite(false);
-        write(terminal.modes.bracketedPasteMode ? `\x1b[200~${answerText}\x1b[201~` : answerText, false);
-        beforeWrite(false);
-        write("\r", true);
+        write((terminal.modes.bracketedPasteMode ? `\x1b[200~${answerText}\x1b[201~` : answerText) + "\r", true);
       }
     }
     const complete = () => {

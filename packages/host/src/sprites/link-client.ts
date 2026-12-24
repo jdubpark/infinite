@@ -71,6 +71,7 @@ export class SpriteLinkClient {
   get screenCursor() { return this.tail !== undefined && this.cursor >= this.tail ? this.cursor : undefined; }
   get inputGeneration() { return this.screenCursor !== undefined && this.cursor === this.received ? this.screenVersion : undefined; }
   get answerGeneration() { return this.connected && this.inputGeneration !== undefined ? this.generation : undefined; }
+  get writesNow() { return this.connected && this.sent === this.acknowledged + this.queue.size && !this.stream?.writableNeedDrain; }
 
   async prepareInput(prompt: () => string | undefined) {
     if (this.screenCursor === undefined || this.cursor === this.received || !this.connected) return this.inputGeneration;

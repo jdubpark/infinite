@@ -102,7 +102,7 @@ export class SpriteInputs {
       notify?.();
     }
     return {
-      frame(final: boolean): FrameReceipt {
+      frame(final: boolean, replayable = true): FrameReceipt {
         issued = true;
         return {
           numbered(n) {
@@ -111,7 +111,7 @@ export class SpriteInputs {
             record(append, pending, "uncertain");
           },
           replay(lastOut) {
-            if (!retired && screenCursor !== undefined && screenCursor === lastOut) return true;
+            if (replayable && !retired && screenCursor !== undefined && screenCursor === lastOut) return true;
             if (!retired) {
               retired = true;
               record(append, pending, "uncertain", true);

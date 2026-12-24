@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { unsealWith, writeSealed } from "./vault.js";
 import type { TeamCommand, TeamMember, TeamPermissionDecision, TeamPermissionRecoveryOutcome, TeamPermissionRecoveryRequest, TeamPermissionRecoveryStep, TeamRun } from "./team-types.js";
 import { pruneMemberPromptSections } from "./team-prompts.js";
+import { planCredentialRefusal } from "./team-plan-credentials.js";
 import { TEAM_ROLE_VALUES } from "./team-role.js";
 import type { EntryIngestQueue } from "./team-entry-ingest.js";
 import type { TeamSaveTracker } from "./team-activity.js";
@@ -28,7 +29,7 @@ export const missingAgentReportReason = "An agent exited without a valid structu
 const wrongAgentReportReason = "An agent's report does not match its assigned role.";
 function roleAcceptsReport(role: TeamMember["role"], kind: NonNullable<TeamMember["report"]>["kind"]) {
   const expected: Record<TeamMember["role"], string[]> = {
-    "permission-coordinator": ["permission-decision"], "project-manager": ["plan", "explore", "read", "no-change"], scout: ["findings", "read", "read-result"],
+    "permission-coordinator": ["permission-decision"], "project-manager": ["plan", "plan-credential-refusal", "explore", "read", "no-change"], scout: ["findings", "read", "read-result"],
     implementer: ["result", "escalate"], integrator: ["result"], reviewer: ["review"], delivery: ["delivery", "delivery-repair", "delivery-reconciliation", "pull-request"], "intent-checker": ["intent-check"], evaluator: ["verdict"], judge: ["judgement"],
   };
   return Object.hasOwn(expected, role) && (kind === "question" || kind === "blocked" || expected[role].includes(kind));
@@ -319,6 +320,13 @@ export class TeamRestore {
       const id = file.slice(0, -7);
       const stored = unsealWith(this.host.key, `team:${id}`, readFileSync(join(this.host.directory, file), "utf8"), parseStoredTeam(id));
       pruneMemberPromptSections(stored, stored.run.members); this.host.records.set(id, stored); this.host.activity.seed(stored);
+      let screened = false;
+      for (const member of stored.run.members) {
+        if (member.report?.kind !== "plan" || member.status === "stopped") continue;
+        const refusal = planCredentialRefusal(member.report);
+        if (refusal) { member.report = refusal; screened = true; }
+      }
+      if (screened) this.host.save(stored);
       this.setAsideDamagedReads(stored);
       if (stored.run.blackboard?.tools === true) for (const member of stored.run.members) if (member.entryTools === true) this.host.entryQueue.add(stored.run.id, member.memberId);
       if (this.host.options?.events && stored.ledgerStatus === undefined) stored.ledgerStatus = stored.run.status;

@@ -104,7 +104,8 @@ export async function restoreSprite(config: Bootstrap, dir: string, journal: Jou
           }
         }
       } else if (type === "team-report" && typeof data.requestId === "string") {
-        report = { requestId: data.requestId, digest: createHash("sha256").update(JSON.stringify(data)).digest("hex") };
+        report = { requestId: data.requestId, digest: typeof data.refusedPlanDigest === "string"
+          ? data.refusedPlanDigest : createHash("sha256").update(JSON.stringify(data)).digest("hex") };
       } else if (type === "team-entry") {
         const { entry, requestId } = data;
         if (typeof requestId !== "string" || !entry || typeof entry !== "object" || !("body" in entry))

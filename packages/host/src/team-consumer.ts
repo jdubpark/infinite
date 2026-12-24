@@ -20,6 +20,7 @@ import { ENRICH_LIMIT, isBenignEnrichError, type TeamDiagnostics } from "./team-
 import { deliveryBranchMatches, deliveryInspectionHash, type DeliveryReconciliationReport } from "./team-recovery.js";
 import { planRunObjective, runObjectiveNote } from "./objective-runs.js";
 import { applyTeamBriefTitle, assertPlannerCapacity, plannedTasks, plannerCorrectionFeedback } from "./team-planning.js";
+import { planCredentialRefusal, requestPlanRewrite } from "./team-plan-credentials.js";
 import { validateGoalTaskCriterionRefs } from "./team-goal-criteria.js";
 import { advanceDeliveryReviewLineage, rebaseDeliveryReviewLineage, workspaceContributorFamilies } from "./delivery-review.js";
 import { carryReviewedHead, isAncestorCommit, recordCarriedMerge } from "./team-carry.js";
@@ -265,7 +266,7 @@ export class TeamConsumer {
       }
       return;
     }
-    const expected = member.role === "project-manager" ? ["plan", "explore", "no-change"] : member.role === "scout" ? ["findings"] : member.role === "reviewer" ? ["review"] : member.role === "delivery" ? ["delivery", "delivery-repair", "delivery-reconciliation", "pull-request"] : member.role === "implementer" ? ["result", "escalate"] : ["result"];
+    const expected = member.role === "project-manager" ? ["plan", "plan-credential-refusal", "explore", "no-change"] : member.role === "scout" ? ["findings"] : member.role === "reviewer" ? ["review"] : member.role === "delivery" ? ["delivery", "delivery-repair", "delivery-reconciliation", "pull-request"] : member.role === "implementer" ? ["result", "escalate"] : ["result"];
     if (!expected.includes(report.kind)) { this.host.block(stored, new TeamError(409, "wrong-agent-report", "An agent's report does not match its assigned role."), member); return; }
     if (report.kind === "no-change") {
       if (this.host.verdicts.holdNoChange(stored, member)) return;
@@ -346,6 +347,8 @@ export class TeamConsumer {
         this.host.event(stored, `${task.title} escalated to ${profile.label}; the stopped member's partial work was preserved.`);
       }, member); return;
     }
+    const refusal = planCredentialRefusal(report);
+    if (refusal) return requestPlanRewrite(this.host, stored, member, refusal);
     if (report.kind === "plan") {
       validateTeamPlan(report.tasks);
       try { validateGoalTaskCriterionRefs(report.tasks, member.goalCriteriaPlan, run.goal?.record); }

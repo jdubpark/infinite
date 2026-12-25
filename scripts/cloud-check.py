@@ -944,9 +944,10 @@ def main() -> int:
         try:
             current = (
                 admission_error is None
-                and (tip is None or advertised_tip(root, *args.require_tip) == tip)
                 and origin_url(root) == origin and common_dir_hash(root) == common_hash
                 and local_snapshot_matches(root, metadata, mode, approved)
+                and origin_url(root) == origin and common_dir_hash(root) == common_hash
+                and (tip is None or advertised_tip(root, *args.require_tip) == tip)
             )
         except (OSError, RuntimeError, UnicodeError, ValueError):
             current = False

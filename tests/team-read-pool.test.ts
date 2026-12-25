@@ -52,6 +52,7 @@ test("read admission authenticates the sender, refuses unsupported work and pres
   const requester = { role: "project-manager" as const, memberId: pm.memberId };
   const invalid = [
     { body, memberId: randomUUID(), code: "not-granted" },
+    { body: request([read("discarded", { instructions: ["fm2", "x".repeat(20)].join("_") })]), code: "not-granted" },
     { body, memberId: addMember(stored.run, "implementer").memberId, code: "not-granted" },
     { body: request([read("index", { agentProfileId: "unknown" })]), code: "unknown-profile" },
     { body: request([read("first"), read("second", { instructions: " Read the FIRST contract " })]), code: "repeated-step" },
@@ -81,6 +82,26 @@ test("read admission authenticates the sender, refuses unsupported work and pres
   for (const name of ["second", "third"]) assert.ok(admit(pool, stored, addMember(stored.run, "project-manager"), request([read(name)])).ok);
   const fourth = admit(pool, stored, addMember(stored.run, "project-manager"), request([read("fourth")]));
   assert.ok(!fourth.ok && fourth.code === "invalid-request" && fourth.errors[0]?.code === "not-granted");
+});
+
+test("read settlement drops unsafe failure reasons and partial evidence before storing either step", () => {
+  const { stored, pm, pool } = fixture();
+  const text = ["fm2", "s".repeat(20)].join("_");
+  assert.ok(admit(pool, stored, pm, request([read("blocked"), read("list", { output: "list" })], 2)).ok);
+  const [blocked, list] = pool.nextReadySteps(stored);
+  const scout = start(pool, stored, blocked!);
+  start(pool, stored, list!);
+  assert.ok(pool.failMemberStep(stored, scout.memberId, text));
+  assert.ok(pool.settleStep(stored, list!.requestId, "list", "partial", randomUUID(), 0,
+    { summary: "discarded-summary", evidence: [{ source: "source", observation: text }] }).ok);
+  const settled = stored.run.reads!.requests[0]!;
+  assert.equal(settled.status, "ended");
+  for (const step of settled.phases[0]!.steps) {
+    assert.deepEqual([step.status, step.output, step.items], ["failed", undefined, undefined]);
+    assert.match(stored.readFindings![`${settled.id}:${step.id}`]!.reason!, /Remove credential-shaped text.*Sprite token/);
+  }
+  assert.ok(!JSON.stringify(stored).includes(text));
+  assert.ok(!pool.formatFindingsFeedback(stored)!.includes("discarded-summary"));
 });
 
 test("list children receive the typed item after restart and repeated step names resolve to their own request", () => {
@@ -146,7 +167,7 @@ test("a lead funds one level and one return attempt, then releases unused reserv
   assert.equal(fresh.grantFor(restored, pm.memberId).allowanceLeft, 37);
 });
 
-function simulate(seed: number, mutation?: "allowance" | "concurrency") {
+function simulate(seed: number, mutation?: "allowance" | "concurrency" | "forget-refusal") {
   let { stored, pool, pm } = fixture();
   let random = seed;
   const pick = (size: number) => {
@@ -157,7 +178,7 @@ function simulate(seed: number, mutation?: "allowance" | "concurrency") {
   assert.ok(admit(pool, stored, pm, work).ok);
   const pending = new Set(work.phases[0]!.steps.map(step => step.id));
   const active = new Map<string, { id: string; attempts: number }>();
-  let spent = 0;
+  let spent = 0, refused = 0;
   if (mutation === "allowance") stored.run.reads!.requests[0]!.phases[0]!.steps.pop();
   if (mutation === "concurrency") {
     for (const spec of Object.values(stored.readSpecs![stored.run.reads!.requests[0]!.id]!)) delete spec.requestConcurrency;
@@ -177,13 +198,21 @@ function simulate(seed: number, mutation?: "allowance" | "concurrency") {
       const [step, member] = [...active][pick(active.size)]!;
       const retries = pool.canRetry(stored, member.id);
       assert.equal(retries, member.attempts < 2);
-      if (retries && pick(3) !== 0) {
+      if (retries && (!refused || pick(3) !== 0)) {
+        const partial = pick(2) === 0;
+        const result = pool.settleResult(stored, member.id, { ...finding, partial, summary: ["fm2", "a".repeat(20)].join("_") }, randomUUID());
+        assert.ok(!result.ok && result.code === "invalid-result" && result.message.includes("Sprite token"));
+        assert.equal(stored.readFindings?.[`${stored.run.reads!.requests[0]!.id}:${step}`], undefined);
+        refused++;
         const replacement = addMember(stored.run, "scout");
         const requestId = stored.run.reads!.requests[0]!.id;
         assert.ok(pool.markStarted(stored, requestId, step, replacement.memberId).ok);
         assert.equal(pool.failMemberStep(stored, member.id, "Late first-attempt failure"), false);
         active.set(step, { id: replacement.memberId, attempts: 2 });
         spent++;
+        stored = structuredClone(stored); pool = new TeamReadPool();
+        if (mutation === "forget-refusal") pool.findMemberStep(stored.run, replacement.memberId)!.step.memberIds.shift();
+        assert.equal(pool.canRetry(stored, replacement.memberId), false, "a refused result still costs an attempt after restart");
       } else {
         assert.ok(pool.failMemberStep(stored, member.id, "Read source unavailable"));
         active.delete(step);
@@ -194,10 +223,12 @@ function simulate(seed: number, mutation?: "allowance" | "concurrency") {
   assert.equal(pool.grantFor(stored, pm.memberId).allowanceLeft, 40 - spent);
 }
 
-test("seeded starts, retries, failures and restores preserve funded attempts and request concurrency", () => {
+test("seeded starts, retries, failures and restores preserve funded attempts and request concurrency", t => {
+  t.diagnostic("read pool seeds 1 through 32");
   for (let seed = 1; seed <= 32; seed++) {
     try { simulate(seed); } catch (error) { assert.fail(`Read pool seed ${seed}: ${String(error)}`); }
   }
   assert.throws(() => simulate(1, "allowance"), /funded attempts and pending steps/);
   assert.throws(() => simulate(1, "concurrency"), /request concurrency/);
+  assert.throws(() => simulate(1, "forget-refusal"), /a refused result still costs an attempt after restart/);
 });

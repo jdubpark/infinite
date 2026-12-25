@@ -13,7 +13,8 @@ import { TeamError, TeamService } from "../packages/host/src/teams.js";
 import { MissionService, type ProjectGroupLookup } from "../packages/host/src/missions.js";
 import type { Config } from "../packages/host/src/types.js";
 import type { CreateTeam, NativeContinuation, TeamAssignment, TeamLineup, TeamView } from "../packages/host/src/team-types.js";
-import type { CreateMission, MissionLineup, MissionReport } from "../packages/host/src/mission-types.js";
+import type { CreateMission, Mission, MissionLineup, MissionReport, RecordedMissionReport } from "../packages/host/src/mission-types.js";
+import { recordMissionReport } from "../packages/host/src/worker-team-report.js";
 import type { MissionMessage } from "../packages/host/src/team-prompts.js";
 import type { MissionReviewDestination } from "../packages/host/src/mission-review.js";
 import { emptyRollup, type UsageRollup } from "../packages/host/src/team-usage.js";
@@ -107,7 +108,7 @@ export function scriptedMissionHarness(options?: { configure?: (config: Config) 
   options?.configure?.(config);
   type CoordinatorRequest = { requestId: string; prompt: string; continuation?: NativeContinuation };
   const attempts: { sessionId: string; assignment: TeamAssignment; prompt: string; request: CoordinatorRequest }[] = [];
-  const reports = new Map<string, { report: MissionReport; note?: string }>();
+  const reports = new Map<string, { report: RecordedMissionReport; note?: string }>();
   const signals = new Map<string, SignalEvent[]>(), attention = new Map<string, Attention>();
   const stateReads = new Map<string, number>(), sessionStatuses = new Map<string, "running" | "exited">();
   const nativeSessions = new Map<string, { id: string; source: "hook" }>();
@@ -300,6 +301,13 @@ export function scriptedMissionHarness(options?: { configure?: (config: Config) 
     messages: async (n: number) => parse((await attempt(n)).prompt, "Messages since your last attempt (JSON): "),
     state: async (n: number) => parse((await attempt(n)).prompt, "Mission state (JSON): "),
     report: async (n: number, report: MissionReport, note?: string) => { reports.set((await attempt(n)).sessionId, { report, ...(note === undefined ? {} : { note }) }); },
+    submit: async (n: number, report: MissionReport, note?: string) => {
+      const { sessionId, assignment } = await attempt(n);
+      const { runId: missionId, memberId, revision } = assignment;
+      const body = { requestId: randomUUID(), missionId, memberId, revision, report, note };
+      recordMissionReport(body, assignment, sessionStatuses.get(sessionId) === "running", undefined, value => reports.set(sessionId, value));
+      return reports.get(sessionId)!;
+    },
     endTurn: async (n: number, at?: Date) => { signal((await attempt(n)).sessionId, { kind: "turn-end" }, at); },
     signal: async (n: number, data: Signal) => signal((await attempt(n)).sessionId, data),
     quietScreen: async (n: number) => {

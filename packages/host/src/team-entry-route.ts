@@ -7,6 +7,8 @@ import { findSecret, type SecretClass } from "./evidence/secret-scan.js";
 import type { EvidenceDb } from "./evidence/types.js";
 import { ENTRY_ROLES } from "./entry-roles.js";
 import { HookPayloadError, type HookReply } from "./hooks.js";
+import { readStepRefusal } from "./team-plan-credentials.js";
+import { assignedReadScout } from "./team-read-pool.js";
 import { privateSearchAuthors, type SearchAuthor } from "./team-search-visibility.js";
 import type { TeamAssignment, TeamRole, TeamRun } from "./team-types.js";
 
@@ -134,6 +136,14 @@ export function createEntryRoute(options: EntryRouteOptions): { handle(body: unk
         const secret = findSecret({ entry }, options.own());
         if (secret) {
           throw refuse(422, `entry-secret at ${secret.path}: this field looks like ${SECRET_CLASSES[secret.cls]}. Remove it and post again.`);
+        }
+        if (team.role === "scout" && entry.kind === "finding") {
+          const reason = readStepRefusal(entry);
+          if (reason) {
+            const run = options.readRun();
+            if (!run) throw refuse(503, ENTRY_REFUSALS["entry-unavailable"]);
+            if (assignedReadScout(run, team)) throw refuse(422, `entry-secret: ${reason}`);
+          }
         }
         const first = accepted.get(requestId);
         if (first) return first;

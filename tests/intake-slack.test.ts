@@ -319,14 +319,17 @@ test("a mention from another workspace, from a bot, or that is not a mention is 
 });
 
 test("a redelivered envelope yields one answer", { timeout: 90000 }, async () => {
-  const { sh, s, close } = await scriptedSurface();
+  const log = collector();
+  const failure = new Error("The disk is full.");
+  const { sh, s, close } = await scriptedSurface({ log: log.log });
   try {
     const { id } = await sh.create();
     await sh.report(1, { kind: "question", question: "Skip empty rows?", options: ["Skip", "Write blanks"] });
     await until(() => sh.get(id), mission => mission.status === "needs-input");
     s.store.create(intakeRecord(ISSUE, "started", { thread: BINDING, missionId: id }));
     await s.surface.start(); await s.connected();
-    await waitFor(async () => s.texts(), list => list.length === 2);
+    await sentMessages(s, 2);
+    assert.equal(s.texts().length, 2);
     const before = sh.get(id).revision;
     const update = s.store.update.bind(s.store);
     let failHandledWrite = true;
@@ -335,18 +338,23 @@ test("a redelivered envelope yields one answer", { timeout: 90000 }, async () =>
       change(draft);
       if (failHandledWrite && draft.inbound.filter(item => item.handledAt).length > handled) {
         failHandledWrite = false;
-        throw new Error("The disk is full.");
+        throw failure;
       }
     });
     const envelope = await s.slack.emit(mention("1"));
     await until(() => sh.get(id), mission => Boolean(mission.decisions[0].answer));
-    await until(() => failHandledWrite, failed => !failed);
-    await delay(300);
+    await until(() => log.calls, calls => calls.some(call => call.error === failure));
+    const acknowledgements = () => s.slack.acks().filter(id => id === envelope).length;
+    await until(acknowledgements, count => count === 1);
     assert.equal(s.store.get(ISSUE)!.inbound[0].handledAt, undefined, "The failed write leaves the answer replayable");
     assert.ok(!s.texts().includes("Received your answer to Q1."), "No receipt is posted before the handled entry is saved");
     await s.slack.redeliver(envelope);
-    await waitFor(async () => s.texts(), texts => texts.includes("Received your answer to Q1."));
-    await delay(500);
+    await sentMessages(s, 3);
+    assert.ok(s.store.get(ISSUE)!.inbound[0].handledAt);
+    assert.equal(s.store.get(ISSUE)!.inbound[0].outcome, "answered");
+    await s.slack.redeliver(envelope);
+    await until(acknowledgements, count => count === 3);
+    assert.equal(s.store.get(ISSUE)!.messages.filter(item => item.kind === "reply").length, 1, "The replay queues no second receipt");
     assert.equal(s.store.get(ISSUE)!.inbound.length, 1, "The redelivered envelope adds no entry");
     assert.equal(sh.get(id).decisions[0].answer, "Skip", "The question is answered once");
     assert.equal(sh.get(id).revision, before + 1, "The answer advanced the revision once");

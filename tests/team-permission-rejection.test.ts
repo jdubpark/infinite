@@ -14,17 +14,19 @@ import { fixture } from "./team-fixture.js";
 
 const cases = [
   { provider: "claude", feedback: false, silent: false, title: "Claude receives the fixed notice and Enter after plain No and starts another turn" },
+  { provider: "claude", feedback: false, silent: false, second: true, title: "the notice is not typed into a second Claude dialog, and the rejection is still recorded" },
   { provider: "codex", feedback: true, silent: false, title: "Codex still receives the fixed notice and Enter through its feedback option" },
   { provider: "codex", feedback: false, silent: true, title: "plain No sends no text to Codex" },
 ] as const;
 
-for (const { provider, feedback, silent, title } of cases) {
+for (const { provider, feedback, silent, title, ...rest } of cases) {
+  const second = "second" in rest;
   test(title, { timeout: 90_000 }, async t => {
     const f = await fixture("rejection", undefined, {}, { noServer: true });
     const { config } = f.host;
     const inputFile = join(f.receipts, "terminal-input");
     config.agents[provider] = { command: process.execPath, args: [
-      resolve("tests/fixtures/team-rejection-agent.mjs"), provider, feedback ? "feedback" : "plain", silent ? "silent" : "continue", inputFile,
+      resolve("tests/fixtures/team-rejection-agent.mjs"), provider, feedback ? "feedback" : "plain", second ? "second" : silent ? "silent" : "continue", inputFile,
     ] };
     config.attention = { hooks: { claude: true, codex: true }, idleAfterMs: 20_000, limitConfirmMs: 30_000 };
     const agent = permissionAgentFixture(config.projects[0]!);
@@ -64,6 +66,15 @@ for (const { provider, feedback, silent, title } of cases) {
       }), { code: "text-not-accepted" });
     }
 
+    if (provider === "codex" && !feedback) {
+      const evidenceHash = permissionEvidenceHash(prompt);
+      await assert.rejects(manager.answerAgentPermission(session, manager.meta(session).session.team!, {
+        deliveryId: randomUUID(), requestId: randomUUID(), choice: "reject", option: option.index,
+        notice, prompt, evidenceHash, targetCwd: realpathSync(member.cwd),
+        expiresAt: new Date(Date.now() + 10_000).toISOString(), authorityHash: evidenceHash, current: () => true,
+      }), { code: "text-not-accepted" });
+    }
+
     agent.delegation.delegate("workspace-one", { requestId: randomUUID() }, { deviceId: "owner-device" });
     teams.usePermissionAgent(agent);
     const decided = await waitFor(tick, run => Boolean(run.permissionAgentDecisions?.length) || run.status === "blocked", 20_000);
@@ -74,17 +85,21 @@ for (const { provider, feedback, silent, title } of cases) {
     assert.equal(decision.code, "uncertain");
     assert.equal(decision.promptId, prompt.id);
     assert.equal(decision.sessionId, session);
-    const withText = provider === "claude" || feedback;
+    const withText = (provider === "claude" || feedback) && !second;
     const expected = "\x1b[B".repeat(option.index) + "\r" + (withText ? notice + "\r" : "");
     const input = () => existsSync(inputFile) ? readFileSync(inputFile, "utf8") : "";
     await waitFor(async () => input(), bytes => bytes.length >= expected.length);
     assert.equal(input(), expected);
     const signals = () => manager.events(session, prompt.id, 100, new Set(["signal"])).events;
-    const answers = signals().filter(event => event.data.kind === "answer");
+    const answers = await waitFor(async () => signals().filter(event => event.data.kind === "answer"), list => list.length > 0);
     assert.equal(answers.length, 1);
     assert.equal(answers[0]!.data.result, "closed");
     assert.deepEqual(answers[0]!.data.option, { index: option.index, label: option.label });
     assert.equal(answers[0]!.data.text, withText);
+    if (second) {
+      assert.equal(input().slice(expected.length, expected.length + notice.length) === notice, false);
+      return;
+    }
     if (!silent) {
       await waitFor(async () => signals(), events => events.some(event =>
         event.seq > answers[0]!.seq && event.data.kind === "turn-start" && event.data.prompt === notice));

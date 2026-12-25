@@ -887,15 +887,22 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
       if (attention.prompt?.id === prompt.id)
         record({ kind: "prompt-closed", promptId: prompt.id, reason: "answered-here", label: chosen.label }, "host");
     };
+    let typed = false;
     if (result === "closed") {
       if (!delivery) closePrompt();
       if (answerText !== undefined) {
-        await sleep(150);
-        const drawn = pty instanceof SpritePty ? pty.screenCursor : undefined;
-        for (const until = Math.min(Date.now() + 1000, started + 2700); pty instanceof SpritePty && pty.online && !pty.writesNow && Date.now() < until; ) await sleep(20);
-        if (pty instanceof SpritePty && pty.screenCursor !== drawn) throw new Refusal("prompt-changed");
-        beforeWrite(false);
-        write((terminal.modes.bracketedPasteMode ? `\x1b[200~${answerText}\x1b[201~` : answerText) + "\r", true);
+        try {
+          await sleep(150);
+          const drawn = pty instanceof SpritePty ? pty.screenCursor : undefined;
+          for (const until = Math.min(Date.now() + 1000, started + 2700); pty instanceof SpritePty && pty.online && !pty.writesNow && Date.now() < until; ) await sleep(20);
+          if (pty instanceof SpritePty && pty.screenCursor !== drawn) throw new Refusal("prompt-changed");
+          beforeWrite(false);
+          if (plainClaudeNotice && attention.prompt) throw new Refusal("prompt-changed");
+          write((terminal.modes.bracketedPasteMode ? `\x1b[200~${answerText}\x1b[201~` : answerText) + "\r", true);
+          typed = true;
+        } catch (error) {
+          if (!plainClaudeNotice || !(error instanceof Refusal)) throw error;
+        }
       }
     }
     const complete = () => {
@@ -903,7 +910,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
         if (delivery && result === "closed") closePrompt();
         record({
           kind: "answer", promptId: prompt.id, requestId: request.requestId,
-          option: { index: chosen.index, label: chosen.label }, text: result === "closed" && answerText !== undefined, result,
+          option: { index: chosen.index, label: chosen.label }, text: typed, result,
         }, "host");
       }
       if (!delivery) {

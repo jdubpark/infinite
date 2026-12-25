@@ -8,7 +8,7 @@ import { WebSocket } from "ws";
 import { terminalConnection } from "../packages/host/src/client-transport.js";
 import { hashToken } from "../packages/host/src/config.js";
 import { connectTerminals } from "../packages/host/src/terminal-stream.js";
-import { workerCall } from "../packages/host/src/ipc.js";
+import { workerCall, type WorkerError } from "../packages/host/src/ipc.js";
 import { runnerDirectory } from "../packages/host/src/sprites/launch-guest.js";
 import { SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
 import {
@@ -732,7 +732,7 @@ async function blockAfterOptionKey(t: TestContext, env: Member, text = "stop") {
   const prompt = asking.attention.prompt!;
   const feedback = { op: "answer", requestId: randomUUID(), promptId: prompt.id, revision: prompt.revision, text } as const;
   const call = () => workerCall<Receipt & { result?: string }>(manager.socketTarget, sessionId, feedback, 12_000);
-  const pending = call().catch(error => ({ state: "refused", result: (error as { code?: string }).code })).then(reply => {
+  const pending = call().catch((error: WorkerError) => ({ state: "refused" as const, result: error.code, message: error.message })).then(reply => {
     assert.notEqual(reply.result, "still-open", "the setup failed: backpressure was not established in time, " +
       "so the worker stopped waiting for the dialog to close before the hook replies had blocked the stream");
     return reply;
@@ -788,12 +788,26 @@ test("feedback is refused when the Sprite stream stays blocked past the bound, a
   assert.equal(peer.hellos.length, 1);
 }));
 
+async function waitForFeedbackPoll({ output, saved, events }: Member) {
+  const redraw = async () => {
+    const after = saved().seq;
+    const drawn = output("\r> ");
+    await waitFor(async () => saved().spriteOutSeq, cursor => cursor === drawn);
+    return Date.parse(events(after).find(event => event.type === "output")!.at);
+  };
+  const closePollMs = 100, screenSettleMs = 150;
+  for (const interval of [closePollMs, screenSettleMs]) {
+    const start = await redraw();
+    await waitFor(redraw, at => at > start + interval);
+  }
+}
+
 test("feedback is refused when output arrives while it waits for a blocked Sprite stream, and nothing is typed onto the new screen", { timeout: 90_000 }, t => withMember(t, async env => {
   const { peer, saved, output, send } = env;
   const { call, pending, closedAt, replies } = await blockAfterOptionKey(t, env, "first line\nsecond line");
   let returned = false;
   void pending.then(() => { returned = true; }, () => {});
-  await new Promise(resolve => setTimeout(resolve, 600));
+  await waitForFeedbackPoll(env);
   const changed = output("\x1b[?2004l\x1b[2J\x1b[H> ");
   await waitFor(async () => saved().spriteOutSeq, cursor => cursor === changed, 20_000);
   assert.deepEqual(peer.inputs, ["\r"]);
@@ -804,6 +818,7 @@ test("feedback is refused when output arrives while it waits for a blocked Sprit
   t.diagnostic("stream released " + (released - closedAt) + " ms after the dialog closed, answer returned " + (Date.now() - released) + " ms later");
   assert.deepEqual([refused.state, refused.result], ["refused", "prompt-changed"],
     "the worker typed " + JSON.stringify(peer.inputs.slice(1)) + " onto a screen that changed while it waited");
+  assert.equal("message" in refused && refused.message, "The Sprite screen changed while feedback was waiting.");
   assert.equal(peer.hellos.length, 1, "the link reconnected, so the refusal does not show output that arrived during the wait");
   const key = { op: "key", key: "tab", requestId: randomUUID() } as const;
   await waitFor(() => send(key), receipt => receipt.state === "delivered", 20_000);

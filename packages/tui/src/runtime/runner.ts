@@ -24,10 +24,11 @@ import {
   detectColorDepth, probeTerminalAppearance, type ProbeInputStream, type ProbeOutputStream,
 } from "../terminal/probe.js";
 import { resolveTheme, type Theme, type ThemePreference } from "../theme/tokens.js";
+import type { FrameRenderOutput } from "../views/frame.js";
 import type { InspectorDataBundle, TeamInspectorData } from "../views/inspector-helpers.js";
 import type { BoardItemMeta, HostStatusSummary, SwarmRenderData, ViewRenderContext } from "../views/view-types.js";
 import { createWorkbenchScreenRenderer } from "../views/workbench-screen.js";
-import { DecisionFrames, presented, type DecisionFrame } from "./decision-frames.js";
+import { DecisionFrames, type DecisionFrame, type DrawnDecision } from "./decision-frames.js";
 import {
   adaptInputEvent, selectedBoardItem, type AdaptedRuntimeEffect,
 } from "./key-adapter.js";
@@ -65,6 +66,7 @@ export interface WorkbenchOutputStream extends TerminalOutputStream, ProbeOutput
 
 export interface WorkbenchRenderContext {
   state: WorkbenchState;
+  needsDecisionNotice?: (frame: DrawnDecision) => boolean;
   theme: Theme;
   composer: ComposerState;
   nowMs: number;
@@ -81,7 +83,7 @@ export interface WorkbenchRenderContext {
 export type WorkbenchScreenRenderer = (
   grid: CellGrid,
   ctx: WorkbenchRenderContext,
-) => { cursor?: { x: number; y: number } };
+) => FrameRenderOutput;
 
 export interface XtermPreviewHandlers {
   onSnapshot: (ansi: string, cols?: number, rows?: number) => void;
@@ -258,6 +260,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     const inspectorData = buildInspectorData();
     return {
       state,
+      needsDecisionNotice: decisionFrames.needsNotice,
       theme,
       composer: composerState,
       nowMs: now(),
@@ -269,10 +272,10 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
 
   const paintFrame = () => {
     if (exited || suspended) return;
-    const presenting = presented(state);
     const w = currentCols(), h = currentRows();
     if (buffer.width !== w || buffer.height !== h) buffer.resize(w, h);
-    const rendered = renderer(buffer.back, buildCurrentRenderContext());
+    const ctx = buildCurrentRenderContext();
+    const rendered = renderer(buffer.back, ctx);
     const cursor: CursorDirective = rendered.cursor
       ? { x: rendered.cursor.x, y: rendered.cursor.y, visible: true }
       : { x: 0, y: 0, visible: false };
@@ -280,7 +283,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     if (diff.output.length > 0) {
       try { stdout.write(diff.output); framesRendered += 1; } catch { buffer.invalidate(); return; }
     }
-    decisionFrames.paint(presenting);
+    decisionFrames.paint(rendered.decision, ctx.state);
   };
 
   const scheduler = new FrameScheduler(paintFrame, { frameIntervalMs, now });
@@ -314,7 +317,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         escapeTimer = undefined;
         if (exited || suspended) return;
         for (const flushed of decoder.flushEscape()) {
-          processInputEvent(flushed);
+          processInputEvent(flushed, origin);
           if (exited) break;
         }
         if (!exited && !suspended) { scheduler.requestFrame(); scheduler.flushNow(); }
@@ -854,6 +857,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   const processInputEvent = (event: InputEvent, origin?: DecisionFrame): void => {
     const editing = composer;
     const before = editing.getState();
+    const previousStatus = state.statusMessage;
     const unseen = decisionFrames.unseen(state, true);
     for (const effect of adaptInputEvent(event, state, before, { now: now(), lastCtrlCAt, unseen })) {
       applyEffect(effect);
@@ -862,6 +866,8 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     if (editing === composer && composerScopeKey.startsWith("decision:")) {
       decisionFrames.edit(composerScopeKey, before.serializedText, composer.getSerializedText(), origin);
     }
+    if (event.type === "key" && decisionFrames.acknowledgeNotice(origin)
+      && previousStatus === DECISION_DRIFT_NOTICE && state.statusMessage === previousStatus) setStatus(null);
   };
 
   const onExternalAbort = () => requestExit("abort");

@@ -101,7 +101,7 @@ export function createWorkbenchScreenRenderer(
       ...(receiptText !== undefined ? { receiptText } : {}),
     };
 
-    const renderMain = (targetGrid: CellGrid, bodyRect: Rect, frameCtx: ViewRenderContext): void => {
+    const renderMain = (targetGrid: CellGrid, bodyRect: Rect, frameCtx: ViewRenderContext) => {
       if (deep?.kind === "team") {
         renderTeamView(targetGrid, bodyRect, inspectorCtx);
         return;
@@ -119,8 +119,7 @@ export function createWorkbenchScreenRenderer(
           renderBoardView(targetGrid, bodyRect, frameCtx);
           break;
         case "decisions":
-          renderDecisionsView(targetGrid, bodyRect, frameCtx);
-          break;
+          return renderDecisionsView(targetGrid, bodyRect, frameCtx);
         case "swarm":
           renderSwarmView(targetGrid, bodyRect, frameCtx);
           break;
@@ -133,6 +132,6 @@ export function createWorkbenchScreenRenderer(
       }
     };
 
-    return renderWorkbenchFrame(grid, viewCtx, renderMain, renderOverlay);
+    return renderWorkbenchFrame(grid, viewCtx, renderMain, renderOverlay, ctx.needsDecisionNotice);
   };
 }

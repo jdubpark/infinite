@@ -1,12 +1,25 @@
 import { activeQueueDecision, answerRevision, decisionTargetKey } from "../state/decision-queue.js";
-import { currentDeepView } from "../state/store.js";
-import type { MutationEntry, QueueDecision, WorkbenchState } from "../state/types.js";
+import { currentDeepView, topOverlay } from "../state/store.js";
+import type { MutationEntry, OverlayState, QueueDecision, WorkbenchState } from "../state/types.js";
 
 export type DecisionFrame = {
   signature: string;
   targetKey: string;
   revision: ReturnType<typeof answerRevision>;
 };
+
+type InlineDecision = Extract<OverlayState, { kind: "decision-inline" }>;
+
+export type DrawnDecision = DecisionFrame & { content: string };
+
+export function decisionFrame(state: WorkbenchState, decision: QueueDecision, inline?: InlineDecision): DecisionFrame {
+  const revision = answerRevision(decision);
+  return {
+    signature: JSON.stringify([state.activeWorkspace, currentDeepView(state)?.kind, decision.key, revision, inline?.revision]),
+    targetKey: decisionTargetKey(decision.key),
+    revision,
+  };
+}
 
 export function presented(state: WorkbenchState, forKeys = false): DecisionFrame | undefined {
   const top = [...state.overlays].reverse().find(item => item.kind !== "slash" && item.kind !== "mention");
@@ -16,26 +29,41 @@ export function presented(state: WorkbenchState, forKeys = false): DecisionFrame
   const active = activeQueueDecision(state.decisions);
   const decision = inline ? state.decisions.decisions.find(item => item.key === inline.decisionKey) : active;
   if (!decision || (forKeys && decision.key !== active?.key)) return undefined;
-  const revision = answerRevision(decision);
-  return {
-    signature: JSON.stringify([state.activeWorkspace, deep?.kind, decision.key, revision, inline?.revision]),
-    targetKey: decisionTargetKey(decision.key),
-    revision,
-  };
+  return decisionFrame(state, decision, inline);
 }
 
 export class DecisionFrames {
-  private shown?: DecisionFrame;
+  private shown?: DrawnDecision;
+  private pendingNotice?: DecisionFrame;
   private readonly drafts = new Map<string, { text: string; revision: DecisionFrame["revision"] }>();
   private awaitingPaint = false;
 
-  get painted(): DecisionFrame | undefined {
+  get painted(): DrawnDecision | undefined {
     return this.shown;
   }
 
-  paint(frame: DecisionFrame | undefined): void {
+  readonly needsNotice = (frame: DrawnDecision): boolean => {
+    const pending = this.pendingNotice;
+    if (pending?.targetKey === frame.targetKey && pending.revision === frame.revision) return true;
+    const previous = this.shown;
+    return previous?.targetKey === frame.targetKey && previous.revision !== frame.revision && previous.content === frame.content;
+  };
+
+  paint(frame: DrawnDecision | undefined, state: WorkbenchState): void {
+    const overlay = topOverlay(state);
+    if (overlay?.kind === "slash" || overlay?.kind === "mention") {
+      frame = this.unseen(state) ? undefined : this.shown;
+    }
+    if (frame) this.pendingNotice = this.needsNotice(frame) ? frame : undefined;
     if (frame?.signature !== this.shown?.signature) this.shown = frame;
+    else if (frame && this.shown) this.shown.content = frame.content;
     this.awaitingPaint = false;
+  }
+
+  acknowledgeNotice(origin: DecisionFrame | undefined): boolean {
+    if (!this.pendingNotice || origin !== this.shown) return false;
+    this.pendingNotice = undefined;
+    return !this.awaitingPaint;
   }
 
   holdEnter(scope: string): boolean {
@@ -85,5 +113,6 @@ export class DecisionFrames {
       if (!live.has(key)) this.drafts.delete(key);
     }
     if (this.painted && !live.has(this.painted.targetKey)) this.shown = undefined;
+    if (this.pendingNotice && !live.has(this.pendingNotice.targetKey)) this.pendingNotice = undefined;
   }
 }

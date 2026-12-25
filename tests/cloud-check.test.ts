@@ -32,7 +32,11 @@ if os.environ.get("FIXTURE_ANDROID_HOME"):
     os.environ["ANDROID_HOME"] = os.environ["FIXTURE_ANDROID_HOME"]
 if os.environ.get("MUTATE_SOURCE"):
     from pathlib import Path
-    Path(os.environ["MUTATE_SOURCE"]).write_text("changed\n")
+    source = Path(os.environ["MUTATE_SOURCE"])
+    if os.environ["MUTATION"] == "mode":
+        source.chmod(source.stat().st_mode ^ 0o200)
+    else:
+        source.write_text("changed\n")
 drops = os.environ.get("FIXTURE_DROPPED_CONNECTIONS")
 if drops and os.path.getsize(drops):
     os.truncate(drops, os.path.getsize(drops) - 1)
@@ -297,11 +301,17 @@ test("a passing cloud project command is rejected when its source changes in fli
   installFixtureSsh(bin);
 
   const proof = "require('node:assert/strict').equal(require('node:fs').readFileSync('tracked', 'utf8'), 'before\\n'); console.log('cloud command passed')";
-  const result = spawnSync("python3", [client, "--runner", "fixture-runner", "--project-command", "--", "node", "-e", proof], { cwd: repo, env, encoding: "utf8" });
-  assert.equal(result.status, 3, result.stdout + result.stderr);
-  assert.match(result.stdout + result.stderr, /STALE/);
-  assert.match(result.stdout, /cloud command passed/);
-  assert.equal(readFileSync(join(repo, "tracked"), "utf8"), "changed\n");
+  for (const mutation of ["contents", "mode"]) {
+    writeFileSync(env.MUTATE_SOURCE, "before\n");
+    const result = spawnSync("python3", [client, "--runner", "fixture-runner", "--project-command", "--", "node", "-e", proof], {
+      cwd: repo, env: { ...env, MUTATION: mutation }, encoding: "utf8",
+    });
+    assert.equal(result.status, 3, result.stdout + result.stderr);
+    assert.match(result.stdout + result.stderr, /STALE/);
+    assert.match(result.stdout, /cloud command passed/);
+    if (mutation === "mode") assert.equal(git("status", "--porcelain"), "");
+    else assert.equal(readFileSync(env.MUTATE_SOURCE, "utf8"), "changed\n");
+  }
 });
 
 test("a conflicting workspace or unconfirmed guest receives no checkout bytes", (t) => {

@@ -272,7 +272,22 @@ def file_record(root: Path, relative: str) -> tuple[dict[str, object], tarfile.T
     return record, member, content
 
 
-def working_tree_archive(root: Path, entries: list[dict[str, object]], approved: dict[str, str]) -> tuple[bytes, dict[str, dict[str, object]], int]:
+class TarDigest:
+    def __init__(self) -> None:
+        self.sha256 = hashlib.sha256()
+        self.size = 0
+
+    def write(self, data: bytes) -> int:
+        self.sha256.update(data)
+        self.size += len(data)
+        return len(data)
+
+    def tell(self) -> int:
+        return self.size
+
+
+def write_working_tree(root: Path, entries: list[dict[str, object]], approved: dict[str, str],
+                       output: io.BytesIO | TarDigest) -> tuple[dict[str, dict[str, object]], int]:
     tracked = {str(entry["path"]) for entry in entries}
     untracked_raw = git(root, "ls-files", "--others", "--exclude-standard", "-z")
     untracked: list[str] = []
@@ -293,8 +308,7 @@ def working_tree_archive(root: Path, entries: list[dict[str, object]], approved:
         untracked.append(path)
 
     files: dict[str, dict[str, object]] = {}
-    data = io.BytesIO()
-    with tarfile.open(fileobj=data, mode="w", format=tarfile.PAX_FORMAT) as archive:
+    with tarfile.open(fileobj=output, mode="w", format=tarfile.PAX_FORMAT) as archive:
         for path in sorted(tracked.union(untracked)):
             candidate = root / path
             if candidate.parent.resolve() != candidate.parent:
@@ -317,7 +331,7 @@ def working_tree_archive(root: Path, entries: list[dict[str, object]], approved:
                 archive.addfile(member)
             else:
                 archive.addfile(member, io.BytesIO(content or b""))
-    return data.getvalue(), files, omitted
+    return files, omitted
 
 
 def source_pack(root: Path, base_oid: str, entries: list[dict[str, object]]) -> bytes:
@@ -395,7 +409,7 @@ def toolchain_pin(root: Path, mode: str = "npm") -> bytes:
     return (json.dumps(pin, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
-def capture(root: Path, cwd: Path, argv: list[str], worker: Path, project: Path, mode: str) -> dict[str, bytes]:
+def capture(root: Path, cwd: Path, argv: list[str], worker: Path, project: Path, mode: str) -> tuple[dict[str, bytes], dict]:
     base_oid = git(root, "rev-parse", "HEAD").decode("ascii").strip()
     head_ref = git(root, "symbolic-ref", "-q", "HEAD", check=False).decode().strip() or None
     toolchain = toolchain_pin(root, mode)
@@ -406,7 +420,8 @@ def capture(root: Path, cwd: Path, argv: list[str], worker: Path, project: Path,
     entries = index_entries(root, approved)
     status, omitted_status = status_entries(root)
     pack = source_pack(root, base_oid, entries)
-    archive, files, omitted_files = working_tree_archive(root, entries, approved)
+    archive = io.BytesIO()
+    files, omitted_files = write_working_tree(root, entries, approved, archive)
     validate_git_state(root, entries, list(files))
     if omitted_status != omitted_files:
         raise RuntimeError("private untracked paths changed during snapshot capture")
@@ -417,7 +432,7 @@ def capture(root: Path, cwd: Path, argv: list[str], worker: Path, project: Path,
         "npm-shell.sh": (worker.parent / "npm-shell.sh").read_bytes(),
         "toolchain.json": toolchain,
         "source.pack": pack,
-        "working-tree.tar": archive,
+        "working-tree.tar": archive.getvalue(),
     }
     hashes = {name: hashlib.sha256(value).hexdigest() for name, value in payload.items()}
     metadata = {
@@ -436,18 +451,19 @@ def capture(root: Path, cwd: Path, argv: list[str], worker: Path, project: Path,
     after_ref = git(root, "symbolic-ref", "-q", "HEAD", check=False).decode().strip() or None
     after_entries = index_entries(root, approved)
     after_status, after_omitted_status = status_entries(root)
-    after_archive, after_files, after_omitted_files = working_tree_archive(root, after_entries, approved)
+    after_archive = TarDigest()
+    after_files, after_omitted_files = write_working_tree(root, after_entries, approved, after_archive)
     after_toolchain = toolchain_pin(root, mode)
-    if (base_oid, entries, status, omitted_files, archive, files) != (
+    if (base_oid, entries, status, omitted_files, hashes["working-tree.tar"], files) != (
         after_oid,
         after_entries,
         after_status,
         after_omitted_status,
-        after_archive,
+        after_archive.sha256.hexdigest(),
         after_files,
     ) or after_ref != head_ref or after_omitted_files != omitted_files or after_toolchain != toolchain:
         raise RuntimeError("working tree changed during snapshot capture; retry after edits stop")
-    return payload
+    return payload, metadata
 
 
 def outer_archive(payload: dict[str, bytes]) -> bytes:
@@ -730,20 +746,20 @@ def advertised_tip(root: Path, remote: str, branch: str) -> str:
     return oid.lower()
 
 
-def local_snapshot_matches(root: Path, payload: dict[str, bytes]) -> bool:
-    metadata = json.loads(payload["snapshot.json"])
+def local_snapshot_matches(root: Path, metadata: dict) -> bool:
     head = git(root, "rev-parse", "HEAD").decode("ascii").strip()
     ref = git(root, "symbolic-ref", "-q", "HEAD", check=False).decode().strip() or None
     approved = approved_config_inputs(root)
     entries = index_entries(root, approved)
     status, omitted_status = status_entries(root)
-    archive, files, omitted_files = working_tree_archive(root, entries, approved)
+    archive = TarDigest()
+    files, omitted_files = write_working_tree(root, entries, approved, archive)
     validate_git_state(root, entries, list(files))
     return (
         head == metadata["base_oid"] and ref == metadata["head_ref"]
         and entries == metadata["index"] and status == metadata["status"]["entries"]
         and omitted_status == metadata["status"]["omitted_untracked"]
-        and archive == payload["working-tree.tar"] and files == metadata["files"]
+        and archive.sha256.hexdigest() == metadata["sha256"]["working-tree.tar"] and files == metadata["files"]
         and omitted_files == metadata["status"]["omitted_untracked"]
     )
 
@@ -869,16 +885,16 @@ def main() -> int:
             if second_target is not None:
                 candidate_groups.append([transport_for(second_target)])
 
-        payload = capture(root, cwd, argv, worker, project, mode)
+        payload, metadata = capture(root, cwd, argv, worker, project, mode)
         if origin_url(root) != origin or common_dir_hash(root) != common_hash:
             raise RuntimeError("STALE repository identity changed before transfer")
-        metadata = json.loads(payload["snapshot.json"])
         tip = advertised_tip(root, *args.require_tip) if args.require_tip else None
         if tip is not None and tip != metadata["base_oid"]:
             print("STALE required remote tip differs from captured HEAD", file=sys.stderr, flush=True)
             return 3
         archive = outer_archive(payload)
         envelope = hashlib.sha256(payload["snapshot.json"]).hexdigest()
+        del payload
         digest = hashlib.sha256(archive).hexdigest()
         state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
         results = []
@@ -888,9 +904,10 @@ def main() -> int:
             alias, code, receipt = line.dispatch_in_order(candidates, places, digest, attempt)
             results.append({"runner": alias, "exit": code, "receipt": receipt})
             print(f"RUNNER {alias} exit={code}", flush=True)
+        del archive
 
         try:
-            current = origin_url(root) == origin and common_dir_hash(root) == common_hash and local_snapshot_matches(root, payload)
+            current = origin_url(root) == origin and common_dir_hash(root) == common_hash and local_snapshot_matches(root, metadata)
             if tip is not None:
                 current = current and advertised_tip(root, *args.require_tip) == tip
         except (OSError, RuntimeError, UnicodeError, ValueError):

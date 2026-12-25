@@ -23,20 +23,21 @@ export default function UnderstandingIndex() {
   const poll = usePoll(async () => {
     if (!connection) return null;
     try {
-      return { connection: key, denied: false, groups: await api<ProjectGroupList>(connection, "/project-groups") };
+      return { connection: key, machine: machineScope(connection), denied: false, groups: await api<ProjectGroupList>(connection, "/project-groups") };
     } catch (error) {
       if (error instanceof ApiError && [401, 403].includes(error.status)) {
-        closeMachine(connection);
-        return { connection: key, denied: true, groups: { groups: [], suggestions: [] } satisfies ProjectGroupList };
+        if (error.status === 403) closeMachine(connection);
+        return { connection: key, machine: machineScope(connection), denied: true, groups: { groups: [], suggestions: [] } satisfies ProjectGroupList };
       }
       throw error;
     }
   }, 5000, [connection, key]);
   const result = poll.data?.connection === key ? poll.data : null;
-  const [closed, setClosed] = useState<typeof result>(null);
+  const held = poll.data;
+  const [closed, setClosed] = useState<typeof held>(null);
   useEffect(() => watchClosures(closure => {
-    if (connection && closure.workspaceId === undefined && closure.machine === machineScope(connection)) setClosed(result);
-  }), [connection, result]);
+    if (closure.workspaceId === undefined && closure.machine === held?.machine) setClosed(held);
+  }), [held]);
   const denied = result !== null && (result.denied || result === closed);
   const groups = denied ? [] : result?.groups.groups ?? [];
   const visible = groups.filter(group => !group.hidden);

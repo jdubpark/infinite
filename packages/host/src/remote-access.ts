@@ -5,7 +5,7 @@ import type { IncomingMessage, Server } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
 import {
-  createCipherChannel, createServerHello, equalBytes, HANDSHAKE_TIMEOUT_MS, keyFromHash,
+  createCipherChannel, createRefusal, createServerHello, equalBytes, HANDSHAKE_TIMEOUT_MS, keyFromHash,
   matchesClientHello, MAX_FRAME_BYTES, MAX_PENDING_REQUESTS, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
   MAX_TERMINAL_STREAMS, MAX_TERMINAL_BUFFERED_BYTES, MAX_EVENTS_STREAMS, MAX_EVENTS_BUFFERED_BYTES,
   MAX_EVENTS_EVENT_BYTES,
@@ -213,7 +213,7 @@ export function connectRemoteAccess(server: Server, config: Config): () => void 
   const tokenKeys = () => config.tokens.map(device => keyFromHash(device.hash));
 
   const peer = (send: (text: string, onSent?: () => void) => boolean, terminate: () => void) => {
-    let channel: CipherChannel | undefined, authenticatedKey: Uint8Array | undefined, dead = false, pending = 0, lastId = 0;
+    let channel: CipherChannel | undefined, authenticatedKey: Uint8Array | undefined, dead = false, refused = false, pending = 0, lastId = 0;
     const controllers = new Set<AbortController>();
     const terminals = new Map<string, WebSocket>();
     const eventStreams = new Map<string, { controller: AbortController; buffered: number }>();
@@ -420,7 +420,7 @@ export function connectRemoteAccess(server: Server, config: Config): () => void 
     }
     function receive(text: string) {
       try {
-        if (dead || text.length > MAX_REQUEST_FRAME) { close(); return; }
+        if (dead || refused || text.length > MAX_REQUEST_FRAME) { close(); return; }
         const frame: unknown = JSON.parse(text);
         if (!channel) {
           const hello = parseClientHello(frame);
@@ -428,7 +428,11 @@ export function connectRemoteAccess(server: Server, config: Config): () => void 
           const candidates = tokenKeys();
           authenticatedKey = candidates.find(key => matchesClientHello(key, hello));
           for (const key of candidates) if (key !== authenticatedKey) key.fill(0);
-          if (!authenticatedKey) throw new Error("Unknown device");
+          if (!authenticatedKey) {
+            refused = true;
+            if (!send(JSON.stringify(createRefusal()))) close();
+            return;
+          }
           const welcome = createServerHello(authenticatedKey, hello, machineId!, randomBytes);
           channel = createCipherChannel(authenticatedKey, hello, welcome, "server", { aead: nodeRemoteAead });
           if (!send(JSON.stringify(welcome))) close();

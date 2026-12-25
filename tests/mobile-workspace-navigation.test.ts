@@ -494,6 +494,48 @@ describe("mobile workspace navigation", () => {
     assert.equal(await page.getByLabel("Find a workspace or repository").count(), 0);
   });
 
+  test("a device key rejected on another request clears the saved overview of that machine", async t => {
+    const { page, button } = await open("/understanding/library");
+    t.after(() => page.close());
+    await page.getByText("Reads books offline.").waitFor();
+    await page.route("**/api/**", route => route.abort());
+    await pollUntil(page.getByText(/Offline · cached overview/));
+    await page.route("**/api/halt", route => route.fulfill({ status: 401, json: { code: "device-refused" } }));
+    await pollUntil(page.getByRole("heading", { name: "Access unavailable" }));
+    await page.route("**/api/halt", route => route.abort());
+    await button("Try again").click();
+    await pollUntil(page.getByText("No saved brief. Pull to retry."));
+    assert.equal(await page.getByText(/cached overview/).count(), 0);
+  });
+
+  test("a machine that rejects the device key after the owner switches away stays hidden on return", async t => {
+    const { page } = await open("/understanding");
+    t.after(() => page.close());
+    const rows = page.getByRole("button", { name: /^Open architecture for/ });
+    await rows.first().waitFor();
+    const select = (id: string) => page.evaluate(machine => (window as unknown as { selectMachine(id: string): void }).selectMachine(machine), id);
+    const gate = Promise.withResolvers<void>();
+    t.after(() => gate.resolve());
+    const endpoint = `${origin}/api/project-groups`;
+    await page.route(endpoint, async route => {
+      await gate.promise;
+      await route.fulfill({ status: 401, json: { error: "Expired" } });
+    });
+    const asked = page.waitForRequest(endpoint);
+    await page.clock.fastForward(5100);
+    await asked;
+    await select("den");
+    await rows.first().waitFor({ state: "detached" });
+    const answered = page.waitForResponse(endpoint);
+    gate.resolve();
+    await (await answered).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve(null))));
+    await page.route("**/api/**", route => route.abort());
+    await select("studio");
+    await page.getByText("This device no longer has access to this machine.").waitFor();
+    assert.equal(await rows.count(), 0);
+  });
+
   test("a rejected component save shows the other device's description before it can be sent again", async t => {
     const { page, button } = await open("/understanding/library?component=reader");
     t.after(() => page.close());

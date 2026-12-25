@@ -1,7 +1,7 @@
 import {
   acceptServerHello, createCipherChannel, createClientHello, HANDSHAKE_TIMEOUT_MS, MAX_FRAME_BYTES,
   MAX_PENDING_REQUESTS, MAX_REQUEST_BYTES, MAX_TERMINAL_STREAMS, MAX_TERMINAL_BUFFERED_BYTES, MAX_EVENTS_STREAMS,
-  object, remoteSocketUrl, systemRandomBytes, tokenKey, UUID,
+  isRefusal, object, remoteSocketUrl, systemRandomBytes, tokenKey, UUID,
   type CipherAead, type CipherChannel, type RandomBytes, type RemoteMethod, type RemoteRequest, type RemoteTerminalCommand, type RemoteEventsCommand, type TerminalInput,
 } from "./protocol.js";
 
@@ -162,6 +162,10 @@ export function createRemoteClient(connection: RemoteConnection, options: Remote
         if (typeof event.data !== "string" || event.data.length > MAX_FRAME_BYTES) throw new Error("Invalid remote frame");
         const frame: unknown = JSON.parse(event.data);
         if (conn.state === "connecting") {
+          if (isRefusal(frame)) {
+            disconnect(new RemoteError("This machine does not recognize this device key. Pair this device again.", 401, undefined, "device-refused"));
+            return;
+          }
           const welcome = acceptServerHello(key, hello, frame);
           const channel = createCipherChannel(key, hello, welcome, "client", options.aead ? { aead: options.aead } : undefined);
           clearTimeout(conn.timer);

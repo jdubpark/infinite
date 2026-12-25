@@ -78,6 +78,12 @@ export class ApiError extends Error {
   }
 }
 
+const refusalListeners = new Set<(connection: Connection) => void>();
+export function watchRefusals(listener: (connection: Connection) => void) {
+  refusalListeners.add(listener);
+  return () => { refusalListeners.delete(listener); };
+}
+
 export type ControlCode = "control-busy" | "control-lost";
 export class ControlRefusal extends ApiError {
   constructor(
@@ -125,6 +131,7 @@ export async function api<T>(
         const value = error.body as { error?: string; code?: string; attention?: Attention } | undefined;
         const code = value?.code ?? value?.error ?? error.code;
         if (code === "control-busy" || code === "control-lost") throw new ControlRefusal(error.message, code);
+        if (error.status === 401) for (const notify of refusalListeners) notify(connection);
         throw new ApiError(error.message, error.status, code, value?.attention);
       }
       throw error;

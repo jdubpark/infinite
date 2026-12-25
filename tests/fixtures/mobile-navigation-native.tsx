@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { View } from "./mobile-feed-native";
 
 export * from "./mobile-feed-native";
@@ -25,7 +25,17 @@ export async function digestStringAsync(algorithm: string, value: string) {
 
 export const SafeAreaView = View;
 export const connection = { id: "studio", url: location.origin, token: "fixture" };
-export const useSharedMachine = () => ({ connection, loaded: true });
+let selected = connection;
+const selections = new Set<() => void>();
+function watchSelection(changed: () => void) {
+  selections.add(changed);
+  return () => { selections.delete(changed); };
+}
+Object.assign(window, { selectMachine(id: string) {
+  selected = id === connection.id ? connection : { ...connection, id, url: `${location.origin}/${id}` };
+  for (const changed of selections) changed();
+} });
+export const useSharedMachine = () => ({ connection: useSyncExternalStore(watchSelection, () => selected), loaded: true });
 
 type Target = { pathname: string; params: Record<string, string> };
 type Screen = { url: URL; focused: boolean; push: (target: Target) => void };

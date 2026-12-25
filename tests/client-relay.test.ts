@@ -47,6 +47,11 @@ async function testRelay(t: TestContext) {
       req.socket.prependOnceListener("data", () => host.socket.destroy());
     });
   };
+  const closeHellos = () => {
+    const drop = (req: IncomingMessage) => { req.socket.prependOnceListener("data", () => req.socket.destroy()); };
+    relay.server.on("upgrade", drop);
+    return () => { relay.server.off("upgrade", drop); };
+  };
   t.after(() => {
     assert.equal(httpRequests, 0);
     for (const req of upgrades) {
@@ -54,11 +59,11 @@ async function testRelay(t: TestContext) {
       assert.ok(!req.headers.authorization);
     }
   });
-  return { root, machineId, origin, relay: { url: origin, tokenFile }, ready, upgrades, upgradeTimes, hosts, dropHostOnNextHello };
+  return { root, machineId, origin, relay: { url: origin, tokenFile }, ready, upgrades, upgradeTimes, hosts, dropHostOnNextHello, closeHellos };
 }
 
 test("the paired CLI shares a relay channel for session requests and terminal control without replaying writes", { timeout: 60000 }, async t => {
-  const { machineId, origin, relay, ready, upgrades, upgradeTimes, hosts, dropHostOnNextHello } = await testRelay(t);
+  const { machineId, origin, relay, ready, upgrades, upgradeTimes, hosts, dropHostOnNextHello, closeHellos } = await testRelay(t);
   const host = await inProcessHost({ configure(config) {
     config.machine = { id: machineId, label: "Test machine" };
     config.remote = { enabled: true, relay };
@@ -147,23 +152,34 @@ test("the paired CLI shares a relay channel for session requests and terminal co
         await waitFor(async () => output, text => text.includes("Reconnected to the same session"));
         assert.equal(hosts.length, 2);
         assert.doesNotMatch(output, /Check the paired device key/);
-        const beforeRevocation = upgrades.length;
-        const saved = host.config.tokens;
-        host.config.tokens = saved.filter(device => device.role !== "owner");
+        const beforeClosures = upgrades.length;
+        const reopenHellos = closeHellos();
+        upgrades.at(-1)!.socket.destroy();
         try {
           assert.equal((await once(child, "close"))[0], 1, output);
-          const attempts = upgradeTimes.slice(beforeRevocation);
+          const attempts = upgradeTimes.slice(beforeClosures);
           assert.equal(attempts.length, 3);
           assert.ok(attempts[1] - attempts[0] >= 1400 && attempts[2] - attempts[1] >= 1400);
           assert.match(output, /authentication three times\. Check the paired device key/);
-          await assert.rejects(api.request("/me"), {
-            code: "handshake-closed", message: "Machine closed the connection during authentication.",
-          });
           assert.match((await cli("sync", "--status")).stdout, /host unreachable/);
-        } finally { host.config.tokens = saved; }
+        } finally { reopenHellos(); }
       }
     } finally { if (child.exitCode === null) child.kill(); }
   }
+  const saved = host.config.tokens;
+  const revoked = spawn(process.execPath, [...entry, "monitor", requestId], { env, timeout: 22000 });
+  let revokedOutput = "";
+  for (const stream of [revoked.stdout, revoked.stderr]) stream.on("data", chunk => { revokedOutput += chunk; });
+  try {
+    await waitFor(async () => revokedOutput, text => text.includes("Live session connected. Monitoring"));
+    const beforeRevocation = upgrades.length;
+    host.config.tokens = saved.filter(device => device.role !== "owner");
+    assert.equal((await once(revoked, "close"))[0], 1, revokedOutput);
+    assert.equal(upgrades.length, beforeRevocation + 1);
+    assert.match(revokedOutput, /Terminal access was refused\. Check the paired device key/);
+    await assert.rejects(createClientApi(config).request("/me"), { status: 401, code: "device-refused" });
+    assert.match((await cli("sync", "--status")).stdout, /host returned HTTP 401/);
+  } finally { host.config.tokens = saved; if (revoked.exitCode === null) revoked.kill(); }
   const connection = terminalConnection(transport, requestId, 0, new AbortController().signal,
     { control: true, clientId: api.clientId });
   const pages = connection.pages();

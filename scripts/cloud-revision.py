@@ -624,7 +624,7 @@ def verified_tree(config: dict, state: Path, tree: str, command_digest: str) -> 
     return verified
 
 
-def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner: str | None, leases: ExitStack) -> bool:
+def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner: str | None, leases: ExitStack) -> bool | None:
     queue_lock_path = job_path.with_suffix(".queue.lock")
     with leases:
         with queue_lock(queue_lock_path):
@@ -634,8 +634,9 @@ def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner
             if job.get("configDigest") != digest:
                 raise RevisionError("queued event belongs to a different enrollment")
             heads = load_heads(config, state)
-            if (assigned_runner is not None and is_capacity_wait_recoverable(job_path, job, config)
-                    and not HEADS.sha_superseded(job, heads, digest)):
+            if assigned_runner is not None and is_capacity_wait_recoverable(job_path, job, config):
+                if HEADS.sha_superseded(job, heads, digest):
+                    return None
                 evidence = preserve_terminal_evidence(job_path, job)
                 publish_current(config, sha, "pending", "Cloud verification queued", api)
                 job.setdefault("terminalEvidence", evidence)
@@ -684,13 +685,13 @@ def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner
             launcher_args = [config["launcher"], "--runner", assigned_runner]
             if mode == "command":
                 launcher_args.extend(["--project-command", "--", *check])
-            receipt_dir = effective_state_home() / config["workspace"] / "cloud-check/receipts"
             snapshot = prepare_snapshot(config, state, sha)
             try:
                 job["tree"] = git(snapshot, "rev-parse", "HEAD^{tree}")
                 verified = verified_tree(config, state, job["tree"], command_sha256(check))
-                prior_receipts = {path.name for path in receipt_dir.iterdir()} if receipt_dir.is_dir() else set()
                 if verified is None:
+                    receipt_dir = effective_state_home() / config["workspace"] / "cloud-check/receipts"
+                    prior_receipts = {path.name for path in receipt_dir.iterdir()} if receipt_dir.is_dir() else set()
                     exit_code, output_bytes, preempted = execute_launcher(
                         launcher_args, snapshot, config, state, job_path, queue_lock_path, job, digest,
                     )

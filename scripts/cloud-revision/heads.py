@@ -290,11 +290,29 @@ def delivery_superseded(delivery: dict, sha: str, branches: dict, pulls: dict, c
     return type(delivery_at) is int and closed_entry["closedAt"] >= delivery_at
 
 
-def sha_superseded(job: dict, heads: dict | None, digest: str) -> bool:
+class HeadIndex(NamedTuple):
+    active_shas: set[str]
+    branches_by_sha: dict[str, list[dict]]
+    pulls_by_sha: dict[str, list[dict]]
+
+
+def index_heads(heads: dict) -> HeadIndex:
+    def by_sha(entries: dict) -> dict[str, list[dict]]:
+        grouped = {}
+        for entry in entries.values():
+            grouped.setdefault(entry["sha"], []).append(entry)
+        return grouped
+
+    return HeadIndex(active_head_shas(heads), by_sha(heads.get("branches", {})), by_sha(heads.get("pulls", {})))
+
+
+def sha_superseded(job: dict, heads: dict | None, digest: str, *, index: HeadIndex | None = None) -> bool:
     if not isinstance(heads, dict) or heads.get("configDigest") != digest:
         return False
     sha = job.get("sha")
-    if not isinstance(sha, str) or not SHA.fullmatch(sha) or sha in active_head_shas(heads):
+    if not isinstance(sha, str) or not SHA.fullmatch(sha):
+        return False
+    if sha in (index.active_shas if index is not None else active_head_shas(heads)):
         return False
     _, _, latest_sec, exact_latest = job_timestamps(job)
     observed_started = heads.get("observedStartedAt")
@@ -308,16 +326,20 @@ def sha_superseded(job: dict, heads: dict | None, digest: str) -> bool:
     return bool(deliveries) and all(delivery_superseded(item, sha, branches, pulls, closed) for item in deliveries)
 
 
-def is_superseded(job: dict, heads: dict | None, digest: str) -> bool:
-    return job.get("result") not in {"success", "failure", "error"} and sha_superseded(job, heads, digest)
+def is_superseded(job: dict, heads: dict | None, digest: str, *, index: HeadIndex | None = None) -> bool:
+    return job.get("result") not in {"success", "failure", "error"} and sha_superseded(job, heads, digest, index=index)
 
 
-def job_priority(job_path: Path, job: dict, heads: dict | None, digest: str) -> tuple[int, int, str]:
+def job_priority(job_path: Path, job: dict, heads: dict | None, digest: str, *,
+                 index: HeadIndex | None = None) -> tuple[int, int, str]:
     first_ns, latest_ns, latest_sec, exact_latest = job_timestamps(job)
-    if not isinstance(heads, dict) or heads.get("configDigest") != digest:
+    sha = job.get("sha")
+    if not isinstance(heads, dict) or heads.get("configDigest") != digest or not isinstance(sha, str):
         return (3, first_ns, job_path.name)
-    sha, branches, pulls = job.get("sha"), heads.get("branches") or {}, heads.get("pulls") or {}
-    matching_pulls = [entry for entry in pulls.values() if entry.get("sha") == sha]
+    if index is None:
+        index = index_heads(heads)
+    branches = heads.get("branches") or {}
+    matching_pulls = index.pulls_by_sha.get(sha, ())
 
     def up_to_date(branch_entry: dict | None) -> bool:
         if not isinstance(branch_entry, dict):
@@ -329,7 +351,7 @@ def job_priority(job_path: Path, job: dict, heads: dict | None, digest: str) -> 
 
     if matching_pulls and any(up_to_date(branches.get(entry.get("ref"))) for entry in matching_pulls):
         return (0, first_ns, job_path.name)
-    if any(entry.get("sha") == sha for entry in branches.values()):
+    if sha in index.branches_by_sha:
         return (1, -latest_ns, job_path.name)
     return (2, -latest_ns, job_path.name) if matching_pulls else (3, first_ns, job_path.name)
 
@@ -363,12 +385,13 @@ def attempt_key(job_path: Path, job: dict) -> AttemptKey:
 
 
 def run_pending(config: dict, state: Path, api: str, *,
-                run_job: Callable[[dict, Path, Path, str, str | None, ExitStack], bool],
+                run_job: Callable[[dict, Path, Path, str, str | None, ExitStack], bool | None],
                 is_capacity_wait_recoverable: Callable[[Path, dict, dict], bool], deps: HeadsDeps) -> int:
     failures, active = 0, {}
     attempted, status_attempts = set(), set()
     settled: dict[Path, tuple[int, int]] = {}
     retry_at: dict[tuple[Path, str], float] = {}
+    exhausted: dict[AttemptKey, set[str]] = {}
     digest = deps.config_digest(config)
     runners = config["runners"]
 
@@ -377,17 +400,25 @@ def run_pending(config: dict, state: Path, api: str, *,
         failures += 1
         print(f"cloud-revision: job failed: {type(error).__name__}: {error}", file=sys.stderr)
 
+    def unsettled_jobs():
+        with os.scandir(state / "jobs") as entries:
+            for entry in entries:
+                if not entry.name.endswith(".json"):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                job_path = Path(entry.path)
+                sig = (st.st_mtime_ns, st.st_size)
+                if settled.get(job_path) != sig:
+                    yield job_path, sig
+
     def scan():
         heads = load_heads(config, state, deps=deps)
+        index = index_heads(heads) if heads is not None and heads.get("configDigest") == digest else None
         runnable, statuses = [], []
-        for job_path in sorted((state / "jobs").glob("*.json")):
-            try:
-                st = job_path.stat()
-            except OSError:
-                continue
-            sig = (st.st_mtime_ns, st.st_size)
-            if settled.get(job_path) == sig:
-                continue
+        for job_path, sig in unsettled_jobs():
             try:
                 job = json.loads(job_path.read_text(encoding="utf-8"))
                 if not isinstance(job, dict) or job.get("configDigest") != digest:
@@ -402,8 +433,10 @@ def run_pending(config: dict, state: Path, api: str, *,
                     if result != "error":
                         settled[job_path] = sig
                         continue
-                    if not is_capacity_wait_recoverable(job_path, job, config) or sha_superseded(job, heads, digest):
+                    if not is_capacity_wait_recoverable(job_path, job, config):
                         settled[job_path] = sig
+                        continue
+                    if sha_superseded(job, heads, digest, index=index):
                         continue
                 elif job.get("superseded") is True:
                     if job.get("pendingPublished") and not job.get("supersededPublished"):
@@ -412,18 +445,19 @@ def run_pending(config: dict, state: Path, api: str, *,
                     else:
                         settled[job_path] = sig
                     continue
-                elif is_superseded(job, heads, digest):
+                elif is_superseded(job, heads, digest, index=index):
                     if key not in status_attempts:
                         statuses.append(key)
                     continue
                 if key not in attempted:
-                    runnable.append((job_priority(job_path, job, heads, digest), key))
+                    runnable.append((job_priority(job_path, job, heads, digest, index=index), key))
             except Exception as error:
                 settled[job_path] = sig
                 record_failure(error)
-        return sorted(runnable), statuses
+        return sorted(runnable), sorted(statuses, key=lambda key: key.path.name)
 
-    def dispatch(key: AttemptKey, *, verify: bool) -> bool:
+    def dispatch(key: AttemptKey, *, verify: bool, excluded: set[str] | None = None) -> bool:
+        nonlocal next_retry
         job_path = key.path
         try:
             with ExitStack() as locks:
@@ -432,8 +466,13 @@ def run_pending(config: dict, state: Path, api: str, *,
                 runner = None
                 if verify:
                     now = time.monotonic()
-                    offers = {name: retry_at.get((job_path, name), 0.0) for name in runners}
-                    for name in sorted((name for name in runners if offers[name] <= now), key=offers.__getitem__):
+                    offers = {name: retry_at.get((job_path, name), 0.0) for name in runners
+                              if excluded is None or name not in excluded}
+                    for name in sorted(offers, key=offers.__getitem__):
+                        if offers[name] > now:
+                            if next_retry is None or offers[name] < next_retry:
+                                next_retry = offers[name]
+                            break
                         path = state / "runners" / f"{name}.lock"
                         if locks.enter_context(try_lease(path, error_cls=deps.error_cls)):
                             runner = name
@@ -460,11 +499,17 @@ def run_pending(config: dict, state: Path, api: str, *,
     with ThreadPoolExecutor(max_workers=len(runners) + 1) as pool:
         while True:
             runnable, statuses = scan()
+            next_retry: float | None = None
             verifying = sum(runner is not None for _, runner in active.values())
             for _, key in runnable:
                 if verifying == len(runners):
                     break
-                if dispatch(key, verify=True):
+                has_fresh_active = any(
+                    runner is not None and runner not in exhausted.get(active_key, ())
+                    for active_key, runner in active.values()
+                )
+                excluded = None if has_fresh_active else exhausted.get(key)
+                if dispatch(key, verify=True, excluded=excluded):
                     verifying += 1
             if len(active) == verifying:
                 for key in statuses:
@@ -472,11 +517,16 @@ def run_pending(config: dict, state: Path, api: str, *,
                         break
             if not active:
                 return failures
-            done, _ = wait(active, timeout=1, return_when=FIRST_COMPLETED)
+            timeout = min(1.0, max(0.0, next_retry - time.monotonic())) if next_retry is not None else 1.0
+            done, _ = wait(active, timeout=timeout, return_when=FIRST_COMPLETED)
             for future in done:
                 key, runner = active.pop(future)
                 try:
-                    if future.result():
+                    capacity_wait = future.result()
+                    if capacity_wait is None:
+                        attempted.discard(key)
+                    elif capacity_wait and runner is not None:
+                        exhausted.setdefault(key, set()).add(runner)
                         retry_at[key.path, runner] = time.monotonic() + CAPACITY_RETRY_SECONDS
                         attempted.discard(key)
                 except Exception as error:

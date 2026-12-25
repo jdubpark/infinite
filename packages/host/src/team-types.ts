@@ -66,6 +66,16 @@ export const teamRetentionSchema = z.object({
 }).strict();
 export type TeamRetention = z.infer<typeof teamRetentionSchema>;
 export const DEFAULT_TEAM_RETENTION: TeamRetention = teamRetentionSchema.parse({});
+export function workspaceRetentionMinutes(status: TeamStatus, policy = DEFAULT_TEAM_RETENTION) {
+  switch (status) {
+    case "merged":
+    case "no-change": return policy.finishedMinutes;
+    case "cancelled": return policy.cancelledMinutes;
+    case "ready-for-review": return policy.reviewHours * 60;
+    case "blocked": return policy.blockedHours * 60;
+    default: return undefined;
+  }
+}
 export function hostClosedBlockedReason(hours: number, lastBlocker?: string) {
   const blocker = lastBlocker?.trim();
   return `Closed by the host after ${hours} ${hours === 1 ? "hour" : "hours"} blocked without owner action.${blocker ? ` Last blocker: ${blocker.length > 500 ? `${blocker.slice(0, 500)}…` : blocker}` : ""}`;

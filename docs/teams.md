@@ -420,6 +420,27 @@ Runs also write run events to the evidence store: `run.created`, `run.blocked`, 
 
 Runs also mirror their reports, integrations, check results, and owner directions into the evidence store as entries, and record each member's launch sizes. The owner reads them with `infinite team entries` and `infinite team entry`. Entries and sizes never change a run.
 
+### Project checkpoints
+
+Read a team's history on the phone or in the `events` field of
+`infinite team status TEAM_ID --json`. The creation event records the autonomy
+mode, who defines the checks and the delivery policy. The host adds one
+checkpoint when a work run enters paused, blocked, cancelled, ready for review,
+merged or no change. Member reports and repeated saves add no checkpoints.
+Evaluation runs skip these hooks.
+
+The checkpoint summarizes the current revision and repair round, integrated
+tasks, recorded file count, scope violations and recovery attempts. The host
+names a verified commit only for a review or merge result whose accepted
+check head and complete command results match the current revision, round,
+commit and required commands. A command that exited successfully before a
+verification interruption cannot establish that result.
+
+The checkpoint reports the retention window or a pending cleanup check. It
+does not authorize removal. The host still checks workspace use and process
+state under the [retention policy](#workspace-retention). Both hooks use the
+existing run save. Neither starts a command, model call or notification.
+
 ### Blackboard and member entry tools
 
 Member entry tools are off by default. `config.teams.blackboard.tools` turns them on. The switch has no default, and it is part of the routine digest, so a routine blocks when it changes. A run pins the switch at creation only when it is `true` and the evidence store is ready. A run created otherwise keeps today's prompts and context files for its whole life. With the switch on, project managers, scouts, implementers, integrators, and reviewers get three tools: `entry_post`, `entry_list`, and `entry_get`. A post is one of `contract`, `finding`, `blocker`, or `handoff`, and a handoff needs the author's own task. Every member entry is a claim by its member, and it never changes an assignment, a scope, or the reporting rules. The session worker refuses a post that holds a private key, a known access token shape, the member's hook token or hook address, or a credential the host gave the session (a GitHub grant, an egress proxy password); the refusal names the field and never repeats the text. Caps per attempt: 20 posts and 64 KiB of bodies, 12 KiB per body, 16 KiB per request, and 256 KiB served across reads, with 200 read calls. A run holds at most 400 member entries. A member's context file carries a digest of at most 4,096 bytes. The owner withdraws an entry with `infinite team entry TEAM_ID ENTRY_ID withdraw`. Members then stop listing and getting it, and the owner still reads its body. The member tools declare their result types in `tools/list`, so a member's program can read a result's fields without printing it first. Each write result also carries its receipt sentence in `message`, because some clients show the model only the structured result.

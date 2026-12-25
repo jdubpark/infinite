@@ -1,4 +1,4 @@
-import { DEFAULT_TEAM_RETENTION, type TeamMember, type TeamPublicationCategory, type TeamRun, type TeamView } from "./team-types.js";
+import { DEFAULT_TEAM_RETENTION, workspaceRetentionMinutes, type TeamMember, type TeamPublicationCategory, type TeamRun, type TeamView } from "./team-types.js";
 import { rm as rmAsync } from "node:fs/promises";
 import { z } from "zod";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -581,10 +581,8 @@ export class TeamRetention {
       const runDirectory = teamRunDirectory(run.workspace);
       const now = this.host.options?.now?.() ?? Date.now();
       const elapsed = Math.max(0, now - Date.parse(retention.statusAt));
-      const retentionMs = run.status === "merged" || run.status === "no-change" ? policy.finishedMinutes * 60000
-        : run.status === "cancelled" ? policy.cancelledMinutes * 60000
-          : run.status === "ready-for-review" ? policy.reviewHours * 3600000
-            : run.status === "blocked" ? policy.blockedHours * 3600000 : undefined;
+      const minutes = workspaceRetentionMinutes(run.status, policy);
+      const retentionMs = minutes === undefined ? undefined : minutes * 60000;
       const removeRunInBackground = (startedAt: string) => this.removeOutsideQueue(stored,
         () => removeTeamWorkspace(runDirectory, this.host.config.teams?.commandPrefix, undefined, this.teamRoot(stored)),
         async () => {

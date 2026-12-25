@@ -30,6 +30,7 @@ import type { RoutingRecorder } from "./routing-recorder.js";
 import { ENTRY_INGEST_MS, EntryIngestQueue } from "./team-entry-ingest.js";
 import { appendRunEvent as runEvent, type ReplacementCause } from "./run-events.js";
 import { teamListItem, type TeamListItem } from "./team-list.js";
+import { projectCheckpoint } from "./team-project-hooks.js";
 import { TeamSaveTracker } from "./team-activity.js";
 import { ProviderLimits } from "./provider-limits.js";
 import type { LinearService } from "./linear.js";
@@ -169,7 +170,7 @@ export function blockedTeamCanResume(input: {
 }
 export class TeamService {
   private readonly records = new Map<string, Stored>();
-  private readonly activity = new TeamSaveTracker();
+  private readonly activity = new TeamSaveTracker(stored => projectCheckpoint(stored, this.consumer, this.config.teams?.retention));
   private readonly retiredRunIds = new Set<string>();
   private readonly queues = new KeyedQueue();
   private readonly pendingCreates = new PendingCreates();
@@ -299,7 +300,6 @@ export class TeamService {
   private view(stored: Stored) { const view = this.views.view(stored); return missingRunExecutionIdentity(this.config, stored.run) ? { ...view, resumable: false, continuable: false } : view; }
   private save(stored: Stored) {
     const retention = this.retentionState(stored);
-    if (retention.status !== stored.run.status) { retention.status = stored.run.status; retention.statusAt = this.retentionNow(); }
     if (this.options?.events) this.emitStatusEvents(stored, retention.statusAt);
     this.endPermissionTask(stored);
     if (!missingRunExecutionIdentity(this.config, stored.run)) this.objectiveTests.mark(stored);

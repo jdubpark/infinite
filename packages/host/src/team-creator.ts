@@ -19,6 +19,7 @@ import { assertTeamworkPath } from "./repo-enrollment.js";
 import { storageShortfall, volumeUsage, type VolumeUsage } from "./storage.js";
 import { digest, timestamp, type TeamKernel } from "./team-kernel.js";
 import { isBenignFenceError, isBenignSourceRefreshError, type TeamDiagnostics } from "./team-diagnostics.js";
+import { projectStart } from "./team-project-hooks.js";
 import { registerPin } from "./team-register.js";
 import { autonomyStartEvent, intentCheckPin, startMode, verdictPin } from "./evaluator-profiles.js";
 import { deliveryReviewLineageAtBase, inheritDeliveryReviewLineage } from "./delivery-review.js";
@@ -229,7 +230,8 @@ export class TeamCreator {
         if (binding) stored.relayAuthorityDigest = binding.ready ? binding.digest : null;
         if (relay?.profileDigest) stored.relayProfileDigest = relay.profileDigest;
         if (run.relayApplied) stored.relayIsolationDigest = relay?.isolationDigest;
-        this.host.records.set(run.id, stored); this.host.event(stored, "Team created; preparing an isolated copy of the configured project.");
+        this.host.records.set(run.id, stored);
+        this.host.event(stored, projectStart(run));
         if (!goal && start.reason) this.host.event(stored, autonomyStartEvent("run", start.reason));
         this.host.emit(stored, "run.created", [], { revision: 1 }, { projectId: run.projectId, purpose: "work", goalId: goal?.id, goalCycle: goal?.cycle,
           missionId: internal?.missionId, handoff: Boolean(internal?.handoff), parentRunId: internal?.baseRunId, lineup: Boolean(lineup), deliveryMode: run.delivery?.mode, ...(run.relayApplied && { relayApplied: true }) });

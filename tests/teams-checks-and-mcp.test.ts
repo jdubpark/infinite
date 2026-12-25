@@ -12,6 +12,8 @@ import { LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON } from "../packages/host/src
 import { git, limitLineup as fallbackLineup, mixedLineup, fixture } from "./team-fixture.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
 
+const checkpoints = (run: Pick<TeamRun, "events">) => run.events.map(event => event.text).filter(text => text.startsWith("Project checkpoint"));
+
 test("a team builds concurrently in isolated copies, stores ordered events, and produces checked, reviewed work without changing its source", { timeout: 120000 }, async () => {
   const f = await fixture();
   const owner = createRemoteClient({ url: f.host.origin, token: f.host.tokens.owner });
@@ -37,6 +39,14 @@ test("a team builds concurrently in isolated copies, stores ordered events, and 
     assert.equal(finished.review?.verdict, "approved");
     assert.ok(finished.checks.length > 0 && finished.checks.every(check => check.status === "passed"));
     assert.deepEqual(finished.tasks.map(task => task.status), ["integrated", "integrated"]);
+    const starts = finished.events.filter(event => event.text.includes("project-defined checks"));
+    assert.equal(starts.length, 1, "the creation retry keeps one policy record");
+    assert.match(starts[0]!.text, /human review/);
+    const history = checkpoints(finished);
+    assert.equal(history.length, 1, "the coordinator, two implementers and reviewer share one checkpoint");
+    assert.ok(history[0]!.includes(`verified commit ${finished.headCommit!.slice(0, 12)}`));
+    assert.match(history[0]!, /integrated 2 of 2 tasks.*2 files.*24 h/);
+    assert.doesNotMatch(history[0]!, /a\.txt|b\.txt|check\.mjs/);
     assert.equal(readFileSync(join(finished.workspace, "a.txt"), "utf8"), "revision 1\n");
     assert.equal(readFileSync(join(finished.workspace, "b.txt"), "utf8"), "revision 1\n");
     assert.equal(git(f.source, "rev-parse", "HEAD"), f.base);
@@ -491,6 +501,7 @@ test("task ownership preserves filename bytes and refuses an out-of-scope file b
     assert.equal(blocked.status, "blocked", JSON.stringify(blocked));
     assert.match(blocked.reason ?? "", /outside its assigned paths/);
     assert.equal(blocked.recovery?.status, "exhausted", "Repeated scope violations exhaust bounded PM diagnosis");
+    assert.match(checkpoints(blocked).at(-1)!, /outside its assigned paths.*2 of 2 recovery attempts/);
     assert.equal(blocked.recovery?.attempts, 2);
     assert.equal(existsSync(join(blocked.workspace, " a.txt")), false, "Rejected out-of-scope edits are never integrated");
     assert.equal(blocked.checks.length, 0, "The scope violation must be detected before verification can fail for a missing file");
@@ -520,6 +531,8 @@ test("a configured check cannot change the canonical integration checkout and Re
     const blocked = await f.settled(created.body.id);
     assert.equal(blocked.status, "blocked", JSON.stringify(blocked));
     assert.ok(blocked.checks.some(check => check.status === "passed"), "The configured check itself exits successfully");
+    assert.match(checkpoints(blocked).at(-1)!, /Verification is unresolved/);
+    assert.doesNotMatch(checkpoints(blocked).at(-1)!, /verified commit/);
     assert.equal(readFileSync(join(blocked.workspace, "a.txt"), "utf8"), "revision 1\n", "verification writes must stay in their disposable copy");
     assert.ok(blocked.events.some(event => /disposable verification workspace: .*\/verification\//.test(event.text)), "the retained verification copy must be discoverable");
     const setupRuns = readFileSync(join(f.receipts, "permission-setup.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
@@ -807,6 +820,8 @@ test("pausing a running check waits for its abort and resumes once without a lat
     const duplicatePause = await f.host.fetchApi(`/teams/${id}/pause`, "owner", pause);
     assert.equal(duplicatePause.body.status, "paused");
     assert.equal(duplicatePause.body.revision, checking.revision);
+    assert.equal(checkpoints(duplicatePause.body).length, 1);
+    assert.match(checkpoints(duplicatePause.body)[0]!, /paused.*Verification is unresolved.*Cleanup awaits process checks/);
     writeFileSync(join(f.receipts, "check-release"), "continue", { mode: 0o600 });
     const resume = { requestId: randomUUID(), revision: checking.revision };
     const resumed = await f.host.fetchApi(`/teams/${id}/resume`, "owner", resume);
@@ -821,6 +836,8 @@ test("pausing a running check waits for its abort and resumes once without a lat
     assert.equal(finished.review?.revision, 2);
     assert.ok(finished.checks.some(check => check.revision === 1 && check.status === "interrupted"));
     assert.ok(finished.checks.filter(check => check.revision === 2).every(check => check.status === "passed"));
+    assert.equal(checkpoints(finished).length, 2);
+    assert.match(checkpoints(finished)[1]!, /revision 2.*verified commit/);
   } finally {
     if (checkPid) { try { process.kill(-checkPid, "SIGKILL"); } catch { } }
     await f.close();
@@ -854,6 +871,8 @@ test("steering cannot disguise a check interrupted by API restart as a new plann
     assert.equal(unchanged.revision, checking.revision);
     assert.deepEqual(unchanged.steering, checking.steering);
     assert.equal(unchanged.members.length, checking.members.length);
+    assert.equal(checkpoints(unchanged).length, 1);
+    assert.match(checkpoints(unchanged)[0]!, /blocked.*Verification was interrupted.*Cleanup awaits process checks/);
     assert.equal(unchanged.review, undefined);
   } finally {
     if (checkPid) { try { process.kill(-checkPid, "SIGKILL"); } catch { } }

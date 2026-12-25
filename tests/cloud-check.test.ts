@@ -61,7 +61,7 @@ function installFixtureSsh(bin: string) {
   writeFileSync(join(bin, "ssh"), fixtureSshScript, { mode: 0o755 });
 }
 
-test("a test host recovers if its first listener address is taken during startup", async (t) => {
+test("a test host recovers if its listener address is taken during startup or restart", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "host-port-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const occupied = join(dir, "occupied-port");
@@ -80,6 +80,18 @@ test("a test host recovers if its first listener address is taken during startup
   const host = await startHost({ env: { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`, OCCUPIED_PORT: occupied } });
   t.after(() => host.stop());
   assert.ok(Number(readFileSync(occupied, "utf8")) > 0);
+  assert.equal((await host.fetchApi("/me")).status, 200);
+
+  await host.stopApi();
+  const previous = host.config.port;
+  rmSync(occupied);
+  const file = join(host.root, "config.json");
+  writeFileSync(file, JSON.stringify({ ...host.config, maxSessions: 7 }));
+  await host.start();
+  assert.equal(Number(readFileSync(occupied, "utf8")), previous);
+  assert.notEqual(host.config.port, previous);
+  assert.equal(host.origin, `http://127.0.0.1:${host.config.port}`);
+  assert.equal(JSON.parse(readFileSync(file, "utf8")).maxSessions, 7);
   assert.equal((await host.fetchApi("/me")).status, 200);
 });
 

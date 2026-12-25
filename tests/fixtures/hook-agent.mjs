@@ -73,6 +73,12 @@ if (mode === "expiring-lease") {
     await sleep(300);
     await permission("git push --force origin main");
   } else if (mode === "answer-race" || mode === "answer-replaced") draw();
+  else if (mode === "respaced") {
+    draw();
+    await gate("respace");
+    const up = HEADER.length + OPTIONS.length - 1;
+    process.stdout.write(`\x1b[${up}A\r\x1b[2K${HEADER[1].replace("rm ", "rm  ")}\x1b[${up}B\r`);
+  }
   else if (mode === "merge") {
     await permission("rm -rf build");
     await sleep(400);

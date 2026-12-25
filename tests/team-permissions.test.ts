@@ -495,22 +495,23 @@ test("permission evidence exceeding the full UTF-8 prompt budget escalates witho
   } finally { await f.close(); }
 });
 
-test("a Codex command redrawn with different spacing is not answered with the reviewed approval", { timeout: 120000 }, async () => {
+test("a Codex command redrawn with different spacing is a new request that the reviewed approval does not answer", { timeout: 120000 }, async () => {
   const f = await fixture("permissions-codex-respace", permissionLineup);
   try {
     const created = await f.host.fetchApi("/teams", "owner", f.create());
     assert.ok([200, 201].includes(created.status), JSON.stringify(created.body));
-    const reviewing = await waitFor(() => f.get(created.body.id), run =>
-      run.permissionDecisions?.some(decision => decision.status === "reviewing") &&
+    const reviewing = await waitFor(() => f.get(created.body.id), run => run.permissionDecisions?.some(decision => decision.status === "reviewing") &&
       existsSync(join(f.receipts, `${run.id}.judge-ready`)) && existsSync(join(f.receipts, `${run.id}.target-ready`)), 60000);
-    const target = reviewing.members.find(member => member.memberId === reviewing.permissionDecisions[0].targetMemberId)!;
+    const reviewed = reviewing.permissionDecisions[0], target = reviewing.members.find(member => member.memberId === reviewed.targetMemberId)!;
     writeFileSync(join(f.receipts, `${reviewing.id}.target-change`), "change", { mode: 0o600 });
-    await waitFor(async () => (await f.host.fetchApi(`/sessions/${target.sessionId}`)).body.screen ?? "", screen => screen.includes("$ npm run  check"), 10000);
+    const redrawn = await waitFor(async () => (await f.host.fetchApi(`/sessions/${target.sessionId}`)).body.attention?.prompt, prompt =>
+      prompt !== undefined && prompt.id !== reviewed.promptId && prompt.hash !== reviewed.promptHash && (prompt.detail ?? "").includes("$ npm run  check"), 10000);
     writeFileSync(join(f.receipts, `${reviewing.id}.judge-release`), "release", { mode: 0o600 });
-    const escalated = await waitFor(() => f.get(reviewing.id), run => run.permissionDecisions?.[0]?.status === "escalated", 30000);
-    assert.equal(escalated.permissionDecisions[0].receipt, undefined);
-    assert.match(escalated.permissionDecisions[0].reason ?? "", /nothing was sent/);
-    assert.equal(escalated.permissionDecisions.length, 1, "the redrawn prompt keeps its identity and stays with the user");
+    const fresh = await waitFor(() => f.get(reviewing.id), run =>
+      run.permissionDecisions?.[0]?.status === "escalated" && Boolean(run.permissionDecisions[1]?.coordinatorMemberId), 30000);
+    const [first, second] = fresh.permissionDecisions;
+    assert.deepEqual([first.id, first.receipt, second.reusedFromDecisionId], [reviewed.id, undefined, undefined], "the reviewed approval is neither delivered nor reused");
+    assert.deepEqual([second.promptId, second.promptHash, second.evidenceHash], [redrawn.id, redrawn.hash, permissionEvidenceHash(redrawn)], "the fresh review is bound to the redrawn request");
   } finally { await f.close(); }
 });
 

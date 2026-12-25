@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { unsealWith, writeSealed } from "./vault.js";
 import type { TeamCommand, TeamMember, TeamPermissionDecision, TeamPermissionRecoveryOutcome, TeamPermissionRecoveryRequest, TeamPermissionRecoveryStep, TeamRun } from "./team-types.js";
 import { pruneMemberPromptSections } from "./team-prompts.js";
-import { planCredentialRefusal } from "./team-plan-credentials.js";
+import { planCredentialRefusal, refusedReportKind } from "./team-plan-credentials.js";
 import { TEAM_ROLE_VALUES } from "./team-role.js";
 import type { EntryIngestQueue } from "./team-entry-ingest.js";
 import type { TeamSaveTracker } from "./team-activity.js";
@@ -29,7 +29,7 @@ export const missingAgentReportReason = "An agent exited without a valid structu
 const wrongAgentReportReason = "An agent's report does not match its assigned role.";
 function roleAcceptsReport(role: TeamMember["role"], kind: NonNullable<TeamMember["report"]>["kind"]) {
   const expected: Record<TeamMember["role"], string[]> = {
-    "permission-coordinator": ["permission-decision"], "project-manager": ["plan", "plan-credential-refusal", "explore", "read", "no-change"], scout: ["findings", "read", "read-result"],
+    "permission-coordinator": ["permission-decision"], "project-manager": ["plan", "plan-credential-refusal", "explore", "read", "no-change"], scout: ["findings", "read", "read-result", "plan-credential-refusal"],
     implementer: ["result", "escalate"], integrator: ["result"], reviewer: ["review"], delivery: ["delivery", "delivery-repair", "delivery-reconciliation", "pull-request"], "intent-checker": ["intent-check"], evaluator: ["verdict"], judge: ["judgement"],
   };
   return Object.hasOwn(expected, role) && (kind === "question" || kind === "blocked" || expected[role].includes(kind));
@@ -48,7 +48,7 @@ function readWorkspaceRecovery(stored: Stored, pending: PendingOperation) {
   let status: TeamMember["status"] | undefined, directory = source.cwd;
   if (pending.kind === "result") {
     if (!member) return;
-    const kind = member.report?.kind;
+    const kind = member.report?.kind === "plan-credential-refusal" ? refusedReportKind(member.report) : member.report?.kind;
     if (kind === "read" && (member.role === "project-manager" || step) ||
         step && (kind === "read-result" || kind === "findings")) status = "reported";
     else if (step && !kind) status = "unavailable";

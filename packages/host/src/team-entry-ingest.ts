@@ -2,6 +2,8 @@ import { z } from "zod";
 import type { Blackboard, IngestOutcome, MemberPostRecord, MemberReadRecord } from "./evidence/blackboard.js";
 import { memberEntryEnvelopeSchema } from "./evidence/member-entry.js";
 import type { Event } from "./types.js";
+import { readStepRefusal } from "./team-plan-credentials.js";
+import { assignedReadScout } from "./team-read-pool.js";
 import { ACTIVE_MEMBER_STATUSES, type TeamMember, type TeamRun } from "./team-types.js";
 
 export const ENTRY_EVENT_TYPES = new Set<string>(["team-entry", "team-entry-read"]);
@@ -36,7 +38,9 @@ export function ingestRunEntries(run: TeamRun, deps: IngestDeps): { advanced: bo
         for (const event of page.events) {
           if (event.type === "team-entry") {
             const parsed = memberEntryEnvelopeSchema.safeParse(event.data);
-            if (parsed.success && parsed.data.op === "post") posts.push({ seq: event.seq, at: event.at, envelope: parsed.data });
+            if (!parsed.success || parsed.data.op !== "post") continue;
+            if (parsed.data.entry.kind === "finding" && assignedReadScout(run, member) && readStepRefusal(parsed.data.entry)) continue;
+            posts.push({ seq: event.seq, at: event.at, envelope: parsed.data });
           } else {
             const parsed = readSchema.safeParse(event.data);
             if (parsed.success) reads.push({ seq: event.seq, op: parsed.data.op, servedBytes: parsed.data.servedBytes });

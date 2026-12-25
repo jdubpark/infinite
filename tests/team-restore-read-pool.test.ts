@@ -8,6 +8,7 @@ import type { TeamMember, TeamReport } from "../packages/host/src/team-types.js"
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { waitFor } from "./helpers.js";
 import { hostProcesses } from "../packages/host/src/process-census.js";
+import { readCredentialRefusal } from "../packages/host/src/team-plan-credentials.js";
 import { sharedReadBasePath, sharedReadStagingPath } from "../packages/host/src/scout-workspace.js";
 import { limitLineup } from "./team-fixture.js";
 
@@ -23,7 +24,7 @@ function scheduler(service: TeamService, id: string) {
   return { stored, tick: () => host.step(stored) };
 }
 
-for (const cut of ["prepare", "legacy-prepare", "legacy-shared-prepare", "sibling-prepare", "foreign-prepare", "result", "dirty-result", "fenced-result", "damaged-result", "unattributed-prepare", "live-result", "wrapped-result", "stall", "limit", "missing", "cap"] as const) {
+for (const cut of ["prepare", "legacy-prepare", "legacy-shared-prepare", "sibling-prepare", "foreign-prepare", "result", "dirty-result", "fenced-result", "damaged-result", "unattributed-prepare", "live-result", "wrapped-result", "stall", "limit", "missing", "cap", "scout-refusal", "manager-refusal"] as const) {
   test(`restore during a scout workspace operation: ${cut}`, async t => {
     const f = schedulerFixture();
     t.after(() => f.close());
@@ -47,8 +48,10 @@ for (const cut of ["prepare", "legacy-prepare", "legacy-shared-prepare", "siblin
       read.phases[0]!.steps.push({ id: "tests", title: "Read tests", instructions: "Inspect the module's tests.", output: "findings" });
     }
     if (cut === "limit" && read.kind === "read") read.phases[0]!.steps[0]!.agentProfileId = "haiku";
-    report(before.stored.run.members[0]!, read);
-    const retry = cut === "stall" || cut === "limit" || cut === "missing";
+    const summary = ["fm2", "v".repeat(20)].join("_");
+    const managerRefusal = cut === "manager-refusal", scoutRefusal = cut === "scout-refusal";
+    report(before.stored.run.members[0]!, managerRefusal ? readCredentialRefusal({ ...request, summary }, false)! : read);
+    const retry = cut === "stall" || cut === "limit" || cut === "missing" || scoutRefusal;
     const sent = new Set<string>();
     const interrupted = await waitFor(async () => {
       await before.tick();
@@ -62,14 +65,21 @@ for (const cut of ["prepare", "legacy-prepare", "legacy-shared-prepare", "siblin
         else if (cut === "missing") f.exitWithoutNativeSession(reader.sessionId);
         else if (cut === "cap") reader.startedAt = new Date(Date.now() - 20 * 60000).toISOString();
         else if (cut === "limit") f.post(reader.sessionId, "signal", { kind: "provider-limit", limit: "usage", confidence: "corroborated", provider: "claude", source: "hook", message: "Usage exhausted" });
-        else report(reader, findings);
+        else report(reader, scoutRefusal ? readCredentialRefusal({ ...findings, summary }, true)! : findings);
         sent.add(reader.memberId);
       }
       const pending = before.stored.pending;
+      if (managerRefusal && pending?.kind === "result" && pending.source?.role === "project-manager") return f.readRecord<Stored>("team", f.run.id);
       if (preparing ? pending?.kind === "member" : sent.size > 0 && pending?.kind === (cut === "missing" ? "member" : "result") && pending.source?.role === "scout")
         return f.readRecord<Stored>("team", f.run.id);
     }, Boolean);
     assert.ok(interrupted?.pending);
+    if (managerRefusal || scoutRefusal) {
+      const source = interrupted.run.members.find(member => member.memberId === interrupted.pending?.source?.memberId);
+      assert.equal(source?.report?.kind, "plan-credential-refusal");
+      assert.equal(source?.readRefused, undefined);
+      assert.ok(!JSON.stringify(interrupted).includes(summary));
+    }
     await service.close(); await service.idle();
     const stopped = interrupted.run.members.find(member => member.role === "scout");
     if (cut === "dirty-result") {
@@ -153,11 +163,18 @@ for (const cut of ["prepare", "legacy-prepare", "legacy-shared-prepare", "siblin
         if (reader && !sent.has(reader.memberId)) { report(reader, findings); sent.add(reader.memberId); }
         return after.stored.run.members.find(member => member.role === "project-manager" && member.memberId !== f.run.members[0]!.memberId && member.status === "running");
       }, Boolean);
+      if (managerRefusal) {
+        assert.equal(after.stored.run.members.filter(member => member.readRefused).length, 1);
+        assert.match(after.stored.run.members.at(-1)!.contextFeedback!, /Correct your read request.*Sprite token/);
+        assert.equal(after.stored.run.reads, undefined);
+        return;
+      }
       const step = after.stored.run.reads?.requests[0]?.phases[0]?.steps[0];
       assert.equal(step?.status, cut === "dirty-result" || cut === "cap" ? "failed" : "complete");
       assert.equal(step?.memberIds.length, retry ? 2 : 1);
       assert.equal(sent.size, retry ? 2 : 1);
       const scouts = after.stored.run.members.filter(member => member.role === "scout");
+      if (scoutRefusal) assert.match(scouts[1]!.contextFeedback!, /readResult.summary.*Sprite token/);
       if (cut === "legacy-prepare") assert.equal(inspected[0], join(f.run.workspace, "..", "members", interrupted.pending.readClone!.memberId));
       if (cut === "legacy-shared-prepare") assert.equal(inspected[0], shared);
       if (cut === "limit") {

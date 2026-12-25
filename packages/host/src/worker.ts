@@ -46,9 +46,8 @@ import { BLACKBOARD_READ_VERSION } from "./evidence/blackboard.js";
 import { createEntryRoute, ENTRY_REFUSALS } from "./team-entry-route.js";
 import { sessionCredentials } from "./evidence/secret-scan.js";
 import type { TeamAssignment } from "./team-types.js";
-import { createTeamReportRoute } from "./worker-team-report.js";
+import { createTeamReportRoute, recordMissionReport } from "./worker-team-report.js";
 import { workerReadReportGuard } from "./team-read-pool.js";
-import { missionReportEnvelopeSchema } from "./mission-types.js";
 import { agentAcceptOption, isCollapsedPermissionPrompt, oneShotRejectOption, permissionEvidenceHash, oneShotPermissionOption } from "./team-permissions.js";
 import { SESSION_PERMISSION_ACTOR_LABEL, isRequesterNotice, permissionChoices, rejectTakesText } from "./permission-session-requests.js";
 import type { TranscriptMessage } from "./transcript.js";
@@ -378,19 +377,7 @@ async function onHook(route: HookRoute, body: unknown, run?: string): Promise<Ho
   }
   if (route === "team-report") return teamReports(body);
   if (route === "mission-report") {
-    const parsed = missionReportEnvelopeSchema.safeParse(body);
-    if (!parsed.success || session.team?.role !== "mission-coordinator") throw new HookPayloadError(400);
-    const report = parsed.data;
-    if (report.missionId !== session.team.runId || report.memberId !== session.team.memberId || report.revision !== session.team.revision)
-      throw new HookPayloadError(403);
-    const digest = createHash("sha256").update(JSON.stringify(report)).digest("hex");
-    if (teamReportReceipt) {
-      if (teamReportReceipt.requestId !== report.requestId || teamReportReceipt.digest !== digest) throw new HookPayloadError(409);
-      return;
-    }
-    if (state.status !== "running") throw new HookPayloadError(409);
-    append("mission-report", report);
-    teamReportReceipt = { requestId: report.requestId, digest };
+    teamReportReceipt = recordMissionReport(body, session.team, state.status === "running", teamReportReceipt, report => append("mission-report", report));
     return;
   }
   if (route === "drain") { const started = drainOpen || (session.runtime?.transport === "sprite" && state.status === "running") ? transcriptWatch.drainFinal() : undefined; return started ? { transcript: started } : undefined; }

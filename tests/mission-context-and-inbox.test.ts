@@ -19,6 +19,7 @@ import {
   type MissionQueueState,
 } from "../packages/host/src/mission-coordinator.js";
 import { MissionService, type ProjectGroupLookup } from "../packages/host/src/missions.js";
+import { missionCredentialRefusal } from "../packages/host/src/team-plan-credentials.js";
 import type { CreateMission, Mission, MissionReport, MissionSubtaskPlan } from "../packages/host/src/mission-types.js";
 import type { MissionMessage } from "../packages/host/src/team-prompts.js";
 import type { TeamService } from "../packages/host/src/teams.js";
@@ -692,6 +693,7 @@ type SimMutant =
   | "none"
   | "mutant-suppress-on-turn-start"
   | "mutant-clear-delivered-on-refused-report"
+  | "mutant-forget-credential-refusal"
   | "mutant-blind-return-on-confirmed-pause"
   | "mutant-resume-uncertain-native"
   | "mutant-not-delivered-on-confirmed-session-end";
@@ -721,7 +723,7 @@ function runCoordinatorSimulator(seed: number, steps: number, mutant: SimMutant)
     writeSealed(file, key, scope, stored);
     stored = unseal<SimStored>(key, scope, readFileSync(file, "utf8"));
   };
-  let nextSeq = 1, active: SimAttempt | undefined;
+  let nextSeq = 1, active: SimAttempt | undefined, refusals = 0;
   let unsettledInbox: string[] = [], unsettledNotes: string[] = [];
   const confirmedByNative = new Map<string, Set<string>>();
   const retiredNative = new Set<string>();
@@ -739,6 +741,7 @@ function runCoordinatorSimulator(seed: number, steps: number, mutant: SimMutant)
     const actualNotes = [...deliveredNotes, ...activeNotes, ...stored.notes.map(tag)];
     assert.deepEqual(actualInbox, unsettledInbox, `inbox conservation violated (${ctx(step, op)})`);
     assert.deepEqual(actualNotes, unsettledNotes, `notes conservation violated (${ctx(step, op)})`);
+    assert.equal(stored.refusals, refusals, `consecutive refusals changed (${ctx(step, op)})`);
   };
   const settleDeliveredAndMark = (step: number, op: string, accepted: boolean) => {
     if (accepted) {
@@ -747,9 +750,11 @@ function runCoordinatorSimulator(seed: number, steps: number, mutant: SimMutant)
       unsettledInbox = unsettledInbox.filter(item => !settledIn.has(item));
       unsettledNotes = unsettledNotes.filter(item => !settledNo.has(item));
       settleCoordinatorReport(stored, "accepted");
+      refusals = 0;
     } else {
-      settleCoordinatorReport(stored, mutant === "mutant-clear-delivered-on-refused-report" ? "accepted" : "refused");
-      stored.refusals++;
+      if (mutant === "mutant-clear-delivered-on-refused-report") delete stored.deliveredUnapplied;
+      settleCoordinatorReport(stored, "refused");
+      refusals++;
     }
     assertConservation(step, op);
   };
@@ -907,11 +912,20 @@ function runCoordinatorSimulator(seed: number, steps: number, mutant: SimMutant)
         assertConservation(step, "fail-resume");
       } else if (roll < 0.82) {
         active.nativeConfirmed = true; active.status = "stopped";
+        const text = ["fm2", "v".repeat(18)].join("_");
+        const refusal = missionCredentialRefusal(step % 2
+          ? { kind: "answer-child", text, subtaskId: "a", decisionId: randomUUID() }
+          : { kind: "dispatch", summary: text, subtasks: [plan("a", "api")] });
+        assert.ok(refusal, ctx(step, "screen-report"));
+        active.report = refusal;
         if (stored.deliveredUnapplied?.length) stats.refuseWithDelivered++;
         const consumedIn = new Set((active.consumedInbox ?? []).map(tag)), consumedNo = new Set((active.consumedNotes ?? []).map(tag));
         unsettledInbox = unsettledInbox.filter(item => !consumedIn.has(item)); unsettledNotes = unsettledNotes.filter(item => !consumedNo.has(item));
         delete active.consumedInbox; delete active.consumedNotes; active = undefined;
-        settleDeliveredAndMark(step, "refuse-report", false);
+        settleDeliveredAndMark(step, "refuse-credential-report", false);
+        reloadFromDisk();
+        if (mutant === "mutant-forget-credential-refusal") stored.refusals = 0;
+        assertConservation(step, "restore-refusal");
       } else if (roll < 0.91) {
         active.nativeConfirmed = true; active.status = "stopped";
         const consumedIn = new Set((active.consumedInbox ?? []).map(tag)), consumedNo = new Set((active.consumedNotes ?? []).map(tag));
@@ -955,6 +969,7 @@ test("seeded durable-state simulator drives production settlement/selection and 
   const mutants: { name: SimMutant; pattern: RegExp }[] = [
     { name: "mutant-suppress-on-turn-start", pattern: /suppressed unconfirmed message/ },
     { name: "mutant-clear-delivered-on-refused-report", pattern: /conservation violated/ },
+    { name: "mutant-forget-credential-refusal", pattern: /consecutive refusals changed.*restore-refusal/ },
     { name: "mutant-blind-return-on-confirmed-pause", pattern: /duplicate redelivery/ },
     { name: "mutant-resume-uncertain-native", pattern: /resumed retired native session/ },
     { name: "mutant-not-delivered-on-confirmed-session-end", pattern: /duplicate redelivery/ },

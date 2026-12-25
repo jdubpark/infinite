@@ -12,12 +12,19 @@ const CHUNK_LIMIT = 8;
 type Entry = { scope: string; credential: string; workspaceId: string; generation: string; capturedAt: string; chunkCount: number };
 type Index = { entries: Entry[] };
 let indexWrites: Promise<void> = Promise.resolve();
-
-export async function saveUnderstandingSummary(connection: Connection, data: WorkspaceUnderstanding): Promise<void> {
-  return withIndexLock(() => saveSummary(connection, data));
+const clearedAt = new Map<string, number>();
+const clearKey = (connection: Connection, workspaceId?: string) => JSON.stringify([connectionKey(connection), connection.url, connection.relay?.machineId,
+  connection.machineId, connection.token, connection.access?.clientId, connection.access?.clientSecret, workspaceId]);
+function cleared(connection: Connection, workspaceId: string, receivedAt: number) {
+  return [clearKey(connection), clearKey(connection, workspaceId)].some(key => receivedAt <= (clearedAt.get(key) ?? -Infinity));
 }
 
-async function saveSummary(connection: Connection, data: WorkspaceUnderstanding): Promise<void> {
+export async function saveUnderstandingSummary(connection: Connection, data: WorkspaceUnderstanding, receivedAt: number): Promise<void> {
+  return withIndexLock(() => saveSummary(connection, data, receivedAt));
+}
+
+async function saveSummary(connection: Connection, data: WorkspaceUnderstanding, receivedAt: number): Promise<void> {
+  if (cleared(connection, data.workspace.id, receivedAt)) return;
   const { scope, credential } = await identities(connection);
   let compact = minimalSummary(data, 12);
   let serialized = JSON.stringify(compact);
@@ -30,7 +37,7 @@ async function saveSummary(connection: Connection, data: WorkspaceUnderstanding)
   const index = await readIndex();
   const generation = Crypto.randomUUID().replaceAll("-", "").slice(0, 12);
   const workspaceHash = (await digest(data.workspace.id)).slice(0, 24);
-  const nextEntry: Entry = { scope, credential, workspaceId: data.workspace.id, generation, capturedAt: new Date().toISOString(), chunkCount: chunks.length };
+  const nextEntry: Entry = { scope, credential, workspaceId: data.workspace.id, generation, capturedAt: new Date(receivedAt).toISOString(), chunkCount: chunks.length };
   const chunkKeys = chunks.map((_, i) => chunkKey(workspaceHash, generation, i));
   try {
     for (let i = 0; i < chunks.length; i++) await SecureStore.setItemAsync(chunkKeys[i], chunks[i], { keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY });
@@ -61,6 +68,7 @@ export async function readUnderstandingSummary(connection: Connection, workspace
     return null;
   }
   const capturedAt = Date.parse(entry.capturedAt);
+  if (cleared(connection, workspaceId, capturedAt)) return null;
   if (!Number.isFinite(capturedAt) || Date.now() - capturedAt > TTL_MS || entry.chunkCount < 1 || entry.chunkCount > CHUNK_LIMIT) { await clearEntry(entry); return null; }
   const workspaceHash = (await digest(workspaceId)).slice(0, 24);
   try {
@@ -76,6 +84,7 @@ export async function readUnderstandingSummary(connection: Connection, workspace
 }
 
 export async function clearUnderstandingSummary(connection: Connection, workspaceId?: string): Promise<void> {
+  clearedAt.set(clearKey(connection, workspaceId), Date.now());
   return withIndexLock(async () => {
   const { scope, credential } = await identities(connection);
   const index = await readIndex();

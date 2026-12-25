@@ -132,9 +132,10 @@ function WorkspaceContent({ connection, workspaceId }: WorkspaceProps) {
 
   const result = poll.data?.scope === scope ? poll.data : null;
   const data = result?.state === "ready" ? result.data : undefined;
+  const receivedAt = result?.state === "ready" ? result.receivedAt : undefined;
   useEffect(() => {
-    if (data && !result?.cachedAt) void saveUnderstandingSummary(connection, data).catch(() => {});
-  }, [connection, data, result?.cachedAt]);
+    if (data && receivedAt !== undefined) void saveUnderstandingSummary(connection, data, receivedAt).catch(() => {});
+  }, [connection, data, receivedAt]);
   const groupName = result?.groupName || data?.workspace.name || "Workspace";
   const checkouts = membership?.scope === scope ? membership.checkouts : [];
   const haltScope = workspaceHaltScope(data?.repositories ?? [], checkouts);

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { ActivityIndicator, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { api, ApiError, connectionKey, type ProjectGroup, type ProjectGroupList, type ProjectGroupRepo } from "../../api/client";
+import { api, ApiError, connectionKey, deviceRefused, type ProjectGroup, type ProjectGroupList, type ProjectGroupRepo } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import { SearchField } from "../../components/SearchField";
 import { LiveStatus } from "../../components/Glass";
@@ -23,20 +23,22 @@ export default function UnderstandingIndex() {
   const poll = usePoll(async () => {
     if (!connection) return null;
     try {
-      return { connection: key, denied: false, groups: await api<ProjectGroupList>(connection, "/project-groups") };
+      return { connection: key, machine: machineScope(connection), denied: false, groups: await api<ProjectGroupList>(connection, "/project-groups") };
     } catch (error) {
-      if (error instanceof ApiError && [401, 403].includes(error.status)) {
-        closeMachine(connection);
-        return { connection: key, denied: true, groups: { groups: [], suggestions: [] } satisfies ProjectGroupList };
+      const forbidden = error instanceof ApiError && error.status === 403;
+      if (forbidden || deviceRefused(error)) {
+        if (forbidden) closeMachine(connection);
+        return { connection: key, machine: machineScope(connection), denied: true, groups: { groups: [], suggestions: [] } satisfies ProjectGroupList };
       }
       throw error;
     }
   }, 5000, [connection, key]);
   const result = poll.data?.connection === key ? poll.data : null;
-  const [closed, setClosed] = useState<typeof result>(null);
+  const held = poll.data;
+  const [closed, setClosed] = useState<typeof held>(null);
   useEffect(() => watchClosures(closure => {
-    if (connection && closure.workspaceId === undefined && closure.machine === machineScope(connection)) setClosed(result);
-  }), [connection, result]);
+    if (closure.workspaceId === undefined && closure.machine === held?.machine) setClosed(held);
+  }), [held]);
   const denied = result !== null && (result.denied || result === closed);
   const groups = denied ? [] : result?.groups.groups ?? [];
   const visible = groups.filter(group => !group.hidden);
@@ -61,7 +63,7 @@ export default function UnderstandingIndex() {
       {connection ? <Text style={s.subtitle} numberOfLines={1}>{connection.label || new URL(connection.url).host}</Text> : null}
     </View>
     <ScrollView contentContainerStyle={s.content} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" refreshControl={<RefreshControl refreshing={poll.refreshing} onRefresh={poll.refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
-      {connection ? <HaltBanner key={key} connection={connection} place="screen" style={s.halt} /> : null}
+      {connection && !denied ? <HaltBanner key={key} connection={connection} place="screen" style={s.halt} /> : null}
       {!loaded || !connection || (poll.loading && !result) ? <ActivityIndicator style={s.loading} color={theme.colors.forest} /> : null}
       {!denied && (visible.length > 5 || query) ? <SearchField label="Find a workspace or repository" placeholder="Workspace or repository"
         value={query} onChange={text => setSearch({ machine: key, text })} /> : null}

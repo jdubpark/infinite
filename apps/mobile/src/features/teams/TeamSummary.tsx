@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import * as Crypto from "expo-crypto";
 import { createRemoteClient } from "@infinite/remote";
-import { api, type Connection, type LogEvent, type SessionDetail } from "../../api/client";
+import { api, reportRefusal, type Connection, type LogEvent, type SessionDetail } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import { loadClientId } from "../../store/connection";
 import { Button } from "../../components/Button";
@@ -72,6 +72,7 @@ export function UnderstandingSummary({ connection, team }: { connection: Connect
       const ready = Boolean(summary?.repository?.brief?.summary || summary?.text);
       setAsked({ sessionId, status: { state: ready ? "ready" : "empty", summary, ...(ready ? {} : { error: "No recorded chat is available for a repository brief." }) } });
     } catch (error) {
+      reportRefusal(connection, error);
       setAskError(error instanceof Error ? error.message : "The brief could not be written.");
     } finally {
       client.close();

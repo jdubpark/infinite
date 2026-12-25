@@ -9,7 +9,10 @@ export const getRandomBytes = (length: number) => crypto.getRandomValues(new Uin
 export const WHEN_UNLOCKED_THIS_DEVICE_ONLY = 0;
 const stored = new Map<string, string>();
 export const getItemAsync = async (key: string) => stored.get(key) ?? null;
-export const setItemAsync = async (key: string, value: string) => void stored.set(key, value);
+export const setItemAsync = async (key: string, value: string) => {
+  await (window as { storageHeld?: Promise<void> }).storageHeld;
+  stored.set(key, value);
+};
 export const deleteItemAsync = async (key: string) => void stored.delete(key);
 
 type AlertButton = { text?: string; style?: string; onPress?: () => void };
@@ -41,6 +44,7 @@ export function createRemoteClient(connection: RemoteConnection) {
         signal: init.signal,
       });
       const body = await response.json();
+      if (body.code === "device-refused") throw new RemoteError("Refused", 0, undefined, body.code);
       if (!response.ok) throw new RemoteError(body.error ?? "Request failed", response.status, body);
       return body as T;
     },

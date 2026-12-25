@@ -472,7 +472,7 @@ def run_pending(config: dict, state: Path, api: str, *,
                         break
             if not active:
                 return failures
-            done, _ = wait(active, timeout=0.2, return_when=FIRST_COMPLETED)
+            done, _ = wait(active, timeout=1, return_when=FIRST_COMPLETED)
             for future in done:
                 key, runner = active.pop(future)
                 try:

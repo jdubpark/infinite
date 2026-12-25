@@ -583,4 +583,88 @@ describe("mobile workspace navigation", () => {
     await button("Start session").click();
     assert.equal((await request).postDataJSON().projectId, "alpha");
   });
+
+  test("the offline workspace list does not name or search repositories", async t => {
+    const { page } = await open("/understanding");
+    t.after(() => page.close());
+    await page.getByLabel("Find a workspace or repository").fill("server");
+    const match = page.getByRole("button", { name: "Open architecture for Library, server" });
+    await match.waitFor();
+    await page.route("**/api/**", route => route.abort());
+    await pollUntil(page.getByText("No matching workspaces or repositories."));
+    assert.equal(await match.count(), 0);
+  });
+
+  test("a denied workspace stays gone when the phone storage could not be read at that moment", async t => {
+    const { page, button } = await open("/understanding/library");
+    t.after(() => page.close());
+    await page.getByText("Reads books offline.").waitFor();
+    const endpoint = "**/api/project-groups/library/understanding";
+    await page.route(endpoint, route => route.fulfill({ status: 503, json: { error: "Unavailable" } }));
+    await pollUntil(page.getByText(/Offline · cached overview/));
+    await page.evaluate(() => {
+      const get = Map.prototype.get;
+      Map.prototype.get = function (key) {
+        if (String(key).endsWith("cache.v1.index")) { Map.prototype.get = get; throw new Error("The phone storage is locked"); }
+        return get.call(this, key);
+      };
+    });
+    await page.route(endpoint, route => route.fulfill({ status: 403, json: { error: "Denied" } }));
+    await pollUntil(page.getByRole("heading", { name: "Access unavailable" }));
+    await page.route("**/api/**", route => route.abort());
+    await button("Try again").click();
+    await pollUntil(page.getByText("No saved brief. Pull to retry."));
+    assert.equal(await page.getByText(/cached overview/).count(), 0);
+  });
+
+  test("a behavior check confirmed by a retry is not offered again when the first request times out", async t => {
+    const model = { initial: "open", states: [{ id: "open", label: "Open" }], transitions: [], variables: [], properties: [] };
+    const behavior = { id: "paging", revision: 1, status: "unchecked", freshness: "current", updatedAt: observedAt, sources: [], coverage: [], runs: [],
+      definition: { title: "Paging", componentId: reader.id, sourceSnapshotId: "s1", requirementRevision: 1, planRevisions: [], assumptions: [], exclusions: [], current: model, planned: null } };
+    const { page, button } = await open("/understanding/library");
+    t.after(() => page.close());
+    await page.route("**/understanding/components/reader", route => route.fulfill({
+      json: { component: { ...reader, current: { ...reader.current, snapshotId: "s1" } }, relationships: [], coverage: [], behaviors: [behavior] },
+    }));
+    await page.route("**/understanding/behaviors/paging", route => route.fulfill({ json: behavior }));
+    let sent = 0;
+    await page.route("**/understanding/behaviors/paging/run", route => { if (++sent > 1) return route.fulfill({ json: behavior }); });
+    await page.getByText("Reads books offline.").waitFor();
+    await button("Workspace sections").click();
+    await button("Components").click();
+    await button("Open Book reader").click();
+    const run = page.locator("button:enabled", { hasText: "Run check" });
+    await run.click();
+    await page.getByText("Sending…", { exact: true }).waitFor();
+    const endpoint = "**/api/project-groups/library/understanding";
+    await page.route(endpoint, route => route.fulfill({ status: 503, json: { error: "Unavailable" } }));
+    await page.clock.fastForward(5100);
+    await page.getByText(/Offline · cached overview/).waitFor();
+    await page.unroute(endpoint);
+    await page.clock.fastForward(5100);
+    await page.locator("button:enabled", { hasText: "Retry same check request" }).click();
+    await run.waitFor();
+    assert.equal(sent, 2);
+    await page.clock.fastForward(4000);
+    await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 200)));
+    assert.equal(await page.getByText("Retry same check request").count(), 0);
+  });
+
+  test("an owner who becomes a viewer cannot resubmit a component conflict", async t => {
+    const { page, button } = await open("/understanding/library?component=reader");
+    t.after(() => page.close());
+    await button("Edit component").click();
+    await page.getByLabel("Component name").fill("Page reader");
+    await page.route("**/understanding/catalog/components/reader", route => route.fulfill({ status: 409, json: { error: "Changed" } }));
+    await button("Save").click();
+    const resubmit = page.locator("button:enabled", { hasText: "Resubmit draft" });
+    await resubmit.waitFor();
+    await page.route("**/api/me", route => route.fulfill({ json: { role: "viewer" } }));
+    let reads = 0;
+    await page.route("**/understanding/components/reader", route => route.fulfill(reads++ % 2
+      ? { status: 503, json: { error: "Unavailable" } }
+      : { json: { component: reader, relationships: [], coverage: [] } }));
+    await pollUntil(page.getByText("Read only · only the owner can edit or refresh."));
+    assert.equal(await resubmit.count(), 0);
+  });
 });

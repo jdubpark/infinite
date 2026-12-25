@@ -45,7 +45,7 @@ export default function UnderstandingIndex() {
   const term = query.trim().toLowerCase();
   const matching = visible.flatMap<{ group: ProjectGroup; repository?: ProjectGroupRepo }>(group => {
     if (!term || group.name.toLowerCase().includes(term)) return [{ group }];
-    return group.repos.filter(repo => repo.name.toLowerCase().includes(term)).map(repository => ({ group, repository }));
+    return !poll.online ? [] : group.repos.filter(repo => repo.name.toLowerCase().includes(term)).map(repository => ({ group, repository }));
   });
   const open = (group: ProjectGroup, repository?: ProjectGroupRepo) => {
     if (!connection) return;
@@ -68,7 +68,7 @@ export default function UnderstandingIndex() {
       {result && !denied && !poll.online ? <Text style={s.note}>Offline · showing the last workspace list.</Text> : null}
       {visible.length ? <Text style={s.sectionTitle} accessibilityRole="header">{term ? "Results" : "Workspaces"} <Text style={s.detail}>{matching.length}</Text></Text> : null}
       {matching.map(({ group, repository }) => <WorkspaceRow key={JSON.stringify([group.id, repository?.projectId])}
-        group={group} repository={repository} onOpen={open} />)}
+        group={group} repository={repository} named={poll.online} onOpen={open} />)}
       {visible.length && !matching.length ? <Text style={s.note}>No matching workspaces or repositories.</Text> : null}
       {denied ? <Text accessibilityRole="alert" style={s.note}>This device no longer has access to this machine.</Text> : null}
       {result && !denied && !visible.length ? <Text style={s.note}>{hidden.length ? "All workspaces are hidden." : "No workspaces yet."}</Text> : null}
@@ -76,19 +76,19 @@ export default function UnderstandingIndex() {
         <Pressable accessibilityRole="button" accessibilityState={{ expanded: hiddenOpen }} onPress={() => setExpandedMachine(hiddenOpen ? "" : key)} style={({ pressed }) => [s.hiddenHead, pressed && s.pressed]}>
           <Text style={s.hiddenTitle}>Hidden workspaces · {hidden.length}</Text><Glyph name={hiddenOpen ? "down" : "forward"} size={12} color={theme.colors.mutedInk} />
         </Pressable>
-        {hiddenOpen ? hidden.map(group => <WorkspaceRow key={group.id} group={group} onOpen={open} />) : null}
+        {hiddenOpen ? hidden.map(group => <WorkspaceRow key={group.id} group={group} named={poll.online} onOpen={open} />) : null}
       </View> : null}
       {!result && poll.stale ? <Text style={s.note}>Could not load workspaces. Pull to retry.</Text> : null}
     </ScrollView>
   </SafeAreaView>;
 }
 
-function WorkspaceRow({ group, repository, onOpen }: {
-  group: ProjectGroup; repository?: ProjectGroupRepo; onOpen: (group: ProjectGroup, repository?: ProjectGroupRepo) => void;
+function WorkspaceRow({ group, repository, named, onOpen }: {
+  group: ProjectGroup; named: boolean; repository?: ProjectGroupRepo; onOpen: (group: ProjectGroup, repository?: ProjectGroupRepo) => void;
 }) {
   const checkouts = group.repos.reduce((count, repo) => count + repo.checkouts.length, 0);
   const repositories = group.repos.length;
-  const detail = repository ? repository.name : repositories === 1 && group.repos[0]?.name !== group.name
+  const detail = repository ? repository.name : named && repositories === 1 && group.repos[0]?.name !== group.name
     ? group.repos[0]?.name : `${repositories} ${repositories === 1 ? "repository" : "repositories"}`;
   return <Pressable accessibilityRole="button" accessibilityLabel={`Open architecture for ${group.hidden ? "hidden workspace " : ""}${group.name}, ${detail}`}
     onPress={() => onOpen(group, repository)} style={({ pressed }) => [s.row, pressed && s.pressed]}>

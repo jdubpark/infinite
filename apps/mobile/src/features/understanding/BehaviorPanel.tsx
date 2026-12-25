@@ -133,6 +133,12 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
     readSequence.current++; setSelectedId(id); setRemoteBehavior(null); setError(""); setSide("current");
     setSelectedRunId(""); setSelectedPropertyId(""); setTraceIndex(0); setFocusedState(""); setFocusedTransition("");
   };
+  const settle = (request: PendingRun) => setPendingRuns(existing => {
+    if (existing[request.behaviorId]?.requestId !== request.requestId) return existing;
+    const next = { ...existing };
+    delete next[request.behaviorId];
+    return next;
+  });
   const sendRun = async (request: PendingRun) => {
     if (!behavior || behavior.id !== request.behaviorId || busy) return;
     setBusy(true); setError("");
@@ -140,28 +146,27 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
       const value = await workspaceApi<KnowledgeBehavior>(connection, workspaceId, `${base}/behaviors/${encodeURIComponent(request.behaviorId)}/run`, { method: "POST", body: { requestId: request.requestId, revision: request.revision } });
       if (value.id !== request.behaviorId || value.definition.componentId !== componentId) throw new Error("The host returned a behavior outside the selected component.");
       acceptBehavior(value);
-      setPendingRuns(existing => { const next = { ...existing }; delete next[request.behaviorId]; return next; });
+      settle(request);
       if (activeIdRef.current === request.behaviorId) {
         setSelectedRunId(""); setSelectedPropertyId(""); setTraceIndex(0); setFocusedState(""); setFocusedTransition("");
         setError("Check accepted. Results are model evidence and do not prove implementation behavior.");
       }
     } catch (cause) {
       if (cause instanceof ApiError && [401, 403].includes(cause.status)) {
-        setPendingRuns(existing => { const next = { ...existing }; delete next[request.behaviorId]; return next; });
+        settle(request);
         if (activeIdRef.current === request.behaviorId) setRemoteBehavior(null);
         onAccessDenied();
       }
       else if (cause instanceof ApiError && cause.status === 0) {
-        setPendingRuns(existing => ({ ...existing, [request.behaviorId]: request }));
         if (activeIdRef.current === request.behaviorId) setError("Delivery is uncertain. Retry sends the same request ID and revision; polling never starts another check.");
       } else if (cause instanceof ApiError && cause.status === 409) {
-        setPendingRuns(existing => { const next = { ...existing }; delete next[request.behaviorId]; return next; });
+        settle(request);
         if (activeIdRef.current === request.behaviorId) {
           setError("The definition revision changed. The latest definition is being loaded; press Run check to send a new explicit request.");
           await refreshBehavior(request.behaviorId);
         }
       } else {
-        setPendingRuns(existing => { const next = { ...existing }; delete next[request.behaviorId]; return next; });
+        settle(request);
         if (activeIdRef.current === request.behaviorId) setError(cause instanceof Error ? cause.message : "The check could not be requested.");
       }
     } finally { setBusy(false); }

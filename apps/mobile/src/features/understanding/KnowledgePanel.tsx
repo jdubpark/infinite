@@ -66,15 +66,20 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
   }, [invalidateReads]);
   const readConflict = useCallback(async (request: Mutation) => {
     const latest = await workspaceApi<KnowledgeCatalog>(connection, workspaceId, `${base}/catalog`);
-    const component = request.collection === "components" && request.id
-      ? await workspaceApi<ComponentDetail>(connection, workspaceId, `${base}/components/${encodeURIComponent(request.id)}`) : undefined;
-    return { latest, component };
+    if (request.collection !== "components" || !request.id) return { latest, component: undefined, reviewed: latest.revision };
+    try {
+      const component = await workspaceApi<ComponentDetail>(connection, workspaceId, `${base}/components/${encodeURIComponent(request.id)}`);
+      return { latest, component, reviewed: latest.revision };
+    } catch (cause) {
+      if (cause instanceof ApiError && [401, 403].includes(cause.status)) throw cause;
+      return { latest, component: undefined, reviewed: null };
+    }
   }, [base, connection, workspaceId]);
   const refreshReads = useCallback(async () => {
     const sequence = ++readSequence.current;
     try {
-      const [{ latest: nextCatalog, component }, nextIndex, me, nextGenerated] = await Promise.all([
-        conflict && pending ? readConflict(pending) : workspaceApi<KnowledgeCatalog>(connection, workspaceId, `${base}/catalog`).then(latest => ({ latest, component: undefined })),
+      const [{ latest: nextCatalog, component, reviewed }, nextIndex, me, nextGenerated] = await Promise.all([
+        conflict && pending ? readConflict(pending) : workspaceApi<KnowledgeCatalog>(connection, workspaceId, `${base}/catalog`).then(latest => ({ latest, component: undefined, reviewed: null })),
         workspaceApi<ComponentsIndex>(connection, workspaceId, `${base}/components`),
         workspaceApi<Me>(connection, workspaceId, "/me"),
         area === "catalog" ? loadGenerated(connection, workspaceId, base) : null,
@@ -86,7 +91,7 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
       else if (nextGenerated) setGeneratedError(`From work could not be refreshed: ${nextGenerated.error}`);
       setRole(me.role);
       setReadError("");
-      if (conflict) { setLatestRevision(nextCatalog.revision); setLatestComponent(component); }
+      if (conflict) { setLatestRevision(reviewed); setLatestComponent(component); }
     } catch (cause) {
       if (sequence !== readSequence.current) return;
       if (cause instanceof ApiError && [401, 403].includes(cause.status)) clearDeniedState();
@@ -134,9 +139,9 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
         setError("The workspace changed while this form was open. Your draft is kept. Review the latest catalog revision, then explicitly resubmit it.");
         const sequence = ++readSequence.current;
         try {
-          const { latest, component } = await readConflict(request);
+          const { latest, component, reviewed } = await readConflict(request);
           if (sequence !== readSequence.current) return;
-          setCatalog(latest); setLatestRevision(latest.revision); setLatestComponent(component);
+          setCatalog(latest); setLatestRevision(reviewed); setLatestComponent(component);
         } catch {
           if (sequence !== readSequence.current) return;
           setError("The workspace rejected this revision. Your draft is kept, but the latest catalog could not be loaded yet. Reload before resubmitting.");
@@ -159,10 +164,10 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
     setBusy(true);
     const sequence = ++readSequence.current;
     try {
-      const { latest, component } = await readConflict(pending);
+      const { latest, component, reviewed } = await readConflict(pending);
       if (sequence !== readSequence.current) return;
-      setCatalog(latest); setLatestRevision(latest.revision); setLatestComponent(component);
-      setError("Latest catalog loaded. Review this revision before explicitly resubmitting your draft.");
+      setCatalog(latest); setLatestRevision(reviewed); setLatestComponent(component);
+      setError(reviewed === null ? "The current component could not be loaded. Reload before resubmitting your draft." : "Latest catalog loaded. Review this revision before explicitly resubmitting your draft.");
     } catch (cause) {
       if (sequence !== readSequence.current) return;
       if (cause instanceof ApiError && [401, 403].includes(cause.status)) clearDeniedState();

@@ -80,7 +80,6 @@ export async function clearUnderstandingSummary(connection: Connection, workspac
   const { scope, credential } = await identities(connection);
   const index = await readIndex();
   const doomed = index.entries.filter(entry => entry.scope === scope && entry.credential === credential && (workspaceId === undefined || entry.workspaceId === workspaceId));
-  if (!doomed.length) return;
   const entries = index.entries.filter(entry => !doomed.includes(entry));
   try { await writeIndex({ entries }); }
   finally { await removeOrphaned(index.entries, entries); }

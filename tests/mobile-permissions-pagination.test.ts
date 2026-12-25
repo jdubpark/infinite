@@ -128,13 +128,14 @@ describe("mobile permission log and subtask screens", { skip }, () => {
       plugins: [{
         name: "subtask-link",
         setup(builder) {
-          builder.onResolve({ filter: /^(expo-router|react-native-safe-area-context|\.\/Button|.*\/store\/connection|.*\/MissionSubtaskInspector)$/ },
+          builder.onResolve({ filter: /^(expo-router|react-native-safe-area-context|\.\/Button|\.\/MachineAccess|.*\/store\/connection|.*\/MissionSubtaskInspector)$/ },
             () => ({ path: "subtask", namespace: "fixture" }));
           builder.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({
             resolveDir: fileURLToPath(new URL(".", import.meta.url)),
             contents: `export { View as SafeAreaView, Button, useRouter } from "./fixtures/mobile-permissions-native";
               export const useLocalSearchParams = () => ({ id: "mission", subtask: "build", machine: "unpaired" });
               export const loadConnection = async () => null;
+              export const MachineAccess = () => null;
               export const MissionSubtaskInspector = () => null;`,
           }));
         },

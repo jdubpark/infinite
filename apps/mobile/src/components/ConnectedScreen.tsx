@@ -5,6 +5,7 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 import type { Connection } from "../api/client";
 import { loadConnection } from "../store/connection";
 import { Button } from "./Button";
+import { MachineAccess } from "./MachineAccess";
 import { theme } from "../theme";
 
 export function ConnectedScreen({ missing, render }: { missing: string; render: (connection: Connection, machine?: string) => ReactNode }) {
@@ -19,7 +20,7 @@ export function ConnectedScreen({ missing, render }: { missing: string; render: 
     return () => { active = false; };
   }, [machine]);
   return <SafeAreaView style={{ flex: 1, backgroundColor: theme.colors.paper }}>
-    {connection ? render(connection, machine) : <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 16, padding: 24 }}>
+    {connection ? <MachineAccess connection={connection}>{render(connection, machine)}</MachineAccess> : <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 16, padding: 24 }}>
       {!loaded ? <ActivityIndicator color={theme.colors.forest} /> : <>
         <Text accessibilityRole="alert" style={{ textAlign: "center", color: theme.colors.mutedInk, fontSize: 15, lineHeight: 21 }}>{missing}</Text>
         <Button title="Machines" glyph="machine" onPress={() => router.replace("/")} />

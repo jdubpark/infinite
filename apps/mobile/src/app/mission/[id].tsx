@@ -5,6 +5,7 @@ import type { Connection } from "../../api/client";
 import { loadConnection } from "../../store/connection";
 import { useEffect, useState } from "react";
 import { MissionDetail } from "../../features/board/MissionDetail";
+import { MachineAccess } from "../../components/MachineAccess";
 import { theme } from "../../theme";
 
 export default function MissionRoute() {
@@ -12,7 +13,7 @@ export default function MissionRoute() {
   const [connection, setConnection] = useState<Connection | null>(null);
   useEffect(() => { let live = true; loadConnection(machine).then(value => { if (live) setConnection(value); }); return () => { live = false; }; }, [machine]);
   if (!connection || !id) return <SafeAreaView style={s.safe}><ActivityIndicator style={s.loading} color={theme.colors.forest} /></SafeAreaView>;
-  return <SafeAreaView style={s.safe}><MissionDetail key={`${machine ?? ""}/${id}`} connection={connection} id={id} /></SafeAreaView>;
+  return <SafeAreaView style={s.safe}><MachineAccess key={`${machine ?? ""}/${id}`} connection={connection}><MissionDetail connection={connection} id={id} /></MachineAccess></SafeAreaView>;
 }
 
 const s = StyleSheet.create({ safe: { flex: 1, backgroundColor: theme.colors.paper }, loading: { marginTop: 100 } });

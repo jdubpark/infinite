@@ -54,6 +54,11 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
   const [selectedProject, setSelectedProject] = useState("");
   const [editor, setEditor] = useState<{ collection: string; id?: string; values: Fields; baseRevision: number } | null>(null);
   const readSequence = useRef(0);
+  const shownComponent = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    shownComponent.current = detail?.component.id;
+    return () => { shownComponent.current = undefined; };
+  }, [detail]);
   const invalidateReads = useCallback(() => { readSequence.current++; }, []);
 
   const base = `/project-groups/${encodeURIComponent(workspaceId)}/understanding`;
@@ -193,6 +198,20 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
     setEditor({ collection, id, values: editorFields(collection, value), baseRevision: catalog?.revision ?? -1 });
     onBeginEdit();
   };
+  const editComponent = async (id: string) => {
+    if (!canEdit) return;
+    setBusy(true); setError("");
+    try {
+      const { revision } = await workspaceApi<KnowledgeCatalog>(connection, workspaceId, `${base}/catalog`);
+      const { component } = await workspaceApi<ComponentDetail>(connection, workspaceId, `${base}/components/${encodeURIComponent(id)}`);
+      if (shownComponent.current !== id) return;
+      setEditor({ collection: "components", id: component.id, values: editorFields("components", component), baseRevision: revision });
+      onBeginEdit();
+    } catch (cause) {
+      if (cause instanceof ApiError && [401, 403].includes(cause.status)) clearDeniedState();
+      else setError("The current component could not be loaded. Try again.");
+    } finally { setBusy(false); }
+  };
   const submitEditor = (value: unknown) => {
     if (!editor) return;
     const action = editor.collection === "policy" ? "update" : editor.id ? "update" : "create";
@@ -229,7 +248,7 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
       {catalogTab === "plans" ? <><GeneratedPlans note={generatedError || generated?.note} items={generated?.plans ?? []} canEdit={canEdit} onPromote={plan => openEditor("plans", undefined, { title: plan.title, text: plan.objective, repositoryIds: plan.repositoryIds, workId: plan.workId, status: "proposed" })} /><PlanList items={catalog?.plans ?? []} canEdit={canEdit} onCreate={() => openEditor("plans")} onEdit={item => openEditor("plans", item.id, item)} onArchive={item => confirmArchive(item.title, () => void submit("plans", "archive", item.id))} /></> : null}
       <Coverage lines={[...(catalog?.coverage ?? []), ...(generated?.coverage ?? [])]} />
     </> : null}
-    {area === "components" ? <ComponentArea index={index} repositories={repositories} detail={conflict && latestComponent ? latestComponent : detail} checks={{ pendingRuns, setPendingRuns, paused: Boolean(editor) }} onSelect={navigateComponent} canEdit={canEdit} onAccessDenied={clearDeniedState} connection={connection} workspaceId={workspaceId} onEdit={item => openEditor("components", item.id, item)} /> : null}
+    {area === "components" ? <ComponentArea index={index} repositories={repositories} detail={conflict && latestComponent ? latestComponent : detail} checks={{ pendingRuns, setPendingRuns, paused: Boolean(editor) }} onSelect={navigateComponent} canEdit={canEdit} onAccessDenied={clearDeniedState} connection={connection} workspaceId={workspaceId} onEdit={item => void editComponent(item.id)} /> : null}
     {area === "delivery" ? <DeliveryArea delivery={knowledge?.delivery ?? []} /> : null}
     {area === "maintenance" ? <MaintenanceArea knowledge={knowledge} maintenance={maintenance} catalog={catalog} canEdit={canEdit} owner={owner} busy={busy} onRefresh={refreshSources} onToggleUpdates={policy => void submit("policy", "update", undefined, { enabled: !policy.enabled, synthesis: policy.synthesis, delivery: policy.delivery, intervalMinutes: policy.intervalMinutes, dailyJobLimit: policy.dailyJobLimit } satisfies Pick<KnowledgePolicy, "enabled" | "synthesis" | "delivery" | "intervalMinutes" | "dailyJobLimit">)} onEditPolicy={() => openEditor("policy", undefined, catalog?.policy)} /> : null}
     </View>

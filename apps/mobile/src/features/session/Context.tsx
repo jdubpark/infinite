@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Alert, Modal, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { Alert, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { Modal } from "../../components/Modal";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { api, ApiError, connectionKey, type Connection, type Me, type SessionDetail } from "../../api/client";
 import { Button } from "../../components/Button";

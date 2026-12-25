@@ -20,6 +20,7 @@ export const StyleSheet = {
 export const ActivityIndicator = "ActivityIndicator";
 export const SafeAreaView = "SafeAreaView";
 export const Board = "Board";
+export const MachineAccess = "MachineAccess";
 export const theme = { colors: { paper: "#fff", forest: "#123" } };
 
 export const useRouter = () => ({ push: () => {}, replace: () => {} });

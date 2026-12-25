@@ -23,6 +23,17 @@ const a = decision("a", 1, "Ship from main?");
 const changed = decision("a", 2, "Ship from staging?");
 const b = decision("b", 3, "Start the build?");
 
+function sessionPrompt(title: string, revision: string, detail: string): QueueDecision {
+  return {
+    kind: "session", key: "session:worker:prompt:7", since,
+    origin: { id: "worker", title: "Worker", projectId: "repo" }, answerPath: "/sessions/worker/answer",
+    prompt: {
+      id: 7, kind: "question", title, detail, source: "hook", revision, acceptsText: true,
+      options: [{ index: 0, label: "Yes", role: "accept" }, { index: 1, label: "No", role: "reject" }],
+    },
+  };
+}
+
 async function openWorkbench(t: TestContext, initial: QueueDecision[], options: {
   workspace?: WorkspaceId;
   restored?: string;
@@ -33,9 +44,11 @@ async function openWorkbench(t: TestContext, initial: QueueDecision[], options: 
   const abort = new AbortController();
   const drafts = new Map<string, LocalDraftRecord>();
   if (options.restored) drafts.set(decisionTargetKey(initial[0]!.key), { state: "draft", text: options.restored });
+  const session = initial[0]?.kind === "session" ? initial[0] : undefined;
   const board: BoardSnapshot = {
     items: [{
-      kind: "team", id: a.origin.id, title: "Team A", groupId: "project", projectName: "Project",
+      kind: session ? "session" : "team", id: session?.origin.id ?? a.origin.id, title: session?.origin.title ?? "Team A",
+      groupId: "project", projectName: "Project",
       column: "needs-input", status: "waiting", detail: "Waiting", createdAt: since, updatedAt: since,
     }],
   };
@@ -68,8 +81,15 @@ async function openWorkbench(t: TestContext, initial: QueueDecision[], options: 
   const state = () => { assert.ok(latest); return latest; };
   const send = (chunk: string) => stdin.send(chunk);
   const paint = () => { stdout.emit("resize"); };
+  const resize = (columns: number, rows: number) => {
+    stdout.columns = columns;
+    stdout.rows = rows;
+    stdout.vt.resize(columns, rows);
+    paint();
+  };
   const screen = () => stdout.vt.text();
   const posts = () => requests.filter(r => r.method === "POST");
+  const choices = () => posts().map(({ path, body }) => [path, (body as { option: number }).option]);
   const answers = () => posts().map(({ path, body }) => {
     const { revision, text } = body as Record<string, unknown>;
     return [path, revision, text];
@@ -89,8 +109,160 @@ async function openWorkbench(t: TestContext, initial: QueueDecision[], options: 
     assert.deepEqual(answers(), [[target.answerPath, target.revision, text]]);
   };
   paint();
-  return { send, paint, screen, stdout, state, posts, answers, update, review };
+  return { send, paint, resize, screen, stdout, state, posts, choices, answers, update, review };
 }
+
+test("destructive confirmation requires the question row", async t => {
+  const request = makeDestructiveDecision();
+  const ui = await openWorkbench(t, [request]);
+  ui.resize(100, 11);
+  assert.ok(!ui.screen().includes("Shift+A"));
+  ui.send("A");
+  assert.equal(ui.state().decisions.destructiveConfirm, null);
+  ui.resize(120, 36);
+  assert.ok(ui.screen().includes('Press Shift+A and type "allow"'));
+  assert.ok(ui.screen().includes('[Shift+A + "allow"]'));
+  assert.ok(ui.screen().includes("[Shift+A] Allow destructive"));
+  assert.ok(ui.screen().includes("Shift+A destructive"));
+  ui.send("A");
+  ui.send("allow\r");
+  assert.deepEqual(ui.choices(), [[request.answerPath, 0]]);
+});
+
+test("inline destructive confirmation works as soon as the question is drawn", async t => {
+  const request = makeDestructiveDecision();
+  const ui = await openWorkbench(t, [request], { workspace: "board" });
+  ui.resize(100, 12);
+  ui.send("aA");
+  assert.equal(ui.state().decisions.destructiveConfirm, null);
+  assert.ok(ui.screen().includes('Shift+A + "allow"'));
+  ui.send("Aallow\r");
+  assert.deepEqual(ui.choices(), [[request.answerPath, 0]]);
+});
+
+test("the decisions card accepts answers from the first height that draws the question", async t => {
+  for (const rows of [12, 30]) {
+    const ui = await openWorkbench(t, [a]);
+    ui.resize(100, 10);
+    await ui.update(changed);
+    ui.paint();
+    assert.ok(ui.screen().includes("The terminal is too small"));
+    ui.send("1\r");
+    assert.deepEqual(ui.posts(), []);
+    ui.resize(100, rows);
+    ui.send("1\r");
+    assert.deepEqual(ui.answers(), [[changed.answerPath, changed.revision, "Yes"]]);
+  }
+});
+
+test("an inline question accepts a choice with a missing or clipped row", async t => {
+  const label = "No, wait until the release branch is ready";
+  const request = { ...a, decision: { ...a.decision, options: ["Yes", label] } };
+  for (const [cols, rows] of [[100, 11], [40, 30]] as const) {
+    const ui = await openWorkbench(t, [request], { workspace: "board" });
+    ui.resize(cols, rows);
+    ui.send("a2\r");
+    assert.deepEqual(ui.posts(), []);
+    if (rows === 11) assert.ok(ui.screen().includes("╰" + "─".repeat(78) + "╯"));
+    else assert.ok(ui.screen().includes("[2] ○ No, wait") && !ui.screen().includes(label));
+    ui.send("2\r");
+    assert.deepEqual(ui.answers(), [[a.answerPath, a.revision, label]]);
+  }
+});
+
+test("a text reply can answer a truncated question", async t => {
+  const question = "Review the release plan. ".repeat(9) + "Ship now?";
+  const request = { ...a, decision: { ...a.decision, question, options: [] } };
+  const hidden = await openWorkbench(t, [request]);
+  hidden.resize(100, 10);
+  hidden.send("cWait\r");
+  assert.deepEqual(hidden.posts(), []);
+
+  const ui = await openWorkbench(t, [request]);
+  ui.resize(100, 30);
+  assert.ok(ui.screen().includes("Review the release plan.") && !ui.screen().includes("Ship now?"));
+  ui.send("cWait\r");
+  assert.deepEqual(ui.answers(), [[a.answerPath, a.revision, "Wait"]]);
+});
+
+test("an inline revision notice survives repaints and the next key can answer", async t => {
+  const title = "Start the build?";
+  const revision = "b".repeat(64);
+  const request = sessionPrompt(title, revision, "Build release");
+  for (const early of [false, true]) {
+    const ui = await openWorkbench(t, [sessionPrompt(title, "a".repeat(64), "Build main")], { workspace: "board" });
+    ui.send("a");
+    await ui.update(request);
+    if (early) {
+      ui.send("1\r");
+      assert.deepEqual(ui.posts(), []);
+    } else {
+      ui.paint();
+      assert.ok(ui.screen().includes(DECISION_DRIFT_NOTICE));
+      ui.paint();
+    }
+    assert.equal(ui.screen().split(DECISION_DRIFT_NOTICE).length - 1, 1);
+    ui.send(early ? "1" : "1\r");
+    assert.ok(!ui.screen().includes(DECISION_DRIFT_NOTICE));
+    if (early) ui.send("\r");
+    assert.deepEqual(ui.posts().map(p => {
+      const body = p.body as Record<string, unknown>;
+      return [p.path, body.revision, body.option];
+    }), [[request.answerPath, revision, 0]]);
+  }
+});
+
+test("destructive confirmation can displace an option row", async t => {
+  const request = makeDestructiveDecision();
+  assert.ok(request.kind === "session");
+  request.prompt.detail = "Remove the build output.\nKeep the source files.";
+  request.prompt.options.push({ index: 2, label: "Always allow", role: "accept-always" });
+  const ui = await openWorkbench(t, [request]);
+  ui.resize(80, 23);
+  ui.send("A");
+  assert.ok(ui.screen().includes("Confirm destructive") && !ui.screen().includes("Always allow"));
+  ui.send("allow\r");
+  assert.deepEqual(ui.choices(), [[request.answerPath, 0]]);
+});
+
+test("the open rail preserves the decision at compact widths", async t => {
+  const ui = await openWorkbench(t, [a]);
+  ui.resize(72, 24);
+  ui.send("1\r");
+  assert.deepEqual(ui.answers(), [[a.answerPath, a.revision, "Yes"]]);
+});
+
+test("a request with ten options accepts the first choice", async t => {
+  const options = Array.from({ length: 10 }, (_, i) => `Choice ${i + 1}`);
+  const ui = await openWorkbench(t, [{ ...a, decision: { ...a.decision, options } }]);
+  ui.send("1\r");
+  assert.deepEqual(ui.answers(), [[a.answerPath, a.revision, options[0]]]);
+});
+
+test("an empty session title still occupies the question row", async t => {
+  const request = sessionPrompt("", "a".repeat(64), "Start the build?");
+  const ui = await openWorkbench(t, [request]);
+  ui.send("1\r");
+  assert.deepEqual(ui.choices(), [[request.answerPath, 0]]);
+});
+
+test("a mention popup preserves the decision draft", async t => {
+  const request = { ...a, decision: { ...a.decision, options: [] } };
+  const ui = await openWorkbench(t, [request]);
+  ui.send("c");
+  for (const ch of "ask @sam") ui.send(ch);
+  ui.paint();
+  assert.deepEqual(ui.state().overlays.map(o => o.kind), ["mention"]);
+  for (const ch of " first") ui.send(ch);
+  ui.send("\r");
+  assert.deepEqual(ui.answers(), [[a.answerPath, a.revision, "ask @sam first"]]);
+});
+
+test("an empty decisions queue keeps the full footer hints", async t => {
+  const ui = await openWorkbench(t, []);
+  ui.paint();
+  assert.ok(ui.screen().includes("Shift+A destructive"));
+});
 
 test("a split paste belongs to its first frame", async t => {
   for (const [start, finish] of [

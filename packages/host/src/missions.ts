@@ -11,7 +11,8 @@ import type { Config } from "./types.js";
 import { DEFAULT_TEAM_RETENTION, hostClosedBlockedReason, inputSourceLabel, type BlockerEvidence, type CreateTeam, type NativeContinuation, type TeamAssignment, type TeamView } from "./team-types.js";
 import type { ProductGoal } from "./goal-types.js";
 import type { ProjectGroup } from "./project-group-types.js";
-import { createMissionSchema, missionActionSchema, missionExtendSchema, missionLineupSchema, missionReportEnvelopeSchema, missionTextSchema, type Board, type BoardColumn, type BoardItem, type CreateMission, type Mission, type MissionFollowUp, type MissionInputSource, type MissionOrigin, type MissionReport, type MissionSubtaskPlan, type RecordedMissionFollowUp } from "./mission-types.js";
+import { createMissionSchema, missionActionSchema, missionExtendSchema, missionLineupSchema, recordedMissionReportEnvelopeSchema, missionTextSchema, type Board, type BoardColumn, type BoardItem, type CreateMission, type Mission, type MissionFollowUp, type MissionInputSource, type MissionOrigin, type RecordedMissionReport, type MissionSubtaskPlan, type RecordedMissionFollowUp } from "./mission-types.js";
+import { credentialReason, missionCredentialRefusal, refusedReportKind, screenMissionEnvelope } from "./team-plan-credentials.js";
 import { askedRecommendation, isDirectionMessage, missionFollowUpPromptWithMessageCount, missionPromptWithMessageCount, subteamReport, upgradeQueuedAntigravityMissionPrompt, type MissionCoordinatorNote, type MissionMessage, type MissionOpenChildDecision, type MissionPromptRepo } from "./team-prompts.js";
 import { questionProblem, recommendationOutcome } from "./question-recommendation.js";
 import { autonomyOf, type AutonomyMode } from "./autonomy.js";
@@ -34,7 +35,7 @@ import { CoordinatorContextReadTracker, readSessionPromptContext, sameRealPath, 
 export type ProjectGroupLookup = { get(id: string): ProjectGroup };
 
 type Action = { requestId: string; revision: number };
-type Attempt = { memberId: string; sessionId: string; revision: number; prompt: string; cursor: number; stopRequestId: string; status: "queued" | "running" | "reported" | "stopped"; report?: MissionReport; startedAt?: string;
+type Attempt = { memberId: string; sessionId: string; revision: number; prompt: string; cursor: number; stopRequestId: string; status: "queued" | "running" | "reported" | "stopped"; report?: RecordedMissionReport; startedAt?: string;
   stopping?: true;
   continuation?: NativeContinuation;
   nativeConfirmed?: boolean;
@@ -44,8 +45,7 @@ type Attempt = { memberId: string; sessionId: string; revision: number; prompt: 
   ownerInputs?: number;
   missedReport?: boolean;
   signalCursor?: number; turnSignal?: { kind: string; at: string };
-  endedAt?: string;
-  note?: string;
+  endedAt?: string; note?: string;
   rotated?: RotationRule;
   usageCursor?: number; contextTokens?: number };
 type RotationRule = "idle" | "size" | "age";
@@ -951,12 +951,10 @@ export class MissionService {
       page = this.manager.events(attempt.sessionId, attempt.cursor, 200, new Set(["mission-report"]));
       attempt.cursor = page.cursor;
       for (const event of page.events) {
-        const parsed = missionReportEnvelopeSchema.safeParse(event.data);
-        if (!parsed.success) continue;
-        const envelope = parsed.data;
-        if (envelope.missionId !== stored.mission.id || envelope.memberId !== attempt.memberId || envelope.revision !== attempt.revision) continue;
-        attempt.report = envelope.report; attempt.status = "reported";
-        if (envelope.note !== undefined) attempt.note = envelope.note;
+        const parsed = recordedMissionReportEnvelopeSchema.safeParse(event.data);
+        if (!parsed.success || parsed.data.missionId !== stored.mission.id || parsed.data.memberId !== attempt.memberId || parsed.data.revision !== attempt.revision) continue;
+        const envelope = screenMissionEnvelope(parsed.data);
+        attempt.report = envelope.report; attempt.note = envelope.note; attempt.status = "reported";
         return;
       }
     } while (page.more);
@@ -1071,7 +1069,7 @@ export class MissionService {
     endAttempt(attempt);
     const applied = Boolean(attempt.report) && live.has(mission.status);
     if (attempt.report) {
-      if (applied) { this.keepNote(stored, attempt); this.consume(stored, attempt.report!, attempt); }
+      if (applied) this.consume(stored, attempt.report, attempt);
       else this.event(stored, "A coordinator report arrived after the mission stopped; it was not applied.");
       delete attempt.note;
     } else if (attempt.missedReport && live.has(mission.status) && !attempt.stopping)
@@ -1190,7 +1188,6 @@ export class MissionService {
   }
   private refuse(stored: Stored, kind: string, reason: string, wake = true) {
     settleCoordinatorReport(stored, "refused");
-    stored.refusals++;
     this.event(stored, `The coordinator's ${kind} report was refused: ${reason}`);
     if (stored.refusals >= 3) {
       this.stop(stored, "blocked", `The coordinator's reports were refused three times in a row. Last refusal: ${reason}`);
@@ -1247,8 +1244,11 @@ export class MissionService {
     }
     return { plans: normalized, generated };
   }
-  private consume(stored: Stored, report: MissionReport, attempt: Attempt) {
+  private consume(stored: Stored, report: RecordedMissionReport, attempt: Attempt) {
     const mission = stored.mission;
+    const refused = missionCredentialRefusal(report);
+    if (refused) { attempt.report = refused; return this.refuse(stored, refusedReportKind(refused), credentialReason(refused)); }
+    this.keepNote(stored, attempt);
     if (mission.mode === "answer" && ["dispatch", "resize-subtask", "cancel-subtask", "steer-subtask", "answer-child"].includes(report.kind)) return this.refuse(stored, report.kind, answerDispatchRefusal);
     if (mission.mode === "answer" && report.kind === "follow-up") return this.refuse(stored, report.kind, answerFollowUpRefusal);
     const subtask = "subtaskId" in report && report.subtaskId ? mission.subtasks.find(item => item.id === report.subtaskId) : undefined;

@@ -632,7 +632,7 @@ const publishedReports = () => z.discriminatedUnion("kind", [...sharedTeamReport
 const publishedReportSchema = z.lazy(publishedReports);
 export const teamReportSchema = Object.defineProperty(publishedReportSchema, "options", { get: () => publishedReportSchema.unwrap().options }) as
   typeof publishedReportSchema & Pick<ReturnType<typeof publishedReports>, "options">;
-const refusedPlanSchema = z.strictObject({
+export const refusedPlanSchema = z.strictObject({
   kind: z.literal("plan-credential-refusal"),
   field: z.string().max(120).regex(/^[a-zA-Z0-9. \[\]]+$/),
   credential: z.enum(["private key header", "access token", "Sprite token", "credential"]),

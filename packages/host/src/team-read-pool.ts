@@ -10,8 +10,10 @@ import {
   expandedTotal, readRequestSchema, readResultSchema, stepKey, validateReadRequest,
   type ReadGrant, type ReadOutput, type ReadRequest, type ReadRequestError, type ReadResult, type ReadStep,
 } from "./read-request.js";
-import { autoPinned, coversPoint, plannerReadsClosed, READ_CORRECTIONS, scoutPool, type TeamAssignment, type TeamEvidence, type TeamReport, type TeamMember, type TeamRun, type TeamScout } from "./team-types.js";
+import { autoPinned, coversPoint, plannerReadsClosed, READ_CORRECTIONS, scoutPool, type TeamAssignment, type TeamEvidence, type TeamMember, type TeamReport, type TeamRun, type TeamScout } from "./team-types.js";
+import { memberEntryEnvelopeSchema, memberEntryId, postAllowed } from "./evidence/member-entry.js";
 import { unseal } from "./vault.js";
+import { credentialReason, readCredentialRefusal, readStepRefusal, refusedReadStop, type CredentialRefusal, type ReadStopReport } from "./team-plan-credentials.js";
 
 export const READ_POOL_LIMITS = {
   concurrency: 3, listConcurrency: 8, runConcurrency: 8, hostConcurrency: 12, runAttempts: 40, requestAttempts: 40,
@@ -90,7 +92,7 @@ export function baseReadStepId(stepId: string): string {
 export function readStepTaskId(requestId: string, stepId: string): string {
   return `read-${createHash("sha256").update(`${requestId}:${stepId}`).digest("hex").slice(0, 32)}`;
 }
-export function isReadPoolMember(member: Pick<TeamMember, "role" | "taskId">): boolean {
+export function isReadPoolMember(member: Pick<TeamAssignment, "role" | "taskId">): boolean {
   return member.role === "scout" && typeof member.taskId === "string" && /^read-[0-9a-f]{32}$/.test(member.taskId);
 }
 
@@ -124,6 +126,23 @@ export function readStepToScout(ready: ReadyReadStep): TeamScout {
 
 function stepsOf(request: ReadRequestState) {
   return request.phases.flatMap(phase => phase.steps);
+}
+
+export function assignedReadScout(run: TeamRun, member: TeamAssignment) {
+  return member.role === "scout" && run.id === member.runId && run.reads?.requests.some(request =>
+    request.revision === member.revision && stepsOf(request).some(step => step.memberIds.includes(member.memberId)));
+}
+
+export function recordReadEvidence(member: TeamMember, data: unknown) {
+  const progress = member.readProgress;
+  if (!progress || !member.entryTools) return;
+  const parsed = memberEntryEnvelopeSchema.safeParse(data);
+  if (!parsed.success || parsed.data.op !== "post") return;
+  const { entry, runId, memberId, revision, requestId } = parsed.data;
+  if (entry.kind !== "finding" || runId !== member.runId || memberId !== member.memberId || revision !== member.revision ||
+      postAllowed(member, entry) !== "ok" || requestId !== memberEntryId(member, entry) || readStepRefusal(entry)) return;
+  progress.entryId ??= requestId;
+  progress.evidence.push(...entry.body.items.slice(0, 12 - progress.evidence.length));
 }
 
 function specOf(stored: ReadHolder, request: ReadRequestState, step: ReadStepState) {
@@ -182,12 +201,16 @@ function activeSteps(run: TeamRun): ReadGrant["activeSteps"] {
   return [...keys].map(([key, stepId]) => ({ key, stepId }));
 }
 
-function refusal(errors: ReadRequestError[]): ReadPoolAdmitResult {
+function refusal(errors: ReadRequestError[]): Extract<ReadPoolAdmitResult, { ok: false }> {
   return { ok: false, code: "invalid-request", errors: errors.slice(0, 32), message: errors[0]!.message };
 }
 
 function denied(path: string, message: string, fix: string) {
   return refusal([{ code: "not-granted", path, message, fix }]);
+}
+
+export function deniedReadCredentials(rejected: CredentialRefusal) {
+  return denied(rejected.field, `The host flagged this field (${rejected.credential}).`, "Remove credential-shaped text.");
 }
 
 function requestInput(input: ReadHolder | TeamRun): ReadHolder {
@@ -211,16 +234,18 @@ function readAssignment(stateDir: string, key: Buffer, team: TeamAssignment | un
       member.runId === team.runId && member.revision === team.revision && member.memberId === team.memberId &&
       member.sessionId === sessionId && member.role === team.role && member.taskId === team.taskId)) return;
     const pool = new TeamReadPool();
-    return { grant: pool.grantFor(stored, team.memberId), output: pool.expectedOutput(stored, team.memberId) };
+    return { grant: pool.grantFor(stored, team.memberId), output: pool.expectedOutput(stored, team.memberId), reader: assignedReadScout(stored.run, team) };
   } catch { return; }
 }
 
 export function workerReadReportGuard(stateDir: string, key: Buffer, team: TeamAssignment | undefined, sessionId: string) {
   const assignment = readAssignment(stateDir, key, team, sessionId);
   let corrections = 0;
-  return (report: TeamReport): string | undefined => {
+  return (report: TeamReport): string | CredentialRefusal | ReadStopReport | undefined => {
     if (report.kind === "read") {
       if (!assignment) return "The host could not confirm this member's read grant. Report the blocker or continue with the available evidence.";
+      const rejected = readCredentialRefusal(report, false);
+      if (rejected) return rejected;
       if (corrections < READ_CORRECTIONS) {
         const checked = checkPoolRequest(report, assignment.grant);
         if (!checked.ok) {
@@ -229,10 +254,17 @@ export function workerReadReportGuard(stateDir: string, key: Buffer, team: TeamA
             `${error.code} at ${error.path}: ${error.message} ${error.fix}`).join("\n")).slice(0, 2000);
         }
       }
+    } else if (team?.role === "scout" && (report.kind === "blocked" || report.kind === "question")) {
+      const current = assignment ?? readAssignment(stateDir, key, team, sessionId);
+      if (current?.reader) return refusedReadStop(report);
+      if (!current && readStepRefusal(report)) return "The host could not confirm this scout's read assignment. Remove credential-shaped text and report again.";
+    } else if (report.kind === "findings" && !assignment && team && isReadPoolMember(team)) {
+      return readCredentialRefusal(report, true);
     } else if (report.kind === "read-result" || report.kind === "findings" && assignment?.output) {
       if (!assignment?.output) return "Only a scout assigned to a read step can return its result.";
       if ((report.kind === "findings" ? "findings" : report.output) !== assignment.output)
         return `Return the output assigned to this scout: ${assignment.output}.`;
+      return readCredentialRefusal(report, true);
     }
   };
 }
@@ -265,6 +297,8 @@ export class TeamReadPool {
   }
 
   admit(stored: ReadHolder, input: ReadPoolAdmitInput): ReadPoolAdmitResult {
+    const rejected = readCredentialRefusal(input.request, false);
+    if (rejected) return deniedReadCredentials(rejected);
     const grant = this.grantFor(stored, input.requester.memberId);
     const current = stored.run.reads ?? emptyReadsState();
     const existing = current.requests.find(request => request.id === input.requestId);
@@ -409,6 +443,8 @@ export class TeamReadPool {
       return { ok: false, code: "not-running", message: "The requesting scout lead must wait for its return attempt." };
     }
     const result = parsed.data;
+    const rejected = readCredentialRefusal(result, true);
+    if (rejected) return { ok: false, code: "invalid-result", message: credentialReason(rejected) };
     const saved = stored.readFindings?.[`${match.request.id}:${match.step.id}`]?.result;
     if (saved && !isDeepStrictEqual(saved, result)) {
       return { ok: false, code: "conflicting-settle", message: "This read already recorded a different result." };
@@ -422,6 +458,13 @@ export class TeamReadPool {
   settleStep(stored: ReadHolder, requestId: string, stepId: string, status: ReadStepFinding["status"], output?: string, items?: number,
     detail?: Pick<ReadStepFinding, "summary" | "evidence" | "reason" | "result">): ReadTransition {
     const current = stored.run.reads ?? emptyReadsState();
+    const reason = detail && readStepRefusal(detail);
+    if (reason) {
+      status = "failed";
+      output = undefined;
+      items = undefined;
+      detail = { reason };
+    }
     const transition = applyReadEvent(current, { type: "settle", requestId, stepId, status, output, items });
     if (transition.ok && transition.changed) {
       stored.run.reads = transition.state;

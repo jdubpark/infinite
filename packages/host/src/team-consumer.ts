@@ -20,7 +20,7 @@ import { ENRICH_LIMIT, isBenignEnrichError, type TeamDiagnostics } from "./team-
 import { deliveryBranchMatches, deliveryInspectionHash, type DeliveryReconciliationReport } from "./team-recovery.js";
 import { planRunObjective, runObjectiveNote } from "./objective-runs.js";
 import { applyTeamBriefTitle, assertPlannerCapacity, plannedTasks, plannerCorrectionFeedback } from "./team-planning.js";
-import { planCredentialRefusal, requestPlanRewrite } from "./team-plan-credentials.js";
+import { credentialReason, planCredentialRefusal, readCredentialRefusal, refusedReadStop, refusedReportKind, requestPlanRewrite, type CredentialRefusal } from "./team-plan-credentials.js";
 import { validateGoalTaskCriterionRefs } from "./team-goal-criteria.js";
 import { advanceDeliveryReviewLineage, rebaseDeliveryReviewLineage, workspaceContributorFamilies } from "./delivery-review.js";
 import { carryReviewedHead, isAncestorCommit, recordCarriedMerge } from "./team-carry.js";
@@ -34,7 +34,7 @@ import type { TeamReplay } from "./team-replay.js";
 import { sameModel } from "./permission-families.js";
 import type { TeamIntent } from "./team-intent.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
-import { readStepTaskId, type ReadPoolAdmitResult, type TeamReadPool } from "./team-read-pool.js";
+import { deniedReadCredentials, readStepTaskId, type ReadPoolAdmitResult, type TeamReadPool } from "./team-read-pool.js";
 import type { ReadRequest, ReadResult } from "./read-request.js";
 import { hostEntryId } from "./evidence/host-entries.js";
 import type { TeamSearchRuntime } from "./team-search-runtime.js";
@@ -118,12 +118,13 @@ export class TeamConsumer {
       throw error;
     });
   }
-  private consumeReadRequest(stored: Stored, member: TeamMember, report: ReadRequest, pool: TeamReadPool) {
+  private consumeReadRequest(stored: Stored, member: TeamMember, report: ReadRequest | CredentialRefusal, pool: TeamReadPool) {
     this.host.operation(stored, "result", signal => this.checkReadWorkspace(stored, member, signal), clean => {
       if (!clean) {
         pool.failMemberStep(stored, member.memberId, "The scout changed its read-only working copy.");
         this.host.event(stored, `${member.title} changed its read-only working copy. Its read step failed.`); return;
       }
+      if (report.kind === "plan-credential-refusal") return this.correctReadRequest(stored, member, pool, deniedReadCredentials(report));
       const admission = pool.admit(stored, { requestId: member.memberId,
         requester: { role: member.role === "project-manager" ? "project-manager" : "scout-lead", memberId: member.memberId }, request: report });
       if (!admission.ok) {
@@ -169,7 +170,10 @@ export class TeamConsumer {
       this.host.prepareMember(stored, "project-manager", undefined, feedback);
       return;
     }
-    const match = pool.findMemberStep(run, member.memberId);
+    this.retryRead(stored, member, pool, detail);
+  }
+  private retryRead(stored: Stored, member: TeamMember, pool: TeamReadPool, detail: string) {
+    const match = pool.findMemberStep(stored.run, member.memberId);
     const task = member.taskId && pool.findScoutTask(stored, member.taskId);
     if (match && task && pool.canRetry(stored, member.memberId)) {
       this.host.prepareMember(stored, "scout", task, detail, next => {
@@ -178,10 +182,10 @@ export class TeamConsumer {
       }, member.modelProfile);
     } else pool.failMemberStep(stored, member.memberId, detail);
   }
-  private consumeReadResult(stored: Stored, member: TeamMember, result: ReadResult, pool: TeamReadPool) {
+  private consumeReadResult(stored: Stored, member: TeamMember, result: ReadResult | CredentialRefusal, pool: TeamReadPool) {
     this.host.operation(stored, "result", async signal => {
       const clean = await this.checkReadWorkspace(stored, member, signal);
-      if (!clean) return { clean: false as const, finding: undefined };
+      if (!clean || result.kind === "plan-credential-refusal") return { clean, finding: undefined };
       const finding = await verifyFindingCitations({
         cwd: stored.run.workspace,
         baseCommit: member.baseCommit,
@@ -192,19 +196,28 @@ export class TeamConsumer {
       });
       return { clean: true as const, finding };
     }, ({ clean, finding }) => {
-      const output = hostEntryId(stored.run.id, "report", `report:${member.memberId}`);
-      const settled = clean ? pool.settleResult(stored, member.memberId, result, output) : undefined;
-      if (!settled?.ok) {
-        const reason = settled?.message ?? "The scout changed its read-only working copy.";
+      const fail = (reason: string) => {
         pool.failMemberStep(stored, member.memberId, reason);
-        this.host.event(stored, `${member.title}'s read step failed. ${reason}`); return;
+        this.host.event(stored, `${member.title}'s read step failed. ${reason}`);
+      };
+      if (!clean) return fail("The scout changed its read-only working copy.");
+      if (result.kind === "plan-credential-refusal") {
+        const detail = credentialReason(result);
+        this.host.event(stored, `Read result refused. ${detail}`);
+        return this.retryRead(stored, member, pool, detail);
       }
+      const output = hostEntryId(stored.run.id, "report", `report:${member.memberId}`);
+      const settled = pool.settleResult(stored, member.memberId, result, output);
+      if (!settled.ok) return fail(settled.message);
       this.host.event(stored, `${member.title} returned ${result.partial ? "partial" : "complete"} ${result.output} for its read step.`);
       this.host.emitWith(stored, "scout.completed", [member.revision, member.memberId], { memberId: member.memberId, taskId: member.taskId, revision: member.revision }, () => (finding ? { finding } : {}));
     }, member);
   }
   consume(stored: Stored, member: TeamMember) {
-    const run = stored.run, report = member.report!;
+    const run = stored.run, pool = this.host.readPool;
+    const reader = member.role === "scout" && pool?.findMemberStep(run, member.memberId);
+    if (reader) member.report = refusedReadStop(member.report!) ?? member.report;
+    const report = member.report!;
     if (stored.run.replay && this.host.replays.consume(stored, member)) return;
     if (member.role === "permission-coordinator") { this.host.consumePermissionCoordinator(stored, member); return; }
     if (member.role === "intent-checker") { this.host.intentChecks.consume(stored, member); return; }
@@ -252,11 +265,16 @@ export class TeamConsumer {
       const task = member.role === "scout" ? run.discovery?.tasks.find(item => item.id === member.taskId) : run.tasks.find(item => item.id === member.taskId); if (task) task.status = "waiting";
       run.status = "needs-input"; this.host.event(stored, `${member.title} requested a user decision.`); this.host.save(stored); return;
     }
-    const pool = this.host.readPool;
-    if (report.kind === "read" && pool && (member.role === "project-manager" || member.role === "scout" && pool.findMemberStep(run, member.memberId))) {
-      this.consumeReadRequest(stored, member, report, pool); return;
+    if (pool && (member.role === "project-manager" || reader)) {
+      const refused = readCredentialRefusal(report, !!reader);
+      if (refused) {
+        member.report = refused;
+        if (refusedReportKind(refused) === "read-result") return this.consumeReadResult(stored, member, refused, pool);
+        return this.consumeReadRequest(stored, member, refused, pool);
+      }
+      if (report.kind === "read") return this.consumeReadRequest(stored, member, report, pool);
     }
-    if (member.role === "scout" && pool?.findMemberStep(run, member.memberId)) {
+    if (pool && reader) {
       if (report.kind === "read-result" || report.kind === "findings" && pool.expectedOutput(stored, member.memberId) === "findings") {
         const result: ReadResult = report.kind === "findings" ? { ...report, kind: "read-result", output: "findings", partial: false } : report;
         this.consumeReadResult(stored, member, result, pool);

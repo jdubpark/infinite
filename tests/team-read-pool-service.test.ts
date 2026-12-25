@@ -4,7 +4,13 @@ import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { memberLimit, type TeamMember, type TeamReport } from "../packages/host/src/team-types.js";
+import { memberLimit, recordedTeamReportEnvelopeSchema, type TeamMember, type TeamReport } from "../packages/host/src/team-types.js";
+import { assignment } from "../packages/host/src/team-kernel.js";
+import { workerReadReportGuard } from "../packages/host/src/team-read-pool.js";
+import { createTeamReportRoute } from "../packages/host/src/worker-team-report.js";
+import { createEntryRoute } from "../packages/host/src/team-entry-route.js";
+import { ingestRunEntries, type IngestDeps } from "../packages/host/src/team-entry-ingest.js";
+import { checkCredentials } from "../packages/host/src/sprites/guest-credentials.js";
 import type { Stored, TeamServiceOptions } from "../packages/host/src/teams.js";
 import type { ReadRequest } from "../packages/host/src/read-request.js";
 import { memberEntryId, memberEntryPostSchema } from "../packages/host/src/evidence/member-entry.js";
@@ -34,13 +40,19 @@ function openPool(otherReaders: readonly number[] = [], options?: TeamServiceOpt
   });
   if (neighbors.length) f.config.maxSessions = 24;
   f.writeTeam();
-  const teams = f.openTeam(options);
-  const scheduler = teams as unknown as { record(id: string): Stored; step(stored: Stored): Promise<void> };
-  const stored = scheduler.record(f.run.id);
-  const tick = async () => {
-    await scheduler.step(stored);
+  let teams = f.openTeam(options);
+  const scheduler = () => teams as unknown as { record(id: string): Stored; step(stored: Stored): Promise<void> };
+  let stored = scheduler().record(f.run.id);
+  const restart = async () => {
+    await teams.close(); await teams.idle();
+    teams = f.openTeam(options);
+    stored = scheduler().record(f.run.id);
+  };
+  const tick = async (blockCode?: string) => {
+    await scheduler().step(stored);
     await waitFor(async () => !stored.pending || stored.run.status === "blocked", Boolean, 30000);
-    assert.notEqual(stored.run.status, "blocked", stored.run.reason);
+    if (blockCode) assert.deepEqual([stored.run.status, stored.run.blockCode], ["blocked", blockCode]);
+    else assert.notEqual(stored.run.status, "blocked", stored.run.reason);
   };
   const report = (member: TeamMember, report: TeamReport) =>
     f.report(member.sessionId, { requestId: randomUUID(), runId: f.run.id, memberId: member.memberId, revision: member.revision, report });
@@ -49,7 +61,7 @@ function openPool(otherReaders: readonly number[] = [], options?: TeamServiceOpt
     return stored.run.members.find(member => member.role === "scout" && member.status === "running");
   }, Boolean);
   const close = async () => { await teams.close(); await teams.idle(); f.close(); };
-  return { f, teams, stored, neighbors: neighbors.map(id => scheduler.record(id).run), tick, report, nextReader, close };
+  return { f, get teams() { return teams; }, get stored() { return stored; }, neighbors: neighbors.map(id => scheduler().record(id).run), tick, report, nextReader, restart, close };
 }
 
 const readFiles: ReadRequest = { kind: "read", summary: "Check the candidate files", concurrency: 3, phases: [
@@ -69,6 +81,213 @@ function readModules(ids: string[], concurrency: number): ReadRequest {
 }
 
 const findings: TeamReport = { kind: "findings", summary: "Checked the module.", evidence: [{ source: "source", observation: "The module exports a function." }] };
+
+const sprite = ["fm2", "r".repeat(20)].join("_");
+const token = ["sk", "q".repeat(24)].join("-");
+const rejectedRead = { ...smallRead, phases: [{ id: "discarded-phase", steps: [
+  { ...smallRead.phases[0]!.steps[0]!, id: "discarded-step", instructions: `Inspect ${sprite}` },
+] }] };
+
+function reportingPool() {
+  const h = openPool(), { f } = h;
+  h.stored.run.goal!.maxMembers = 5;
+  const saved = () => f.readRecord<Stored>("team", f.run.id);
+  const clean = (journal?: unknown) => {
+    const state = JSON.stringify([journal, saved(), f.launches]);
+    for (const value of [sprite, token, "discarded-"]) assert.ok(!state.includes(value));
+  };
+  const next = async (role: TeamMember["role"]) => {
+    const member = await waitFor(async () => {
+      await h.tick();
+      return h.stored.run.members.find(item => item.status === "running" && item.role === role);
+    }, Boolean, 30000);
+    assert.ok(member);
+    assert.equal(f.launches.at(-1)?.requestId, member.sessionId);
+    const context = JSON.parse(readFileSync(join(member.cwd, ".git", "infinite-team-context.json"), "utf8"));
+    checkCredentials({ prompt: f.launches.at(-1)!.prompt, context });
+    clean(context);
+    return member;
+  };
+  const submit = async (member: TeamMember, report: TeamReport, blockCode?: string) => {
+    const team = assignment(member), { runId, memberId, revision } = team;
+    const { status } = await f.manager.state(member.sessionId);
+    const route = createTeamReportRoute({ runDir: f.config.runDir, session: {
+      id: member.sessionId, team, provider: f.run.provider, projectId: f.run.projectId, cwd: member.cwd,
+      title: member.title, status, createdAt: f.run.createdAt, initialPrompt: member.prompt, context: "", contextVersion: 0,
+    } }, f.key, {
+      running: () => status === "running", receipt: () => undefined,
+      readRefusal: workerReadReportGuard(f.config.stateDir, f.key, team, member.sessionId),
+      record: value => f.report(member.sessionId, value),
+    });
+    await route({ requestId: randomUUID(), runId, memberId, revision, report });
+    const journal = f.manager.events(member.sessionId, 0, 10, new Set(["team-report"])).events;
+    assert.equal(journal.length, 1);
+    await h.tick(blockCode);
+    clean(journal);
+    return recordedTeamReportEnvelopeSchema.parse(journal[0]!.data).report;
+  };
+  return { h, saved, next, submit, clean };
+}
+
+test("the manager corrects a refused read once, plans with existing evidence next and blocks on the third refusal", async t => {
+  const { h, saved, next, submit } = reportingPool();
+  t.after(h.close);
+  const first = h.stored.run.members[0]!;
+  assert.deepEqual(await submit(first, rejectedRead), {
+    kind: "plan-credential-refusal", field: "read.phases[1].steps[1].instructions", credential: "Sprite token",
+  });
+  assert.equal(saved().run.reads, undefined);
+  assert.equal(saved().readSpecs, undefined);
+  await h.restart();
+  const correction = await next("project-manager");
+  assert.match(correction.contextFeedback!, /Correct your read request.*instructions.*Sprite token/);
+  assert.deepEqual(await submit(correction, smallRead), smallRead);
+  await submit(await next("scout"), findings);
+  await submit(await next("project-manager"), { ...smallRead, summary: token });
+  await h.restart();
+  const final = await next("project-manager");
+  assert.match(final.contextFeedback!, /Plan using the evidence already available.*summary.*access token/);
+  await submit(final, rejectedRead, "read-corrections-exhausted");
+  assert.equal(saved().run.members.filter(member => member.readRefused).length, 3);
+  assert.equal(saved().run.reads?.requests.length, 1);
+  assert.equal(saved().run.credentialCorrections, undefined);
+});
+
+test("a scout lead can correct a refused child request within its funded attempts", async t => {
+  const { h, saved, next, submit } = reportingPool();
+  t.after(h.close);
+  const request = readModules(["lead"], 1);
+  request.phases[0]!.steps[0]!.lead = { maxAttempts: 4 };
+  await submit(h.stored.run.members[0]!, request);
+  const lead = await next("scout");
+  await submit(lead, rejectedRead);
+  assert.equal(saved().run.reads?.requests.length, 1);
+  assert.equal(lead.readRefused, true);
+  const retry = await next("scout");
+  assert.equal(retry.taskId, lead.taskId);
+  assert.match(retry.contextFeedback!, /instructions.*Sprite token/);
+  await submit(retry, smallRead);
+  assert.equal(saved().run.reads?.requests[1]?.depth, 2);
+  await submit(await next("scout"), findings);
+  const returning = await next("scout");
+  assert.equal(returning.taskId, lead.taskId);
+  await submit(returning, findings);
+  assert.equal(saved().run.reads?.requests[0]?.status, "ended");
+});
+
+test("a refused partial result or legacy finding spends the scout retry and fails only the exhausted step", async t => {
+  const { h, saved, next, submit } = reportingPool();
+  t.after(h.close);
+  const request = readModules(["list", "legacy"], 1);
+  request.phases[0]!.steps[0]!.output = "list";
+  await submit(h.stored.run.members[0]!, request);
+  const list = await next("scout");
+  const bad = await submit(list, { kind: "read-result", output: "list", partial: true, summary: "Pending",
+    items: [{ key: "discarded-key", title: "Candidate", source: sprite }] });
+  assert.deepEqual(bad, { kind: "plan-credential-refusal", field: "readResult.items[1].source", credential: "Sprite token" });
+  assert.equal(saved().readFindings, undefined);
+  await h.restart();
+  const retry = await next("scout");
+  assert.equal(retry.taskId, list.taskId);
+  assert.match(retry.contextFeedback!, /items\[1\].source.*Sprite token/);
+  const corrected: TeamReport = { kind: "read-result", output: "list", partial: true, summary: "First file",
+    items: [{ key: "first", title: "First", source: "source" }] };
+  await submit(retry, corrected);
+  assert.deepEqual(Object.values(saved().readFindings!)[0]?.result, corrected);
+  const scout = await next("scout");
+  const legacy: TeamReport = { kind: "findings", summary: "discarded-summary", evidence: [{ source: "source", observation: token }] };
+  const withoutRecord = workerReadReportGuard(h.f.config.runDir, h.f.key, assignment(scout), scout.sessionId);
+  assert.deepEqual(withoutRecord(legacy), await submit(scout, legacy));
+  await h.restart();
+  const last = await next("scout");
+  assert.match(last.contextFeedback!, /evidence\[1\].observation.*access token/);
+  await submit(last, { ...findings, kind: "read-result", output: "findings", partial: false, notes: { open: [sprite] } });
+  const steps = saved().run.reads!.requests[0]!.phases[0]!.steps;
+  assert.deepEqual(steps.map(step => [step.status, step.memberIds.length]), [["partial", 2], ["failed", 2]]);
+  assert.match((await next("project-manager")).contextFeedback!, /notes.open\[1\].*Sprite token/);
+});
+
+test("the read guard leaves reports from members outside read steps alone", t => {
+  const h = openPool();
+  t.after(h.close);
+  const { f } = h;
+  for (const role of ["scout", "implementer", "integrator", "reviewer"] as const) {
+    const member = { ...f.run.members[0]!, role, taskId: `read-${"a".repeat(32)}` };
+    f.writeRecord("team", f.run.id, { run: { ...f.run, members: [member] } });
+    const guard = workerReadReportGuard(f.config.stateDir, f.key, assignment(member), member.sessionId);
+    assert.equal(guard({ kind: "blocked", summary: token }), undefined);
+    assert.equal(guard({ kind: "question", question: sprite, options: [] }), undefined);
+  }
+});
+
+for (const kind of ["blocked", "question", "capped evidence"] as const) {
+  test(`a scout's refused ${kind} fails one step and the manager continues without the text`, async t => {
+    const { h, submit, next, saved, clean } = reportingPool();
+    t.after(h.close);
+    h.stored.run.blackboard = { tools: true };
+    await submit(h.stored.run.members[0]!, smallRead);
+    const scout = await next("scout");
+    if (kind === "capped evidence") {
+      const entry = memberEntryPostSchema.parse({ kind: "finding", summary: "discarded-summary",
+        body: { items: [{ source: "discarded-source", observation: sprite }] } });
+      const { runId, memberId, revision, sessionId } = scout;
+      const post = { op: "post", runId, memberId, revision, requestId: memberEntryId(scout, entry), entry };
+      const route = createEntryRoute({
+        team: assignment(scout), readRun: () => saved().run, running: () => true, reported: () => false,
+        own: () => ({ token: "", url: "" }), reader: () => assert.fail("unexpected entry read"),
+        append: (type, data) => h.f.post(sessionId, type, data),
+      });
+      assert.throws(() => route.handle(post), { status: 422, message: /entry-secret.*Sprite token/ });
+      assert.equal(h.f.manager.events(sessionId, 0, 10, new Set(["team-entry"])).events.length, 0);
+      h.f.post(sessionId, "team-entry", post);
+      let writes = 0;
+      ingestRunEntries(h.stored.run, { members: [scout], events: h.f.manager.events, done: new Set(),
+        entries: { ingest() { writes++; } } as unknown as IngestDeps["entries"] });
+      assert.ok(scout.entryCursor);
+      assert.equal(writes, 0);
+      await h.tick();
+      const progress = saved().run.members.at(-1)!.readProgress;
+      assert.ok(progress);
+      assert.equal(progress.entryId, undefined);
+      assert.deepEqual(progress.evidence, []);
+      clean();
+      await h.restart();
+      h.stored.run.members.at(-1)!.startedAt = new Date(Date.now() - 11 * 60000).toISOString();
+      await h.tick();
+    } else {
+      const journal = await submit(scout, kind === "blocked" ? { kind, summary: `discarded-summary ${sprite}` }
+        : { kind, question: `discarded-question ${sprite}`, options: ["discarded-option"] });
+      assert.equal(journal.kind, kind);
+      assert.deepEqual(saved().run.members.find(member => member.memberId === scout.memberId)?.report, journal);
+    }
+    const manager = await next("project-manager");
+    const { run, readFindings } = saved();
+    const request = run.reads!.requests[0]!, step = request.phases[0]!.steps[0]!;
+    assert.deepEqual([request.status, step.status, step.memberIds, step.output], ["ended", "failed", [scout.memberId], undefined]);
+    const finding = readFindings![`${request.id}:${step.id}`]!;
+    assert.match(finding.reason!, kind === "capped evidence" ? /static effort cap/ : /Remove credential-shaped text.*Sprite token/);
+    assert.equal(finding.evidence, undefined);
+    assert.ok(manager.contextFeedback!.includes(finding.reason!));
+    assert.equal(run.blockCode, undefined);
+    assert.equal(run.decisions.length, 0);
+    clean(run.events);
+  });
+}
+
+test("restoring a team leaves previously sealed read reports unchanged", async t => {
+  const h = openPool();
+  t.after(h.close);
+  h.report(h.stored.run.members[0]!, smallRead);
+  const scout = await h.nextReader();
+  assert.ok(scout);
+  const saved = h.f.readRecord<Stored>("team", h.f.run.id);
+  saved.run.members[0]!.report = rejectedRead;
+  const legacy: TeamReport = { ...findings, summary: sprite };
+  Object.assign(saved.run.members.at(-1)!, { status: "reported", report: legacy });
+  h.f.writeRecord("team", h.f.run.id, saved);
+  await h.restart();
+  assert.deepEqual(h.stored.run.members.map(member => member.report), [rejectedRead, legacy]);
+});
 
 test("the service executes forty reads through the fuse with a one-writer limit and two coordinator attempts", { timeout: 180000 }, async () => {
   const { f, teams, stored, report, nextReader, tick, close } = openPool();
@@ -207,6 +426,9 @@ test("a small scout stops at its cap and returns findings from its journal after
     const requestId = memberEntryId(reader, entry);
     f.post(reader.sessionId, "team-entry", { op: "post", runId: f.run.id, memberId: reader.memberId, revision: reader.revision,
       requestId, entry });
+    const flagged = memberEntryPostSchema.parse({ kind: "finding", summary: "Flagged", body: { items: [{ ...evidence, observation: sprite }] } });
+    f.post(reader.sessionId, "team-entry", { op: "post", runId: f.run.id, memberId: reader.memberId, revision: reader.revision,
+      requestId: memberEntryId(reader, flagged), entry: flagged });
     await teams.close(); await teams.idle();
     const clock: TeamServiceOptions = { now: () => Date.now() + 11 * 60000 };
     const restarted = f.openTeam(clock);

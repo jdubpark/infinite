@@ -1,6 +1,6 @@
 import type { ConnectorSource } from "./mcp-types.js";
 import { z } from "zod";
-import { antigravityTeamModelProfileSchema, blockerEvidenceSchema, claudeTeamModelProfileSchema, teamLineupSchema, type GithubReviewSource, type TeamLineup, type TeamModelProfile, type TeamStatus } from "./team-types.js";
+import { antigravityTeamModelProfileSchema, blockerEvidenceSchema, claudeTeamModelProfileSchema, refusedPlanSchema, teamLineupSchema, type GithubReviewSource, type TeamLineup, type TeamModelProfile, type TeamStatus } from "./team-types.js";
 import type { Provider } from "./types.js";
 import type { StoredRollup, UsageRollup } from "./team-usage.js";
 import { projectGroupIdSchema } from "./project-group-types.js";
@@ -89,6 +89,9 @@ const missionNoteSchema = z.string().trim().min(1).max(2000)
   .describe("Optional. What the mission state does not show: decisions and their reasons, what you are waiting for, and what to check next.");
 export const missionReportArgumentsSchema = z.object({ report: missionReportSchema, note: missionNoteSchema.optional() }).strict();
 export const missionReportEnvelopeSchema = z.object({ requestId: z.uuid(), missionId: z.uuid(), memberId: z.uuid(), revision: z.number().int().min(1), report: recordedMissionReportSchema, note: missionNoteSchema.optional() }).strict();
+export const recordedMissionReportEnvelopeSchema = missionReportEnvelopeSchema.extend({ report: z.union([recordedMissionReportSchema, refusedPlanSchema]) });
+export type RecordedMissionReportEnvelope = z.infer<typeof recordedMissionReportEnvelopeSchema>;
+export type RecordedMissionReport = RecordedMissionReportEnvelope["report"];
 
 export type MissionStatus = "planning" | "working" | "needs-input" | "paused" | "blocked" | "ready-for-review" | "cancelled";
 export interface MissionSubtaskFinalEvidence {

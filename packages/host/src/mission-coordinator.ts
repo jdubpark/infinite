@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Manager } from "./manager.js";
-import type { MissionReport } from "./mission-types.js";
+import type { RecordedMissionReport } from "./mission-types.js";
 import type { MissionMessage } from "./team-prompts.js";
 import type { NativeContinuation } from "./team-types.js";
 import { MAX_RECORDED_MESSAGE } from "./transcript.js";
@@ -38,7 +38,7 @@ export type ConsumedAttempt = {
   resumeFailed?: boolean;
   deliveryUncertain?: boolean;
   rotated?: string | true;
-  report?: MissionReport;
+  report?: RecordedMissionReport;
   consumedInbox?: MissionMessage[];
   consumedNotes?: MissionMessage[];
 };
@@ -256,6 +256,8 @@ export function settleCoordinatorReport(
   if (outcome === "accepted") {
     delete stored.deliveredUnapplied;
     stored.refusals = 0;
+  } else if (outcome === "refused") {
+    stored.refusals++;
   } else if (outcome === "deferred-blocked") {
     stored.refusals = 0;
   }

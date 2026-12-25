@@ -11,7 +11,8 @@ import { MissionService, type ProjectGroupLookup } from "../packages/host/src/mi
 import { missionPromptWithMessageCount, type MissionMessage } from "../packages/host/src/team-prompts.js";
 import { lineup, scriptedMissionHarness as scripted } from "./mission-harness.js";
 import type { Config } from "../packages/host/src/types.js";
-import type { Mission } from "../packages/host/src/mission-types.js";
+import { missionReportEnvelopeSchema, type Mission, type MissionReport } from "../packages/host/src/mission-types.js";
+import { checkCredentials } from "../packages/host/src/sprites/guest-credentials.js";
 import { emptyUsage, type UsageRollup } from "../packages/host/src/team-usage.js";
 
 const until = <T>(read: () => T, accepts: (value: T) => boolean, timeout = 60000) => waitFor(async () => read(), accepts, timeout);
@@ -22,6 +23,78 @@ const plan = (id: string, repoProjectId: string, dependsOn: string[] = []) =>
 const teamPlan = (id: string, repoProjectId: string, parallelism = 1, dependsOn: string[] = []) =>
   ({ id, repoProjectId, title: `Subtask ${id}`, objective: `Do ${id}`, size: "team" as const, parallelism, dependsOn });
 const teamOf = (mission: Mission, subtaskId: string) => mission.subtasks.find(item => item.id === subtaskId)?.teamId;
+
+for (const kind of ["dispatch", "answer-child"] as const) {
+  test(`the coordinator can correct a refused ${kind} after restart and blocks on a third refusal`, { timeout: 60000 }, async () => {
+    const sprite = ["fm2", "m".repeat(21)].join("_"), access = ["sk", "z".repeat(24)].join("-");
+    const field = kind === "dispatch" ? "dispatch.subtasks[2].objective" : "answerChild.text";
+    for (const exhaust of [false, true]) {
+      const h = scripted();
+      try {
+        const { id } = await h.create();
+        const decisionId = randomUUID(), unusedId = randomUUID();
+        let attempt = 1;
+        if (kind === "answer-child") {
+          await h.submit(attempt++, { kind: "dispatch", summary: "Update the API", subtasks: [plan("a", "api")] });
+          const teamId = teamOf(await until(() => h.get(id), mission => Boolean(teamOf(mission, "a"))), "a")!;
+          h.set(teamId, { status: "needs-input", decisions: [{ id: decisionId, memberId: randomUUID(), revision: 1,
+            question: "Which format?", options: ["JSON", "CSV"], createdAt: new Date().toISOString() }] });
+          await h.report(attempt++, { kind: "question", question: "Which format?", options: ["JSON", "CSV"], subtaskId: "a",
+            childDecisionId: decisionId, recommendation: { answers: ["JSON"], reason: "Clients parse JSON." } });
+          const asked = await until(() => h.get(id), mission => mission.decisions.some(item => item.childDecisionId === decisionId));
+          await h.missions.steer(id, { requestId: randomUUID(), revision: asked.revision, text: "Use the client format." });
+        }
+        for (let count = 1; count <= (exhaust ? 3 : 1); count++) {
+          const text = count === 2 ? access : sprite;
+          const report: MissionReport = kind === "dispatch"
+            ? { kind, summary: "discarded-batch", subtasks: [plan("discarded-first", "api"), { ...plan("discarded-second", "web"), objective: text }] }
+            : { kind, subtaskId: count === 2 ? "discarded-id" : "a", decisionId: count === 2 ? unusedId : decisionId, text };
+          const journal = await h.submit(attempt++, report, "discarded-note");
+          assert.deepEqual(journal.report, { kind: "plan-credential-refusal", field, credential: count === 2 ? "access token" : "Sprite token" });
+          assert.equal(journal.note, undefined);
+          assert.equal(missionReportEnvelopeSchema.safeParse(journal).success, false);
+          if (count < 3) {
+            const messages: PromptMessage[] = await h.messages(attempt);
+            const corrections = messages.filter(item => item.type === "refused" && item.kind === kind);
+            assert.equal(corrections.length, 1);
+            assert.ok(corrections[0]!.reason?.includes(field));
+            assert.match(corrections[0]!.reason!, count === 2 ? /access token/ : /Sprite token/);
+            checkCredentials({ prompt: (await h.attempt(attempt)).prompt });
+            if (count === 1) await h.restart();
+          } else {
+            const blocked = await until(() => h.get(id), mission => mission.status === "blocked");
+            assert.match(blocked.reason!, /refused three times in a row/);
+            assert.equal(h.attempts(), attempt - 1);
+          }
+          const saved = h.stored(id);
+          assert.equal(saved.refusals, count);
+          for (const value of [sprite, access, unusedId, "discarded-"]) assert.ok(!JSON.stringify([journal, saved, h.created, h.answers]).includes(value));
+          if (kind === "dispatch") {
+            assert.deepEqual(saved.mission.subtasks, []);
+            assert.equal(saved.mission.dispatchSummary, undefined);
+            assert.equal(h.created.length, 0);
+          } else {
+            assert.equal(saved.mission.decisions[0]!.answer, undefined);
+            assert.equal(h.answers.length, 0);
+          }
+        }
+        if (exhaust) continue;
+        if (kind === "dispatch") {
+          const clean = { kind, summary: "Update both clients", subtasks: [plan("a", "api"), plan("b", "web")] };
+          assert.deepEqual((await h.submit(attempt, clean)).report, clean);
+          const started = await until(() => h.get(id), mission => Boolean(teamOf(mission, "a") && teamOf(mission, "b")));
+          assert.equal(started.dispatchSummary, clean.summary);
+        } else {
+          await h.submit(attempt, { kind, subtaskId: "a", decisionId, text: "JSON" });
+          await until(() => h.answers.length, count => count === 1);
+          assert.equal(h.answers[0]!.text, "JSON");
+          assert.equal(h.stored(id).mission.decisions[0]!.answer, "JSON");
+        }
+        assert.equal(h.refusals(id), 0);
+      } finally { h.close(); }
+    }
+  });
+}
 
 test("permission recovery wakes the mission once with bounded observations and permits a scoped correction", { timeout: 30000 }, async () => {
   const h = scripted();
@@ -93,7 +166,12 @@ test("mission restore adopts a legacy pending solo launch and persists capacity 
     maxSubtasks: 8, maxMinutes: 30, deadlineAt: new Date(Date.now() + 30 * 60000).toISOString(), revision: 1, status: "working", createdAt: at, updatedAt: at,
     lineup, subtasks: [{ id: "legacy-solo", repoProjectId: "api", title: "Legacy solo", objective: "One worker only", size: "solo", parallelism: 4, dependsOn: [], status: "queued" }],
     decisions: [], steering: [], events: [] };
-  const stored = { mission, fingerprint: "legacy", receipts: {}, folder: root, repos: [], attempts: [], inbox: [], notes: [], notified: [],
+  const text = ["fm2", "w".repeat(20)].join("_");
+  const attempts = [
+    { kind: "dispatch", summary: text, subtasks: [plan("legacy-solo", "api")] },
+    { kind: "answer-child", subtaskId: "legacy-solo", decisionId: randomUUID(), text },
+  ].map(report => ({ memberId: randomUUID(), sessionId: randomUUID(), revision: 1, prompt: "Coordinate", cursor: 1, stopRequestId: randomUUID(), status: "stopped", report }));
+  const stored = { mission, fingerprint: "legacy", receipts: {}, folder: root, repos: [], attempts, inbox: [], notes: [], notified: [],
     launches: { "legacy-solo": { requestId: teamId, projectId: "api", provider: lineup.coordinator.provider, useConfiguredLineup: true, title: "Legacy solo", objective: "One worker only", parallelism: 4 } }, ops: [], refusals: 0 };
   const file = join(stateDir, "missions", `${missionId}.sealed`);
   writeSealed(file, key, `mission:${missionId}`, stored);
@@ -116,7 +194,9 @@ test("mission restore adopts a legacy pending solo launch and persists capacity 
   const groups: ProjectGroupLookup = { get: () => { throw new Error("Restore must not query the project group"); } };
   try {
     const first = new MissionService(config, key, {} as Manager, teams, groups);
-    const persisted = unseal<{ mission: Mission }>(key, `mission:${missionId}`, readFileSync(file, "utf8")).mission;
+    const restored = unseal<typeof stored>(key, `mission:${missionId}`, readFileSync(file, "utf8"));
+    assert.deepEqual(restored.attempts, attempts);
+    const persisted = restored.mission;
     assert.equal(persisted.subtasks[0].parallelism, 1, "The restored mission mirror is durably clamped to the solo ceiling");
     assert.equal(persisted.events.filter(event => /worker limits were reconciled/.test(event.text)).length, 1);
     first.close();

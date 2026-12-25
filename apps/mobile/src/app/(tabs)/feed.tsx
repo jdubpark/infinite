@@ -2,6 +2,7 @@ import { ActivityIndicator, StyleSheet } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useIsFocused } from "expo-router";
 import { StatusBar } from "expo-status-bar";
+import { MachineAccess } from "../../components/MachineAccess";
 import { FeedHomeScreen } from "../../features/feed/FeedHomeScreen";
 import { feedStyles, useFeedTheme } from "../../features/feed/theme";
 import { useSharedMachine } from "../../store/machines";
@@ -22,7 +23,7 @@ export default function FeedTab() {
   return (
     <SafeAreaView edges={["top", "left", "right"]} style={s.safe}>
       {focused ? <StatusBar style={feedTheme.scheme === "dark" ? "light" : "dark"} /> : null}
-      <FeedHomeScreen key={active} connection={connection} />
+      <MachineAccess key={active} tab connection={connection}><FeedHomeScreen connection={connection} /></MachineAccess>
     </SafeAreaView>
   );
 }

@@ -2,13 +2,13 @@ import { useState } from "react";
 import {
   ActivityIndicator,
   FlatList,
-  Modal,
   Pressable,
   RefreshControl,
   StyleSheet,
   Text,
   View,
 } from "react-native";
+import { Modal } from "../../components/Modal";
 import { useIsFocused, useRouter } from "expo-router";
 import {
   formatCompactCount,

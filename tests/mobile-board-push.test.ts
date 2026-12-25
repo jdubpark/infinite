@@ -11,7 +11,7 @@ const standIns: Plugin = {
   setup(builder) {
     builder.onResolve(
       {
-        filter: /^(react|react\/jsx-runtime|react\/jsx-dev-runtime|react-native|expo-router|react-native-safe-area-context|expo-notifications|expo-device|expo-constants|expo-secure-store|\.\.\/api\/client|\.\.\/\.\.\/api\/client|\.\.\/\.\.\/store\/(connection|machines)|\.\/Board|\.\.\/\.\.\/theme)$/,
+        filter: /^(react|react\/jsx-runtime|react\/jsx-dev-runtime|react-native|expo-router|react-native-safe-area-context|expo-notifications|expo-device|expo-constants|expo-secure-store|\.\.\/api\/client|\.\.\/\.\.\/api\/client|\.\.\/\.\.\/store\/(connection|machines)|\.\/Board|\.\.\/\.\.\/components\/MachineAccess|\.\.\/\.\.\/theme)$/,
       },
       () => ({ path: standInPath }),
     );
@@ -37,7 +37,8 @@ type Runtime = {
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
 
 const readPushNote = (tree: NodeElement): string | undefined => {
-  const board = tree.props.children as NodeElement | undefined;
+  const access = tree.props.children as NodeElement | undefined;
+  const board = access?.props.children as NodeElement | undefined;
   return board?.props?.pushNote as string | undefined;
 };
 

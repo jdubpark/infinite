@@ -78,6 +78,23 @@ export class ApiError extends Error {
   }
 }
 
+const accessKey = (connection: Connection) => JSON.stringify([remoteKey(connection), connection.token, connection.access?.clientId, connection.access?.clientSecret]);
+const refusals = new Map<string, symbol>();
+const accessListeners = new Set<() => void>();
+export function watchAccess(listener: () => void) {
+  accessListeners.add(listener);
+  return () => { accessListeners.delete(listener); };
+}
+export function accessRefused(connection: Connection) {
+  return refusals.has(accessKey(connection));
+}
+function restoreAccess(connection: Connection, refusal: symbol | undefined) {
+  const key = accessKey(connection);
+  if (!refusal || refusals.get(key) !== refusal) return;
+  refusals.delete(key);
+  for (const notify of accessListeners) notify();
+}
+
 const refusalListeners = new Set<(connection: Connection) => void>();
 export function watchRefusals(listener: (connection: Connection) => void) {
   refusalListeners.add(listener);
@@ -87,7 +104,10 @@ export function deviceRefused(error: unknown) {
   return (error instanceof ApiError || error instanceof RemoteError) && (error.status === 401 || error.code === "device-refused");
 }
 export function reportRefusal(connection: Connection, error: unknown) {
-  if (deviceRefused(error)) for (const notify of refusalListeners) notify(connection);
+  if (!deviceRefused(error)) return;
+  refusals.set(accessKey(connection), Symbol("refused"));
+  for (const notify of accessListeners) notify();
+  for (const notify of refusalListeners) notify(connection);
 }
 
 export type ControlCode = "control-busy" | "control-lost";
@@ -113,6 +133,7 @@ export async function api<T>(
   const { timeoutMs = 12000, ...options } = init;
   const controller = new AbortController();
   const read = (init.method ?? "GET") === "GET" && init.body === undefined;
+  const refusal = refusals.get(accessKey(connection));
   let saved: Remote | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let release: (() => void) | undefined;
@@ -126,12 +147,15 @@ export async function api<T>(
     timer = setTimeout(() => controller.abort(), timeoutMs);
     saved = remote(connection);
     try {
+      let answer: T;
       try {
-        return await call<T>(saved, path, request);
+        answer = await call<T>(saved, path, request);
       } catch (error) {
         if (!read || !(error instanceof RemoteError) || error.code !== "disconnected" || !inForeground()) throw error;
-        return await call<T>(saved, path, request);
+        answer = await call<T>(saved, path, request);
       }
+      restoreAccess(connection, refusal);
+      return answer;
     } catch (error) {
       if (error instanceof RemoteError) {
         const value = error.body as { error?: string; code?: string; attention?: Attention } | undefined;

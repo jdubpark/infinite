@@ -66,14 +66,19 @@ describe("mobile workspace navigation", () => {
           import { TreeCard } from "../apps/mobile/src/features/swarm/TreeCard";
           import { WorkBriefScreen } from "../apps/mobile/src/features/understanding/WorkBriefScreen";
           import Index from "../apps/mobile/src/app/(tabs)/understanding";
+          import Projects from "../apps/mobile/src/app/projects/index";
+          import { MachineAccess } from "../apps/mobile/src/components/MachineAccess";
+          import { saveConnection } from "../apps/mobile/src/store/connection";
           import { Stack, connection } from "./fixtures/mobile-navigation-native";
+          void saveConnection({ ...connection, id: "den", label: "Den" }).then(() => saveConnection(connection));
           function Reopened({ children }) {
             const [visit, setVisit] = useState(0);
             useEffect(() => { window.reopen = () => setVisit(value => value + 1); }, []);
             return <div key={visit}>{children}</div>;
           }
           createRoot(document.querySelector("#root")).render(<Stack render={path => path === "/board"
-            ? <Reopened><Board connection={connection} machines={[connection]} /></Reopened>
+            ? <MachineAccess tab connection={connection}><Reopened><Board connection={connection} machines={[connection]} /></Reopened></MachineAccess>
+            : path === "/projects" ? <Projects />
             : path === "/new" ? <Create connection={connection} />
             : path === "/tree" ? <TreeCard width={320} onOpenTeam={() => {}} onPressMonkey={() => {}}
                 tree={{ kind: "team", title: "Search", subtitle: "", detail: "", waiting: 0, branches: [], cost: { text: "≥ $5.00", spoken: "at least $5.00" } }} />
@@ -746,6 +751,97 @@ describe("mobile workspace navigation", () => {
     await page.clock.fastForward(4000);
     await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 200)));
     assert.equal(await page.getByText("Retry same check request").count(), 0);
+  });
+
+  test("a refused device key hides the Board and its open mission form, and the draft returns with access", async t => {
+    const { page, button } = await open("/board");
+    t.after(() => page.close());
+    await button("New mission").click();
+    const objective = page.getByLabel("Mission objective");
+    await objective.fill("Sort the books");
+    const form = page.locator("[role=dialog]");
+    assert.equal(await form.count(), 1);
+    await page.route("**/api/**", route => route.fulfill({ status: 503, json: { code: "device-refused" } }));
+    const refused = page.getByRole("heading", { name: "Access unavailable" });
+    await pollUntil(refused);
+    assert.equal(await form.count(), 0);
+    assert.equal(await page.getByRole("heading", { name: "Board" }).count(), 0);
+    assert.ok(await button("Switch to Den").isVisible());
+    await page.route("**/api/**", route => route.abort());
+    await button("Try again").click();
+    await page.locator("button:enabled", { hasText: "Try again" }).waitFor();
+    assert.ok(await refused.isVisible());
+    await page.unroute("**/api/**");
+    await button("Try again").click();
+    await refused.waitFor({ state: "detached" });
+    assert.equal(await objective.inputValue(), "Sort the books");
+  });
+
+  test("an answer the host sent before it refused the device key does not show the projects again", async t => {
+    const { page } = await open("/projects");
+    t.after(() => page.close());
+    const row = page.getByRole("button", { name: /^Open project Library/ });
+    await row.waitFor();
+    const earlier = Promise.withResolvers<void>();
+    t.after(() => earlier.resolve());
+    const endpoint = `${origin}/api/project-groups`;
+    await page.route(endpoint, async route => {
+      await earlier.promise;
+      await route.fulfill({ json: { groups, suggestions: [] } });
+    });
+    await page.route("**/api/me", route => route.fulfill({ status: 503, json: { code: "device-refused" } }));
+    await pollUntil(page.getByRole("heading", { name: "Access unavailable" }));
+    assert.equal(await row.count(), 0);
+    const answered = page.waitForResponse(endpoint);
+    await page.route("**/api/me", route => route.abort());
+    earlier.resolve();
+    await (await answered).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve(null))));
+    assert.equal(await row.count(), 0);
+  });
+
+  test("editing a component after discarding a conflict starts from the change that caused it", async t => {
+    const { page, button } = await open("/understanding/library?component=reader");
+    t.after(() => page.close());
+    await button("Edit component").click();
+    await page.getByLabel("Component name").fill("Page reader");
+    const changed = { component: { ...reader, description: "Shows each page." }, relationships: [], coverage: [] };
+    await page.route("**/understanding/components/reader", route => route.fulfill({ json: changed }));
+    await page.route("**/understanding/catalog", route => route.fulfill({ json: { ...catalog, revision: 2 } }));
+    await page.route("**/understanding/catalog/components/reader", route => route.fulfill({ status: 409, json: { error: "Changed" } }));
+    await button("Save").click();
+    await page.locator("button:enabled", { hasText: "Resubmit draft" }).waitFor();
+    await button("Discard draft").click();
+    await button("Edit component").click();
+    await page.getByLabel("Component name").fill("Page reader");
+    const sent = page.waitForRequest("**/understanding/catalog/components/reader");
+    await button("Save").click();
+    const body = (await sent).postDataJSON();
+    assert.equal(body.revision, 2);
+    assert.equal(body.value.description, "Shows each page.");
+  });
+
+  test("a component that changes while its form opens cannot be overwritten with the older text", async t => {
+    const { page, button } = await open("/understanding/library?component=reader");
+    t.after(() => page.close());
+    await button("Edit component").waitFor();
+    const reads: string[] = [];
+    let revision = 2;
+    await page.route("**/understanding/catalog", async route => {
+      reads.push("catalog");
+      await route.fulfill({ json: { ...catalog, revision } });
+    });
+    await page.route("**/understanding/components/reader", async route => {
+      reads.push("component");
+      revision = 3;
+      await route.fulfill({ json: { component: { ...reader, description: "Shows each page." }, relationships: [], coverage: [] } });
+    });
+    await button("Edit component").click();
+    await page.getByLabel("Component name").fill("Page reader");
+    assert.deepEqual(reads.slice(0, 2), ["catalog", "component"]);
+    const sent = page.waitForRequest("**/understanding/catalog/components/reader");
+    await button("Save").click();
+    assert.equal((await sent).postDataJSON().revision, 2);
   });
 
   test("an owner who becomes a viewer cannot resubmit a component conflict", async t => {

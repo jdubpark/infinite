@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { Animated, KeyboardAvoidingView, Modal, Platform, Pressable, StyleSheet, Text, useWindowDimensions, View, type StyleProp, type ViewStyle } from "react-native";
+import { Animated, KeyboardAvoidingView, Platform, Pressable, StyleSheet, Text, useWindowDimensions, View, type StyleProp, type ViewStyle } from "react-native";
+import { Modal } from "./Modal";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { StatusKind } from "../status";
 import { theme } from "../theme";

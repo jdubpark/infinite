@@ -5,6 +5,7 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 import type { Connection } from "../../api/client";
 import { loadConnection } from "../../store/connection";
 import { Button } from "../../components/Button";
+import { MachineAccess } from "../../components/MachineAccess";
 import { theme } from "../../theme";
 
 export function SessionGate({
@@ -35,7 +36,7 @@ export function SessionGate({
   return (
     <SafeAreaView style={s.safe}>
       {connection && id ? (
-        <View key={`${machine}/${id}`} style={s.safe}>{render(connection, id)}</View>
+        <View key={`${machine}/${id}`} style={s.safe}><MachineAccess connection={connection}>{render(connection, id)}</MachineAccess></View>
       ) : error ? (
         <View style={s.center}>
           <Text accessibilityRole="alert" style={s.error}>{error}</Text>

@@ -127,6 +127,9 @@ def parse_heads_payload(raw: object, config: dict, *, digest: str) -> dict | Non
     for ref, entry in branches_raw.items():
         if not isinstance(ref, str) or ref not in enrolled or (parsed := parsed_entry(entry)) is None:
             return None
+        last_push = entry.get("lastPushAtNs")
+        if type(last_push) is int and last_push >= record_sort_ns(parsed, "updatedAt", "updatedAtNs"):
+            parsed["lastPushAtNs"] = last_push
         branches[ref] = parsed
     for key, entry in pulls_raw.items():
         ref, head_ref = (entry.get("ref"), entry.get("headRef")) if isinstance(entry, dict) else (None, None)
@@ -176,8 +179,11 @@ def update_heads_for_event(config: dict, state: Path, accepted: dict, *, deps: H
         event, ref, sha, received_at, received_ns = accepted["event"], accepted["ref"], accepted["sha"], accepted["receivedAt"], accepted["receivedAtNs"]
         if event == "push":
             existing = heads["branches"].get(ref)
-            if existing is None or (existing["sha"] != sha and record_sort_ns(existing, "updatedAt", "updatedAtNs") <= received_ns):
-                heads["branches"][ref] = {"sha": sha, "updatedAt": received_at, "updatedAtNs": received_ns}
+            if existing is None or existing.get("lastPushAtNs", record_sort_ns(existing, "updatedAt", "updatedAtNs")) <= received_ns:
+                if existing is not None and existing["sha"] == sha:
+                    existing["lastPushAtNs"] = received_ns
+                else:
+                    heads["branches"][ref] = {"sha": sha, "updatedAt": received_at, "updatedAtNs": received_ns}
         else:
             key = pull_key(ref, accepted["headRef"])
             existing = heads["pulls"].get(key)
@@ -194,7 +200,7 @@ def update_heads_for_event(config: dict, state: Path, accepted: dict, *, deps: H
                         heads["pulls"][key] = {"sha": sha, "ref": ref, "headRef": accepted["headRef"], "updatedAt": received_at, "updatedAtNs": received_ns}
                 else:
                     heads["closedPulls"].pop(key, None)
-                    if existing["sha"] != sha and record_sort_ns(existing, "updatedAt", "updatedAtNs") <= received_ns:
+                    if record_sort_ns(existing, "updatedAt", "updatedAtNs") <= received_ns:
                         heads["pulls"][key] = {"sha": sha, "ref": ref, "headRef": accepted["headRef"], "updatedAt": received_at, "updatedAtNs": received_ns}
             elif existing is None or record_sort_ns(existing, "updatedAt", "updatedAtNs") <= received_ns:
                 heads["pulls"].pop(key, None)
@@ -217,6 +223,8 @@ def record_observed_heads(config: dict, state: Path, branches: dict[str, str], p
         raise deps.error_cls("observed heads payload is outside the enrollment")
 
     def newer_than_scan(entry: dict, sec_key: str, ns_key: str) -> bool:
+        if "lastPushAtNs" in entry:
+            return entry["lastPushAtNs"] >= (started_at_ns if started_at_ns is not None else started_at * 1_000_000_000)
         ns = timestamp_ns(entry, sec_key, ns_key) if started_at_ns is not None else None
         return ns >= started_at_ns if ns is not None else type(entry.get(sec_key)) is int and entry[sec_key] >= started_at
 
@@ -389,7 +397,7 @@ def run_pending(config: dict, state: Path, api: str, *,
                 is_capacity_wait_recoverable: Callable[[Path, dict, dict], bool], deps: HeadsDeps) -> int:
     failures, active = 0, {}
     attempted, status_attempts = set(), set()
-    settled: dict[Path, tuple[int, int]] = {}
+    settled: dict[str, tuple[int, int, int]] = {}
     retry_at: dict[tuple[Path, str], float] = {}
     exhausted: dict[AttemptKey, set[str]] = {}
     digest = deps.config_digest(config)
@@ -409,10 +417,9 @@ def run_pending(config: dict, state: Path, api: str, *,
                     st = entry.stat()
                 except OSError:
                     continue
-                job_path = Path(entry.path)
-                sig = (st.st_mtime_ns, st.st_size)
-                if settled.get(job_path) != sig:
-                    yield job_path, sig
+                sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+                if settled.get(entry.name) != sig:
+                    yield Path(entry.path), sig
 
     def scan():
         heads = load_heads(config, state, deps=deps)
@@ -430,11 +437,8 @@ def run_pending(config: dict, state: Path, api: str, *,
                         if key not in attempted and key not in status_attempts:
                             statuses.append(key)
                         continue
-                    if result != "error":
-                        settled[job_path] = sig
-                        continue
-                    if not is_capacity_wait_recoverable(job_path, job, config):
-                        settled[job_path] = sig
+                    if result != "error" or not is_capacity_wait_recoverable(job_path, job, config):
+                        settled[job_path.name] = sig
                         continue
                     if sha_superseded(job, heads, digest, index=index):
                         continue
@@ -443,7 +447,7 @@ def run_pending(config: dict, state: Path, api: str, *,
                         if key not in status_attempts:
                             statuses.append(key)
                     else:
-                        settled[job_path] = sig
+                        settled[job_path.name] = sig
                     continue
                 elif is_superseded(job, heads, digest, index=index):
                     if key not in status_attempts:
@@ -452,7 +456,7 @@ def run_pending(config: dict, state: Path, api: str, *,
                 if key not in attempted:
                     runnable.append((job_priority(job_path, job, heads, digest, index=index), key))
             except Exception as error:
-                settled[job_path] = sig
+                settled[job_path.name] = sig
                 record_failure(error)
         return sorted(runnable), sorted(statuses, key=lambda key: key.path.name)
 
@@ -504,11 +508,13 @@ def run_pending(config: dict, state: Path, api: str, *,
             for _, key in runnable:
                 if verifying == len(runners):
                     break
+                excluded = {runner for _, runner in active.values() if runner is not None}
                 has_fresh_active = any(
-                    runner is not None and runner not in exhausted.get(active_key, ())
-                    for active_key, runner in active.values()
+                    runner is not None and not future.done() and runner not in exhausted.get(active_key, ())
+                    for future, (active_key, runner) in active.items()
                 )
-                excluded = None if has_fresh_active else exhausted.get(key)
+                if not has_fresh_active:
+                    excluded.update(exhausted.get(key, ()))
                 if dispatch(key, verify=True, excluded=excluded):
                     verifying += 1
             if len(active) == verifying:

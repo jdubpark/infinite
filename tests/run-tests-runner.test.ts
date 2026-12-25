@@ -83,6 +83,22 @@ test("the launcher rejects unknown flags before preparing the suite", () => {
 
 const posix = { skip: process.platform === "win32", timeout: 10_000 };
 
+test("a single file that keeps a handle open after passing still hits the file deadline", posix, async t => {
+  const file = join(directory(t), "linger.mjs");
+  writeFileSync(file, `import { test } from "node:test";
+test("bounded", () => { process.stderr.write("ready"); });
+setTimeout(() => {}, 1_600);`);
+  const { args, env, processLimitMs } = nodeTestCommand([file], 200);
+  delete env.NODE_TEST_CONTEXT;
+  const child = spawn(process.execPath, ["--test-reporter=tap", ...args], { detached: true, env });
+  let output = "";
+  child.stdout.on("data", chunk => { output += chunk; });
+  await once(child.stderr, "data", { signal: t.signal });
+  const result = await superviseWorker(child, processLimitMs);
+  assert.match(output, /^ok \d+ - bounded$/m);
+  assert.equal(result.timedOut, true);
+});
+
 async function startWorker(t: TestContext, script: string) {
   const child = spawn(process.execPath, ["-e", script], { detached: true, stdio: ["ignore", "pipe", "inherit"] });
   t.after(() => {

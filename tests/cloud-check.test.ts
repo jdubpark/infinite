@@ -545,6 +545,8 @@ test("only commands that run the complete suite take the full slot", () => {
     ["npm -w packages/host run typecheck", "focused"],
     ["npm run check:size", "focused"], ["npm run typecheck", "focused"], ["npm run build", "focused"],
     ["node scripts/run-tests.mjs --team-check-stop", "focused"], ["node --import tsx --test tests/check.test.ts", "focused"],
+    ["node scripts/run-tests.mjs --workspace-pool-gc", "focused"], ["node scripts/run-tests.mjs --team-typo", "full"],
+    ["node scripts/run-tests.mjs --team-check-stop-extra", "full"],
     ["npx tsx --test tests/teams-*.test.ts", "focused"],
   ];
   const module = fileURLToPath(new URL("../scripts/cloud-check/line.py", import.meta.url));
@@ -557,37 +559,124 @@ print(json.dumps([line.slot_kind("npm", [command]) for command in json.loads(sys
   assert.deepEqual(kinds, [...cases.map(([, kind]) => kind), "full"]);
 });
 
-test("a busy pool limits retries and offers work to the next free runner within four seconds", t => {
+function dispatchSchedule(t: TestContext, options: {
+  wait?: number;
+  refuseA?: boolean;
+  bReadyAt?: number;
+  bQueuedUntil?: number;
+  probeSeconds?: number;
+}) {
   const dir = mkdtempSync(join(tmpdir(), "cloud-busy-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const scripts = fileURLToPath(new URL("../scripts/cloud-check/", import.meta.url));
-  const result = JSON.parse(execFileSync("python3", ["-c", `import contextlib, io, json, sys
+  return JSON.parse(execFileSync("python3", ["-c", `import contextlib, io, json, os, sys
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
 import line
+root, options = Path(sys.argv[2]), json.loads(sys.argv[3])
+line.CAPACITY_WAIT_SECONDS = options.get("wait", line.CAPACITY_WAIT_SECONDS)
 now = 0
 def sleep(seconds):
     global now
+    assert seconds > 0
     now += seconds
-probes = {"a": [], "b": []}
+probes = {"a": []}
+if "bReadyAt" in options:
+    probes["b"] = []
+queue_checks = []
+waiter = line.Place(root / "b") if "bQueuedUntil" in options else None
+places = {name: line.Place(root / name) for name in probes}
+if waiter:
+    ahead = places["b"].ahead
+    def check_queue():
+        queue_checks.append(now)
+        if now >= options["bQueuedUntil"]:
+            waiter.leave()
+        return ahead()
+    places["b"].ahead = check_queue
 def attempt(runner, receipt, admitted):
+    global now
     probes[runner].append(now)
-    if runner == "b" and now >= 600:
+    if "probeSeconds" in options:
+        for place in places.values():
+            assert line.is_waiting(place.path)
+            os.utime(place.path, (0, 0))
+        now += options["probeSeconds"]
+    if runner == "a" and options.get("refuseA"):
+        raise ConnectionRefusedError()
+    if runner == "b" and now >= options["bReadyAt"]:
         admitted()
         return 0
-places = {name: line.Place(Path(sys.argv[2]) / name) for name in probes}
-with patch("time.monotonic", lambda: now), patch("time.sleep", sleep), contextlib.redirect_stderr(io.StringIO()):
-    winner, code, _ = line.dispatch_in_order([(name, name) for name in probes], places, "a" * 64, attempt)
-print(json.dumps({"winner": winner, "code": code, **probes}))`, scripts, dir], { encoding: "utf8" }));
+output = io.StringIO()
+with patch("time.monotonic", lambda: now), patch("time.sleep", sleep), contextlib.redirect_stderr(output):
+    try:
+        winner, code, receipt = line.dispatch_in_order([(name, name) for name in probes], places, "a" * 64, attempt)
+        result = {"winner": winner, "code": code, "receipt": receipt}
+    except TimeoutError as error:
+        result = {"timeout": str(error)}
+print(json.dumps({**result, **probes, "now": now, "queueChecks": queue_checks, "log": output.getvalue()}))`,
+    scripts, dir, JSON.stringify(options)], { encoding: "utf8", timeout: 10000 }));
+}
+
+test("each busy runner backs off to a four-second retry cap", t => {
+  const result = dispatchSchedule(t, { bReadyAt: 600 });
   assert.equal(result.winner, "b");
   assert.equal(result.code, 0);
   assert.deepEqual(result.a, result.b);
   assert.equal(result.b[0], 0);
-  assert.ok(result.b.length <= 180, `sent ${result.b.length} probes per runner in ten minutes`);
+  assert.equal(result.b.length, 153);
   const intervals = result.b.slice(1).map((time: number, i: number) => time - result.b[i]);
-  assert.equal(Math.max(...intervals), 4);
-  assert.ok(result.b.at(-1) <= 604);
+  assert.deepEqual(intervals.slice(0, 2), [1, 2]);
+  assert.ok(intervals.slice(2).every((seconds: number) => seconds === 4));
+  assert.equal(result.b.at(-1), 603);
+});
+
+test("the launcher checks a local queue every second without resetting another runner's busy backoff", t => {
+  const result = dispatchSchedule(t, { bReadyAt: 0, bQueuedUntil: 10 });
+  assert.deepEqual(result.a, [0, 1, 3, 7]);
+  assert.deepEqual(result.queueChecks, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.deepEqual(result.b, [10]);
+  assert.equal(result.winner, "b");
+});
+
+test("a refused connection leaves the next runner free to accept immediately", t => {
+  const result = dispatchSchedule(t, { refuseA: true, bReadyAt: 0 });
+  assert.deepEqual(result.a, [0]);
+  assert.deepEqual(result.b, [0]);
+  assert.equal(result.winner, "b");
+  assert.equal(result.now, 0);
+});
+
+test("a runner that refuses five consecutive connections returns exit 255", t => {
+  const result = dispatchSchedule(t, { refuseA: true });
+  assert.deepEqual(result.a, [0, 1, 3, 7, 15]);
+  assert.deepEqual([result.winner, result.code, result.receipt], ["a", 255, {}]);
+});
+
+test("after five refusals the launcher keeps trying the remaining runner on its own schedule", t => {
+  const result = dispatchSchedule(t, { refuseA: true, bReadyAt: 19 });
+  assert.deepEqual(result.a, [0, 1, 3, 7, 15]);
+  assert.deepEqual(result.b, [0, 1, 3, 7, 11, 15, 19]);
+  assert.equal(result.winner, "b");
+});
+
+test("busy and refused probes stop at the capacity deadline without a late dispatch", t => {
+  for (const refuseA of [false, true]) {
+    const result = dispatchSchedule(t, { wait: 5, refuseA });
+    assert.equal(result.timeout, "workspace runner pool remained busy until the capacity wait expired");
+    assert.equal(result.now, 5);
+    assert.deepEqual(result.a, [0, 1, 3]);
+    assert.equal(result.log.match(/Dispatch to a/g)?.length, 3);
+  }
+});
+
+test("slow probes keep every place live and cannot start another dispatch at the deadline", t => {
+  const result = dispatchSchedule(t, { wait: 6, bReadyAt: 10, probeSeconds: 2 });
+  assert.equal(result.timeout, "workspace runner pool remained busy until the capacity wait expired");
+  assert.deepEqual(result.a, [0, 4]);
+  assert.deepEqual(result.b, [2]);
+  assert.equal(result.now, 6);
 });
 
 test("a stalled caller is passed, and the controller reads the launcher's own capacity wait", t => {

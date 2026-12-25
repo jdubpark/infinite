@@ -149,6 +149,44 @@ test("one runner keeps the original enrollment pin and invalid pools fail before
   assert.match(changed.stderr, /enrollment changed/);
 });
 
+test("seeded delayed pushes preserve the newest tip and the time its SHA changed", async t => {
+  const { configure, args } = enrollment(t);
+  configure();
+  const seed = 717;
+  t.diagnostic(`push order seed ${seed}`);
+  await promisify(execFile)("python3", ["-c", `
+import random, runpy, sys, tempfile
+from pathlib import Path
+
+controller = runpy.run_path(sys.argv[1])
+config = controller["load_config"](Path(sys.argv[3]))
+ref = config["refs"][0]
+
+def simulate(state, drop_confirmation):
+    rng = random.Random(int(sys.argv[4]))
+    for step in range(12):
+        sha = "%040x" % (step + 1)
+        changed, *stale, confirmed = sorted(rng.sample(range(step * 100, step * 100 + 100), rng.randrange(3, 9)))
+        rng.shuffle(stale)
+        pushes = [(changed, sha), (confirmed, sha)] + [(at, rng.choice([sha, "f" * 40])) for at in stale]
+        for at, revision in pushes:
+            event = dict(event="push", ref=ref, sha=revision, receivedAt=1, receivedAtNs=1_000_000_000 + at)
+            if not (drop_confirmation and at == confirmed):
+                controller["update_heads_for_event"](config, state, event)
+            tip = controller["load_heads"](config, state)["branches"][ref]
+            if (tip["sha"], tip["updatedAtNs"]) != (sha, 1_000_000_000 + changed):
+                return "tip or base time changed", step, at
+    return None
+
+with tempfile.TemporaryDirectory() as state:
+    failure = simulate(Path(state), False)
+    assert failure is None, failure
+with tempfile.TemporaryDirectory() as state:
+    failure = simulate(Path(state), True)
+    assert failure and failure[0] == "tip or base time changed"
+`, ...args, String(seed)]);
+});
+
 async function waitFor(label: string, ready: () => boolean | Promise<boolean>) {
   const deadline = Date.now() + 20000;
   while (!(await ready())) {

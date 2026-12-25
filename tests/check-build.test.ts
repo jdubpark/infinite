@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
-  copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -91,7 +91,8 @@ function fixture(t: TestContext) {
     write(`packages/${name}/package.json`, {
       name: `@infinite/${name}`, version: "1.0.0", scripts: { ...workspaceScripts, ...scripts },
     });
-    write(`packages/${name}/tsconfig.json`, {});
+    const config = `packages/${name}/tsconfig.json`;
+    write(config, libraries.includes(name) ? readFileSync(join(repo, config), "utf8") : {});
     write(`packages/${name}/src/index.ts`, "export const ok = true;\n");
   }
   function run(command: string, ...args: string[]) {
@@ -114,10 +115,14 @@ function fixture(t: TestContext) {
   for (const name of [...libraries, "host"]) workspace(name);
   workspace("mobile", { typecheck: workspaceStep });
   copyFileSync(join(repo, "scripts/check-build.mjs"), join(root, "scripts/check-build.mjs"));
-  write("tsconfig.base.json", {});
+  write("tsconfig.base.json", readFileSync(join(repo, "tsconfig.base.json"), "utf8"));
   write("step.cjs", step);
   write("steps.json", {});
-  write("scripts/cloud-npm.sh", 'if [ -f step.cjs ]; then exec node step.cjs; fi\nexec node ../../step.cjs\n');
+  write("scripts/cloud-npm.sh", [
+    'if [ -f step.cjs ]; then exec node step.cjs; fi',
+    'if [ "$2" = "--listFiles" ]; then echo "$PWD/src/index.ts"; fi',
+    "exec node ../../step.cjs",
+  ].join("\n"));
   write("scripts/check-file-size.mjs", 'process.argv[2] = "size"; await import("../step.cjs");');
   write("scripts/check-comments.mjs", 'process.argv[2] = "comments"; await import("../step.cjs");');
   write("node_modules/typescript/bin/tsc", 'require("../../../step.cjs");');
@@ -186,6 +191,8 @@ test("root overrides and lifecycle hooks run through npm", (t) => {
   const changed = f.pass();
   before(changed, "end build:tui", "start custom");
   assert.ok(!changed.includes("start typecheck:mobile"));
+  f.manifest({ build: "node step.cjs custom-build" });
+  before(f.pass(), "end custom-build", "start typecheck:root");
 });
 
 test("direct invocation uses the root compiler without tsc on PATH and respects the three job limit", (t) => {
@@ -260,7 +267,7 @@ test("only a matching cloud install with all three outputs can replace the libra
   assert.ok(reused.includes("end typecheck:mobile"));
   f.write("packages/remote/tsconfig.json", { compilerOptions: { strict: true } });
   assert.deepEqual(builds(f.pass()), all);
-  f.write("packages/remote/tsconfig.json", {});
+  f.write("packages/remote/tsconfig.json", readFileSync(join(repo, "packages/remote/tsconfig.json"), "utf8"));
   assert.deepEqual(builds(f.pass()), all);
   assert.deepEqual(builds(f.pass("--postinstall")), all);
   assert.ok(existsSync(f.stamp));
@@ -276,6 +283,35 @@ test("only a matching cloud install with all three outputs can replace the libra
   assert.ok(existsSync(f.stamp));
   rmSync(join(f.root, "packages/tui/dist"), { recursive: true });
   assert.deepEqual(builds(f.pass()), all);
+  f.write("scripts/cloud-npm.sh", "exec node ../../step.cjs");
+  assert.deepEqual(builds(f.pass("--postinstall")), all);
+  assert.deepEqual(builds(f.pass()), all);
+});
+
+test("a changed declaration outside src invalidates the cloud build and exposes the type error", (t) => {
+  const f = fixture(t);
+  writeFileSync(f.snapshot, "{}");
+  cpSync(join(repo, "node_modules/typescript"), join(f.root, "node_modules/compiler"), { recursive: true });
+  const wrapper = readFileSync(join(f.root, "scripts/cloud-npm.sh"), "utf8");
+  f.write("scripts/cloud-npm.sh", [
+    'if [ "$npm_package_name" = "@infinite/attention" ]; then',
+    '  shift',
+    '  exec node ../../node_modules/compiler/bin/tsc -p tsconfig.json "$@"',
+    'fi',
+    wrapper,
+  ].join("\n"));
+  f.write("packages/attention/src/index.ts", 'import type { Answer } from "../contract.js"; export const answer: Answer = 42;');
+  f.write("packages/attention/contract.d.ts", "export type Answer = number;");
+  f.pass("--postinstall");
+  assert.ok(existsSync(f.stamp));
+  f.write("packages/attention/contract.d.ts", "export type Answer = string;");
+  const { code, output } = f.check();
+  assert.notEqual(code, 0, output);
+  assert.match(output, /TS2322/);
+  const failed = f.check("--postinstall");
+  assert.notEqual(failed.code, 0, failed.output);
+  assert.match(failed.output, /TS2322/);
+  assert.equal(existsSync(f.stamp), false);
 });
 
 test("a library TypeScript error fails an offline npm ci before it can publish the stamp", (t) => {

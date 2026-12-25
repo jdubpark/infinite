@@ -2,7 +2,8 @@ import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { constants } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -12,6 +13,7 @@ const libraries = [...sharedLibraries, "@infinite/tui"];
 const host = "@infinite/host";
 const mobile = "@infinite/mobile";
 const builds = new Set([...libraries, host]);
+const canonicalBuild = "sh scripts/cloud-npm.sh 'npm run build -w @infinite/attention & a=$!; npm run build -w @infinite/remote & r=$!; npm run build -w @infinite/tui & u=$!; ec=0; wait \"$a\" || ec=$?; wait \"$r\" || ec=$?; wait \"$u\" || ec=$?; [ \"$ec\" -eq 0 ] || exit \"$ec\"; npm run build -w @infinite/host || exit $?; :'";
 const canonicalTypecheck = "sh scripts/cloud-npm.sh '[ \"${1:-}\" = \"--\" ] && shift; npm run typecheck --workspaces --if-present ${1:+-- \"$@\"} & w=$!; tsc -p tsconfig.type-tests.json \"$@\" & t=$!; tsc -p tsconfig.mcp-exact.json \"$@\" & m=$!; ec=0; wait \"$w\" || ec=$?; wait \"$t\" || ec=$?; wait \"$m\" || ec=$?; [ \"$ec\" -eq 0 ] && :'";
 const capacity = 3;
 const posix = process.platform !== "win32";
@@ -66,8 +68,37 @@ function treeFiles(root, relative) {
   return files;
 }
 
-function libraryState({ root, runId }) {
-  const files = ["tsconfig.base.json", "scripts/cloud-npm.sh", "scripts/check-build.mjs"];
+function canRecordLibraries(root) {
+  try {
+    const read = (path) => JSON.parse(readFileSync(join(root, path), "utf8"));
+    const base = read("tsconfig.base.json");
+    if (Object.keys(base).some((key) => key !== "compilerOptions")) return false;
+    return libraries.every((name) => {
+      const dir = join("packages", basename(name));
+      const pkg = read(join(dir, "package.json"));
+      const config = read(join(dir, "tsconfig.json"));
+      const options = { ...base.compilerOptions, ...config.compilerOptions };
+      return pkg.name === name && buildChecksTypes(name, pkg.scripts)
+        && config.extends === "../../tsconfig.base.json" && !config.files && !config.references
+        && isDeepStrictEqual(config.include, ["src/**/*.ts"])
+        && !options.incremental && !options.composite && !options.noEmit && !options.emitDeclarationOnly
+        && !options.declarationDir && !options.outFile && !options.noCheck
+        && options.rootDir === "src" && options.outDir === "dist" && options.declaration === true;
+    });
+  } catch {
+    return false;
+  }
+}
+
+function libraryState({ root, runId }, inputs) {
+  const files = ["package.json", "tsconfig.base.json", "scripts/cloud-npm.sh", "scripts/check-build.mjs"];
+  const modules = new Set();
+  for (const file of inputs) {
+    if (isAbsolute(file) || !realpathSync(join(root, file)).startsWith(root + sep)) throw new Error("External compiler input");
+    files.push(file);
+    for (let dir = dirname(file); dir !== "."; dir = dirname(dir)) modules.add(join(dir, "package.json"));
+  }
+  for (const path of modules) if (lstatSync(join(root, path), { throwIfNoEntry: false })) files.push(path);
   for (const name of libraries) {
     const dir = join("packages", basename(name));
     files.push(
@@ -77,16 +108,27 @@ function libraryState({ root, runId }) {
       ...treeFiles(root, join(dir, "dist")),
     );
   }
-  const hashes = Object.fromEntries(files.map((file) => [
+  const hashes = Object.fromEntries(Array.from(new Set(files), (file) => [
     file, createHash("sha256").update(readFileSync(join(root, file))).digest("hex"),
   ]));
-  return { root, runId, hashes };
+  return { root, runId, inputs, hashes };
 }
 
-function recordLibraries(stamp) {
+function recordLibraries(stamp, jobs) {
   const temporary = `${stamp.path}.${process.pid}.tmp`;
-  writeFileSync(temporary, JSON.stringify(libraryState(stamp)), { flag: "wx" });
-  renameSync(temporary, stamp.path);
+  try {
+    const inputs = new Set();
+    for (const { id, list } of jobs) {
+      if (!list.every(isAbsolute) || !list.includes(join(stamp.root, "packages", basename(id), "src/index.ts"))) return;
+      for (const file of list) inputs.add(relative(stamp.root, file));
+    }
+    writeFileSync(temporary, JSON.stringify(libraryState(stamp, [...inputs])), { flag: "wx" });
+    renameSync(temporary, stamp.path);
+  } catch (error) {
+    console.warn("Library builds will run again:", error.message);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
 }
 
 function invalidateStamp(stamp) {
@@ -97,13 +139,14 @@ function canReuseLibraries(stamp) {
   if (!stamp) return false;
   try {
     if (!lstatSync(stamp.path).isFile()) return false;
-    if (!isDeepStrictEqual(JSON.parse(readFileSync(stamp.path, "utf8")), libraryState(stamp))) return false;
+    const recorded = JSON.parse(readFileSync(stamp.path, "utf8"));
+    if (!Array.isArray(recorded.inputs) || !recorded.inputs.length
+      || !isDeepStrictEqual(recorded, libraryState(stamp, recorded.inputs))) return false;
     return libraries.every((name) => {
       const dir = join(stamp.root, "packages", basename(name));
-      const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
       const dist = join(dir, "dist");
-      return pkg.name === name && buildChecksTypes(name, pkg.scripts)
-        && lstatSync(dist).isDirectory() && readdirSync(dist).length > 0;
+      return lstatSync(dist).isDirectory()
+        && lstatSync(join(dist, "index.d.ts")).isFile() && lstatSync(join(dist, "index.js")).isFile();
     });
   } catch {
     return false;
@@ -126,25 +169,25 @@ function checkPlan(root, stamp) {
     ? [process.execPath, join(root, "scripts", file)]
     : ["npm", "run", name];
 
-  const buildHooks = scripts.prebuild || scripts.postbuild;
-  const splitTypes = !buildHooks && matches(scripts, "typecheck", canonicalTypecheck);
-  const reuse = !buildHooks && canReuseLibraries(stamp);
+  const customBuild = !matches(scripts, "build", canonicalBuild);
+  const splitTypes = !customBuild && matches(scripts, "typecheck", canonicalTypecheck);
+  const reuse = !customBuild && canReuseLibraries(stamp);
   if (!reuse) invalidateStamp(stamp);
   const needed = reuse ? [] : libraries;
   const shared = reuse ? [] : sharedLibraries;
   const pending = [
     task("discover", ["npm", "pkg", "get", "scripts", "--workspaces", "--json"], [], 0),
     task("size", check("check:size", "check-file-size.mjs"), [], 0),
-    buildHooks ? task("build", ["npm", "run", "build"], [], capacity) : build(host, needed),
+    customBuild ? task("build", ["npm", "run", "build"], [], capacity) : build(host, needed),
   ];
   if (splitTypes) {
     pending.push(typecheck(mobile, shared), task("type-tests", project("type-tests"), shared));
   } else {
-    pending.push(task("typecheck", ["npm", "run", "typecheck"], buildHooks ? ["build"] : needed, capacity));
+    pending.push(task("typecheck", ["npm", "run", "typecheck"], customBuild ? ["build"] : needed, capacity));
   }
   pending.push(task("comments", check("check:comments", "check-comments.mjs")));
   if (splitTypes) pending.push(task("mcp-exact", project("mcp-exact")));
-  if (!buildHooks && !reuse) pending.push(...libraryBuilds());
+  if (!customBuild && !reuse) pending.push(...libraryBuilds());
   return { pending, splitTypes };
 }
 
@@ -170,9 +213,13 @@ function start(root, job) {
         cwd: root, encoding: "utf8", timeout: 60_000, maxBuffer: 4 * 1024 * 1024,
       }, (error, stdout) => finish(error ? error.code : 0, error?.signal, error, stdout));
     } else {
-      child = spawn(command, args, { cwd: root, detached: group, stdio: ["ignore", "inherit", "inherit"] });
+      child = spawn(command, args, { cwd: root, detached: group, stdio: ["ignore", job.list ? "pipe" : "inherit", "inherit"] });
+      if (job.list) createInterface({ input: child.stdout }).on("line", (line) => job.list.push(line));
       child.once("error", (error) => finish(1, null, error));
-      child.once("close", (code, signal) => finish(code, signal));
+      child.once("close", (code, signal) => {
+        if (code !== 0 && job.list?.length) console.log(job.list.join("\n"));
+        finish(code, signal);
+      });
     }
   });
   return { child, group, result };
@@ -243,8 +290,16 @@ export async function runCheckBuild({ root = dirname(dirname(script)), postinsta
     const stamp = cloudStamp(root);
     if (postinstall) {
       invalidateStamp(stamp);
-      await schedule(root, { pending: libraryBuilds() });
-      if (stamp) recordLibraries(stamp);
+      const jobs = libraryBuilds();
+      const record = stamp && canRecordLibraries(root);
+      if (record) {
+        for (const job of jobs) {
+          job.command.push("--silent", "--", "--listFiles");
+          job.list = [];
+        }
+      }
+      await schedule(root, { pending: [...jobs] });
+      if (record) recordLibraries(stamp, jobs);
     } else {
       await schedule(root, checkPlan(root, stamp));
     }

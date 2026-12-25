@@ -511,6 +511,32 @@ with job.with_suffix(".queue.lock").open("r+") as queue, job.with_suffix(".worke
 `, job, heads, restored], { timeout: 10000 });
 }
 
+test("a superseded capacity error skips receipt scans until its head returns", async t => {
+  const { configure, args } = enrollment(t);
+  configure();
+  await promisify(execFile)("python3", ["-c", `
+import runpy, sys
+from pathlib import Path
+
+controller = runpy.run_path(sys.argv[1])
+config = controller["load_config"](Path(sys.argv[3]))
+state = controller["state_dir"](config)
+event = dict(event="push", ref=config["refs"][0], sha="a" * 40, receivedAt=1, receivedAtNs=1000000000)
+job = dict(event, configDigest=controller["config_digest"](config), result="error", publishedResult="error",
+           error="RevisionError: cloud launcher returned no receipt")
+controller["atomic_json"](state / "jobs" / "error.json", job)
+calls = []
+def recoverable(path, record, config):
+    calls.append(record["sha"])
+    return False
+
+for at, sha in enumerate(["b" * 40, event["sha"]], 2):
+    controller["update_heads_for_event"](config, state, dict(event, sha=sha, receivedAt=at, receivedAtNs=at * 1000000000))
+    assert controller["run_pending"](config, state, "", is_capacity_wait_recoverable=recoverable) == 0
+    assert calls == ([] if at == 2 else [sha]), calls
+`, ...args]);
+});
+
 test("a worker recovers a capacity error when the head returns after supersession before and during dispatch", async t => {
   const h = await poolHarness(t);
   const pr = h.revision("busy-with-receipt");

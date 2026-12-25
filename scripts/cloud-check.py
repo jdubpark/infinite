@@ -92,6 +92,10 @@ def private_or_runtime_path(path: str, *, tracked: bool = False) -> bool:
     )
 
 
+class ApprovalChanged(RuntimeError):
+    pass
+
+
 def approved_config_inputs(root: Path) -> dict[str, str]:
     origin = git(root, "config", "--local", "--get", "remote.origin.url", check=False).rstrip(b"\n")
     if not origin:
@@ -409,16 +413,21 @@ def toolchain_pin(root: Path, mode: str = "npm") -> bytes:
     return (json.dumps(pin, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
-def capture(root: Path, cwd: Path, argv: list[str], worker: Path, project: Path, mode: str) -> tuple[dict[str, bytes], dict]:
-    base_oid = git(root, "rev-parse", "HEAD").decode("ascii").strip()
-    head_ref = git(root, "symbolic-ref", "-q", "HEAD", check=False).decode().strip() or None
+def snapshot_git_state(root: Path, approved: dict[str, str]) -> tuple[str, str | None, list[dict], list[dict], int]:
+    head = git(root, "rev-parse", "HEAD").decode("ascii").strip()
+    ref = git(root, "symbolic-ref", "-q", "HEAD", check=False).decode().strip() or None
+    return head, ref, index_entries(root, approved), *status_entries(root)
+
+
+def capture(root: Path, cwd: Path, argv: list[str], worker: Path, project: Path,
+            mode: str) -> tuple[dict[str, bytes], dict, dict[str, str]]:
     toolchain = toolchain_pin(root, mode)
     if git(root, "ls-files", "-u", "-z"):
         raise RuntimeError("unmerged paths are unsupported")
     approved = approved_config_inputs(root)
+    state = snapshot_git_state(root, approved)
+    base_oid, head_ref, entries, status, omitted_status = state
     validate_head_tree(root, base_oid, approved)
-    entries = index_entries(root, approved)
-    status, omitted_status = status_entries(root)
     pack = source_pack(root, base_oid, entries)
     archive = io.BytesIO()
     files, omitted_files = write_working_tree(root, entries, approved, archive)
@@ -434,6 +443,7 @@ def capture(root: Path, cwd: Path, argv: list[str], worker: Path, project: Path,
         "source.pack": pack,
         "working-tree.tar": archive.getvalue(),
     }
+    archive.close()
     hashes = {name: hashlib.sha256(value).hexdigest() for name, value in payload.items()}
     metadata = {
         "base_oid": base_oid,
@@ -447,36 +457,30 @@ def capture(root: Path, cwd: Path, argv: list[str], worker: Path, project: Path,
     }
     payload["snapshot.json"] = (json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
-    after_oid = git(root, "rev-parse", "HEAD").decode("ascii").strip()
-    after_ref = git(root, "symbolic-ref", "-q", "HEAD", check=False).decode().strip() or None
-    after_entries = index_entries(root, approved)
-    after_status, after_omitted_status = status_entries(root)
     after_archive = TarDigest()
-    after_files, after_omitted_files = write_working_tree(root, after_entries, approved, after_archive)
-    after_toolchain = toolchain_pin(root, mode)
-    if (base_oid, entries, status, omitted_files, hashes["working-tree.tar"], files) != (
-        after_oid,
-        after_entries,
-        after_status,
-        after_omitted_status,
-        after_archive.sha256.hexdigest(),
-        after_files,
-    ) or after_ref != head_ref or after_omitted_files != omitted_files or after_toolchain != toolchain:
+    after_files, after_omitted_files = write_working_tree(root, entries, approved, after_archive)
+    after_approved = approved_config_inputs(root)
+    if after_approved != approved:
+        raise ApprovalChanged("STALE configuration approvals changed during snapshot capture")
+    if (snapshot_git_state(root, after_approved) != state or toolchain_pin(root, mode) != toolchain
+            or after_archive.sha256.hexdigest() != hashes["working-tree.tar"]
+            or after_files != files or after_omitted_files != omitted_files):
         raise RuntimeError("working tree changed during snapshot capture; retry after edits stop")
-    return payload, metadata
+    return payload, metadata, approved
 
 
 def outer_archive(payload: dict[str, bytes]) -> bytes:
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode="w:gz", compresslevel=1, format=tarfile.PAX_FORMAT) as archive:
-        for name, content in payload.items():
+        for name in tuple(payload):
+            content = payload.pop(name)
             info = tarfile.TarInfo(name)
             info.size = len(content)
             info.mode = 0o600
             info.mtime = 0
             archive.addfile(info, io.BytesIO(content))
+            del content
     return data.getvalue()
-
 
 
 READY_LINE = b"INFINITE-CHECK-READY-v3\n"
@@ -746,21 +750,25 @@ def advertised_tip(root: Path, remote: str, branch: str) -> str:
     return oid.lower()
 
 
-def local_snapshot_matches(root: Path, metadata: dict) -> bool:
-    head = git(root, "rev-parse", "HEAD").decode("ascii").strip()
-    ref = git(root, "symbolic-ref", "-q", "HEAD", check=False).decode().strip() or None
-    approved = approved_config_inputs(root)
-    entries = index_entries(root, approved)
-    status, omitted_status = status_entries(root)
+def local_snapshot_matches(root: Path, metadata: dict, mode: str, approved: dict[str, str]) -> bool:
+    state = snapshot_git_state(root, approved)
+    head, ref, entries, status, omitted_status = state
     archive = TarDigest()
     files, omitted_files = write_working_tree(root, entries, approved, archive)
     validate_git_state(root, entries, list(files))
+    current_approved = approved_config_inputs(root)
+    if current_approved != approved:
+        return False
+    if approved:
+        validate_head_tree(root, head, current_approved)
     return (
         head == metadata["base_oid"] and ref == metadata["head_ref"]
         and entries == metadata["index"] and status == metadata["status"]["entries"]
         and omitted_status == metadata["status"]["omitted_untracked"]
         and archive.sha256.hexdigest() == metadata["sha256"]["working-tree.tar"] and files == metadata["files"]
         and omitted_files == metadata["status"]["omitted_untracked"]
+        and hashlib.sha256(toolchain_pin(root, mode)).hexdigest() == metadata["sha256"]["toolchain.json"]
+        and snapshot_git_state(root, current_approved) == state
     )
 
 
@@ -885,36 +893,60 @@ def main() -> int:
             if second_target is not None:
                 candidate_groups.append([transport_for(second_target)])
 
-        payload, metadata = capture(root, cwd, argv, worker, project, mode)
+        payload, metadata, approved = capture(root, cwd, argv, worker, project, mode)
         if origin_url(root) != origin or common_dir_hash(root) != common_hash:
             raise RuntimeError("STALE repository identity changed before transfer")
         tip = advertised_tip(root, *args.require_tip) if args.require_tip else None
         if tip is not None and tip != metadata["base_oid"]:
             print("STALE required remote tip differs from captured HEAD", file=sys.stderr, flush=True)
             return 3
-        archive = outer_archive(payload)
         envelope = hashlib.sha256(payload["snapshot.json"]).hexdigest()
-        del payload
+        archive = outer_archive(payload)
         digest = hashlib.sha256(archive).hexdigest()
         state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+
+        def attempt(transport: list[str], receipt: dict, leave) -> int | None:
+            def admitted() -> None:
+                try:
+                    changed = (
+                        origin_url(root) != origin or common_dir_hash(root) != common_hash
+                        or approved_config_inputs(root) != approved
+                    )
+                except RuntimeError as exc:
+                    raise ApprovalChanged(f"STALE {exc}") from exc
+                if changed:
+                    raise ApprovalChanged("STALE configuration approvals or repository identity changed before transfer")
+                leave()
+
+            return dispatch(transport, archive, envelope, receipt, admitted)
+
         results = []
+        admission_error = None
         for candidates in candidate_groups:
             places = {alias: line.Place(state / "infinite-check/line" / f"{alias}-{slot}") for alias, _ in candidates}
-            attempt = lambda transport, receipt, admitted: dispatch(transport, archive, envelope, receipt, admitted)
-            alias, code, receipt = line.dispatch_in_order(candidates, places, digest, attempt)
+            try:
+                alias, code, receipt = line.dispatch_in_order(candidates, places, digest, attempt)
+            except ApprovalChanged as exc:
+                if not results:
+                    raise
+                admission_error = str(exc)
+                break
             results.append({"runner": alias, "exit": code, "receipt": receipt})
             print(f"RUNNER {alias} exit={code}", flush=True)
         del archive
 
         try:
-            current = origin_url(root) == origin and common_dir_hash(root) == common_hash and local_snapshot_matches(root, metadata)
-            if tip is not None:
-                current = current and advertised_tip(root, *args.require_tip) == tip
+            current = (
+                admission_error is None
+                and (tip is None or advertised_tip(root, *args.require_tip) == tip)
+                and origin_url(root) == origin and common_dir_hash(root) == common_hash
+                and local_snapshot_matches(root, metadata, mode, approved)
+            )
         except (OSError, RuntimeError, UnicodeError, ValueError):
             current = False
         code = next((job["exit"] for job in results if job["exit"] != 0), 0)
         if not current:
-            print("STALE local worktree or required remote tip changed", file=sys.stderr, flush=True)
+            print(admission_error or "STALE snapshot inputs or required remote tip changed", file=sys.stderr, flush=True)
             code = code or 3
         else:
             print("CURRENT captured snapshot still matches the local worktree", flush=True)

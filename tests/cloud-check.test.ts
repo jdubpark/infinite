@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -33,10 +33,14 @@ if os.environ.get("FIXTURE_ANDROID_HOME"):
 if os.environ.get("MUTATE_SOURCE"):
     from pathlib import Path
     source = Path(os.environ["MUTATE_SOURCE"])
-    if os.environ["MUTATION"] == "mode":
-        source.chmod(source.stat().st_mode ^ 0o200)
+    mutation = os.environ.get("MUTATION", "contents")
+    if mutation == "mode":
+        source.chmod(source.stat().st_mode & ~0o200)
     else:
         source.write_text("changed\n")
+if os.environ.get("FIXTURE_REVOKE_APPROVAL"):
+    import subprocess
+    subprocess.run(["git", "config", "--global", "--unset", os.environ["FIXTURE_REVOKE_APPROVAL"]], check=True)
 drops = os.environ.get("FIXTURE_DROPPED_CONNECTIONS")
 if drops and os.path.getsize(drops):
     os.truncate(drops, os.path.getsize(drops) - 1)
@@ -301,7 +305,8 @@ test("a passing cloud project command is rejected when its source changes in fli
   installFixtureSsh(bin);
 
   const proof = "require('node:assert/strict').equal(require('node:fs').readFileSync('tracked', 'utf8'), 'before\\n'); console.log('cloud command passed')";
-  for (const mutation of ["contents", "mode"]) {
+  for (const mutation of [undefined, "mode"]) {
+    chmodSync(env.MUTATE_SOURCE, 0o644);
     writeFileSync(env.MUTATE_SOURCE, "before\n");
     const result = spawnSync("python3", [client, "--runner", "fixture-runner", "--project-command", "--", "node", "-e", proof], {
       cwd: repo, env: { ...env, MUTATION: mutation }, encoding: "utf8",
@@ -309,9 +314,79 @@ test("a passing cloud project command is rejected when its source changes in fli
     assert.equal(result.status, 3, result.stdout + result.stderr);
     assert.match(result.stdout + result.stderr, /STALE/);
     assert.match(result.stdout, /cloud command passed/);
-    if (mutation === "mode") assert.equal(git("status", "--porcelain"), "");
-    else assert.equal(readFileSync(env.MUTATE_SOURCE, "utf8"), "changed\n");
+    assertStaleReceipt(result.stdout);
+    if (mutation === "mode") {
+      assert.equal(statSync(env.MUTATE_SOURCE).mode & 0o200, 0);
+      assert.equal(git("status", "--porcelain"), "");
+    } else {
+      assert.equal(readFileSync(env.MUTATE_SOURCE, "utf8"), "changed\n");
+    }
   }
+});
+
+function assertStaleReceipt(stdout: string) {
+  const path = /^RECEIPT (.+)$/m.exec(stdout)?.[1];
+  assert.ok(path, stdout);
+  const report = JSON.parse(readFileSync(path, "utf8"));
+  assert.equal(report.current, false);
+  assert.equal(report.comparison, null);
+  assert.equal(report.runs.length, 1);
+  assert.equal(report.runs[0].exit, 0);
+}
+
+test("revoking approval for a .npmrc staged for deletion blocks transfer or invalidates the run", t => {
+  const { repo, env } = capacityFixture(t, ["fixture-runner", "replay-runner"]);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, env, encoding: "utf8" });
+  const origin = git("config", "--get", "remote.origin.url").trim();
+  const key = `infiniteProject.${createHash("sha256").update(origin).digest("hex")}.npmConfig`;
+  const contents = "save-exact=true\n";
+  const approval = createHash("sha256").update(contents).digest("hex") + " .npmrc";
+  writeFileSync(join(repo, ".npmrc"), contents);
+  git("add", ".npmrc");
+  git("commit", "-qm", "package settings");
+  git("rm", "-q", ".npmrc");
+  const args = [client, "--runner", "fixture-runner", "--project-command"];
+  git("config", "--global", key, approval);
+  const blocked = spawnSync("python3", [...args, "--", "true"], {
+    cwd: repo, env: { ...env, FIXTURE_REVOKE_APPROVAL: key }, encoding: "utf8",
+  });
+  assert.equal(blocked.status, 3, blocked.stdout + blocked.stderr);
+  assert.match(blocked.stderr, /STALE configuration approvals or repository identity changed before transfer/);
+  assert.doesNotMatch(blocked.stdout, /^RUNNER |^RECEIPT /m);
+
+  assert.ok(env.GIT_CONFIG_GLOBAL);
+  const revoke = ["git", "config", "--file", env.GIT_CONFIG_GLOBAL, "--unset", key];
+  for (const replay of [[], ["--also-on", "replay-runner"]]) {
+    git("config", "--global", key, approval);
+    const revoked = spawnSync("python3", [...args, ...replay, "--", ...revoke], { cwd: repo, env, encoding: "utf8" });
+    assert.equal(revoked.status, 3, revoked.stdout + revoked.stderr);
+    assert.match(revoked.stderr, replay.length ? /STALE configuration approvals/ : /STALE/);
+    assertStaleReceipt(revoked.stdout);
+  }
+
+  git("config", "--global", key, approval);
+  const corrupt = ["git", "config", "--file", env.GIT_CONFIG_GLOBAL, key, "not-a-valid-approval"];
+  const corrupted = spawnSync("python3", [...args, "--also-on", "replay-runner", "--", ...corrupt], { cwd: repo, env, encoding: "utf8" });
+  assert.equal(corrupted.status, 3, corrupted.stdout + corrupted.stderr);
+  assert.match(corrupted.stderr, /STALE invalid owner-approved configuration input/);
+  assertStaleReceipt(corrupted.stdout);
+});
+
+test("a change to the launcher's external runner profile invalidates a passing command", t => {
+  const { dir, repo, env } = capacityFixture(t, ["fixture-runner"]);
+  const launcher = join(dir, "cloud-check.py");
+  const runtime = join(dir, "cloud-check");
+  cpSync(client, launcher);
+  cpSync(new URL("../scripts/cloud-check", import.meta.url), runtime, { recursive: true });
+  const profile = join(runtime, "linux-runner.json");
+  const replacement = join(dir, "replacement.json");
+  writeFileSync(replacement, JSON.stringify({ ...JSON.parse(readFileSync(profile, "utf8")), docker: "0.0.1" }));
+  const result = spawnSync("python3", [launcher, "--runner", "fixture-runner", "--project-command", "--", "cp", replacement, profile], {
+    cwd: repo, env, encoding: "utf8",
+  });
+  assert.equal(result.status, 3, result.stdout + result.stderr);
+  assert.match(result.stderr, /STALE/);
+  assertStaleReceipt(result.stdout);
 });
 
 test("a conflicting workspace or unconfirmed guest receives no checkout bytes", (t) => {

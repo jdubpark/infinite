@@ -354,6 +354,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     : undefined;
   const permissionState = permissionJournal ? openPermissionPipelineState(evidence) : undefined;
   const permissionControls = permissionJournal && permissionState ? new PermissionOwnerControls(permissionJournal, permissionState) : undefined;
+  const halt = new HaltService({ config, key });
   if (permissionAgent.core && permissionJournal && permissionDelegation && permissionState)
     permissionAgent.pipeline = new HostPermissionPipeline({
       core: permissionAgent.core, journal: permissionJournal, delegation: permissionDelegation, state: permissionState, monitor: decisionMonitor,
@@ -532,7 +533,6 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       } finally { routineStarts.delete(request.projectId); }
     },
   });
-  const halt = new HaltService({ config, key });
   permissionTurnGate.hold = () => { const view = halt.view(); return view.readable && !view.host; };
   halt.useServices({ routines, goals, missions, teams }, teamId => goals.ownsActiveTeam(teamId) || missions.ownsActiveSubteam(teamId));
   const gate = halt.gate(fuse);

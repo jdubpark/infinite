@@ -585,6 +585,8 @@ print(json.dumps({"winner": winner, "code": code, **probes}))`, scripts, dir], {
   assert.deepEqual(result.a, result.b);
   assert.equal(result.b[0], 0);
   assert.ok(result.b.length <= 180, `sent ${result.b.length} probes per runner in ten minutes`);
+  const intervals = result.b.slice(1).map((time: number, i: number) => time - result.b[i]);
+  assert.equal(Math.max(...intervals), 4);
   assert.ok(result.b.at(-1) <= 604);
 });
 

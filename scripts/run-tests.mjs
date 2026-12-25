@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { lstatSync, readFileSync, realpathSync, readdirSync, statSync } from "node:fs";
 import { availableParallelism, constants, totalmem } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -19,8 +20,6 @@ const privateSuites = new Map([
   ["--workspace-pool-gc", ["workspace-pool-gc.test.ts"]],
 ]);
 const privateFiles = new Set([...privateSuites.values()].flat());
-const requested = [...privateSuites.keys()].filter(flag => process.argv.includes(flag));
-if (requested.length > 1) throw new Error("Choose one focused suite at a time.");
 const serialFiles = new Set([
   "fuse-callers.test.ts",
   "sprite-worker-resume.test.ts",
@@ -59,9 +58,6 @@ const FILE_LIMIT_MS = 15 * 60_000;
 const PROCESS_LIMIT_MS = FILE_LIMIT_MS + 60_000;
 const fileLimitFlag = `--test-timeout=${FILE_LIMIT_MS}`;
 const suiteLimitSeconds = (files) => Math.ceil((files * FILE_LIMIT_MS + 60_000) / 1000);
-const processFailure = (label, nodeArgs, child, code, signal) => new Error(child.killed
-  ? `${nodeArgs.filter(arg => arg.startsWith("tests/")).join(" ")}: stopped at the ${PROCESS_LIMIT_MS / 60_000} minute process limit`
-  : `${label} (${signal ?? code})`);
 const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
 const isolationNoneFlag = nodeMajor > 23 || (nodeMajor === 23 && nodeMinor >= 6)
   ? "--test-isolation=none"
@@ -82,54 +78,72 @@ const STATEFUL_TEST_PATTERN = new RegExp([
 const RELATIVE_IMPORT_PATTERN = /(?:from|import)\s*\(?\s*["'](\.[^"']+)["']/g;
 
 const checkout = realpathSync(fileURLToPath(new URL("../", import.meta.url)));
-const testsDirectory = join(checkout, "tests");
-const testFiles = readdirSync(testsDirectory)
-  .filter((name) => name.endsWith(".test.ts"))
-  .sort();
-const fileSizes = new Map(testFiles.map((name) => [name, statSync(join(testsDirectory, name)).size]));
-const selectedFiles = requested.length ? privateSuites.get(requested[0]) : testFiles;
+const runId = process.env.INFINITE_CHECK_RUN_ID;
+const batchRunnerPath = fileURLToPath(new URL("./run-test-files.mjs", import.meta.url));
+const activeWorkers = new Set();
+const privateRunners = new Set();
+const detached = process.platform !== "win32";
+let tsx;
+
 const isHeavyClusterSuite = (file) =>
   /^(?:client-cli\.|teams(?:-|\.)|missions(?:-|\.)|team-delivery|intake(?:-|\.)|goals\.|halt\.|verdict-|continuity\.|remote-sessions\.)/.test(file);
 
-const compareParallelFiles = (a, b) => {
-  const rankA = slowFileRank.get(a) ?? Number.MAX_SAFE_INTEGER;
-  const rankB = slowFileRank.get(b) ?? Number.MAX_SAFE_INTEGER;
-  if (rankA !== rankB) return rankA - rankB;
-  return (fileSizes.get(b) ?? 0) - (fileSizes.get(a) ?? 0) || a.localeCompare(b);
-};
-
-const parallelFiles = selectedFiles
-  .filter(name => !privateFiles.has(name) && !serialFiles.has(name))
-  .sort(compareParallelFiles);
-const serial = selectedFiles.filter((name) => serialFiles.has(name));
-const workersPerCore = totalmem() >= 11 * 1024 ** 3 ? 2 : 1;
-const defaultConcurrency = Math.min(8 * workersPerCore, Math.max(4, availableParallelism() * workersPerCore));
-const requestedConcurrency = process.argv.find((arg) => arg.startsWith("--concurrency="))?.split("=", 2)[1]
-  ?? process.env.INFINITE_TEST_CONCURRENCY;
-const concurrency = requestedConcurrency === undefined ? defaultConcurrency : Number(requestedConcurrency);
-
-if (!Number.isInteger(concurrency) || concurrency < 1) {
-  throw new Error("Test concurrency must be a positive integer. Set --concurrency or INFINITE_TEST_CONCURRENCY.");
+function parseOptions(args) {
+  let suite;
+  let requestedConcurrency = process.env.INFINITE_TEST_CONCURRENCY;
+  for (const arg of args) {
+    if (privateSuites.has(arg)) {
+      if (suite) throw new Error("Choose one focused suite at a time.");
+      suite = privateSuites.get(arg);
+    } else if (/^--concurrency=\d+$/.test(arg)) {
+      requestedConcurrency = arg.slice("--concurrency=".length);
+    } else {
+      throw new Error(`Unknown test runner argument: ${arg}`);
+    }
+  }
+  const workersPerCore = totalmem() >= 11 * 1024 ** 3 ? 2 : 1;
+  const defaultConcurrency = Math.min(8 * workersPerCore, Math.max(4, availableParallelism() * workersPerCore));
+  const concurrency = requestedConcurrency === undefined ? defaultConcurrency : Number(requestedConcurrency);
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
+    throw new Error("Test concurrency must be a positive integer. Set --concurrency or INFINITE_TEST_CONCURRENCY.");
+  }
+  return { suite, concurrency };
 }
-const runId = process.env.INFINITE_CHECK_RUN_ID;
-const jobDirectory = dirname(checkout);
-if (!/^iv-[0-9a-f]{32}$/.test(runId ?? "") || basename(checkout) !== "t" ||
-    process.env.TMPDIR !== join(jobDirectory, "x") ||
-    !lstatSync(join(jobDirectory, "..", "snapshot.json"), { throwIfNoEntry: false })?.isFile()) {
-  throw new Error("Tests require the verified cloud checkout. Dispatch with infinite-check -- npm test.");
-}
-const testTemp = process.platform === "linux" ? memoryTemp() : undefined;
-if (testTemp) {
-  process.env.TMPDIR = testTemp;
-  process.once("exit", () => removeTemp(testTemp));
-  for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) process.once(signal, () => process.exit(128 + constants.signals[signal]));
-}
-process.stdout.write(`TEST TEMP ${testTemp ? "memory" : "disk"}\n`);
-process.env.NODE_COMPILE_CACHE ??= join(jobDirectory, "compile-cache");
-process.env.INFINITE_PRECOMPILED_HOST ??=
-  lstatSync(join(checkout, "packages/host/dist/cli.js"), { throwIfNoEntry: false })?.isFile() ? "1" : "0";
 
-const tsx = fileURLToPath(import.meta.resolve("tsx/cli"));
+function prepareCheckout() {
+  const jobDirectory = dirname(checkout);
+  if (!/^iv-[0-9a-f]{32}$/.test(runId ?? "") || basename(checkout) !== "t" ||
+      process.env.TMPDIR !== join(jobDirectory, "x") ||
+      !lstatSync(join(jobDirectory, "..", "snapshot.json"), { throwIfNoEntry: false })?.isFile()) {
+    throw new Error("Tests require the verified cloud checkout. Dispatch with infinite-check -- npm test.");
+  }
+  const testTemp = process.platform === "linux" ? memoryTemp() : undefined;
+  if (testTemp) process.env.TMPDIR = testTemp;
+  process.once("exit", () => {
+    for (const child of activeWorkers) signalWorker(child, "SIGKILL");
+    for (const child of privateRunners) child.kill("SIGTERM");
+    if (testTemp) removeTemp(testTemp);
+  });
+  for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"]) {
+    process.once(signal, () => process.exit(128 + constants.signals[signal]));
+  }
+  process.stdout.write(`TEST TEMP ${testTemp ? "memory" : "disk"}\n`);
+  process.env.NODE_COMPILE_CACHE ??= join(jobDirectory, "compile-cache");
+  process.env.INFINITE_PRECOMPILED_HOST ??=
+    lstatSync(join(checkout, "packages/host/dist/cli.js"), { throwIfNoEntry: false })?.isFile() ? "1" : "0";
+}
+
+export function nodeTestCommand(files, timeoutMs = FILE_LIMIT_MS) {
+  tsx ??= import.meta.resolve("tsx");
+  const testArgs = [
+    "--enable-source-maps", "--import", tsx, "--test", "--test-concurrency=1", `--test-timeout=${timeoutMs}`,
+  ];
+  return {
+    args: [...testArgs, isolationNoneFlag, batchRunnerPath],
+    env: { ...process.env, INFINITE_TEST_FILES: JSON.stringify(files) },
+    processLimitMs: files.length === 1 ? timeoutMs : PROCESS_LIMIT_MS,
+  };
+}
 
 function resolveTestImport(fromPath, specifier) {
   const base = resolve(dirname(fromPath), specifier);
@@ -144,7 +158,7 @@ function resolveTestImport(fromPath, specifier) {
   return undefined;
 }
 
-function isPurePath(absPath, memo, visiting) {
+function isPurePath(testsDirectory, absPath, memo, visiting) {
   if (memo.has(absPath)) return memo.get(absPath);
   if (visiting.has(absPath)) return false;
   visiting.add(absPath);
@@ -168,7 +182,7 @@ function isPurePath(absPath, memo, visiting) {
       memo.set(absPath, false);
       return false;
     }
-    if (resolved.startsWith(`${testsDirectory}/`) && !isPurePath(resolved, memo, visiting)) {
+    if (resolved.startsWith(`${testsDirectory}/`) && !isPurePath(testsDirectory, resolved, memo, visiting)) {
       visiting.delete(absPath);
       memo.set(absPath, false);
       return false;
@@ -179,37 +193,46 @@ function isPurePath(absPath, memo, visiting) {
   return true;
 }
 
-function buildWorkItems(files, extraContainers, extraStopFiles) {
+export function buildWorkItems(testsDirectory, files, extraContainers, extraStopFiles) {
   const memo = new Map();
+  const slowItems = [];
   const singleItems = [];
   const pureFiles = [];
   for (const file of files) {
     const absPath = join(testsDirectory, file);
-    const pure = !slowFileRank.has(file) && !isHeavyClusterSuite(file) && isPurePath(absPath, memo, new Set());
-    if (pure) {
-      pureFiles.push(file);
+    const size = statSync(absPath).size;
+    const heavy = isHeavyClusterSuite(file);
+    if (slowFileRank.has(file)) {
+      slowItems.push({ kind: "file", file, heavy, size });
+    } else if (!heavy && isPurePath(testsDirectory, absPath, memo, new Set())) {
+      pureFiles.push({ file, size });
     } else {
-      singleItems.push({
-        kind: "file",
-        file,
-        heavy: isHeavyClusterSuite(file),
-      });
+      singleItems.push({ kind: "file", file, heavy, size });
     }
   }
-  const containerItems = extraContainers.map(file => ({ kind: "container", file, heavy: true }));
-  const batchItems = [];
-  for (let i = 0; i < pureFiles.length; i += PURE_BATCH_SIZE) {
-    batchItems.push({ kind: "batch", files: pureFiles.slice(i, i + PURE_BATCH_SIZE), heavy: false });
+
+  const bySize = (a, b) => b.size - a.size;
+  pureFiles.sort(bySize);
+  const batchItems = Array.from({ length: Math.ceil(pureFiles.length / PURE_BATCH_SIZE) },
+    () => ({ kind: "batch", files: [], heavy: false, size: 0 }));
+  for (const { file, size } of pureFiles) {
+    let lightest;
+    for (const batch of batchItems) {
+      if (batch.files.length < PURE_BATCH_SIZE && (!lightest || batch.size < lightest.size)) lightest = batch;
+    }
+    lightest.files.push(file);
+    lightest.size += size;
   }
-  const topSlowCount = singleItems.findIndex(item => !slowFileRank.has(item.file));
-  const insertAt = topSlowCount === -1 ? singleItems.length : topSlowCount;
+
+  slowItems.sort((a, b) => slowFileRank.get(a.file) - slowFileRank.get(b.file));
+  const remaining = singleItems.concat(batchItems).sort(bySize);
+  const containerItems = extraContainers.map(file => ({ kind: "container", file, heavy: true }));
   const stopItems = extraStopFiles.length ? [{ kind: "stop", files: extraStopFiles, heavy: true }] : [];
   return [
     ...stopItems,
-    ...singleItems.slice(0, insertAt),
+    ...slowItems,
     ...containerItems,
-    ...singleItems.slice(insertAt),
-    ...batchItems,
+    ...remaining,
   ];
 }
 
@@ -219,7 +242,7 @@ function writeStream(stream, data) {
   });
 }
 
-async function runInPrivateLinuxContainer(file, buffered = false, failed = undefined) {
+async function runInPrivateLinuxContainer(file, buffered, failed) {
   if (process.platform !== "linux") return run([file], 1);
 
   const runnerUid = process.getuid?.() ?? -1;
@@ -241,7 +264,7 @@ async function runInPrivateLinuxContainer(file, buffered = false, failed = undef
 [ "$(node --version)" = "$EXPECTED_NODE" ] || exit 82
 printf 'PROCESS VIEW image=%s distribution=%s/%s node=%s git=%s uid=%s\\n' "$PROCESS_IMAGE" "$ID" "$VERSION_ID" "$(node --version)" "$(git --version)" "$(id -u)"
 mkdir -p /tmp/home
-exec timeout -k 10 ${suiteLimitSeconds(1)} node --import tsx --test --test-concurrency=1 ${fileLimitFlag} tests/${file}`;
+exec timeout -k 10 ${suiteLimitSeconds(1)} node --enable-source-maps --import tsx --test --test-concurrency=1 ${fileLimitFlag} tests/${file}`;
   const args = [
     "run", "--rm", "--init", "--platform", "linux/amd64",
     "--label", `io.infinite.check=${runId}`,
@@ -259,31 +282,11 @@ exec timeout -k 10 ${suiteLimitSeconds(1)} node --import tsx --test --test-concu
     "--env", `EXPECTED_GIT=${expectedGit}`, "--env", `PROCESS_IMAGE=${processIsolationImage}`,
     processIsolationImage, "/bin/sh", "-c", shell,
   ];
-  await new Promise((resolve, reject) => {
-    const child = spawn("docker", args, { stdio: buffered ? ["ignore", "pipe", "pipe"] : "inherit" });
-    const out = [];
-    const err = [];
-    if (buffered) {
-      child.stdout.on("data", chunk => out.push(chunk));
-      child.stderr.on("data", chunk => err.push(chunk));
-    }
-    child.once("error", reject);
-    child.once("close", (code, signal) => {
-      void (async () => {
-        if (out.length) {
-          const text = Buffer.concat(out).toString("utf8");
-          await writeStream(process.stdout, text.endsWith("\n") ? text : `${text}\n`);
-          if (failed) collectTapFailures(text, failed);
-        }
-        if (err.length) await writeStream(process.stderr, Buffer.concat(err));
-        if (code === 0) resolve();
-        else reject(new Error(`${file}: Private process-table container failed (${signal ?? code})`));
-      })();
-    });
-  });
+  const [code, signal] = await runPrivateProcess("docker", args, buffered, failed);
+  if (code !== 0) throw new Error(`${file}: Private process-table container failed (${signal ?? code})`);
 }
 
-async function runTeamCheckStop(files, buffered = false, failed = undefined) {
+async function runTeamCheckStop(files, buffered, failed) {
   if (process.platform !== "linux") return run(files, 1);
 
   const uid = process.getuid?.() ?? -1;
@@ -321,26 +324,18 @@ async function runTeamCheckStop(files, buffered = false, failed = undefined) {
     "/usr/bin/setpriv", `--reuid=${uid}`, `--regid=${gid}`, "--init-groups", "--",
     "/usr/bin/env", "-i", ...userEnv, "/usr/bin/docker-init", "--", "/bin/sh", helper, nodePath, String(suiteLimitSeconds(files.length)), fileLimitFlag, ...files.map(file => `tests/${file}`),
   ];
-  await new Promise((resolve, reject) => {
-    const child = spawn("/usr/bin/sudo", args, { cwd: checkout, stdio: buffered ? ["ignore", "pipe", "pipe"] : "inherit" });
-    const out = [];
-    const err = [];
-    child.stdout?.on("data", chunk => out.push(chunk));
-    child.stderr?.on("data", chunk => err.push(chunk));
-    child.once("error", reject);
-    child.once("close", (code, signal) => {
-      void (async () => {
-        if (out.length) {
-          const text = Buffer.concat(out).toString("utf8");
-          await writeStream(process.stdout, text.endsWith("\n") ? text : `${text}\n`);
-          if (failed) collectTapFailures(text, failed);
-        }
-        if (err.length) await writeStream(process.stderr, Buffer.concat(err));
-        if (code === 0) resolve();
-        else reject(new Error(`Private team check-stop namespace failed (${signal ?? code})`));
-      })();
-    });
-  });
+  const [code, signal] = await runPrivateProcess("/usr/bin/sudo", args, buffered, failed);
+  if (code !== 0) throw new Error(`Private team check-stop namespace failed (${signal ?? code})`);
+}
+
+async function runPrivateProcess(command, args, buffered, failed) {
+  const child = spawn(command, args, { cwd: checkout, stdio: testStdio(buffered) });
+  privateRunners.add(child);
+  try {
+    return await reportTestOutput(child, buffered, failed);
+  } finally {
+    privateRunners.delete(child);
+  }
 }
 
 function collectTapFailures(text, failed) {
@@ -350,79 +345,109 @@ function collectTapFailures(text, failed) {
   }
 }
 
-async function runNodeTestArgs(label, nodeArgs, buffered, failed) {
-  if (!buffered) {
-    const report = !process.stdout.isTTY;
-    const child = spawn(process.execPath, nodeArgs, {
-      stdio: ["inherit", report ? "pipe" : "inherit", "inherit"],
-      timeout: PROCESS_LIMIT_MS,
-    });
-    const exited = new Promise((resolve, reject) => {
-      child.once("error", reject);
-      child.once("exit", (code, signal) => resolve([code, signal]));
-    });
-    let lines;
-    let linesClosed;
-    if (report) {
-      child.stdout.on("error", () => {});
-      lines = createInterface({ input: child.stdout });
-      lines.on("line", (line) => {
-        process.stdout.write(`${line}\n`);
-        const name = /^\s*not ok \d+ - (.*)$/.exec(line)?.[1];
-        if (name !== undefined && !/ # (?:SKIP|TODO)\b/i.test(name)) failed.push(name);
-      });
-      linesClosed = new Promise((resolve) => {
-        lines.once("close", resolve);
-        lines.once("error", resolve);
-      });
-    }
-    const [code, signal] = await exited;
-    if (linesClosed) {
-      const drainTimer = setTimeout(() => {
-        lines.close();
-        child.stdout.destroy();
-      }, 500);
-      drainTimer.unref();
-      await linesClosed;
-      clearTimeout(drainTimer);
-    }
-    if (code !== 0 || child.killed) throw processFailure(label, nodeArgs, child, code, signal);
-    return;
-  }
+function testStdio(buffered, detached = false) {
+  return [
+    buffered || detached || !process.stdin.isTTY ? "ignore" : "inherit",
+    buffered || !process.stdout.isTTY ? "pipe" : "inherit",
+    buffered ? "pipe" : "inherit",
+  ];
+}
 
-  const child = spawn(process.execPath, nodeArgs, {
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: PROCESS_LIMIT_MS,
-  });
+async function reportTestOutput(child, buffered, failed) {
   const out = [];
   const err = [];
-  child.stdout.on("error", () => {});
-  child.stderr.on("error", () => {});
-  child.stdout.on("data", (chunk) => out.push(chunk));
-  child.stderr.on("data", (chunk) => err.push(chunk));
-  const streamDone = (stream) => new Promise((resolve) => {
-    stream.once("close", resolve);
-    stream.once("error", resolve);
-  });
-  const pipesClosed = Promise.all([streamDone(child.stdout), streamDone(child.stderr)]);
-  const [code, signal] = await new Promise((resolve, reject) => {
-    child.once("error", reject);
-    child.once("exit", (exitCode, exitSignal) => resolve([exitCode, exitSignal]));
-  });
-  const drainTimer = setTimeout(() => {
-    child.stdout.destroy();
-    child.stderr.destroy();
-  }, 500);
-  drainTimer.unref();
-  await pipesClosed;
-  clearTimeout(drainTimer);
+  let lines;
+  if (buffered) {
+    child.stdout.on("error", () => {});
+    child.stderr.on("error", () => {});
+    child.stdout.on("data", chunk => out.push(chunk));
+    child.stderr.on("data", chunk => err.push(chunk));
+  } else if (child.stdout) {
+    child.stdout.on("error", () => {});
+    child.stdout.pipe(process.stdout, { end: false });
+    lines = createInterface({ input: child.stdout });
+    lines.on("line", line => collectTapFailures(line, failed));
+    lines.on("error", () => lines.close());
+  }
+
+  const result = await once(child, "close");
+  lines?.close();
   if (out.length) {
     const text = Buffer.concat(out).toString("utf8");
     await writeStream(process.stdout, text.endsWith("\n") ? text : `${text}\n`);
     collectTapFailures(text, failed);
   }
   if (err.length) await writeStream(process.stderr, Buffer.concat(err));
-  if (code !== 0 || child.killed) throw processFailure(label, nodeArgs, child, code, signal);
+  return result;
+}
+
+function signalWorker(child, signal) {
+  if (detached && child.pid) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {}
+  }
+  if (child.exitCode === null && child.signalCode === null) child.kill(signal);
+}
+
+export async function superviseWorker(child, timeoutMs, graceMs = 5_000) {
+  activeWorkers.add(child);
+  let timedOut = false;
+  let killTimer;
+  let escalation;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    signalWorker(child, "SIGTERM");
+    escalation = new Promise(resolve => {
+      killTimer = setTimeout(() => {
+        signalWorker(child, "SIGKILL");
+        resolve();
+      }, graceMs);
+    });
+  }, timeoutMs);
+  try {
+    const [code, signal] = await once(child, "exit");
+    if (detached && !timedOut) {
+      signalWorker(child, "SIGKILL");
+    } else if (detached) {
+      try {
+        process.kill(-child.pid, 0);
+        await escalation;
+      } catch {}
+    }
+    return { code, signal, timedOut };
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(killTimer);
+    activeWorkers.delete(child);
+  }
+}
+
+async function runNodeTestArgs(files, buffered, failed) {
+  const { args, env, processLimitMs } = nodeTestCommand(files);
+  const child = spawn(process.execPath, args, {
+    cwd: checkout,
+    env,
+    detached,
+    stdio: testStdio(buffered, detached),
+  });
+  child.once("exit", () => {
+    const drainTimer = setTimeout(() => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    }, 500);
+    drainTimer.unref();
+    child.once("close", () => clearTimeout(drainTimer));
+  });
+  const [{ code, signal, timedOut }] = await Promise.all([
+    superviseWorker(child, processLimitMs),
+    reportTestOutput(child, buffered, failed),
+  ]);
+  if (code !== 0 || timedOut) {
+    const reason = timedOut ? `stopped at the ${processLimitMs / 60_000} minute process limit` : signal ?? code;
+    throw new Error(`${files.join(", ")} (${reason})`);
+  }
 }
 
 async function runWorkItems(items, fileConcurrency) {
@@ -458,20 +483,9 @@ async function runWorkItems(items, fileConcurrency) {
           await runTeamCheckStop(item.files, buffered, failed);
         } else if (item.kind === "container") {
           await runInPrivateLinuxContainer(item.file, buffered, failed);
-        } else if (item.kind === "batch") {
-          await runNodeTestArgs(
-            `batch[${item.files[0]}..${item.files[item.files.length - 1]}]`,
-            [tsx, "--test", isolationNoneFlag, "--test-concurrency=1", fileLimitFlag, ...item.files.map(file => `tests/${file}`)],
-            buffered,
-            failed,
-          );
         } else {
-          await runNodeTestArgs(
-            item.file,
-            [tsx, "--test", "--test-concurrency=1", fileLimitFlag, `tests/${item.file}`],
-            buffered,
-            failed,
-          );
+          const files = item.kind === "batch" ? item.files : [item.file];
+          await runNodeTestArgs(files.map(file => `tests/${file}`), buffered, failed);
         }
       } catch (error) {
         failedFiles.push(error instanceof Error ? error.message : String(error));
@@ -515,19 +529,32 @@ async function runContainerPool(files, maxConcurrency) {
   if (failures.length) throw new Error(`Private process-table container failed (${failures.join("; ")})`);
 }
 
-const stopFiles = selectedFiles.filter(file => teamCheckStopFiles.includes(file));
-const containerFiles = selectedFiles.filter(file => !teamCheckStopFiles.includes(file) && privateFiles.has(file));
-const overlapContainers = process.platform === "linux" && parallelFiles.length > 0 && containerFiles.length > 0;
-const overlapStopFiles = process.platform === "linux" && parallelFiles.length > 0 && stopFiles.length > 0;
-try {
-  if (stopFiles.length && !overlapStopFiles) await runTeamCheckStop(stopFiles);
+async function main() {
+  const { suite, concurrency } = parseOptions(process.argv.slice(2));
+  prepareCheckout();
+  const testsDirectory = join(checkout, "tests");
+  const selectedFiles = suite ?? readdirSync(testsDirectory).filter(name => name.endsWith(".test.ts")).sort();
+  const parallelFiles = selectedFiles.filter(file => !privateFiles.has(file) && !serialFiles.has(file));
+  const serial = selectedFiles.filter(file => serialFiles.has(file));
+  const stopFiles = selectedFiles.filter(file => teamCheckStopFiles.includes(file));
+  const containerFiles = selectedFiles.filter(file => !teamCheckStopFiles.includes(file) && privateFiles.has(file));
+  const overlap = process.platform === "linux" && parallelFiles.length > 0;
+  if (stopFiles.length && !overlap) {
+    await runWorkItems([{ kind: "stop", files: stopFiles, heavy: true }], 1);
+  }
   if (parallelFiles.length) {
-    const items = buildWorkItems(parallelFiles, overlapContainers ? containerFiles : [], overlapStopFiles ? stopFiles : []);
+    const items = buildWorkItems(testsDirectory, parallelFiles, overlap ? containerFiles : [], overlap ? stopFiles : []);
     await runWorkItems(items, concurrency);
   }
   if (serial.length) await run(serial, 1);
-  if (!overlapContainers && containerFiles.length) await runContainerPool(containerFiles, concurrency);
-} catch (error) {
-  await writeStream(process.stderr, `${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
-  process.exitCode = 1;
+  if (!overlap && containerFiles.length) await runContainerPool(containerFiles, concurrency);
+}
+
+if (import.meta.main ?? (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)))) {
+  try {
+    await main();
+  } catch (error) {
+    await writeStream(process.stderr, `${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+    process.exitCode = 1;
+  }
 }

@@ -237,6 +237,10 @@ export class UnderstandingRuntime {
     return this.lifecycle.kind === "closing" || this.lifecycle.kind === "closed";
   }
 
+  private assertOpen(): void {
+    if (this.isClosed()) throw new Error("understanding-process-cancelled");
+  }
+
   start(): void {
     if ((this.lifecycle.kind !== "idle" && this.lifecycle.kind !== "draining") || this.lifecycle.timer) return;
     const timer = setInterval(() => this.reconcile(), 60_000);
@@ -271,6 +275,7 @@ export class UnderstandingRuntime {
   }
 
   sourceChanged(projectId: string): void {
+    if (this.isClosed()) return;
     let list: ReturnType<UnderstandingRuntimeOptions["groups"]["list"]>;
     try { list = this.options.groups.list(); } catch { return; }
     for (const group of list.groups) {
@@ -400,6 +405,7 @@ export class UnderstandingRuntime {
   private dailyJobs(workspaceId?: string) {
     const today = new Date().toISOString().slice(0, 10);
     if (this.state.day !== today) {
+      if (this.isClosed()) return 0;
       this.state.day = today;
       for (const workspace of Object.values(this.state.workspaces)) { workspace.jobsToday = 0; workspace.maintenance.jobsToday = 0; }
       this.persist();
@@ -487,13 +493,14 @@ export class UnderstandingRuntime {
     const capturedRepositories = new Set<string>();
     const captureStarted = Date.now();
     for (const binding of bindings) {
-      if (this.isClosed()) throw new Error("closed");
+      this.assertOpen();
       try {
         const observation = await this.capture(workspaceId, binding, catalogAtStart);
         repos[binding.repo.projectId] = observation;
         capturedRepositories.add(binding.repo.projectId);
       } catch (error) { partial.push(`Repository ${binding.repo.name}: ${failureReason(error)}`); }
     }
+    this.assertOpen();
     if (!this.membershipStillCurrent(workspaceId, groupAtStart, bindings)) throw new Error("workspace-rebound");
     const reserveMs = Math.max(2 * (Date.now() - captureStarted), Math.min(RECHECK_RESERVE_MS, Math.floor(this.attemptMs() / 5)));
     const hookedRepos = new Set<string>();
@@ -614,10 +621,12 @@ export class UnderstandingRuntime {
           partial.push(`Repository ${binding.repo.name}: source re-check unavailable: ${failureReason(error)}`);
           continue;
         }
+        this.assertOpen();
         const freshFingerprint = digest({ head: fresh.head, files: Object.entries(fresh.files).sort(([a], [b]) => a.localeCompare(b)) });
         if (realpathSync(fresh.repo) !== binding.root || freshFingerprint !== observation.fingerprint || fresh.head !== observation.head || !this.boundStillCurrent(workspaceId, groupAtStart, binding)) throw new Error("source-generation-changed-during-hook");
       }
     }
+    this.assertOpen();
     if (currentPolicy.synthesis && this.adapter.synthesize) {
       const currentCatalog = this.options.catalog.read(workspaceId);
       for (const binding of bindings.filter(item => hookedRepos.has(item.repo.projectId))) {
@@ -671,6 +680,7 @@ export class UnderstandingRuntime {
       if (this.adapter.context) return this.adapter.context(binding.root, options);
       throw new Error("context-unavailable");
     }, MAX_CONTEXT_BYTES);
+    this.assertOpen();
     const parsed = parseRepoContext(context);
     if (realpathSync(parsed.repo) !== binding.root || !this.boundStillCurrent(workspaceId, this.group(workspaceId), binding)) throw new Error("source-rebound");
     const fingerprint = digest({ head: parsed.head, files: Object.entries(parsed.files).sort(([a], [b]) => a.localeCompare(b)) });
@@ -787,6 +797,7 @@ export class UnderstandingRuntime {
   private attemptMs() { return Math.min(MAX_ATTEMPT_MS, Math.max(1000, this.options.config.repositoryBriefings?.timeoutMs ?? 30_000)); }
 
   private async invoke<T>(callback: (options: UnderstandingAdapterOptions) => Promise<T>, maxBytes = MAX_OUTPUT_BYTES, window: { reserveMs?: number } = {}): Promise<T> {
+    this.assertOpen();
     const configured = this.attemptMs();
     const remaining = this.activeDeadline ? this.activeDeadline - Date.now() : configured;
     const available = Math.floor(remaining - (window.reserveMs ?? 0));
@@ -827,6 +838,7 @@ export class UnderstandingRuntime {
     return { group, repo, root, rootIdentity: digest({ path: root, dev: String(rootStat.dev), ino: String(rootStat.ino), identity }), membership: digest({ groupId: group.id, revision: group.revision, key: identity, checkoutIdentities }), projects };
   }
   private boundStillCurrent(workspaceId: string, _group: ProjectGroup, binding: SourceBinding) {
+    this.assertOpen();
     try {
       const latest = this.group(workspaceId), repo = latest.repos.find(item => item.projectId === binding.repo.projectId);
       return Boolean(repo && this.binding(repo, latest).rootIdentity === binding.rootIdentity && this.binding(repo, latest).membership === binding.membership);
@@ -839,6 +851,7 @@ export class UnderstandingRuntime {
     } catch { return false; }
   }
   private failWorkspace(workspaceId: string, error: unknown) {
+    if (this.isClosed()) return;
     const reason = (error instanceof Error && Object.hasOwn(BINDING_REASONS, error.message) && BINDING_REASONS[error.message]) || failureReason(error), at = new Date().toISOString();
     console.error(`[Infinite] Understanding maintenance failed · workspace ${workspaceId} · ${reason}`);
     const old = this.workspace(workspaceId);

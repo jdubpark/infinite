@@ -437,10 +437,10 @@ def run_pending(config: dict, state: Path, api: str, *,
                         if key not in attempted and key not in status_attempts:
                             statuses.append(key)
                         continue
+                    if result == "error" and sha_superseded(job, heads, digest, index=index):
+                        continue
                     if result != "error" or not is_capacity_wait_recoverable(job_path, job, config):
                         settled[job_path.name] = sig
-                        continue
-                    if sha_superseded(job, heads, digest, index=index):
                         continue
                 elif job.get("superseded") is True:
                     if job.get("pendingPublished") and not job.get("supersededPublished"):

@@ -288,7 +288,7 @@ test("only a matching cloud install with all three outputs can replace the libra
   assert.deepEqual(builds(f.pass()), all);
 });
 
-test("a changed declaration outside src invalidates the cloud build and exposes the type error", (t) => {
+function compilerFixture(t: TestContext) {
   const f = fixture(t);
   writeFileSync(f.snapshot, "{}");
   cpSync(join(repo, "node_modules/typescript"), join(f.root, "node_modules/compiler"), { recursive: true });
@@ -300,6 +300,11 @@ test("a changed declaration outside src invalidates the cloud build and exposes 
     'fi',
     wrapper,
   ].join("\n"));
+  return f;
+}
+
+test("a changed declaration outside src invalidates the cloud build and exposes the type error", (t) => {
+  const f = compilerFixture(t);
   f.write("packages/attention/src/index.ts", 'import type { Answer } from "../contract.js"; export const answer: Answer = 42;');
   f.write("packages/attention/contract.d.ts", "export type Answer = number;");
   f.pass("--postinstall");
@@ -313,6 +318,28 @@ test("a changed declaration outside src invalidates the cloud build and exposes 
   assert.match(failed.output, /TS2322/);
   assert.equal(existsSync(f.stamp), false);
 });
+
+for (const [name, source, initial, added] of [
+  ["a higher-priority sibling", 'import type { Answer } from "../contract.js";',
+    "packages/attention/contract.d.ts", "packages/attention/contract.ts"],
+  ["a nearer package", 'import type { Answer } from "contract";',
+    "node_modules/contract/index.d.ts", "packages/attention/node_modules/contract/index.d.ts"],
+  ["a new ambient type", "type Answer = Flags extends { active: true } ? string : number;",
+    "node_modules/@types/flags/index.d.ts", "node_modules/@types/extension/index.d.ts"],
+]) {
+  test(`adding ${name} invalidates the postinstall build`, (t) => {
+    const f = compilerFixture(t);
+    const ambient = initial.includes("@types/");
+    f.write("packages/attention/src/index.ts", `${source} export const answer: Answer = 42;`);
+    f.write(initial, ambient ? "interface Flags {}" : "export type Answer = number;");
+    f.pass("--postinstall");
+    assert.ok(existsSync(f.stamp));
+    f.write(added, ambient ? "interface Flags { active: true; }" : "export type Answer = string;");
+    const { code, output } = f.check();
+    assert.notEqual(code, 0, output);
+    assert.match(output, /TS2322/);
+  });
+}
 
 test("a library TypeScript error fails an offline npm ci before it can publish the stamp", (t) => {
   const f = fixture(t);

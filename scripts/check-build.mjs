@@ -90,15 +90,32 @@ function canRecordLibraries(root) {
   }
 }
 
+function resolutionLayout(root, parents) {
+  const hash = createHash("sha256");
+  const directories = new Set(parents);
+  for (const dir of directories) {
+    const entries = readdirSync(join(root, dir), { withFileTypes: true });
+    hash.update(JSON.stringify([dir, entries.map((entry) => entry.name)]));
+    const installed = dir.split(sep).includes("node_modules");
+    for (const entry of entries) {
+      if (entry.isDirectory() && (installed || entry.name === "node_modules")) directories.add(join(dir, entry.name));
+    }
+  }
+  return hash.digest("hex");
+}
+
 function libraryState({ root, runId }, inputs) {
   const files = ["package.json", "tsconfig.base.json", "scripts/cloud-npm.sh", "scripts/check-build.mjs"];
-  const modules = new Set();
+  const parents = new Set(["."]);
   for (const file of inputs) {
     if (isAbsolute(file) || !realpathSync(join(root, file)).startsWith(root + sep)) throw new Error("External compiler input");
     files.push(file);
-    for (let dir = dirname(file); dir !== "."; dir = dirname(dir)) modules.add(join(dir, "package.json"));
+    for (let dir = dirname(file); dir !== "."; dir = dirname(dir)) parents.add(dir);
   }
-  for (const path of modules) if (lstatSync(join(root, path), { throwIfNoEntry: false })) files.push(path);
+  for (const dir of parents) {
+    const path = join(dir, "package.json");
+    if (lstatSync(join(root, path), { throwIfNoEntry: false })) files.push(path);
+  }
   for (const name of libraries) {
     const dir = join("packages", basename(name));
     files.push(
@@ -111,7 +128,7 @@ function libraryState({ root, runId }, inputs) {
   const hashes = Object.fromEntries(Array.from(new Set(files), (file) => [
     file, createHash("sha256").update(readFileSync(join(root, file))).digest("hex"),
   ]));
-  return { root, runId, inputs, hashes };
+  return { root, runId, inputs, hashes, layout: resolutionLayout(root, parents) };
 }
 
 function recordLibraries(stamp, jobs) {

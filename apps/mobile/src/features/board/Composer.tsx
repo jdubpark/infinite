@@ -26,7 +26,10 @@ export function Composer({ connection, project, groups, items, suggestions, owne
   const insets = useSafeAreaInsets();
   const [open, setOpen] = useState(false);
   const [groupId, setGroupId] = useState(pending?.groupId ?? "");
-  const [objective, setObjective] = useState(pending?.objective ?? "");
+  const [typed, setTyped] = useState(pending?.objective ?? "");
+  const [resumed, setResumed] = useState(Boolean(pending));
+  const objective = resumed && !pending && state.result ? "" : typed;
+  const setObjective = (text: string) => { setTyped(text); setResumed(false); };
   const lastProject = useRef("");
   const [pickerOpen, setPickerOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -74,7 +77,7 @@ export function Composer({ connection, project, groups, items, suggestions, owne
     try {
       const mission = await api<Mission>(connection, "/missions", { method: "POST", body: request });
       const settled = missionCreations.complete(machine, request.requestId, { id: mission.id });
-      if (settled && mounted.current) { setObjective(""); setOpen(false); setPickerOpen(false); Keyboard.dismiss(); latest.current(mission); }
+      if (settled && mounted.current) { setTyped(""); setOpen(false); setPickerOpen(false); Keyboard.dismiss(); latest.current(mission); }
     } catch (error) {
       const refused = error instanceof ApiError && error.status >= 400 && error.status < 500;
       missionCreations.fail(machine, request.requestId, refused

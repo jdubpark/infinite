@@ -60,6 +60,7 @@ function LaneCard({ unit, width, onOpenTeam, onPressMonkey }: { unit: LaneUnit; 
       <View style={s.detailRow}>
         <Text style={s.detail} numberOfLines={2}>{unit.context}</Text>
         <StageDots track={unit.track} label={unit.trackLabel} />
+        {unit.cost ? <Text style={s.cost}>{unit.cost.text}</Text> : null}
       </View>
       {unit.facts ? <View style={s.detailRow}><Text style={s.detail} numberOfLines={2}>{unit.facts}</Text></View> : null}
     </Pressable>

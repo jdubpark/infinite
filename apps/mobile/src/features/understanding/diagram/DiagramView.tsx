@@ -122,6 +122,10 @@ function DiagramCanvas({
 
   if (diagram.parseError) {
     return <View style={s.diagramBody}>
+      {onClose ? <View style={s.modalHeader}>
+        <Text accessibilityRole="header" numberOfLines={1} style={s.modalTitle}>{diagram.title}</Text>
+        <Button title="Close" onPress={onClose} secondary compact />
+      </View> : null}
       <Text style={s.note}>This diagram could not be drawn.</Text>
       <View style={s.frame}>
         <ScrollView style={s.sourceScroll} nestedScrollEnabled>

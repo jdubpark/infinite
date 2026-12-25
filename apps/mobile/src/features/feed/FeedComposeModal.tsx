@@ -185,8 +185,6 @@ export function FeedComposeModal({
   const isReply = opportunity ? opportunity.mode === "broadcast" : Boolean(replyTo);
   const isOwner = role === "owner";
   const retry = !!opportunity?.retryBody;
-  const submitLabel = retry ? "Retry" : isReply ? "Reply" :
-    opportunity ? (opportunity.mode === "team" ? "Start team" : "Start goal") : "Post";
   const draftText = opportunity?.retryBody ?? body;
   const showError = Boolean(error) && !retry;
   const hasNotice = retry || Boolean(opportunity?.blocked) || !online || showError;
@@ -205,6 +203,9 @@ export function FeedComposeModal({
     ? dispatchMode
     : "broadcast";
   const launchMode = effectiveDispatchMode === "goal" || effectiveDispatchMode === "team";
+  const startMode = opportunity ? opportunity.mode : effectiveDispatchMode;
+  const submitLabel = retry ? "Retry" : isReply ? "Reply" :
+    startMode === "team" ? "Start team" : startMode === "goal" ? "Start goal" : "Post";
   const launchUnavailable = dispatchMode !== effectiveDispatchMode;
   const { target: steerTarget, enabled: effectiveSteer } = steering;
 

@@ -41,6 +41,7 @@ export function Create({ connection }: { connection: Connection }) {
   const groups = groupList ? visibleGroups(groupList.groups) : null;
   const selectedGroup = groups && project ? groupContaining(request ? groupList!.groups : groups, project) : undefined;
   const selectedProject = project && (selectedGroup || projects.some(item => item.id === project)) ? project : groups ? (groups[0] ? preferredCheckout(groups[0])?.projectId : undefined) : projects[0]?.id;
+  if (!project && groups && selectedProject) setProject(selectedProject);
   const workspaceGroup = groups ? groupContaining(groups, selectedProject ?? "") : undefined;
   const checkouts = workspaceGroup ? checkoutsOf(workspaceGroup) : [];
   const syncs = me?.environment === "cloud";

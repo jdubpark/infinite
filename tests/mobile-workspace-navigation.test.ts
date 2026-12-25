@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { chromium, type Browser } from "playwright";
+import { chromium, type Browser, type Locator } from "playwright";
 
 const here = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 const origin = "http://127.0.0.1";
@@ -39,6 +39,15 @@ const workspace = {
   },
 };
 
+async function pollUntil(shown: Locator) {
+  const page = shown.page();
+  for (let step = 0; step < 100 && !await shown.isVisible(); step++) {
+    await page.clock.fastForward(500);
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  await shown.waitFor();
+}
+
 describe("mobile workspace navigation", () => {
   let browser: Browser;
   let script: string;
@@ -47,16 +56,27 @@ describe("mobile workspace navigation", () => {
     const result = await build({
       stdin: {
         resolveDir: here("."), loader: "tsx",
-        contents: `import { createRoot } from "react-dom/client";
+        contents: `import { useEffect, useState } from "react";
+          import { createRoot } from "react-dom/client";
           import { FeedHomeScreen } from "../apps/mobile/src/features/feed/FeedHomeScreen";
           import { Inbox } from "../apps/mobile/src/features/inbox/Inbox";
           import { Board } from "../apps/mobile/src/features/board/Board";
           import { UnderstandingWorkspace } from "../apps/mobile/src/features/understanding/UnderstandingWorkspace";
+          import { Create } from "../apps/mobile/src/features/create/Create";
+          import { TreeCard } from "../apps/mobile/src/features/swarm/TreeCard";
           import { WorkBriefScreen } from "../apps/mobile/src/features/understanding/WorkBriefScreen";
           import Index from "../apps/mobile/src/app/(tabs)/understanding";
           import { Stack, connection } from "./fixtures/mobile-navigation-native";
+          function Reopened({ children }) {
+            const [visit, setVisit] = useState(0);
+            useEffect(() => { window.reopen = () => setVisit(value => value + 1); }, []);
+            return <div key={visit}>{children}</div>;
+          }
           createRoot(document.querySelector("#root")).render(<Stack render={path => path === "/board"
-            ? <Board connection={connection} machines={[connection]} />
+            ? <Reopened><Board connection={connection} machines={[connection]} /></Reopened>
+            : path === "/new" ? <Create connection={connection} />
+            : path === "/tree" ? <TreeCard width={320} onOpenTeam={() => {}} onPressMonkey={() => {}}
+                tree={{ kind: "team", title: "Search", subtitle: "", detail: "", waiting: 0, branches: [], cost: { text: "≥ $5.00", spoken: "at least $5.00" } }} />
             : path === "/sessions" ? <Inbox connection={connection} machines={[connection]} />
             : path === "/feed" ? <FeedHomeScreen connection={connection} />
             : path === "/understanding" ? <Index />
@@ -67,7 +87,7 @@ describe("mobile workspace navigation", () => {
       plugins: [{
         name: "phone",
         setup(builder) {
-          builder.onResolve({ filter: /^(react-native(-svg|-safe-area-context)?|expo-router|expo-crypto|expo-speech|expo-secure-store|.*\/store\/machines|.*\/dictation\/DictationControls)$/ },
+          builder.onResolve({ filter: /^(react-native(-svg|-safe-area-context)?|expo-router|expo-crypto|expo-speech|expo-secure-store|.*\/store\/machines|.*\/dictation\/(DictationControls|useDictation))$/ },
             () => ({ path: here("./fixtures/mobile-navigation-native.tsx") }));
           builder.onResolve({ filter: /^@infinite\/remote$/ }, args =>
             args.importer.endsWith("/api/client.ts") ? { path: here("./fixtures/mobile-queue-answer-native.tsx") } : undefined);
@@ -209,14 +229,13 @@ describe("mobile workspace navigation", () => {
     await button("Done").click();
     await button("Repositories, server").waitFor();
     async function disconnect() {
-      await page.route("**/api/project-groups/library/understanding", route =>
-        route.fulfill({ status: 503, json: { error: "Unavailable" } }), { times: 1 });
-      await page.clock.fastForward(5100);
-      await page.getByText(/Offline · cached overview/).waitFor();
+      const endpoint = "**/api/project-groups/library/understanding";
+      await page.route(endpoint, route => route.fulfill({ status: 503, json: { error: "Unavailable" } }));
+      await pollUntil(page.getByText(/Offline · cached overview/));
       assert.equal(await project.count(), 0);
       assert.equal(await button("Retry same save").count(), 0);
-      await page.clock.fastForward(5100);
-      await project.waitFor();
+      await page.unroute(endpoint);
+      await pollUntil(project);
       assert.equal(await project.inputValue(), "Annotations");
     }
     await disconnect();
@@ -320,5 +339,136 @@ describe("mobile workspace navigation", () => {
     const body = (await sent).postDataJSON();
     assert.equal(body.groupId, "reader");
     assert.equal(body.objective, "Sort the books");
+  });
+
+  test("repository names leave the workspace list and its search once the host revokes access", async t => {
+    const { page } = await open("/understanding");
+    t.after(() => page.close());
+    const search = page.getByLabel("Find a workspace or repository");
+    await search.fill("server");
+    const match = page.getByRole("button", { name: "Open architecture for Library, server" });
+    await match.waitFor();
+    await page.route("**/api/project-groups", route => route.fulfill({ status: 401, json: { error: "Expired" } }));
+    await pollUntil(page.getByText("This device no longer has access to this machine."));
+    assert.equal(await match.count(), 0);
+    assert.equal(await search.count(), 0);
+    assert.equal(await page.getByText("No workspaces yet.").count(), 0);
+  });
+
+  test("a workspace the host removed stays closed on the screens behind it while offline", async t => {
+    const { page, button } = await open("/understanding/library");
+    t.after(() => page.close());
+    await page.getByText("Reads books offline.").waitFor();
+    await button("Workspace sections").click();
+    await button("Work").click();
+    await page.getByText("Sync books").waitFor();
+    await page.route("**/api/project-groups", route => route.fulfill({ json: { groups: groups.slice(1), suggestions: [] } }));
+    const removed = page.getByRole("heading", { name: "Workspace unavailable" });
+    await pollUntil(removed);
+    await page.route("**/api/**", route => route.abort());
+    await page.goBack();
+    await removed.waitFor();
+    assert.equal(await page.getByText("Reads books offline.").count(), 0);
+  });
+
+  test("a rejected save shows the other device's change beside the draft that would replace it", async t => {
+    const project = { id: "annotations", name: "Annotations", description: "Margin notes.", repositoryIds: [], revision: 1, archived: false, updatedAt: observedAt };
+    const { page, button } = await open("/understanding/library?view=catalog");
+    t.after(() => page.close());
+    await page.route("**/understanding/catalog", route => route.fulfill({ json: { ...catalog, projects: [project] } }));
+    await pollUntil(button("Annotations, Margin notes."));
+    await button("Annotations, Margin notes.").click();
+    await button("Edit").click();
+    await page.getByLabel("Project name").fill("Highlights");
+    assert.equal(await button("New project").isVisible(), false);
+    await page.route("**/understanding/catalog/projects/annotations", route => route.fulfill({ status: 409, json: { error: "Changed" } }));
+    await page.route("**/understanding/catalog", route => route.fulfill({
+      json: { ...catalog, revision: 2, projects: [{ ...project, revision: 2, description: "Shared margin notes." }] },
+    }));
+    await button("Save").click();
+    await button("Resubmit draft").waitFor();
+    await button("Annotations, Shared margin notes.").waitFor();
+    assert.ok(await button("Annotations, Shared margin notes.").isVisible());
+    assert.equal(await page.getByLabel("Project name").inputValue(), "Highlights");
+  });
+
+  test("closing the component editor returns to the component as it was", async t => {
+    const { page, button } = await open("/understanding/library?component=reader");
+    t.after(() => page.close());
+    await button("Source details").click();
+    const record = page.getByText("Component ID · reader", { exact: true });
+    await record.waitFor();
+    await button("Edit component").click();
+    await button("Cancel").waitFor();
+    assert.equal(await record.isVisible(), false);
+    await button("Cancel").click();
+    assert.ok(await record.isVisible());
+  });
+
+  test("an expanded diagram keeps its Close button when a refresh can no longer draw it", async t => {
+    const diagram = { id: "flow", title: "Sync flow", kind: "change", basis: "observed", direction: "LR", nodes: [], edges: [], groups: [], citations: [], coverage: [] };
+    const brief = (parseError: string | null) => ({ ...work, sections: [{ id: "changes", title: "Changes", blocks: [{ kind: "diagram", diagram: { ...diagram, parseError } }] }] });
+    const { page, button } = await open("/understanding/work");
+    t.after(() => page.close());
+    const endpoint = "**/understanding/work/mission%3Async";
+    await page.route(endpoint, route => route.fulfill({ json: brief(null) }));
+    const expand = page.getByRole("button", { name: /^Expand diagram/ });
+    await pollUntil(expand);
+    await expand.click();
+    const dialog = page.getByRole("dialog");
+    await button("Close").waitFor();
+    await page.route(endpoint, route => route.fulfill({ json: brief("Unknown arrow") }));
+    await pollUntil(dialog.getByText("Unknown arrow"));
+    await button("Close").click();
+    assert.equal(await dialog.count(), 0);
+  });
+
+  test("a mission accepted after the Board reopened cannot be sent a second time", async t => {
+    const { page, button } = await open("/board");
+    t.after(() => page.close());
+    const delayed = Promise.withResolvers<void>();
+    t.after(() => delayed.resolve());
+    let sent = 0;
+    await page.route("**/api/missions", async route => {
+      sent++;
+      await delayed.promise;
+      await route.fulfill({ json: { id: "new" } });
+    });
+    await button("New mission").click();
+    const objective = page.getByLabel("Mission objective");
+    await objective.fill("Sort the books");
+    await button("Start mission").click();
+    await button("Close new mission").click();
+    await page.evaluate(() => (window as unknown as { reopen(): void }).reopen());
+    await button("Mission request pending").click();
+    assert.equal(await objective.inputValue(), "Sort the books");
+    delayed.resolve();
+    await button("Start mission").waitFor();
+    assert.equal(await objective.inputValue(), "");
+    assert.ok(await button("Start mission").isDisabled());
+    await objective.fill("Label the shelves");
+    assert.ok(await button("Start mission").isEnabled());
+    assert.equal(sent, 1);
+  });
+
+  test("a new session keeps the project it showed when another project appears first", async t => {
+    const checkout = (id: string, name: string) => ({ id, name, repos: [{ projectId: id, name: id, checkouts: [{ projectId: id, name: id }] }] });
+    const me = { role: "owner", backends: ["infinite"], backendProviders: { infinite: ["codex"] }, projects: [{ id: "beta", name: "Beta" }, { id: "alpha", name: "Alpha" }] };
+    const { page, button } = await open("/new", me);
+    t.after(() => page.close());
+    await page.route("**/api/project-groups", route => route.fulfill({ json: { groups: [checkout("beta", "Beta")], suggestions: [] } }));
+    await pollUntil(button("Project, Beta"));
+    await page.getByLabel("Session name").fill("Trim the index");
+    await page.route("**/api/project-groups", route => route.fulfill({ json: { groups: [checkout("alpha", "Alpha"), checkout("beta", "Beta")], suggestions: [] } }));
+    await pollUntil(page.locator('[aria-label="Project, Beta"]:enabled'));
+    const request = page.waitForRequest(value => new URL(value.url()).pathname === "/api/sessions" && value.method() === "POST");
+    await button("Start session").click();
+    assert.equal((await request).postDataJSON().projectId, "beta");
+  });
+
+  test("a Swarm card shows the least amount its agents have spent", async t => {
+    const { page } = await open("/tree");
+    t.after(() => page.close());
+    await page.getByText("≥ $5.00", { exact: true }).waitFor();
   });
 });

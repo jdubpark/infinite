@@ -197,14 +197,17 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
     {offline ? <Text style={k.note}>Offline · changes and refresh are disabled.</Text> : !owner ? <Text style={k.note}>{role ? "Read only · only the owner can edit or refresh." : "Checking access…"}</Text> : null}
     {pending ? <View style={k.pending}>
       <Text style={k.note}>{conflict ? "Conflict draft · choose to submit against the latest revision." : "Unconfirmed save · retry uses the same request."}</Text>
-      {conflict ? <Text style={k.note}>Latest catalog revision: {latestRevision ?? "not loaded"} · draft revision: {pending.revision}</Text> : null}
+      {conflict ? <Text style={k.note}>Latest catalog revision: {latestRevision ?? "not loaded"} · draft revision: {pending.revision}. The current records are below the form. Resubmitting replaces them with your draft.</Text> : null}
       <View style={k.actions}>
         <Button compact title={busy ? "Saving…" : conflict ? "Resubmit draft" : "Retry same save"} disabled={busy || offline || !catalog || !owner || (conflict && latestRevision === null)} onPress={() => void mutate(conflict ? { ...pending, requestId: Crypto.randomUUID(), revision: latestRevision! } : pending)} />
         {conflict && latestRevision === null ? <Button compact secondary title="Reload catalog" disabled={busy || offline} onPress={() => void reloadConflictCatalog()} /> : null}
         <Button compact secondary title="Discard draft" disabled={busy} onPress={() => { setPending(null); setConflict(false); setLatestRevision(null); setEditor(null); setError(""); }} />
       </View>
     </View> : null}
-    {!editor || !owner ? <>
+    {editor && owner ? <CatalogEditor collection={editor.collection} id={editor.id} values={editor.values}
+      setValues={update => setEditor(prev => prev && { ...prev, values: update(prev.values) })}
+      catalog={catalog} repositories={repositories} components={index?.components ?? []} work={work} onCancel={() => setEditor(null)} onSave={submitEditor} busy={busy} locked={Boolean(pending)} offline={offline} /> : null}
+    <View style={[k.wrap, editor && owner && !conflict && k.closed]}>
     {area === "catalog" ? <>
       <Segmented options={catalogOptions} value={catalogTab} onChange={setCatalogTab} />
       {catalogTab === "features" ? <Text style={k.intro}>The owner assesses each feature’s status.</Text> : null}
@@ -216,9 +219,7 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
     {area === "components" ? <ComponentArea index={index} repositories={repositories} detail={detail} onSelect={navigateComponent} canEdit={canEdit} onAccessDenied={clearDeniedState} connection={connection} workspaceId={workspaceId} onEdit={item => openEditor("components", item.id, item)} /> : null}
     {area === "delivery" ? <DeliveryArea delivery={knowledge?.delivery ?? []} /> : null}
     {area === "maintenance" ? <MaintenanceArea knowledge={knowledge} maintenance={maintenance} catalog={catalog} canEdit={canEdit} owner={owner} busy={busy} onRefresh={refreshSources} onToggleUpdates={policy => void submit("policy", "update", undefined, { enabled: !policy.enabled, synthesis: policy.synthesis, delivery: policy.delivery, intervalMinutes: policy.intervalMinutes, dailyJobLimit: policy.dailyJobLimit } satisfies Pick<KnowledgePolicy, "enabled" | "synthesis" | "delivery" | "intervalMinutes" | "dailyJobLimit">)} onEditPolicy={() => openEditor("policy", undefined, catalog?.policy)} /> : null}
-    </> : <CatalogEditor collection={editor.collection} id={editor.id} values={editor.values}
-      setValues={update => setEditor(prev => prev && { ...prev, values: update(prev.values) })}
-      catalog={catalog} repositories={repositories} components={index?.components ?? []} work={work} onCancel={() => setEditor(null)} onSave={submitEditor} busy={busy} locked={Boolean(pending)} offline={offline} />}
+    </View>
     {!catalog && !error && !readError ? <ActivityIndicator color={theme.colors.forest} style={{ marginTop: 16 }} /> : null}
   </View>;
 }
@@ -605,7 +606,7 @@ function featureStatus(status: KnowledgeFeature["status"]) { return status.charA
 const k = StyleSheet.create({
   disclosureText: { flex: 1, gap: 3 },
   componentDetail: { gap: 18 }, componentTitle: { fontSize: 22, fontWeight: "600", color: theme.colors.ink }, relationshipLink: { gap: 8, minHeight: 48, justifyContent: "center" }, disclosure: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule }, disclosureToggle: { minHeight: 48, paddingVertical: 8, flexDirection: "row", alignItems: "center", gap: 12 }, disclosureTitle: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
-  wrap: { gap: 12 }, stack: { gap: 12 }, group: { gap: 8, paddingTop: 8 },
+  wrap: { gap: 12 }, closed: { display: "none" }, stack: { gap: 12 }, group: { gap: 8, paddingTop: 8 },
   intro: { fontSize: 13, lineHeight: 18, color: theme.colors.secondaryInk }, heading: { fontSize: 17, fontWeight: "700", color: theme.colors.ink }, sectionTitle: { fontSize: 16, fontWeight: "700", color: theme.colors.ink, marginTop: 5 }, label: { fontSize: 13, lineHeight: 18, fontWeight: "700", color: theme.colors.secondaryInk },
   sectionHead: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }, card: { gap: 7, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, title: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink }, body: { flexShrink: 1, fontSize: 15, lineHeight: 22, color: theme.colors.ink }, note: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk }, meta: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk }, evidence: { fontSize: 12, lineHeight: 18, color: theme.colors.secondaryInk }, linkTarget: { minHeight: 48, justifyContent: "center" }, link: { fontSize: 13, fontWeight: "600", color: theme.colors.forest, textDecorationLine: "underline" },
   actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginTop: 4 }, componentRow: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 11, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, selected: { borderColor: theme.colors.forest, backgroundColor: theme.colors.secondarySurface }, detail: { gap: 8, padding: 12, borderRadius: theme.radius.card, backgroundColor: theme.colors.secondarySurface }, plan: { gap: 5, paddingTop: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, edge: { gap: 4, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, evidenceClaim: { gap: 3, paddingVertical: 5 },

@@ -59,7 +59,10 @@ export function TreeCard({ tree, width, onOpen, onOpenTeam, onPressMonkey }: { t
       <WaitingCount count={tree.waiting} />
       {onOpen ? <Glyph name="forward" size={12} color={palette.mutedInk} /> : null}
     </View>
-    {tree.subtitle ? <View style={s.detailRow}><Text style={s.detail} numberOfLines={2}>{tree.subtitle}</Text></View> : null}
+    {tree.subtitle || tree.cost ? <View style={s.detailRow}>
+      <Text style={s.detail} numberOfLines={2}>{tree.subtitle}</Text>
+      {tree.cost ? <Text style={s.cost}>{tree.cost.text}</Text> : null}
+    </View> : null}
   </>;
   return <View style={s.card}>
     {onOpen ? <Pressable accessibilityRole="button" accessibilityLabel={spoken} onPress={onOpen} style={({ pressed }) => [s.headMain, pressed && s.pressed]}>{head}</Pressable>

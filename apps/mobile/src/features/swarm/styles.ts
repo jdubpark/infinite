@@ -40,6 +40,7 @@ function sheet(palette: SwarmPalette) {
     cardTitle: { flex: 1, fontSize: 16, lineHeight: 21, fontWeight: "600", color: palette.ink },
     detailRow: { flexDirection: "row", alignItems: "center", gap: 8 },
     detail: { flex: 1, fontSize: 13, lineHeight: 18, color: palette.mutedInk },
+    cost: { fontSize: 13, lineHeight: 18, fontWeight: "600", color: palette.ink, fontVariant: ["tabular-nums"] },
     asks: { fontSize: 14, fontWeight: "600", color: palette.hot },
     section: { gap: 2 },
     sectionRule: { marginTop: 6 },

@@ -2,7 +2,7 @@ import { useState } from "react";
 import { ActivityIndicator, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { api, connectionKey, type ProjectGroup, type ProjectGroupList, type ProjectGroupRepo } from "../../api/client";
+import { api, ApiError, connectionKey, type ProjectGroup, type ProjectGroupList, type ProjectGroupRepo } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import { SearchField } from "../../components/SearchField";
 import { LiveStatus } from "../../components/Glass";
@@ -19,9 +19,16 @@ export default function UnderstandingIndex() {
   const hiddenOpen = Boolean(key) && expandedMachine === key;
   const [search, setSearch] = useState({ machine: "", text: "" });
   const query = search.machine === key ? search.text : "";
-  const poll = usePoll(async () => connection
-    ? { connection: key, groups: await api<ProjectGroupList>(connection, "/project-groups") }
-    : null, 5000, [connection, key]);
+  const poll = usePoll(async () => {
+    if (!connection) return null;
+    try {
+      return { connection: key, denied: false, groups: await api<ProjectGroupList>(connection, "/project-groups") };
+    } catch (error) {
+      if (error instanceof ApiError && [401, 403].includes(error.status))
+        return { connection: key, denied: true, groups: { groups: [], suggestions: [] } satisfies ProjectGroupList };
+      throw error;
+    }
+  }, 5000, [connection, key]);
   const result = poll.data?.connection === key ? poll.data : null;
   const visible = result?.groups.groups.filter(group => !group.hidden) ?? [];
   const hidden = result?.groups.groups.filter(group => group.hidden) ?? [];
@@ -40,21 +47,22 @@ export default function UnderstandingIndex() {
     <View style={s.header}>
       <View style={s.headerLine}>
         <Text style={s.title} accessibilityRole="header">Understand</Text>
-        {connection ? <LiveStatus online={poll.online && Boolean(result)} loading={poll.loading} seen={poll.seen} stale={poll.stale} /> : null}
+        {connection && !result?.denied ? <LiveStatus online={poll.online && Boolean(result)} loading={poll.loading} seen={poll.seen} stale={poll.stale} /> : null}
       </View>
       {connection ? <Text style={s.subtitle} numberOfLines={1}>{connection.label || new URL(connection.url).host}</Text> : null}
     </View>
     <ScrollView contentContainerStyle={s.content} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" refreshControl={<RefreshControl refreshing={poll.refreshing} onRefresh={poll.refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       {connection ? <HaltBanner key={key} connection={connection} place="screen" style={s.halt} /> : null}
       {!loaded || !connection || (poll.loading && !result) ? <ActivityIndicator style={s.loading} color={theme.colors.forest} /> : null}
-      {visible.length > 5 || query ? <SearchField label="Find a workspace or repository" placeholder="Workspace or repository"
+      {!result?.denied && (visible.length > 5 || query) ? <SearchField label="Find a workspace or repository" placeholder="Workspace or repository"
         value={query} onChange={text => setSearch({ machine: key, text })} /> : null}
       {result && !poll.online ? <Text style={s.note}>Offline · showing the last workspace list.</Text> : null}
       {visible.length ? <Text style={s.sectionTitle} accessibilityRole="header">{term ? "Results" : "Workspaces"} <Text style={s.detail}>{matching.length}</Text></Text> : null}
       {matching.map(({ group, repository }) => <WorkspaceRow key={JSON.stringify([group.id, repository?.projectId])}
         group={group} repository={repository} onOpen={open} />)}
       {visible.length && !matching.length ? <Text style={s.note}>No matching workspaces or repositories.</Text> : null}
-      {result && !visible.length ? <Text style={s.note}>{hidden.length ? "All workspaces are hidden." : "No workspaces yet."}</Text> : null}
+      {result?.denied ? <Text accessibilityRole="alert" style={s.note}>This device no longer has access to this machine.</Text> : null}
+      {result && !result.denied && !visible.length ? <Text style={s.note}>{hidden.length ? "All workspaces are hidden." : "No workspaces yet."}</Text> : null}
       {hidden.length ? <View style={s.hidden}>
         <Pressable accessibilityRole="button" accessibilityState={{ expanded: hiddenOpen }} onPress={() => setExpandedMachine(hiddenOpen ? "" : key)} style={({ pressed }) => [s.hiddenHead, pressed && s.pressed]}>
           <Text style={s.hiddenTitle}>Hidden workspaces · {hidden.length}</Text><Glyph name={hiddenOpen ? "down" : "forward"} size={12} color={theme.colors.mutedInk} />

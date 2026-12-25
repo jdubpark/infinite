@@ -34,11 +34,11 @@ function watchScheme(listener: () => void) {
 export const useColorScheme = () => useSyncExternalStore(watchScheme,
   () => matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
 
-type Paint = { backgroundColor?: string; color?: string };
+type Paint = { backgroundColor?: string; color?: string; display?: "none" };
 
 function paint(style: Paint | Paint[] | undefined) {
-  const { backgroundColor, color } = Object.assign({}, ...[style].flat().filter(Boolean));
-  return { backgroundColor, color };
+  const { backgroundColor, color, display } = Object.assign({}, ...[style].flat().filter(Boolean));
+  return { backgroundColor, color, display };
 }
 
 export function View({ children, style }: { children?: ReactNode; style?: Paint | Paint[] }) {

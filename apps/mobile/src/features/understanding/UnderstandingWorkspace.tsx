@@ -13,7 +13,7 @@ import { workspaceHaltScope } from "../halt/model";
 import { Disclosure } from "../teams/parts";
 import { KnowledgePanel, type ComponentDetail } from "./KnowledgePanel";
 import { SectionMenu } from "./SectionMenu";
-import { WorkspaceAccess, workspaceApi, workspaceScope } from "./WorkspaceAccess";
+import { closeWorkspace, WorkspaceAccess, workspaceApi, workspaceScope } from "./WorkspaceAccess";
 import { SystemOverview } from "./SystemOverview";
 import { clearUnderstandingSummary, readUnderstandingSummary, saveUnderstandingSummary } from "./offline-cache";
 
@@ -73,6 +73,7 @@ function WorkspaceContent({ connection, workspaceId }: WorkspaceProps) {
       if (!group) {
         keepMembership([]);
         await clearUnderstandingSummary(connection, workspaceId);
+        closeWorkspace(connection, workspaceId, "missing");
         const result: ReadResult = { scope, state: "missing", groupName: "", error: "This workspace is no longer available on this machine." };
         last.current = result;
         stopped.current = scope;
@@ -176,7 +177,7 @@ function WorkspaceContent({ connection, workspaceId }: WorkspaceProps) {
   }
 
   return <View style={s.fill}>
-    <TopBar backLabel="previous screen" onBack={back} title={groupName} right={<LiveStatus online={!offline && result?.state === "ready"} loading={poll.loading} seen={poll.seen} stale={poll.stale || Boolean(result?.cachedAt)} />} />
+    <TopBar backLabel="previous screen" onBack={back} title={groupName} right={<LiveStatus online={!offline && result?.state === "ready"} loading={poll.loading} seen={result?.cachedAt ? "" : poll.seen} stale={poll.stale || Boolean(result?.cachedAt)} />} />
     {data && !result?.cachedAt ? <View style={s.header}>
       {params.component ? <Pressable accessibilityRole="button" accessibilityLabel="All components" onPress={() => open("components")}
         style={({ pressed }) => [s.allComponents, pressed && s.pressed]}>

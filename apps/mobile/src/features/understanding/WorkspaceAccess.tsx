@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
-import { api, ApiError, connectionKey, type Connection } from "../../api/client";
+import { api, ApiError, connectionKey, watchRefusals, type Connection } from "../../api/client";
 import { Button } from "../../components/Button";
 import { TopBar } from "../../components/Glass";
 import { theme } from "../../theme";
@@ -30,8 +30,7 @@ export async function workspaceApi<T>(connection: Connection, workspaceId: strin
     return await api<T>(connection, path, options);
   } catch (error) {
     const read = (options?.method ?? "GET") === "GET" && options?.body === undefined;
-    if (error instanceof ApiError && error.status === 401) closeMachine(connection);
-    else if (error instanceof ApiError && read && error.status === 403) closeWorkspace(connection, workspaceId, "denied");
+    if (error instanceof ApiError && read && error.status === 403) closeWorkspace(connection, workspaceId, "denied");
     throw error;
   }
 }
@@ -43,6 +42,8 @@ export function closeWorkspace(connection: Connection, workspaceId: string, reas
 export function closeMachine(connection: Connection) {
   close(connection, "denied");
 }
+
+watchRefusals(closeMachine);
 
 function close(connection: Connection, reason: Closed, workspaceId?: string) {
   const closure = { machine: machineScope(connection), workspaceId, reason };

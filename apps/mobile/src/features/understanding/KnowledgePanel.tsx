@@ -66,7 +66,6 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
   }, [invalidateReads]);
   const readConflict = useCallback(async (request: Mutation) => {
     const latest = await workspaceApi<KnowledgeCatalog>(connection, workspaceId, `${base}/catalog`);
-    // The component is read after the catalog, so it is never older than the revision a resubmission names.
     const component = request.collection === "components" && request.id
       ? await workspaceApi<ComponentDetail>(connection, workspaceId, `${base}/components/${encodeURIComponent(request.id)}`) : undefined;
     return { latest, component };

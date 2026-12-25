@@ -22,7 +22,6 @@ function canonicalJson(value: unknown): string {
 }
 
 export type PendingRuns = Record<string, PendingRun>;
-/** The parent holds unconfirmed requests, because this panel unmounts while the workspace is offline. */
 export type BehaviorChecks = { pendingRuns: PendingRuns; setPendingRuns: Dispatch<SetStateAction<PendingRuns>>; paused: boolean };
 
 export function BehaviorPanel({ connection, workspaceId, componentId, currentSourceSnapshotId, currentSourceState, behaviors, canRun, onAccessDenied, pendingRuns, setPendingRuns, paused }: BehaviorChecks & {

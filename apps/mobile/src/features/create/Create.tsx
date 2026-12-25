@@ -43,7 +43,6 @@ export function Create({ connection }: { connection: Connection }) {
   const listed = Boolean(project) && (groups ? Boolean(groupContaining(groups, project)) : projects.some(item => item.id === project));
   const drafted = chosen || Boolean(title.trim() || prompt.trim());
   const firstProject = groups ? (groups[0] ? preferredCheckout(groups[0])?.projectId : undefined) : projects[0]?.id;
-  // A draft keeps the project it was written for. If that project is no longer listed, the owner chooses again.
   const selectedProject = request || listed ? project : project && drafted ? undefined : firstProject;
   if (selectedProject && selectedProject !== project && (groups || drafted)) setProject(selectedProject);
   const workspaceGroup = groups ? groupContaining(groups, selectedProject ?? "") : undefined;

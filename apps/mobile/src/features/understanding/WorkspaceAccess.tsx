@@ -8,7 +8,6 @@ import { theme } from "../../theme";
 import { clearUnderstandingSummary } from "./offline-cache";
 
 type Closed = "denied" | "missing";
-/** Without a workspace ID, the closure covers every workspace of the machine. */
 type Closure = { machine: string; workspaceId?: string; reason: Closed };
 const listeners = new Set<(closure: Closure) => void>();
 
@@ -41,7 +40,6 @@ export function closeWorkspace(connection: Connection, workspaceId: string, reas
   close(connection, reason, workspaceId);
 }
 
-/** A rejected device key ends access to every workspace of the machine. */
 export function closeMachine(connection: Connection) {
   close(connection, "denied");
 }

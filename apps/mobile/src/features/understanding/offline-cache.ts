@@ -75,7 +75,6 @@ export async function readUnderstandingSummary(connection: Connection, workspace
   }
 }
 
-/** Clears one workspace, or every workspace this credential saved when no ID is given. */
 export async function clearUnderstandingSummary(connection: Connection, workspaceId?: string): Promise<void> {
   return withIndexLock(async () => {
   const { scope, credential } = await identities(connection);

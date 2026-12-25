@@ -143,8 +143,8 @@ function ProjectContextPanel({ connection, session, role, online }: ContextProps
 
   return <View style={s.body}>
     <View style={s.section}>
-      <Text accessibilityRole="header" style={s.heading}>What this session started with</Text>
-      <Text style={s.note}>Project context v{session.contextVersion}. Each provider retains its own native conversation.</Text>
+      <Text accessibilityRole="header" style={s.heading}>Starting context</Text>
+      <Text style={s.note}>Project context v{session.contextVersion}. Each provider keeps its own conversation.</Text>
       <Text selectable style={s.block}>{startingContext(session.context)}</Text>
       {session.initialPrompt ? <>
         <Text accessibilityRole="header" style={s.subheading}>First request</Text>
@@ -156,16 +156,16 @@ function ProjectContextPanel({ connection, session, role, online }: ContextProps
         <Text accessibilityRole="header" style={[s.heading, s.fill]}>Shared project context</Text>
         {shared ? <Text style={s.note}>v{shared.version}</Text> : null}
       </View>
-      {!path ? <Text style={s.note}>This session has no project, so it has no shared context.</Text> : <>
-        <Text style={s.note}>Context stays in this project unless the owner explicitly links another project. Saving does not rewrite running conversations.</Text>
+      {!path ? <Text style={s.note}>This session has no project.</Text> : <>
+        <Text style={s.note}>Only the owner can link other projects. Edits leave running conversations unchanged.</Text>
         {shared?.binding === "review-required" ? <Text accessibilityRole="alert" style={s.warning}>The saved context belongs to an unverified or changed codebase. Review the repository and save fresh context on the host before editing here.</Text> : null}
-        {shared ? <Text selectable style={s.block}>{shared.text || "No shared context saved yet."}</Text> : loadError ? null : <Text style={s.note}>Loading project context…</Text>}
+        {shared ? <Text selectable style={s.block}>{shared.text || "No saved context."}</Text> : loadError ? null : <Text style={s.note}>Loading project context…</Text>}
         {loadError ? <View style={s.row}>
           <Text accessibilityRole="alert" style={[s.error, s.fill]}>{loadError}</Text>
           <Button compact secondary title="Retry" disabled={!online || loading} onPress={() => void load()} />
         </View> : null}
         {role === "owner"
-          ? <Button secondary busy={loading && !editor} title={shared?.binding ? "Check again" : "Edit context"} disabled={!online || loading} onPress={() => { if (shared?.binding) void load(); else void startEditing(); }} />
+          ? <Button secondary busy={loading && !editor} glyph={shared?.binding ? "refresh" : "edit"} title={shared?.binding ? "Check again" : "Edit context"} disabled={!online || loading} onPress={() => { if (shared?.binding) void load(); else void startEditing(); }} />
           : role ? <Text style={s.note}>Only the owner can edit shared context.</Text> : null}
         {message ? <Text accessibilityLiveRegion="polite" style={s.success}>{message}</Text> : null}
       </>}
@@ -192,7 +192,7 @@ function ContextEditorScreen({ editor, online, onChange, onCancel, onSave, onUse
         <Button busy={editor.saving} title="Save" disabled={!canSave(editor, online)} onPress={onSave} />
       </View>
       <Text style={s.note}>
-        Editing version {editor.base.version} · {remaining(editor).toLocaleString()} characters left{isDirty(editor) ? " · unsaved changes" : ""}{online ? "" : " · offline, saving is paused"}
+        v{editor.base.version} · {remaining(editor).toLocaleString()} characters left{isDirty(editor) ? " · unsaved changes" : ""}{online ? "" : " · offline, saving paused"}
       </Text>
       {conflict ? <View accessibilityLiveRegion="polite" style={s.conflict}>
         <Text style={s.warning}>{conflict}</Text>
@@ -207,7 +207,7 @@ function ContextEditorScreen({ editor, online, onChange, onCancel, onSave, onUse
         <ScrollView style={s.fill}><Text selectable style={s.block}>{editor.draft}</Text></ScrollView>
       </> : <TextInput accessibilityLabel="Shared project context" value={editor.draft} onChangeText={onChange} editable={!editor.saving}
         multiline autoFocus maxLength={CONTEXT_LIMIT} scrollEnabled textAlignVertical="top" style={s.field}
-        placeholder="Facts every new session in this project should know…" placeholderTextColor={theme.colors.placeholder} />}
+        placeholder="Context for new sessions…" placeholderTextColor={theme.colors.placeholder} />}
     </View> : null}
   </Modal>;
 }

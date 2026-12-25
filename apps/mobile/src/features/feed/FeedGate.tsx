@@ -88,6 +88,8 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   center: { flex: 1, alignItems: "center", justifyContent: "center", padding: 24, gap: 16 },
   missing: { fontSize: 15, lineHeight: 21, color: feedTheme.colors.secondary, textAlign: "center" },
   button: {
+    minHeight: 48,
+    justifyContent: "center",
     paddingHorizontal: 20,
     paddingVertical: 10,
     borderRadius: feedTheme.radius.pill,

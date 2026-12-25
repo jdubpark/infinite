@@ -1,10 +1,11 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { ActivityIndicator, Alert, Linking, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, Alert, Linking, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { PROVIDER_NAMES, type Provider } from "@infinite/attention";
 import { ago } from "../../api/client";
 import { Button } from "../../components/Button";
 import { FloatingNotice } from "../../components/FloatingNotice";
-import { Chip, GlassButton } from "../../components/Glass";
+import { Chip, GlassButton, Sheet, SheetRow } from "../../components/Glass";
+import { SearchField } from "../../components/SearchField";
 import { Glyph, StatusIcon } from "../../components/Icon";
 import type { StatusKind } from "../../status";
 import { theme } from "../../theme";
@@ -34,10 +35,14 @@ export function Section({ title, count, children, right }: { title: string; coun
 
 export function Clamp({ text, lines = 6, style }: { text: string; lines?: number; style?: object }) {
   const [open, setOpen] = useState(false);
-  const long = text.length > lines * 60 || text.split("\n").length > lines;
+  const [wrapped, setWrapped] = useState("");
+  const long = (Boolean(text) && wrapped === text) || text.length > lines * 60 || text.split("\n").length > lines;
   return <View>
-    <Text selectable style={[t.body, style]} numberOfLines={open || !long ? undefined : lines}>{text}</Text>
-    {long ? <Pressable accessibilityRole="button" onPress={() => setOpen(value => !value)} hitSlop={8} style={s.more}>
+    <Text selectable style={[t.body, style]} numberOfLines={open || !long ? undefined : lines}
+      onTextLayout={long ? undefined : event => {
+        if (event.nativeEvent.lines.length > lines) setWrapped(text);
+      }}>{text}</Text>
+    {long ? <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} onPress={() => setOpen(value => !value)} style={s.more}>
       <Text style={s.moreText}>{open ? "Less" : "More"}</Text>
     </Pressable> : null}
   </View>;
@@ -144,7 +149,7 @@ export function RequestStatus({ request, canRetry, bottom = 0 }: { request: RunR
 export function SteerBox({ value, onChange, placeholder, enabled, busy, note, onSend, dictation }: {
   value: string; onChange: (text: string) => void; placeholder: string; enabled: boolean; busy: boolean; note?: string; onSend: () => void; dictation?: Dictation;
 }) {
-  if (note) return <Text style={[t.note, s.steerNote]} numberOfLines={1}>{note}</Text>;
+  if (note) return <Text style={[t.note, s.steerNote]}>{note}</Text>;
   const mic = dictation ? <MicButton dictation={dictation} size={40} disabled={!enabled || busy} /> : null;
   if (busy) return <View style={s.steer}>
     <TextInput accessibilityLabel="Direction" value={value} onChangeText={onChange} editable={false} multiline maxLength={8000} placeholder={placeholder} placeholderTextColor={theme.colors.placeholder} style={s.steerInput} />
@@ -160,19 +165,58 @@ export function SteerBox({ value, onChange, placeholder, enabled, busy, note, on
 }
 
 export function Choices<T extends string | number>({ values, selected, label, disabled, onSelect }: {
-  values: readonly T[]; selected: T | undefined; label: (value: T) => string; disabled?: boolean; onSelect: (value: T) => void;
+  values: readonly T[]; selected: T | undefined; label: (value: T, index: number) => string; disabled?: boolean; onSelect: (value: T) => void;
 }) {
-  return <View style={s.wrap}>{values.map(value => <Button key={String(value)} compact title={label(value)} secondary={selected !== value} disabled={disabled} onPress={() => onSelect(value)} />)}</View>;
+  return <View style={s.wrap}>{values.map((value, index) => {
+    const active = selected === value;
+    return <Pressable key={String(value)} accessibilityRole="radio" accessibilityState={{ checked: active, disabled }}
+      disabled={disabled} onPress={() => onSelect(value)} style={({ pressed }) => [s.choice, active && s.choiceSelected, (pressed || disabled) && s.choiceDim]}>
+      <View style={!active && s.choiceHidden}><Glyph name="check" size={15} color={theme.colors.forest} /></View>
+      <Text style={[s.choiceText, active && s.choiceTextSelected]}>{label(value, index)}</Text>
+    </Pressable>;
+  })}</View>;
+}
+
+export function ChoicePicker<T extends string | number>({ title, values, selected, label, disabled, onSelect, inlineLabel }: {
+  inlineLabel?: string;
+  title: string; values: readonly T[]; selected: T | undefined; label: (value: T, index: number) => string; disabled?: boolean; onSelect: (value: T) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const close = () => { setOpen(false); setQuery(""); };
+  const index = values.findIndex(value => value === selected);
+  const summary = index >= 0 ? label(values[index]!, index) : values.length ? "Select" : "None available";
+  const locked = disabled || !values.length || (values.length === 1 && index === 0);
+  const options = open ? values.map((value, i) => ({ value, name: label(value, i) }))
+    .filter(item => item.name.toLowerCase().includes(query.trim().toLowerCase())) : [];
+  return <View>
+    <Pressable accessibilityRole="button" accessibilityLabel={`${title}, ${summary}`} accessibilityState={{ expanded: open, disabled: locked }}
+      disabled={locked} onPress={() => setOpen(true)} style={({ pressed }) => [inlineLabel ? s.inlinePicker : s.picker, pressed && s.choiceDim]}>
+      {inlineLabel ? <Text style={s.inlineLabel} numberOfLines={2}>{inlineLabel}</Text> : <View style={s.pickerMain}>
+        <Text style={t.note}>{title}</Text>
+        <Text style={t.strong}>{summary}</Text>
+      </View>}
+      {!locked ? <Glyph name="down" size={14} color={theme.colors.secondaryInk} /> : null}
+    </Pressable>
+    <Sheet visible={open} onClose={close} title={title}>
+      <ScrollView style={s.pickerList} keyboardShouldPersistTaps="handled">
+        {values.length >= 8 || query ? <SearchField label={`Search ${title.toLowerCase()}`} value={query} onChange={setQuery} /> : null}
+        {options.map(({ value, name }) => <SheetRow key={String(value)} label={name} selected={value === selected} disabled={locked}
+          onPress={() => { close(); onSelect(value); }} />)}
+        {query && !options.length ? <Text style={t.note}>No matches.</Text> : null}
+      </ScrollView>
+    </Sheet>
+  </View>;
 }
 
 export const t = StyleSheet.create({
   title: { fontSize: 22, lineHeight: 27, fontWeight: "600", color: theme.colors.ink, letterSpacing: -0.4 },
-  body: { fontSize: 14, lineHeight: 21, color: theme.colors.ink },
-  strong: { fontSize: 14, lineHeight: 20, fontWeight: "600", color: theme.colors.ink },
-  note: { fontSize: 12, lineHeight: 17, color: theme.colors.mutedInk },
+  body: { fontSize: 15, lineHeight: 23, color: theme.colors.ink },
+  strong: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink },
+  note: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
   warning: { fontSize: 13, lineHeight: 19, color: theme.colors.warningInk },
   error: { fontSize: 13, lineHeight: 19, color: theme.colors.error },
-  label: { fontSize: 13, fontWeight: "600", color: theme.colors.ink, marginTop: 12 },
+  label: { fontSize: 15, fontWeight: "600", color: theme.colors.ink, marginTop: 12 },
   mono: { fontFamily: theme.mono, fontSize: 12, color: theme.colors.screenInk },
   banner: { backgroundColor: theme.colors.warningSurface, color: theme.colors.warningInk, fontSize: 12, lineHeight: 17, paddingHorizontal: 16, paddingVertical: 8 },
   input: { borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.card, padding: 13, minHeight: 48, color: theme.colors.ink, fontSize: 15, backgroundColor: theme.colors.white },
@@ -186,18 +230,30 @@ const s = StyleSheet.create({
   spinner: { width: 13, height: 13, alignItems: "center", justifyContent: "center" },
   spinnerScale: { transform: [{ scale: 0.65 }] },
   sectionHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
-  heading: { fontSize: 13, fontWeight: "700", color: theme.colors.ink },
+  heading: { flexShrink: 1, fontSize: 18, fontWeight: "600", color: theme.colors.ink },
   count: { fontWeight: "400", color: theme.colors.mutedInk },
-  more: { minHeight: 32, justifyContent: "center", alignSelf: "flex-start" },
+  more: { minHeight: 48, minWidth: 48, justifyContent: "center", alignSelf: "flex-start" },
   moreText: { fontSize: 13, fontWeight: "600", color: theme.colors.forest },
-  disclosure: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 44 },
-  disclosureText: { fontSize: 13, fontWeight: "600", color: theme.colors.secondaryInk },
+  disclosure: { flexDirection: "row", alignItems: "center", gap: 8, minHeight: 48, paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  disclosureText: { flex: 1, fontSize: 15, fontWeight: "600", color: theme.colors.secondaryInk },
   disclosed: { gap: 6, paddingBottom: 6 },
   lineup: { gap: 2 },
   pending: { gap: 6 },
   requestActions: { flexDirection: "row", alignItems: "center", gap: 6 },
   row: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  picker: { flexDirection: "row", alignItems: "center", gap: 12, minHeight: 48, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  inlinePicker: { flexDirection: "row", alignSelf: "flex-start", maxWidth: "100%", alignItems: "center", gap: 6, minHeight: 48 },
+  inlineLabel: { fontSize: 17, lineHeight: 22, fontWeight: "600", color: theme.colors.ink, flexShrink: 1 },
+  pickerMain: { flex: 1, gap: 2 },
+  pickerList: { flexShrink: 1 },
   wrap: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  choice: { minHeight: 48, maxWidth: "100%", flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 13, paddingVertical: 8,
+    borderRadius: theme.radius.control, borderWidth: 1, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.white },
+  choiceSelected: { backgroundColor: theme.colors.selectedRow, borderColor: theme.colors.forest },
+  choiceDim: { opacity: 0.45 },
+  choiceHidden: { opacity: 0 },
+  choiceText: { fontSize: 14, fontWeight: "500", color: theme.colors.ink, flexShrink: 1 },
+  choiceTextSelected: { color: theme.colors.forest },
   steer: { flexDirection: "row", alignItems: "flex-end", gap: 8, padding: 5, paddingLeft: 6, borderRadius: 26,
     backgroundColor: theme.colors.glass, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.glassRim, ...theme.lift },
   steerInput: { flex: 1, paddingHorizontal: 12, paddingTop: 10, paddingBottom: 10, minHeight: 40, maxHeight: 130, color: theme.colors.ink, fontSize: 15 },

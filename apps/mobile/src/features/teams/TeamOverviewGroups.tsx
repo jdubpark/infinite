@@ -41,6 +41,8 @@ export function TeamOverviewGroups({
   const waitReasons = orderMobileWaitReasons(team.waitReasons);
   const groups = deriveMobileOutcomeGroups(team);
   const reviewerClaims = deriveReviewerAcceptanceClaims(team);
+  const pendingAssessments = groups.filter(group => group.provisionalAssessment?.state === "pending-owner").length;
+  const negativeClaims = reviewerClaims.filter(claim => claim.verdict === "not-verified").length;
   const { active, finished } = partitionMobileRoster(team.members, team.revision);
   const memberById = new Map(team.members.map(member => [member.memberId, member]));
   const taskById = new Map(team.tasks.map(task => [task.id, task]));
@@ -84,7 +86,7 @@ export function TeamOverviewGroups({
       </Card>
     </Section> : null}
 
-    <Section title="Outcome groups" count={groups.length || undefined}>
+    <Disclosure title={`Outcome groups (${groups.length})${pendingAssessments ? ` · ${pendingAssessments} waiting for you` : ""}`}>
       {groups.length ? <Card style={s.card}>
         {groups.map((group, index) => <View key={group.id} style={[s.groupRow, index > 0 && s.rowRule]}>
           <View style={s.rowHead}>
@@ -108,9 +110,9 @@ export function TeamOverviewGroups({
         </View>
         <Text style={t.note}>No pinned goal criteria for this run.</Text>
       </Card>}
-    </Section>
+    </Disclosure>
 
-    {reviewerClaims.length ? <Section title="Reviewer claims" count={reviewerClaims.length}>
+    {reviewerClaims.length ? <Disclosure title={`Reviewer claims (${reviewerClaims.length})${negativeClaims ? ` · ${negativeClaims} not verified` : ""}`}>
       <Card style={s.card}>
         <Text style={t.note}>Reviewer claim · rev {reviewerClaims[0]!.revision}</Text>
         {reviewerClaims.map((item, index) => <View key={item.criterion} style={[s.claimItem, index > 0 && s.rowRule]}>
@@ -125,7 +127,7 @@ export function TeamOverviewGroups({
           <Text style={t.note}>{item.evidence}</Text>
         </View>)}
       </Card>
-    </Section> : null}
+    </Disclosure> : null}
 
     <Section title="Compact roster" count={active.length}>
       {active.length ? <Card style={s.rosterCard}>
@@ -223,9 +225,9 @@ const s = StyleSheet.create({
   chips: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
   claimItem: { gap: 4, paddingTop: 8 },
   rosterCard: { padding: 0, gap: 0, overflow: "hidden" },
-  rosterRow: { flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 12, paddingVertical: 10 },
+  rosterRow: { flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 12, paddingVertical: 10, minHeight: 48 },
   pressed: { backgroundColor: theme.colors.secondarySurface },
-  memberTitle: { fontSize: 13, fontWeight: "600", color: theme.colors.ink },
+  memberTitle: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
   finishedRow: { gap: 6, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
   actions: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
 });

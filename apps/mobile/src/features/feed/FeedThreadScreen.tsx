@@ -11,6 +11,7 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { Glyph } from "../../components/Icon";
 import { useIsFocused, useRouter } from "expo-router";
 import {
   FEED_MAX_POST_LENGTH,
@@ -51,6 +52,7 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
   const thread = useFeedThread(connection, postId);
   const receipt = useReceiptNotice();
 
+  const [ancestorsExpanded, setAncestorsExpanded] = useState<boolean>();
   const [replyText, setReplyText] = useState("");
   const [sending, setSending] = useState(false);
   const [replyError, setReplyError] = useState("");
@@ -62,6 +64,8 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
 
   const canMutate = thread.role !== undefined && thread.role !== "viewer" && thread.online && !thread.stale;
   const { ancestors, focal, replies } = thread;
+  const openDecisionsCount = ancestors.filter(post => post.decision && !post.decision.resolved).length;
+  const showAncestors = ancestorsExpanded ?? openDecisionsCount > 0;
   const targetPost = useMemo(() => {
     const allPosts = [...ancestors, ...(focal ? [focal] : []), ...replies];
     if (!replyTargetId) return focal;
@@ -252,7 +256,6 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Back"
-          hitSlop={10}
           onPress={back}
           style={({ pressed }) => [s.backBtn, pressed && s.dim]}
         >
@@ -289,10 +292,10 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
         <>
           {thread.stale || !thread.online ? (
             <View style={s.banner}>
-              <Text style={s.offlineText}>Offline. Showing last loaded thread.</Text>
+              <Text style={s.offlineText}>Offline · last received thread</Text>
             </View>
           ) : thread.error ? (
-            <Pressable onPress={thread.clearError} style={s.banner}>
+            <Pressable accessibilityRole="button" accessibilityHint="Dismiss error" onPress={thread.clearError} style={s.banner}>
               <Text style={s.errorText}>{thread.error}</Text>
             </Pressable>
           ) : null}
@@ -312,33 +315,43 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
               />
             }
           >
-            {thread.ancestors.map((ancestor, idx) => (
-              <TweetCard
-                key={ancestor.id}
-                post={ancestor}
-                connectAbove={idx > 0}
-                connectBelow
-                nowMs={clock || undefined}
-                role={thread.role}
-                online={thread.online}
-                stale={thread.stale}
-                answering={answeringPostId === ancestor.id}
-                onPressPost={(selected) => openPost(selected.id)}
-                onPressQuote={openPost}
-                onPressProfile={openProfile}
-                onPressMention={openMention}
-                onPressTag={openTag}
-                onPressReply={(target) => selectReplyTarget(target.id)}
-                onPressRepost={(target) => setRepostSheetPost(target)}
-                onPressLike={(target) => void thread.engage(target.id, "like", !target.viewer.liked).catch(() => {})}
-                onPressBookmark={(target) => void thread.engage(target.id, "bookmark", !target.viewer.bookmarked).catch(() => {})}
-                onPressMore={(target) => setMoreSheetPost(target)}
-                onPressLinkedEntity={openEntity}
-                onAnswerDecision={handleAnswerDecision}
-                onOpenDecisions={openDecisions}
-                onOpenSession={openSession}
-              />
-            ))}
+            {ancestors.length ? (
+              <Pressable accessibilityRole="button" accessibilityState={{ expanded: showAncestors }}
+                onPress={() => setAncestorsExpanded(!showAncestors)}
+                style={({ pressed }) => [s.ancestorToggle, pressed && s.dim]}>
+                <Text style={s.ancestorLabel}>Earlier posts ({ancestors.length}){openDecisionsCount ? ` · ${openDecisionsCount} pending` : ""}</Text>
+                <Glyph name={showAncestors ? "up" : "down"} size={14} color={feedTheme.colors.secondary} />
+              </Pressable>
+            ) : null}
+            <View style={!showAncestors && s.collapsed}>
+              {ancestors.map((ancestor, idx) => (
+                <TweetCard
+                  key={ancestor.id}
+                  post={ancestor}
+                  connectAbove={idx > 0}
+                  connectBelow
+                  nowMs={clock || undefined}
+                  role={thread.role}
+                  online={thread.online}
+                  stale={thread.stale}
+                  answering={answeringPostId === ancestor.id}
+                  onPressPost={(selected) => openPost(selected.id)}
+                  onPressQuote={openPost}
+                  onPressProfile={openProfile}
+                  onPressMention={openMention}
+                  onPressTag={openTag}
+                  onPressReply={(target) => selectReplyTarget(target.id)}
+                  onPressRepost={(target) => setRepostSheetPost(target)}
+                  onPressLike={(target) => void thread.engage(target.id, "like", !target.viewer.liked).catch(() => {})}
+                  onPressBookmark={(target) => void thread.engage(target.id, "bookmark", !target.viewer.bookmarked).catch(() => {})}
+                  onPressMore={(target) => setMoreSheetPost(target)}
+                  onPressLinkedEntity={openEntity}
+                  onAnswerDecision={handleAnswerDecision}
+                  onOpenDecisions={openDecisions}
+                  onOpenSession={openSession}
+                />
+              ))}
+            </View>
 
             <TweetCard
               post={thread.focal}
@@ -406,20 +419,20 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
 
           {thread.role === "viewer" ? (
             <View style={s.readOnlyBar}>
-              <Text style={s.readOnlyText}>View-only access. Replies are disabled.</Text>
+              <Text style={s.readOnlyText}>View only · replies disabled</Text>
             </View>
           ) : (
             <View style={s.composerBar}>
               {targetMissing ? (
                 <View style={s.targetRow}>
-                  <Text style={s.errorText}>Selected reply target is no longer in this thread.</Text>
-                  <Pressable accessibilityRole="button" style={s.resetButton} onPress={() => selectReplyTarget(null)}>
-                    <Text style={s.resetTarget}>Reply to main post</Text>
+                  <Text style={s.errorText}>That post left the thread.</Text>
+                  <Pressable accessibilityRole="button" accessibilityLabel="Reply to main post" style={s.resetButton} onPress={() => selectReplyTarget(null)}>
+                    <Text style={s.resetTarget}>Main post</Text>
                   </Pressable>
                 </View>
               ) : targetPost ? (
                 <View style={s.targetRow}>
-                  <Text style={s.targetLabel} numberOfLines={1}>
+                  <Text style={s.targetLabel}>
                     Replying to <Text style={s.blueText}>{profileTag(targetPost.author)}</Text>
                   </Text>
                   <View style={s.targetControls}>
@@ -430,16 +443,17 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
                         accessibilityLabel={`Steer ${steerTarget.kind}`}
                         disabled={sending}
                         onPress={steering.toggle}
-                        style={[s.steerChip, effectiveSteer && s.steerChipActive]}
+                        style={({ pressed }) => [s.steerChip, effectiveSteer && s.steerChipActive, pressed && s.dim]}
                       >
+                        {effectiveSteer ? <Glyph name="check" size={15} color={feedTheme.colors.blue} /> : null}
                         <Text style={[s.steerChipText, effectiveSteer && s.steerChipTextActive]}>
-                          {effectiveSteer ? "✓ " : ""}Steer {steerTarget.kind}
+                          Steer {steerTarget.kind}
                         </Text>
                       </Pressable>
                     ) : null}
                     {replyTargetId && replyTargetId !== thread.focal.id ? (
-                      <Pressable accessibilityRole="button" style={s.resetButton} onPress={() => selectReplyTarget(null)}>
-                        <Text style={s.resetTarget}>Reset</Text>
+                      <Pressable accessibilityRole="button" accessibilityLabel="Reply to main post" style={s.resetButton} onPress={() => selectReplyTarget(null)}>
+                        <Text style={s.resetTarget}>Main post</Text>
                       </Pressable>
                     ) : null}
                   </View>
@@ -459,7 +473,7 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
                   style={s.input}
                   value={replyText}
                   onChangeText={setReplyText}
-                  placeholder={effectiveSteer && steerTarget ? `Steer ${steerTarget.kind}` : "Post your reply"}
+                  placeholder={effectiveSteer && steerTarget ? `Steer ${steerTarget.kind}` : "Write a reply"}
                   placeholderTextColor={feedTheme.colors.secondary}
                   selectionColor={feedTheme.colors.blue}
                   keyboardAppearance={feedTheme.scheme}
@@ -544,7 +558,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.canvas,
   },
   header: {
-    height: 48,
+    minHeight: 48,
     paddingHorizontal: 12,
     flexDirection: "row",
     alignItems: "center",
@@ -553,8 +567,8 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     borderBottomColor: feedTheme.colors.hairline,
   },
   backBtn: {
-    width: 36,
-    height: 36,
+    width: 48,
+    height: 48,
     alignItems: "center",
     justifyContent: "center",
   },
@@ -605,6 +619,8 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   retryBtn: {
     marginTop: 8,
+    minHeight: 48,
+    justifyContent: "center",
     paddingHorizontal: 20,
     paddingVertical: 9,
     borderRadius: feedTheme.radius.pill,
@@ -615,6 +631,25 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     fontSize: 14,
     fontWeight: "700",
     color: feedTheme.colors.ink,
+  },
+  ancestorToggle: {
+    minHeight: 48,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 16,
+    borderBottomWidth: feedTheme.hairline,
+    borderBottomColor: feedTheme.colors.hairline,
+  },
+  ancestorLabel: {
+    color: feedTheme.colors.secondary,
+    fontSize: 14,
+    fontWeight: "600",
+    flexShrink: 1,
+  },
+  collapsed: {
+    display: "none",
   },
   noReplies: {
     paddingVertical: 32,
@@ -644,6 +679,9 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     gap: 8,
   },
   steerChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
     minHeight: 48,
     maxWidth: "100%",
     justifyContent: "center",
@@ -659,7 +697,8 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.blueTint,
   },
   steerChipText: {
-    fontSize: 12,
+    flexShrink: 1,
+    fontSize: 13,
     fontWeight: "600",
     color: feedTheme.colors.secondary,
   },
@@ -694,10 +733,10 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   input: {
     flex: 1,
-    minHeight: 38,
+    minHeight: 48,
     maxHeight: 110,
-    fontSize: 15,
-    lineHeight: 20,
+    fontSize: 16,
+    lineHeight: 22,
     color: feedTheme.colors.ink,
     backgroundColor: feedTheme.colors.input,
     borderRadius: 18,

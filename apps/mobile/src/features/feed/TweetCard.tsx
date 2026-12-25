@@ -24,7 +24,6 @@ import {
   ReplyIcon,
   RepostIcon,
   ShareLinkIcon,
-  ViewsIcon,
 } from "./icons";
 import {
   FeedAvatar,
@@ -151,8 +150,6 @@ export const TweetCard = memo(function TweetCard({
   stale = false,
   answering = false,
   showDiscovery = false,
-  followingBusy = false,
-  onFollow,
   onPressPost,
   onPressQuote,
   onPressProfile,
@@ -178,8 +175,6 @@ export const TweetCard = memo(function TweetCard({
   stale?: boolean;
   answering?: boolean;
   showDiscovery?: boolean;
-  followingBusy?: boolean;
-  onFollow?: (profile: FeedProfile) => void;
   onPressPost?: (post: FeedPostView) => void;
   onPressQuote?: (postId: string) => void;
   onPressProfile?: (profile: FeedProfile) => void;
@@ -198,7 +193,6 @@ export const TweetCard = memo(function TweetCard({
   const feedTheme = useFeedTheme();
   const s = styles(feedTheme);
   const handles = useFeedHandles();
-  const hostAuthor = post.author.origin === "host-entity";
   const replyTo = post.replyToHandle ? mentionLabel(handles, post.replyToHandle) : undefined;
   const [busyLike, setBusyLike] = useState(false);
   const focal = variant === "focal";
@@ -211,8 +205,6 @@ export const TweetCard = memo(function TweetCard({
   const discoveryContext = showDiscovery
     ? discoveryLabels[post.discoveryReason ?? "discovery"]
     : undefined;
-  const showFollow = showDiscovery && Boolean(post.discoveryReason) && post.discoveryReason !== "following" && Boolean(onFollow)
-    && role !== undefined && role !== "viewer" && post.author.tier !== "owner" && !post.author.followedByOwner && !post.author.mutedByOwner;
   const hasContext = !focal && (Boolean(contextRepost) || contextFight || Boolean(discoveryContext));
 
   const handleLike = () => {
@@ -226,7 +218,6 @@ export const TweetCard = memo(function TweetCard({
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`Reply, ${post.metrics.replies}`}
-        hitSlop={{ top: 12, bottom: 12, left: 10, right: 12 }}
         disabled={!canMutate || !onPressReply}
         onPress={onPressReply ? () => onPressReply(post) : undefined}
         style={({ pressed }) => [s.actionButton, pressed && canMutate && s.actionPressed, !canMutate && s.actionDim]}
@@ -240,7 +231,6 @@ export const TweetCard = memo(function TweetCard({
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={post.viewer.reposted ? `Reposted, ${post.metrics.reposts}` : `Repost, ${post.metrics.reposts}`}
-        hitSlop={{ top: 12, bottom: 12, left: 10, right: 12 }}
         disabled={!canMutate || !onPressRepost}
         onPress={onPressRepost ? () => onPressRepost(post) : undefined}
         style={({ pressed }) => [s.actionButton, pressed && canMutate && s.actionPressed, !canMutate && s.actionDim]}
@@ -259,7 +249,6 @@ export const TweetCard = memo(function TweetCard({
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={post.viewer.liked ? `Unlike, ${post.metrics.likes}` : `Like, ${post.metrics.likes}`}
-        hitSlop={{ top: 12, bottom: 12, left: 10, right: 12 }}
         disabled={!canMutate || !onPressLike}
         onPress={handleLike}
         style={({ pressed }) => [s.actionButton, pressed && canMutate && s.actionPressed, !canMutate && s.actionDim]}
@@ -276,55 +265,43 @@ export const TweetCard = memo(function TweetCard({
         ) : null}
       </Pressable>
 
-      <View style={s.actionButton} accessible accessibilityLabel={`${post.metrics.views} views`}>
-        <ViewsIcon size={focal ? 19 : 17} color={feedTheme.colors.secondary} />
-        {!focal && post.metrics.views > 0 ? (
-          <Text style={s.actionCount}>{formatCompactCount(post.metrics.views)}</Text>
-        ) : null}
-      </View>
-
-      <View style={s.actionEnd}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={post.viewer.bookmarked ? "Remove bookmark" : "Bookmark"}
-          hitSlop={{ top: 12, bottom: 12, left: 10, right: 8 }}
-          disabled={!canMutate || !onPressBookmark}
-          onPress={onPressBookmark ? () => onPressBookmark(post) : undefined}
-          style={({ pressed }) => [s.iconOnlyAction, pressed && canMutate && s.actionPressed, !canMutate && s.actionDim]}
-        >
-          <BookmarkIcon
-            size={focal ? 20 : 17}
-            filled={post.viewer.bookmarked}
-            color={post.viewer.bookmarked ? feedTheme.colors.blue : feedTheme.colors.secondary}
-          />
-        </Pressable>
-        {post.linkedEntity && onPressLinkedEntity ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={linkedEntityLabel(post.linkedEntity)}
-            hitSlop={{ top: 12, bottom: 12, left: 6, right: 10 }}
-            onPress={() => onPressLinkedEntity(post.linkedEntity!)}
-            style={({ pressed }) => [s.iconOnlyAction, pressed && s.actionPressed]}
-          >
-            <ShareLinkIcon size={focal ? 19 : 16} color={feedTheme.colors.secondary} />
-          </Pressable>
-        ) : null}
-      </View>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={post.viewer.bookmarked ? "Remove bookmark" : "Bookmark"}
+        disabled={!canMutate || !onPressBookmark}
+        onPress={onPressBookmark ? () => onPressBookmark(post) : undefined}
+        style={({ pressed }) => [s.actionButton, pressed && canMutate && s.actionPressed, !canMutate && s.actionDim]}
+      >
+        <BookmarkIcon
+          size={focal ? 20 : 18}
+          filled={post.viewer.bookmarked}
+          color={post.viewer.bookmarked ? feedTheme.colors.blue : feedTheme.colors.secondary}
+        />
+      </Pressable>
     </View>
   );
 
-  const chips = (
-    <View style={s.chipRow}>
-      <View style={s.chip}>
-        <Text style={[s.chipText, { color: authorityTone(post.authority, feedTheme.colors) }]}>{authority}</Text>
-      </View>
-      {post.author.paused ? (
-        <View style={s.chip}>
-          <Text style={s.chipText}>Paused</Text>
-        </View>
+  const metadata = (
+    <View style={s.metadataRow}>
+      <Text style={[s.metadataText, { color: authorityTone(post.authority, feedTheme.colors) }]}>{authority}</Text>
+      {post.author.paused ? <Text style={s.metadataText}>Paused</Text> : null}
+      {!focal && post.metrics.views > 0 ? (
+        <Text style={s.metadataText}>{formatCompactCount(post.metrics.views)} {post.metrics.views === 1 ? "view" : "views"}</Text>
       ) : null}
     </View>
   );
+
+  const linkedEntity = post.linkedEntity;
+  const entityLink = linkedEntity && onPressLinkedEntity ? (
+    <Pressable
+      accessibilityRole="button"
+      onPress={() => onPressLinkedEntity(linkedEntity)}
+      style={({ pressed }) => [s.entityLink, pressed && s.actionPressed]}
+    >
+      <ShareLinkIcon size={16} color={feedTheme.colors.blue} />
+      <Text style={s.entityLabel}>{linkedEntityLabel(linkedEntity)}</Text>
+    </Pressable>
+  ) : null;
 
   if (focal) {
     return (
@@ -339,7 +316,7 @@ export const TweetCard = memo(function TweetCard({
             <FeedAvatar profile={post.author} size={42} showStatus />
             <View style={s.focalNames}>
               <View style={s.nameRow}>
-                <Text style={s.name} numberOfLines={1}>
+                <Text style={s.name} numberOfLines={2}>
                   {post.author.displayName}
                 </Text>
                 <BadgeIcon badge={post.author.badge} size={15} />
@@ -353,7 +330,6 @@ export const TweetCard = memo(function TweetCard({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`More options for ${post.author.handle}`}
-              hitSlop={12}
               onPress={() => onPressMore(post)}
               style={s.moreButton}
             >
@@ -375,7 +351,8 @@ export const TweetCard = memo(function TweetCard({
         ) : null}
 
         <BodyText body={post.body} focal onPressMention={onPressMention} onPressTag={onPressTag} />
-        {chips}
+        {metadata}
+        {entityLink}
         {post.quotedPost ? (
           <QuotedTweet quote={post.quotedPost} nowMs={nowMs} onPress={onPressQuote} />
         ) : null}
@@ -394,12 +371,10 @@ export const TweetCard = memo(function TweetCard({
 
         <View style={s.focalMetaRow}>
           <Text style={s.focalTimestamp}>{formatDetailedTimestamp(post.createdAt)}</Text>
-          {post.metrics.views > 0 ? (
-            <Text style={s.focalTimestamp}>
-              {" · "}
-              <Text style={s.statStrong}>{formatCompactCount(post.metrics.views)}</Text> Views
-            </Text>
-          ) : null}
+          <Text style={s.focalTimestamp}>
+            {" · "}
+            <Text style={s.statStrong}>{formatCompactCount(post.metrics.views) || "0"}</Text> Views
+          </Text>
         </View>
 
         <View style={s.statsBar}>
@@ -449,7 +424,7 @@ export const TweetCard = memo(function TweetCard({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={`Open profile ${post.author.displayName}`}
-            hitSlop={4}
+            style={s.avatarButton}
             onPress={onPressProfile ? () => onPressProfile(post.author) : undefined}
           >
             <FeedAvatar profile={post.author} size={40} showStatus />
@@ -465,34 +440,21 @@ export const TweetCard = memo(function TweetCard({
               onPress={onPressProfile ? () => onPressProfile(post.author) : undefined}
               style={s.identityRow}
             >
-              <Text style={s.name} numberOfLines={1}>
-                {post.author.displayName}
-              </Text>
-              <BadgeIcon badge={post.author.badge} size={14} />
-              {hostAuthor ? null : (
-                <Text style={s.handle} numberOfLines={1}>
-                  {profileByline(post.author)}
+              <View style={s.nameRow}>
+                <Text style={s.name} numberOfLines={2}>
+                  {post.author.displayName}
                 </Text>
-              )}
-              {stamp ? <Text style={s.stamp}>· {stamp}</Text> : null}
+                <BadgeIcon badge={post.author.badge} size={14} />
+              </View>
+              <View style={s.bylineRow}>
+                <Text style={s.handle} numberOfLines={1}>{profileByline(post.author)}</Text>
+                {stamp ? <Text style={s.stamp}>· {stamp}</Text> : null}
+              </View>
             </Pressable>
-            {showFollow ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`Follow ${profileTag(post.author)}`}
-                accessibilityState={{ disabled: !canMutate || followingBusy, busy: followingBusy }}
-                disabled={!canMutate || followingBusy}
-                onPress={() => onFollow?.(post.author)}
-                style={({ pressed }) => [s.followButton, (pressed || !canMutate || followingBusy) && s.actionDim]}
-              >
-                <Text style={s.followLabel}>{followingBusy ? "Following…" : "Follow"}</Text>
-              </Pressable>
-            ) : null}
             {onPressMore ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`More options for ${post.author.handle}`}
-                hitSlop={{ top: 14, bottom: 14, left: 4, right: 14 }}
                 onPress={() => onPressMore(post)}
                 style={s.moreButton}
               >
@@ -500,12 +462,6 @@ export const TweetCard = memo(function TweetCard({
               </Pressable>
             ) : null}
           </View>
-
-          {hostAuthor ? (
-            <Text style={s.byline} numberOfLines={1}>
-              {profileByline(post.author)}
-            </Text>
-          ) : null}
 
           {post.replyToHandle ? (
             <Pressable
@@ -520,7 +476,8 @@ export const TweetCard = memo(function TweetCard({
           ) : null}
 
           <BodyText body={post.body} focal={false} onPressMention={onPressMention} onPressTag={onPressTag} />
-          {chips}
+          {metadata}
+          {entityLink}
           {post.quotedPost ? (
             <QuotedTweet
               quote={post.quotedPost}
@@ -578,13 +535,13 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     gap: 8,
   },
   contextGutter: {
-    width: 44,
+    width: 48,
     alignItems: "flex-end",
     paddingRight: 4,
   },
   contextConnector: {
     position: "absolute",
-    left: 21,
+    left: 23,
     top: -10,
     bottom: -4,
     width: 2,
@@ -605,8 +562,14 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     gap: 8,
   },
   gutter: {
-    width: 44,
+    width: 48,
     alignItems: "center",
+  },
+  avatarButton: {
+    width: 48,
+    height: 48,
+    alignItems: "center",
+    justifyContent: "center",
   },
   connectorTop: {
     position: "absolute",
@@ -637,16 +600,15 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   headerRow: {
     flexDirection: "row",
-    alignItems: "center",
+    alignItems: "flex-start",
     justifyContent: "space-between",
     gap: 6,
   },
   identityRow: {
     flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
     minWidth: 0,
+    minHeight: 48,
+    justifyContent: "center",
   },
   nameRow: {
     flexDirection: "row",
@@ -662,35 +624,26 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   handle: {
     flexShrink: 2,
-    fontSize: 14,
-    lineHeight: 19,
+    fontSize: 13,
+    lineHeight: 18,
     color: feedTheme.colors.secondary,
   },
   stamp: {
     flexShrink: 0,
-    fontSize: 14,
+    fontSize: 13,
     lineHeight: 19,
     color: feedTheme.colors.secondary,
   },
-  byline: {
-    fontSize: 13,
-    lineHeight: 17,
-    color: feedTheme.colors.secondary,
-  },
-  followButton: {
-    minHeight: 36,
-    justifyContent: "center",
-    paddingHorizontal: 6,
-  },
-  followLabel: {
-    color: feedTheme.colors.blue,
-    fontSize: 13,
-    fontWeight: "700",
+  bylineRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    columnGap: 4,
   },
   moreButton: {
-    width: 28,
-    height: 24,
-    alignItems: "flex-end",
+    width: 48,
+    height: 48,
+    alignItems: "center",
     justifyContent: "center",
   },
   replyingTo: {
@@ -700,35 +653,44 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   body: {
     ...feedTheme.type.body,
+    fontSize: 16,
+    lineHeight: 23,
     color: feedTheme.colors.ink,
   },
   focalBody: {
     ...feedTheme.type.focalBody,
+    fontSize: 16,
     color: feedTheme.colors.ink,
     marginTop: 4,
   },
   tokenLink: {
     color: feedTheme.colors.blue,
   },
-  chipRow: {
+  metadataRow: {
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: 6,
-    marginTop: 2,
+    columnGap: 12,
+    rowGap: 2,
+    marginTop: 3,
   },
-  chip: {
-    borderRadius: feedTheme.radius.pill,
-    borderWidth: feedTheme.hairline,
-    borderColor: feedTheme.colors.hairline,
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    backgroundColor: feedTheme.colors.surface,
-  },
-  chipText: {
-    fontSize: 11,
-    lineHeight: 15,
+  metadataText: {
+    fontSize: 13,
+    lineHeight: 18,
     fontWeight: "600",
     color: feedTheme.colors.secondary,
+    flexShrink: 1,
+  },
+  entityLink: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    minHeight: 48,
+  },
+  entityLabel: {
+    flexShrink: 1,
+    fontSize: 14,
+    fontWeight: "600",
+    color: feedTheme.colors.blue,
   },
   quoteBox: {
     marginTop: 6,
@@ -763,41 +725,29 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     color: feedTheme.colors.secondary,
   },
   quoteBody: {
-    fontSize: 14,
-    lineHeight: 20,
+    fontSize: 15,
+    lineHeight: 21,
     color: feedTheme.colors.ink,
   },
   actionBar: {
     flexDirection: "row",
+    flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
-    marginTop: 4,
-    minHeight: 34,
+    minHeight: 48,
   },
   focalActionBar: {
     borderTopWidth: feedTheme.hairline,
     borderTopColor: feedTheme.colors.hairline,
-    paddingTop: 8,
-    minHeight: 44,
     justifyContent: "space-around",
   },
   actionButton: {
-    minHeight: 32,
-    minWidth: 36,
+    minHeight: 48,
+    minWidth: 48,
     flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-  },
-  actionEnd: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-  },
-  iconOnlyAction: {
-    minHeight: 32,
-    minWidth: 28,
     alignItems: "center",
     justifyContent: "center",
+    gap: 4,
   },
   actionPressed: {
     opacity: 0.65,
@@ -806,8 +756,8 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     opacity: 0.55,
   },
   actionCount: {
-    fontSize: 12,
-    lineHeight: 16,
+    fontSize: 13,
+    lineHeight: 18,
     color: feedTheme.colors.secondary,
     fontVariant: ["tabular-nums"],
   },
@@ -834,6 +784,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   focalIdentity: {
     flex: 1,
+    minHeight: 48,
     flexDirection: "row",
     alignItems: "center",
     gap: 10,

@@ -4,18 +4,13 @@ import { Sheet, SheetRow } from "../../components/Glass";
 import { ALERT, mix } from "./look";
 import { areaFocus, areaStatus, MAP_NOTE, rowDetail, touchWords, type AreaFocus, type AreaRow, type CodeAreas, type CodeMap } from "./areas";
 import { FeedNote } from "./FeedStatus";
-import { MonkeySprite } from "./Monkey";
-import type { Monkey } from "./model";
+import { AgentIcon } from "./Monkey";
 import { sheetStyles, useSwarmTheme } from "./styles";
 
 const FACES = 3;
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
 
 export type GraphState = { available: boolean; unshared: boolean; failing: boolean; reading: boolean };
-
-function Face({ monkey }: { monkey: Monkey }) {
-  return <MonkeySprite kind={monkey.kind} fur={monkey.fur} state={monkey.agent.state} pixel={3} size="mini" />;
-}
 
 function Heat({ row }: { row: AreaRow }) {
   const { palette, s } = useSwarmTheme();
@@ -37,7 +32,7 @@ function AreaLine({ row, onPress }: { row: AreaRow; onPress: () => void }) {
       <Text style={[s.rowDetail, row.hot && s.hotText]} numberOfLines={1}>{detail}</Text>
     </View>
     <View style={s.faces} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-      {row.agents.slice(0, FACES).map(agent => <Face key={agent.monkey.key} monkey={agent.monkey} />)}
+      {row.agents.slice(0, FACES).map(agent => <AgentIcon key={agent.monkey.key} state={agent.monkey.agent.state} />)}
       {row.agents.length > FACES ? <Text style={s.more}>+{row.agents.length - FACES}</Text> : null}
     </View>
   </Pressable>;
@@ -58,7 +53,7 @@ function FocusSheet({ focus, emptyFocus, onClose, onFocus, onOpenSession }: { fo
       <Text style={sheetStyles.section} accessibilityRole="header">{focus.agents.length ? `Agents here · ${focus.agents.length}` : emptyFocus}</Text>
       {focus.agents.map(agent => {
         const sessionId = agent.monkey.agent.sessionId;
-        return <SheetRow key={agent.monkey.key} icon={<Face monkey={agent.monkey} />} label={agent.monkey.name}
+        return <SheetRow key={agent.monkey.key} icon={<AgentIcon state={agent.monkey.agent.state} />} label={agent.monkey.name}
           detail={`${agent.monkey.status} · ${touchWords(agent.touches)}`} disabled={!sessionId} onPress={() => { if (sessionId) onOpenSession(sessionId); }} />;
       })}
       <Text style={sheetStyles.section} accessibilityRole="header">{focus.links.length ? "Linked areas" : "No linked areas in the code map"}</Text>
@@ -82,9 +77,9 @@ export function GraphView({ areas, maps, state, onOpenSession }: {
       <Text style={s.headingTitle}>Code areas</Text>
       <Text style={s.headingCount} numberOfLines={1}>{status.heading}</Text>
     </View>
-    <Text style={s.rowDetail}>Planned paths come from team tasks. Reads and edits come from observed tool inputs.</Text>
-    {!state.available ? <Text style={s.aside}>This host does not share code context with the phone yet. Showing planned and integrated paths only.</Text> : null}
-    {state.available && state.unshared ? <Text style={s.aside}>This host does not share its code map with the phone yet.</Text> : null}
+    <Text style={s.rowDetail}>Tasks show plans. Tool inputs show reads and edits.</Text>
+    {!state.available ? <Text style={s.aside}>Code context unavailable. Only planned and integrated paths are shown.</Text> : null}
+    {state.available && state.unshared ? <Text style={s.aside}>Code map unavailable.</Text> : null}
     {state.failing ? <FeedNote text="Some code context could not be refreshed. Showing the last received context." /> : null}
     {!state.reading && areas.unobserved ? <Text style={s.aside}>{`${plural(areas.unobserved, "agent")} without an observed file signal.`}</Text> : null}
     {areas.projects.map(project => <View key={project.id}>

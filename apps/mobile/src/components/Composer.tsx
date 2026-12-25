@@ -17,7 +17,7 @@ function TakeStrip({ access }: { access: Extract<ComposerAccess, { kind: "take" 
   return (
     <View style={s.strip}>
       <View style={s.dot} />
-      <Text style={s.stripText} numberOfLines={1}>{access.holder ? `${access.holder} has control` : "Monitoring"}</Text>
+      <Text style={s.stripText} numberOfLines={2}>{access.holder ? `${access.holder} has control` : "Monitoring"}</Text>
       <Button compact busy={access.busy} title={access.holder ? "Take over" : "Take control"} onPress={access.onTake} disabled={access.disabled || access.busy} />
     </View>
   );
@@ -107,7 +107,7 @@ export function Composer({
             onChangeText={change}
             onContentSizeChange={(event) => { if (!tall && event.nativeEvent.contentSize.height > ONE_LINE) setWrapped(true); }}
             editable={editable}
-            placeholder={!canSteer ? "Reconnecting…" : blocked ? blockedPlaceholder : "Give this session a direction…"}
+            placeholder={!canSteer ? "Reconnecting…" : blocked ? blockedPlaceholder : "Message agent"}
             placeholderTextColor={theme.colors.placeholder}
             style={[s.message, tall && s.messageTall]}
             textAlignVertical="top"
@@ -143,12 +143,12 @@ const s = StyleSheet.create({
     ...theme.lift,
   },
   strip: { flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 9, minHeight: 36 },
-  stripText: { flex: 1, fontSize: 13, fontWeight: "600", color: theme.colors.ink },
+  stripText: { flex: 1, minWidth: 0, fontSize: 13, fontWeight: "600", color: theme.colors.ink },
   dot: { width: 7, height: 7, borderRadius: 4, backgroundColor: theme.colors.placeholder },
   dotOn: { backgroundColor: theme.colors.running },
   held: { flexDirection: "row", alignItems: "center", gap: 7, paddingLeft: 9, paddingRight: 8, paddingTop: 4, paddingBottom: 2 },
   heldText: { flex: 1, fontSize: 12, fontWeight: "600", color: theme.colors.secondaryInk },
-  release: { fontSize: 12, fontWeight: "600", color: theme.colors.forest, paddingVertical: 4 },
+  release: { fontSize: 12, fontWeight: "600", color: theme.colors.forest, paddingVertical: 8 },
   hint: {
     fontSize: 12,
     lineHeight: 17,

@@ -56,7 +56,7 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
   });
   function back() {
     if (router.canGoBack()) router.back();
-    else router.replace({ pathname: "/", params: { machine, view: "goals" } });
+    else router.replace({ pathname: "/(tabs)/sessions", params: { machine, view: "goals" } });
   }
   const openTeam = (teamId: string) => router.push({ pathname: "/team/[id]", params: { id: teamId, machine } });
   const owns = me?.role === "owner" && goal && !["cancelled", "achieved"].includes(goal.status);
@@ -81,34 +81,23 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
     <ScrollView style={s.fill} contentContainerStyle={s.body} keyboardShouldPersistTaps="handled"
       refreshControl={<RefreshControl refreshing={poll.refreshing} onRefresh={() => { poll.refresh(); curve.refresh(); }} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       <View style={s.titleBlock}>
-        <Text style={t.note}>{project} · Product goal</Text>
-        <Text style={t.title} numberOfLines={3}>{goal.title}</Text>
+        <Text style={t.title} accessibilityRole="header">{goal.title}</Text>
+        <Text style={t.note}>{project}</Text>
         <View style={s.metaRow}>
           <Chip kind={goalKind(goal).kind} fraction={goalKind(goal).fraction} label={GOAL_LABELS[goal.status]} accessibilityLabel={`State: ${GOAL_LABELS[goal.status]}`}
             tone={goalKind(goal).kind === "attention" || goalKind(goal).kind === "paused" ? "attention" : goalKind(goal).kind === "blocked" ? "error" : undefined} />
-          <Chip {...(goal.maxRuns !== undefined ? { icon: <ProgressBar done={goal.cycles.length} total={goal.maxRuns} width={30} /> } : {})} label={goal.maxRuns !== undefined ? `${goal.cycles.length}/${goal.maxRuns} cycles` : `${goal.cycles.length} cycles · standing`} />
-          <Chip label={`${goal.memberCount}/${goal.maxMembers} agents`} />
-          <Chip label={goal.standing ? `Every ${goal.standing.cadenceMinutes}m` : `Due ${shortDate(goal.deadlineAt)}`} />
           <LinearChip tracking={goal.linear} fresh={fresh} />
-          <Chip label={`Rev ${goal.revision}`} accessibilityLabel={`Revision ${goal.revision}`} />
+          <Text style={t.note}>Revision {goal.revision}</Text>
         </View>
+        <View style={s.metaRow}>
+          {goal.maxRuns !== undefined ? <ProgressBar done={goal.cycles.length} total={goal.maxRuns} width={38} /> : null}
+          <Text style={t.note}>{goal.maxRuns !== undefined ? `${goal.cycles.length}/${goal.maxRuns} cycles` : `${goal.cycles.length} cycles · standing`} · {goal.memberCount}/{goal.maxMembers} agents</Text>
+        </View>
+        <Text style={t.note}>{goal.standing ? `Every ${goal.standing.cadenceMinutes}m` : `Due ${shortDate(goal.deadlineAt)}`}</Text>
         {goal.linear?.reason ? <Text style={t.warning}>{goal.linear.reason}</Text> : null}
         <HaltBanner connection={connection} place={{ projectIds: [goal.projectId] }} role={me?.role} online={fresh} names={projectId => me?.projects?.find(value => value.id === projectId)?.name} />
         <FuseBanner connection={connection} projectId={goal.projectId} role={me?.role} online={fresh} names={projectId => me?.projects?.find(value => value.id === projectId)?.name} />
-        {owns ? <View style={s.metaRow}>
-          {goal.status === "paused" && !expired ? <Button compact busy={Boolean(request.pending?.label === "Resume" && request.busy)} glyph="play" title="Resume" disabled={!controls.resume || locked} onPress={() => send("resume", "Resume")} />
-            : ["running", "needs-input"].includes(goal.status) ? <Button compact busy={Boolean(request.pending?.label === "Pause" && request.busy)} secondary glyph="pause" title="Pause" disabled={!controls.pause || locked} onPress={() => send("pause", "Pause")} /> : null}
-          {goalExtendable(goal) ? <Button compact secondary glyph="plus" title="Extend time…" busy={Boolean(request.pending?.label === "Time extension" && request.busy)} disabled={!controls.extend || locked} onPress={() => setExtendOpen(open => !open)} /> : null}
-          <Button compact busy={Boolean(request.pending?.label === "Cancellation" && request.busy)} secondary glyph="close" title="Cancel…" disabled={!controls.cancel || locked} onPress={() => Alert.alert("Cancel this goal?", "Stops active work. Cycles stay.", [
-            { text: "Keep goal", style: "cancel" },
-            { text: "Cancel goal", style: "destructive", onPress: () => send("cancel", "Cancellation") },
-          ])} />
-        </View> : null}
-        {owns && extendOpen && controls.extend ? <View style={s.extend}>
-          <Text style={t.note}>Add to the time limit. The new deadline starts from the later of now or the current deadline, and the total ceiling rises to cover it.</Text>
-          <View style={s.metaRow}>{missionExtendChoices(goal.maxMinutes).map(choice => <Button key={choice.minutes} compact secondary title={choice.label} accessibilityLabel={choice.spoken} disabled={locked}
-            onPress={() => { setExtendOpen(false); send("extend", "Time extension", { minutes: choice.minutes }); }} />)}</View>
-        </View> : null}
+        {owns && goal.status === "paused" && !expired ? <Button compact busy={Boolean(request.pending?.label === "Resume" && request.busy)} glyph="play" title="Resume" disabled={!controls.resume || locked} onPress={() => send("resume", "Resume")} /> : null}
       </View>
       {goal.reason && !provisional ? <Card attention><Text style={t.warning}>{goal.reason}</Text></Card> : null}
 
@@ -127,61 +116,21 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
         </Card>
       </Section> : null}
 
-      <Section title="Desired outcome">
-        <Clamp text={goal.objective} />
-        <Text style={t.label}>Success criteria</Text>
-        <Clamp text={goal.successCriteria} lines={4} />
-        <Text style={t.note}>Only your assessment sets the outcome.</Text>
-      </Section>
-
-      <GoalCriteriaPanel connection={connection} goalId={id} stamp={goal.updatedAt} checks={me?.projects?.find(value => value.id === goal.projectId)?.team?.checks ?? []} canEdit={fresh && me?.role === "owner"} />
-
-      <Section title="Work limits">
-        <Text style={t.body}>{goal.maxRuns !== undefined ? `${goal.cycles.length}/${goal.maxRuns} cycles` : `${goal.cycles.length} cycles (standing)`} · {goal.memberCount}/{goal.maxMembers} agents · Workers {goal.activeTeamId ? workerStatus(activeTeam ?? { parallelism: goal.parallelism }) : "Agent-managed"}</Text>
-        <Text style={t.note}>The PM and coordinator adjust workers as work changes.</Text>
-        <Text style={t.note}>{goal.standing ? `Standing goal · repeats every ${goal.standing.cadenceMinutes} minutes.` : `Deadline ${shortDate(goal.deadlineAt)}: ${goal.maxMinutes} minutes from creation${goal.ceilingAt ? ` · ceiling ${shortDate(goal.ceilingAt)}` : ""}. Pausing does not extend it.`}</Text>
-      </Section>
-
-      <Section title="Reported numbers">
-        {curves.length ? curves.map(value => <CurveRow key={value.key} curve={value} />) : curve.data || curve.loading ? <Text style={t.note}>{curve.loading ? "Loading…" : NO_NUMBERS_NOTE}</Text> : null}
-        {curve.data ? omittedText(curve.data).map(line => <Text key={line} style={t.note}>{line}</Text>) : null}
-        {!curve.data && !curve.loading ? <Text style={t.warning}>The reported numbers could not be loaded.</Text> : null}
-        {curves.length ? <Text style={t.note}>Numbers reported by the goal’s checks, one point per cycle. A cycle with no point reported none.</Text> : null}
-      </Section>
-
-      <Section title="Previous cycles" count={previous.length}>
-        {previous.length ? previous.map(cycle => <View key={cycle.teamId} style={t.card}>
-          <Text style={t.strong}>Cycle {cycle.cycle}{cycle.brief ? ` · ${cycle.brief.title}` : ""}</Text>
-          <RunPill label={TEAM_LABELS[cycle.status as TeamStatus] ?? cycle.status} tone={cycle.status in TEAM_LABELS ? teamTone(cycle.status as TeamStatus) : "muted"} />
-          <Text style={t.note}>Goal revision {cycle.goalRevision} · {cycle.memberCount} members · {shortDate(cycle.startedAt)}</Text>
-          {cycle.reason ? <Clamp text={cycle.reason} lines={3} /> : null}
-          {cycle.assessment ? <CycleAssessment assessment={cycle.assessment} teamId={cycle.teamId} connection={connection} goalId={id} /> : null}
-          {cycle.branch ? <Text selectable style={t.mono}>{cycle.branch}</Text> : null}
-          <Button compact title="Review team" secondary onPress={() => openTeam(cycle.teamId)} />
-        </View>) : <Text style={t.note}>No earlier cycles recorded.</Text>}
-      </Section>
-
-      <TeamUsageCard usage={goal.usage} enabled={me?.usage?.enabled === true} title="Goal spend" />
-
-      {goal.tasks?.length ? <Section title="Tasks" count={goal.tasks.length}>
-        <Text style={t.strong}>Total <MoneyText value={goal.tasks.reduce((total, task) => ({
-          usd: total.usd + (task.usage?.usd ?? 0), unpriced: total.unpriced + (task.usage?.unpriced ?? 0), unmeasured: total.unmeasured + (task.usage ? 0 : 1),
-        }), { usd: 0, unpriced: 0, unmeasured: 0 })} />{goal.tasks.some(task => !task.usage) ? <Text style={t.note}>  {goal.tasks.filter(task => !task.usage).length} unmeasured</Text> : null}</Text>
-        {goal.tasks.map(task => <Pressable key={`${task.teamId}/${task.taskId}`} accessibilityRole="button" accessibilityLabel={`Open ${task.title}`} onPress={() => openTeam(task.teamId)} hitSlop={5}
-          style={({ pressed }) => [s.taskRow, pressed && s.taskPressed]}>
-          <View style={s.taskMain}><Text style={s.taskTitle} numberOfLines={2}>{task.title}</Text><CostLine usage={task.usage} /></View>
-          <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
-        </Pressable>)}
-      </Section> : null}
-
-      <Section title="Scope and evidence">
-        <Text style={t.label}>Allowed files and folders</Text>
-        {goal.allowedPaths.map(path => <Text key={path} style={t.mono}>{path === "." ? ". (entire project)" : path}</Text>)}
-        {goal.nonGoals.length ? <><Text style={t.label}>Non-goals</Text>{goal.nonGoals.map((value, index) => <Text key={index} style={t.body}>• {value}</Text>)}</> : null}
-        <Text style={t.label}>Provided evidence</Text>
-        {goal.evidence.length ? goal.evidence.map((value, index) => <Text key={index} selectable style={t.body}>• {value}</Text>) : <Text style={t.note}>No external evidence was supplied.</Text>}
-        <Disclosure title="Recorded agents and data use"><LineupView lineup={goal.lineup} /></Disclosure>
-      </Section>
+      {owns ? <Disclosure title={goalExtendable(goal) ? "Goal actions · Extend time" : "Goal actions"}>
+        <View style={s.metaRow}>
+          {["running", "needs-input"].includes(goal.status) ? <Button compact busy={Boolean(request.pending?.label === "Pause" && request.busy)} secondary glyph="pause" title="Pause" disabled={!controls.pause || locked} onPress={() => send("pause", "Pause")} /> : null}
+          {goalExtendable(goal) ? <Button compact secondary glyph="plus" title="Extend time…" busy={Boolean(request.pending?.label === "Time extension" && request.busy)} disabled={!controls.extend || locked} onPress={() => setExtendOpen(open => !open)} /> : null}
+          <Button compact busy={Boolean(request.pending?.label === "Cancellation" && request.busy)} secondary glyph="close" title="Cancel…" disabled={!controls.cancel || locked} onPress={() => Alert.alert("Cancel this goal?", "Stops active work. Cycles stay.", [
+            { text: "Keep goal", style: "cancel" },
+            { text: "Cancel goal", style: "destructive", onPress: () => send("cancel", "Cancellation") },
+          ])} />
+        </View>
+        {extendOpen && controls.extend ? <View style={s.extend}>
+          <Text style={t.note}>Add to the time limit. The new deadline starts from the later of now or the current deadline, and the total ceiling rises to cover it.</Text>
+          <View style={s.metaRow}>{missionExtendChoices(goal.maxMinutes).map(choice => <Button key={choice.minutes} compact secondary title={choice.label} accessibilityLabel={choice.spoken} disabled={locked}
+            onPress={() => { setExtendOpen(false); send("extend", "Time extension", { minutes: choice.minutes }); }} />)}</View>
+        </View> : null}
+      </Disclosure> : null}
 
       <Section title="Product outcome">
         {goal.outcomes.length ? goal.outcomes.map((outcome, index) => <View key={`${outcome.at}/${index}`} style={s.record}>
@@ -199,9 +148,64 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
           : <Text key={part} style={t.note}>Assess once the goal stops.</Text>)}
       </Section>
 
-      {goal.steering.length ? <Section title="Your directions">
+      <Disclosure title="Desired outcome and success criteria">
+        <Clamp text={goal.objective} />
+        <Text style={t.label}>Success criteria</Text>
+        <Clamp text={goal.successCriteria} lines={4} />
+        <Text style={t.note}>Only your assessment sets the outcome.</Text>
+      </Disclosure>
+
+      <GoalCriteriaPanel connection={connection} goalId={id} stamp={goal.updatedAt} checks={me?.projects?.find(value => value.id === goal.projectId)?.team?.checks ?? []} canEdit={fresh && me?.role === "owner"} />
+
+      <Disclosure title="Work limits">
+        <Text style={t.body}>{goal.maxRuns !== undefined ? `${goal.cycles.length}/${goal.maxRuns} cycles` : `${goal.cycles.length} cycles (standing)`} · {goal.memberCount}/{goal.maxMembers} agents · Workers {goal.activeTeamId ? workerStatus(activeTeam ?? { parallelism: goal.parallelism }) : "Agent-managed"}</Text>
+        <Text style={t.note}>{goal.standing ? `Standing goal · repeats every ${goal.standing.cadenceMinutes} minutes.` : `Deadline ${shortDate(goal.deadlineAt)}: ${goal.maxMinutes} minutes from creation${goal.ceilingAt ? ` · ceiling ${shortDate(goal.ceilingAt)}` : ""}. Pausing does not extend it.`}</Text>
+      </Disclosure>
+
+      <Disclosure title="Reported numbers">
+        {curves.length ? curves.map(value => <CurveRow key={value.key} curve={value} />) : curve.data || curve.loading ? <Text style={t.note}>{curve.loading ? "Loading…" : NO_NUMBERS_NOTE}</Text> : null}
+        {curve.data ? omittedText(curve.data).map(line => <Text key={line} style={t.note}>{line}</Text>) : null}
+        {!curve.data && !curve.loading ? <Text style={t.warning}>The reported numbers could not be loaded.</Text> : null}
+        {curves.length ? <Text style={t.note}>Numbers reported by the goal’s checks, one point per cycle. A cycle with no point reported none.</Text> : null}
+      </Disclosure>
+
+      <Disclosure title={`Previous cycles (${previous.length})`}>
+        {previous.length ? previous.map(cycle => <View key={cycle.teamId} style={s.record}>
+          <Text style={t.strong}>Cycle {cycle.cycle}{cycle.brief ? ` · ${cycle.brief.title}` : ""}</Text>
+          <RunPill label={TEAM_LABELS[cycle.status as TeamStatus] ?? cycle.status} tone={cycle.status in TEAM_LABELS ? teamTone(cycle.status as TeamStatus) : "muted"} />
+          <Text style={t.note}>Goal revision {cycle.goalRevision} · {cycle.memberCount} members · {shortDate(cycle.startedAt)}</Text>
+          {cycle.reason ? <Clamp text={cycle.reason} lines={3} /> : null}
+          {cycle.assessment ? <CycleAssessment assessment={cycle.assessment} teamId={cycle.teamId} connection={connection} goalId={id} /> : null}
+          {cycle.branch ? <Text selectable style={t.mono}>{cycle.branch}</Text> : null}
+          <Button compact title="Review team" secondary onPress={() => openTeam(cycle.teamId)} />
+        </View>) : <Text style={t.note}>No earlier cycles recorded.</Text>}
+      </Disclosure>
+
+      <TeamUsageCard usage={goal.usage} enabled={me?.usage?.enabled === true} title="Goal spend" />
+
+      {goal.tasks?.length ? <Disclosure title={`Tasks (${goal.tasks.length})`}>
+        <Text style={t.strong}>Total <MoneyText value={goal.tasks.reduce((total, task) => ({
+          usd: total.usd + (task.usage?.usd ?? 0), unpriced: total.unpriced + (task.usage?.unpriced ?? 0), unmeasured: total.unmeasured + (task.usage ? 0 : 1),
+        }), { usd: 0, unpriced: 0, unmeasured: 0 })} />{goal.tasks.some(task => !task.usage) ? <Text style={t.note}>  {goal.tasks.filter(task => !task.usage).length} unmeasured</Text> : null}</Text>
+        {goal.tasks.map(task => <Pressable key={`${task.teamId}/${task.taskId}`} accessibilityRole="button" accessibilityLabel={`Open ${task.title}`} onPress={() => openTeam(task.teamId)} hitSlop={5}
+          style={({ pressed }) => [s.taskRow, pressed && s.taskPressed]}>
+          <View style={s.taskMain}><Text style={s.taskTitle} numberOfLines={2}>{task.title}</Text><CostLine usage={task.usage} /></View>
+          <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
+        </Pressable>)}
+      </Disclosure> : null}
+
+      <Disclosure title="Scope and evidence">
+        <Text style={t.label}>Allowed files and folders</Text>
+        {goal.allowedPaths.map(path => <Text key={path} style={t.mono}>{path === "." ? ". (entire project)" : path}</Text>)}
+        {goal.nonGoals.length ? <><Text style={t.label}>Non-goals</Text>{goal.nonGoals.map((value, index) => <Text key={index} style={t.body}>• {value}</Text>)}</> : null}
+        <Text style={t.label}>Provided evidence</Text>
+        {goal.evidence.length ? goal.evidence.map((value, index) => <Text key={index} selectable style={t.body}>• {value}</Text>) : <Text style={t.note}>No external evidence was supplied.</Text>}
+        <Disclosure title="Recorded agents and data use"><LineupView lineup={goal.lineup} /></Disclosure>
+      </Disclosure>
+
+      {goal.steering.length ? <Disclosure title="Your directions">
         {goal.steering.map((entry, index) => <View key={`${entry.at}/${index}`} style={s.record}><Text style={t.note}>Revision {entry.revision} · {shortDate(entry.at)}</Text><Clamp text={entry.text} lines={3} /></View>)}
-      </Section> : null}
+      </Disclosure> : null}
 
       {goal.events.length ? <Disclosure title={`Goal history (${goal.events.length})`}>
         {[...goal.events].reverse().map((event, index) => <Text key={`${event.at}/${index}`} style={t.note}>{shortDate(event.at)} · {event.text}</Text>)}
@@ -273,8 +277,8 @@ const s = StyleSheet.create({
   extend: { gap: 6 },
   record: { gap: 4, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
   dock: { gap: 6, paddingHorizontal: 12, paddingTop: 6, paddingBottom: 10 },
-  taskRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  taskRow: { flexDirection: "row", alignItems: "center", gap: 8, minHeight: 54, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
   taskMain: { flex: 1, gap: 2 },
-  taskTitle: { fontSize: 14, lineHeight: 19, fontWeight: "600", color: theme.colors.ink },
+  taskTitle: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink },
   taskPressed: { opacity: 0.55 },
 });

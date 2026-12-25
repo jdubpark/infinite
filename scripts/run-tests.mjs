@@ -141,6 +141,7 @@ export function nodeTestCommand(files, timeoutMs = FILE_LIMIT_MS) {
   return {
     args: [...testArgs, isolationNoneFlag, batchRunnerPath],
     env: { ...process.env, INFINITE_TEST_FILES: JSON.stringify(files) },
+    processLimitMs: files.length === 1 ? timeoutMs : PROCESS_LIMIT_MS,
   };
 }
 
@@ -380,11 +381,6 @@ async function reportTestOutput(child, buffered, failed) {
   return result;
 }
 
-function processFailure(files, { code, signal, timedOut }) {
-  const reason = timedOut ? `stopped at the ${PROCESS_LIMIT_MS / 60_000} minute process limit` : signal ?? code;
-  return new Error(`${files.join(", ")} (${reason})`);
-}
-
 function signalWorker(child, signal) {
   if (detached && child.pid) {
     try {
@@ -395,7 +391,7 @@ function signalWorker(child, signal) {
   if (child.exitCode === null && child.signalCode === null) child.kill(signal);
 }
 
-export async function superviseWorker(child, timeoutMs = PROCESS_LIMIT_MS, graceMs = 5_000) {
+export async function superviseWorker(child, timeoutMs, graceMs = 5_000) {
   activeWorkers.add(child);
   let timedOut = false;
   let killTimer;
@@ -429,7 +425,7 @@ export async function superviseWorker(child, timeoutMs = PROCESS_LIMIT_MS, grace
 }
 
 async function runNodeTestArgs(files, buffered, failed) {
-  const { args, env } = nodeTestCommand(files);
+  const { args, env, processLimitMs } = nodeTestCommand(files);
   const child = spawn(process.execPath, args, {
     cwd: checkout,
     env,
@@ -444,8 +440,14 @@ async function runNodeTestArgs(files, buffered, failed) {
     drainTimer.unref();
     child.once("close", () => clearTimeout(drainTimer));
   });
-  const [result] = await Promise.all([superviseWorker(child), reportTestOutput(child, buffered, failed)]);
-  if (result.code !== 0 || result.timedOut) throw processFailure(files, result);
+  const [{ code, signal, timedOut }] = await Promise.all([
+    superviseWorker(child, processLimitMs),
+    reportTestOutput(child, buffered, failed),
+  ]);
+  if (code !== 0 || timedOut) {
+    const reason = timedOut ? `stopped at the ${processLimitMs / 60_000} minute process limit` : signal ?? code;
+    throw new Error(`${files.join(", ")} (${reason})`);
+  }
 }
 
 async function runWorkItems(items, fileConcurrency) {

@@ -11,4 +11,4 @@ trap 'rm -rf "$probe"' EXIT
 sudo -n -u "$runner" -- sudo -n -u nobody -- "$node" -e 'require("node:fs").writeFileSync(process.argv[1], "")' "$probe/probe"
 rm -rf "$probe"
 trap - EXIT
-INFINITE_SUDO_SUITE=1 exec timeout -k 10 "$limit" "$node" --import tsx --test --test-concurrency=1 "$@"
+INFINITE_SUDO_SUITE=1 exec timeout -k 10 "$limit" "$node" --enable-source-maps --import tsx --test --test-concurrency=1 "$@"

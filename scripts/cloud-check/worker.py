@@ -17,6 +17,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from typing import BinaryIO
 from urllib.parse import urlsplit
 
 
@@ -32,7 +33,7 @@ class CheckError(Exception):
 
 def run(command: list[str], *, cwd: pathlib.Path | None = None,
         env: dict[str, str] | None = None, capture: bool = False,
-        input_data: bytes | None = None) -> bytes:
+        input_data: bytes | BinaryIO | None = None) -> bytes:
     code, output, error = execute(command, cwd=cwd, env=env, capture=capture, input_data=input_data)
     if code:
         detail = (error or output or b"").decode("utf-8", "replace").strip() if capture else ""
@@ -54,7 +55,7 @@ def terminate_group(pgid: int) -> None:
 
 def execute(command: list[str], *, cwd: pathlib.Path | None = None,
             env: dict[str, str] | None = None, capture: bool = False,
-            input_data: bytes | None = None, stdout_digest=None) -> tuple[int, bytes, bytes]:
+            input_data: bytes | BinaryIO | None = None, stdout_digest=None) -> tuple[int, bytes, bytes]:
     global CHILD
     if not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"):
         raise CheckError("safe process-group cleanup requires waitid(WNOWAIT)")
@@ -65,13 +66,13 @@ def execute(command: list[str], *, cwd: pathlib.Path | None = None,
             command,
             cwd=cwd,
             env=env,
-            stdin=subprocess.PIPE if input_data is not None else None,
+            stdin=subprocess.PIPE if isinstance(input_data, bytes) else input_data,
             text=False,
             stdout=stdout,
             stderr=stderr,
             start_new_session=True,
         )
-        if input_data is not None:
+        if isinstance(input_data, bytes):
             try:
                 CHILD.stdin.write(input_data)
             except BrokenPipeError:
@@ -294,7 +295,6 @@ def extract_worktree(archive: pathlib.Path, checkout: pathlib.Path,
         members = bundle.getmembers()
         names: set[str] = set()
         symlinks: set[str] = set()
-        regular_files: set[str] = set()
         for member in members:
             rel = pathlib.PurePosixPath(member.name)
             if rel.is_absolute() or rel.as_posix() != member.name or not rel.parts or any(part in ("", ".", "..", ".git") for part in rel.parts):
@@ -318,13 +318,11 @@ def extract_worktree(archive: pathlib.Path, checkout: pathlib.Path,
                         depth += 1
                     if depth < 0:
                         raise CheckError(f"working-tree symlink escapes checkout: {name}")
-            else:
-                regular_files.add(name)
             if manifest[name]["type"] != ("symlink" if member.issym() else "file"):
                 raise CheckError(f"working-tree entry type mismatch: {name}")
         for name in names:
             parent = pathlib.PurePosixPath(name).parent
-            if any(partial.as_posix() in symlinks | regular_files for partial in (parent, *parent.parents)):
+            if any(partial.as_posix() in names for partial in (parent, *parent.parents)):
                 raise CheckError(f"working-tree path traverses a non-directory entry: {name}")
         if names != set(manifest):
             raise CheckError("working-tree archive does not cover the file manifest")
@@ -480,8 +478,8 @@ def main() -> int:
         git(checkout, "config", "core.filemode", "true")
         git(checkout, "config", "core.symlinks", "true")
         git(checkout, "config", "core.attributesFile", "/dev/null")
-        pack = (PAYLOAD / "source.pack").read_bytes()
-        run([shutil.which("git") or "git", "-C", str(checkout), "index-pack", "--stdin"], env=env, input_data=pack)
+        with (PAYLOAD / "source.pack").open("rb") as pack:
+            run([shutil.which("git") or "git", "-C", str(checkout), "index-pack", "--stdin"], env=env, input_data=pack)
         (checkout / ".git" / "shallow").write_text(base + "\n")
         if head_ref is None:
             git(checkout, "update-ref", "--no-deref", "HEAD", base)

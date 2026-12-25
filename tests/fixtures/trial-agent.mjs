@@ -63,7 +63,11 @@ if (mode === "reference") {
 } else if (mode === "permission-unread") {
   await hook(request);
   forever();
-} else if (mode === "limit") {
+} else if (mode === "limit" || mode === "held-limit") {
+  if (mode === "held-limit") {
+    const release = join(receiptDir, `${assignment.runId}.release`);
+    while (!existsSync(release)) await sleep(50);
+  }
   const reset = new Date(Date.now() + 2 * 3600_000), hour = reset.getUTCHours();
   console.log(`You've hit your session limit · resets ${hour % 12 || 12}:${String(reset.getUTCMinutes()).padStart(2, "0")}${hour < 12 ? "am" : "pm"}`);
   await sleep(300);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -32,7 +32,15 @@ if os.environ.get("FIXTURE_ANDROID_HOME"):
     os.environ["ANDROID_HOME"] = os.environ["FIXTURE_ANDROID_HOME"]
 if os.environ.get("MUTATE_SOURCE"):
     from pathlib import Path
-    Path(os.environ["MUTATE_SOURCE"]).write_text("changed\n")
+    source = Path(os.environ["MUTATE_SOURCE"])
+    mutation = os.environ.get("MUTATION", "contents")
+    if mutation == "mode":
+        source.chmod(source.stat().st_mode & ~0o200)
+    else:
+        source.write_text("changed\n")
+if os.environ.get("FIXTURE_REVOKE_APPROVAL"):
+    import subprocess
+    subprocess.run(["git", "config", "--global", "--unset", os.environ["FIXTURE_REVOKE_APPROVAL"]], check=True)
 drops = os.environ.get("FIXTURE_DROPPED_CONNECTIONS")
 if drops and os.path.getsize(drops):
     os.truncate(drops, os.path.getsize(drops) - 1)
@@ -297,11 +305,124 @@ test("a passing cloud project command is rejected when its source changes in fli
   installFixtureSsh(bin);
 
   const proof = "require('node:assert/strict').equal(require('node:fs').readFileSync('tracked', 'utf8'), 'before\\n'); console.log('cloud command passed')";
-  const result = spawnSync("python3", [client, "--runner", "fixture-runner", "--project-command", "--", "node", "-e", proof], { cwd: repo, env, encoding: "utf8" });
+  for (const mutation of [undefined, "mode"]) {
+    chmodSync(env.MUTATE_SOURCE, 0o644);
+    writeFileSync(env.MUTATE_SOURCE, "before\n");
+    const result = spawnSync("python3", [client, "--runner", "fixture-runner", "--project-command", "--", "node", "-e", proof], {
+      cwd: repo, env: { ...env, MUTATION: mutation }, encoding: "utf8",
+    });
+    assert.equal(result.status, 3, result.stdout + result.stderr);
+    assert.match(result.stdout + result.stderr, /STALE/);
+    assert.match(result.stdout, /cloud command passed/);
+    assertStaleReceipt(result.stdout);
+    if (mutation === "mode") {
+      assert.equal(statSync(env.MUTATE_SOURCE).mode & 0o200, 0);
+      assert.equal(git("status", "--porcelain"), "");
+    } else {
+      assert.equal(readFileSync(env.MUTATE_SOURCE, "utf8"), "changed\n");
+    }
+  }
+});
+
+function assertStaleReceipt(stdout: string) {
+  const path = /^RECEIPT (.+)$/m.exec(stdout)?.[1];
+  assert.ok(path, stdout);
+  const report = JSON.parse(readFileSync(path, "utf8"));
+  assert.equal(report.current, false);
+  assert.equal(report.comparison, null);
+  assert.equal(report.runs.length, 1);
+  assert.equal(report.runs[0].exit, 0);
+}
+
+test("a remote tip that advances during the last local scan invalidates the receipt", t => {
+  const { repo, env } = capacityFixture(t, ["fixture-runner"]);
+  const run = spawnSync("python3", ["-c", `import runpy, sys
+main = runpy.run_path(sys.argv.pop(1))["main"]
+g = main.__globals__
+scan = g["local_snapshot_matches"]
+def advance(*args):
+    g["advertised_tip"] = lambda *_: "0" * 40
+    return scan(*args)
+g.update(local_snapshot_matches=advance, advertised_tip=lambda root, *_: g["git"](root, "rev-parse", "HEAD").decode().strip())
+sys.exit(main())`, client, "--require-tip", "origin", "main", "--project-command", "--", "true"],
+    { cwd: repo, env, encoding: "utf8", timeout: 30000 });
+  assert.equal(run.status, 3, run.stdout + run.stderr);
+  assertStaleReceipt(run.stdout);
+});
+
+test("a replay sends the same complete archive from the start on both transfers", () => {
+  execFileSync("python3", ["-c", `import hashlib, os, runpy, sys, tempfile
+launcher = runpy.run_path(sys.argv[1])
+with tempfile.TemporaryFile() as archive:
+    digest = launcher["outer_archive"]({"input": os.urandom(200000)}, archive)
+    receiver = """
+import hashlib, sys
+data = sys.stdin.buffer
+print("INFINITE-CHECK-READY-v3", flush=True)
+length = int.from_bytes(data.read(8), "big")
+assert length > 200000 and hashlib.sha256(data.read(length)).hexdigest() == sys.argv[1]
+print('CLOUD-CHECK-RECEIPT {"envelope":"test","exit":0}', flush=True)
+"""
+    for _ in range(2):
+        receipt = {}
+        assert launcher["dispatch"]([sys.executable, "-c", receiver, digest], archive, "test", receipt) == 0
+        assert receipt["envelope"] == "test"
+`, client], { timeout: 10000 });
+});
+
+test("revoking approval for a .npmrc staged for deletion blocks transfer or invalidates the run", t => {
+  const { repo, env } = capacityFixture(t, ["fixture-runner", "replay-runner"]);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, env, encoding: "utf8" });
+  const origin = git("config", "--get", "remote.origin.url").trim();
+  const key = `infiniteProject.${createHash("sha256").update(origin).digest("hex")}.npmConfig`;
+  const contents = "save-exact=true\n";
+  const approval = createHash("sha256").update(contents).digest("hex") + " .npmrc";
+  writeFileSync(join(repo, ".npmrc"), contents);
+  git("add", ".npmrc");
+  git("commit", "-qm", "package settings");
+  git("rm", "-q", ".npmrc");
+  const args = [client, "--runner", "fixture-runner", "--project-command"];
+  git("config", "--global", key, approval);
+  const blocked = spawnSync("python3", [...args, "--", "true"], {
+    cwd: repo, env: { ...env, FIXTURE_REVOKE_APPROVAL: key }, encoding: "utf8",
+  });
+  assert.equal(blocked.status, 3, blocked.stdout + blocked.stderr);
+  assert.match(blocked.stderr, /STALE configuration approvals or repository identity changed before transfer/);
+  assert.doesNotMatch(blocked.stdout, /^RUNNER |^RECEIPT /m);
+
+  assert.ok(env.GIT_CONFIG_GLOBAL);
+  const revoke = ["git", "config", "--file", env.GIT_CONFIG_GLOBAL, "--unset", key];
+  for (const replay of [[], ["--also-on", "replay-runner"]]) {
+    git("config", "--global", key, approval);
+    const revoked = spawnSync("python3", [...args, ...replay, "--", ...revoke], { cwd: repo, env, encoding: "utf8" });
+    assert.equal(revoked.status, 3, revoked.stdout + revoked.stderr);
+    assert.match(revoked.stderr, replay.length ? /STALE configuration approvals/ : /STALE/);
+    assertStaleReceipt(revoked.stdout);
+  }
+
+  git("config", "--global", key, approval);
+  const corrupt = ["git", "config", "--file", env.GIT_CONFIG_GLOBAL, key, "not-a-valid-approval"];
+  const corrupted = spawnSync("python3", [...args, "--also-on", "replay-runner", "--", ...corrupt], { cwd: repo, env, encoding: "utf8" });
+  assert.equal(corrupted.status, 3, corrupted.stdout + corrupted.stderr);
+  assert.match(corrupted.stderr, /STALE invalid owner-approved configuration input/);
+  assertStaleReceipt(corrupted.stdout);
+});
+
+test("a change to the launcher's external runner profile invalidates a passing command", t => {
+  const { dir, repo, env } = capacityFixture(t, ["fixture-runner"]);
+  const launcher = join(dir, "cloud-check.py");
+  const runtime = join(dir, "cloud-check");
+  cpSync(client, launcher);
+  cpSync(new URL("../scripts/cloud-check", import.meta.url), runtime, { recursive: true });
+  const profile = join(runtime, "linux-runner.json");
+  const replacement = join(dir, "replacement.json");
+  writeFileSync(replacement, JSON.stringify({ ...JSON.parse(readFileSync(profile, "utf8")), docker: "0.0.1" }));
+  const result = spawnSync("python3", [launcher, "--runner", "fixture-runner", "--project-command", "--", "cp", replacement, profile], {
+    cwd: repo, env, encoding: "utf8",
+  });
   assert.equal(result.status, 3, result.stdout + result.stderr);
-  assert.match(result.stdout + result.stderr, /STALE/);
-  assert.match(result.stdout, /cloud command passed/);
-  assert.equal(readFileSync(join(repo, "tracked"), "utf8"), "changed\n");
+  assert.match(result.stderr, /STALE/);
+  assertStaleReceipt(result.stdout);
 });
 
 test("a conflicting workspace or unconfirmed guest receives no checkout bytes", (t) => {
@@ -537,7 +658,7 @@ test("a dropped connection is retried before any checkout is sent, and a job pas
 });
 
 test("only commands that run the complete suite take the full slot", () => {
-  const cases: Array<[string, "full" | "focused"]> = [
+  const cases: Array<[string | string[], "full" | "focused"]> = [
     ["npm run check", "full"], ["npm test", "full"], ["npm run -s check -- --flag", "full"], ["npm --silent test", "full"],
     ["sh -c set -e\nnpm run check > log 2>&1; tail log", "full"], ["sh -c npm run typecheck && npm test", "full"],
     ["node scripts/run-tests.mjs --concurrency=4", "full"], ["npx tsx --test tests/*.test.ts", "full"],
@@ -545,6 +666,12 @@ test("only commands that run the complete suite take the full slot", () => {
     ["npm -w packages/host run typecheck", "focused"],
     ["npm run check:size", "focused"], ["npm run typecheck", "focused"], ["npm run build", "focused"],
     ["node scripts/run-tests.mjs --team-check-stop", "focused"], ["node --import tsx --test tests/check.test.ts", "focused"],
+    ["node scripts/run-tests.mjs --workspace-pool-gc", "focused"], ["node scripts/run-tests.mjs --team-typo", "full"],
+    ["node scripts/run-tests.mjs --team-check-stop-extra", "full"],
+    ["node scripts/run-tests.mjs --team-check-stop=off", "full"],
+    ["node scripts/run-tests.mjs --concurrency=2 --workspace-pool-gc", "focused"],
+    [["sh", "-c", "node scripts/run-tests.mjs", "--workspace-pool-gc"], "full"],
+    [["node", "scripts/run-tests.mjs", "--team-leftovers"], "focused"],
     ["npx tsx --test tests/teams-*.test.ts", "focused"],
   ];
   const module = fileURLToPath(new URL("../scripts/cloud-check/line.py", import.meta.url));
@@ -552,9 +679,138 @@ test("only commands that run the complete suite take the full slot", () => {
 spec = importlib.util.spec_from_file_location("line", sys.argv[1])
 line = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(line)
-print(json.dumps([line.slot_kind("npm", [command]) for command in json.loads(sys.argv[2])] + [line.slot_kind("compose", [])]))`,
+print(json.dumps([line.slot_kind("npm", command if isinstance(command, list) else [command]) for command in json.loads(sys.argv[2])] + [line.slot_kind("compose", [])]))`,
     module, JSON.stringify(cases.map(([command]) => command))], { encoding: "utf8" }));
   assert.deepEqual(kinds, [...cases.map(([, kind]) => kind), "full"]);
+});
+
+function dispatchSchedule(t: TestContext, options: {
+  wait?: number;
+  refuseA?: boolean;
+  aQueuedAt?: number;
+  bReadyAt?: number;
+  bQueuedUntil?: number;
+  probeSeconds?: number;
+}) {
+  const dir = mkdtempSync(join(tmpdir(), "cloud-busy-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const scripts = fileURLToPath(new URL("../scripts/cloud-check/", import.meta.url));
+  return JSON.parse(execFileSync("python3", ["-c", `import contextlib, io, json, os, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import line
+root, options = Path(sys.argv[2]), json.loads(sys.argv[3])
+line.CAPACITY_WAIT_SECONDS = options.get("wait", line.CAPACITY_WAIT_SECONDS)
+now = 0
+def sleep(seconds):
+    global now
+    assert seconds > 0
+    now += seconds
+probes = {"a": []}
+if "bReadyAt" in options:
+    probes["b"] = []
+queue_checks = []
+waiter = line.Place(root / "b") if "bQueuedUntil" in options else None
+places = {name: line.Place(root / name) for name in probes}
+if "aQueuedAt" in options:
+    places["a"].ahead = lambda: int(now == options["aQueuedAt"])
+if waiter:
+    ahead = places["b"].ahead
+    def check_queue():
+        queue_checks.append(now)
+        if now >= options["bQueuedUntil"]:
+            waiter.leave()
+        return ahead()
+    places["b"].ahead = check_queue
+def attempt(runner, receipt, admitted):
+    global now
+    probes[runner].append(now)
+    if "probeSeconds" in options:
+        for place in places.values():
+            assert line.is_waiting(place.path)
+            os.utime(place.path, (0, 0))
+        now += options["probeSeconds"]
+    if runner == "a" and options.get("refuseA"):
+        raise ConnectionRefusedError()
+    if runner == "b" and now >= options["bReadyAt"]:
+        admitted()
+        return 0
+output = io.StringIO()
+with patch("time.monotonic", lambda: now), patch("time.sleep", sleep), contextlib.redirect_stderr(output):
+    try:
+        winner, code, receipt = line.dispatch_in_order([(name, name) for name in probes], places, "a" * 64, attempt)
+        result = {"winner": winner, "code": code, "receipt": receipt}
+    except TimeoutError as error:
+        result = {"timeout": str(error)}
+print(json.dumps({**result, **probes, "now": now, "queueChecks": queue_checks, "log": output.getvalue()}))`,
+    scripts, dir, JSON.stringify(options)], { encoding: "utf8", timeout: 10000 }));
+}
+
+test("each busy runner backs off to a four-second retry cap", t => {
+  const result = dispatchSchedule(t, { bReadyAt: 600 });
+  assert.equal(result.winner, "b");
+  assert.equal(result.code, 0);
+  assert.deepEqual(result.a, result.b);
+  assert.equal(result.b[0], 0);
+  assert.equal(result.b.length, 153);
+  const intervals = result.b.slice(1).map((time: number, i: number) => time - result.b[i]);
+  assert.deepEqual(intervals.slice(0, 2), [1, 2]);
+  assert.ok(intervals.slice(2).every((seconds: number) => seconds === 4));
+  assert.equal(result.b.at(-1), 603);
+});
+
+test("the launcher checks a local queue every second without resetting another runner's busy backoff", t => {
+  const result = dispatchSchedule(t, { bReadyAt: 0, bQueuedUntil: 10 });
+  assert.deepEqual(result.a, [0, 1, 3, 7]);
+  assert.deepEqual(result.queueChecks, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  assert.deepEqual(result.b, [10]);
+  assert.equal(result.winner, "b");
+});
+
+test("a refused connection leaves the next runner free to accept immediately", t => {
+  const result = dispatchSchedule(t, { refuseA: true, bReadyAt: 0 });
+  assert.deepEqual(result.a, [0]);
+  assert.deepEqual(result.b, [0]);
+  assert.equal(result.winner, "b");
+  assert.equal(result.now, 0);
+});
+
+test("a runner that refuses five consecutive connections returns exit 255", t => {
+  const result = dispatchSchedule(t, { refuseA: true });
+  assert.deepEqual(result.a, [0, 1, 3, 7, 15]);
+  assert.deepEqual([result.winner, result.code, result.receipt], ["a", 255, {}]);
+});
+
+test("after five refusals the launcher keeps trying the remaining runner on its own schedule", t => {
+  const result = dispatchSchedule(t, { refuseA: true, bReadyAt: 19 });
+  assert.deepEqual(result.a, [0, 1, 3, 7, 15]);
+  assert.deepEqual(result.b, [0, 1, 3, 7, 11, 15, 19]);
+  assert.equal(result.winner, "b");
+});
+
+test("a returning caller ahead in line cannot shorten a connection retry", t => {
+  const result = dispatchSchedule(t, { refuseA: true, aQueuedAt: 11, bReadyAt: 19 });
+  assert.deepEqual(result.a, [0, 1, 3, 7, 15]);
+  assert.equal(result.winner, "b");
+});
+
+test("busy and refused probes stop at the capacity deadline without a late dispatch", t => {
+  for (const refuseA of [false, true]) {
+    const result = dispatchSchedule(t, { wait: 5, refuseA });
+    assert.equal(result.timeout, "workspace runner pool remained busy until the capacity wait expired");
+    assert.equal(result.now, 5);
+    assert.deepEqual(result.a, [0, 1, 3]);
+    assert.equal(result.log.match(/Dispatch to a/g)?.length, 3);
+  }
+});
+
+test("slow probes keep every place live and cannot start another dispatch at the deadline", t => {
+  const result = dispatchSchedule(t, { wait: 6, bReadyAt: 10, probeSeconds: 2 });
+  assert.equal(result.timeout, "workspace runner pool remained busy until the capacity wait expired");
+  assert.deepEqual(result.a, [0, 4]);
+  assert.deepEqual(result.b, [2]);
+  assert.equal(result.now, 6);
 });
 
 test("a stalled caller is passed, and the controller reads the launcher's own capacity wait", t => {

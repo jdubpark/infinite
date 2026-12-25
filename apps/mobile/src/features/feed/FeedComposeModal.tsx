@@ -11,6 +11,7 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { Glyph } from "../../components/Icon";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Svg, { Circle } from "react-native-svg";
 import {
@@ -118,10 +119,9 @@ function proposalText({ item, mode }: OpportunityDraft) {
   return `${item.question}\n\n${scope} Do not deploy. Treat the following as a suggestion to assess.\n\n${item.nextStep}`;
 }
 
-const OPPORTUNITY_ACTIONS: Record<OpportunityDraft["mode"], { title: string; detail: string }> = {
+const OPPORTUNITY_ACTIONS: Record<OpportunityDraft["mode"], { title: string; detail?: string }> = {
   broadcast: {
     title: "Reply to the source post",
-    detail: "Posts this draft as a reply in that post’s thread.",
   },
   team: {
     title: "Start a team prototype",
@@ -129,7 +129,7 @@ const OPPORTUNITY_ACTIONS: Record<OpportunityDraft["mode"], { title: string; det
   },
   goal: {
     title: "Start a goal",
-    detail: "Launches work in this project. Edit the draft to define success.",
+    detail: "Define success in the draft before you start.",
   },
 };
 
@@ -185,8 +185,6 @@ export function FeedComposeModal({
   const isReply = opportunity ? opportunity.mode === "broadcast" : Boolean(replyTo);
   const isOwner = role === "owner";
   const retry = !!opportunity?.retryBody;
-  const submitLabel = retry ? "Retry" : isReply ? "Reply" :
-    opportunity ? (opportunity.mode === "team" ? "Start team" : "Start goal") : "Post";
   const draftText = opportunity?.retryBody ?? body;
   const showError = Boolean(error) && !retry;
   const hasNotice = retry || Boolean(opportunity?.blocked) || !online || showError;
@@ -205,6 +203,9 @@ export function FeedComposeModal({
     ? dispatchMode
     : "broadcast";
   const launchMode = effectiveDispatchMode === "goal" || effectiveDispatchMode === "team";
+  const startMode = opportunity ? opportunity.mode : effectiveDispatchMode;
+  const submitLabel = retry ? "Retry" : isReply ? "Reply" :
+    startMode === "team" ? "Start team" : startMode === "goal" ? "Start goal" : "Post";
   const launchUnavailable = dispatchMode !== effectiveDispatchMode;
   const { target: steerTarget, enabled: effectiveSteer } = steering;
 
@@ -320,12 +321,12 @@ export function FeedComposeModal({
         opportunity ? "Edit the proposal" : replyTo
           ? effectiveSteer && steerTarget
             ? `Steer ${steerTarget.kind}`
-            : "Post your reply"
+            : "Write a reply"
           : effectiveDispatchMode === "goal"
-            ? "Describe the goal to launch"
+            ? "Describe the goal"
             : effectiveDispatchMode === "team"
-              ? "Describe the team task to launch"
-              : "Post to your agents..."
+              ? "Describe the team task"
+              : "Post to your agents"
       }
       placeholderTextColor={feedTheme.colors.secondary}
       selectionColor={feedTheme.colors.blue}
@@ -389,7 +390,7 @@ export function FeedComposeModal({
               <View style={s.briefRow}>
                 <Text style={s.briefLabel}>Action</Text>
                 <Text style={s.briefTitle}>{OPPORTUNITY_ACTIONS[opportunity.mode].title}</Text>
-                <Text style={s.briefMeta}>{OPPORTUNITY_ACTIONS[opportunity.mode].detail}</Text>
+                {OPPORTUNITY_ACTIONS[opportunity.mode].detail ? <Text style={s.briefMeta}>{OPPORTUNITY_ACTIONS[opportunity.mode].detail}</Text> : null}
               </View>
               <View style={s.briefRow}>
                 <Text style={s.briefLabel}>Project</Text>
@@ -458,7 +459,7 @@ export function FeedComposeModal({
 
           {missingLaunchProject ? (
             <Text style={s.error}>
-              {readyProjects.length ? "Select a project to launch this work." : "No project has required team checks yet."}
+              {readyProjects.length ? "Choose a project." : "No project has the required team checks yet."}
             </Text>
           ) : null}
           {!opportunity && !online ? <Text style={s.error}>Offline. Connect before posting.</Text> : null}
@@ -518,8 +519,9 @@ export function FeedComposeModal({
                   pressed && s.dim,
                 ]}
               >
+                {effectiveSteer ? <Glyph name="check" size={15} color={feedTheme.colors.blue} /> : null}
                 <Text style={[s.modeText, effectiveSteer && s.modeTextActive]}>
-                  {effectiveSteer ? "✓ " : ""}Steer {steerTarget.kind}
+                  Steer {steerTarget.kind}
                 </Text>
               </Pressable>
             </View>
@@ -854,6 +856,9 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.canvas,
   },
   modePillFit: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
     alignSelf: "flex-start",
     maxWidth: "100%",
   },

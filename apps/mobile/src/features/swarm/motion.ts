@@ -1,10 +1,5 @@
-import { createContext, createElement, useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { AccessibilityInfo } from "react-native";
-
-export const FRAME_MS = 400;
-const FRAME_CYCLE = 240;
-
-export const Frame = createContext(0);
 
 export function useReduceMotion(): boolean | undefined {
   const [reduced, setReduced] = useState<boolean>();
@@ -15,14 +10,4 @@ export function useReduceMotion(): boolean | undefined {
     return () => { live = false; subscription.remove(); };
   }, []);
   return reduced;
-}
-
-export function FrameClock({ active, children }: { active: boolean; children: ReactNode }) {
-  const [frame, setFrame] = useState(0);
-  useEffect(() => {
-    if (!active) return;
-    const timer = setInterval(() => setFrame(value => (value + 1) % FRAME_CYCLE), FRAME_MS);
-    return () => clearInterval(timer);
-  }, [active]);
-  return createElement(Frame.Provider, { value: active ? frame : 0 }, children);
 }

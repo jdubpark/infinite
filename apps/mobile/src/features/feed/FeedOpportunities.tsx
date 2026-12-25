@@ -125,7 +125,6 @@ export function FeedOpportunities({ connection, feed, onOpenPost, onReceipt }: {
             {poll.loading ? <ActivityIndicator color={feedTheme.colors.blue} /> : !notice ? (
               <>
                 <Text style={s.emptyTitle}>No opportunities yet</Text>
-                <Text style={s.emptyText}>Suggestions will appear here with the posts that prompted them.</Text>
               </>
             ) : null}
           </View>
@@ -315,7 +314,6 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   list: { flexGrow: 1, paddingBottom: 92 },
   empty: { flex: 1, justifyContent: "center", paddingHorizontal: 36, paddingVertical: 30, gap: 6 },
   emptyTitle: { ...feedTheme.type.focalBody, fontWeight: "700", color: feedTheme.colors.ink, textAlign: "center" },
-  emptyText: { ...feedTheme.type.meta, color: feedTheme.colors.secondary, textAlign: "center" },
   notice: {
     paddingHorizontal: 16,
     flexDirection: "row",

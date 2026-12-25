@@ -50,7 +50,6 @@ export function TeamList({ connection, me, teams, sessions, now }: { connection:
     })}
     {!teams.length ? <View style={s.empty}>
       <Text style={s.emptyTitle}>No teams</Text>
-      <Text style={s.meta}>{me.role === "owner" ? "Start one with +." : "None yet."}</Text>
     </View> : null}
   </View>;
 }
@@ -95,6 +94,8 @@ function TeamRunRow({ connection, team: received, role, machine, now, kind, done
     `Open team ${team.title}`,
     TEAM_LABELS[team.status],
     total ? `${done} of ${total} tasks integrated` : "",
+    open ? `${open} open decisions` : "",
+    asks ? `${asks} approvals` : "",
     waitAccessibility,
   ].filter(Boolean).join(", ");
   return <View style={s.runRowWrap}>
@@ -104,14 +105,13 @@ function TeamRunRow({ connection, team: received, role, machine, now, kind, done
         <View style={s.icon}><StatusIcon kind={rowKind} fraction={team.status === "blocked" ? 0 : teamKind(team).fraction} size={18} /></View>
         <View style={s.main}>
           <View style={s.line}>
-            <Text style={s.title} numberOfLines={1}>{team.title}</Text>
+            <Text style={s.title} numberOfLines={2}>{team.title}</Text>
             <Text style={s.age}>{age(team.updatedAt, now)}</Text>
           </View>
-          <View style={s.line}>
+          <View style={s.metaLine}>
             <Text style={[s.state, (rowKind === "attention" || rowKind === "paused") && s.attentionText, rowKind === "blocked" && s.errorText]} numberOfLines={1}>{TEAM_LABELS[team.status]}{open ? ` · ${open} ${open === 1 ? "decision" : "decisions"}` : ""}{asks ? ` · ${asks} ${asks === 1 ? "approval" : "approvals"}` : ""}</Text>
             {total ? <><ProgressBar done={done} total={total} width={40} /><Text style={s.meta}>{done}/{total}</Text></> : null}
-            <View style={s.fill} />
-            <AvatarStack size={20} people={agents.map(member => ({
+            <AvatarStack size={20} max={3} people={agents.map(member => ({
               key: member.memberId, label: member.modelProfile?.label ?? providerName(member.provider ?? team.provider), provider: member.modelProfile?.provider ?? member.provider ?? team.provider,
               state: attention.has(member.sessionId) ? "attention" as const : member.status === "running" ? "live" as const : undefined,
             }))} />
@@ -128,9 +128,11 @@ function TeamRunRow({ connection, team: received, role, machine, now, kind, done
           </View> : null}
         </View>
       </Pressable>
+    </View>
+    {canResume || canContinue ? <View style={s.actionRow}>
       {canResume ? <Button compact busy={request.busy} secondary title="Resume" disabled={request.busy || Boolean(request.pending)} onPress={resume} /> : null}
       {canContinue ? <Button compact secondary title="Continue" onPress={onOpen} /> : null}
-    </View>
+    </View> : null}
     {canResume || canContinue || request.pending || request.message ? <RequestStatus request={request} bottom={74} canRetry={role === "owner"} /> : null}
   </View>;
 }
@@ -154,10 +156,10 @@ export function GoalList({ connection, me, goals, now }: { connection: Connectio
             <View style={s.icon}><StatusIcon kind={kind} fraction={fraction} size={18} /></View>
             <View style={s.main}>
               <View style={s.line}>
-                <Text style={s.title} numberOfLines={1}>{goal.title}</Text>
+                <Text style={s.title} numberOfLines={2}>{goal.title}</Text>
                 <Text style={s.age}>{age(goal.updatedAt, now)}</Text>
               </View>
-              <View style={s.line}>
+              <View style={s.metaLine}>
                 <Text style={[s.state, (kind === "attention" || kind === "paused") && s.attentionText, kind === "blocked" && s.errorText]} numberOfLines={1}>{GOAL_LABELS[goal.status]}</Text>
                 {goal.maxRuns !== undefined ? <ProgressBar done={goal.cycles.length} total={goal.maxRuns} width={40} /> : null}
                 <Text style={s.meta}>{goal.maxRuns !== undefined ? `${goal.cycles.length}/${goal.maxRuns} cycles` : `${goal.cycles.length} cycles · standing`}</Text>
@@ -171,33 +173,34 @@ export function GoalList({ connection, me, goals, now }: { connection: Connectio
     })}
     {!goals.length ? <View style={s.empty}>
       <Text style={s.emptyTitle}>No goals</Text>
-      <Text style={s.meta}>{me.role === "owner" ? "Start one with +." : "None yet."}</Text>
     </View> : null}
   </View>;
 }
 
 export const listStyles = StyleSheet.create({
-  runRowWrap: { position: "relative" },
-  listRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 11, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  rowContent: { flex: 1, flexDirection: "row", gap: 12 },
-  row: { flexDirection: "row", gap: 12, paddingVertical: 11, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  runRowWrap: { position: "relative", borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  listRow: { flexDirection: "row", alignItems: "center", minHeight: 48 },
+  rowContent: { flex: 1, flexDirection: "row", gap: 10, paddingVertical: 12 },
+  actionRow: { flexDirection: "row", justifyContent: "flex-end", flexWrap: "wrap", gap: 10, paddingBottom: 10 },
+  row: { flexDirection: "row", gap: 10, minHeight: 58, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
   pressed: { backgroundColor: theme.colors.secondarySurface },
   icon: { width: 20, alignItems: "center", paddingTop: 2 },
   main: { flex: 1, gap: 4 },
   line: { flexDirection: "row", alignItems: "center", gap: 7 },
+  metaLine: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 8, rowGap: 4 },
   fill: { flex: 1 },
   title: { flex: 1, fontSize: 15, fontWeight: "600", color: theme.colors.ink },
-  age: { fontSize: 12, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
-  state: { fontSize: 12, fontWeight: "600", color: theme.colors.secondaryInk, flexShrink: 1 },
+  age: { fontSize: 13, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
+  state: { fontSize: 13, fontWeight: "600", color: theme.colors.secondaryInk, flexShrink: 1 },
   attentionText: { color: theme.colors.warningInk },
   errorText: { color: theme.colors.error },
-  meta: { fontSize: 12, lineHeight: 17, color: theme.colors.mutedInk, flexShrink: 1 },
+  meta: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk, flexShrink: 1 },
   alert: { fontSize: 13, lineHeight: 18, color: theme.colors.warningInk },
   waitRow: { flexDirection: "row", alignItems: "center", gap: 4 },
-  waitLine: { fontSize: 12, lineHeight: 17, color: theme.colors.mutedInk, flexShrink: 1 },
+  waitLine: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk, flexShrink: 1 },
   waitLabel: { fontWeight: "600" },
-  waitExtra: { fontSize: 12, lineHeight: 17, color: theme.colors.mutedInk, flexShrink: 0 },
-  blockedReason: { minHeight: 34, fontSize: 12, lineHeight: 17, color: theme.colors.error, flexShrink: 1 },
+  waitExtra: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk, flexShrink: 0 },
+  blockedReason: { fontSize: 13, lineHeight: 19, color: theme.colors.error, flexShrink: 1 },
   notice: { backgroundColor: theme.colors.warningSurface, color: theme.colors.warningInk, fontSize: 12, lineHeight: 18, padding: 12, borderRadius: theme.radius.card, marginTop: 12 },
   empty: { paddingVertical: 40, paddingHorizontal: 12, gap: 8, alignItems: "center" },
   emptyTitle: { fontSize: 16, fontWeight: "600", color: theme.colors.ink },

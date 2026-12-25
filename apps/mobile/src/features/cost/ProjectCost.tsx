@@ -20,7 +20,7 @@ export function ProjectCost({ connection, id }: { connection: Connection; id: st
   const accounts = daily.data?.accounts ?? [], days = daily.data?.days ?? [];
   const colors = accountColors(accounts);
   const top = <TopBar backLabel="Cost" onBack={() => { if (router.canGoBack()) router.back(); else router.replace({ pathname: "/cost", params: { machine } }); }}
-    right={<LiveStatus online={project.online} loading={project.loading} seen={project.seen} />} />;
+    right={<LiveStatus online={project.online} loading={project.loading} seen={project.seen} stale={project.stale} />} />;
   if (!project.data) return <View style={s.fill}>{top}<HaltBanner connection={connection} place={{ projectIds: [id] }} style={s.halt} /><View style={s.empty}>
     {project.loading ? <ActivityIndicator color={theme.colors.forest} /> : <Text style={t.note}>Could not load this project’s cost.</Text>}
   </View></View>;
@@ -36,12 +36,13 @@ export function ProjectCost({ connection, id }: { connection: Connection; id: st
       <Text style={t.title} accessibilityRole="header">{cost.name}</Text>
       <HaltBanner connection={connection} place={{ projectIds: [id] }} />
       <View style={s.head}>
+        <Text style={s.totalLabel}>Accrued cost</Text>
         <MoneyText value={{ ...cost.total, unmeasured }} style={s.total} prefixStyle={s.totalPrefix} />
-        <Text style={t.note}>accrued{unmeasured ? ` · ${unmeasured} unmeasured` : ""}</Text>
+        {unmeasured ? <Text style={t.note}>{unmeasured} unmeasured</Text> : null}
       </View>
       <KindChips byKind={cost.byKind} />
       <View style={s.chart}>
-        <DayCaption day={days.find(day => day.date === selected)} days={days} accounts={accounts} colors={colors} />
+        <DayCaption day={days.find(day => day.date === selected)} days={days} accounts={accounts} colors={colors} onSelect={setSelected} />
         <StackedBars days={days} accounts={accounts} colors={colors} selected={selected} onSelect={setSelected} />
         <Legend entries={accounts.map(account => ({ id: account, label: accountName(account), color: colors[account]! }))} atLeast={cost.total.unpriced > 0 || (unmeasured > 0 && cost.total.usd > 0)} unmeasured={unmeasured} />
       </View>
@@ -67,7 +68,7 @@ export function ProjectCost({ connection, id }: { connection: Connection; id: st
 
 function CostRow({ label, detail, total, onPress }: { label: string; detail?: string; total: Money; onPress: () => void }) {
   return <Pressable accessibilityRole="button" accessibilityLabel={`Open ${label}: ${total.unpriced ? "at least " : ""}${usd(total.usd)}`} onPress={onPress} hitSlop={5} style={({ pressed }) => [s.row, pressed && s.pressed]}>
-    <View style={s.rowMain}><Text style={s.rowTitle} numberOfLines={2}>{label}</Text>{detail ? <Text style={t.note}>{detail}</Text> : null}</View>
+    <View style={s.rowMain}><Text style={s.rowTitle}>{label}</Text>{detail ? <Text style={t.note}>{detail}</Text> : null}</View>
     <MoneyText value={total} style={s.figure} /><Glyph name="forward" size={12} color={theme.colors.mutedInk} />
   </Pressable>;
 }
@@ -77,13 +78,14 @@ const s = StyleSheet.create({
   empty: { padding: 30, alignItems: "center" },
   halt: { marginHorizontal: 16, marginTop: 2 },
   body: { paddingHorizontal: 16, paddingTop: 2, gap: 10, paddingBottom: 28 },
-  head: { flexDirection: "row", alignItems: "baseline", gap: 8 },
-  total: { fontSize: 34, lineHeight: 40, fontWeight: "600", letterSpacing: -0.8, color: theme.colors.ink },
+  head: { gap: 4, paddingTop: 12 },
+  totalLabel: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
+  total: { fontSize: 34, lineHeight: 40, fontWeight: "600", letterSpacing: -0.8, color: theme.colors.ink, fontVariant: ["tabular-nums"] },
   totalPrefix: { fontSize: 22, fontWeight: "500", letterSpacing: 0 },
   chart: { gap: 8, marginTop: 4 },
-  row: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  rowMain: { flex: 1, gap: 2 },
-  rowTitle: { fontSize: 14, lineHeight: 19, fontWeight: "600", color: theme.colors.ink },
-  figure: { fontSize: 14, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
-  pressed: { opacity: 0.55 },
+  row: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  rowMain: { flex: 1, minWidth: 0, gap: 2 },
+  rowTitle: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink },
+  figure: { flexShrink: 1, fontSize: 15, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
+  pressed: { backgroundColor: theme.colors.secondarySurface },
 });

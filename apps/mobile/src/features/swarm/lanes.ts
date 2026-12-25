@@ -1,12 +1,8 @@
 import { STAGES, STAGE_LABEL, type LiveUnit, type Stage, type Swarm, type SwarmModel, type Unit } from "@infinite/attention/swarm";
 import {
-  costLabel, furOrder, stageTrack, toMonkey, trackLabel, unitMonkeys, unitNote,
+  STAGE_TITLE, costLabel, furOrder, stageTrack, toMonkey, trackLabel, unitMonkeys, unitNote,
   type CostLabel, type Monkey, type TrackStep, type TreeContext, type TreeNote,
 } from "./model";
-
-export const STAGE_TITLE: Record<Stage, string> = {
-  plan: "Plan", scout: "Scout", build: "Build", integrate: "Integrate", check: "Check", review: "Review", ship: "Ship",
-};
 
 export type LaneUnit = {
   key: string;

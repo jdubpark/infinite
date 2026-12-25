@@ -9,6 +9,7 @@ import type { Config, Project } from "./types.js";
 
 const inside = (root: string, path: string) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
 const invalid = () => new ProjectSyncError("Choose a project below the home directory, or select a configured project with --project ID.", "invalid-manifest", 400);
+const agentWritable = (dir: string) => new ProjectSyncError(`Agents can write to ${dir} on the host, so no project can be created in it. Set its mode to 2750, then try again.`, "invalid-manifest", 400);
 type Entry = { path: string; id: string; forgotten?: true };
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -120,7 +121,7 @@ export class MirroredProjects {
       if (shared)
         for (let dir = parent; ; dir = dirname(dir)) {
           let exists = true;
-          try { if (lstatSync(dir).mode & 0o022) throw invalid(); }
+          try { if (lstatSync(dir).mode & 0o022) throw agentWritable(dir); }
           catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; exists = false; }
           if ((exists && inside(dir, home)) || dirname(dir) === dir) break;
         }

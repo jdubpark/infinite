@@ -102,7 +102,7 @@ export function PermissionAgentStatus({ status, loading, stale }: { status: Perm
 
   return <Section title="Permission agent">
     {stale ? <Text style={t.warning} accessibilityLiveRegion="polite">Showing the last received permission status{status.rates ? " and decision rates" : ""}.</Text> : null}
-    <Text style={t.body}>Host readiness: {readyLabel} · Agent: {agentLabel}</Text>
+    <Text style={t.strong}>Host readiness: {readyLabel} · Agent: {agentLabel}</Text>
     {agent === "inactive" ? <Text style={t.note}>The workspace agent handles no requests. Teams with their own delegation can still review eligible prompts.</Text> : null}
     {blockers.map(blocker => <Text key={blocker} style={t.warning}>{blocker}</Text>)}
     {readiness?.ready === false && blockers.length === 0 ? <Text style={t.note}>The host reported no reason for the block.</Text> : null}
@@ -175,4 +175,4 @@ function Coverage({ workspaces, savedProjectGrants }: { workspaces: WorkspaceCov
   </View>;
 }
 
-const s = StyleSheet.create({ group: { gap: 4, marginTop: 4 } });
+const s = StyleSheet.create({ group: { gap: 6, paddingTop: 8, marginTop: 6 } });

@@ -13,6 +13,7 @@ import { useKeyboardPadding } from "../../components/keyboard";
 import { TopBar } from "../../components/Glass";
 import { FloatingNotice } from "../../components/FloatingNotice";
 import { theme } from "../../theme";
+import { ChoicePicker, Disclosure } from "../teams/parts";
 import { DictationNotice, MicButton } from "../../dictation/DictationControls";
 import { useDictation } from "../../dictation/useDictation";
 
@@ -25,6 +26,7 @@ export function Create({ connection }: { connection: Connection }) {
   const [backend, setBackend] = useState<"infinite" | "cmux">(request?.backend ?? "infinite");
   const [provider, setProvider] = useState<string | undefined>(request?.provider);
   const [project, setProject] = useState(request?.projectId ?? "");
+  const [chosen, setChosen] = useState(false);
   const [title, setTitle] = useState(request?.title ?? "");
   const [prompt, setPrompt] = useState(request?.prompt ?? "");
   const [busy, setBusy] = useState(false);
@@ -38,8 +40,11 @@ export function Create({ connection }: { connection: Connection }) {
   const projects = me?.projects ?? [];
   const { data: groupList } = usePoll(() => api<ProjectGroupList>(connection, "/project-groups"), 4000, [connection]);
   const groups = groupList ? visibleGroups(groupList.groups) : null;
-  const selectedGroup = groups && project ? groupContaining(request ? groupList!.groups : groups, project) : undefined;
-  const selectedProject = project && (selectedGroup || projects.some(item => item.id === project)) ? project : groups ? (groups[0] ? preferredCheckout(groups[0])?.projectId : undefined) : projects[0]?.id;
+  const listed = Boolean(project) && (groups ? Boolean(groupContaining(groups, project)) : projects.some(item => item.id === project));
+  const drafted = chosen || Boolean(title.trim() || prompt.trim());
+  const firstProject = groups ? (groups[0] ? preferredCheckout(groups[0])?.projectId : undefined) : projects[0]?.id;
+  const selectedProject = request || listed ? project : project && drafted ? undefined : firstProject;
+  if (selectedProject && selectedProject !== project && (groups || drafted)) setProject(selectedProject);
   const workspaceGroup = groups ? groupContaining(groups, selectedProject ?? "") : undefined;
   const checkouts = workspaceGroup ? checkoutsOf(workspaceGroup) : [];
   const syncs = me?.environment === "cloud";
@@ -74,6 +79,7 @@ export function Create({ connection }: { connection: Connection }) {
     finally { if (mounted.current) { setRefreshingSource(false); refreshDetail(); } }
   }
   const locked = busy || Boolean(request);
+  const chooseProject = (id: string) => { setProject(id); setChosen(true); setSyncError(""); setSourceError(""); };
   const dictation = useDictation({ connection, value: prompt, onChange: setPrompt, maxLength: 24000, disabled: locked });
   async function submit() {
     if (sending.current || !online || me?.role !== "owner" || !selectedProvider || !selectedProject || !title.trim()) return;
@@ -91,40 +97,40 @@ export function Create({ connection }: { connection: Connection }) {
     } finally { sending.current = false; if (mounted.current) setBusy(false); }
   }
   return <View style={[s.fill, s.overlayRoot, { paddingBottom: keyboardPadding }]}>
-    <TopBar backLabel="Sessions" onBack={() => router.replace({ pathname: "/", params: { machine } })} right={<Text style={s.note} numberOfLines={1}>{connection.label || "Selected machine"}</Text>} />
+    <TopBar backLabel="Sessions" onBack={() => router.canGoBack() ? router.back() : router.replace({ pathname: "/(tabs)/sessions", params: { machine } })} right={<Text style={s.note} numberOfLines={1}>{connection.label || "Selected machine"}</Text>} />
     <FloatingNotice position="top" offset={58} message={stale ? me ? "Waiting for a fresh machine connection." : "Can't reach this machine." : null} actions={stale ? <Button compact title="Refresh" secondary onPress={refresh} /> : null} />
     <DictationNotice dictation={dictation} position="top" offset={110} />
     <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled">
-      <Text style={s.title}>New session</Text>
+      <Text style={s.title} accessibilityRole="header">New session</Text>
       <Text style={s.note}>Runs on {me?.machine?.label || connection.label || "this machine"}. The machine must stay online.</Text>
       {me && me.role !== "owner" ? <Text style={s.warning}>An owner key is required to create sessions on this machine.</Text> : null}
       {creation.result ? <View style={s.section}><Text style={s.note}>Session created.</Text><Button title="Open created session" onPress={() => router.replace({ pathname: "/session/[id]", params: { id: creation.result!.id, machine } })} /></View> : null}
-      <Text style={s.label}>Session host</Text>
-      <View style={s.choices}>{(me?.backends ?? ["infinite"]).map(value => <Button key={value} title={value === "cmux" ? "cmux" : "Infinite"} secondary={backend !== value} disabled={locked} onPress={() => { setBackend(value); setProvider(undefined); }} />)}</View>
-      <Text style={s.label}>Project</Text>
+      <Text style={s.label}>Session name</Text>
+      <TextInput accessibilityLabel="Session name" value={title} onChangeText={setTitle} editable={!locked} style={s.input} placeholder="What are you working on?" placeholderTextColor={theme.colors.placeholder} maxLength={100} />
+      <View style={s.labelRow}><Text style={[s.label, s.labelText]}>First request (optional)</Text><MicButton dictation={dictation} size={48} disabled={locked} /></View>
+      <TextInput accessibilityLabel="First request" value={prompt} onChangeText={setPrompt} editable={!locked} multiline style={[s.input, s.prompt]} placeholder="What should the agent do?" placeholderTextColor={theme.colors.placeholder} maxLength={24000} />
+      {prompt ? <Text style={s.note}>Review dictated text before starting.</Text> : null}
+      <ChoicePicker<"infinite" | "cmux"> title="Run in" values={me?.backends ?? ["infinite"]} selected={backend} disabled={locked} label={value => value === "cmux" ? "cmux" : "Infinite"} onSelect={value => { setBackend(value); setProvider(undefined); }} />
       {groups ? <>
-        <View style={s.choices}>{groups.map(group => <Button key={group.id} title={group.name} secondary={workspaceGroup?.id !== group.id} disabled={locked} onPress={() => { const next = preferredCheckout(group)?.projectId; if (next) { setProject(next); setSyncError(""); setSourceError(""); } }} />)}</View>
+        <ChoicePicker title="Project" values={groups.map(group => group.id)} selected={workspaceGroup?.id} disabled={locked}
+          label={(_, index) => groups[index].name} onSelect={value => { const next = preferredCheckout(groups.find(group => group.id === value)!)?.projectId; if (next) chooseProject(next); }} />
         {checkouts.length > 1 ? <>
-          <Text style={s.label}>Checkout</Text>
-          <View style={s.choices}>{checkouts.map(checkout => <Button key={checkout.projectId} title={checkout.name} secondary={selectedProject !== checkout.projectId} disabled={locked} onPress={() => { setProject(checkout.projectId); setSyncError(""); setSourceError(""); }} />)}</View>
+          <ChoicePicker title="Checkout" values={checkouts.map(checkout => checkout.projectId)} selected={selectedProject} disabled={locked}
+            label={(_, index) => checkouts[index].name} onSelect={chooseProject} />
         </> : null}
-      </> : <View style={s.choices}>{projects.map(item => <Button key={item.id} title={item.name} secondary={selectedProject !== item.id} disabled={locked} onPress={() => { setProject(item.id); setSyncError(""); setSourceError(""); }} />)}</View>}
+      </> : <ChoicePicker title="Project" values={projects.map(item => item.id)} selected={selectedProject} disabled={locked}
+          label={(_, index) => projects[index].name} onSelect={chooseProject} />}
+      {project && !selectedProject ? <Text accessibilityRole="alert" style={s.warning}>The project for this draft is no longer listed. Choose another project or show it again.</Text> : null}
       {displayDetail?.source?.mode === "github" ? <>
-        <Text style={s.note} numberOfLines={2}>{sourceLabel(displayDetail.source)}</Text>
-        {me?.role === "owner" && canRefresh(detail?.source) ? <Button busy={refreshingSource} title={refreshLabel(refreshingSource)} secondary disabled={refreshingSource || !online} onPress={() => void refreshSource()} /> : null}
-      </> : displayDetail ? <Text style={s.note} numberOfLines={2}>Synced from laptop {ago(displayDetail.sync.lastSyncedAt)} · applied {ago(displayDetail.sync.appliedAt)}{displayDetail.sync.pendingGeneration ? ` · pending: ${pendingLabel(displayDetail.sync.pendingGeneration)}` : ""}</Text> : null}
+        <Text style={s.note}>{sourceLabel(displayDetail.source)}</Text>
+        {me?.role === "owner" && canRefresh(detail?.source) ? <Disclosure title="Source refresh"><Button busy={refreshingSource} title={refreshLabel(refreshingSource)} secondary disabled={refreshingSource || !online} onPress={() => void refreshSource()} /></Disclosure> : null}
+      </> : displayDetail ? <Text style={s.note}>Synced from laptop {ago(displayDetail.sync.lastSyncedAt)} · applied {ago(displayDetail.sync.appliedAt)}{displayDetail.sync.pendingGeneration ? ` · pending: ${pendingLabel(displayDetail.sync.pendingGeneration)}` : ""}</Text> : null}
       {detail?.sync.pendingGeneration && me?.role === "owner" ? <Button busy={applying} title={detail.sync.pendingGeneration.reason === "cloud-changed" ? "Replace cloud files" : "Apply now"} secondary disabled={applying || !online} onPress={() => confirmApply(detail.sync.pendingGeneration!.reason === "cloud-changed")} /> : null}
       {syncs && syncError ? <Text accessibilityRole="alert" style={s.warning}>{syncError}</Text> : null}
       {syncs && sourceError && !refreshingSource ? <Text accessibilityRole="alert" style={s.warning}>{sourceError}</Text> : null}
-      {me && !projects.length ? <Text style={s.warning}>Add an allowed project to this machine’s Infinite configuration first.</Text> : null}
-      <Text style={s.label}>Agent</Text>
-      <View style={s.choices}>{providers.map(value => <Button key={value} title={PROVIDER_NAMES[value]} secondary={selectedProvider !== value} disabled={locked} onPress={() => setProvider(value)} />)}</View>
-      {me && !providers.length ? <Text style={s.warning}>No agents are configured for this session host.</Text> : null}
-      <Text style={s.label}>Session name</Text>
-      <TextInput accessibilityLabel="Session name" value={title} onChangeText={setTitle} editable={!locked} style={s.input} placeholder="What are you working on?" placeholderTextColor={theme.colors.placeholder} maxLength={100} />
-      <View style={s.labelRow}><Text style={[s.label, s.labelText]}>First request (optional)</Text><MicButton dictation={dictation} size={36} disabled={locked} /></View>
-      <TextInput accessibilityLabel="First request" value={prompt} onChangeText={setPrompt} editable={!locked} multiline style={[s.input, s.prompt]} placeholder="Give the agent an outcome and useful context…" placeholderTextColor={theme.colors.placeholder} maxLength={24000} />
-      <Text style={s.note}>You can use your keyboard’s microphone to dictate. Review the text before starting.</Text>
+      {me && !projects.length ? <Text style={s.warning}>Allow a project in the host configuration first.</Text> : null}
+      <ChoicePicker title="Agent" values={providers} selected={selectedProvider} disabled={locked} label={value => PROVIDER_NAMES[value]} onSelect={value => setProvider(value)} />
+      {me && !providers.length ? <Text style={s.warning}>No agents configured for this host.</Text> : null}
       {creation.message ? <Text accessibilityRole="alert" style={s.warning}>{creation.message}</Text> : null}
       <View style={s.section}><Button busy={busy} title={request && (!busy || retrying) ? "Retry same request" : "Start session"} onPress={() => void submit()} disabled={busy || !online || me?.role !== "owner" || !selectedProvider || !selectedProject || !title.trim()} /></View>
     </ScrollView>
@@ -133,12 +139,12 @@ export function Create({ connection }: { connection: Connection }) {
 const s = StyleSheet.create({
   fill: { flex: 1 },
   overlayRoot: { position: "relative" },
-  body: { padding: 24, gap: 10 }, title: { fontSize: 28, lineHeight: 34, color: theme.colors.ink, fontWeight: "700", letterSpacing: -0.6 },
-  label: { fontSize: 14, fontWeight: "600", color: theme.colors.ink, marginTop: 16 },
-  note: { fontSize: 12, lineHeight: 19, color: theme.colors.mutedInk }, warning: { fontSize: 13, lineHeight: 20, color: theme.colors.warningInk },
-  choices: { flexDirection: "row", flexWrap: "wrap", gap: 8 }, section: { marginVertical: 16, gap: 12 },
-  input: { borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.control, padding: 14, minHeight: 50, color: theme.colors.ink, fontSize: 15 },
-  prompt: { minHeight: 140, textAlignVertical: "top" },
+  body: { paddingHorizontal: 16, paddingTop: 6, paddingBottom: 32, gap: 8 }, title: { fontSize: 22, lineHeight: 27, color: theme.colors.ink, fontWeight: "600", letterSpacing: -0.4 },
+  label: { fontSize: 15, fontWeight: "600", color: theme.colors.ink, marginTop: 16 },
+  note: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk }, warning: { fontSize: 13, lineHeight: 20, color: theme.colors.warningInk },
+  section: { marginVertical: 16, gap: 12 },
+  input: { borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.control, padding: 14, minHeight: 50, color: theme.colors.ink, fontSize: 15, backgroundColor: theme.colors.white },
+  prompt: { minHeight: 112, textAlignVertical: "top" },
   labelRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 16 },
-  labelText: { marginTop: 0 },
+  labelText: { marginTop: 0, flex: 1 },
 });

@@ -39,6 +39,10 @@ export function costLabel(costUsd: number | undefined, unmeasured: number): Cost
   return view.atLeast ? { text: `≥ ${view.text}`, spoken: `at least ${view.text}` } : { text: view.text, spoken: view.text };
 }
 
+export const STAGE_TITLE: Record<Stage, string> = {
+  plan: "Plan", scout: "Scout", build: "Build", integrate: "Integrate", check: "Check", review: "Review", ship: "Ship",
+};
+
 export type TrackStep = { stage: Stage; label: string; phase: "reached" | "active" | "todo" };
 
 export function stageTrack(unit: Pick<Unit, "reached" | "active">): TrackStep[] {
@@ -77,8 +81,6 @@ export function toMonkey(agent: Agent, order: FurOrder, now: number): Monkey {
     name: agent.title.trim() || ROLE_NAME[agent.role], status: STATE_LABEL[agent.state], seen: seenWord(agent, now),
   };
 }
-
-export const monkeyTitle = (monkey: Monkey) => monkey.kind === "orchestrator" ? `${monkey.name} ♛` : monkey.name;
 
 export function seatName(monkey: Pick<Monkey, "name" | "kind" | "agent">, room: number): string {
   if (nameFits(monkey.name, room)) return monkey.name;
@@ -153,13 +155,14 @@ export function foldedLabel(folded: Folded, open: boolean): string {
   return `${foldedLine(folded, ", ")}. ${roles}. ${open ? "Hide them" : "Show them"}`;
 }
 
-export type TreeNote = { text: string; hot: boolean };
+export type TreeNote = { text: string; hot: boolean; icon: "needs-you" | "waiting" };
 export type Branch = { key: string; teamId?: string; title?: string; branch?: string; status?: string; track?: TrackStep[]; trackLabel?: string; monkeys: Monkey[]; note?: TreeNote };
 export type Tree = {
   key: string;
   kind: Swarm["kind"];
   id: string;
   title: string;
+  subtitle: string;
   detail: string;
   cost?: CostLabel;
   boss?: Monkey;
@@ -174,7 +177,7 @@ const HOLD_LABEL: Record<Hold, string> = { input: TEAM_LABELS["needs-input"], pa
 export function unitNote(unit: Unit): TreeNote | undefined {
   const text = unit.waitReasons[0]?.summary ?? (unit.hold ? HOLD_LABEL[unit.hold] : undefined);
   if (!text) return undefined;
-  return { text, hot: unit.hold === "input" || [...unit.agents, ...unit.side].some(agent => agent.state === "needs-you" || agent.state === "fault") };
+  return { text, icon: unit.hold === "input" ? "needs-you" : "waiting", hot: unit.hold === "input" || [...unit.agents, ...unit.side].some(agent => agent.state === "needs-you" || agent.state === "fault") };
 }
 
 export function unitMonkeys(unit: Unit, order: FurOrder, now: number): Monkey[] {
@@ -184,9 +187,10 @@ export function unitMonkeys(unit: Unit, order: FurOrder, now: number): Monkey[] 
 export function buildTrees(model: SwarmModel, context: TreeContext): Tree[] {
   const order = furOrder(context.teams);
   const branchOf = new Map(context.teams.map(team => [team.id, team.branch]));
+  const stage = (unit: Unit) => unit.active ? STAGE_TITLE[unit.active] : trackLabel(unit);
   const unitBranch = (unit: Unit, titled: boolean): Branch => unit.live ? {
     key: unit.id, teamId: unit.id, title: titled ? unit.title : undefined, branch: branchOf.get(unit.id)?.trim() || undefined,
-    track: stageTrack(unit), trackLabel: trackLabel(unit), monkeys: unitMonkeys(unit, order, context.now), note: unitNote(unit),
+    track: stageTrack(unit), trackLabel: stage(unit), monkeys: unitMonkeys(unit, order, context.now), note: unitNote(unit),
   } : { key: unit.id, teamId: unit.id, title: unit.title, status: TEAM_LABELS[unit.status], monkeys: [] };
   const ghostBranch = (ghost: Ghost): Branch => {
     const state = ghost.status === "blocked" ? "Blocked" : "Queued";
@@ -202,30 +206,28 @@ export function buildTrees(model: SwarmModel, context: TreeContext): Tree[] {
         return {
           ...base, title: swarm.title, cost: unread ? undefined : base.cost,
           boss: swarm.coordinator ? toMonkey(swarm.coordinator, order, context.now) : undefined,
+          subtitle: unread ? "Details unavailable" : "",
           detail: [unread ? "Details unavailable" : "Mission", plural(swarm.units.length, "team"), plural(agents.length, "agent")].join(" · "),
           branches: [...swarm.units.map(unit => unitBranch(unit, true)), ...swarm.ghosts.map(ghostBranch)],
         };
       }
       case "team": {
-        const about = swarm.units.flatMap(unit => [context.projectName(unit.projectId), unit.goalCycle === undefined ? "" : `goal cycle ${unit.goalCycle}`]);
+        const about = swarm.units.flatMap(unit => [context.projectName(unit.projectId), unit.goalCycle === undefined ? "" : `goal cycle ${unit.goalCycle}`, unit.live ? stage(unit) : ""]).filter(Boolean);
         return {
           ...base, title: swarm.title,
-          detail: [...about, plural(agents.length, "agent")].filter(Boolean).join(" · "),
+          subtitle: about.join(" · "),
+          detail: [...about, plural(agents.length, "agent")].join(" · "),
           branches: swarm.units.map(unit => unitBranch(unit, false)),
         };
       }
       case "solo":
-        return { ...base, title: "Solo sessions", detail: plural(agents.length, "session"), branches: [{ key: "solo", monkeys: swarm.loose.map(agent => toMonkey(agent, order, context.now)) }] };
+        return { ...base, title: "Solo sessions", subtitle: "", detail: plural(agents.length, "session"), branches: [{ key: "solo", monkeys: swarm.loose.map(agent => toMonkey(agent, order, context.now)) }] };
     }
   };
   return model.live.map(tree).sort((a, b) => a.rank - b.rank);
 }
 
 export const treeMonkeys = (tree: Tree): Monkey[] => [...(tree.boss ? [tree.boss] : []), ...tree.branches.flatMap(branch => branch.monkeys)];
-
-export function mascotState(model: SwarmModel): AgentState {
-  return model.totals.waitingOnPerson > 0 ? "needs-you" : model.totals.byState.working > 0 ? "working" : "waiting";
-}
 
 const STRIP: AgentState[] = ["needs-you", "fault", "in-review", "working", "waiting", "queued", "reported", "stopped"];
 const ALWAYS_COUNTED: AgentState[] = ["needs-you", "working"];

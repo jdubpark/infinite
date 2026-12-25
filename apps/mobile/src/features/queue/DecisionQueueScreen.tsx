@@ -87,6 +87,7 @@ export function DecisionQueueScreen({ connection, requested }: { connection: Con
     if (decision.key === active?.key && canAnswer && send) run.send(send.path, send.label, send.revision, send.fields);
   };
 
+  const source = active && [projectName(active.origin.projectId), active.origin.team?.title].filter(Boolean).join(" · ");
   return <View style={s.fill}>
     <TopBar backLabel="Home" onBack={back} right={<LiveStatus online={feed.online} loading={feed.loading} seen={feed.seen} stale={feed.stale} />} />
     {feed.stale && feed.decisions ? <Text style={t.banner}>Offline · answers stay off until the queue refreshes.</Text> : null}
@@ -94,20 +95,20 @@ export function DecisionQueueScreen({ connection, requested }: { connection: Con
       refreshControl={<RefreshControl refreshing={feed.refreshing} onRefresh={feed.refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       <Text style={s.title} accessibilityRole="header">Decisions</Text>
       {recorded ? <Text style={t.note} accessibilityRole="alert" accessibilityLiveRegion="polite">{recorded}</Text> : null}
-      {feed.unavailable ? <Text style={t.body} accessibilityRole="alert">This host has no decision queue. Update it to answer decisions here.</Text>
-        : !feed.decisions ? <Text style={t.note} accessibilityRole="alert">{feed.loading ? "Reading decisions…" : "The decision queue could not be read. Pull down to try again."}</Text>
+      {feed.unavailable ? <Text style={t.body} accessibilityRole="alert">Update the host to use the decision queue.</Text>
+        : !feed.decisions ? <Text style={t.note} accessibilityRole="alert">{feed.loading ? "Reading decisions…" : "Could not load decisions. Pull down to retry."}</Text>
         : state.openingKey ? <>
           <Text style={t.body} accessibilityRole="alert">This request is no longer in the queue.</Text>
           {state.decisions.length ? <Button title="Review remaining decisions" onPress={() => setState(createQueueState(state.decisions))} /> : null}
         </>
-        : !active ? <Text style={s.empty}>No decisions waiting.</Text>
+        : !active ? <Text style={s.empty}>No pending decisions.</Text>
         : <>
-          <Text style={s.count} accessibilityLiveRegion="polite">Decision {index + 1} of {state.decisions.length} · waiting {waited}</Text>
+          <Text style={s.count} accessibilityLiveRegion="polite">{index + 1} of {state.decisions.length}{waited ? ` · waiting ${waited}` : ""}</Text>
           <View style={s.card}>
             <Text style={s.kind}>{kindLabel(active)}</Text>
             <Text style={s.origin} numberOfLines={2}>{active.origin.title}</Text>
-            <Text style={t.note}>{[projectName(active.origin.projectId), active.origin.team ? `Team ${active.origin.team.title}` : ""].filter(Boolean).join(" · ")}</Text>
-            {active.kind === "team" && active.held ? <Text style={t.warning}>A halt holds this team. Your answer is kept and work continues when the team resumes.</Text> : null}
+            {source ? <Text style={t.note}>{source}</Text> : null}
+            {active.kind === "team" && active.held ? <Text style={t.warning}>Team halted. Your answer is saved until work resumes.</Text> : null}
             {gate?.kind === "blocked" ? <Text style={t.warning} accessibilityRole="alert">{gate.note}</Text> : null}
             {active.kind === "session" ? <>
               {active.reviewReason ? <Text style={t.note}>{active.reviewReason}</Text> : null}
@@ -115,9 +116,9 @@ export function DecisionQueueScreen({ connection, requested }: { connection: Con
                 ? <RequestSummary key={activeKey} prompt={active.prompt} titleStyle={s.question} detailStyle={t.mono} />
                 : <QueueSessionAnswer key={activeKey} connection={connection} decision={active} permitted={permitted} online={canAnswer}
                 onClosed={() => settle(active.key)} onSending={setSessionSending} onOpenSession={() => openSession(active.origin.id)} />}
-              <Button compact secondary title="Open session" onPress={() => openSession(active.origin.id)} />
+              <Button compact secondary glyph="terminal" title="Open session" onPress={() => openSession(active.origin.id)} />
               {active.prompt.kind === "permission" && me.data && decisionLogAvailable(me.data)
-                ? <Button compact secondary title="Permission agent status" disabled={navigationLocked}
+                ? <Button compact secondary glyph="shield" title="Permission agent status" disabled={navigationLocked}
                   onPress={() => router.push({ pathname: "/permissions", params: { machine } })} />
                 : null}
             </> : <>
@@ -133,11 +134,11 @@ export function DecisionQueueScreen({ connection, requested }: { connection: Con
               </View> : null}
             </>}
           </View>
-          {state.activeLeft ? <Text style={t.note} accessibilityRole="alert">The decision shown before is no longer in the queue.</Text> : null}
-          <View style={s.nav}>
-            <View style={s.navButton}><Button compact secondary title="Previous" disabled={index <= 0 || navigationLocked} onPress={() => setState(previous => moveQueue(previous, -1))} /></View>
-            <View style={s.navButton}><Button compact secondary title="Skip" disabled={index >= state.decisions.length - 1 || navigationLocked} onPress={() => setState(previous => moveQueue(previous, 1))} /></View>
-          </View>
+          {state.activeLeft ? <Text style={t.note} accessibilityRole="alert">The previous request left the queue.</Text> : null}
+          {state.decisions.length > 1 ? <View style={s.nav}>
+            <View style={s.navButton}><Button secondary glyph="back" title="Previous" disabled={index <= 0 || navigationLocked} onPress={() => setState(previous => moveQueue(previous, -1))} /></View>
+            <View style={s.navButton}><Button secondary title="Skip" disabled={index >= state.decisions.length - 1 || navigationLocked} onPress={() => setState(previous => moveQueue(previous, 1))} /></View>
+          </View> : null}
         </>}
     </ScrollView>
   </View>;
@@ -149,7 +150,7 @@ const s = StyleSheet.create({
   title: { fontSize: 28, lineHeight: 34, fontWeight: "700", color: theme.colors.ink, letterSpacing: -0.6, marginTop: 4 },
   empty: { paddingVertical: 32, fontSize: 15, color: theme.colors.mutedInk, textAlign: "center" },
   count: { fontSize: 13, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"], marginTop: 6 },
-  card: { gap: 9, padding: 14, borderRadius: theme.radius.card, backgroundColor: theme.colors.white, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  card: { gap: 10, paddingVertical: 16, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule },
   kind: { fontSize: 12, fontWeight: "700", color: theme.colors.warningInk },
   origin: { fontSize: 18, lineHeight: 24, fontWeight: "600", color: theme.colors.ink, letterSpacing: -0.2 },
   question: { fontSize: 16, fontWeight: "600", lineHeight: 23, color: theme.colors.ink },

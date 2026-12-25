@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -18,7 +18,6 @@ import {
   type SessionDetail,
 } from "../../api/client";
 import { useLive } from "../../api/useLive";
-import { Avatar } from "../../components/Avatar";
 import { Button } from "../../components/Button";
 import { useKeyboardPadding } from "../../components/keyboard";
 import { Composer, ControlDock, type ComposerAccess } from "../../components/Composer";
@@ -26,13 +25,14 @@ import { DecisionCard } from "../../components/DecisionCard";
 import { MomentRow } from "../../components/MomentRow";
 import { FloatingNotice } from "../../components/FloatingNotice";
 import { NowCard } from "../../components/NowCard";
-import { Chip, GlassButton, LiveStatus, Segmented, TopBar } from "../../components/Glass";
+import { Chip, GlassButton, LiveStatus, TopBar } from "../../components/Glass";
 import { Glyph, StatusIcon } from "../../components/Icon";
 import { StatePill } from "../../components/StatePill";
 import { theme } from "../../theme";
 import { DictationNotice } from "../../dictation/DictationControls";
 import { useDictation } from "../../dictation/useDictation";
 import { ROLE_NAMES } from "../teams/model";
+import { ChoicePicker } from "../teams/parts";
 import { MissionManagedLine } from "../board/MissionManagedLine";
 import { HaltBanner } from "../halt/HaltBanner";
 import { Context } from "./Context";
@@ -44,6 +44,9 @@ import { useControlSync, useSessionControl } from "./useSessionControl";
 import { useSignals } from "./useSignals";
 import { useSteering } from "./useSteering";
 
+const views = ["chat", "activity", "files", "context", "details"] as const;
+const viewNames = { chat: "Chat", activity: "Activity", files: "Files", context: "Context", details: "Details" };
+
 export function Brief({
   connection,
   id,
@@ -53,7 +56,8 @@ export function Brief({
 }) {
   const router = useRouter();
   const keyboardPadding = useKeyboardPadding();
-  const [tab, setTab] = useState<"chat" | "activity" | "files" | "context">("chat");
+  const body = useRef<ScrollView>(null);
+  const [tab, setTab] = useState<typeof views[number]>("chat");
   const [conversationStale, setConversationStale] = useState(false);
   const [composerHeight, setComposerHeight] = useState(0);
   const control = useSessionControl(connection, id);
@@ -170,7 +174,7 @@ export function Brief({
       : { kind: "take", holder: control.holder?.label, busy: control.busy, disabled: !online, onTake: () => void takeControl(Boolean(control.holder)) };
   function back() {
     if (router.canGoBack()) router.back();
-    else router.replace({ pathname: "/", params: { machine: connectionKey(connection) } });
+    else router.replace({ pathname: "/(tabs)/sessions", params: { machine: connectionKey(connection) } });
   }
   function openTerminal() {
     router.push({ pathname: "/session/[id]/terminal", params: { id, machine: connectionKey(connection) } });
@@ -183,12 +187,21 @@ export function Brief({
     execution.location === "cloud" ? "Cloud handoff complete" : execution.cloudReady ? "Ready for cloud handoff" : "Preparing cloud handoff",
     execution.checkpoint ? `Checkpoint ${Math.max(0, Math.floor(((poll?.receivedAt ?? 0) - Date.parse(execution.checkpoint.capturedAt)) / 1000))}s ago` : "",
     execution.reason ?? "",
-    execution.reconciliation ? "Laptop edits preserved; cloud copy available for reconciliation" : "",
+    execution.reconciliation ? "Laptop edits are saved. You can reconcile them with the cloud copy." : "",
   ].filter(Boolean).join(" · ") : "";
 
   return (
     <View style={[s.fill, s.overlayRoot, { paddingBottom: keyboardPadding }]}>
-      <TopBar backLabel="Sessions" onBack={back} right={<>
+      <TopBar backLabel="Sessions" onBack={back} title={session ? (
+        <ChoicePicker title="Session view" values={views} selected={tab} inlineLabel={viewNames[tab]}
+          onSelect={next => {
+            if (next === tab) return;
+            setTab(next);
+            body.current?.scrollTo({ y: 0, animated: false });
+          }}
+          label={value => value === "activity" ? `Activity (${moments.length})`
+            : value === "details" && me?.role === "owner" && !session.team && !missionId ? "Details and session actions" : viewNames[value]} />
+      ) : undefined} right={<>
         <LiveStatus online={online} seen={seen} stale={stale} />
         <GlassButton glyph="terminal" label="Open terminal" onPress={openTerminal} />
       </>} />
@@ -202,33 +215,33 @@ export function Brief({
         </View>
       ) : (
         <>
-          <View style={s.head}>
-            <Text style={s.title} numberOfLines={2}>
-              {session.reading?.title?.text ?? session.title}
-            </Text>
-            <View style={s.chips}>
-              <StatePill state={session.attention.state} />
-              <Chip icon={<Avatar label={PROVIDER_NAMES[session.provider]} provider={session.provider} size={16} />}
-                label={`${PROVIDER_NAMES[session.provider]}${session.backend === "cmux" ? " · cmux" : ""}`} />
-              {session.team ? <Chip icon={<Glyph name="people" size={13} color={theme.colors.mutedInk} />} label={`${ROLE_NAMES[session.team.role]} · rev ${session.team.revision}`}
-                accessibilityLabel={`${ROLE_NAMES[session.team.role]} in a team. Open team`}
-                onPress={() => router.push({ pathname: "/team/[id]", params: { id: session.team!.runId, machine: connectionKey(connection) } })} /> : null}
-              <Chip label={sourceLabel(session.attention.hooks, session.attention.source)} accessibilityLabel={`Status source: ${sourceLabel(session.attention.hooks, session.attention.source)}`} />
-              {session.archivedAt ? <Chip kind="backlog" label="Archived" /> : null}
-              {me?.role === "viewer" ? <Chip label="View only" /> : null}
-            </View>
-            <Text style={s.small} numberOfLines={1}>
-              {toolsOn} · {online ? seen : seen ? `cached ${seen}` : "waiting…"}
-            </Text>
-            {tools ? <Text style={s.small} numberOfLines={1}>{tools}</Text> : null}
-            <HaltBanner connection={connection} place={{ projectIds: session.projectId ? [session.projectId] : [] }} style={s.halt} />
-          </View>
           <ScrollView
+            ref={body}
             style={s.fill}
             contentContainerStyle={s.scrollBody}
             keyboardShouldPersistTaps="handled"
             refreshControl={<RefreshControl refreshing={false} onRefresh={refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}
           >
+            <View style={s.head}>
+              <Text style={s.title} accessibilityRole="header" numberOfLines={3}>
+                {session.reading?.title?.text ?? session.title}
+              </Text>
+              {prompt || session.team || session.archivedAt || me?.role === "viewer" ? <View style={s.chips}>
+                {prompt ? <StatePill state={session.attention.state} /> : null}
+                {session.team ? <Chip icon={<Glyph name="people" size={13} color={theme.colors.mutedInk} />} label={`${ROLE_NAMES[session.team.role]} · rev ${session.team.revision}`}
+                  accessibilityLabel={`${ROLE_NAMES[session.team.role]} in a team. Open team`}
+                  onPress={() => router.push({ pathname: "/team/[id]", params: { id: session.team!.runId, machine: connectionKey(connection) } })} /> : null}
+                {session.archivedAt ? <Chip kind="backlog" label="Archived" /> : null}
+                {me?.role === "viewer" ? <Text style={s.small}>View only</Text> : null}
+              </View> : null}
+              <Text style={s.small}>
+                {PROVIDER_NAMES[session.provider]}{session.backend === "cmux" ? " · cmux" : ""} · {new URL(connection.url).host} · {online ? seen : seen ? `cached ${seen}` : "waiting…"}
+                {execution ? ` · ${execution.location === "cloud" ? "Cloud" : "Laptop"} ${execution.state === "online" ? "connected" : execution.state}` : ""}
+              </Text>
+              {execution?.reason ? <Text style={s.notice}>{execution.reason}</Text> : null}
+              {execution?.reconciliation ? <Text style={s.notice}>Laptop edits preserved; cloud copy available for reconciliation</Text> : null}
+              <HaltBanner connection={connection} place={{ projectIds: session.projectId ? [session.projectId] : [] }} style={s.halt} />
+            </View>
             {prompt && session.team && !missionId ? (
               <View style={s.pointer}>
                 <View style={s.pointerHead}>
@@ -261,13 +274,14 @@ export function Brief({
                 onOpenTerminal={openTerminal}
               />
             )}
-            <Segmented style={s.tabs} value={tab} onChange={setTab} options={[
-              { value: "chat", label: "Chat" },
-              { value: "activity", label: "Activity", count: moments.length },
-              { value: "files", label: "Files" },
-              { value: "context", label: "Context" },
-            ]} />
-            {tab === "chat" ? <Conversation connection={connection} id={id} onStaleChange={setConversationStale} /> : tab === "files" ? <Files connection={connection} id={id} online={online} /> : tab === "context" ? <Context connection={connection} session={session} role={me?.role} online={online} /> : <>
+            {session.team || missionId ? null : <Lifecycle connection={connection} session={session} role={me?.role} online={online} control={control.lease?.id} refresh={refresh} actionsShown={tab === "details"} />}
+            {tab === "chat" ? <Conversation connection={connection} id={id} onStaleChange={setConversationStale} /> : tab === "files" ? <Files connection={connection} id={id} online={online} /> : tab === "context" ? <Context connection={connection} session={session} role={me?.role} online={online} /> : tab === "details" ? <View style={s.source}>
+              <Text selectable style={s.small}>{session.title}</Text>
+              <Text selectable style={s.small}>Session ID · {id}</Text>
+              <Text style={s.small}>Status · {sourceLabel(session.attention.hooks, session.attention.source)}</Text>
+              <Text style={s.small}>Runs on {toolsOn}{session.pid ? ` · PID ${session.pid}` : ""}</Text>
+              {tools ? <Text style={s.small}>{tools}</Text> : null}
+            </View> : <>
             {moments.length ? (
               <View>
                 {moments.map((m) => (
@@ -277,7 +291,7 @@ export function Brief({
             ) : (
               <View style={s.emptyTimeline}>
                 <Text style={s.placeholder}>
-                  Nothing recorded yet. Signals appear here as the agent works.
+                  No activity recorded yet.
                 </Text>
                 {session.attention.hooks === "none" && session.attention.source !== "protocol" ? (
                   <Text style={s.placeholder}>
@@ -287,7 +301,6 @@ export function Brief({
               </View>
             )}
             </>}
-            {session.team || missionId ? null : <Lifecycle connection={connection} session={session} role={me?.role} online={online} control={control.lease?.id} refresh={refresh} />}
           </ScrollView>
           <View onLayout={(event) => setComposerHeight(event.nativeEvent.layout.height)}>
           {missionId ? (
@@ -346,15 +359,15 @@ const s = StyleSheet.create({
   fill: { flex: 1 },
   overlayRoot: { position: "relative" },
   noticeActions: { flexDirection: "row", gap: 6 },
-  small: { fontSize: 12, lineHeight: 17, color: theme.colors.mutedInk },
+  small: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
   empty: { padding: 30, gap: 15, alignItems: "center" },
-  head: { paddingHorizontal: 16, paddingBottom: 6, gap: 5 },
+  head: { paddingBottom: 6, gap: 5 },
   halt: { marginTop: 3 },
-  title: { fontSize: 21, lineHeight: 26, fontWeight: "600", color: theme.colors.ink, letterSpacing: -0.4 },
-  chips: { flexDirection: "row", flexWrap: "wrap", gap: 5 },
+  source: { gap: 6, paddingVertical: 8 },
+  title: { fontSize: 22, lineHeight: 27, fontWeight: "600", color: theme.colors.ink, letterSpacing: -0.4 },
+  chips: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 7 },
   scrollBody: { paddingHorizontal: 16, paddingTop: 4, paddingBottom: 16, gap: 8 },
-  tabs: { marginTop: 2 },
-  notice: { fontSize: 12, lineHeight: 18, color: theme.colors.warningInk },
+  notice: { fontSize: 13, lineHeight: 19, color: theme.colors.warningInk },
   emptyTimeline: { gap: 4, paddingVertical: 8 },
   placeholder: { fontSize: 13, lineHeight: 20, color: theme.colors.mutedInk },
   managed: {

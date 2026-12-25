@@ -21,6 +21,7 @@ export type RandomBytes = (length: number) => Uint8Array;
 export type RemoteMethod = "GET" | "POST" | "PUT" | "DELETE";
 export interface ClientHello { type: "hello"; version: 1; machineId: string; nonce: string; proof: string }
 export interface ServerHello { type: "welcome"; version: 1; machineId: string; nonce: string; proof: string }
+export interface Refusal { type: "refused"; version: 1 }
 export interface CipherFrame { type: "ciphertext"; seq: number; data: string }
 export interface RemoteRequest {
   type: "request"; id: string; token: string; method: RemoteMethod; path: string;
@@ -119,6 +120,15 @@ export function matchesClientHello(key: Uint8Array, hello: ClientHello): boolean
 
 function transcript(client: ClientHello, server: Pick<ServerHello, "machineId" | "nonce">): Uint8Array {
   return encode(JSON.stringify([domain, client.machineId, server.machineId, client.nonce, server.nonce, client.proof]));
+}
+
+export function createRefusal(): Refusal {
+  return { type: "refused", version: REMOTE_VERSION };
+}
+
+export function isRefusal(value: unknown): value is Refusal {
+  const frame = object(value);
+  return frame.type === "refused" && frame.version === REMOTE_VERSION && Object.keys(frame).length === 2;
 }
 
 export function createServerHello(key: Uint8Array, client: ClientHello, machineId: string, random: RandomBytes = systemRandomBytes): ServerHello {

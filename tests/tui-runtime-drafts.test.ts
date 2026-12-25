@@ -7,6 +7,7 @@ import type { BoardSnapshot, QueueDecision, WorkbenchState, WorkspaceId } from "
 import { makeDestructiveDecision, makeMockApi, MockTtyInput, MockTtyOutput, waitForCondition } from "./fixtures/tui-runtime.js";
 
 const escape = "\x1b[27u";
+const boardKey = "\x1b[49;5u";
 const decisionsKey = "\x1b[50;5u";
 const since = "2026-12-16T00:00:00Z";
 
@@ -53,9 +54,15 @@ async function openWorkbench(t: TestContext, initial: QueueDecision[], options: 
     }],
   };
   let decisions = initial;
+  let failPoll = false;
+  let elapsed = 0;
   const { api, requests, refetch } = makeMockApi({
     board,
-    onGet: path => path === "/decision-queue" ? { decisions } : undefined,
+    onGet: path => {
+      if (path !== "/decision-queue") return;
+      if (failPoll) throw new Error("Queue unavailable");
+      return { decisions };
+    },
     onPost: (_path, _body, attempt) => {
       if (options.failFirstPost && attempt === 1) throw new Error("Connection lost");
       return { ok: true };
@@ -66,6 +73,7 @@ async function openWorkbench(t: TestContext, initial: QueueDecision[], options: 
     api, stdin, stdout, role: "owner", activeProjectId: "project",
     projects: [{ id: "project", name: "Project", repoProjectIds: ["repo"] }],
     initialWorkspace: options.workspace ?? "decisions", frameIntervalMs: 60_000,
+    now: () => Date.now() + elapsed,
     probeAppearance: false, installSignalHandlers: false, signal: abort.signal,
     onStateChange: next => { latest = next; },
     draftStoreFactory: scope => ({
@@ -88,7 +96,25 @@ async function openWorkbench(t: TestContext, initial: QueueDecision[], options: 
     paint();
   };
   const screen = () => stdout.vt.text();
+  const receipt = () => stdout.vt.line(stdout.rows - 5).trim();
   const posts = () => requests.filter(r => r.method === "POST");
+  const failAnswer = async (request: QueueDecision, keys = "1") => {
+    send(keys + "\r");
+    await waitForCondition(() => state().mutations.entries[decisionTargetKey(request.key)]?.state === "uncertain");
+    paint();
+    const post = posts().at(-1)!;
+    const { requestId } = post.body as { requestId: string };
+    return { post, prefix: `▲ Delivery unconfirmed (req ${requestId.slice(0, 8)}) · ` };
+  };
+  const stale = async () => {
+    failPoll = true;
+    refetch();
+    await waitForCondition(() => !state().freshness.mutationsAllowed);
+    elapsed += state().freshness.graceMs;
+    refetch();
+    await waitForCondition(() => state().freshness.phase === "stale");
+    paint();
+  };
   const choices = () => posts().map(({ path, body }) => [path, (body as { option: number }).option]);
   const answers = () => posts().map(({ path, body }) => {
     const { revision, text } = body as Record<string, unknown>;
@@ -109,7 +135,7 @@ async function openWorkbench(t: TestContext, initial: QueueDecision[], options: 
     assert.deepEqual(answers(), [[target.answerPath, target.revision, text]]);
   };
   paint();
-  return { send, paint, resize, screen, stdout, state, posts, choices, answers, update, review };
+  return { send, paint, resize, screen, stdout, state, requests, posts, choices, answers, update, review, receipt, failAnswer, stale };
 }
 
 test("destructive confirmation requires the question row", async t => {
@@ -298,6 +324,336 @@ test("clearing a stale draft preserves the next option key", async t => {
   ui.send("\x03" + "2");
   ui.send("\r");
   assert.deepEqual(ui.answers(), [[changed.answerPath, 2, "No"]]);
+});
+
+const retryHere = "Enter retries exact request · Esc cancels after review";
+const openRequest = "open its request on the Decisions page to retry or cancel";
+const enlarge = "enlarge the terminal to retry · Esc cancels after review";
+const leftHere = "its request left the queue · Esc discards after review";
+const leftElsewhere = "its request left the queue · discard it on the Decisions page";
+
+test("the board directs an unconfirmed answer to the decisions page", async t => {
+  const ui = await openWorkbench(t, [a], { workspace: "board", failFirstPost: true });
+  ui.send(decisionsKey);
+  const { prefix, post } = await ui.failAnswer(a);
+  ui.send(boardKey);
+  assert.equal(ui.receipt(), prefix + openRequest);
+  ui.send(escape);
+  assert.equal(ui.state().mutations.entries[decisionTargetKey(a.key)]?.state, "uncertain");
+  ui.send("\r");
+  assert.deepEqual(ui.posts(), [post]);
+  ui.send(decisionsKey);
+  assert.equal(ui.receipt(), prefix + retryHere);
+  ui.resize(120, 10);
+  assert.equal(ui.receipt(), prefix + enlarge);
+  ui.send("\r");
+  assert.deepEqual(ui.posts(), [post]);
+  ui.resize(120, 36);
+  assert.equal(ui.receipt(), prefix + retryHere);
+  ui.send("\r");
+  assert.deepEqual(ui.posts(), [post, post]);
+});
+
+test("escape returns from the source before it cancels an unconfirmed answer", async t => {
+  const ui = await openWorkbench(t, [a], { failFirstPost: true });
+  const { prefix, post } = await ui.failAnswer(a);
+  ui.send("o");
+  assert.equal(ui.state().navigationStack.at(-1)?.kind, "deep");
+  assert.equal(ui.receipt(), prefix + openRequest);
+  ui.send("\r");
+  assert.deepEqual(ui.posts(), [post]);
+  ui.send(escape);
+  assert.deepEqual(ui.state().navigationStack, [{ kind: "workspace", workspace: "decisions" }]);
+  assert.equal(ui.state().mutations.entries[decisionTargetKey(a.key)]?.state, "uncertain");
+  assert.equal(ui.receipt(), prefix + retryHere);
+  ui.send(escape);
+  assert.deepEqual(ui.state().mutations.entries, {});
+  assert.ok(!ui.receipt().includes("Delivery unconfirmed"));
+  assert.deepEqual(ui.posts(), [post]);
+});
+
+test("a departed decision takes priority over an older unconfirmed mission", async t => {
+  const ui = await openWorkbench(t, [a], { failFirstPost: true });
+  ui.send("/mission Review the build\r");
+  await waitForCondition(() => Object.values(ui.state().mutations.entries).some(e => e.kind === "mission-create" && e.state === "uncertain"));
+  const mission = ui.posts()[0]!;
+  const { requestId } = mission.body as { requestId: string };
+  const other = `▲ Delivery unconfirmed (req ${requestId.slice(0, 8)}) · check its result before sending again`;
+  ui.send(escape);
+  assert.equal(ui.receipt(), other);
+  const { prefix, post } = await ui.failAnswer(a);
+  await ui.update();
+  ui.paint();
+  assert.equal(ui.receipt(), prefix + leftHere);
+  ui.send("\r");
+  assert.deepEqual(ui.posts(), [mission, post]);
+  ui.send(escape);
+  assert.equal(ui.receipt(), other);
+  ui.send("\r" + escape + "\x12\x18");
+  assert.deepEqual(Object.values(ui.state().mutations.entries).map(e => e.requestId), [requestId]);
+  assert.equal(ui.receipt(), other);
+  assert.deepEqual(ui.posts(), [mission, post]);
+});
+
+test("locked drafts offer mark unsent and discard only in composer focus", async t => {
+  for (const key of ["\x12", "\x18"]) {
+    const ui = await openWorkbench(t, [a], { failFirstPost: true });
+    const { prefix, post } = await ui.failAnswer(a, "cHold this");
+    const shortcuts = "Ctrl+R mark unsent · Ctrl+X discard";
+    const focus = "focus the composer to mark unsent or discard";
+    assert.equal(ui.receipt(), prefix + "read-only lock · Enter retries · " + shortcuts);
+    ui.send(escape);
+    assert.equal(ui.receipt(), prefix + "read-only lock · " + focus);
+    assert.ok(!ui.screen().includes("Ctrl+R") && !ui.screen().includes("Ctrl+X"));
+    ui.send("\x12\x18");
+    assert.equal(ui.receipt(), prefix + "read-only lock · " + focus);
+    await ui.update(changed);
+    ui.paint();
+    assert.equal(ui.receipt(), prefix + "not the request shown here · " + focus);
+    ui.send("\r");
+    assert.deepEqual(ui.posts(), [post]);
+    ui.send("c");
+    assert.equal(ui.receipt(), prefix + "not the request shown here · " + shortcuts);
+    ui.send("\r");
+    assert.deepEqual(ui.posts(), [post]);
+    ui.send(key);
+    assert.deepEqual(ui.state().mutations.entries, {});
+    assert.ok(!ui.receipt().includes("Delivery unconfirmed"));
+    assert.equal(ui.screen().includes("Hold this"), key === "\x12");
+    assert.deepEqual(ui.posts(), [post]);
+  }
+});
+
+test("a locked reply names enter only where enter retries it", async t => {
+  const hint = "[Enter] Retry exact request · [Esc] Cancel";
+  const shortcuts = "Ctrl+R mark unsent · Ctrl+X discard";
+  const typing = await openWorkbench(t, [a], { failFirstPost: true });
+  typing.send("\x02");
+  const typed = await typing.failAnswer(a, "cHold this");
+  assert.equal(typing.state().focus, "composer");
+  assert.equal(typing.receipt(), typed.prefix + "read-only lock · Enter retries · " + shortcuts);
+  assert.ok(typing.screen().includes("see the line below") && !typing.screen().includes(hint));
+  typing.send("\r");
+  assert.deepEqual(typing.posts(), [typed.post, typed.post]);
+
+  const page = await openWorkbench(t, [a], { failFirstPost: true });
+  page.send("\x02");
+  const paged = await page.failAnswer(a, "cHold this");
+  page.send(escape);
+  assert.equal(page.state().focus, "navigation");
+  assert.ok(page.screen().includes(hint));
+  page.send("\r");
+  assert.deepEqual(page.posts(), [paged.post, paged.post]);
+
+  const locked = await openWorkbench(t, [a], { failFirstPost: true });
+  locked.send("\x02");
+  const held = await locked.failAnswer(a, "cHold this");
+  await locked.stale();
+  assert.equal(locked.receipt(), held.prefix + "read-only lock · " + shortcuts);
+  assert.ok(!locked.screen().includes(hint));
+  locked.send("\r");
+  assert.deepEqual(locked.posts(), [held.post]);
+});
+
+test("the card and receipt withhold retry while the composer has focus", async t => {
+  const ui = await openWorkbench(t, [a], { failFirstPost: true });
+  ui.send("\x02");
+  const { prefix, post } = await ui.failAnswer(a);
+  const hint = "[Enter] Retry exact request · [Esc] Cancel";
+  assert.ok(ui.screen().includes(hint));
+  ui.send("c");
+  assert.equal(ui.receipt(), prefix + "Esc returns to the request");
+  assert.ok(ui.screen().includes("see the line below") && !ui.screen().includes(hint));
+  ui.send("\r");
+  assert.deepEqual(ui.posts(), [post]);
+  ui.send(escape);
+  assert.equal(ui.state().focus, "navigation");
+  assert.equal(ui.receipt(), prefix + retryHere);
+  assert.ok(ui.screen().includes(hint));
+  ui.send("/");
+  assert.equal(ui.state().overlays.at(-1)?.kind, "slash");
+  ui.send(escape);
+  assert.deepEqual(ui.state().overlays, []);
+  assert.equal(ui.state().focus, "composer");
+  assert.equal(ui.receipt(), prefix + "Esc returns to the request");
+  ui.send(escape);
+  assert.equal(ui.receipt(), prefix + retryHere);
+  ui.send("\r");
+  assert.deepEqual(ui.posts(), [post, post]);
+});
+
+test("escape can cancel an answer when a short terminal hides its question", async t => {
+  const ui = await openWorkbench(t, [a], { failFirstPost: true });
+  const { prefix, post } = await ui.failAnswer(a);
+  ui.resize(100, 10);
+  assert.equal(ui.receipt(), prefix + enlarge);
+  ui.send("\r");
+  assert.deepEqual(ui.posts(), [post]);
+  ui.send(escape);
+  assert.deepEqual(ui.state().mutations.entries, {});
+  assert.ok(!ui.receipt().includes("Delivery unconfirmed"));
+  assert.deepEqual(ui.posts(), [post]);
+});
+
+test("escape closes the inline request and enter retries it when reopened", async t => {
+  const ui = await openWorkbench(t, [a, b], { workspace: "board", failFirstPost: true });
+  ui.send("a");
+  const { prefix, post } = await ui.failAnswer(a);
+  const line = prefix + "Enter retries exact request · cancel on the Decisions page";
+  assert.equal(ui.receipt(), line);
+  ui.send("j");
+  assert.equal(ui.receipt(), prefix + "open its request on the Decisions page to retry or cancel");
+  ui.send("\r");
+  assert.deepEqual(ui.posts(), [post]);
+  ui.send("k");
+  assert.equal(ui.receipt(), line);
+  ui.send(escape);
+  assert.deepEqual(ui.state().overlays, []);
+  assert.equal(ui.state().mutations.entries[decisionTargetKey(a.key)]?.state, "uncertain");
+  assert.deepEqual(ui.posts(), [post]);
+  ui.send("a");
+  assert.equal(ui.receipt(), line);
+  ui.send("\r");
+  assert.deepEqual(ui.posts(), [post, post]);
+});
+
+test("losing terminal focus hides retry before the feed is marked stale", async t => {
+  const ui = await openWorkbench(t, [a], { failFirstPost: true });
+  const { prefix, post } = await ui.failAnswer(a);
+  ui.send("\x1b[O");
+  assert.equal(ui.state().freshness.phase, "degraded-grace");
+  assert.equal(ui.receipt(), prefix + "retry locked until the feed refreshes · Esc cancels after review");
+  assert.ok(ui.screen().includes("see the line below"));
+  ui.send("\r");
+  assert.deepEqual(ui.posts(), [post]);
+  ui.send(escape);
+  assert.deepEqual(ui.state().mutations.entries, {});
+  assert.ok(!ui.receipt().includes("Delivery unconfirmed"));
+  assert.deepEqual(ui.posts(), [post]);
+});
+
+test("a stale feed locks retries and keeps cancellation on the decisions page", async t => {
+  const ui = await openWorkbench(t, [a], { workspace: "board", failFirstPost: true });
+  ui.send("a");
+  const { prefix, post } = await ui.failAnswer(a);
+  await ui.stale();
+  const locked = prefix + "retry locked until the feed refreshes · ";
+  assert.equal(ui.receipt(), locked + "cancel on the Decisions page");
+  ui.send("\r");
+  assert.deepEqual(ui.posts(), [post]);
+  ui.send(escape);
+  assert.deepEqual(ui.state().overlays, []);
+  ui.send(decisionsKey);
+  assert.equal(ui.receipt(), locked + "Esc cancels after review");
+  assert.ok(ui.screen().includes("see the line below"));
+  ui.send("\r");
+  assert.deepEqual(ui.posts(), [post]);
+  ui.send(escape);
+  assert.deepEqual(ui.state().mutations.entries, {});
+  assert.ok(!ui.receipt().includes("Delivery unconfirmed"));
+  assert.deepEqual(ui.posts(), [post]);
+});
+
+test("the receipt names and retries the visible request among two unconfirmed answers", async t => {
+  const ui = await openWorkbench(t, [a, b], { failFirstPost: true });
+  const first = await ui.failAnswer(a);
+  ui.send("j");
+  assert.equal(ui.receipt(), first.prefix + "not the request shown here · Esc on its Decisions page cancels");
+  ui.send(escape);
+  assert.equal(ui.state().mutations.entries[decisionTargetKey(a.key)]?.state, "uncertain");
+  const second = await ui.failAnswer(b);
+  assert.equal(ui.receipt(), second.prefix + retryHere);
+  ui.send("\r");
+  assert.deepEqual(ui.posts(), [first.post, second.post, second.post]);
+  await waitForCondition(() => !ui.state().mutations.entries[decisionTargetKey(b.key)]);
+  ui.paint();
+  assert.equal(ui.receipt(), first.prefix + retryHere);
+  ui.send(escape);
+  assert.deepEqual(ui.state().mutations.entries, {});
+  assert.ok(!ui.receipt().includes("Delivery unconfirmed"));
+});
+
+test("escape returns from a deep view before it discards a request that left the queue", async t => {
+  const ui = await openWorkbench(t, [a], { failFirstPost: true });
+  const { prefix, post } = await ui.failAnswer(a);
+  ui.send("o");
+  await ui.update();
+  ui.paint();
+  assert.equal(ui.state().navigationStack.at(-1)?.kind, "deep");
+  assert.equal(ui.receipt(), prefix + leftElsewhere);
+  ui.send(escape);
+  assert.deepEqual(ui.state().navigationStack, [{ kind: "workspace", workspace: "decisions" }]);
+  assert.equal(ui.state().mutations.entries[decisionTargetKey(a.key)]?.state, "uncertain");
+  assert.equal(ui.receipt(), prefix + leftHere);
+  ui.send("\r");
+  ui.send("\x18");
+  assert.equal(ui.receipt(), prefix + leftHere);
+  const before = ui.requests.length;
+  ui.send(escape);
+  assert.equal(ui.requests.length, before);
+  assert.deepEqual(ui.state().mutations.entries, {});
+  assert.ok(!ui.receipt().includes("Delivery unconfirmed"));
+  assert.deepEqual(ui.posts(), [post]);
+});
+
+test("escape discards only the displayed request when two requests leave the queue", async t => {
+  const third = decision("c", 4, "Send the report?");
+  const ui = await openWorkbench(t, [a, b, third], { failFirstPost: true });
+  const first = await ui.failAnswer(a);
+  ui.send("j");
+  const second = await ui.failAnswer(b);
+  ui.send("j");
+  const active = await ui.failAnswer(third);
+  await ui.update(third);
+  ui.paint();
+  assert.equal(ui.receipt(), active.prefix + retryHere);
+  ui.send(escape);
+  assert.deepEqual(Object.keys(ui.state().mutations.entries), [decisionTargetKey(a.key), decisionTargetKey(b.key)]);
+  ui.send(boardKey);
+  assert.equal(ui.receipt(), first.prefix + leftElsewhere);
+  ui.send(escape);
+  ui.send(decisionsKey);
+  assert.equal(ui.receipt(), first.prefix + leftHere);
+  ui.send(escape);
+  assert.deepEqual(Object.keys(ui.state().mutations.entries), [decisionTargetKey(b.key)]);
+  assert.equal(ui.receipt(), second.prefix + leftHere);
+  ui.send(escape);
+  assert.deepEqual(ui.state().mutations.entries, {});
+  assert.ok(!ui.receipt().includes("Delivery unconfirmed"));
+  assert.deepEqual(ui.posts(), [first.post, second.post, active.post]);
+});
+
+test("escape handles confirmation and editing before discarding a missing request", async t => {
+  const ui = await openWorkbench(t, [a], { failFirstPost: true });
+  const { prefix, post } = await ui.failAnswer(a);
+  await ui.update(makeDestructiveDecision());
+  ui.paint();
+  ui.send("A");
+  assert.ok(ui.state().decisions.destructiveConfirm);
+  assert.equal(ui.receipt(), prefix + leftElsewhere);
+  ui.send(escape);
+  assert.equal(ui.state().decisions.destructiveConfirm, null);
+  assert.equal(ui.receipt(), prefix + leftHere);
+  ui.send("?");
+  assert.equal(ui.receipt(), prefix + leftElsewhere);
+  ui.send(escape);
+  assert.equal(ui.receipt(), prefix + leftHere);
+  for (const [input, kind] of [["/", "slash"], [" @", "mention"]] as const) {
+    ui.send(input);
+    assert.equal(ui.state().overlays.at(-1)?.kind, kind);
+    ui.send(escape);
+    assert.deepEqual(ui.state().overlays, []);
+    assert.equal(ui.receipt(), prefix + leftElsewhere);
+  }
+  ui.send(escape);
+  assert.equal(ui.state().focus, "navigation");
+  assert.equal(ui.receipt(), prefix + leftHere);
+  ui.send("2");
+  ui.send(escape);
+  assert.deepEqual(ui.state().decisions.selectedAnswers, ["1"]);
+  assert.ok(ui.screen().includes("/ @"));
+  assert.deepEqual(ui.state().mutations.entries, {});
+  assert.deepEqual(ui.posts(), [post]);
 });
 
 test("an inline retry requires the painted request", async t => {

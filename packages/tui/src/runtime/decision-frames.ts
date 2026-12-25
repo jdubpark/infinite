@@ -1,5 +1,7 @@
+import { getUncertainMutations } from "../state/actions.js";
+import type { ComposerState } from "../state/composer.js";
 import { activeQueueDecision, answerRevision, decisionTargetKey } from "../state/decision-queue.js";
-import { currentDeepView, topOverlay } from "../state/store.js";
+import { canPerformMutation, currentDeepView, topOverlay } from "../state/store.js";
 import type { MutationEntry, OverlayState, QueueDecision, WorkbenchState } from "../state/types.js";
 
 export type DecisionFrame = {
@@ -30,6 +32,58 @@ export function presented(state: WorkbenchState, forKeys = false): DecisionFrame
   const decision = inline ? state.decisions.decisions.find(item => item.key === inline.decisionKey) : active;
   if (!decision || (forKeys && decision.key !== active?.key)) return undefined;
   return decisionFrame(state, decision, inline);
+}
+
+function matchesRequest(request: DecisionFrame | undefined, entry: MutationEntry): boolean {
+  return request?.targetKey === entry.targetKey && request.revision === entry.payload.revision;
+}
+
+export type UncertainReceipt =
+  | { kind: "draft"; requestId?: string; elsewhere: boolean; composerFocused: boolean; retryHere: boolean }
+  | { kind: "other" | "elsewhere" | "open" | "return" | "enlarge"; entry: MutationEntry }
+  | { kind: "orphan"; entry: MutationEntry; discardHere: boolean }
+  | { kind: "shown"; entry: MutationEntry; retryAllowed: boolean; cancelHere: boolean };
+
+export function resolveUncertainReceipt(
+  state: WorkbenchState, composer: ComposerState, drawn: DecisionFrame | undefined,
+): UncertainReceipt | undefined {
+  const pending = getUncertainMutations(state.mutations);
+  const shown = presented(state);
+  if (composer.lock === "uncertain") {
+    const requestId = composer.uncertainRequestId;
+    const held = pending.find(item => item.requestId === requestId);
+    const composerFocused = state.focus === "composer";
+    if (!held) return { kind: "draft", requestId, elsewhere: false, composerFocused, retryHere: false };
+    const decision = held.targetKey.startsWith("decision:");
+    const elsewhere = !!shown && decision && !matchesRequest(shown, held);
+    const top = topOverlay(state);
+    const seen = !decision || (matchesRequest(drawn, held) && drawn?.signature === shown?.signature);
+    const retryHere = composerFocused && (!top || top.kind === "decision-inline") && seen
+      && canPerformMutation(state, held.kind, held.decisionKind).allowed;
+    return { kind: "draft", requestId, elsewhere, composerFocused, retryHere };
+  }
+  const entry = pending.find(item => item.targetKey === shown?.targetKey)
+    ?? pending.find(item => item.targetKey.startsWith("decision:"))
+    ?? pending[0];
+  return entry && resolveEntryReceipt(state, entry, drawn);
+}
+
+export function resolveEntryReceipt(state: WorkbenchState, entry: MutationEntry, drawn: DecisionFrame | undefined): UncertainReceipt {
+  if (!entry.targetKey.startsWith("decision:")) return { kind: "other", entry };
+  const shown = presented(state);
+  const navigating = state.focus === "navigation" && state.decisions.destructiveConfirm === null;
+  const onPage = navigating && state.activeWorkspace === "decisions" && state.overlays.length === 0 && currentDeepView(state) === null;
+  if (!state.decisions.decisions.some(item => decisionTargetKey(item.key) === entry.targetKey)) {
+    return { kind: "orphan", entry, discardHere: onPage };
+  }
+  if (!shown) return { kind: "open", entry };
+  if (!matchesRequest(shown, entry)) return { kind: "elsewhere", entry };
+  const inline = navigating && topOverlay(state)?.kind === "decision-inline";
+  if (!onPage && !inline) return { kind: "return", entry };
+  if (onPage && !drawn) return { kind: "enlarge", entry };
+  if (!drawn || drawn.signature !== presented(state, true)?.signature) return { kind: "open", entry };
+  const retryAllowed = canPerformMutation(state, entry.kind, entry.decisionKind).allowed;
+  return { kind: "shown", entry, retryAllowed, cancelHere: onPage };
 }
 
 export class DecisionFrames {
@@ -97,8 +151,7 @@ export class DecisionFrames {
 
   canRetry(state: WorkbenchState, entry: MutationEntry): boolean {
     if (!entry.targetKey.startsWith("decision:")) return true;
-    const request = this.painted;
-    return request?.targetKey === entry.targetKey && request.revision === entry.payload.revision && !this.unseen(state);
+    return matchesRequest(this.painted, entry) && !this.unseen(state);
   }
 
   refuse(state: WorkbenchState, text?: string): void {

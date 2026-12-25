@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +11,7 @@ import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { WebSocket, WebSocketServer } from "ws";
 import { createRemoteClient, RemoteError, type RemoteClient } from "@infinite/remote";
-import { MAX_REQUEST_BYTES, MAX_EVENTS_BUFFERED_BYTES, MAX_EVENTS_EVENT_BYTES } from "@infinite/remote/protocol";
+import { createClientHello, MAX_REQUEST_BYTES, MAX_EVENTS_BUFFERED_BYTES, MAX_EVENTS_EVENT_BYTES, tokenKey } from "@infinite/remote/protocol";
 import { connectRemoteAccess } from "../packages/host/src/remote-access.js";
 import { createRelayServer } from "../packages/host/src/relay.js";
 import { hashToken } from "../packages/host/src/config.js";
@@ -350,8 +351,15 @@ test("relay tampering and replay fail closed; a lost mutation receipt is never r
 test("remote access rejects wrong keys, revoked keys, privileged paths and excessive payloads", { timeout: 20000 }, async () => {
   const runner = await httpRunner(), clients: RemoteClient[] = [];
   const connect = (token = runner.token) => { const client = createRemoteClient({ url: runner.url, token }); clients.push(client); return client; };
+  const refused = (error: RemoteError) => error.status === 0 && error.code === "device-refused";
   try {
-    await assert.rejects(connect(randomBytes(32).toString("base64url")).request("/me"), RemoteError);
+    const stranger = connect(randomBytes(32).toString("base64url"));
+    await assert.rejects(stranger.request("/me"), refused);
+    await assert.rejects(stranger.openEvents({ topics: ["sessions"], onEvent: () => {}, onClose: () => {} }), refused);
+    const idle = await openSocket(`${runner.url}/api/remote`), idleClosed = once(idle, "close");
+    idle.send(JSON.stringify(createClientHello(tokenKey(randomBytes(32).toString("base64url")), "")));
+    assert.deepEqual(JSON.parse(String((await once(idle, "message"))[0])), { type: "refused", version: 1 });
+    await Promise.race([idleClosed, delay(5000).then(() => assert.fail("a refused socket stayed open"))]);
     assert.equal(runner.requests.length, 0);
     const client = connect();
     await client.request("/me");
@@ -412,7 +420,8 @@ test("remote access rejects wrong keys, revoked keys, privileged paths and exces
     await assert.rejects(client.request("/me"), (error: RemoteError) => error.status === 413 && error.code === "response-too-large");
     const beforeRevoke = runner.requests.length;
     runner.config.tokens.splice(0);
-    await assert.rejects(client.request("/me"), RemoteError);
+    await assert.rejects(client.request("/me"), (error: RemoteError) => error.code === "disconnected");
+    await assert.rejects(client.request("/me"), refused);
     assert.equal(runner.requests.length, beforeRevoke, "revocation stops an already authenticated channel before forwarding");
     assert.throws(() => createRemoteClient({ url: "http://remote.example", token: runner.token }), /HTTPS/);
   } finally { for (const client of clients) client.close(); runner.close(); }

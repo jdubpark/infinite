@@ -1,10 +1,13 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ActivityIndicator, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { api, connectionKey, type ProjectGroup, type ProjectGroupList } from "../../api/client";
+import { api, ApiError, connectionKey, type ProjectGroup, type ProjectGroupList, type ProjectGroupRepo } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
+import { SearchField } from "../../components/SearchField";
+import { LiveStatus } from "../../components/Glass";
 import { Glyph } from "../../components/Icon";
+import { closeMachine, machineScope, watchClosures } from "../../features/understanding/WorkspaceAccess";
 import { HaltBanner } from "../../features/halt/HaltBanner";
 import { useSharedMachine } from "../../store/machines";
 import { theme } from "../../theme";
@@ -13,63 +16,108 @@ export default function UnderstandingIndex() {
   const router = useRouter();
   const { loaded, connection } = useSharedMachine();
   const key = connection ? `${connectionKey(connection)}|${connection.url}|${connection.relay?.machineId ?? "direct"}` : "";
-  const [hiddenOpen, setHiddenOpen] = useState(false);
-  const poll = usePoll(async () => connection
-    ? { connection: key, groups: await api<ProjectGroupList>(connection, "/project-groups") }
-    : null, 5000, [connection, key]);
+  const [expandedMachine, setExpandedMachine] = useState("");
+  const hiddenOpen = Boolean(key) && expandedMachine === key;
+  const [search, setSearch] = useState({ machine: "", text: "" });
+  const query = search.machine === key ? search.text : "";
+  const poll = usePoll(async () => {
+    if (!connection) return null;
+    try {
+      return { connection: key, denied: false, groups: await api<ProjectGroupList>(connection, "/project-groups") };
+    } catch (error) {
+      if (error instanceof ApiError && [401, 403].includes(error.status)) {
+        closeMachine(connection);
+        return { connection: key, denied: true, groups: { groups: [], suggestions: [] } satisfies ProjectGroupList };
+      }
+      throw error;
+    }
+  }, 5000, [connection, key]);
   const result = poll.data?.connection === key ? poll.data : null;
-  const visible = result?.groups.groups.filter(group => !group.hidden) ?? [];
-  const hidden = result?.groups.groups.filter(group => group.hidden) ?? [];
+  const [closed, setClosed] = useState<typeof result>(null);
+  useEffect(() => watchClosures(closure => {
+    if (connection && closure.workspaceId === undefined && closure.machine === machineScope(connection)) setClosed(result);
+  }), [connection, result]);
+  const denied = result !== null && (result.denied || result === closed);
+  const groups = denied ? [] : result?.groups.groups ?? [];
+  const visible = groups.filter(group => !group.hidden);
+  const hidden = groups.filter(group => group.hidden);
 
-  const open = (group: ProjectGroup) => router.push({ pathname: "/understanding/[id]", params: { id: group.id } });
+  const term = query.trim().toLowerCase();
+  const matching = visible.flatMap<{ group: ProjectGroup; repository?: ProjectGroupRepo }>(group => {
+    if (!term || group.name.toLowerCase().includes(term)) return [{ group }];
+    return !poll.online ? [] : group.repos.filter(repo => repo.name.toLowerCase().includes(term)).map(repository => ({ group, repository }));
+  });
+  const open = (group: ProjectGroup, repository?: ProjectGroupRepo) => {
+    if (!connection) return;
+    router.push({ pathname: "/understanding/[id]", params: { id: group.id, machine: connectionKey(connection),
+      ...(repository ? { repository: repository.projectId } : {}) } });
+  };
   return <SafeAreaView style={s.fill} edges={["top", "left", "right"]}>
     <View style={s.header}>
-      <Text style={s.title} accessibilityRole="header">Understand</Text>
-      <Text style={s.subtitle}>{connection?.label || "Selected machine"} · work and system briefs.</Text>
+      <View style={s.headerLine}>
+        <Text style={s.title} accessibilityRole="header">Understand</Text>
+        {connection && !denied ? <LiveStatus online={poll.online && Boolean(result)} loading={poll.loading} seen={poll.seen} stale={poll.stale} /> : null}
+      </View>
+      {connection ? <Text style={s.subtitle} numberOfLines={1}>{connection.label || new URL(connection.url).host}</Text> : null}
     </View>
-    <ScrollView contentContainerStyle={s.content} refreshControl={<RefreshControl refreshing={poll.refreshing} onRefresh={poll.refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
+    <ScrollView contentContainerStyle={s.content} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" refreshControl={<RefreshControl refreshing={poll.refreshing} onRefresh={poll.refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       {connection ? <HaltBanner key={key} connection={connection} place="screen" style={s.halt} /> : null}
       {!loaded || !connection || (poll.loading && !result) ? <ActivityIndicator style={s.loading} color={theme.colors.forest} /> : null}
-      {visible.map(group => <Pressable key={group.id} accessibilityRole="button" accessibilityLabel={`Open brief for ${group.name}`} onPress={() => open(group)} style={({ pressed }) => [s.row, pressed && s.pressed]}>
-        <View style={s.rowMain}>
-          <Text style={s.rowTitle} numberOfLines={1}>{group.name}</Text>
-          <Text style={s.detail}>{group.repos.length} {group.repos.length === 1 ? "repository" : "repositories"} · {checkoutCount(group)} {checkoutCount(group) === 1 ? "checkout" : "checkouts"}</Text>
-        </View>
-        <Glyph name="forward" size={13} color={theme.colors.mutedInk} />
-      </Pressable>)}
-      {result && !visible.length ? <Text style={s.note}>No visible workspaces are available on this machine.</Text> : null}
+      {!denied && (visible.length > 5 || query) ? <SearchField label="Find a workspace or repository" placeholder="Workspace or repository"
+        value={query} onChange={text => setSearch({ machine: key, text })} /> : null}
+      {result && !denied && !poll.online ? <Text style={s.note}>Offline · showing the last workspace list.</Text> : null}
+      {visible.length ? <Text style={s.sectionTitle} accessibilityRole="header">{term ? "Results" : "Workspaces"} <Text style={s.detail}>{matching.length}</Text></Text> : null}
+      {matching.map(({ group, repository }) => <WorkspaceRow key={JSON.stringify([group.id, repository?.projectId])}
+        group={group} repository={repository} named={poll.online} onOpen={open} />)}
+      {visible.length && !matching.length ? <Text style={s.note}>No matching workspaces or repositories.</Text> : null}
+      {denied ? <Text accessibilityRole="alert" style={s.note}>This device no longer has access to this machine.</Text> : null}
+      {result && !denied && !visible.length ? <Text style={s.note}>{hidden.length ? "All workspaces are hidden." : "No workspaces yet."}</Text> : null}
       {hidden.length ? <View style={s.hidden}>
-        <Pressable accessibilityRole="button" accessibilityState={{ expanded: hiddenOpen }} onPress={() => setHiddenOpen(value => !value)} style={s.hiddenHead}>
+        <Pressable accessibilityRole="button" accessibilityState={{ expanded: hiddenOpen }} onPress={() => setExpandedMachine(hiddenOpen ? "" : key)} style={({ pressed }) => [s.hiddenHead, pressed && s.pressed]}>
           <Text style={s.hiddenTitle}>Hidden workspaces · {hidden.length}</Text><Glyph name={hiddenOpen ? "down" : "forward"} size={12} color={theme.colors.mutedInk} />
         </Pressable>
-        {hiddenOpen ? hidden.map(group => <Pressable key={group.id} accessibilityRole="button" accessibilityLabel={`Open hidden workspace ${group.name}`} onPress={() => open(group)} style={({ pressed }) => [s.row, pressed && s.pressed]}>
-          <View style={s.rowMain}><Text style={s.rowTitle} numberOfLines={1}>{group.name}</Text><Text style={s.detail}>{group.repos.length} {group.repos.length === 1 ? "repository" : "repositories"}</Text></View>
-          <Glyph name="forward" size={13} color={theme.colors.mutedInk} />
-        </Pressable>) : null}
+        {hiddenOpen ? hidden.map(group => <WorkspaceRow key={group.id} group={group} named={poll.online} onOpen={open} />) : null}
       </View> : null}
       {!result && poll.stale ? <Text style={s.note}>Could not load workspaces. Pull to retry.</Text> : null}
-      {result && !poll.online ? <Text style={s.note}>Offline · showing the last received workspace list.</Text> : null}
     </ScrollView>
   </SafeAreaView>;
 }
 
-function checkoutCount(group: ProjectGroup) { return group.repos.reduce((count, repo) => count + repo.checkouts.length, 0); }
+function WorkspaceRow({ group, repository, named, onOpen }: {
+  group: ProjectGroup; named: boolean; repository?: ProjectGroupRepo; onOpen: (group: ProjectGroup, repository?: ProjectGroupRepo) => void;
+}) {
+  const checkouts = group.repos.reduce((count, repo) => count + repo.checkouts.length, 0);
+  const repositories = group.repos.length;
+  const detail = repository ? repository.name : named && repositories === 1 && group.repos[0]?.name !== group.name
+    ? group.repos[0]?.name : `${repositories} ${repositories === 1 ? "repository" : "repositories"}`;
+  return <Pressable accessibilityRole="button" accessibilityLabel={`Open architecture for ${group.hidden ? "hidden workspace " : ""}${group.name}, ${detail}`}
+    onPress={() => onOpen(group, repository)} style={({ pressed }) => [s.row, pressed && s.pressed]}>
+    <Glyph name="architecture" size={22} color={group.hidden ? theme.colors.mutedInk : theme.colors.forest} />
+    <View style={s.rowMain}>
+      <Text style={s.rowTitle}>{group.name}</Text>
+      <Text numberOfLines={2} style={s.detail}>{detail}{!repository && checkouts !== repositories ? ` · ${checkouts} ${checkouts === 1 ? "checkout" : "checkouts"}` : ""}</Text>
+    </View>
+    <Glyph name="forward" size={13} color={theme.colors.mutedInk} />
+  </Pressable>;
+}
 
 const s = StyleSheet.create({
   fill: { flex: 1, backgroundColor: theme.colors.paper },
-  header: { paddingHorizontal: 18, paddingTop: 16, paddingBottom: 12 },
-  title: { fontSize: 28, lineHeight: 34, fontWeight: "700", color: theme.colors.ink, letterSpacing: -0.6 },
+  header: { paddingHorizontal: 16, paddingTop: 16, paddingBottom: 12 },
+  headerLine: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", justifyContent: "space-between", gap: 6 },
+  title: { fontSize: 28, flexShrink: 1, lineHeight: 34, fontWeight: "700", color: theme.colors.ink, letterSpacing: -0.6 },
   subtitle: { marginTop: 4, fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
-  content: { paddingHorizontal: 18, paddingBottom: 24 },
+  content: { paddingHorizontal: 16, paddingBottom: 24 },
+  sectionTitle: { fontSize: 16, fontWeight: "600", color: theme.colors.ink, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   row: { minHeight: 66, flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   pressed: { backgroundColor: theme.colors.secondarySurface },
   rowMain: { flex: 1, minWidth: 0, gap: 4 },
-  rowTitle: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
-  detail: { fontSize: 12, color: theme.colors.mutedInk },
-  note: { marginVertical: 12, fontSize: 12, lineHeight: 18, color: theme.colors.mutedInk },
+  rowTitle: { fontSize: 16, fontWeight: "600", color: theme.colors.ink },
+  detail: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
+  note: { marginVertical: 12, fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
   hidden: { marginTop: 24 },
-  hiddenHead: { minHeight: 44, flexDirection: "row", alignItems: "center", justifyContent: "space-between", borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  hiddenTitle: { fontSize: 13, fontWeight: "600", color: theme.colors.secondaryInk },
+  hiddenHead: { minHeight: 48, flexDirection: "row", alignItems: "center", justifyContent: "space-between", borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  hiddenTitle: { flex: 1, fontSize: 14, fontWeight: "600", color: theme.colors.secondaryInk },
   loading: { marginTop: 48 },
   halt: { marginBottom: 6 },
 });

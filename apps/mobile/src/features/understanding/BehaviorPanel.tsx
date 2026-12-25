@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import * as Crypto from "expo-crypto";
 import type { BehaviorCheckResult, BehaviorModel, BehaviorPropertyResult, BehaviorTraceStep, KnowledgeBehavior, KnowledgeComponent } from "@infinite/remote";
-import { ApiError, api, type Connection } from "../../api/client";
+import { ApiError, type Connection } from "../../api/client";
+import { workspaceApi } from "./WorkspaceAccess";
 import { Button } from "../../components/Button";
 import { Segmented, type SegmentOption } from "../../components/Glass";
+import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
 
 type ModelSide = "current" | "planned";
@@ -19,7 +21,10 @@ function canonicalJson(value: unknown): string {
   return `{${Object.keys(object).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(object[key])}`).join(",")}}`;
 }
 
-export function BehaviorPanel({ connection, workspaceId, componentId, currentSourceSnapshotId, currentSourceState, behaviors, canRun, onAccessDenied }: {
+export type PendingRuns = Record<string, PendingRun>;
+export type BehaviorChecks = { pendingRuns: PendingRuns; setPendingRuns: Dispatch<SetStateAction<PendingRuns>>; paused: boolean };
+
+export function BehaviorPanel({ connection, workspaceId, componentId, currentSourceSnapshotId, currentSourceState, behaviors, canRun, onAccessDenied, pendingRuns, setPendingRuns, paused }: BehaviorChecks & {
   connection: Connection; workspaceId: string; componentId: string; currentSourceSnapshotId: string; currentSourceState: KnowledgeComponent["current"]["state"];
   behaviors?: KnowledgeBehavior[]; canRun: boolean; onAccessDenied: () => void;
 }) {
@@ -36,7 +41,6 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [pendingRuns, setPendingRuns] = useState<Record<string, PendingRun>>({});
   const readSequence = useRef(0);
   const revisionById = useRef(new Map<string, number>());
   const base = `/project-groups/${encodeURIComponent(workspaceId)}/understanding`;
@@ -60,7 +64,7 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
     const sequence = ++readSequence.current;
     if (!quiet) { setLoading(true); setError(""); }
     try {
-      const value = await api<KnowledgeBehavior>(connection, `${base}/behaviors/${encodeURIComponent(id)}`);
+      const value = await workspaceApi<KnowledgeBehavior>(connection, workspaceId, `${base}/behaviors/${encodeURIComponent(id)}`);
       if (sequence !== readSequence.current || id !== activeId) return;
       if (value.id !== id || value.definition.componentId !== componentId) throw new Error("This host returned behavior outside the selected component.");
       acceptBehavior(value);
@@ -71,7 +75,7 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
       if (cause instanceof ApiError && [401, 403].includes(cause.status)) { setRemoteBehavior(null); onAccessDenied(); return; }
       setError(cause instanceof Error ? cause.message : "Behavior details could not be loaded.");
     } finally { if (!quiet && sequence === readSequence.current) setLoading(false); }
-  }, [acceptBehavior, activeId, base, componentId, connection, onAccessDenied]);
+  }, [acceptBehavior, activeId, base, componentId, connection, onAccessDenied, workspaceId]);
 
   useEffect(() => {
     if (!activeId) return;
@@ -82,10 +86,10 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
 
   const isRunning = behavior?.status === "running" || behavior?.runs.some(run => run.state === "running") === true;
   useEffect(() => {
-    if (!activeId || !isRunning) return;
+    if (!activeId || !isRunning || paused) return;
     const timer = setInterval(() => { void refreshBehavior(activeId, true); }, 2000);
     return () => clearInterval(timer);
-  }, [activeId, isRunning, refreshBehavior]);
+  }, [activeId, isRunning, paused, refreshBehavior]);
 
   const runs = useMemo(() => sortRuns(behavior?.runs ?? []), [behavior?.runs]);
   const defaultRun = runs.filter(run => run.definitionRevision === behavior?.revision).at(-1) ?? runs.at(-1) ?? null;
@@ -129,35 +133,40 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
     readSequence.current++; setSelectedId(id); setRemoteBehavior(null); setError(""); setSide("current");
     setSelectedRunId(""); setSelectedPropertyId(""); setTraceIndex(0); setFocusedState(""); setFocusedTransition("");
   };
+  const settle = (request: PendingRun) => setPendingRuns(existing => {
+    if (existing[request.behaviorId]?.requestId !== request.requestId) return existing;
+    const next = { ...existing };
+    delete next[request.behaviorId];
+    return next;
+  });
   const sendRun = async (request: PendingRun) => {
     if (!behavior || behavior.id !== request.behaviorId || busy) return;
     setBusy(true); setError("");
     try {
-      const value = await api<KnowledgeBehavior>(connection, `${base}/behaviors/${encodeURIComponent(request.behaviorId)}/run`, { method: "POST", body: { requestId: request.requestId, revision: request.revision } });
+      const value = await workspaceApi<KnowledgeBehavior>(connection, workspaceId, `${base}/behaviors/${encodeURIComponent(request.behaviorId)}/run`, { method: "POST", body: { requestId: request.requestId, revision: request.revision } });
       if (value.id !== request.behaviorId || value.definition.componentId !== componentId) throw new Error("The host returned a behavior outside the selected component.");
       acceptBehavior(value);
-      setPendingRuns(existing => { const next = { ...existing }; delete next[request.behaviorId]; return next; });
+      settle(request);
       if (activeIdRef.current === request.behaviorId) {
         setSelectedRunId(""); setSelectedPropertyId(""); setTraceIndex(0); setFocusedState(""); setFocusedTransition("");
         setError("Check accepted. Results are model evidence and do not prove implementation behavior.");
       }
     } catch (cause) {
       if (cause instanceof ApiError && [401, 403].includes(cause.status)) {
-        setPendingRuns(existing => { const next = { ...existing }; delete next[request.behaviorId]; return next; });
+        settle(request);
         if (activeIdRef.current === request.behaviorId) setRemoteBehavior(null);
         onAccessDenied();
       }
       else if (cause instanceof ApiError && cause.status === 0) {
-        setPendingRuns(existing => ({ ...existing, [request.behaviorId]: request }));
         if (activeIdRef.current === request.behaviorId) setError("Delivery is uncertain. Retry sends the same request ID and revision; polling never starts another check.");
       } else if (cause instanceof ApiError && cause.status === 409) {
-        setPendingRuns(existing => { const next = { ...existing }; delete next[request.behaviorId]; return next; });
+        settle(request);
         if (activeIdRef.current === request.behaviorId) {
           setError("The definition revision changed. The latest definition is being loaded; press Run check to send a new explicit request.");
           await refreshBehavior(request.behaviorId);
         }
       } else {
-        setPendingRuns(existing => { const next = { ...existing }; delete next[request.behaviorId]; return next; });
+        settle(request);
         if (activeIdRef.current === request.behaviorId) setError(cause instanceof Error ? cause.message : "The check could not be requested.");
       }
     } finally { setBusy(false); }
@@ -169,7 +178,7 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
     void sendRun(request);
   };
 
-  if (!listed.length) return <View style={b.section}><Text style={b.heading}>Behavior checks</Text><Text style={b.note}>No behavior definition is linked to this component. Add a source-linked definition with the CLI, then reload component knowledge.</Text></View>;
+  if (!listed.length) return null;
   return <View style={b.section}>
     <View style={b.headingRow}><Text style={b.heading}>Behavior checks · {listed.length}</Text>{loading ? <ActivityIndicator color={theme.colors.forest} accessibilityLabel="Loading behavior" /> : null}</View>
     {listed.length > 1 ? <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={b.choices} accessibilityRole="tablist">
@@ -180,21 +189,24 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
     {behavior ? <>
       <View style={b.card}>
         <Text style={b.title}>{behavior.definition.title} · latest result {statusLabel(behavior.status)}</Text>
-        <Text style={b.meta}>Source snapshot freshness · {sourceFreshness} · current {currentSourceSnapshotId || "unavailable"}</Text>
-        <Text style={b.meta}>Behavior/check freshness · {behavior.freshness}</Text>
-        <Text style={b.meta}>Source snapshot {behavior.definition.sourceSnapshotId} · requirement revision {behavior.definition.requirementRevision}</Text>
-        <Text style={b.meta}>Plan revisions · {behavior.definition.planRevisions.map(item => `${item.id} r${item.revision}`).join(", ") || "none"}</Text>
-        <Pressable accessibilityRole="button" accessibilityState={{ expanded: sourcesExpanded }} onPress={() => setSourcesExpanded(value => !value)}>
-          <Text style={b.meta}>{sourcesExpanded ? "Hide" : "Show"} captured source fingerprints · {behavior.sources.length} files</Text>
+        <Text style={b.meta}>Source · {sourceFreshness} · Check · {behavior.freshness}</Text>
+        <Pressable accessibilityRole="button" accessibilityState={{ expanded: sourcesExpanded }} style={b.evidenceToggle} onPress={() => setSourcesExpanded(value => !value)}>
+          <Text style={b.label}>Source and plan revisions ({behavior.sources.length} files)</Text>
+          <Glyph name={sourcesExpanded ? "down" : "forward"} size={14} color={theme.colors.mutedInk} />
         </Pressable>
+        {sourcesExpanded ? <>
+          <Text style={b.meta}>Current source · {currentSourceSnapshotId || "unavailable"}</Text>
+          <Text style={b.meta}>Checked source · {behavior.definition.sourceSnapshotId} · requirement revision {behavior.definition.requirementRevision}</Text>
+          <Text style={b.meta}>Plan revisions · {behavior.definition.planRevisions.map(item => `${item.id} r${item.revision}`).join(", ") || "none"}</Text>
+        </> : null}
         {sourcesExpanded ? behavior.sources.map((source, i) => <Text selectable key={`${source.repositoryId}/${source.path}/${i}`} style={b.evidence}>Source · {source.repositoryId} / {source.path}:{source.lines} · fingerprint {source.hash}</Text>) : null}
         {behavior.definition.assumptions.map((item, i) => <Text key={`assumption-${i}`} style={b.note}>Assumption · {item}</Text>)}
         {behavior.definition.exclusions.map((item, i) => <Text key={`exclusion-${i}`} style={b.note}>Exclusion · {item}</Text>)}
         {sourceFreshness !== "current" ? <Text style={b.warning}>The behavior definition’s source snapshot does not match current component evidence.</Text> : null}
-        {stale ? <Text style={b.warning}>The host marks this behavior or its latest result stale or unavailable; review the selected run and captured plan revisions before running another check.</Text> : null}
+        {stale ? <Text style={b.warning}>The behavior or latest result is stale or unavailable. Review the run and plan revisions before another check.</Text> : null}
       </View>
       <Segmented options={sides.filter(option => option.value === "current" || behavior.definition.planned !== null || Boolean(selectedRun?.planned))} value={side} onChange={value => { setSide(value); setSelectedPropertyId(""); setTraceIndex(0); setFocusedState(""); setFocusedTransition(""); }} style={b.sides} />
-      <Text style={b.note}>{side === "current" ? "Current source model" : "Planned model"} · finite-state model evidence only; a passing result is not proof that code implements the model.</Text>
+      <Text style={b.note}>{side === "current" ? "Current source model" : "Planned model"}. A passing check covers the model only.</Text>
       <View style={b.actions}>
         {pendingRun ? <Button compact title={busy ? "Sending…" : "Retry same check request"} disabled={busy || !canRun} onPress={() => void sendRun(pendingRun)} /> : <Button compact title={busy ? "Starting…" : "Run check"} disabled={!canRun || busy || stale} onPress={run} />}
         {!canRun ? <Text style={b.meta}>Owner access and a verified connection are required to start a check.</Text> : null}
@@ -208,7 +220,7 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
             <Text style={[b.choiceText, selectedRun?.id === item.id && b.choiceTextSelected]}>Run {index + 1} · {item.state}</Text>
           </Pressable>)}
         </ScrollView>
-      </View> : <Text style={b.note}>Unchecked · no recorded model-check run. Run check is an explicit owner action.</Text>}
+      </View> : <Text style={b.note}>No runs recorded.</Text>}
       {selectedRun ? <View style={b.card}>
         <Text style={b.meta}>Selected run · {selectedRun.id} · definition revision {selectedRun.definitionRevision} · {selectedRun.startedAt}</Text>
         <Text selectable style={b.evidence}>Definition fingerprint · {selectedRun.definitionHash}</Text>
@@ -269,7 +281,7 @@ function ModelDiagram({ model, check, activeState, activeTransition, focusedStat
       <Pressable accessibilityRole="button" accessibilityLabel={`${edge.from} to ${edge.to}, ${edge.label}`} accessibilityState={{ selected: edge.id === activeTransition }} onPress={() => focusedTransition(edge.id)}>
         <View style={b.edgeGraph}>
           <Text numberOfLines={2} style={b.edgeNode}>{model.states.find(state => state.id === edge.from)?.label ?? edge.from}</Text>
-          <View style={b.arrowArea}><Text numberOfLines={1} style={b.edgeLabel}>{edge.label || edge.event}</Text><Text style={b.arrow}>→</Text></View>
+          <View style={b.arrowArea}><Text numberOfLines={1} style={b.edgeLabel}>{edge.label || edge.event}</Text><Glyph name="forward" size={15} color={theme.colors.forest} /></View>
           <Text numberOfLines={2} style={b.edgeNode}>{model.states.find(state => state.id === edge.to)?.label ?? edge.to}</Text>
         </View>
         <Text style={b.meta}>{edge.id} · {edge.actor} · {edge.event} · guard {JSON.stringify(edge.guard)}</Text>
@@ -287,7 +299,8 @@ function EvidenceDisclosure({ label, sources }: { label: string; sources: string
   const [expanded, setExpanded] = useState(false);
   if (!sources.length) return null;
   return <View>
-    <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(value => !value)}>
+    <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(value => !value)} style={b.evidenceToggle}>
+      <Glyph name={expanded ? "down" : "forward"} size={13} color={theme.colors.mutedInk} />
       <Text style={b.meta}>{expanded ? "Hide" : "Show"} {label.toLowerCase()} · {sources.length}</Text>
     </Pressable>
     {expanded ? sources.map((source, index) => <Text selectable key={index} style={b.evidence}>{source}</Text>) : null}
@@ -324,10 +337,10 @@ function statusLabel(status: KnowledgeBehavior["status"]): string {
 }
 
 const b = StyleSheet.create({
-  section: { gap: 10, paddingTop: 8 }, headingRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" }, heading: { fontSize: 15, lineHeight: 21, fontWeight: "700", color: theme.colors.secondaryInk },
-  choices: { alignItems: "center", gap: 6, paddingVertical: 2 }, choice: { minHeight: 36, justifyContent: "center", paddingHorizontal: 10, borderRadius: theme.radius.card, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.white }, choiceSelected: { borderColor: theme.colors.forest, backgroundColor: theme.colors.secondarySurface }, choiceText: { fontSize: 11, color: theme.colors.ink }, choiceTextSelected: { color: theme.colors.forest, fontWeight: "700" },
-  card: { gap: 7, padding: 12, borderRadius: theme.radius.card, backgroundColor: theme.colors.white, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, label: { fontSize: 11, lineHeight: 16, fontWeight: "700", color: theme.colors.secondaryInk }, title: { fontSize: 13, lineHeight: 18, fontWeight: "700", color: theme.colors.ink }, body: { fontSize: 12, lineHeight: 18, color: theme.colors.ink }, note: { fontSize: 11, lineHeight: 16, color: theme.colors.mutedInk }, meta: { fontSize: 10, lineHeight: 15, color: theme.colors.mutedInk }, evidence: { fontSize: 10, lineHeight: 15, color: theme.colors.secondaryInk },
+  section: { gap: 10, paddingTop: 8 }, headingRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }, heading: { fontSize: 15, lineHeight: 21, fontWeight: "700", color: theme.colors.secondaryInk },
+  choices: { alignItems: "center", gap: 6, paddingVertical: 2 }, choice: { minHeight: 48, justifyContent: "center", paddingHorizontal: 10, borderRadius: theme.radius.card, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.white }, choiceSelected: { borderColor: theme.colors.forest, backgroundColor: theme.colors.secondarySurface }, choiceText: { fontSize: 13, color: theme.colors.ink }, choiceTextSelected: { color: theme.colors.forest, fontWeight: "700" },
+  card: { gap: 8, paddingVertical: 12, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, label: { fontSize: 13, lineHeight: 19, fontWeight: "700", color: theme.colors.secondaryInk }, title: { fontSize: 15, lineHeight: 21, fontWeight: "700", color: theme.colors.ink }, body: { fontSize: 15, lineHeight: 22, color: theme.colors.ink }, note: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk }, meta: { flexShrink: 1, fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk }, evidence: { fontSize: 12, lineHeight: 18, color: theme.colors.secondaryInk },
   sides: { alignSelf: "flex-start" }, actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }, warning: { gap: 4, padding: 9, borderRadius: theme.radius.card, backgroundColor: theme.colors.warningSurface }, notice: { padding: 9, borderRadius: theme.radius.card, backgroundColor: theme.colors.secondarySurface },
-  nodes: { flexDirection: "row", flexWrap: "wrap", gap: 7 }, node: { minWidth: 110, maxWidth: "100%", flexGrow: 1, gap: 3, alignItems: "center", paddingHorizontal: 9, paddingVertical: 8, borderRadius: theme.radius.card, borderWidth: 1, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.secondarySurface }, initialNode: { borderColor: theme.colors.forest }, activeNode: { borderColor: theme.colors.forest, backgroundColor: theme.colors.warningSurface }, nodeText: { fontSize: 11, lineHeight: 15, fontWeight: "700", color: theme.colors.ink, textAlign: "center" },
-  edge: { gap: 5, padding: 8, borderRadius: theme.radius.card, backgroundColor: theme.colors.secondarySurface, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, activeEdge: { borderColor: theme.colors.forest, backgroundColor: theme.colors.warningSurface }, edgeGraph: { flexDirection: "row", alignItems: "center", gap: 4 }, edgeNode: { flex: 1, minHeight: 34, textAlignVertical: "center", textAlign: "center", paddingHorizontal: 5, paddingVertical: 4, borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.card, color: theme.colors.ink, fontSize: 10, fontWeight: "600" }, arrowArea: { minWidth: 48, alignItems: "center", justifyContent: "center" }, edgeLabel: { maxWidth: 88, fontSize: 8, color: theme.colors.secondaryInk }, arrow: { color: theme.colors.forest, fontSize: 17, lineHeight: 18, fontWeight: "700" },
+  nodes: { flexDirection: "row", flexWrap: "wrap", gap: 7 }, node: { minHeight: 48, minWidth: 110, maxWidth: "100%", flexGrow: 1, gap: 3, alignItems: "center", paddingHorizontal: 9, paddingVertical: 8, borderRadius: theme.radius.card, borderWidth: 1, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.secondarySurface }, initialNode: { borderColor: theme.colors.forest }, activeNode: { borderColor: theme.colors.forest, backgroundColor: theme.colors.warningSurface }, nodeText: { fontSize: 13, lineHeight: 18, fontWeight: "700", color: theme.colors.ink, textAlign: "center" },
+  edge: { gap: 5, padding: 8, borderRadius: theme.radius.card, backgroundColor: theme.colors.secondarySurface, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, activeEdge: { borderColor: theme.colors.forest, backgroundColor: theme.colors.warningSurface }, edgeGraph: { flexDirection: "row", alignItems: "center", gap: 4 }, edgeNode: { flex: 1, minHeight: 48, textAlignVertical: "center", textAlign: "center", paddingHorizontal: 5, paddingVertical: 4, borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.card, color: theme.colors.ink, fontSize: 12, fontWeight: "600" }, arrowArea: { minWidth: 48, alignItems: "center", justifyContent: "center" }, edgeLabel: { maxWidth: 88, fontSize: 11, color: theme.colors.secondaryInk }, evidenceToggle: { flexDirection: "row", gap: 8, minHeight: 48, alignItems: "center" },
 });

@@ -1,38 +1,59 @@
 import { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { ApiError, api, connectionKey, type Connection, type ProjectGroupList } from "../../api/client";
+import { ApiError, connectionKey, type Connection, type ProjectGroupList } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
-import { Chip, LiveStatus, Segmented, type SegmentOption, TopBar } from "../../components/Glass";
+import { LiveStatus, TopBar } from "../../components/Glass";
 import { Glyph } from "../../components/Icon";
 import type { UnderstandingRepository, UnderstandingWork, WorkspaceUnderstanding } from "@infinite/remote";
+import { age } from "../../status";
 import { theme } from "../../theme";
 import { HaltBanner } from "../halt/HaltBanner";
 import { workspaceHaltScope } from "../halt/model";
-import { KnowledgePanel } from "./KnowledgePanel";
+import { Disclosure } from "../teams/parts";
+import { KnowledgePanel, type ComponentDetail } from "./KnowledgePanel";
+import { SectionMenu } from "./SectionMenu";
+import { closeWorkspace, WorkspaceAccess, workspaceApi, workspaceScope } from "./WorkspaceAccess";
 import { SystemOverview } from "./SystemOverview";
 import { clearUnderstandingSummary, readUnderstandingSummary, saveUnderstandingSummary } from "./offline-cache";
 
-type ViewMode = "work" | "system";
-type ReadResult = { scope: string; state: "ready" | "missing" | "upgrade" | "denied"; groupName: string; data?: WorkspaceUnderstanding; error?: string; cachedAt?: string };
+type ViewMode = typeof views[number]["value"];
+type ReadResult = {
+  scope: string;
+  state: "ready" | "missing" | "upgrade" | "denied";
+  groupName: string;
+  data?: WorkspaceUnderstanding;
+  component?: ComponentDetail;
+  error?: string;
+  cachedAt?: string;
+  receivedAt?: number;
+};
 
 type Checkout = { projectId: string; name: string };
 
-const views: SegmentOption<ViewMode>[] = [
-  { value: "work", label: "Work", glyph: "stack" },
-  { value: "system", label: "System", glyph: "target" },
-];
+const views = [
+  { value: "system", label: "Architecture", glyph: "architecture" },
+  { value: "components", label: "Components", glyph: "stack" },
+  { value: "work", label: "Work", glyph: "file" },
+  { value: "catalog", label: "Projects and plans", glyph: "folder" },
+  { value: "delivery", label: "Delivery", glyph: "send" },
+  { value: "maintenance", label: "Maintenance", glyph: "settings" },
+] as const;
 
-export function UnderstandingWorkspace({ connection, workspaceId }: { connection: Connection; workspaceId: string }) {
+type WorkspaceProps = { connection: Connection; workspaceId: string };
+
+export function UnderstandingWorkspace(props: WorkspaceProps) {
+  return <WorkspaceAccess {...props}><WorkspaceContent {...props} /></WorkspaceAccess>;
+}
+
+function WorkspaceContent({ connection, workspaceId }: WorkspaceProps) {
   const router = useRouter();
-  const params = useLocalSearchParams<{ machine?: string; view?: string; component?: string }>();
-  const key = `${connectionKey(connection)}|${connection.url}|${connection.relay?.machineId ?? "direct"}|${connection.token}|${connection.access?.clientId ?? ""}|${connection.access?.clientSecret ?? ""}`;
-  const scope = `${key}\u0000${workspaceId}`;
-  const scroll = useRef<ScrollView>(null);
-  const content = useRef<View>(null);
+  const params = useLocalSearchParams<{ machine?: string; view?: string; component?: string; repository?: string }>();
+  const scope = workspaceScope(connection, workspaceId);
   const stopped = useRef("");
   const last = useRef<ReadResult | null>(null);
-  const [view, setView] = useState<ViewMode>(params.view === "system" ? "system" : "work");
+  const view = views.find(item => item.value === (params.component ? "components" : params.view)) ?? views[0];
+  const scroll = useRef<ScrollView>(null);
   const [membership, setMembership] = useState<{ scope: string; checkouts: Checkout[] }>();
   const membershipIssued = useRef(0);
   const membershipApplied = useRef(0);
@@ -47,11 +68,11 @@ export function UnderstandingWorkspace({ connection, workspaceId }: { connection
     };
     let confirmedGroupName = "";
     try {
-      const groups = await api<ProjectGroupList>(connection, "/project-groups");
+      const groups = await workspaceApi<ProjectGroupList>(connection, workspaceId, "/project-groups");
       const group = groups.groups.find(candidate => candidate.id === workspaceId);
       if (!group) {
         keepMembership([]);
-        await clearUnderstandingSummary(connection, workspaceId);
+        closeWorkspace(connection, workspaceId, "missing");
         const result: ReadResult = { scope, state: "missing", groupName: "", error: "This workspace is no longer available on this machine." };
         last.current = result;
         stopped.current = scope;
@@ -59,20 +80,32 @@ export function UnderstandingWorkspace({ connection, workspaceId }: { connection
       }
       confirmedGroupName = group.name;
       keepMembership(group.repos.flatMap(repo => repo.checkouts.map(({ projectId, name }) => ({ projectId, name }))));
-      const data = await api<WorkspaceUnderstanding>(connection, `/project-groups/${encodeURIComponent(workspaceId)}/understanding`);
+      const base = `/project-groups/${encodeURIComponent(workspaceId)}/understanding`;
+      const data = await workspaceApi<WorkspaceUnderstanding>(connection, workspaceId, base);
       if (data.schemaVersion !== 1 || data.workspace.id !== workspaceId) {
         const result: ReadResult = { scope, state: "upgrade", groupName: group.name, error: "This host returned an unsupported Understanding version." };
         last.current = result;
         stopped.current = scope;
         return result;
       }
-      const result: ReadResult = { scope, state: "ready", groupName: group.name, data };
+      const result: ReadResult = { scope, state: "ready", groupName: group.name, data, receivedAt: Date.now() };
+      if (params.component) {
+        try {
+          const detail = await workspaceApi<ComponentDetail>(connection, workspaceId, `${base}/components/${encodeURIComponent(params.component)}`);
+          if (detail.component.id === params.component) result.component = detail;
+          else result.error = "This component is unavailable.";
+        } catch (error) {
+          if (error instanceof ApiError && [401, 403].includes(error.status)) throw error;
+          result.error = error instanceof ApiError && error.status === 404
+            ? "This component is no longer available."
+            : "Could not load this component. Pull to retry.";
+        }
+      }
       last.current = result;
-      void saveUnderstandingSummary(connection, data);
       return result;
     } catch (error) {
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
-        await clearUnderstandingSummary(connection, workspaceId).catch(() => {});
+        if (error.status === 404) await clearUnderstandingSummary(connection, workspaceId).catch(() => {});
         const result: ReadResult = error.status === 404 && confirmedGroupName
           ? { scope, state: "upgrade", groupName: confirmedGroupName, error: "Update this host to use Workspace Understanding." }
           : error.status === 404
@@ -90,7 +123,7 @@ export function UnderstandingWorkspace({ connection, workspaceId }: { connection
       }
       throw error;
     }
-  }, 5000, [connection, scope]);
+  }, 5000, [connection, scope, params.component]);
 
   useEffect(() => {
     if (stopped.current && stopped.current !== scope) stopped.current = "";
@@ -99,119 +132,123 @@ export function UnderstandingWorkspace({ connection, workspaceId }: { connection
 
   const result = poll.data?.scope === scope ? poll.data : null;
   const data = result?.state === "ready" ? result.data : undefined;
-  const repoById = new Map(data?.repositories.map(repo => [repo.id, repo]) ?? []);
+  useEffect(() => {
+    if (data && !result?.cachedAt) void saveUnderstandingSummary(connection, data).catch(() => {});
+  }, [connection, data, result?.cachedAt]);
   const groupName = result?.groupName || data?.workspace.name || "Workspace";
   const checkouts = membership?.scope === scope ? membership.checkouts : [];
   const haltScope = workspaceHaltScope(data?.repositories ?? [], checkouts);
   const back = () => router.canGoBack() ? router.back() : router.replace({ pathname: "/(tabs)/understanding", params: { ...(params.machine ? { machine: params.machine } : {}) } });
-  const revealKnowledge = (anchor: View | null) => {
-    requestAnimationFrame(() => {
-      if (!anchor || !content.current) return;
-      anchor.measureLayout(content.current, (_x, y) => scroll.current?.scrollTo({ y, animated: false }), () => {});
-    });
-  };
-  const openRepo = (_id: string) => setView("system");
+  const open = (target: ViewMode, detail: { component?: string; repository?: string } = {}) =>
+    router.push({ pathname: "/understanding/[id]", params: { id: workspaceId, machine: connectionKey(connection), view: target, ...detail } });
+  const openComponent = (component: string) => open("components", component ? { component } : {});
+  const openRepo = (repository: string) => open("system", { repository });
+  const openWork = (work: string) => router.push({ pathname: "/understanding/work", params: { workspace: workspaceId, work, machine: connectionKey(connection) } });
+  const offline = !poll.online || Boolean(result?.cachedAt);
+
+  const componentUnavailable = Boolean(params.component && result?.component?.component.id !== params.component);
+
+  function content() {
+    if (!data) return null;
+    if (result?.cachedAt) return <View style={s.stack}>
+      {data.repositories.map(repo => <View key={repo.id} style={s.repoNode}>
+        <Text style={[s.nodeText, s.workMain]}>{repo.name}</Text>
+        <Text style={s.meta}>{repo.state}</Text>
+      </View>)}
+      {data.coverage.map((line, index) => <Text key={index} style={s.note}>{line}</Text>)}
+    </View>;
+    if (view.value === "system") return <SystemOverview key={scope} connection={connection} workspaceId={workspaceId}
+      data={data} offline={offline} initialRepository={params.repository} onOpenComponent={openComponent} />;
+    if (view.value === "work") {
+      const repoById = new Map(data.repositories.map(repo => [repo.id, repo]));
+      return <View style={s.stack}>
+        {!data.work.length ? <Text style={s.note}>No work records for this workspace.</Text> : null}
+        {data.work.map(item => <WorkCard key={item.id} item={item} now={result?.receivedAt ?? 0} repoById={repoById} onOpen={() => openWork(item.id)} onOpenRepo={openRepo} />)}
+        <MembershipMap repositories={data.repositories} onPress={openRepo} />
+        {data.coverage.map((line, index) => <Text key={index} style={s.note}>{line}</Text>)}
+      </View>;
+    }
+    if (componentUnavailable) {
+      return result?.error ? <Text accessibilityRole="alert" style={s.notice}>{result.error}</Text>
+        : <ActivityIndicator color={theme.colors.forest} accessibilityLabel="Loading component details" />;
+    }
+    return null;
+  }
 
   return <View style={s.fill}>
-    <TopBar backLabel="Understand" onBack={back} title={groupName} right={<LiveStatus online={poll.online && result?.state === "ready" && !result.cachedAt} loading={poll.loading} seen={poll.seen} stale={poll.stale} />} />
-    <Segmented options={views} value={view} onChange={setView} style={s.segment} />
+    <TopBar backLabel="previous screen" onBack={back} title={groupName} right={<LiveStatus online={!offline && result?.state === "ready"} loading={poll.loading} seen={result?.cachedAt ? "" : poll.seen} stale={poll.stale || Boolean(result?.cachedAt)} />} />
+    {data && !result?.cachedAt ? <View style={s.header}>
+      {params.component ? <Pressable accessibilityRole="button" accessibilityLabel="All components" onPress={() => open("components")}
+        style={({ pressed }) => [s.allComponents, pressed && s.pressed]}>
+        <Glyph name="stack" size={17} color={theme.colors.forest} />
+        <Text style={s.linkText}>All components</Text>
+      </Pressable> : <Text accessibilityRole="header" style={s.title}>{view.label}</Text>}
+      <SectionMenu title="Workspace sections" options={views} selected={view.value}
+        onSelect={next => { if (next !== view.value || params.component) open(next); }} />
+    </View> : null}
     <HaltBanner connection={connection} place={{ projectIds: haltScope.projectIds }} names={haltScope.name} style={s.halt} />
     <ScrollView ref={scroll} contentContainerStyle={s.content} keyboardShouldPersistTaps="handled"
       refreshControl={<RefreshControl refreshing={poll.refreshing} onRefresh={() => { stopped.current = ""; poll.refresh(); }} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
-      <View ref={content}>
       {!result && poll.loading ? <ActivityIndicator style={s.loading} color={theme.colors.forest} /> : null}
       {!result && !poll.loading ? <View style={s.empty}>
         <Text style={s.emptyTitle}>{poll.stale ? "Workspace unavailable" : "Loading workspace"}</Text>
-        <Text style={s.note}>{poll.stale ? "No earlier brief is available in this view. Check the connection and pull to retry." : "Connecting to the selected machine…"}</Text>
+        <Text style={s.note}>{poll.stale ? "No saved brief. Pull to retry." : "Connecting…"}</Text>
       </View> : null}
       {result?.state === "missing" || result?.state === "upgrade" || result?.state === "denied" ? <View style={s.empty}>
         <Text style={s.emptyTitle}>{result.state === "upgrade" ? "Update required" : result.state === "denied" ? "Access unavailable" : "Workspace unavailable"}</Text>
         <Text style={s.note}>{result.error}</Text>
       </View> : null}
-      {data && (result?.cachedAt || !poll.online) ? <Text style={s.notice}>{result?.cachedAt ? `Offline · cached overview from ${date(result.cachedAt)}. Only workspace and repository labels and state are available.` : `Offline · showing the last response received for this workspace at ${date(data.observedAt)}.`}</Text> : null}
-      {data ? view === "work"
-        ? <WorkView data={data} repoById={repoById} onOpenRepo={openRepo} connection={connection} workspaceId={workspaceId} readGeneration={`${poll.seen}|${data.observedAt}/${data.workspace.revision}`} offline={!poll.online || Boolean(result?.cachedAt)} onComponentNavigate={revealKnowledge} />
-        : <SystemView data={data} connection={connection} workspaceId={workspaceId} readGeneration={`${poll.seen}|${data.observedAt}/${data.workspace.revision}`} offline={!poll.online || Boolean(result?.cachedAt)} onComponentNavigate={revealKnowledge} initialComponent={params.component} />
-        : null}
-      </View>
+      {data && (result?.cachedAt || !poll.online) ? <Text style={s.notice}>{result?.cachedAt ? `Offline · cached overview from ${date(result.cachedAt)}. Only workspace and repository labels and state are available.` : `Offline · last updated ${date(data.observedAt)}.`}</Text> : null}
+      {content()}
+      {data && view.value !== "system" && view.value !== "work" ? <KnowledgePanel key={scope}
+        connection={connection} workspaceId={workspaceId} knowledge={data.knowledge} area={view.value}
+        readGeneration={`${poll.seen}|${data.observedAt}/${data.workspace.revision}`} detail={params.component ? result?.component : undefined}
+        navigateComponent={openComponent} repositories={data.repositories} work={data.work} offline={offline}
+        onBeginEdit={() => scroll.current?.scrollTo({ y: 0, animated: false })}
+        suspended={Boolean(result?.cachedAt) || componentUnavailable} /> : null}
     </ScrollView>
   </View>;
 }
 
-function WorkView({ data, repoById, onOpenRepo, connection, workspaceId, readGeneration, offline, onComponentNavigate }: {
-  data: WorkspaceUnderstanding;
-  repoById: Map<string, UnderstandingRepository>;
-  onOpenRepo: (id: string) => void;
-  connection: Connection;
-  workspaceId: string;
-  readGeneration: string;
-  offline: boolean;
-  onComponentNavigate: (anchor: View | null) => void;
-}) {
-  const anchor = useRef<View>(null);
-  const router = useRouter();
-  const openWork = (id: string) => router.push({ pathname: "/understanding/work", params: { workspace: workspaceId, work: id, machine: connectionKey(connection) } });
-  return <View style={s.stack}>
-    <Text style={s.intro}>Work recorded for this workspace, with the repositories each item names.</Text>
-    <MembershipMap workspace={data.workspace.name} repositories={data.repositories} onPress={onOpenRepo} />
-    <Text style={s.heading}>Work <Text style={s.count}>{data.work.length}</Text></Text>
-    {!data.work.length ? <Text style={s.note}>No work records are available for this workspace.</Text> : null}
-    {data.work.map(item => <WorkCard key={item.id} item={item} repoById={repoById} onOpen={() => openWork(item.id)} onOpenRepo={onOpenRepo} />)}
-    <View ref={anchor}><KnowledgePanel onComponentNavigate={() => onComponentNavigate(anchor.current)} key={`${connectionKey(connection)}|${connection.url}|${connection.token}|${workspaceId}`} connection={connection} workspaceId={workspaceId} knowledge={data.knowledge} readGeneration={readGeneration} defaultArea="catalog" repositories={data.repositories} work={data.work} offline={offline} /></View>
-    {data.coverage.map((line, index) => <Text key={`coverage-${index}`} style={s.note}>{line}</Text>)}
-  </View>;
-}
-
-function WorkCard({ item, repoById, onOpen, onOpenRepo }: {
+function WorkCard({ item, now, repoById, onOpen, onOpenRepo }: {
   item: UnderstandingWork;
+  now: number;
   repoById: Map<string, UnderstandingRepository>;
   onOpen: () => void;
   onOpenRepo: (id: string) => void;
 }) {
   const repoNames = item.repositoryIds.map(id => repoById.get(id)).filter((repo): repo is UnderstandingRepository => Boolean(repo));
+  const links = repoNames.map(repo => <Pressable key={repo.id} accessibilityRole="button" accessibilityLabel={`Open architecture for ${repo.name}`}
+    onPress={() => onOpenRepo(repo.id)} style={({ pressed }) => [s.repositoryLink, pressed && s.pressed]}>
+    <Glyph name="architecture" size={16} color={theme.colors.forest} />
+    <Text style={s.linkText}>{repo.name}</Text>
+  </Pressable>);
   return <View style={s.card}>
-    <Pressable accessibilityRole="button" accessibilityLabel={`Open work brief for ${item.title}`} onPress={onOpen} style={({ pressed }) => [s.workHead, pressed && s.pressed]}>
+    <Pressable accessibilityRole="button" accessibilityLabel={`Open work brief for ${item.title}, ${item.status}, updated ${date(item.updatedAt)}`} onPress={onOpen} style={({ pressed }) => [s.workHead, pressed && s.pressed]}>
+      <Glyph name="file" size={20} color={theme.colors.forest} />
       <View style={s.workMain}>
         <Text style={s.workTitle}>{item.title}</Text>
-        <Text style={s.meta}>{kindLabel(item.kind)} · {item.status} · updated {date(item.updatedAt)}</Text>
+        <Text style={s.meta}>{kindLabel(item.kind)} · {item.status.replaceAll("-", " ")} · {age(item.updatedAt, now)}</Text>
       </View>
       <Glyph name="forward" size={13} color={theme.colors.mutedInk} />
     </Pressable>
-    {item.scope === "partial" ? <Text style={s.notice}>Partial association · some request or report details are withheld because the work spans other workspaces.</Text> : null}
-    {repoNames.length ? <View style={s.chips}>{repoNames.map(repo => <Chip key={repo.id} label={repo.name} onPress={() => onOpenRepo(repo.id)} accessibilityLabel={`Open associated repository ${repo.name} in System`} />)}</View> : null}
+    {item.scope === "partial" ? <Text style={s.notice}>This work spans other workspaces. Some details are hidden.</Text> : null}
+    {links.length > 2 ? <Disclosure title={`Repositories (${links.length})`}>{links}</Disclosure> : links}
   </View>;
 }
 
-function MembershipMap({ workspace, repositories, onPress }: { workspace: string; repositories: UnderstandingRepository[]; onPress: (id: string) => void }) {
+function MembershipMap({ repositories, onPress }: { repositories: UnderstandingRepository[]; onPress: (id: string) => void }) {
   return <View style={s.map}>
-    <Text style={s.mapTitle}>Workspace membership</Text>
-    <View accessibilityRole="text" accessibilityLabel={`${workspace} includes ${repositories.length} repositories`} style={s.workspaceNode}>
-      <Glyph name="stack" size={16} color={theme.colors.forest} />
-      <Text style={s.nodeText} numberOfLines={1}>{workspace}</Text>
-      <Text style={s.nodeCount}>{repositories.length}</Text>
-    </View>
-    <View style={s.repoNodes}>
-      {repositories.map((repo, index) => <View key={repo.id} style={s.repoBranch}>
-        <View style={[s.branchLine, index === repositories.length - 1 && s.branchLast]} />
-        <Pressable accessibilityRole="button" accessibilityLabel={`Open repository ${repo.name}`} onPress={() => onPress(repo.id)} style={({ pressed }) => [s.repoNode, pressed && s.pressed]}>
-          <Text style={s.nodeText} numberOfLines={1}>{repo.name}</Text>
-          <Text style={s.nodeCount}>{repo.checkoutIds.length}</Text>
-        </Pressable>
-      </View>)}
-      {!repositories.length ? <Text style={s.note}>No repository membership is recorded.</Text> : null}
-    </View>
-  </View>;
-}
-
-function SystemView({ data, connection, workspaceId, readGeneration, offline, onComponentNavigate, initialComponent }: { data: WorkspaceUnderstanding; connection: Connection; workspaceId: string; readGeneration: string; offline: boolean; onComponentNavigate: (anchor: View | null) => void; initialComponent?: string }) {
-  const anchor = useRef<View>(null);
-  const [open, setOpen] = useState({ id: initialComponent ?? "", nonce: initialComponent ? 1 : 0 });
-  return <View style={s.stack}>
-    <SystemOverview connection={connection} workspaceId={workspaceId} data={data} offline={offline}
-      onOpenComponent={id => { setOpen(previous => ({ id, nonce: previous.nonce + 1 })); onComponentNavigate(anchor.current); }} />
-    <View ref={anchor}><KnowledgePanel onComponentNavigate={() => onComponentNavigate(anchor.current)} key={`${connectionKey(connection)}|${connection.url}|${connection.token}|${workspaceId}`} connection={connection} workspaceId={workspaceId} knowledge={data.knowledge} readGeneration={readGeneration} defaultArea="components" openComponentId={open.id} openComponentNonce={open.nonce} repositories={data.repositories} work={data.work} offline={offline} /></View>
-    {data.coverage.filter(line => line.includes("shown here")).map((line, index) => <Text key={`coverage-${index}`} style={s.note}>{line}</Text>)}
-    <Text style={s.note}>Generated from the code and the work records. It does not mean anything is deployed or approved.</Text>
+    <Text accessibilityRole="header" style={s.heading}>Repositories <Text style={s.count}>{repositories.length}</Text></Text>
+    {repositories.map(repo => <Pressable key={repo.id} accessibilityRole="button" accessibilityLabel={`Open repository ${repo.name}`} onPress={() => onPress(repo.id)} style={({ pressed }) => [s.repoNode, pressed && s.pressed]}>
+      <Glyph name="folder" size={20} color={theme.colors.forest} />
+      <View style={s.workMain}>
+        <Text style={s.nodeText}>{repo.name}</Text>
+        <Text style={s.meta}>{repo.checkoutIds.length} {repo.checkoutIds.length === 1 ? "checkout" : "checkouts"}</Text>
+      </View>
+      <Glyph name="forward" size={13} color={theme.colors.mutedInk} />
+    </Pressable>)}
+    {!repositories.length ? <Text style={s.note}>No repository membership is recorded.</Text> : null}
   </View>;
 }
 
@@ -220,35 +257,26 @@ function date(value: string) { const parsed = new Date(value); return Number.isN
 
 const s = StyleSheet.create({
   fill: { flex: 1, backgroundColor: theme.colors.paper },
-  segment: { marginHorizontal: 16, marginBottom: 6 },
+  header: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", columnGap: 8, paddingHorizontal: 16 },
+  title: { fontSize: 23, lineHeight: 30, fontWeight: "700", color: theme.colors.ink, flexShrink: 1 },
   halt: { marginHorizontal: 16, marginBottom: 4 },
   content: { paddingHorizontal: 16, paddingTop: 10, paddingBottom: 36 },
-  stack: { gap: 12 },
-  intro: { fontSize: 13, lineHeight: 19, color: theme.colors.secondaryInk },
+  stack: { gap: 8 },
   heading: { marginTop: 8, fontSize: 17, fontWeight: "700", color: theme.colors.ink },
   count: { fontSize: 13, fontWeight: "400", color: theme.colors.mutedInk },
-  map: { padding: 12, borderRadius: theme.radius.panel, backgroundColor: theme.colors.secondarySurface, gap: 8 },
-  mapTitle: { fontSize: 12, fontWeight: "700", color: theme.colors.secondaryInk },
-  workspaceNode: { minHeight: 42, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, borderRadius: theme.radius.card, borderWidth: 1, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.paper },
-  repoNodes: { marginLeft: 18, gap: 5 },
-  repoBranch: { minHeight: 40, flexDirection: "row", alignItems: "center", gap: 8 },
-  branchLine: { width: 15, height: 21, borderLeftWidth: 1, borderBottomWidth: 1, borderColor: theme.colors.fieldRule, marginTop: -10 },
-  branchLast: { borderLeftColor: "transparent" },
-  repoNode: { minHeight: 38, flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingHorizontal: 10, borderRadius: theme.radius.card, borderWidth: 1, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.paper },
-  nodeText: { flex: 1, fontSize: 13, fontWeight: "600", color: theme.colors.ink },
-  nodeCount: { fontSize: 11, color: theme.colors.mutedInk },
-  card: { borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule, paddingVertical: 12 },
-  workHead: { minHeight: 42, flexDirection: "row", alignItems: "center", gap: 10 },
+  map: { gap: 6, marginTop: 10 },
+  repoNode: { minHeight: 52, flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  nodeText: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
+  card: { borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule, paddingVertical: 6 },
+  workHead: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 10 },
   workMain: { flex: 1, minWidth: 0, gap: 4 },
-  workTitle: { fontSize: 14, lineHeight: 19, fontWeight: "600", color: theme.colors.ink },
-  meta: { fontSize: 11, lineHeight: 16, color: theme.colors.mutedInk },
-  detail: { paddingTop: 10, gap: 10 },
-  section: { gap: 5, paddingTop: 4 },
-  label: { fontSize: 11, lineHeight: 16, fontWeight: "700", color: theme.colors.secondaryInk },
-  body: { fontSize: 13, lineHeight: 19, color: theme.colors.ink, flexShrink: 1 },
-  chips: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 7 },
-  notice: { fontSize: 12, lineHeight: 18, color: theme.colors.warningInk, backgroundColor: theme.colors.warningSurface, padding: 9, borderRadius: theme.radius.card },
-  note: { fontSize: 12, lineHeight: 18, color: theme.colors.mutedInk },
+  workTitle: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink },
+  meta: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
+  allComponents: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 8 },
+  repositoryLink: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 8, marginLeft: 30, alignSelf: "flex-start" },
+  linkText: { fontSize: 14, color: theme.colors.forest, fontWeight: "600", flexShrink: 1 },
+  notice: { marginVertical: 4, fontSize: 13, lineHeight: 19, color: theme.colors.warningInk, backgroundColor: theme.colors.warningSurface, padding: 9, borderRadius: theme.radius.card },
+  note: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
   empty: { paddingVertical: 42, gap: 8, alignItems: "center" },
   emptyTitle: { fontSize: 16, fontWeight: "700", color: theme.colors.ink },
   loading: { marginTop: 54 },

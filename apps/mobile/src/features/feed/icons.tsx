@@ -276,10 +276,14 @@ export function FeedTabIcon({ size = 21, color: colorProp, filled = false }: Tog
   return (
     <Svg key={`${color}/${filled}`} width={size} height={size} viewBox="0 0 24 24" fill="none">
       <Path
-        d="M4.5 10.6 12 4.25l7.5 6.35v8.15a1.5 1.5 0 0 1-1.5 1.5h-4v-5.5h-4v5.5H6a1.5 1.5 0 0 1-1.5-1.5V10.6Z"
+        d={filled
+          ? "M5 2.5h14a3 3 0 0 1 3 3V15a3 3 0 0 1-3 3H11l-6 4v-4a3 3 0 0 1-3-3V5.5a3 3 0 0 1 3-3ZM6 7v2h12V7Zm0 4.5v2h8v-2Z"
+          : "M5.5 3.5h13A2.5 2.5 0 0 1 21 6v8.5a2.5 2.5 0 0 1-2.5 2.5H11l-5.5 3.5V17A2.5 2.5 0 0 1 3 14.5V6a2.5 2.5 0 0 1 2.5-2.5ZM7 8h10M7 12.5h6"}
         fill={filled ? color : "none"}
-        stroke={color}
-        strokeWidth={1.85}
+        fillRule="evenodd"
+        stroke={filled ? "none" : color}
+        strokeWidth={1.9}
+        strokeLinecap="round"
         strokeLinejoin="round"
       />
     </Svg>

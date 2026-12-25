@@ -50,6 +50,7 @@ type TimelineSlice = {
   firstPageSeq: number;
   latestSeq: number;
   loaded: boolean;
+  loadFailed: boolean;
   dirty: boolean;
   refreshing: boolean;
   loadingMore: boolean;
@@ -61,6 +62,7 @@ const EMPTY_SLICE: TimelineSlice = {
   firstPageSeq: 0,
   latestSeq: 0,
   loaded: false,
+  loadFailed: false,
   dirty: false,
   refreshing: false,
   loadingMore: false,
@@ -84,7 +86,6 @@ export function useFeedTimeline(connection: Connection, tab: FeedTab) {
   const [unsupported, setUnsupported] = useState(false);
   const [error, setError] = useState("");
   const [dismissedNewAt, setDismissedNewAt] = useState<Partial<Record<FeedTab, number>>>({});
-  const [timelineOnline, setTimelineOnline] = useState(true);
   const busyPageRef = useRef(new Set<FeedTab>());
   const tabGenRef = useRef<Partial<Record<FeedTab, number>>>({});
   const statusUnsupportedRef = useRef(false);
@@ -130,6 +131,7 @@ export function useFeedTimeline(connection: Connection, tab: FeedTab) {
             firstPageSeq,
             latestSeq,
             loaded: true,
+            loadFailed: false,
             dirty: false,
             refreshing: false,
             loadingMore: false,
@@ -140,7 +142,6 @@ export function useFeedTimeline(connection: Connection, tab: FeedTab) {
       setEngineAt(now);
       setOwnerProfile(response.ownerProfile);
       setUnsupported(false);
-      setTimelineOnline(true);
       setError("");
       if (mode === "replace") setDismissedNewAt((prev) => ({ ...prev, [targetTab]: now }));
     },
@@ -192,17 +193,15 @@ export function useFeedTimeline(connection: Connection, tab: FeedTab) {
           statusUnsupportedRef.current = true;
           setUnsupported(true);
           setError("");
-        } else {
-          setTimelineOnline(false);
-          if (mode !== "silent") {
-            setError(formatFeedError(err, "Could not load Feed right now."));
-          }
+        } else if (mode !== "silent") {
+          setError(formatFeedError(err, "Could not load Feed."));
         }
         setSlices((prev) => ({
           ...prev,
           [targetTab]: {
             ...(prev[targetTab] ?? EMPTY_SLICE),
             loaded: true,
+            loadFailed: true,
             dirty: false,
             refreshing: false,
             loadingMore: false,
@@ -499,7 +498,7 @@ export function useFeedTimeline(connection: Connection, tab: FeedTab) {
 
   const profileByHandle = useMemo(() => buildHandleIndex(knownProfiles), [knownProfiles]);
 
-  const online = isUnsupported ? true : statusPoll.online && timelineOnline;
+  const online = isUnsupported ? true : statusPoll.online && !slice.loadFailed;
   const stale = isUnsupported ? false : statusPoll.stale;
 
   return {
@@ -507,6 +506,7 @@ export function useFeedTimeline(connection: Connection, tab: FeedTab) {
     nextCursor: slice.nextCursor,
     latestSeq: slice.latestSeq,
     loading: !slice.loaded && !isUnsupported,
+    timelineFailed: slice.loadFailed && !isUnsupported,
     refreshing: slice.refreshing,
     loadingMore: slice.loadingMore,
     engine,

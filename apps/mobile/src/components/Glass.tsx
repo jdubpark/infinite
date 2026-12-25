@@ -1,35 +1,35 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { Animated, Modal, Pressable, StyleSheet, Text, useWindowDimensions, View, type StyleProp, type ViewStyle } from "react-native";
+import { Animated, KeyboardAvoidingView, Modal, Platform, Pressable, StyleSheet, Text, useWindowDimensions, View, type StyleProp, type ViewStyle } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { StatusKind } from "../status";
 import { theme } from "../theme";
 import { Glyph, StatusIcon, type GlyphName } from "./Icon";
 
-const SLOP = { top: 6, bottom: 6, left: 6, right: 6 };
-
 export function GlassButton({ glyph, label, onPress, disabled, primary, size = 42 }: {
   glyph: GlyphName; label: string; onPress: () => void; disabled?: boolean; primary?: boolean; size?: number;
 }) {
-  return <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled }} disabled={disabled} onPress={onPress} hitSlop={SLOP}
-    style={({ pressed }) => [s.round, { width: size, height: size }, primary ? s.primary : s.glass, (pressed || disabled) && s.dim]}>
-    <Glyph name={glyph} size={size * 0.42} color={primary ? theme.colors.white : theme.colors.ink} />
+  return <Pressable accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ disabled }} disabled={disabled} onPress={onPress} hitSlop={Math.max(0, (48 - size) / 2)}
+    style={({ pressed }) => [s.iconButton, { width: size, height: size }, primary && s.primary, pressed && (primary ? s.pressed : s.sheetRowPressed), disabled && s.dim]}>
+    <Glyph name={glyph} size={Math.max(18, size * 0.48)} color={primary ? theme.colors.white : theme.colors.secondaryInk} />
   </Pressable>;
 }
 
-export function TopBar({ backLabel, onBack, title, right }: { backLabel?: string; onBack?: () => void; title?: string; right?: ReactNode }) {
+export function TopBar({ backLabel, onBack, title, right }: { backLabel?: string; onBack?: () => void; title?: ReactNode; right?: ReactNode }) {
   return <View style={s.bar}>
     {onBack ? <GlassButton glyph="back" label={`Back to ${backLabel ?? "previous screen"}`} onPress={onBack} /> : null}
-    <Text style={s.barTitle} numberOfLines={1}>{title ?? ""}</Text>
+    {typeof title === "string" ? <Text accessibilityRole="header" accessibilityLabel={title} style={s.barTitle} numberOfLines={2}>{title}</Text> : <View style={s.fill}>{title}</View>}
     <View style={s.barRight}>{right}</View>
   </View>;
 }
 
-export function LiveStatus({ online, loading, seen, stale }: { online: boolean; loading?: boolean; seen?: string; stale?: boolean }) {
+export function LiveStatus({ online, loading, seen, stale, colors }: {
+  online: boolean; loading?: boolean; seen?: string; stale?: boolean; colors?: { live: string; muted: string };
+}) {
   const label = online ? "Live" : stale ? seen ? `Offline · ${seen}` : "Offline" : loading || !seen ? "Connecting" : "Checking";
   const offline = !online && Boolean(stale);
   return <View accessible accessibilityLabel={online ? `Up to date${seen ? `, updated ${seen}` : ""}` : offline ? label : "Checking connection"} style={[s.status, offline && s.statusOff]}>
-    <View style={[s.statusDot, offline && s.statusDotOff]} />
-    <Text style={[s.statusText, offline && s.statusTextOff]} numberOfLines={1}>{label}</Text>
+    <View style={[s.statusDot, !online && s.statusDotWaiting, colors && { backgroundColor: online ? colors.live : colors.muted }, offline && s.statusDotOff]} />
+    <Text style={[s.statusText, colors && { color: online ? colors.live : colors.muted }, offline && s.statusTextOff]} numberOfLines={1}>{label}</Text>
   </View>;
 }
 
@@ -42,20 +42,24 @@ export function Chip({ kind, fraction, icon, label, tone, selected, onPress, acc
   </>;
   const style = [s.chip, tone === "attention" && s.chipAttention, tone === "error" && s.chipError, selected && s.chipSelected];
   return onPress
-    ? <Pressable accessibilityRole="button" accessibilityState={selected === undefined ? undefined : { selected }} accessibilityLabel={accessibilityLabel ?? label} onPress={onPress} hitSlop={SLOP} style={({ pressed }) => [...style, pressed && s.dim]}>{body}</Pressable>
+    ? <Pressable accessibilityRole="button" accessibilityState={selected === undefined ? undefined : { selected }} accessibilityLabel={accessibilityLabel ?? label} onPress={onPress} style={({ pressed }) => [...style, s.chipButton, pressed && s.pressed]}>{body}</Pressable>
     : <View accessible accessibilityLabel={accessibilityLabel ?? label} style={style}>{body}</View>;
 }
 
 export type SegmentOption<T extends string> = { value: T; label: string; count?: number; attention?: boolean; glyph?: GlyphName };
 
 export function Segmented<T extends string>({ options, value, onChange, style }: { options: SegmentOption<T>[]; value: T; onChange: (value: T) => void; style?: StyleProp<ViewStyle> }) {
+  const { width, fontScale } = useWindowDimensions();
+  const compact = options.length >= 3 && width / fontScale < 420;
+  const stackCount = compact && options.some(option => option.count);
   return <View accessibilityRole="tablist" style={[s.track, style]}>
     {options.map(option => {
       const selected = option.value === value;
       return <Pressable key={option.value} accessibilityRole="tab" accessibilityState={{ selected }} accessibilityLabel={`${option.label}${option.count ? `, ${option.count}${option.attention ? " need you" : ""}` : ""}`}
-        onPress={() => onChange(option.value)} style={[s.segment, selected && s.segmentOn]}>
-        {option.glyph ? <Glyph name={option.glyph} size={15} color={selected ? theme.colors.forest : theme.colors.mutedInk} /> : null}
-        <Text style={[s.segmentText, selected && s.segmentTextOn]} numberOfLines={1}>{option.label}</Text>
+        onPress={() => onChange(option.value)}
+        style={({ pressed }) => [s.segment, compact && s.compact, stackCount && s.stacked, selected && s.segmentOn, pressed && s.pressed]}>
+        {option.glyph && !compact ? <Glyph name={option.glyph} size={15} color={selected ? theme.colors.forest : theme.colors.mutedInk} /> : null}
+        <Text style={[s.segmentText, selected && s.segmentTextOn]}>{option.label}</Text>
         {option.count ? <Text style={[s.badge, option.attention && s.badgeAttention]}>{option.count}</Text> : null}
       </Pressable>;
     })}
@@ -65,7 +69,7 @@ export function Segmented<T extends string>({ options, value, onChange, style }:
 export function Sheet({ visible, onClose, title, children }: { visible: boolean; onClose: () => void; title: string; children: ReactNode }) {
   const insets = useSafeAreaInsets();
   const { height } = useWindowDimensions();
-  const maxHeight = Math.max(240, height - insets.top - 16);
+  const maxHeight = height - insets.top - 16;
   const [{ rise, translateY }] = useState(() => {
     const value = new Animated.Value(0);
     return { rise: value, translateY: value.interpolate({ inputRange: [0, 1], outputRange: [420, 0] }) };
@@ -75,15 +79,17 @@ export function Sheet({ visible, onClose, title, children }: { visible: boolean;
     else rise.setValue(0);
   }, [visible, rise]);
   return <Modal visible={visible} transparent animationType="fade" statusBarTranslucent navigationBarTranslucent onRequestClose={onClose}>
-    <Pressable accessibilityRole="button" accessibilityLabel="Close" style={s.scrim} onPress={onClose} />
-    <Animated.View accessibilityViewIsModal style={[s.sheet, { maxHeight, paddingBottom: Math.max(insets.bottom, 12) + 8, transform: [{ translateY }] }]}>
-      <View style={s.grabber} />
-      <View style={s.sheetHead}>
-        <Text style={s.sheetTitle} numberOfLines={2} accessibilityRole="header">{title}</Text>
-        <GlassButton glyph="close" label="Close" size={34} onPress={onClose} />
-      </View>
-      {children}
-    </Animated.View>
+    <Pressable accessible={false} style={s.scrim} onPress={onClose} />
+    <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : "height"} pointerEvents="box-none" style={[s.sheetFrame, { paddingLeft: insets.left + 8, paddingRight: insets.right + 8 }]}>
+      <Animated.View accessibilityViewIsModal onAccessibilityEscape={onClose} style={[s.sheet, { maxHeight, paddingBottom: Math.max(insets.bottom, 12) + 8, transform: [{ translateY }] }]}>
+        <View style={s.grabber} />
+        <View style={s.sheetHead}>
+          <Text style={s.sheetTitle} numberOfLines={2} accessibilityRole="header">{title}</Text>
+          <GlassButton glyph="close" label="Close" size={36} onPress={onClose} />
+        </View>
+        {children}
+      </Animated.View>
+    </KeyboardAvoidingView>
   </Modal>;
 }
 
@@ -93,10 +99,10 @@ export function SheetRow({ glyph, icon, label, detail, onPress, destructive, sel
   const ink = destructive ? theme.colors.error : theme.colors.ink;
   return <Pressable accessibilityRole="button" accessibilityState={{ selected, disabled }} disabled={disabled} onPress={onPress}
     style={({ pressed }) => [s.sheetRow, pressed && s.sheetRowPressed, disabled && s.dim]}>
-    <View style={s.sheetIcon}>{icon ?? (glyph ? <Glyph name={glyph} size={18} color={ink} /> : null)}</View>
+    {icon || glyph ? <View style={s.sheetIcon}>{icon ?? (glyph ? <Glyph name={glyph} size={20} color={ink} /> : null)}</View> : null}
     <View style={s.fill}>
-      <Text style={[s.sheetLabel, { color: ink }]} numberOfLines={1}>{label}</Text>
-      {detail ? <Text style={s.sheetDetail} numberOfLines={1}>{detail}</Text> : null}
+      <Text style={[s.sheetLabel, { color: ink }, selected && s.selectedLabel]}>{label}</Text>
+      {detail ? <Text style={s.sheetDetail}>{detail}</Text> : null}
     </View>
     {selected ? <Glyph name="check" size={16} color={theme.colors.forest} /> : null}
   </Pressable>;
@@ -121,60 +127,66 @@ export function GroupHeader({ kind, title, count, collapsed, onToggle }: { kind?
     {onToggle ? <View style={s.groupToggle}><Glyph name={collapsed ? "forward" : "down"} size={12} color={theme.colors.mutedInk} /></View> : null}
   </>;
   return onToggle
-    ? <Pressable accessibilityRole="button" accessibilityState={{ expanded: !collapsed }} accessibilityLabel={`${title}, ${count}`} onPress={onToggle} style={s.group}>{body}</Pressable>
+    ? <Pressable accessibilityRole="button" accessibilityState={{ expanded: !collapsed }} accessibilityLabel={`${title}, ${count}`} onPress={onToggle} style={({ pressed }) => [s.group, s.groupButton, pressed && s.pressed]}>{body}</Pressable>
     : <View accessibilityRole="header" style={s.group}>{body}</View>;
 }
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
   dim: { opacity: 0.45 },
-  round: { borderRadius: theme.radius.capsule, alignItems: "center", justifyContent: "center" },
-  glass: { backgroundColor: theme.colors.glass, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.glassRim, ...theme.lift },
-  primary: { backgroundColor: theme.colors.forest, ...theme.lift },
-  bar: { flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 16, paddingTop: 4, paddingBottom: 6, minHeight: 54 },
-  barTitle: { flex: 1, fontSize: 15, fontWeight: "600", color: theme.colors.ink },
-  barRight: { flexDirection: "row", alignItems: "center", gap: 8 },
-  status: { flexDirection: "row", alignItems: "center", gap: 6, height: 30, paddingHorizontal: 11, borderRadius: theme.radius.capsule,
-    backgroundColor: theme.colors.glass, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.glassRim, maxWidth: 170 },
-  statusOff: { backgroundColor: theme.colors.warningSurface },
+  pressed: { opacity: 0.65 },
+  iconButton: { borderRadius: theme.radius.control, alignItems: "center", justifyContent: "center" },
+  primary: { borderRadius: theme.radius.capsule, backgroundColor: theme.colors.forest },
+  bar: { flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 6, paddingRight: 16, paddingVertical: 5, minHeight: 56 },
+  barTitle: { flex: 1, fontSize: 17, fontWeight: "600", color: theme.colors.ink },
+  barRight: { minWidth: 0, flexShrink: 1, flexDirection: "row", alignItems: "center", gap: 8 },
+  status: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 30, flexShrink: 1, maxWidth: 174 },
+  statusOff: { paddingHorizontal: 8, borderRadius: theme.radius.control, backgroundColor: theme.colors.warningSurface },
   statusDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: theme.colors.running },
+  statusDotWaiting: { backgroundColor: theme.colors.placeholder },
   statusDotOff: { backgroundColor: theme.colors.warningInk },
-  statusText: { fontSize: 12, fontWeight: "600", color: theme.colors.secondaryInk },
+  statusText: { flexShrink: 1, fontSize: 13, fontVariant: ["tabular-nums"], fontWeight: "600", color: theme.colors.secondaryInk },
   statusTextOff: { color: theme.colors.warningInk },
-  chip: { flexDirection: "row", alignItems: "center", gap: 5, height: 26, paddingHorizontal: 9, borderRadius: theme.radius.capsule,
+  chip: { flexDirection: "row", alignItems: "center", gap: 5, minHeight: 26, paddingVertical: 3, paddingHorizontal: 9, borderRadius: theme.radius.capsule,
     backgroundColor: theme.colors.white, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.fieldRule, maxWidth: "100%" },
+  chipButton: { minHeight: 48, minWidth: 48, paddingHorizontal: 12, borderRadius: theme.radius.message, justifyContent: "center" },
   chipAttention: { backgroundColor: theme.colors.warningSurface, borderColor: theme.colors.warningSurface },
   chipError: { borderColor: theme.colors.error },
-  chipText: { fontSize: 12, fontWeight: "500", color: theme.colors.ink, flexShrink: 1 },
+  chipText: { fontSize: 13, fontWeight: "500", color: theme.colors.ink, flexShrink: 1 },
   chipTextAttention: { color: theme.colors.warningInk, fontWeight: "600" },
   chipTextError: { color: theme.colors.error },
   chipSelected: { backgroundColor: theme.colors.forest, borderColor: theme.colors.forest },
   chipTextSelected: { color: theme.colors.white, fontWeight: "600" },
-  track: { flexDirection: "row", padding: 3, gap: 2, borderRadius: theme.radius.capsule, backgroundColor: theme.colors.secondarySurface },
-  segment: { flex: 1, minHeight: 36, flexDirection: "row", gap: 5, alignItems: "center", justifyContent: "center", paddingHorizontal: 6, borderRadius: theme.radius.capsule },
-  segmentOn: { backgroundColor: theme.colors.white, ...theme.lift },
-  segmentText: { fontSize: 13, fontWeight: "600", color: theme.colors.mutedInk, flexShrink: 1 },
-  segmentTextOn: { color: theme.colors.ink },
-  badge: { minWidth: 18, paddingHorizontal: 5, borderRadius: 9, overflow: "hidden", textAlign: "center", fontSize: 11, lineHeight: 16, fontWeight: "700",
-    color: theme.colors.mutedInk, backgroundColor: theme.colors.rule },
+  track: { flexDirection: "row", alignItems: "stretch", gap: 2, borderBottomColor: theme.colors.rule, borderBottomWidth: StyleSheet.hairlineWidth },
+  segment: { flexGrow: 1, flexShrink: 1, minHeight: 48, minWidth: 48, paddingVertical: 4, flexDirection: "row", gap: 5, alignItems: "center", justifyContent: "center", paddingHorizontal: 6, borderBottomWidth: 2, borderBottomColor: "transparent" },
+  compact: { gap: 3, paddingHorizontal: 4 },
+  stacked: { flexDirection: "column", justifyContent: "flex-start", gap: 2 },
+  segmentOn: { borderBottomColor: theme.colors.forest },
+  segmentText: { textAlign: "center", fontSize: 14, fontWeight: "500", color: theme.colors.mutedInk, flexShrink: 1 },
+  segmentTextOn: { color: theme.colors.forest, fontWeight: "700" },
+  badge: { fontVariant: ["tabular-nums"], minWidth: 18, paddingHorizontal: 5, borderRadius: 9, overflow: "hidden", textAlign: "center", fontSize: 11, lineHeight: 16, fontWeight: "700",
+    color: theme.colors.screenInk, backgroundColor: theme.colors.rule },
   badgeAttention: { color: theme.colors.white, backgroundColor: theme.colors.warningInk },
   scrim: { position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: theme.colors.scrim },
-  sheet: { position: "absolute", left: 8, right: 8, bottom: 8, borderRadius: theme.radius.sheet, backgroundColor: theme.colors.paper,
+  sheetFrame: { flex: 1, justifyContent: "flex-end" },
+  sheet: { flexShrink: 1, marginBottom: 8, borderRadius: theme.radius.sheet, backgroundColor: theme.colors.paper,
     paddingHorizontal: 12, paddingTop: 8, ...theme.lift },
   grabber: { alignSelf: "center", width: 38, height: 5, borderRadius: 3, backgroundColor: theme.colors.fieldRule, marginBottom: 6 },
-  sheetHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingHorizontal: 8, paddingBottom: 6 },
+  sheetHead: { minHeight: 48, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingHorizontal: 8, paddingBottom: 6 },
   sheetTitle: { fontSize: 17, fontWeight: "700", color: theme.colors.ink, flexShrink: 1 },
-  sheetRow: { flexDirection: "row", alignItems: "center", gap: 12, minHeight: 52, paddingHorizontal: 10, borderRadius: theme.radius.card },
+  sheetRow: { flexDirection: "row", alignItems: "center", gap: 12, minHeight: 52, paddingVertical: 8, paddingHorizontal: 10, borderRadius: theme.radius.card },
   sheetRowPressed: { backgroundColor: theme.colors.secondarySurface },
   sheetIcon: { width: 28, alignItems: "center" },
-  sheetLabel: { fontSize: 15, fontWeight: "500" },
-  sheetDetail: { fontSize: 12, color: theme.colors.mutedInk, marginTop: 1 },
+  sheetLabel: { fontSize: 16, fontWeight: "500" },
+  selectedLabel: { color: theme.colors.forest, fontWeight: "700" },
+  sheetDetail: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk, marginTop: 2 },
   progress: { height: 5, borderRadius: 3, backgroundColor: theme.colors.rule, overflow: "hidden" },
   progressFill: { height: 5, borderRadius: 3, backgroundColor: theme.colors.running },
   card: { borderRadius: theme.radius.card, backgroundColor: theme.colors.white, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule, padding: 14, gap: 8 },
   cardAttention: { backgroundColor: theme.colors.warningSurface, borderColor: theme.colors.warningSurface },
   group: { flexDirection: "row", alignItems: "center", gap: 7, paddingTop: 18, paddingBottom: 6, minHeight: 44 },
-  groupTitle: { fontSize: 13, fontWeight: "700", color: theme.colors.ink },
-  groupCount: { fontSize: 13, color: theme.colors.mutedInk },
-  groupToggle: { marginLeft: 2 },
+  groupButton: { minHeight: 48 },
+  groupTitle: { flexShrink: 1, fontSize: 14, fontWeight: "700", color: theme.colors.ink },
+  groupCount: { fontVariant: ["tabular-nums"], fontSize: 13, color: theme.colors.mutedInk },
+  groupToggle: { marginLeft: "auto", marginRight: 4 },
 });

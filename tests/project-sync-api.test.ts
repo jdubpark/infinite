@@ -41,7 +41,9 @@ test("owner CLI resolves distinct home-relative projects without falling back to
     symlinkSync(host.root, join(home, "alias"));
     assert.equal((await host.fetchApi("/projects/resolve", "owner", { path: "alias/escape" })).status, 400);
     mkdirSync(join(home, "Shared"), { mode: 0o700 }); chmodSync(join(home, "Shared"), 0o2770);
-    assert.equal((await host.fetchApi("/projects/resolve", "owner", { path: "Shared/new/sample" })).status, 400, "an agent-writable ancestor could swap new folders before their modes are set");
+    const shared = await host.fetchApi("/projects/resolve", "owner", { path: "Shared/new/sample" });
+    assert.equal(shared.status, 400, "an agent-writable ancestor could swap new folders before their modes are set");
+    assert.ok(shared.body.error.includes(`${join(home, "Shared")} on the host`), "the refusal names the folder to correct");
     assert.equal(existsSync(join(home, "Shared", "new")), false);
     mkdirSync(join(home, "Shared", "old", "sample"), { recursive: true });
     assert.equal((await host.fetchApi("/projects/resolve", "owner", { path: "Shared/old/sample" })).status, 400, "an existing folder does not skip the ancestor check");

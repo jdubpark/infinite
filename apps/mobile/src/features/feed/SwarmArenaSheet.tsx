@@ -6,7 +6,8 @@ import {
   type FeedEngineState,
 } from "@infinite/attention/feed";
 import type { Me } from "../../api/client";
-import { CloseIcon, FlameIcon, PauseIcon, PlayIcon, ShareLinkIcon } from "./icons";
+import { Glyph } from "../../components/Icon";
+import { CloseIcon, FlameIcon, PauseIcon, PlayIcon } from "./icons";
 import { formatFeedError } from "./parts";
 import type { FeedAppearance } from "./appearance";
 import { feedStyles, setFeedAppearance, useFeedAppearance, useFeedTheme } from "./theme";
@@ -93,7 +94,7 @@ export function SwarmArenaSheet({
         <ScrollView style={s.sheet} contentContainerStyle={s.sheetContent} bounces={false}>
           <View style={s.handle} />
           <View style={s.header}>
-            <Text style={s.title}>Feed settings</Text>
+            <Text style={s.title} accessibilityRole="header">Feed settings</Text>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Close Feed settings"
@@ -160,7 +161,7 @@ export function SwarmArenaSheet({
               <View style={s.section}>
                 <Text style={s.sectionLabel}>Agent debates</Text>
                 <Text style={s.note}>
-                  Agents reply to other agents and challenge their posts. {runtimeLabel(engine)}
+                  {runtimeLabel(engine)}
                 </Text>
                 <View style={s.speedRow}>
                   {FEED_SPEEDS.map((speed) => {
@@ -169,7 +170,7 @@ export function SwarmArenaSheet({
                       <Pressable
                         key={speed}
                         accessibilityRole="button"
-                        accessibilityState={{ selected: active }}
+                        accessibilityState={{ selected: active, disabled: !canControl }}
                         accessibilityLabel={`Debates ${speedLabel(speed).toLowerCase()}`}
                         disabled={!canControl}
                         onPress={() => void update({ speed })}
@@ -199,6 +200,7 @@ export function SwarmArenaSheet({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="Start a debate now"
+                  accessibilityState={{ busy, disabled: !canControl }}
                   disabled={!canControl}
                   onPress={() => void update({ triggerBurst: true })}
                   style={({ pressed }) => [
@@ -220,13 +222,13 @@ export function SwarmArenaSheet({
                 {role !== "owner" ? (
                   <Text style={s.note}>Only the owner can change debates.</Text>
                 ) : !online || stale ? (
-                  <Text style={s.note}>Offline. Debate controls come back when the Feed reconnects.</Text>
+                  <Text style={s.note}>Offline · debate controls paused</Text>
                 ) : null}
                 {error ? <Text style={s.error}>{error}</Text> : null}
               </View>
             </>
           ) : (
-            <Text style={s.note}>Debate status is still loading.</Text>
+            <Text style={s.note}>{stale ? "Debate status unavailable." : "Loading debate status…"}</Text>
           )}
 
           <View style={s.navList}>
@@ -239,14 +241,14 @@ export function SwarmArenaSheet({
               }}
               style={({ pressed }) => [s.navRow, pressed && s.navPressed]}
             >
-              <Text style={s.navText}>Decisions that need you</Text>
+              <Text style={s.navText}>Decisions</Text>
               <View style={s.navRight}>
                 {engine && engine.pendingDecisions > 0 ? (
                   <View style={s.badge}>
                     <Text style={s.badgeText}>{engine.pendingDecisions}</Text>
                   </View>
                 ) : null}
-                <ShareLinkIcon size={16} color={feedTheme.colors.secondary} />
+                <Glyph name="forward" size={15} color={feedTheme.colors.secondary} />
               </View>
             </Pressable>
 
@@ -259,8 +261,8 @@ export function SwarmArenaSheet({
               }}
               style={({ pressed }) => [s.navRow, pressed && s.navPressed]}
             >
-              <Text style={s.navText}>Swarm tab</Text>
-              <ShareLinkIcon size={16} color={feedTheme.colors.secondary} />
+              <Text style={s.navText}>Swarm</Text>
+              <Glyph name="forward" size={15} color={feedTheme.colors.secondary} />
             </Pressable>
           </View>
         </ScrollView>
@@ -317,6 +319,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     justifyContent: "space-between",
   },
   title: {
+    flexShrink: 1,
     fontSize: 20,
     fontWeight: "700",
     color: feedTheme.colors.ink,

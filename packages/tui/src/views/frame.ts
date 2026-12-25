@@ -19,8 +19,8 @@ import {
   type WorkbenchFrameLayout,
 } from "../render/layout.js";
 import { getKeyHints } from "../input/keymap.js";
-import { formatUncertainNotice, getUncertainMutations } from "../state/actions.js";
-import { decisionFrame, presented, type DrawnDecision } from "../runtime/decision-frames.js";
+import { formatUncertainNotice } from "../state/actions.js";
+import { decisionFrame, resolveUncertainReceipt, type DrawnDecision, type UncertainReceipt } from "../runtime/decision-frames.js";
 import { DECISION_DRIFT_NOTICE } from "../state/decision-queue.js";
 import {
   currentDeepView,
@@ -381,27 +381,34 @@ function renderRailOverlay(
   renderLeftRailContent(grid, insetRect(layout.railOverlay, 1), ctx);
 }
 
-function resolveReceiptSlotContent(ctx: ViewRenderContext): { text: string; style: Style } | null {
-  const { state, theme, composer } = ctx;
-  const shown = presented(state);
-  const pending = getUncertainMutations(state.mutations);
-  const elsewhere = (entry: (typeof pending)[number] | undefined) => entry !== undefined && shown !== undefined
-    && entry.targetKey.startsWith("decision:") && (shown.targetKey !== entry.targetKey || shown.revision !== entry.payload.revision);
-  if (composer.lock === "uncertain") {
-    const reqPart = composer.uncertainRequestId ? ` (req ${composer.uncertainRequestId.slice(0, 8)})` : "";
-    const held = pending.find(entry => entry.requestId === composer.uncertainRequestId);
-    return {
-      text: `▲ Delivery unconfirmed${reqPart} · ${elsewhere(held) ? "not the request shown here" : "read-only lock"} · Ctrl+R mark unsent · Ctrl+X discard`,
-      style: theme.styles.needsYou,
-    };
+function formatUncertainReceipt(receipt: UncertainReceipt): string {
+  if (receipt.kind === "elsewhere") return formatUncertainNotice(receipt.entry, true);
+  const id = receipt.kind === "draft" ? receipt.requestId : receipt.entry.requestId;
+  const prefix = `Delivery unconfirmed${id ? ` (req ${id.slice(0, 8)})` : ""} · `;
+  if (receipt.kind === "other") return prefix + "check its result before sending again";
+  if (receipt.kind === "draft") {
+    const hint = receipt.composerFocused
+      ? `${receipt.retryHere ? "Enter retries · " : ""}Ctrl+R mark unsent · Ctrl+X discard`
+      : "focus the composer to mark unsent or discard";
+    return prefix + `${receipt.elsewhere ? "not the request shown here" : "read-only lock"} · ${hint}`;
   }
-  const uncertain = pending[0];
-  if (uncertain) {
-    return {
-      text: `▲ ${formatUncertainNotice(uncertain, elsewhere(uncertain))}`,
-      style: theme.styles.needsYou,
-    };
+  if (receipt.kind === "orphan") {
+    const discard = receipt.discardHere ? "Esc discards after review" : "discard it on the Decisions page";
+    return prefix + `its request left the queue · ${discard}`;
   }
+  if (receipt.kind === "return") return prefix + "Esc returns to the request";
+  if (receipt.kind === "enlarge") return prefix + "enlarge the terminal to retry · Esc cancels after review";
+  if (receipt.kind === "shown") {
+    const retry = receipt.retryAllowed ? "Enter retries exact request" : "retry locked until the feed refreshes";
+    const cancel = receipt.cancelHere ? "Esc cancels after review" : "cancel on the Decisions page";
+    return prefix + `${retry} · ${cancel}`;
+  }
+  return prefix + "open its request on the Decisions page to retry or cancel";
+}
+
+function resolveReceiptSlotContent(ctx: ViewRenderContext, uncertain?: UncertainReceipt): { text: string; style: Style } | null {
+  const { state, theme } = ctx;
+  if (uncertain) return { text: `▲ ${formatUncertainReceipt(uncertain)}`, style: theme.styles.needsYou };
   if (state.statusMessage && state.statusMessage.trim().length > 0) {
     const lower = state.statusMessage.toLowerCase();
     const isFault = lower.includes("error") || lower.includes("failed") || lower.includes("rejected");
@@ -452,10 +459,10 @@ function resolveReceiptSlotContent(ctx: ViewRenderContext): { text: string; styl
   return null;
 }
 
-function renderReceiptSlot(grid: CellGrid, rect: Rect | null, ctx: ViewRenderContext, notice?: string): void {
+function renderReceiptSlot(grid: CellGrid, rect: Rect | null, ctx: ViewRenderContext, uncertain?: UncertainReceipt, notice?: string): void {
   if (!rect || rect.width <= 0 || rect.height <= 0) return;
   fillRect(grid, rect, ctx.theme.styles.base);
-  const content = resolveReceiptSlotContent(ctx);
+  const content = resolveReceiptSlotContent(ctx, uncertain);
   if (!content || (notice && content.text === DECISION_DRIFT_NOTICE)) return;
   const avail = Math.max(0, rect.width - 2);
   drawText(grid, rect.x + 1, rect.y, truncateWidth(content.text, avail), content.style, avail);
@@ -464,6 +471,7 @@ function renderReceiptSlot(grid: CellGrid, rect: Rect | null, ctx: ViewRenderCon
 function resolveComposerTitle(ctx: ViewRenderContext): string {
   const { state, composer } = ctx;
   if (composer.lock === "uncertain") {
+    if (state.focus !== "composer") return "READ-ONLY LOCK (uncertain send)";
     return "READ-ONLY LOCK (uncertain send) · Ctrl+R mark unsent · Ctrl+X discard";
   }
   const project = resolveActiveProjectName(state);
@@ -761,7 +769,8 @@ export function renderWorkbenchFrame(
   const notice = result.decision && needsNotice?.(result.decision)
     ? (layout.footer.width < 34 ? "Request changed" : DECISION_DRIFT_NOTICE)
     : undefined;
-  renderReceiptSlot(grid, layout.receiptSlot, ctx, notice);
+  const receipt = card?.receipt ?? resolveUncertainReceipt(ctx.state, ctx.composer, result.decision);
+  renderReceiptSlot(grid, layout.receiptSlot, ctx, receipt, notice);
   const cursor = renderComposer(grid, layout.composer, ctx);
   if (cursor) result.cursor = cursor;
   renderFooter(grid, layout.footer, ctx, card, notice);

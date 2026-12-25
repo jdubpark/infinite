@@ -12,6 +12,7 @@ import {
   type Style,
 } from "../render/cell.js";
 import type { XtermPane } from "../render/xterm-pane.js";
+import type { UncertainReceipt } from "../runtime/decision-frames.js";
 import type { ComposerState } from "../state/composer.js";
 import type { QueueDecision, WorkbenchState } from "../state/types.js";
 import {
@@ -153,6 +154,7 @@ export interface ViewRenderContext {
 export interface DecisionCard {
   decision: QueueDecision;
   content: string;
+  receipt?: UncertainReceipt;
 }
 
 export const TERMINAL_TOO_SMALL = "The terminal is too small to show this request.";

@@ -19,7 +19,8 @@ STALLED_SECONDS = 600
 CONNECT_ATTEMPTS = 5
 FULL_SUITE = re.compile(
     r"\bnpm\s+(?:-\S+\s+(?:[^-\s]\S*\s+)?)*(?:(?:run|run-script)\s+)?(?:-\S+\s+)*(?:check|test|t)(?![\w:./-])"
-    r"|\brun-tests\.mjs(?!\s+--(?:team-(?:operation-failure|check-stop|leftovers|search-host)|main-check-real|workspace-pool-gc)(?![\w-]))"
+    r"|\brun-tests\.mjs(?!(?:\s+--concurrency=\d+)*\s+--"
+    r"(?:team-(?:operation-failure|check-stop|leftovers|search-host)|main-check-real|workspace-pool-gc)(?=$|[\s;&|<>()]))"
     r"|\btests/\*"
 )
 TEST_FILE = re.compile(r"\btests/\S+\.test\.\w+")
@@ -112,8 +113,6 @@ def dispatch_in_order(candidates: list[tuple[str, list[str]]], places: dict[str,
                       file=sys.stderr, flush=True)
             for alias, transport in list(candidates):
                 if ahead[alias]:
-                    busy_delay[alias] = CAPACITY_POLL_SECONDS
-                    next_probe[alias] = 0.0
                     continue
                 now = time.monotonic()
                 if now >= deadline:

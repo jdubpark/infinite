@@ -547,6 +547,9 @@ test("only commands that run the complete suite take the full slot", () => {
     ["node scripts/run-tests.mjs --team-check-stop", "focused"], ["node --import tsx --test tests/check.test.ts", "focused"],
     ["node scripts/run-tests.mjs --workspace-pool-gc", "focused"], ["node scripts/run-tests.mjs --team-typo", "full"],
     ["node scripts/run-tests.mjs --team-check-stop-extra", "full"],
+    ["node scripts/run-tests.mjs --team-check-stop=off", "full"],
+    ["node scripts/run-tests.mjs --concurrency=2 --workspace-pool-gc", "focused"],
+    ["sh -c node scripts/run-tests.mjs --team-leftovers && npm test", "full"],
     ["npx tsx --test tests/teams-*.test.ts", "focused"],
   ];
   const module = fileURLToPath(new URL("../scripts/cloud-check/line.py", import.meta.url));
@@ -562,6 +565,7 @@ print(json.dumps([line.slot_kind("npm", [command]) for command in json.loads(sys
 function dispatchSchedule(t: TestContext, options: {
   wait?: number;
   refuseA?: boolean;
+  aQueuedAt?: number;
   bReadyAt?: number;
   bQueuedUntil?: number;
   probeSeconds?: number;
@@ -587,6 +591,8 @@ if "bReadyAt" in options:
 queue_checks = []
 waiter = line.Place(root / "b") if "bQueuedUntil" in options else None
 places = {name: line.Place(root / name) for name in probes}
+if "aQueuedAt" in options:
+    places["a"].ahead = lambda: int(now == options["aQueuedAt"])
 if waiter:
     ahead = places["b"].ahead
     def check_queue():
@@ -658,6 +664,12 @@ test("after five refusals the launcher keeps trying the remaining runner on its 
   const result = dispatchSchedule(t, { refuseA: true, bReadyAt: 19 });
   assert.deepEqual(result.a, [0, 1, 3, 7, 15]);
   assert.deepEqual(result.b, [0, 1, 3, 7, 11, 15, 19]);
+  assert.equal(result.winner, "b");
+});
+
+test("a returning caller ahead in line cannot shorten a connection retry", t => {
+  const result = dispatchSchedule(t, { refuseA: true, aQueuedAt: 11, bReadyAt: 19 });
+  assert.deepEqual(result.a, [0, 1, 3, 7, 15]);
   assert.equal(result.winner, "b");
 });
 

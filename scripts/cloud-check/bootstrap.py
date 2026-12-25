@@ -298,7 +298,8 @@ try:
                 source = archive.extractfile(member)
                 if source is None:
                     raise RuntimeError("invalid verification payload")
-                (base / member.name).write_bytes(source.read())
+                with source, (base / member.name).open("wb") as target:
+                    shutil.copyfileobj(source, target)
                 seen.add(member.name)
         if seen != allowed:
             raise RuntimeError("incomplete verification payload")

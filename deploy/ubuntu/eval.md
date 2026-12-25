@@ -189,12 +189,13 @@ unset PROXY_URL
 
 Use the same `--preserve-env=...` wrapper for any other provider login run while `infinite-eval-firewall.service` is loaded, substituting the host's configured egress proxy address if it differs from `127.0.0.1:4785` and the active release's `egress.js` path.
 
-Turn off the provider's history and memory where the provider offers that. Use these logins for nothing else (owner decision 2 in the design). The launcher keeps only four login files when it resets the home, and nothing else of the home survives a trial:
+Turn off the provider's history and memory where the provider offers that. Use these logins for nothing else (owner decision 2 in the design). The launcher keeps only these login files when it resets the home, and nothing else of the home survives a trial:
 
 - `.claude/.credentials.json`
 - `.codex/auth.json`
 - `.local/share/opencode/auth.json`
 - `.gemini/antigravity-cli/antigravity-oauth-token`
+- `.gemini/antigravity-cli/antigravity-oauth-token-unified`, the name agy 1.5 and later save the login under
 
 If a provider keeps its login anywhere else, the reset removes that login, and no trial can log in again. Report it rather than editing the launcher's list.
 
@@ -217,10 +218,10 @@ sudo find /usr/local/share/infinite-eval/home -type f -exec chmod 0640 {} +
 
 Use one `install -D` for each file. Examples of such files are `.claude.json` (without its `projects` map), `.claude/settings.json`, and `.codex/config.toml`. The last three commands set the template's directories to `0750` and its files to `0640`, owned `root:infinite-eval`, so the account can read them and nothing else can. `install -D` creates the parent directories with the default mode, so the `find` commands are needed.
 
-The template must hold no login. Check that none of the four login paths of step 7 exists in it, and that the modes are right:
+The template must hold no login. Check that none of the login paths of step 7 exists in it, and that the modes are right:
 
 ```sh
-for p in .claude/.credentials.json .codex/auth.json .local/share/opencode/auth.json .gemini/antigravity-cli/antigravity-oauth-token; do
+for p in .claude/.credentials.json .codex/auth.json .local/share/opencode/auth.json .gemini/antigravity-cli/antigravity-oauth-token .gemini/antigravity-cli/antigravity-oauth-token-unified; do
   sudo sh -c 'test -e "$1" || test -L "$1"' sh "/usr/local/share/infinite-eval/home/$p" && echo "login in template: $p"
 done
 sudo find /usr/local/share/infinite-eval/home -printf '%M %u:%g %p\n'   # dirs 0750 and files 0640 under root:infinite-eval
@@ -257,7 +258,7 @@ Host configuration. Add the `member` block beside `grader` in the `eval` block o
 
 Put in `canaries` the secret paths of [GitHub App renewal](github-app.md), [the GitHub proxy](github-proxy.md), the egress key of [egress](egress.md), and the relay key of [public relay](public-relay.md), and a canary file in the agent account's home. The probe reads each canary as the eval account. A canary it can read gives `exposed`, and no trial starts. The list holds at most 32 entries. Add `codex`, `opencode`, and `antigravity` under `agents` only for the providers whose logins you made in step 7. If the `agents.codex` entry sets `workspaceDir`, that directory must be owned by the eval account.
 
-Grader canaries. Add the four login paths of step 7 under the eval home to `eval.grader.canaries`: `/var/lib/infinite-eval/home/.claude/.credentials.json`, `/var/lib/infinite-eval/home/.codex/auth.json`, `/var/lib/infinite-eval/home/.local/share/opencode/auth.json`, and `/var/lib/infinite-eval/home/.gemini/antigravity-cli/antigravity-oauth-token`. The grader runs untrusted tests, and these files are what it must never read. The reset keeps them, and the probe only checks whether the grader can read each path, never its content. A separate canary file in the eval home would not work: the reset of step 8 removes every file there that is not a login, and the eval probe counts it as a leftover until then.
+Grader canaries. Add the login paths of step 7 under the eval home to `eval.grader.canaries`: `/var/lib/infinite-eval/home/.claude/.credentials.json`, `/var/lib/infinite-eval/home/.codex/auth.json`, `/var/lib/infinite-eval/home/.local/share/opencode/auth.json`, `/var/lib/infinite-eval/home/.gemini/antigravity-cli/antigravity-oauth-token`, and `/var/lib/infinite-eval/home/.gemini/antigravity-cli/antigravity-oauth-token-unified`. The grader runs untrusted tests, and these files are what it must never read. The reset keeps them, and the probe only checks whether the grader can read each path, never its content. A separate canary file in the eval home would not work: the reset of step 8 removes every file there that is not a login, and the eval probe counts it as a leftover until then.
 
 Project configuration. A project needs its validation settings, which [the grader install](grader.md#6-configuration) and [teams](../../docs/teams.md#eval-mining-and-validation) describe, and either `providerBudgets` (or host `usage.budgets` covering the requested providers) or the optional `trialsPerDay` safety cap. Without a budget covering the requested providers and without `trialsPerDay`, no trial starts. Set them as the owner in the `eval` block of the project's team settings, for example `"eval": { "providerBudgets": { "opencode": { "usd": 10, "period": "day" } }, "trialsPerDay": 6 }`. Read `GET /api/projects/PROJECT_ID/team`, then send its `revision`, a new `requestId`, and the complete `team` with that block to `PUT /api/projects/PROJECT_ID/team`. The default is off. `candidateProfiles` in the same block adds up to 8 profiles that the lineup does not have. No prompt shows them, and they serve only baseline jobs.
 

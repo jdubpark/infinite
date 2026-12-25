@@ -344,6 +344,7 @@ test("scrub resets the home to the template", { skip: SKIP }, () => {
       ".claude/.credentials.json": login,
       ".claude/settings.json": '{"owner":"original"}\n',
       ".gemini/antigravity-cli/antigravity-oauth-token": agyLogin,
+      ".gemini/antigravity-cli/antigravity-oauth-token-unified": agyLogin,
     });
     assert.equal(leftovers(sb), 0);
 
@@ -364,6 +365,7 @@ test("scrub resets the home to the template", { skip: SKIP }, () => {
     assert.equal(scrubbed.status, 0, scrubbed.stderr.toString("utf8"));
     assert.equal(readFileSync(join(sb.home, ".claude", ".credentials.json"), "utf8"), login);
     assert.equal(readFileSync(join(sb.home, ".gemini", "antigravity-cli", "antigravity-oauth-token"), "utf8"), agyLogin);
+    assert.equal(readFileSync(join(sb.home, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"), "utf8"), agyLogin);
     assert.equal(readFileSync(join(sb.home, ".claude", "settings.json"), "utf8"), '{"owner":"changed"}\n');
     assert.equal(existsSync(join(sb.home, "planted.txt")), false);
     assert.equal(existsSync(join(sb.home, ".claude", "skills")), false);

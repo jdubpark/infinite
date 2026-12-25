@@ -334,6 +334,26 @@ function assertStaleReceipt(stdout: string) {
   assert.equal(report.runs[0].exit, 0);
 }
 
+test("a replay sends the same complete archive from the start on both transfers", () => {
+  execFileSync("python3", ["-c", `import hashlib, os, runpy, sys, tempfile
+launcher = runpy.run_path(sys.argv[1])
+with tempfile.TemporaryFile() as archive:
+    digest = launcher["outer_archive"]({"input": os.urandom(200000)}, archive)
+    receiver = """
+import hashlib, sys
+data = sys.stdin.buffer
+print("INFINITE-CHECK-READY-v3", flush=True)
+length = int.from_bytes(data.read(8), "big")
+assert length > 200000 and hashlib.sha256(data.read(length)).hexdigest() == sys.argv[1]
+print('CLOUD-CHECK-RECEIPT {"envelope":"test","exit":0}', flush=True)
+"""
+    for _ in range(2):
+        receipt = {}
+        assert launcher["dispatch"]([sys.executable, "-c", receiver, digest], archive, "test", receipt) == 0
+        assert receipt["envelope"] == "test"
+`, client], { timeout: 10000 });
+});
+
 test("revoking approval for a .npmrc staged for deletion blocks transfer or invalidates the run", t => {
   const { repo, env } = capacityFixture(t, ["fixture-runner", "replay-runner"]);
   const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, env, encoding: "utf8" });

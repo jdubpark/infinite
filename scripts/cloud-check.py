@@ -12,6 +12,7 @@ import os
 import re
 import select
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -20,6 +21,7 @@ import tarfile
 import tempfile
 import time
 from pathlib import Path
+from typing import BinaryIO
 
 
 ALIAS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
@@ -277,11 +279,14 @@ def file_record(root: Path, relative: str) -> tuple[dict[str, object], tarfile.T
 
 
 class TarDigest:
-    def __init__(self) -> None:
+    def __init__(self, output: BinaryIO | None = None) -> None:
+        self.output = output
         self.sha256 = hashlib.sha256()
         self.size = 0
 
     def write(self, data: bytes) -> int:
+        if self.output is not None:
+            self.output.write(data)
         self.sha256.update(data)
         self.size += len(data)
         return len(data)
@@ -469,8 +474,8 @@ def capture(root: Path, cwd: Path, argv: list[str], worker: Path, project: Path,
     return payload, metadata, approved
 
 
-def outer_archive(payload: dict[str, bytes]) -> bytes:
-    data = io.BytesIO()
+def outer_archive(payload: dict[str, bytes], output: BinaryIO) -> str:
+    data = TarDigest(output)
     with tarfile.open(fileobj=data, mode="w:gz", compresslevel=1, format=tarfile.PAX_FORMAT) as archive:
         for name in tuple(payload):
             content = payload.pop(name)
@@ -480,7 +485,8 @@ def outer_archive(payload: dict[str, bytes]) -> bytes:
             info.mtime = 0
             archive.addfile(info, io.BytesIO(content))
             del content
-    return data.getvalue()
+    output.flush()
+    return data.sha256.hexdigest()
 
 
 READY_LINE = b"INFINITE-CHECK-READY-v3\n"
@@ -509,7 +515,7 @@ def stop_process_group(process: subprocess.Popen[bytes]) -> None:
         process.wait()
 
 
-def dispatch(transport_argv: list[str], archive: bytes, envelope: str, receipt: dict,
+def dispatch(transport_argv: list[str], archive: BinaryIO, envelope: str, receipt: dict,
              admitted=lambda: None) -> int | None:
     process = subprocess.Popen(
         transport_argv,
@@ -572,10 +578,11 @@ def dispatch(transport_argv: list[str], archive: bytes, envelope: str, receipt: 
 
         admitted()
         try:
-            process.stdin.write(len(archive).to_bytes(8, "big"))
-            process.stdin.write(archive)
+            process.stdin.write(archive.seek(0, os.SEEK_END).to_bytes(8, "big"))
+            archive.seek(0)
+            shutil.copyfileobj(archive, process.stdin)
             process.stdin.flush()
-        except (BrokenPipeError, OSError):
+        except BrokenPipeError:
             pass
         if trailing:
             sys.stdout.buffer.write(trailing)
@@ -901,8 +908,6 @@ def main() -> int:
             print("STALE required remote tip differs from captured HEAD", file=sys.stderr, flush=True)
             return 3
         envelope = hashlib.sha256(payload["snapshot.json"]).hexdigest()
-        archive = outer_archive(payload)
-        digest = hashlib.sha256(archive).hexdigest()
         state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
 
         def attempt(transport: list[str], receipt: dict, leave) -> int | None:
@@ -922,18 +927,19 @@ def main() -> int:
 
         results = []
         admission_error = None
-        for candidates in candidate_groups:
-            places = {alias: line.Place(state / "infinite-check/line" / f"{alias}-{slot}") for alias, _ in candidates}
-            try:
-                alias, code, receipt = line.dispatch_in_order(candidates, places, digest, attempt)
-            except ApprovalChanged as exc:
-                if not results:
-                    raise
-                admission_error = str(exc)
-                break
-            results.append({"runner": alias, "exit": code, "receipt": receipt})
-            print(f"RUNNER {alias} exit={code}", flush=True)
-        del archive
+        with tempfile.TemporaryFile() as archive:
+            digest = outer_archive(payload, archive)
+            for candidates in candidate_groups:
+                places = {alias: line.Place(state / "infinite-check/line" / f"{alias}-{slot}") for alias, _ in candidates}
+                try:
+                    alias, code, receipt = line.dispatch_in_order(candidates, places, digest, attempt)
+                except ApprovalChanged as exc:
+                    if not results:
+                        raise
+                    admission_error = str(exc)
+                    break
+                results.append({"runner": alias, "exit": code, "receipt": receipt})
+                print(f"RUNNER {alias} exit={code}", flush=True)
 
         try:
             current = (

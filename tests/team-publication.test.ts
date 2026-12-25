@@ -433,20 +433,16 @@ test("a snapshot command that never closes records a bounded failure and reaches
   const { member } = addMemberClone(d);
   d.f.run.missionId = randomUUID();
   const prefixScript = `
-const { appendFileSync } = require("node:fs");
-const { join } = require("node:path");
-const { spawn, spawnSync } = require("node:child_process");
-const receiptDir = process.argv[1];
-const [command, ...args] = process.argv.slice(2);
-if (command === "git" && args.includes("add")) {
-  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "inherit" });
-  appendFileSync(join(receiptDir, "hung-snapshot-pids"), String(child.pid) + "\\n");
-  process.exit(0);
-}
-const result = spawnSync(command, args, { cwd: process.cwd(), stdio: "inherit" });
-process.exit(result.status ?? 128);
+import os, sys
+receipts, command, *args = sys.argv[1:]
+if command == "git" and "add" in args:
+    pid = os.posix_spawnp("sleep", ["sleep", "60"], os.environ, setsid=True)
+    with open(os.path.join(receipts, "hung-snapshot-pids"), "a") as output:
+        print(pid, file=output)
+else:
+    os.execvp(command, [command, *args])
 `;
-  d.f.config.teams!.commandPrefix = { command: process.execPath, args: ["-e", prefixScript, d.receipts] };
+  d.f.config.teams!.commandPrefix = { command: "python3", args: ["-I", "-S", "-c", prefixScript, d.receipts] };
   d.f.writeTeam();
   const timing = { memberWorkCommandTimeoutMs: 100, memberWorkPushTimeoutMs: 100, memberWorkCommandStopGraceMs: 40 };
   let teams = d.open(timing), id = d.f.run.id;

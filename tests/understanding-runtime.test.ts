@@ -43,7 +43,7 @@ function setup(t: test.TestContext, options: { adapter?: UnderstandingAdapter; p
   const config = { stateDir, projects: [{ id: "repo", name: "Repository", path: root }, ...(options.multiRepo ? [{ id: "repo-two", name: "Repository Two", path: secondRoot }] : [])], ...(options.processFixture || options.briefProcess ? { repositoryBriefings: { command: process.execPath, args: options.briefProcess ? [join(process.cwd(), "tests/fixtures/understanding-process.mjs"), options.fixtureMode ?? "ok"] : [join(process.cwd(), "tests/fixtures/jevcode-context.mjs")], automatic: false, intervalMs: 10000, cooldownMs: 0, timeoutMs: 10000 } } : {}) } as Config;
   const runtime = new UnderstandingRuntime({ config, key: Buffer.alloc(32, 7), groups, catalog: { read: () => currentCatalog }, ...(options.adapter ? { adapter: options.adapter } : options.briefProcess ? { adapter: createUnderstandingAdapter(config) } : {}) });
   t.after(async () => { await runtime.close(); rmSync(base, { recursive: true, force: true }); });
-  return { runtime, root, secondRoot, stateDir, group, config, setCatalog(value: KnowledgeCatalog) { currentCatalog = value; } };
+  return { runtime, root, secondRoot, stateDir, group, groups, config, setCatalog(value: KnowledgeCatalog) { currentCatalog = value; } };
 }
 async function waitUntil(predicate: () => boolean, ms = 20000) {
   const end = performance.now() + ms;
@@ -262,6 +262,65 @@ test("close settles while a job is held, with nothing else keeping the process a
   assert.ok(performance.now() - started >= 1000, "close waited for the held job up to its limit");
   fail!(new Error("released"));
   await waitUntil(() => !(s.runtime as unknown as { running: boolean }).running);
+});
+
+for (const { name, closeAfter } of [
+  { name: "closing as source capture finishes stops maintenance before the next workspace lookup", closeAfter: "capture" },
+  { name: "closing as delivery finishes prevents revalidation and leaves the stored workspace unchanged", closeAfter: "delivery" },
+  { name: "closing as revalidation finishes leaves the stored workspace unchanged", closeAfter: "revalidation" },
+  { name: "an open runtime revalidates the source and publishes the completed delivery", closeAfter: "never" },
+] as const) test(name, { timeout: 80000 }, async t => {
+  const reads: string[] = [];
+  let closing: Promise<void> | undefined;
+  let beforeClose: string | undefined;
+  const delivery = { repositoryId: "repo", state: "ready" as const, observedAt: new Date().toISOString(), pullRequests: [], environments: [], coverage: [] };
+  const s = setup(t, { adapter: {
+    context: root => read(reads.length ? "revalidation" : "capture", () => sampleContext(root)),
+    delivery: () => read("delivery", () => delivery),
+  } });
+  const lookup = t.mock.method(s.groups, "get");
+  const sealed = () => readFileSync(join(s.stateDir, "understanding", "runtime", "workspace.sealed"), "utf8");
+  function read<T>(step: string, load: () => T): Promise<T> {
+    reads.push(step);
+    const result = Promise.resolve(load());
+    if (step === closeAfter) {
+      beforeClose = sealed();
+      lookup.mock.resetCalls();
+      closing = s.runtime.close();
+    }
+    return result;
+  }
+
+  s.setCatalog({ ...catalog(), policy: { ...catalog().policy, delivery: true } });
+  s.runtime.refresh("workspace");
+  if (closeAfter === "never") {
+    await waitUntil(() => !["queued", "running"].includes(s.runtime.read("workspace").maintenance.state));
+    assert.deepEqual(reads, ["capture", "delivery", "revalidation"]);
+    assert.deepEqual(s.runtime.read("workspace").delivery, [delivery]);
+    return;
+  }
+  await waitUntil(() => Boolean(closing));
+  await closing;
+  if (closeAfter === "capture") assert.deepEqual(reads, ["capture"]);
+  if (closeAfter === "delivery") assert.deepEqual(reads, ["capture", "delivery"]);
+  assert.equal(sealed(), beforeClose);
+  assert.equal(lookup.mock.callCount(), 0);
+});
+
+test("a closed runtime ignores late source changes and leaves the daily budget on disk untouched", async t => {
+  const s = setup(t, { adapter: { context: async root => sampleContext(root) } });
+  s.runtime.refresh("workspace");
+  await waitUntil(() => s.runtime.read("workspace").maintenance.state === "idle");
+  await s.runtime.close();
+  const list = t.mock.method(s.groups, "list");
+  s.runtime.sourceChanged("repo");
+  assert.equal(list.mock.callCount(), 0);
+
+  const file = join(s.stateDir, "understanding", "runtime", "workspace.sealed");
+  const before = readFileSync(file, "utf8");
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 24 * 60 * 60_000 });
+  assert.equal(s.runtime.read("workspace").components.length, 2);
+  assert.equal(readFileSync(file, "utf8"), before);
 });
 
 test("restart recovers an admitted running job without resetting its daily budget", { timeout: 80000 }, async t => {

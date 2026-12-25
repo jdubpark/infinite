@@ -537,7 +537,7 @@ test("a dropped connection is retried before any checkout is sent, and a job pas
 });
 
 test("only commands that run the complete suite take the full slot", () => {
-  const cases: Array<[string, "full" | "focused"]> = [
+  const cases: Array<[string | string[], "full" | "focused"]> = [
     ["npm run check", "full"], ["npm test", "full"], ["npm run -s check -- --flag", "full"], ["npm --silent test", "full"],
     ["sh -c set -e\nnpm run check > log 2>&1; tail log", "full"], ["sh -c npm run typecheck && npm test", "full"],
     ["node scripts/run-tests.mjs --concurrency=4", "full"], ["npx tsx --test tests/*.test.ts", "full"],
@@ -549,7 +549,8 @@ test("only commands that run the complete suite take the full slot", () => {
     ["node scripts/run-tests.mjs --team-check-stop-extra", "full"],
     ["node scripts/run-tests.mjs --team-check-stop=off", "full"],
     ["node scripts/run-tests.mjs --concurrency=2 --workspace-pool-gc", "focused"],
-    ["sh -c node scripts/run-tests.mjs --team-leftovers && npm test", "full"],
+    [["sh", "-c", "node scripts/run-tests.mjs", "--workspace-pool-gc"], "full"],
+    [["node", "scripts/run-tests.mjs", "--team-leftovers"], "focused"],
     ["npx tsx --test tests/teams-*.test.ts", "focused"],
   ];
   const module = fileURLToPath(new URL("../scripts/cloud-check/line.py", import.meta.url));
@@ -557,7 +558,7 @@ test("only commands that run the complete suite take the full slot", () => {
 spec = importlib.util.spec_from_file_location("line", sys.argv[1])
 line = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(line)
-print(json.dumps([line.slot_kind("npm", [command]) for command in json.loads(sys.argv[2])] + [line.slot_kind("compose", [])]))`,
+print(json.dumps([line.slot_kind("npm", command if isinstance(command, list) else [command]) for command in json.loads(sys.argv[2])] + [line.slot_kind("compose", [])]))`,
     module, JSON.stringify(cases.map(([command]) => command))], { encoding: "utf8" }));
   assert.deepEqual(kinds, [...cases.map(([, kind]) => kind), "full"]);
 });

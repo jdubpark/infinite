@@ -13,6 +13,7 @@ import {
   type Style,
 } from "../render/cell.js";
 import { insetRect, splitHorizontal, splitVertical } from "../render/layout.js";
+import { decisionFrame, resolveEntryReceipt, resolveUncertainReceipt } from "../runtime/decision-frames.js";
 import {
   DESTRUCTIVE_CONFIRM_PHRASE,
   activeQueueDecision,
@@ -436,14 +437,20 @@ function renderActiveDecisionCard(
   const card = drawnCard(active, question, optionRows);
   if (rect.height >= 3) {
     let hintLine: string;
-    if (stale) {
+    if (card && mutation?.state === "uncertain") {
+      const frame = decisionFrame(state, active);
+      card.receipt = resolveUncertainReceipt(state, ctx.composer, frame);
+      const receipt = resolveEntryReceipt(state, mutation, frame);
+      const hint = receipt.kind === "shown" && receipt.retryAllowed && receipt.cancelHere
+        ? "[Enter] Retry exact request · [Esc] Cancel"
+        : "see the line below";
+      hintLine = `▲ Unconfirmed (req ${mutation.requestId.slice(0, 8)}) · ${hint}`;
+    } else if (stale) {
       hintLine = `▲ Stale since ${sinceClock} · answers locked   [j/k] Next/Prev   [o] Open source`;
     } else if (mutation?.state === "in-flight") {
       hintLine = `⟳ Submitting (req ${mutation.requestId.slice(0, 8)}) · awaiting host confirmation`;
     } else if (!card) {
       hintLine = TERMINAL_TOO_SMALL;
-    } else if (mutation?.state === "uncertain") {
-      hintLine = `▲ Unconfirmed (req ${mutation.requestId.slice(0, 8)}) · [Enter] Retry exact request · [Esc] Cancel`;
     } else if (!state.freshness.mutationsAllowed) {
       hintLine = "Feed refreshing · answers paused   [j/k] Next/Prev   [o] Open source";
     } else if (terminalOnly) {

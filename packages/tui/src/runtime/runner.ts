@@ -28,7 +28,7 @@ import type { FrameRenderOutput } from "../views/frame.js";
 import type { InspectorDataBundle, TeamInspectorData } from "../views/inspector-helpers.js";
 import type { BoardItemMeta, HostStatusSummary, SwarmRenderData, ViewRenderContext } from "../views/view-types.js";
 import { createWorkbenchScreenRenderer } from "../views/workbench-screen.js";
-import { DecisionFrames, type DecisionFrame, type DrawnDecision } from "./decision-frames.js";
+import { DecisionFrames, resolveUncertainReceipt, type DecisionFrame, type DrawnDecision } from "./decision-frames.js";
 import {
   adaptInputEvent, selectedBoardItem, type AdaptedRuntimeEffect,
 } from "./key-adapter.js";
@@ -681,13 +681,21 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         if (activeDecision) {
           const key = decisionTargetKey(activeDecision.key);
           const entry = state.mutations.entries[key];
-          if (entry?.state === "uncertain" && effect.action.type === "pop-view" && state.overlays.length === 0 && state.activeWorkspace === "decisions") {
+          if (entry?.state === "uncertain" && effect.action.type === "pop-view" && state.overlays.length === 0
+            && state.activeWorkspace === "decisions" && currentDeepView(state) === null) {
             dispatch({ type: "mutation-discard", targetKey: key });
             return;
           }
           if (effect.action.type === "decision-key" && effect.action.input.key === "Enter") {
             if (decisionFrames.holdEnter(key)) return;
             if (entry?.state === "uncertain") { retryMutation(entry); return; }
+          }
+        }
+        if (effect.action.type === "pop-view") {
+          const receipt = resolveUncertainReceipt(state, composer.getState(), decisionFrames.painted);
+          if (receipt?.kind === "orphan" && receipt.discardHere) {
+            dispatch({ type: "mutation-discard", targetKey: receipt.entry.targetKey });
+            return;
           }
         }
         dispatch(effect.action);

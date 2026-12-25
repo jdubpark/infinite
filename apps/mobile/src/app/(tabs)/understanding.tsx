@@ -63,7 +63,7 @@ export default function UnderstandingIndex() {
       {connection ? <Text style={s.subtitle} numberOfLines={1}>{connection.label || new URL(connection.url).host}</Text> : null}
     </View>
     <ScrollView contentContainerStyle={s.content} keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag" refreshControl={<RefreshControl refreshing={poll.refreshing} onRefresh={poll.refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
-      {connection ? <HaltBanner key={key} connection={connection} place="screen" style={s.halt} /> : null}
+      {connection && !denied ? <HaltBanner key={key} connection={connection} place="screen" style={s.halt} /> : null}
       {!loaded || !connection || (poll.loading && !result) ? <ActivityIndicator style={s.loading} color={theme.colors.forest} /> : null}
       {!denied && (visible.length > 5 || query) ? <SearchField label="Find a workspace or repository" placeholder="Workspace or repository"
         value={query} onChange={text => setSearch({ machine: key, text })} /> : null}

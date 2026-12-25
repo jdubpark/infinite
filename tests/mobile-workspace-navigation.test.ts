@@ -345,6 +345,9 @@ describe("mobile workspace navigation", () => {
   test("repository names leave the workspace list and its search once the host revokes access", async t => {
     const { page } = await open("/understanding");
     t.after(() => page.close());
+    await page.route("**/api/halt", route => route.fulfill({ json: { readable: true, host: { at: observedAt, by: "Studio laptop" }, projects: [] } }));
+    const halt = page.getByText("Halted by the owner for the whole host");
+    await pollUntil(halt);
     const search = page.getByLabel("Find a workspace or repository");
     await search.fill("server");
     const match = page.getByRole("button", { name: "Open architecture for Library, server" });
@@ -352,6 +355,7 @@ describe("mobile workspace navigation", () => {
     await page.route("**/api/project-groups", route => route.fulfill({ status: 401, json: { error: "Expired" } }));
     await pollUntil(page.getByText("This device no longer has access to this machine."));
     assert.equal(await match.count(), 0);
+    assert.equal(await halt.count(), 0);
     assert.equal(await search.count(), 0);
     assert.equal(await page.getByText("No workspaces yet.").count(), 0);
   });
@@ -531,6 +535,33 @@ describe("mobile workspace navigation", () => {
     await page.evaluate(() => (window as unknown as { releaseStorage(): void }).releaseStorage());
     await pollUntil(page.getByText("No saved brief. Pull to retry."));
     assert.equal(await cached.count(), 0);
+  });
+
+  test("a saved overview stays gone when the phone storage was locked while it was being cleared", async t => {
+    const { page, button } = await open("/understanding/library");
+    t.after(() => page.close());
+    await page.getByText("Reads books offline.").waitFor();
+    await page.route("**/api/**", route => route.abort());
+    await pollUntil(page.getByText(/Offline · cached overview/));
+    await page.evaluate(() => {
+      const { set, delete: remove } = Map.prototype;
+      Map.prototype.set = function (key, value) {
+        if (String(key).includes("cache.v1")) throw new Error("The phone storage is locked");
+        return set.call(this, key, value);
+      };
+      Map.prototype.delete = function (key) {
+        if (String(key).includes("cache.v1")) throw new Error("The phone storage is locked");
+        return remove.call(this, key);
+      };
+      Object.assign(window, { unlockStorage() { Object.assign(Map.prototype, { set, delete: remove }); } });
+    });
+    await page.route("**/api/halt", route => route.fulfill({ status: 503, json: { code: "device-refused" } }));
+    await pollUntil(page.getByRole("heading", { name: "Access unavailable" }));
+    await page.route("**/api/halt", route => route.abort());
+    await page.evaluate(() => { (window as unknown as { unlockStorage(): void }).unlockStorage(); });
+    await button("Try again").click();
+    await pollUntil(page.getByText("No saved brief. Pull to retry."));
+    assert.equal(await page.getByText(/cached overview/).count(), 0);
   });
 
   test("a machine that rejects the device key after the owner switches away stays hidden on return", async t => {

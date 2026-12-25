@@ -557,6 +557,37 @@ print(json.dumps([line.slot_kind("npm", [command]) for command in json.loads(sys
   assert.deepEqual(kinds, [...cases.map(([, kind]) => kind), "full"]);
 });
 
+test("a busy pool limits retries and offers work to the next free runner within four seconds", t => {
+  const dir = mkdtempSync(join(tmpdir(), "cloud-busy-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const scripts = fileURLToPath(new URL("../scripts/cloud-check/", import.meta.url));
+  const result = JSON.parse(execFileSync("python3", ["-c", `import contextlib, io, json, sys
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import line
+now = 0
+def sleep(seconds):
+    global now
+    now += seconds
+probes = {"a": [], "b": []}
+def attempt(runner, receipt, admitted):
+    probes[runner].append(now)
+    if runner == "b" and now >= 600:
+        admitted()
+        return 0
+places = {name: line.Place(Path(sys.argv[2]) / name) for name in probes}
+with patch("time.monotonic", lambda: now), patch("time.sleep", sleep), contextlib.redirect_stderr(io.StringIO()):
+    winner, code, _ = line.dispatch_in_order([(name, name) for name in probes], places, "a" * 64, attempt)
+print(json.dumps({"winner": winner, "code": code, **probes}))`, scripts, dir], { encoding: "utf8" }));
+  assert.equal(result.winner, "b");
+  assert.equal(result.code, 0);
+  assert.deepEqual(result.a, result.b);
+  assert.equal(result.b[0], 0);
+  assert.ok(result.b.length <= 180, `sent ${result.b.length} probes per runner in ten minutes`);
+  assert.ok(result.b.at(-1) <= 604);
+});
+
 test("a stalled caller is passed, and the controller reads the launcher's own capacity wait", t => {
   const dir = mkdtempSync(join(tmpdir(), "cloud-line-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

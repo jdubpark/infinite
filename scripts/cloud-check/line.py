@@ -13,6 +13,7 @@ from pathlib import Path
 
 CAPACITY_WAIT_SECONDS = 3600
 CAPACITY_POLL_SECONDS = 1
+MAX_BUSY_POLL_SECONDS = 4
 STALLED_SECONDS = 600
 CONNECT_ATTEMPTS = 5
 FULL_SUITE = re.compile(
@@ -92,6 +93,7 @@ def dispatch_in_order(candidates: list[tuple[str, list[str]]], places: dict[str,
             place.leave()
 
     deadline = time.monotonic() + CAPACITY_WAIT_SECONDS
+    delay = CAPACITY_POLL_SECONDS
     failures = dict.fromkeys(places, 0)
     announced = None
     try:
@@ -99,6 +101,7 @@ def dispatch_in_order(candidates: list[tuple[str, list[str]]], places: dict[str,
             for place in places.values():
                 place.refresh()
             ahead = {alias: places[alias].ahead() for alias, _ in candidates}
+            all_busy = not any(ahead.values())
             if all(ahead.values()) and ahead != announced:
                 announced = ahead
                 print("Waiting in line: " + ", ".join(f"{count} ahead for {alias}" for alias, count in ahead.items()),
@@ -111,6 +114,7 @@ def dispatch_in_order(candidates: list[tuple[str, list[str]]], places: dict[str,
                 try:
                     code = attempt(transport, receipt, leave)
                 except ConnectionRefusedError:
+                    all_busy = False
                     if places[alias].descriptor < 0:
                         raise
                     failures[alias] += 1
@@ -131,6 +135,10 @@ def dispatch_in_order(candidates: list[tuple[str, list[str]]], places: dict[str,
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("workspace runner pool remained busy until the capacity wait expired")
-            time.sleep(min(CAPACITY_POLL_SECONDS, remaining))
+            if not all_busy:
+                delay = CAPACITY_POLL_SECONDS
+            time.sleep(min(delay, remaining))
+            if all_busy:
+                delay = min(2 * delay, MAX_BUSY_POLL_SECONDS)
     finally:
         leave()

@@ -96,7 +96,7 @@ test("a replay run whose capsule holds an owner answer runs its member", { timeo
 test("a replay run reaches no client", { timeout: 120000 }, async () => {
   const context = await replayFixture();
   try {
-    const { trialId } = await context.start("limit");
+    const { trialId } = await context.start("held-limit");
     await waitFor(() => context.service.replayState(trialId), value => value?.memberId !== undefined, 90000);
     assert.equal(context.service.list().some(view => view.id === trialId), false);
     assert.equal(context.service.statuses().some(row => row.id === trialId), false);
@@ -112,7 +112,8 @@ test("a replay run reaches no client", { timeout: 120000 }, async () => {
     await assert.rejects(async () => context.service.rateTask(trialId, "t1", { requestId: randomUUID(), score: 5 }), missing, "rating");
     await assert.rejects(async () => context.service.revokePermissions(trialId, { requestId: randomUUID(), revision: 1 }), missing, "revoke");
     assert.equal((await context.service.replayState(trialId))?.phase, "running", "the trial still runs after the refused calls");
-    await context.ended(trialId);
+    writeFileSync(join(context.f.receipts, `${trialId}.release`), "");
+    assert.equal((await context.ended(trialId))?.ending, "void-limit");
     assert.deepEqual(context.service.providerLimits(), [], "a replay run's limit notice never reaches the provider limits");
   } finally {
     await context.f.close();

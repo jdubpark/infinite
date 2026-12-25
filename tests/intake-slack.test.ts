@@ -947,6 +947,7 @@ test("an unexpected failure of a mission action from a reply is logged and gets 
     const { id } = await sh.create();
     s.store.create(intakeRecord(ISSUE, "started", { thread: BINDING, missionId: id }));
     await s.surface.start(); await s.connected();
+    await waitFor(async () => s.texts(), list => list.some(text => text.startsWith("Started on TEST-1")), 20000);
     await s.slack.emit(mention("also cover the CSV export"));
     await waitFor(async () => s.texts(), list => list.at(-1) === "The request could not be applied.", 20000);
     assert.ok(log.calls.some(call => call.error === failure && call.line === "Intake Slack action failed for TEST-1."), "The log received the error itself");

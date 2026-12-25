@@ -11,7 +11,7 @@ import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
 import { workspaceApi } from "./WorkspaceAccess";
 import { Clamp } from "../teams/parts";
-import { BehaviorPanel } from "./BehaviorPanel";
+import { BehaviorPanel, type BehaviorChecks, type PendingRuns } from "./BehaviorPanel";
 
 type Area = "catalog" | "components" | "delivery" | "maintenance";
 type CatalogTab = "projects" | "features" | "plans";
@@ -48,6 +48,8 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
   const [pending, setPending] = useState<Mutation | null>(null);
   const [conflict, setConflict] = useState(false);
   const [latestRevision, setLatestRevision] = useState<number | null>(null);
+  const [latestComponent, setLatestComponent] = useState<ComponentDetail>();
+  const [pendingRuns, setPendingRuns] = useState<PendingRuns>({});
   const [catalogTab, setCatalogTab] = useState<CatalogTab>("projects");
   const [selectedProject, setSelectedProject] = useState("");
   const [editor, setEditor] = useState<{ collection: string; id?: string; values: Fields; baseRevision: number } | null>(null);
@@ -58,15 +60,22 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
   const clearDeniedState = useCallback(() => {
     invalidateReads();
     setCatalog(null); setIndex(null); setGenerated(null); setGeneratedError(""); setMaintenance(null); setRole(null);
-    setPending(null); setConflict(false); setLatestRevision(null); setEditor(null);
+    setPending(null); setConflict(false); setLatestRevision(null); setEditor(null); setPendingRuns({});
     setReadError("");
     setError("This device cannot make that change. Pull to refresh access.");
   }, [invalidateReads]);
+  const readConflict = useCallback(async (request: Mutation) => {
+    const latest = await workspaceApi<KnowledgeCatalog>(connection, workspaceId, `${base}/catalog`);
+    // The component is read after the catalog, so it is never older than the revision a resubmission names.
+    const component = request.collection === "components" && request.id
+      ? await workspaceApi<ComponentDetail>(connection, workspaceId, `${base}/components/${encodeURIComponent(request.id)}`) : undefined;
+    return { latest, component };
+  }, [base, connection, workspaceId]);
   const refreshReads = useCallback(async () => {
     const sequence = ++readSequence.current;
     try {
-      const [nextCatalog, nextIndex, me, nextGenerated] = await Promise.all([
-        workspaceApi<KnowledgeCatalog>(connection, workspaceId, `${base}/catalog`),
+      const [{ latest: nextCatalog, component }, nextIndex, me, nextGenerated] = await Promise.all([
+        conflict && pending ? readConflict(pending) : workspaceApi<KnowledgeCatalog>(connection, workspaceId, `${base}/catalog`).then(latest => ({ latest, component: undefined })),
         workspaceApi<ComponentsIndex>(connection, workspaceId, `${base}/components`),
         workspaceApi<Me>(connection, workspaceId, "/me"),
         area === "catalog" ? loadGenerated(connection, workspaceId, base) : null,
@@ -78,13 +87,13 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
       else if (nextGenerated) setGeneratedError(`From work could not be refreshed: ${nextGenerated.error}`);
       setRole(me.role);
       setReadError("");
-      if (conflict) setLatestRevision(nextCatalog.revision);
+      if (conflict) { setLatestRevision(nextCatalog.revision); setLatestComponent(component); }
     } catch (cause) {
       if (sequence !== readSequence.current) return;
       if (cause instanceof ApiError && [401, 403].includes(cause.status)) clearDeniedState();
       else setReadError(cause instanceof Error ? cause.message : "Workspace knowledge could not be loaded.");
     }
-  }, [area, base, clearDeniedState, conflict, connection, workspaceId]);
+  }, [area, base, clearDeniedState, conflict, connection, pending, readConflict, workspaceId]);
 
   useEffect(() => {
     let current = true;
@@ -122,13 +131,13 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
       }
       if (cause instanceof ApiError && cause.status === 409) {
         setPending(request); setConflict(true);
-        setLatestRevision(null);
+        setLatestRevision(null); setLatestComponent(undefined);
         setError("The workspace changed while this form was open. Your draft is kept. Review the latest catalog revision, then explicitly resubmit it.");
         const sequence = ++readSequence.current;
         try {
-          const latest = await workspaceApi<KnowledgeCatalog>(connection, workspaceId, `${base}/catalog`);
+          const { latest, component } = await readConflict(request);
           if (sequence !== readSequence.current) return;
-          setCatalog(latest); setLatestRevision(latest.revision);
+          setCatalog(latest); setLatestRevision(latest.revision); setLatestComponent(component);
         } catch {
           if (sequence !== readSequence.current) return;
           setError("The workspace rejected this revision. Your draft is kept, but the latest catalog could not be loaded yet. Reload before resubmitting.");
@@ -147,13 +156,13 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
     await mutate({ collection, id, action, value, requestId: Crypto.randomUUID(), revision: baseRevision });
   };
   const reloadConflictCatalog = async () => {
-    if (busy || !conflict) return;
+    if (busy || !conflict || !pending) return;
     setBusy(true);
     const sequence = ++readSequence.current;
     try {
-      const latest = await workspaceApi<KnowledgeCatalog>(connection, workspaceId, `${base}/catalog`);
+      const { latest, component } = await readConflict(pending);
       if (sequence !== readSequence.current) return;
-      setCatalog(latest); setLatestRevision(latest.revision);
+      setCatalog(latest); setLatestRevision(latest.revision); setLatestComponent(component);
       setError("Latest catalog loaded. Review this revision before explicitly resubmitting your draft.");
     } catch (cause) {
       if (sequence !== readSequence.current) return;
@@ -216,7 +225,7 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
       {catalogTab === "plans" ? <><GeneratedPlans note={generatedError || generated?.note} items={generated?.plans ?? []} canEdit={canEdit} onPromote={plan => openEditor("plans", undefined, { title: plan.title, text: plan.objective, repositoryIds: plan.repositoryIds, workId: plan.workId, status: "proposed" })} /><PlanList items={catalog?.plans ?? []} canEdit={canEdit} onCreate={() => openEditor("plans")} onEdit={item => openEditor("plans", item.id, item)} onArchive={item => confirmArchive(item.title, () => void submit("plans", "archive", item.id))} /></> : null}
       <Coverage lines={[...(catalog?.coverage ?? []), ...(generated?.coverage ?? [])]} />
     </> : null}
-    {area === "components" ? <ComponentArea index={index} repositories={repositories} detail={detail} onSelect={navigateComponent} canEdit={canEdit} onAccessDenied={clearDeniedState} connection={connection} workspaceId={workspaceId} onEdit={item => openEditor("components", item.id, item)} /> : null}
+    {area === "components" ? <ComponentArea index={index} repositories={repositories} detail={conflict && latestComponent ? latestComponent : detail} checks={{ pendingRuns, setPendingRuns, paused: Boolean(editor) }} onSelect={navigateComponent} canEdit={canEdit} onAccessDenied={clearDeniedState} connection={connection} workspaceId={workspaceId} onEdit={item => openEditor("components", item.id, item)} /> : null}
     {area === "delivery" ? <DeliveryArea delivery={knowledge?.delivery ?? []} /> : null}
     {area === "maintenance" ? <MaintenanceArea knowledge={knowledge} maintenance={maintenance} catalog={catalog} canEdit={canEdit} owner={owner} busy={busy} onRefresh={refreshSources} onToggleUpdates={policy => void submit("policy", "update", undefined, { enabled: !policy.enabled, synthesis: policy.synthesis, delivery: policy.delivery, intervalMinutes: policy.intervalMinutes, dailyJobLimit: policy.dailyJobLimit } satisfies Pick<KnowledgePolicy, "enabled" | "synthesis" | "delivery" | "intervalMinutes" | "dailyJobLimit">)} onEditPolicy={() => openEditor("policy", undefined, catalog?.policy)} /> : null}
     </View>
@@ -325,7 +334,7 @@ function PlanList({ items, canEdit, onCreate, onEdit, onArchive }: { items: Know
   </View>;
 }
 
-function ComponentArea({ index, repositories, detail, onSelect, canEdit, onAccessDenied, connection, workspaceId, onEdit }: { index: ComponentsIndex | null; repositories: UnderstandingRepository[]; detail?: ComponentDetail; onSelect: (id: string) => void; canEdit: boolean; onAccessDenied: () => void; connection: Connection; workspaceId: string; onEdit: (item: KnowledgeComponent) => void }) {
+function ComponentArea({ index, repositories, detail, checks, onSelect, canEdit, onAccessDenied, connection, workspaceId, onEdit }: { index: ComponentsIndex | null; repositories: UnderstandingRepository[]; detail?: ComponentDetail; checks: BehaviorChecks; onSelect: (id: string) => void; canEdit: boolean; onAccessDenied: () => void; connection: Connection; workspaceId: string; onEdit: (item: KnowledgeComponent) => void }) {
   const [query, setQuery] = useState("");
   const entries = index?.components ?? [];
   const repoNames = new Map(repositories.map(repo => [repo.id, repo.name]));
@@ -333,7 +342,7 @@ function ComponentArea({ index, repositories, detail, onSelect, canEdit, onAcces
   const term = query.trim().toLowerCase();
   const matches = term ? entries.filter(item => [item.name, componentDescription(item.description), ...item.repositoryIds.map(id => repoNames.get(id) ?? "")].some(text => text.toLowerCase().includes(term))) : entries;
   if (detail) return <ComponentDetailView key={detail.component.id} detail={detail} repository={belonging(detail.component.repositoryIds)}
-    components={entries} canEdit={canEdit} onAccessDenied={onAccessDenied} connection={connection} workspaceId={workspaceId}
+    components={entries} canEdit={canEdit} onAccessDenied={onAccessDenied} connection={connection} workspaceId={workspaceId} checks={checks}
     onEdit={() => onEdit(detail.component)} onSelect={onSelect} />;
   return <View style={k.stack}>
     {!index ? <Text style={k.note}>Loading components…</Text> : null}
@@ -348,7 +357,7 @@ function ComponentArea({ index, repositories, detail, onSelect, canEdit, onAcces
   </View>;
 }
 
-function ComponentDetailView({ detail, repository, components, canEdit, onAccessDenied, connection, workspaceId, onEdit, onSelect }: { detail: ComponentDetail; repository: string; components: ComponentsIndex["components"]; canEdit: boolean; onAccessDenied: () => void; connection: Connection; workspaceId: string; onEdit: () => void; onSelect: (id: string) => void }) {
+function ComponentDetailView({ detail, checks, repository, components, canEdit, onAccessDenied, connection, workspaceId, onEdit, onSelect }: { detail: ComponentDetail; checks: BehaviorChecks; repository: string; components: ComponentsIndex["components"]; canEdit: boolean; onAccessDenied: () => void; connection: Connection; workspaceId: string; onEdit: () => void; onSelect: (id: string) => void }) {
   const { component, relationships } = detail;
   const nameOf = (id: string) => (id === component.id ? component.name : components.find(item => item.id === id)?.name) || "Unavailable component";
   const latestObservation = component.current.sources.map(source => source.observedAt).sort().at(-1);
@@ -371,7 +380,7 @@ function ComponentDetailView({ detail, repository, components, canEdit, onAccess
       <Text selectable style={k.body}>{component.difference.summary}</Text>
       <Text style={k.meta}>Compared {component.difference.planRevisions.length} {component.difference.planRevisions.length === 1 ? "plan" : "plans"} · generated {date(component.difference.generatedAt ?? "")}</Text>
     </KnowledgeDisclosure> : null}
-    <BehaviorPanel key={`${component.id}:${(detail.behaviors ?? []).map(item => `${item.id}:${item.revision}`).join("|")}`} connection={connection} workspaceId={workspaceId} componentId={component.id} currentSourceSnapshotId={component.current.snapshotId} currentSourceState={component.current.state} behaviors={detail.behaviors} canRun={canEdit} onAccessDenied={onAccessDenied} />
+    <BehaviorPanel key={`${component.id}:${(detail.behaviors ?? []).map(item => `${item.id}:${item.revision}`).join("|")}`} connection={connection} workspaceId={workspaceId} componentId={component.id} currentSourceSnapshotId={component.current.snapshotId} currentSourceState={component.current.state} behaviors={detail.behaviors} {...checks} canRun={canEdit} onAccessDenied={onAccessDenied} />
     {relationships.length ? <View style={k.group}>
       <Text style={k.sectionTitle}>Relationships · {relationships.length}</Text>
       {relationships.map(edge => {

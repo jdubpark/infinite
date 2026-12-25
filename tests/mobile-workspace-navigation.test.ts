@@ -99,7 +99,7 @@ describe("mobile workspace navigation", () => {
   });
   after(() => browser?.close());
 
-  async function open(path: string, me: Record<string, unknown> = { role: "owner" }) {
+  async function open(path: string, me: Record<string, unknown> = { role: "owner" }, missing = "") {
     const page = await browser.newPage();
     page.setDefaultTimeout(5000);
     await page.clock.install();
@@ -122,6 +122,7 @@ describe("mobile workspace navigation", () => {
       ["/api/project-groups/library/understanding/components/reader", { component: reader, relationships: [], coverage: [] }],
       ["/api/project-groups/library/understanding/generated", { projects: [], plans: [], coverage: [], next: null }],
     ]);
+    responses.delete(missing);
     await page.route(`${origin}/**`, route => {
       const key = new URL(route.request().url()).pathname;
       if (key === "/phone.js") return route.fulfill({ contentType: "application/javascript", body: script });
@@ -362,6 +363,13 @@ describe("mobile workspace navigation", () => {
     await button("Workspace sections").click();
     await button("Work").click();
     await page.getByText("Sync books").waitFor();
+    await page.evaluate(() => {
+      const set = Map.prototype.set;
+      Map.prototype.set = function (key, value) {
+        if (String(key).endsWith("cache.v1.index")) throw new Error("The phone storage is locked");
+        return set.call(this, key, value);
+      };
+    });
     await page.route("**/api/project-groups", route => route.fulfill({ json: { groups: groups.slice(1), suggestions: [] } }));
     const removed = page.getByRole("heading", { name: "Workspace unavailable" });
     await pollUntil(removed);
@@ -470,5 +478,109 @@ describe("mobile workspace navigation", () => {
     const { page } = await open("/tree");
     t.after(() => page.close());
     await page.getByText("≥ $5.00", { exact: true }).waitFor();
+  });
+
+  test("a rejected device key on one workspace also hides the workspace list behind it", async t => {
+    const { page } = await open("/understanding");
+    t.after(() => page.close());
+    await page.getByLabel("Find a workspace or repository").fill("notes");
+    await page.route("**/api/project-groups/notes/understanding", route => route.fulfill({ status: 401, json: { error: "Expired" } }));
+    await page.getByRole("button", { name: /^Open architecture for Notes/ }).click();
+    await page.getByRole("heading", { name: "Access unavailable" }).waitFor();
+    await page.route("**/api/**", route => route.abort());
+    await page.goBack();
+    await page.getByText("This device no longer has access to this machine.").waitFor();
+    assert.equal(await page.getByRole("button", { name: /^Open architecture for/ }).count(), 0);
+    assert.equal(await page.getByLabel("Find a workspace or repository").count(), 0);
+  });
+
+  test("a rejected component save shows the other device's description before it can be sent again", async t => {
+    const { page, button } = await open("/understanding/library?component=reader");
+    t.after(() => page.close());
+    await button("Edit component").click();
+    await page.getByLabel("Component name").fill("Page reader");
+    const latest = Promise.withResolvers<void>();
+    t.after(() => latest.resolve());
+    await page.route("**/understanding/catalog/components/reader", route => route.fulfill({ status: 409, json: { error: "Changed" } }));
+    await page.route("**/understanding/catalog", route => route.fulfill({ json: { ...catalog, revision: 2 } }));
+    await page.route("**/understanding/components/reader", async route => {
+      await latest.promise;
+      await route.fulfill({ json: { component: { ...reader, description: "Shows each page." }, relationships: [], coverage: [] } });
+    });
+    await button("Save").click();
+    await page.getByText(/^Latest catalog revision: not loaded/).waitFor();
+    assert.equal(await page.locator("button:enabled", { hasText: "Resubmit draft" }).count(), 0);
+    latest.resolve();
+    await page.locator("button:enabled", { hasText: "Resubmit draft" }).waitFor();
+    assert.ok(await page.getByText("Shows each page.", { exact: true }).isVisible());
+    assert.equal(await page.getByLabel("Component name").inputValue(), "Page reader");
+  });
+
+  test("an unconfirmed behavior check keeps its request while the workspace is offline", async t => {
+    const model = { initial: "open", states: [{ id: "open", label: "Open" }], transitions: [], variables: [], properties: [] };
+    const behavior = { id: "paging", revision: 1, status: "unchecked", freshness: "current", updatedAt: observedAt, sources: [], coverage: [], runs: [],
+      definition: { title: "Paging", componentId: reader.id, sourceSnapshotId: "s1", requirementRevision: 1, planRevisions: [], assumptions: [], exclusions: [], current: model, planned: null } };
+    const { page, button } = await open("/understanding/library");
+    t.after(() => page.close());
+    await page.route("**/understanding/components/reader", route => route.fulfill({
+      json: { component: { ...reader, current: { ...reader.current, snapshotId: "s1" } }, relationships: [], coverage: [], behaviors: [behavior] },
+    }));
+    await page.route("**/understanding/behaviors/paging", route => route.fulfill({ json: behavior }));
+    const sent: string[] = [];
+    await page.route("**/understanding/behaviors/paging/run", route => { sent.push(route.request().postDataJSON().requestId); });
+    await page.getByText("Reads books offline.").waitFor();
+    await button("Workspace sections").click();
+    await button("Components").click();
+    await button("Open Book reader").click();
+    await page.locator("button:enabled", { hasText: "Run check" }).click();
+    await page.getByText("Sending…", { exact: true }).waitFor();
+    const retry = page.locator("button:enabled", { hasText: "Retry same check request" });
+    await pollUntil(retry);
+    const endpoint = "**/api/project-groups/library/understanding";
+    await page.route(endpoint, route => route.fulfill({ status: 503, json: { error: "Unavailable" } }));
+    await pollUntil(page.getByText(/Offline · cached overview/));
+    await page.unroute(endpoint);
+    await pollUntil(retry);
+    const again = page.waitForRequest("**/understanding/behaviors/paging/run");
+    await retry.click();
+    await again;
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0], sent[1]);
+  });
+
+  const project = (id: string, name: string) => ({ id, name, repos: [{ projectId: id, name: id, checkouts: [{ projectId: id, name: id }] }] });
+  const starter = { role: "owner", backends: ["infinite"], backendProviders: { infinite: ["codex"] }, projects: [{ id: "beta", name: "Beta" }, { id: "alpha", name: "Alpha" }] };
+
+  test("a draft session keeps its project when the workspace list arrives late", async t => {
+    const { page, button } = await open("/new", starter, "/api/project-groups");
+    t.after(() => page.close());
+    await button("Project, Beta").waitFor();
+    await page.getByLabel("Session name").fill("Trim the index");
+    await page.route("**/api/project-groups", route => route.fulfill({ json: { groups: [project("alpha", "Alpha"), project("beta", "Beta")], suggestions: [] } }));
+    const read = page.waitForResponse("**/api/project-groups");
+    await page.clock.fastForward(4100);
+    await read;
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve(null))));
+    const request = page.waitForRequest(value => new URL(value.url()).pathname === "/api/sessions" && value.method() === "POST");
+    await button("Start session").click();
+    assert.equal((await request).postDataJSON().projectId, "beta");
+  });
+
+  test("a draft session cannot start in a project that was hidden after it was written", async t => {
+    const { page, button } = await open("/new", starter);
+    t.after(() => page.close());
+    const show = (...shown: ReturnType<typeof project>[]) =>
+      page.route("**/api/project-groups", route => route.fulfill({ json: { groups: shown, suggestions: [] } }));
+    await show(project("beta", "Beta"));
+    await pollUntil(button("Project, Beta"));
+    await page.getByLabel("Session name").fill("Trim the index");
+    await show({ ...project("beta", "Beta"), hidden: true } as ReturnType<typeof project>, project("alpha", "Alpha"));
+    await pollUntil(button("Project, Select"));
+    assert.ok(await button("Start session").isDisabled());
+    await button("Project, Select").click();
+    await page.getByRole("dialog").getByText("Alpha", { exact: true }).click();
+    const request = page.waitForRequest(value => new URL(value.url()).pathname === "/api/sessions" && value.method() === "POST");
+    await button("Start session").click();
+    assert.equal((await request).postDataJSON().projectId, "alpha");
   });
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import * as Crypto from "expo-crypto";
 import type { BehaviorCheckResult, BehaviorModel, BehaviorPropertyResult, BehaviorTraceStep, KnowledgeBehavior, KnowledgeComponent } from "@infinite/remote";
@@ -21,7 +21,11 @@ function canonicalJson(value: unknown): string {
   return `{${Object.keys(object).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(object[key])}`).join(",")}}`;
 }
 
-export function BehaviorPanel({ connection, workspaceId, componentId, currentSourceSnapshotId, currentSourceState, behaviors, canRun, onAccessDenied }: {
+export type PendingRuns = Record<string, PendingRun>;
+/** The parent holds unconfirmed requests, because this panel unmounts while the workspace is offline. */
+export type BehaviorChecks = { pendingRuns: PendingRuns; setPendingRuns: Dispatch<SetStateAction<PendingRuns>>; paused: boolean };
+
+export function BehaviorPanel({ connection, workspaceId, componentId, currentSourceSnapshotId, currentSourceState, behaviors, canRun, onAccessDenied, pendingRuns, setPendingRuns, paused }: BehaviorChecks & {
   connection: Connection; workspaceId: string; componentId: string; currentSourceSnapshotId: string; currentSourceState: KnowledgeComponent["current"]["state"];
   behaviors?: KnowledgeBehavior[]; canRun: boolean; onAccessDenied: () => void;
 }) {
@@ -38,7 +42,6 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [pendingRuns, setPendingRuns] = useState<Record<string, PendingRun>>({});
   const readSequence = useRef(0);
   const revisionById = useRef(new Map<string, number>());
   const base = `/project-groups/${encodeURIComponent(workspaceId)}/understanding`;
@@ -84,10 +87,10 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
 
   const isRunning = behavior?.status === "running" || behavior?.runs.some(run => run.state === "running") === true;
   useEffect(() => {
-    if (!activeId || !isRunning) return;
+    if (!activeId || !isRunning || paused) return;
     const timer = setInterval(() => { void refreshBehavior(activeId, true); }, 2000);
     return () => clearInterval(timer);
-  }, [activeId, isRunning, refreshBehavior]);
+  }, [activeId, isRunning, paused, refreshBehavior]);
 
   const runs = useMemo(() => sortRuns(behavior?.runs ?? []), [behavior?.runs]);
   const defaultRun = runs.filter(run => run.definitionRevision === behavior?.revision).at(-1) ?? runs.at(-1) ?? null;

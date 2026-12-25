@@ -90,10 +90,11 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
             {statusNote ? <SwarmIcon name={statusNote.icon} size={16} color={statusNote.hot ? palette.hot : palette.mutedInk} /> : null}
             <Text style={[s.subtitle, statusNote?.hot && s.hotText]}>{status}</Text>
           </View>
-          {team.branch ? <View style={s.inline} accessible accessibilityLabel={`Branch ${team.branch}${team.delivery?.baseBranch ? `, merges into ${team.delivery.baseBranch}` : ""}`}>
+          {team.branch ? <View style={s.inline} accessible accessibilityLabel={`Branch ${team.branch}${team.delivery?.baseBranch ? `, base branch ${team.delivery.baseBranch}` : ""}`}>
             <SwarmIcon name="branch" size={14} color={palette.mutedInk} />
             <View style={s.taskMain}>
-              <Text style={s.subtitle}>{team.branch}{team.delivery?.baseBranch ? ` → ${team.delivery.baseBranch}` : ""}</Text>
+              <Text style={s.subtitle}>{team.branch}</Text>
+              {team.delivery?.baseBranch ? <Text style={s.subtitle}>Base branch · {team.delivery.baseBranch}</Text> : null}
             </View>
           </View> : null}
         </View>

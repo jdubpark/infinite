@@ -72,7 +72,6 @@ function WorkspaceContent({ connection, workspaceId }: WorkspaceProps) {
       const group = groups.groups.find(candidate => candidate.id === workspaceId);
       if (!group) {
         keepMembership([]);
-        await clearUnderstandingSummary(connection, workspaceId);
         closeWorkspace(connection, workspaceId, "missing");
         const result: ReadResult = { scope, state: "missing", groupName: "", error: "This workspace is no longer available on this machine." };
         last.current = result;

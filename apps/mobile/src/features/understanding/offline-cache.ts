@@ -75,14 +75,16 @@ export async function readUnderstandingSummary(connection: Connection, workspace
   }
 }
 
-export async function clearUnderstandingSummary(connection: Connection, workspaceId: string): Promise<void> {
+/** Clears one workspace, or every workspace this credential saved when no ID is given. */
+export async function clearUnderstandingSummary(connection: Connection, workspaceId?: string): Promise<void> {
   return withIndexLock(async () => {
   const { scope, credential } = await identities(connection);
   const index = await readIndex();
-  const doomed = index.entries.filter(entry => entry.scope === scope && entry.credential === credential && entry.workspaceId === workspaceId);
+  const doomed = index.entries.filter(entry => entry.scope === scope && entry.credential === credential && (workspaceId === undefined || entry.workspaceId === workspaceId));
+  if (!doomed.length) return;
   const entries = index.entries.filter(entry => !doomed.includes(entry));
-  await writeIndex({ entries });
-  await removeOrphaned(index.entries, entries);
+  try { await writeIndex({ entries }); }
+  finally { await removeOrphaned(index.entries, entries); }
   });
 }
 

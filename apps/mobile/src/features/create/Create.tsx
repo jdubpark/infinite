@@ -26,6 +26,7 @@ export function Create({ connection }: { connection: Connection }) {
   const [backend, setBackend] = useState<"infinite" | "cmux">(request?.backend ?? "infinite");
   const [provider, setProvider] = useState<string | undefined>(request?.provider);
   const [project, setProject] = useState(request?.projectId ?? "");
+  const [chosen, setChosen] = useState(false);
   const [title, setTitle] = useState(request?.title ?? "");
   const [prompt, setPrompt] = useState(request?.prompt ?? "");
   const [busy, setBusy] = useState(false);
@@ -39,9 +40,12 @@ export function Create({ connection }: { connection: Connection }) {
   const projects = me?.projects ?? [];
   const { data: groupList } = usePoll(() => api<ProjectGroupList>(connection, "/project-groups"), 4000, [connection]);
   const groups = groupList ? visibleGroups(groupList.groups) : null;
-  const selectedGroup = groups && project ? groupContaining(request ? groupList!.groups : groups, project) : undefined;
-  const selectedProject = project && (selectedGroup || projects.some(item => item.id === project)) ? project : groups ? (groups[0] ? preferredCheckout(groups[0])?.projectId : undefined) : projects[0]?.id;
-  if (!project && groups && selectedProject) setProject(selectedProject);
+  const listed = Boolean(project) && (groups ? Boolean(groupContaining(groups, project)) : projects.some(item => item.id === project));
+  const drafted = chosen || Boolean(title.trim() || prompt.trim());
+  const firstProject = groups ? (groups[0] ? preferredCheckout(groups[0])?.projectId : undefined) : projects[0]?.id;
+  // A draft keeps the project it was written for. If that project is no longer listed, the owner chooses again.
+  const selectedProject = request || listed ? project : project && drafted ? undefined : firstProject;
+  if (selectedProject && selectedProject !== project && (groups || drafted)) setProject(selectedProject);
   const workspaceGroup = groups ? groupContaining(groups, selectedProject ?? "") : undefined;
   const checkouts = workspaceGroup ? checkoutsOf(workspaceGroup) : [];
   const syncs = me?.environment === "cloud";
@@ -76,6 +80,7 @@ export function Create({ connection }: { connection: Connection }) {
     finally { if (mounted.current) { setRefreshingSource(false); refreshDetail(); } }
   }
   const locked = busy || Boolean(request);
+  const chooseProject = (id: string) => { setProject(id); setChosen(true); setSyncError(""); setSourceError(""); };
   const dictation = useDictation({ connection, value: prompt, onChange: setPrompt, maxLength: 24000, disabled: locked });
   async function submit() {
     if (sending.current || !online || me?.role !== "owner" || !selectedProvider || !selectedProject || !title.trim()) return;
@@ -109,13 +114,14 @@ export function Create({ connection }: { connection: Connection }) {
       <ChoicePicker<"infinite" | "cmux"> title="Run in" values={me?.backends ?? ["infinite"]} selected={backend} disabled={locked} label={value => value === "cmux" ? "cmux" : "Infinite"} onSelect={value => { setBackend(value); setProvider(undefined); }} />
       {groups ? <>
         <ChoicePicker title="Project" values={groups.map(group => group.id)} selected={workspaceGroup?.id} disabled={locked}
-          label={(_, index) => groups[index].name} onSelect={value => { const next = preferredCheckout(groups.find(group => group.id === value)!)?.projectId; if (next) { setProject(next); setSyncError(""); setSourceError(""); } }} />
+          label={(_, index) => groups[index].name} onSelect={value => { const next = preferredCheckout(groups.find(group => group.id === value)!)?.projectId; if (next) chooseProject(next); }} />
         {checkouts.length > 1 ? <>
           <ChoicePicker title="Checkout" values={checkouts.map(checkout => checkout.projectId)} selected={selectedProject} disabled={locked}
-            label={(_, index) => checkouts[index].name} onSelect={value => { setProject(value); setSyncError(""); setSourceError(""); }} />
+            label={(_, index) => checkouts[index].name} onSelect={chooseProject} />
         </> : null}
       </> : <ChoicePicker title="Project" values={projects.map(item => item.id)} selected={selectedProject} disabled={locked}
-          label={(_, index) => projects[index].name} onSelect={value => { setProject(value); setSyncError(""); setSourceError(""); }} />}
+          label={(_, index) => projects[index].name} onSelect={chooseProject} />}
+      {project && !selectedProject ? <Text accessibilityRole="alert" style={s.warning}>The project for this draft is no longer listed. Choose another project or show it again.</Text> : null}
       {displayDetail?.source?.mode === "github" ? <>
         <Text style={s.note}>{sourceLabel(displayDetail.source)}</Text>
         {me?.role === "owner" && canRefresh(detail?.source) ? <Disclosure title="Source refresh"><Button busy={refreshingSource} title={refreshLabel(refreshingSource)} secondary disabled={refreshingSource || !online} onPress={() => void refreshSource()} /></Disclosure> : null}

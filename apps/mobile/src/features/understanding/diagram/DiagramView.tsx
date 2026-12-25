@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState } from "react";
-import { Animated, Modal, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View, type LayoutChangeEvent } from "react-native";
+import { Animated, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View, type LayoutChangeEvent } from "react-native";
+import { Modal } from "../../../components/Modal";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Svg, { G, Line, Path, Rect, Text as SvgText } from "react-native-svg";
 import {

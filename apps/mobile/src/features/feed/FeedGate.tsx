@@ -4,6 +4,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { useIsFocused, useLocalSearchParams, useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { connectionKey, type Connection } from "../../api/client";
+import { MachineAccess } from "../../components/MachineAccess";
 import { loadConnection, useConnections } from "../../store/connection";
 import { feedStyles, useFeedTheme } from "./theme";
 
@@ -58,7 +59,7 @@ export function FeedGate({
       {focused ? <StatusBar style={feedTheme.scheme === "dark" ? "light" : "dark"} /> : null}
       {connection ? (
         <View key={`${machine ?? "default"}:${id ?? ""}:${q ?? ""}`} style={s.fill}>
-          {render({ connection, id, machine, query: q })}
+          <MachineAccess connection={connection}>{render({ connection, id, machine, query: q })}</MachineAccess>
         </View>
       ) : !current ? (
         <View style={s.center}>

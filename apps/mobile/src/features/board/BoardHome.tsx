@@ -6,6 +6,7 @@ import { api, closeConnection, type Me } from "../../api/client";
 import { identifyConnection } from "../../store/connection";
 import { forgetMachine, useSharedMachine } from "../../store/machines";
 import { clearPushState, getPushStates, registerForPush, subscribePushStates, unregisterPush, type PushState } from "../../push/register";
+import { MachineAccess } from "../../components/MachineAccess";
 import { Board } from "./Board";
 import { theme } from "../../theme";
 
@@ -45,9 +46,9 @@ export function BoardHome() {
   }
   if (!loaded || !connection) return <SafeAreaView edges={["top", "left", "right"]} style={s.safe}><ActivityIndicator style={s.loading} color={theme.colors.forest} /></SafeAreaView>;
   return <SafeAreaView edges={["top", "left", "right"]} style={s.safe}>
-    <Board key={active} connection={connection} machines={profiles} onSelectMachine={id => void select(id)}
+    <MachineAccess key={active} tab connection={connection} onRemove={() => void disconnect()}><Board connection={connection} machines={profiles} onSelectMachine={id => void select(id)}
       onAddMachine={() => router.push({ pathname: "/pair", params: { pair: "true" } })} onDisconnect={() => void disconnect()}
-      pushNote={push[active] ? PUSH_NOTES[push[active]] : undefined} />
+      pushNote={push[active] ? PUSH_NOTES[push[active]] : undefined} /></MachineAccess>
   </SafeAreaView>;
 }
 

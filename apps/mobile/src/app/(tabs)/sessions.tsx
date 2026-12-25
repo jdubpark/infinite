@@ -2,6 +2,7 @@ import { ActivityIndicator, StyleSheet, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { closeConnection } from "../../api/client";
+import { MachineAccess } from "../../components/MachineAccess";
 import { Inbox } from "../../features/inbox/Inbox";
 import { forgetMachine, useSharedMachine } from "../../store/machines";
 import { unregisterPush } from "../../push/register";
@@ -23,8 +24,8 @@ export default function Sessions() {
   if (!loaded || !connection) return <SafeAreaView style={s.safe} edges={["top", "left", "right"]}><ActivityIndicator style={s.loading} color={theme.colors.forest} /></SafeAreaView>;
   return <SafeAreaView style={s.safe} edges={["top", "left", "right"]}>
     <View style={s.fill}>
-      <Inbox key={`${active}/${initialView}`} initialView={initialView} connection={connection} machines={profiles} onSelectMachine={key => void select(key)}
-        onAddMachine={() => router.push({ pathname: "/pair", params: { pair: "true" } })} onDisconnect={() => void disconnect()} />
+      <MachineAccess key={`${active}/${initialView}`} tab connection={connection} onRemove={() => void disconnect()}><Inbox initialView={initialView} connection={connection} machines={profiles} onSelectMachine={key => void select(key)}
+        onAddMachine={() => router.push({ pathname: "/pair", params: { pair: "true" } })} onDisconnect={() => void disconnect()} /></MachineAccess>
     </View>
   </SafeAreaView>;
 }

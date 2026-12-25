@@ -19,13 +19,15 @@ import {
   type WorkbenchFrameLayout,
 } from "../render/layout.js";
 import { getKeyHints } from "../input/keymap.js";
-import { formatUncertainNotice, getUncertainMutations } from "../state/actions.js";
-import { presented } from "../runtime/decision-frames.js";
+import { formatUncertainNotice } from "../state/actions.js";
+import { decisionFrame, resolveUncertainReceipt, type DrawnDecision, type UncertainReceipt } from "../runtime/decision-frames.js";
+import { DECISION_DRIFT_NOTICE } from "../state/decision-queue.js";
 import {
   currentDeepView,
   topOverlay,
 } from "../state/store.js";
 import type { WorkbenchState, WorkspaceId } from "../state/types.js";
+import { layoutInlineDecision } from "./palette.js";
 import {
   computeComposerScreenColumn,
   formatClockHHMM,
@@ -33,11 +35,13 @@ import {
   isVisuallyStale,
   resolveActiveProjectName,
   sanitizeInlineText,
+  type DecisionCard,
   type ViewRenderContext,
 } from "./view-types.js";
 
 export interface FrameRenderOutput {
   cursor?: { x: number; y: number };
+  decision?: DrawnDecision;
 }
 
 interface TopBarTabSpec {
@@ -377,27 +381,34 @@ function renderRailOverlay(
   renderLeftRailContent(grid, insetRect(layout.railOverlay, 1), ctx);
 }
 
-function resolveReceiptSlotContent(ctx: ViewRenderContext): { text: string; style: Style } | null {
-  const { state, theme, composer } = ctx;
-  const shown = presented(state);
-  const pending = getUncertainMutations(state.mutations);
-  const elsewhere = (entry: (typeof pending)[number] | undefined) => entry !== undefined && shown !== undefined
-    && entry.targetKey.startsWith("decision:") && (shown.targetKey !== entry.targetKey || shown.revision !== entry.payload.revision);
-  if (composer.lock === "uncertain") {
-    const reqPart = composer.uncertainRequestId ? ` (req ${composer.uncertainRequestId.slice(0, 8)})` : "";
-    const held = pending.find(entry => entry.requestId === composer.uncertainRequestId);
-    return {
-      text: `▲ Delivery unconfirmed${reqPart} · ${elsewhere(held) ? "not the request shown here" : "read-only lock"} · Ctrl+R mark unsent · Ctrl+X discard`,
-      style: theme.styles.needsYou,
-    };
+function formatUncertainReceipt(receipt: UncertainReceipt): string {
+  if (receipt.kind === "elsewhere") return formatUncertainNotice(receipt.entry, true);
+  const id = receipt.kind === "draft" ? receipt.requestId : receipt.entry.requestId;
+  const prefix = `Delivery unconfirmed${id ? ` (req ${id.slice(0, 8)})` : ""} · `;
+  if (receipt.kind === "other") return prefix + "check its result before sending again";
+  if (receipt.kind === "draft") {
+    const hint = receipt.composerFocused
+      ? `${receipt.retryHere ? "Enter retries · " : ""}Ctrl+R mark unsent · Ctrl+X discard`
+      : "focus the composer to mark unsent or discard";
+    return prefix + `${receipt.elsewhere ? "not the request shown here" : "read-only lock"} · ${hint}`;
   }
-  const uncertain = pending[0];
-  if (uncertain) {
-    return {
-      text: `▲ ${formatUncertainNotice(uncertain, elsewhere(uncertain))}`,
-      style: theme.styles.needsYou,
-    };
+  if (receipt.kind === "orphan") {
+    const discard = receipt.discardHere ? "Esc discards after review" : "discard it on the Decisions page";
+    return prefix + `its request left the queue · ${discard}`;
   }
+  if (receipt.kind === "return") return prefix + "Esc returns to the request";
+  if (receipt.kind === "enlarge") return prefix + "enlarge the terminal to retry · Esc cancels after review";
+  if (receipt.kind === "shown") {
+    const retry = receipt.retryAllowed ? "Enter retries exact request" : "retry locked until the feed refreshes";
+    const cancel = receipt.cancelHere ? "Esc cancels after review" : "cancel on the Decisions page";
+    return prefix + `${retry} · ${cancel}`;
+  }
+  return prefix + "open its request on the Decisions page to retry or cancel";
+}
+
+function resolveReceiptSlotContent(ctx: ViewRenderContext, uncertain?: UncertainReceipt): { text: string; style: Style } | null {
+  const { state, theme } = ctx;
+  if (uncertain) return { text: `▲ ${formatUncertainReceipt(uncertain)}`, style: theme.styles.needsYou };
   if (state.statusMessage && state.statusMessage.trim().length > 0) {
     const lower = state.statusMessage.toLowerCase();
     const isFault = lower.includes("error") || lower.includes("failed") || lower.includes("rejected");
@@ -448,11 +459,11 @@ function resolveReceiptSlotContent(ctx: ViewRenderContext): { text: string; styl
   return null;
 }
 
-function renderReceiptSlot(grid: CellGrid, rect: Rect | null, ctx: ViewRenderContext): void {
+function renderReceiptSlot(grid: CellGrid, rect: Rect | null, ctx: ViewRenderContext, uncertain?: UncertainReceipt, notice?: string): void {
   if (!rect || rect.width <= 0 || rect.height <= 0) return;
   fillRect(grid, rect, ctx.theme.styles.base);
-  const content = resolveReceiptSlotContent(ctx);
-  if (!content) return;
+  const content = resolveReceiptSlotContent(ctx, uncertain);
+  if (!content || (notice && content.text === DECISION_DRIFT_NOTICE)) return;
   const avail = Math.max(0, rect.width - 2);
   drawText(grid, rect.x + 1, rect.y, truncateWidth(content.text, avail), content.style, avail);
 }
@@ -460,6 +471,7 @@ function renderReceiptSlot(grid: CellGrid, rect: Rect | null, ctx: ViewRenderCon
 function resolveComposerTitle(ctx: ViewRenderContext): string {
   const { state, composer } = ctx;
   if (composer.lock === "uncertain") {
+    if (state.focus !== "composer") return "READ-ONLY LOCK (uncertain send)";
     return "READ-ONLY LOCK (uncertain send) · Ctrl+R mark unsent · Ctrl+X discard";
   }
   const project = resolveActiveProjectName(state);
@@ -655,7 +667,7 @@ function canShowComposerCursor(state: WorkbenchState): boolean {
   return overlay.kind === "slash" || overlay.kind === "mention";
 }
 
-function contextualFooterHints(ctx: ViewRenderContext): string {
+function contextualFooterHints(ctx: ViewRenderContext, shown?: DecisionCard): string {
   const { state, composer } = ctx;
   const overlay = topOverlay(state);
   if (overlay) {
@@ -668,7 +680,7 @@ function contextualFooterHints(ctx: ViewRenderContext): string {
       return "Esc or ? close help";
     }
     if (overlay.kind === "decision-inline") {
-      return "1-9 select · r rec · Enter submit · Esc close";
+      return shown ? "1-9 select · r rec · Enter submit · Esc close" : "Esc close";
     }
     return "↑↓ select · Enter pick · Esc close";
   }
@@ -693,7 +705,9 @@ function contextualFooterHints(ctx: ViewRenderContext): string {
   }
 
   if (state.activeWorkspace === "decisions") {
-    return "1-9 select · r rec · Enter submit · Shift+A destructive · t term · ? keys · q quit";
+    return shown || state.decisions.decisions.length === 0
+      ? "1-9 select · r rec · Enter submit · Shift+A destructive · t term · ? keys · q quit"
+      : "j/k select decision · o open source · ? keys · q quit";
   }
   if (state.activeWorkspace === "swarm") {
     return "v view · j/k select · Enter open · / commands · Ctrl+K palette · ? keys · q quit";
@@ -701,7 +715,7 @@ function contextualFooterHints(ctx: ViewRenderContext): string {
   return "/ commands · Ctrl+K palette · ? keys · q quit";
 }
 
-function renderFooter(grid: CellGrid, rect: Rect, ctx: ViewRenderContext): void {
+function renderFooter(grid: CellGrid, rect: Rect, ctx: ViewRenderContext, shown?: DecisionCard, notice?: string): void {
   if (rect.width <= 0 || rect.height <= 0) return;
   const { state, theme } = ctx;
   const railStyle = theme.styles.rail;
@@ -712,19 +726,20 @@ function renderFooter(grid: CellGrid, rect: Rect, ctx: ViewRenderContext): void 
   const waitingCount = state.decisions.decisions.length;
   const waitingLabel = stale ? "queue stale" : `${waitingCount} waiting`;
   const leftText = `${state.role} · ${location} · ${waitingLabel}`;
-  const hintsText = contextualFooterHints(ctx);
-  const combined = `${leftText} · ${hintsText}`;
+  const hintsText = contextualFooterHints(ctx, shown);
+  const combined = notice ?? `${leftText} · ${hintsText}`;
 
   const mutedOnRail = mergeStyle(railStyle, { fg: theme.colors.mutedInk, attrs: theme.styles.muted.attrs });
   const avail = Math.max(0, rect.width - 2);
-  drawText(grid, rect.x + 1, rect.y, truncateWidth(combined, avail), mutedOnRail, avail);
+  drawText(grid, rect.x + 1, rect.y, truncateWidth(combined, avail), notice ? theme.styles.needsYou : mutedOnRail, avail);
 }
 
 export function renderWorkbenchFrame(
   grid: CellGrid,
   ctx: ViewRenderContext,
-  renderMain: (grid: CellGrid, rect: Rect, ctx: ViewRenderContext) => void,
-  renderOverlay?: (grid: CellGrid, rect: Rect, ctx: ViewRenderContext) => void,
+  renderMain: (grid: CellGrid, rect: Rect, ctx: ViewRenderContext) => DecisionCard | void,
+  renderOverlay?: (grid: CellGrid, rect: Rect, ctx: ViewRenderContext, inline?: ReturnType<typeof layoutInlineDecision>) => void,
+  needsNotice?: (frame: DrawnDecision) => boolean,
 ): FrameRenderOutput {
   grid.clear(ctx.theme.styles.base);
   const layout = resolveWorkbenchFrameLayout(grid, ctx);
@@ -732,26 +747,33 @@ export function renderWorkbenchFrame(
   renderTopBar(grid, layout.topBar, layout, ctx);
   renderLeftRail(grid, layout, ctx);
 
-  if (layout.body.width > 0 && layout.body.height > 0) {
-    renderMain(grid, layout.body, ctx);
-  }
-
+  const overlay = topOverlay(ctx.state);
+  const main = layout.body.width > 0 && layout.body.height > 0 ? renderMain(grid, layout.body, ctx) : undefined;
   renderRailOverlay(grid, layout, ctx);
-  renderReceiptSlot(grid, layout.receiptSlot, ctx);
-  const cursor = renderComposer(grid, layout.composer, ctx);
-  renderFooter(grid, layout.footer, ctx);
 
-  if (renderOverlay && topOverlay(ctx.state) !== null) {
-    const overlayBounds: Rect = {
-      x: 0,
-      y: layout.topBar.height,
-      width: grid.width,
-      height: Math.max(0, layout.composer.y - layout.topBar.height),
-    };
-    if (overlayBounds.width > 0 && overlayBounds.height > 0) {
-      renderOverlay(grid, overlayBounds, ctx);
-    }
+  const bounds: Rect = {
+    x: 0,
+    y: layout.topBar.height,
+    width: grid.width,
+    height: Math.max(0, layout.composer.y - layout.topBar.height),
+  };
+  const inline = renderOverlay && overlay?.kind === "decision-inline" && bounds.width > 0 && bounds.height > 0
+    ? layoutInlineDecision(bounds, overlay, ctx)
+    : undefined;
+  const card = overlay ? inline?.card : main || undefined;
+  const result: FrameRenderOutput = {};
+  if (card) {
+    const request = decisionFrame(ctx.state, card.decision, overlay?.kind === "decision-inline" ? overlay : undefined);
+    result.decision = { ...request, content: card.content };
   }
-
-  return cursor ? { cursor } : {};
+  const notice = result.decision && needsNotice?.(result.decision)
+    ? (layout.footer.width < 34 ? "Request changed" : DECISION_DRIFT_NOTICE)
+    : undefined;
+  const receipt = card?.receipt ?? resolveUncertainReceipt(ctx.state, ctx.composer, result.decision);
+  renderReceiptSlot(grid, layout.receiptSlot, ctx, receipt, notice);
+  const cursor = renderComposer(grid, layout.composer, ctx);
+  if (cursor) result.cursor = cursor;
+  renderFooter(grid, layout.footer, ctx, card, notice);
+  if (renderOverlay && overlay && bounds.width > 0 && bounds.height > 0) renderOverlay(grid, bounds, ctx, inline);
+  return result;
 }

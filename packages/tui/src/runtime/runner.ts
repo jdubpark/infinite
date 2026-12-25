@@ -24,10 +24,11 @@ import {
   detectColorDepth, probeTerminalAppearance, type ProbeInputStream, type ProbeOutputStream,
 } from "../terminal/probe.js";
 import { resolveTheme, type Theme, type ThemePreference } from "../theme/tokens.js";
+import type { FrameRenderOutput } from "../views/frame.js";
 import type { InspectorDataBundle, TeamInspectorData } from "../views/inspector-helpers.js";
 import type { BoardItemMeta, HostStatusSummary, SwarmRenderData, ViewRenderContext } from "../views/view-types.js";
 import { createWorkbenchScreenRenderer } from "../views/workbench-screen.js";
-import { DecisionFrames, presented, type DecisionFrame } from "./decision-frames.js";
+import { DecisionFrames, resolveUncertainReceipt, type DecisionFrame, type DrawnDecision } from "./decision-frames.js";
 import {
   adaptInputEvent, selectedBoardItem, type AdaptedRuntimeEffect,
 } from "./key-adapter.js";
@@ -65,6 +66,7 @@ export interface WorkbenchOutputStream extends TerminalOutputStream, ProbeOutput
 
 export interface WorkbenchRenderContext {
   state: WorkbenchState;
+  needsDecisionNotice?: (frame: DrawnDecision) => boolean;
   theme: Theme;
   composer: ComposerState;
   nowMs: number;
@@ -81,7 +83,7 @@ export interface WorkbenchRenderContext {
 export type WorkbenchScreenRenderer = (
   grid: CellGrid,
   ctx: WorkbenchRenderContext,
-) => { cursor?: { x: number; y: number } };
+) => FrameRenderOutput;
 
 export interface XtermPreviewHandlers {
   onSnapshot: (ansi: string, cols?: number, rows?: number) => void;
@@ -258,6 +260,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     const inspectorData = buildInspectorData();
     return {
       state,
+      needsDecisionNotice: decisionFrames.needsNotice,
       theme,
       composer: composerState,
       nowMs: now(),
@@ -269,10 +272,10 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
 
   const paintFrame = () => {
     if (exited || suspended) return;
-    const presenting = presented(state);
     const w = currentCols(), h = currentRows();
     if (buffer.width !== w || buffer.height !== h) buffer.resize(w, h);
-    const rendered = renderer(buffer.back, buildCurrentRenderContext());
+    const ctx = buildCurrentRenderContext();
+    const rendered = renderer(buffer.back, ctx);
     const cursor: CursorDirective = rendered.cursor
       ? { x: rendered.cursor.x, y: rendered.cursor.y, visible: true }
       : { x: 0, y: 0, visible: false };
@@ -280,7 +283,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     if (diff.output.length > 0) {
       try { stdout.write(diff.output); framesRendered += 1; } catch { buffer.invalidate(); return; }
     }
-    decisionFrames.paint(presenting);
+    decisionFrames.paint(rendered.decision, ctx.state);
   };
 
   const scheduler = new FrameScheduler(paintFrame, { frameIntervalMs, now });
@@ -314,7 +317,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         escapeTimer = undefined;
         if (exited || suspended) return;
         for (const flushed of decoder.flushEscape()) {
-          processInputEvent(flushed);
+          processInputEvent(flushed, origin);
           if (exited) break;
         }
         if (!exited && !suspended) { scheduler.requestFrame(); scheduler.flushNow(); }
@@ -678,13 +681,21 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         if (activeDecision) {
           const key = decisionTargetKey(activeDecision.key);
           const entry = state.mutations.entries[key];
-          if (entry?.state === "uncertain" && effect.action.type === "pop-view" && state.overlays.length === 0 && state.activeWorkspace === "decisions") {
+          if (entry?.state === "uncertain" && effect.action.type === "pop-view" && state.overlays.length === 0
+            && state.activeWorkspace === "decisions" && currentDeepView(state) === null) {
             dispatch({ type: "mutation-discard", targetKey: key });
             return;
           }
           if (effect.action.type === "decision-key" && effect.action.input.key === "Enter") {
             if (decisionFrames.holdEnter(key)) return;
             if (entry?.state === "uncertain") { retryMutation(entry); return; }
+          }
+        }
+        if (effect.action.type === "pop-view") {
+          const receipt = resolveUncertainReceipt(state, composer.getState(), decisionFrames.painted);
+          if (receipt?.kind === "orphan" && receipt.discardHere) {
+            dispatch({ type: "mutation-discard", targetKey: receipt.entry.targetKey });
+            return;
           }
         }
         dispatch(effect.action);
@@ -854,6 +865,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   const processInputEvent = (event: InputEvent, origin?: DecisionFrame): void => {
     const editing = composer;
     const before = editing.getState();
+    const previousStatus = state.statusMessage;
     const unseen = decisionFrames.unseen(state, true);
     for (const effect of adaptInputEvent(event, state, before, { now: now(), lastCtrlCAt, unseen })) {
       applyEffect(effect);
@@ -862,6 +874,8 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     if (editing === composer && composerScopeKey.startsWith("decision:")) {
       decisionFrames.edit(composerScopeKey, before.serializedText, composer.getSerializedText(), origin);
     }
+    if (event.type === "key" && decisionFrames.acknowledgeNotice(origin)
+      && previousStatus === DECISION_DRIFT_NOTICE && state.statusMessage === previousStatus) setStatus(null);
   };
 
   const onExternalAbort = () => requestExit("abort");

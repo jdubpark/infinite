@@ -13,6 +13,7 @@ import {
   type Style,
 } from "../render/cell.js";
 import { insetRect, splitHorizontal, splitVertical } from "../render/layout.js";
+import { decisionFrame, resolveEntryReceipt, resolveUncertainReceipt } from "../runtime/decision-frames.js";
 import {
   DESTRUCTIVE_CONFIRM_PHRASE,
   activeQueueDecision,
@@ -26,8 +27,10 @@ import {
 } from "../state/decision-queue.js";
 import type { QueueDecision, WorkbenchState } from "../state/types.js";
 import {
+  TERMINAL_TOO_SMALL,
   clampScrollOffset,
   dimStyleIfStale,
+  drawnCard,
   drawSplitRow,
   formatClockHHMM,
   formatCompactAge,
@@ -35,6 +38,7 @@ import {
   resolveActiveProjectName,
   sanitizeInlineText,
   sanitizeMultilineText,
+  type DecisionCard,
   type ViewRenderContext,
 } from "./view-types.js";
 
@@ -174,7 +178,7 @@ function renderActiveDecisionCard(
   rect: Rect,
   ctx: ViewRenderContext,
   stale: boolean,
-): void {
+): DecisionCard | undefined {
   const { state, theme } = ctx;
   const decisions = state.decisions.decisions;
   const active = activeQueueDecision(state.decisions) ?? decisions[0];
@@ -232,12 +236,14 @@ function renderActiveDecisionCard(
   y += 1;
 
   const drawWrapped = (text: string, style: Style, maxLines = 4) => {
-    if (y >= bodyLimitY) return;
+    if (y >= bodyLimitY) return [];
+    const start = y;
     const lines = wrapWidth(sanitizeMultilineText(text), innerW);
     for (let i = 0; i < Math.min(lines.length, maxLines) && y < bodyLimitY; i += 1) {
       drawText(grid, innerX, y, lines[i]!, style, innerW);
       y += 1;
     }
+    return lines.slice(0, y - start);
   };
 
   drawWrapped(`Origin: ${formatOriginBreadcrumb(active, state)}`, mutedStyle, 1);
@@ -269,7 +275,7 @@ function renderActiveDecisionCard(
   if (y < bodyLimitY) y += 1;
 
   const questionText = active.kind === "session" ? active.prompt.title : active.decision.question;
-  drawWrapped(questionText, mergeStyle(baseStyle, { attrs: baseStyle.attrs | (stale ? Attr.Dim : Attr.Bold) }), 4);
+  const question = drawWrapped(questionText, mergeStyle(baseStyle, { attrs: baseStyle.attrs | (stale ? Attr.Dim : Attr.Bold) }), 4);
   if (active.kind === "session" && active.prompt.detail && y < bodyLimitY) {
     drawWrapped(active.prompt.detail, mutedStyle, 2);
   }
@@ -348,6 +354,7 @@ function renderActiveDecisionCard(
   }
 
   const options = selectableOptions(active);
+  const optionRows: string[] = [];
   const recSet = new Set(rec);
   if (options.length > 0 && y < bodyLimitY) {
     if (y + options.length < bodyLimitY) y += 1;
@@ -420,18 +427,30 @@ function renderActiveDecisionCard(
         rowBg,
         1,
       );
+      let row = "";
+      for (let x = innerX; x < innerX + innerW; x += 1) row += grid.getCell(x, y)?.grapheme ?? "";
+      optionRows.push(row.trimEnd());
       y += 1;
     }
   }
 
+  const card = drawnCard(active, question, optionRows);
   if (rect.height >= 3) {
     let hintLine: string;
-    if (stale) {
+    if (card && mutation?.state === "uncertain") {
+      const frame = decisionFrame(state, active);
+      card.receipt = resolveUncertainReceipt(state, ctx.composer, frame);
+      const receipt = resolveEntryReceipt(state, mutation, frame);
+      const hint = receipt.kind === "shown" && receipt.retryAllowed && receipt.cancelHere
+        ? "[Enter] Retry exact request · [Esc] Cancel"
+        : "see the line below";
+      hintLine = `▲ Unconfirmed (req ${mutation.requestId.slice(0, 8)}) · ${hint}`;
+    } else if (stale) {
       hintLine = `▲ Stale since ${sinceClock} · answers locked   [j/k] Next/Prev   [o] Open source`;
     } else if (mutation?.state === "in-flight") {
       hintLine = `⟳ Submitting (req ${mutation.requestId.slice(0, 8)}) · awaiting host confirmation`;
-    } else if (mutation?.state === "uncertain") {
-      hintLine = `▲ Unconfirmed (req ${mutation.requestId.slice(0, 8)}) · [Enter] Retry exact request · [Esc] Cancel`;
+    } else if (!card) {
+      hintLine = TERMINAL_TOO_SMALL;
     } else if (!state.freshness.mutationsAllowed) {
       hintLine = "Feed refreshing · answers paused   [j/k] Next/Prev   [o] Open source";
     } else if (terminalOnly) {
@@ -449,9 +468,10 @@ function renderActiveDecisionCard(
     }
     drawText(grid, innerX, footerY, truncateWidth(hintLine, innerW), stale || mutation?.state === "uncertain" ? warnStyle : mutedStyle, innerW);
   }
+  return card;
 }
 
-export function renderDecisionsView(grid: CellGrid, rect: Rect, ctx: ViewRenderContext): void {
+export function renderDecisionsView(grid: CellGrid, rect: Rect, ctx: ViewRenderContext): DecisionCard | undefined {
   if (rect.width <= 0 || rect.height <= 0) return;
   const stale = isVisuallyStale(ctx.state);
 
@@ -473,8 +493,7 @@ export function renderDecisionsView(grid: CellGrid, rect: Rect, ctx: ViewRenderC
       dimStyleIfStale(ctx.theme.styles.rule, ctx.theme, stale),
       "vertical",
     );
-    renderActiveDecisionCard(grid, rightRect!, ctx, stale);
-    return;
+    return renderActiveDecisionCard(grid, rightRect!, ctx, stale);
   }
 
   if (rect.height >= 10) {
@@ -493,9 +512,8 @@ export function renderDecisionsView(grid: CellGrid, rect: Rect, ctx: ViewRenderC
       dimStyleIfStale(ctx.theme.styles.rule, ctx.theme, stale),
       "horizontal",
     );
-    renderActiveDecisionCard(grid, bottomRect!, ctx, stale);
-    return;
+    return renderActiveDecisionCard(grid, bottomRect!, ctx, stale);
   }
 
-  renderActiveDecisionCard(grid, rect, ctx, stale);
+  return renderActiveDecisionCard(grid, rect, ctx, stale);
 }

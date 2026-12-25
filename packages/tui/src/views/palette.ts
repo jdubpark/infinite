@@ -24,15 +24,18 @@ import {
   selectableOptions,
 } from "../state/decision-queue.js";
 import { currentDeepView, topOverlay } from "../state/store.js";
-import type { DeviceRole, OverlayState, QueueDecision, WorkbenchState } from "../state/types.js";
+import type { DeviceRole, OverlayState, WorkbenchState } from "../state/types.js";
 import {
+  TERMINAL_TOO_SMALL,
   clampScrollOffset,
   dimStyleIfStale,
+  drawnCard,
   formatClockHHMM,
   formatCompactAge,
   isVisuallyStale,
   sanitizeInlineText,
   sanitizeMultilineText,
+  type DecisionCard,
   type ViewRenderContext,
 } from "./view-types.js";
 
@@ -559,54 +562,34 @@ function renderMentionOverlay(
   }
 }
 
-function findInlineDecision(
-  state: WorkbenchState,
-  overlay: Extract<OverlayState, { kind: "decision-inline" }>,
-): QueueDecision | undefined {
-  return (
-    state.decisions.decisions.find(item => item.key === overlay.decisionKey)
-    ?? state.decisions.decisions.find(
-      item =>
-        item.kind === overlay.targetKind
-        && (item.origin.id === overlay.targetId || item.origin.team?.id === overlay.targetId),
-    )
-  );
-}
-
-function renderInlineDecisionOverlay(
-  grid: CellGrid,
+export function layoutInlineDecision(
   bounds: Rect,
   overlay: Extract<OverlayState, { kind: "decision-inline" }>,
   ctx: ViewRenderContext,
-): void {
+): { card?: DecisionCard; draw: (grid: CellGrid) => void } {
   const { state, theme } = ctx;
   const stale = isVisuallyStale(state);
   const box = centerRect(bounds, Math.min(80, bounds.width - 2), Math.min(18, bounds.height - 2));
-  const decision = findInlineDecision(state, overlay);
-
-  drawBox(grid, box, {
-    style: dimStyleIfStale(theme.styles.needsYou, theme, stale),
-    border: "rounded",
-    title: decision
-      ? `Inline Decision · waiting ${formatCompactAge(decision.since, ctx.nowMs)}`
-      : "Inline Decision",
-    titleStyle: dimStyleIfStale(theme.styles.needsYou, theme, stale),
-    fillStyle: theme.styles.base,
-  });
+  const decision = state.decisions.decisions.find(item => item.key === overlay.decisionKey);
 
   const inner = insetRect(box, 1);
-  if (inner.width <= 0 || inner.height <= 0) return;
-
+  const rows: { y: number; text: string; style: Style }[] = [];
+  const draw = (grid: CellGrid) => {
+    drawBox(grid, box, {
+      style: dimStyleIfStale(theme.styles.needsYou, theme, stale),
+      border: "rounded",
+      title: decision
+        ? `Inline Decision · waiting ${formatCompactAge(decision.since, ctx.nowMs)}`
+        : "Inline Decision",
+      titleStyle: dimStyleIfStale(theme.styles.needsYou, theme, stale),
+      fillStyle: theme.styles.base,
+    });
+    for (const row of rows) drawText(grid, inner.x, row.y, row.text, row.style, inner.width);
+  };
   if (!decision) {
-    drawText(
-      grid,
-      inner.x,
-      inner.y,
-      truncateWidth("This decision is no longer in the queue. Press Esc to close.", inner.width),
-      theme.styles.muted,
-      inner.width,
-    );
-    return;
+    const text = truncateWidth("This decision is no longer in the queue. Press Esc to close.", inner.width);
+    rows.push({ y: inner.y, text, style: theme.styles.muted });
+    return { draw };
   }
 
   let y = inner.y;
@@ -615,18 +598,16 @@ function renderInlineDecisionOverlay(
   const mutedStyle = dimStyleIfStale(theme.styles.muted, theme, stale);
   const warnStyle = dimStyleIfStale(theme.styles.needsYou, theme, stale);
 
-  const drawWrapped = (text: string, style: Style, maxLines = 3) => {
-    const lines = wrapWidth(sanitizeMultilineText(text), inner.width);
-    for (let i = 0; i < Math.min(lines.length, maxLines) && y < maxY; i += 1) {
-      drawText(grid, inner.x, y, lines[i]!, style, inner.width);
-      y += 1;
-    }
+  const addWrapped = (text: string, style: Style, maxLines = 3) => {
+    const lines = wrapWidth(sanitizeMultilineText(text), inner.width).slice(0, Math.min(maxLines, maxY - y));
+    for (const line of lines) rows.push({ y: y++, text: line, style });
+    return lines;
   };
 
-  drawWrapped(`Origin: ${decision.kind} · ${sanitizeInlineText(decision.origin.title)}`, mutedStyle, 1);
+  addWrapped(`Origin: ${decision.kind} · ${sanitizeInlineText(decision.origin.title)}`, mutedStyle, 1);
 
   if (stale) {
-    drawWrapped(`▲ Feed stale since ${formatClockHHMM(state.freshness.lastFreshAt)} · submission locked`, warnStyle, 1);
+    addWrapped(`▲ Feed stale since ${formatClockHHMM(state.freshness.lastFreshAt)} · submission locked`, warnStyle, 1);
   }
 
   const targetKey = decisionTargetKey(decision.key);
@@ -639,21 +620,21 @@ function renderInlineDecisionOverlay(
   });
 
   if (eligibility.readOnly && eligibility.reason) {
-    drawWrapped(eligibility.reason, warnStyle, 1);
+    addWrapped(eligibility.reason, warnStyle, 1);
   }
 
   const question = decision.kind === "session" ? decision.prompt.title : decision.decision.question;
-  drawWrapped(question, mergeStyle(baseStyle, { attrs: baseStyle.attrs | Attr.Bold }), 3);
+  const questionLines = addWrapped(question, mergeStyle(baseStyle, { attrs: baseStyle.attrs | Attr.Bold }), 3);
 
   const rec = recommendationAnswers(decision);
   if (rec.length > 0 && y < maxY) {
-    drawWrapped(`★ Agent recommendation (not approval): ${rec.join(", ")}`, dimStyleIfStale(theme.styles.accent, theme, stale), 2);
+    addWrapped(`★ Agent recommendation (not approval): ${rec.join(", ")}`, dimStyleIfStale(theme.styles.accent, theme, stale), 2);
   }
 
   if (isTerminalOnlyDecision(decision) && y < maxY) {
-    drawWrapped("TERMINAL ONLY · [t] Attach Live Terminal to answer", warnStyle, 1);
+    addWrapped("TERMINAL ONLY · [t] Attach Live Terminal to answer", warnStyle, 1);
   } else if (isDestructiveSessionDecision(decision) && y < maxY) {
-    drawWrapped(
+    addWrapped(
       `▲ DESTRUCTIVE · Digit keys blocked for accept · Shift+A + "${DESTRUCTIVE_CONFIRM_PHRASE}"`,
       dimStyleIfStale(theme.styles.fault, theme, stale),
       1,
@@ -661,7 +642,7 @@ function renderInlineDecisionOverlay(
     const confirm = state.decisions.destructiveConfirm;
     if (confirm && confirm.decisionKey === decision.key && y < maxY) {
       const ready = confirm.typed.trim() === DESTRUCTIVE_CONFIRM_PHRASE ? " [Enter submits]" : "";
-      drawWrapped(
+      addWrapped(
         `Confirm "${DESTRUCTIVE_CONFIRM_PHRASE}": ❯ ${sanitizeInlineText(confirm.typed)}_${ready}`,
         dimStyleIfStale(theme.styles.accent, theme, stale),
         1,
@@ -670,6 +651,7 @@ function renderInlineDecisionOverlay(
   }
 
   const options = selectableOptions(decision);
+  const optionStart = rows.length;
   for (let i = 0; i < Math.min(options.length, 9) && y < maxY; i += 1) {
     const opt = options[i]!;
     const selected = state.decisions.selectedAnswers.includes(opt.value);
@@ -684,14 +666,17 @@ function renderInlineDecisionOverlay(
         : "";
     const rowStyle = selected && !stale ? theme.styles.selected : baseStyle;
     const text = `[${i + 1}] ${marker} ${sanitizeInlineText(opt.label)}${statusTag}`;
-    drawText(grid, inner.x, y, truncateWidth(text, inner.width), rowStyle, inner.width);
-    y += 1;
+    rows.push({ y: y++, text: truncateWidth(text, inner.width), style: rowStyle });
   }
 
-  const footerHint = isTerminalOnlyDecision(decision)
-    ? "[t] Attach Live Terminal · [Esc] Close"
-    : "[1-9] Select · [r] Pick rec · [Enter] Submit · [Esc] Close";
-  drawText(grid, inner.x, maxY, truncateWidth(footerHint, inner.width), mutedStyle, inner.width);
+  const card = drawnCard(decision, questionLines, rows.slice(optionStart).map(row => row.text));
+  const footerHint = !card
+    ? TERMINAL_TOO_SMALL
+    : isTerminalOnlyDecision(decision)
+      ? "[t] Attach Live Terminal · [Esc] Close"
+      : "[1-9] Select · [r] Pick rec · [Enter] Submit · [Esc] Close";
+  rows.push({ y: maxY, text: truncateWidth(footerHint, inner.width), style: mutedStyle });
+  return card ? { card, draw } : { draw };
 }
 
 function renderConfirmOverlay(
@@ -871,7 +856,7 @@ function renderHelpOverlay(
   drawText(grid, inner.x, maxY, truncateWidth("Press Esc or ? to close", inner.width), theme.styles.muted, inner.width);
 }
 
-export function renderOverlay(grid: CellGrid, rect: Rect, ctx: ViewRenderContext): void {
+export function renderOverlay(grid: CellGrid, rect: Rect, ctx: ViewRenderContext, inline?: ReturnType<typeof layoutInlineDecision>): void {
   const overlay = topOverlay(ctx.state);
   if (!overlay || rect.width <= 0 || rect.height <= 0) return;
 
@@ -886,7 +871,7 @@ export function renderOverlay(grid: CellGrid, rect: Rect, ctx: ViewRenderContext
       renderMentionOverlay(grid, rect, overlay, ctx);
       break;
     case "decision-inline":
-      renderInlineDecisionOverlay(grid, rect, overlay, ctx);
+      (inline ?? layoutInlineDecision(rect, overlay, ctx)).draw(grid);
       break;
     case "confirm":
       renderConfirmOverlay(grid, rect, overlay, ctx);

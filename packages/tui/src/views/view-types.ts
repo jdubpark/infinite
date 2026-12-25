@@ -3,6 +3,7 @@ import {
   CellGrid,
   drawText,
   fillRect,
+  graphemeWidth,
   mergeStyle,
   segmentGraphemes,
   stringWidth,
@@ -11,8 +12,9 @@ import {
   type Style,
 } from "../render/cell.js";
 import type { XtermPane } from "../render/xterm-pane.js";
+import type { UncertainReceipt } from "../runtime/decision-frames.js";
 import type { ComposerState } from "../state/composer.js";
-import type { WorkbenchState } from "../state/types.js";
+import type { QueueDecision, WorkbenchState } from "../state/types.js";
 import {
   type AgentState,
   type Theme,
@@ -147,6 +149,20 @@ export interface ViewRenderContext {
   swarmData?: SwarmRenderData;
   mentionFiles?: readonly string[];
   receiptText?: string | null;
+}
+
+export interface DecisionCard {
+  decision: QueueDecision;
+  content: string;
+  receipt?: UncertainReceipt;
+}
+
+export const TERMINAL_TOO_SMALL = "The terminal is too small to show this request.";
+
+export function drawnCard(decision: QueueDecision, question: string[], optionRows: string[]): DecisionCard | undefined {
+  if (!question.length) return;
+  const visible = (text: string) => segmentGraphemes(text).filter(g => graphemeWidth(g) > 0).join("");
+  return { decision, content: JSON.stringify([question.map(visible), optionRows.map(visible)]) };
 }
 
 const ANSI_ESCAPE_RE = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g;

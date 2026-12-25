@@ -129,7 +129,7 @@ process.env.NODE_COMPILE_CACHE ??= join(jobDirectory, "compile-cache");
 process.env.INFINITE_PRECOMPILED_HOST ??=
   lstatSync(join(checkout, "packages/host/dist/cli.js"), { throwIfNoEntry: false })?.isFile() ? "1" : "0";
 
-const tsx = fileURLToPath(import.meta.resolve("tsx/cli"));
+const testArgs = ["--import", "tsx", "--test", "--test-concurrency=1", fileLimitFlag];
 
 function resolveTestImport(fromPath, specifier) {
   const base = resolve(dirname(fromPath), specifier);
@@ -461,14 +461,14 @@ async function runWorkItems(items, fileConcurrency) {
         } else if (item.kind === "batch") {
           await runNodeTestArgs(
             `batch[${item.files[0]}..${item.files[item.files.length - 1]}]`,
-            [tsx, "--test", isolationNoneFlag, "--test-concurrency=1", fileLimitFlag, ...item.files.map(file => `tests/${file}`)],
+            [...testArgs, isolationNoneFlag, ...item.files.map(file => `tests/${file}`)],
             buffered,
             failed,
           );
         } else {
           await runNodeTestArgs(
             item.file,
-            [tsx, "--test", "--test-concurrency=1", fileLimitFlag, `tests/${item.file}`],
+            [...testArgs, `tests/${item.file}`],
             buffered,
             failed,
           );

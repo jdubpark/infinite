@@ -10,6 +10,16 @@ import { startSyncService, readSyncState, stopSyncService } from "../packages/ho
 import { ProjectSyncError } from "../packages/host/src/project-sync.js";
 import { inProcessHost, startHost, waitFor } from "./helpers.js";
 
+async function waitForServiceExit(pid: number) {
+  await waitFor(async () => {
+    try { process.kill(pid, 0); return false; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      return true;
+    }
+  }, exited => exited, 10000);
+}
+
 test("the detached sync service pushes edits, stays pending while a session runs, and stops on request", { timeout: 90000 }, async () => {
   const host = await startHost();
   const root = realpathSync(mkdtempSync("/tmp/inf-syncsvc-"));
@@ -50,13 +60,13 @@ test("the detached sync service pushes edits, stays pending while a session runs
 
     assert.equal(stopSyncService(stateFile), true);
     assert.equal(existsSync(stateFile), false);
-    await waitFor(async () => { try { process.kill(state.pid, 0); return true; } catch { return false; } }, alive => alive === false, 10000);
+    await waitForServiceExit(state.pid);
     const restarted = await startSyncService({ kind: "direct", origin: host.origin, token: host.tokens.owner, projectId: "rehearsal", root: laptop, stateFile, storeDir });
     assert.equal(restarted.skipped.count, 1);
     const restartedState = readSyncState(stateFile)!;
     assert.equal(restartedState.publisherId, state.publisherId, "normal daemon shutdown keeps its publisher identity for the next process");
     assert.equal(stopSyncService(stateFile), true);
-    await waitFor(async () => { try { process.kill(restartedState.pid, 0); return true; } catch { return false; } }, alive => alive === false, 10000);
+    await waitForServiceExit(restartedState.pid);
   } finally {
     await new Promise(resolve => server.close(resolve));
     if (existsSync(stateFile)) stopSyncService(stateFile);
@@ -103,7 +113,10 @@ test("failed commits back off, and a lasting apply failure holds the content unt
     await waitFor(async () => attempts.length, count => count >= 3, 40000);
     const [first, second] = [attempts[1] - attempts[0], attempts[2] - attempts[1]];
     assert.ok(second - first >= 2000, `retries back off (${first} ms, then ${second} ms)`);
-    stopSyncService(stateFile);
+    const previousPid = readSyncState(stateFile)!.pid;
+    assert.equal(stopSyncService(stateFile), true);
+    await waitForServiceExit(previousPid);
+    assert.equal(existsSync(stateFile), false);
     host.projectSync.commit = commit;
 
     await startSyncService({ kind: "direct", origin: host.origin, token: host.tokens.owner, projectId: "rehearsal", root: laptop, stateFile, storeDir: join(root, "sync", "rehearsal-store") });
@@ -160,7 +173,7 @@ test("a state file naming another live process is stale: stop leaves that proces
     const state = readSyncState(stateFile)!;
     assert.notEqual(state.pid, other.pid);
     assert.equal(stopSyncService(stateFile), true);
-    await waitFor(async () => { try { process.kill(state.pid, 0); return true; } catch { return false; } }, alive => alive === false, 10000);
+    await waitForServiceExit(state.pid);
     assert.deepEqual([other.exitCode, other.signalCode], [null, null], "the unrelated process was never signaled");
   } finally {
     if (existsSync(stateFile)) stopSyncService(stateFile);

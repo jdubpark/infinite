@@ -630,7 +630,11 @@ describe("mobile workspace navigation", () => {
     }));
     await page.route("**/understanding/behaviors/paging", route => route.fulfill({ json: behavior }));
     const sent: string[] = [];
-    await page.route("**/understanding/behaviors/paging/run", route => { sent.push(route.request().postDataJSON().requestId); });
+    const run = /\/understanding\/behaviors\/paging\/run$/;
+    page.on("request", request => {
+      if (run.test(request.url())) sent.push(request.postDataJSON().requestId);
+    });
+    await page.route(run, () => {});
     await page.getByText("Reads books offline.").waitFor();
     await button("Workspace sections").click();
     await button("Components").click();
@@ -644,10 +648,11 @@ describe("mobile workspace navigation", () => {
     await pollUntil(page.getByText(/Offline · cached overview/));
     await page.unroute(endpoint);
     await pollUntil(retry);
-    const again = page.waitForRequest("**/understanding/behaviors/paging/run");
+    const again = page.waitForRequest(run);
     await retry.click();
     await again;
     assert.equal(sent.length, 2);
+    assert.ok(sent[0]);
     assert.equal(sent[0], sent[1]);
   });
 

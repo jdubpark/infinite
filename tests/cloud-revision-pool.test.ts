@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
@@ -10,6 +10,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 const controller = fileURLToPath(new URL("../scripts/cloud-revision.py", import.meta.url));
 const primary = "fixture-runner";
@@ -58,6 +59,14 @@ elif mode == "hold":
     signal.signal(signal.SIGTERM, stopped)
     (root / (sha + ".running")).touch()
     wait_for(root / (sha + ".release"))
+elif mode == "busy-both":
+    if runner == "${secondary}":
+        time.sleep(5)
+        (root / sha).write_text("pass")
+    mode = "busy"
+elif mode == "busy-slow":
+    time.sleep(5.1)
+    mode = "busy"
 
 receipts = root / "fixture-workspace" / "cloud-check" / "receipts"
 receipts.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -78,7 +87,7 @@ if mode == "barrier-busy":
     (root / sha).write_text("busy " + runner)
 if mode == "busy-once":
     (root / sha).write_text("pass")
-if mode in ("barrier-busy", "busy", "busy-once"):
+if mode in ("barrier-busy", "busy", "busy-once", "busy-with-receipt"):
     print("Dispatch to " + runner + " (archive SHA-256 " + "a" * 64 + ")")
     print("Runner " + runner + " is busy; checkout not sent")
     print("cloud-check: workspace runner pool remained busy until the capacity wait expired")
@@ -140,6 +149,44 @@ test("one runner keeps the original enrollment pin and invalid pools fail before
   assert.match(changed.stderr, /enrollment changed/);
 });
 
+test("seeded delayed pushes preserve the newest tip and the time its SHA changed", async t => {
+  const { configure, args } = enrollment(t);
+  configure();
+  const seed = 717;
+  t.diagnostic(`push order seed ${seed}`);
+  await promisify(execFile)("python3", ["-c", `
+import random, runpy, sys, tempfile
+from pathlib import Path
+
+controller = runpy.run_path(sys.argv[1])
+config = controller["load_config"](Path(sys.argv[3]))
+ref = config["refs"][0]
+
+def simulate(state, drop_confirmation):
+    rng = random.Random(int(sys.argv[4]))
+    for step in range(12):
+        sha = "%040x" % (step + 1)
+        changed, *stale, confirmed = sorted(rng.sample(range(step * 100, step * 100 + 100), rng.randrange(3, 9)))
+        rng.shuffle(stale)
+        pushes = [(changed, sha), (confirmed, sha)] + [(at, rng.choice([sha, "f" * 40])) for at in stale]
+        for at, revision in pushes:
+            event = dict(event="push", ref=ref, sha=revision, receivedAt=1, receivedAtNs=1_000_000_000 + at)
+            if not (drop_confirmation and at == confirmed):
+                controller["update_heads_for_event"](config, state, event)
+            tip = controller["load_heads"](config, state)["branches"][ref]
+            if (tip["sha"], tip["updatedAtNs"]) != (sha, 1_000_000_000 + changed):
+                return "tip or base time changed", step, at
+    return None
+
+with tempfile.TemporaryDirectory() as state:
+    failure = simulate(Path(state), False)
+    assert failure is None, failure
+with tempfile.TemporaryDirectory() as state:
+    failure = simulate(Path(state), True)
+    assert failure and failure[0] == "tip or base time changed"
+`, ...args, String(seed)]);
+});
+
 async function waitFor(label: string, ready: () => boolean | Promise<boolean>) {
   const deadline = Date.now() + 20000;
   while (!(await ready())) {
@@ -164,7 +211,8 @@ async function poolHarness(t: TestContext) {
   const git = (...args: string[]) => gitWith("", ...args);
   let sequence = 0;
   const treeOf = (sha: string) => git("rev-parse", `${sha}^{tree}`);
-  function revision(mode: "barrier" | "hold" | "pass" | "barrier-wrong" | "barrier-busy" | "busy" | "busy-once" | `busy ${string}`, sameFilesAs?: string) {
+  function revision(mode: "barrier" | "hold" | "pass" | "barrier-wrong" | "barrier-busy" | "busy" | "busy-once"
+    | "busy-both" | "busy-slow" | "busy-with-receipt" | `busy ${string}`, sameFilesAs?: string) {
     const label = `revision-${++sequence}`;
     const tree = sameFilesAs ? treeOf(sameFilesAs) : gitWith(`100644 blob ${gitWith(label, "hash-object", "-w", "--stdin")}\tfile\n`, "mktree");
     const sha = git("commit-tree", tree, "-m", label);
@@ -395,6 +443,138 @@ test("a check that a guest turned away starts on the next idle guest in the same
   assert.deepEqual(h.calls().slice(2, 4), [`${main} ${primary}`, `${pr} ${secondary}`]);
   h.success(main, primary);
   h.success(pr, primary);
+});
+
+test("a lone check stays pending after both guests turn it away even if the first cooldown expired", async t => {
+  const h = await poolHarness(t);
+  const sha = h.revision("busy-both");
+  await h.send(sha);
+  assert.deepEqual(await h.once(), { code: 0, stderr: "" });
+  assert.deepEqual(h.calls(), [`${sha} ${primary}`, `${sha} ${secondary}`]);
+  const pending = h.job(sha);
+  assert.equal(pending.attempts, 2);
+  assert.equal(pending.admissionWaits, 2);
+  assert.equal(pending.result, undefined);
+  assert.deepEqual(h.statuses(sha), ["pending"]);
+
+  assert.deepEqual(await h.once(), { code: 0, stderr: "" });
+  h.success(sha, primary);
+});
+
+test("two busy checks stay pending after both guests turn each of them away", async t => {
+  const h = await poolHarness(t);
+  const first = h.revision("busy-slow");
+  const second = h.revision("busy-slow");
+  await h.send(first, "opened", "feature-1");
+  await h.send(second, "opened", "feature-2");
+  assert.deepEqual(await h.once(), { code: 0, stderr: "" });
+  for (const sha of [first, second]) {
+    const calls = h.calls().filter(line => line.startsWith(`${sha} `));
+    assert.deepEqual(calls.sort(), [`${sha} ${primary}`, `${sha} ${secondary}`].sort());
+    const pending = h.job(sha);
+    assert.equal(pending.attempts, 2);
+    assert.equal(pending.admissionWaits, 2);
+    assert.equal(pending.result, undefined);
+    assert.deepEqual(h.statuses(sha), ["pending"]);
+    h.setMode(sha, "pass");
+  }
+  assert.deepEqual(await h.once(), { code: 0, stderr: "" });
+  assert.ok(h.statuses(first).includes("success"));
+  assert.ok(h.statuses(second).includes("success"));
+});
+
+async function closeHeadDuringDispatch(job: string, heads: string, restored: string) {
+  await promisify(execFile)("python3", ["-c", `
+import fcntl, os, sys, time
+from pathlib import Path
+
+job, heads, restored = map(Path, sys.argv[1:])
+closed = heads.with_suffix(".closed")
+with job.with_suffix(".queue.lock").open("r+") as queue, job.with_suffix(".worker.lock").open() as worker:
+    fcntl.flock(queue, fcntl.LOCK_EX)
+    os.link(heads, closed)
+    os.replace(restored, heads)
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        try:
+            fcntl.flock(worker, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            break
+        fcntl.flock(worker, fcntl.LOCK_UN)
+        time.sleep(0.02)
+    else:
+        raise SystemExit("The worker never tried to recover the restored head")
+    os.link(heads, restored)
+    os.replace(closed, heads)
+    fcntl.flock(queue, fcntl.LOCK_UN)
+    fcntl.flock(worker, fcntl.LOCK_SH)
+`, job, heads, restored], { timeout: 10000 });
+}
+
+test("a superseded capacity error skips receipt scans until its head returns", async t => {
+  const { configure, args } = enrollment(t);
+  configure();
+  await promisify(execFile)("python3", ["-c", `
+import runpy, sys
+from pathlib import Path
+
+controller = runpy.run_path(sys.argv[1])
+config = controller["load_config"](Path(sys.argv[3]))
+state = controller["state_dir"](config)
+event = dict(event="push", ref=config["refs"][0], sha="a" * 40, receivedAt=1, receivedAtNs=1000000000)
+job = dict(event, configDigest=controller["config_digest"](config), result="error", publishedResult="error",
+           error="RevisionError: cloud launcher returned no receipt")
+controller["atomic_json"](state / "jobs" / "error.json", job)
+calls = []
+def recoverable(path, record, config):
+    calls.append(record["sha"])
+    return False
+
+for at, sha in enumerate(["b" * 40, event["sha"]], 2):
+    controller["update_heads_for_event"](config, state, dict(event, sha=sha, receivedAt=at, receivedAtNs=at * 1000000000))
+    assert controller["run_pending"](config, state, "", is_capacity_wait_recoverable=recoverable) == 0
+    assert calls == ([] if at == 2 else [sha]), calls
+`, ...args]);
+});
+
+test("a worker recovers a capacity error when the head returns after supersession before and during dispatch", async t => {
+  const h = await poolHarness(t);
+  const pr = h.revision("busy-with-receipt");
+  await h.send(pr, "opened");
+  assert.deepEqual(await h.once(), { code: 0, stderr: "" });
+  assert.equal(h.job(pr).error, "RevisionError: cloud launcher returned no receipt");
+  unlinkSync(join(h.dir, "fixture-workspace", "cloud-check", "receipts", `${pr}.${primary}.json`));
+  h.setMode(pr, "pass");
+  const jobs = join(h.state, "jobs");
+  const prFile = readdirSync(jobs).find(name => name.endsWith(".json"));
+  assert.ok(prFile);
+
+  const main = h.revision("hold");
+  await h.send(main);
+  const heads = join(h.state, "heads.json");
+  const restored = join(h.state, "restored.json");
+  writeFileSync(restored, readFileSync(heads), { mode: 0o600 });
+  await h.send(pr, "closed");
+  const worker = h.once();
+  try {
+    await h.running(main);
+    await closeHeadDuringDispatch(join(jobs, prFile), heads, restored);
+    assert.deepEqual(h.statuses(pr), ["pending", "error"]);
+    assert.equal(h.job(pr).attempts, 1);
+    assert.equal(h.job(pr).admissionWaits, 0);
+    renameSync(restored, heads);
+    await waitFor("recovery after the head returned", () => h.statuses(pr).includes("success"));
+    assert.deepEqual(h.statuses(main), ["pending"]);
+  } finally {
+    h.release(main);
+    await worker;
+  }
+  assert.deepEqual(await worker, { code: 0, stderr: "" });
+  assert.deepEqual(h.calls(), [`${pr} ${primary}`, `${main} ${primary}`, `${pr} ${secondary}`]);
+  assert.deepEqual(h.statuses(pr), ["pending", "error", "pending", "success"]);
+  assert.equal(h.job(pr).terminalEvidence.result, "error");
+  assert.equal(h.job(pr).publishedResult, "success");
+  h.success(main, primary);
 });
 
 test("a guest that turned a check away gets it again after a pause while the other guest works", async t => {

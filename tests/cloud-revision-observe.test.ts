@@ -359,10 +359,31 @@ raise SystemExit(0)
   assert.equal(headsAfterScan3.pulls["refs/heads/main\u0000unseen-mid-close"], undefined);
   assert.equal(await jobForSha(unseenMidClosePrHead), undefined);
 
+  currentPulls = [makePull("open-topic", openPrHead)];
+  onPullsRequest = async () => {
+    assert.equal((await deliverWebhook("pull_request", "confirm-pr", {
+      action: "synchronize",
+      repository: { full_name: repo },
+      pull_request: makePull("mid-scan-pr", midScanPrHead),
+    })).status, 202);
+    assert.equal((await deliverWebhook("push", "confirm-tip", {
+      repository: { full_name: repo },
+      ref: "refs/heads/main",
+      after: midScanBranchHead,
+    })).status, 202);
+  };
+  await scan();
+  const confirmed = await readHeads();
+  assert.deepEqual([
+    confirmed.branches["refs/heads/main"].sha,
+    confirmed.pulls["refs/heads/main\u0000mid-scan-pr"]?.sha,
+  ], [midScanBranchHead, midScanPrHead], "an older scan superseded a confirmed head");
+
   const secondOnce = await runOnce();
   assert.equal(secondOnce.status, 0, secondOnce.stderr);
   const allRan = (await readFile(launcherCalls, "utf8")).trim().split("\n").filter(Boolean);
-  assert.deepEqual(allRan.slice(firstRan.length).sort(), [midScanBranchHead, midScanPrHead].sort());
+  assert.deepEqual(allRan.slice(firstRan.length), [midScanPrHead, midScanBranchHead],
+    "a push of the same branch SHA must keep an up-to-date PR ahead of the branch");
   assert.equal((await jobForSha(midScanBranchHead)).result, "success");
   assert.equal((await jobForSha(midScanPrHead)).result, "success");
   const skippedMidClose = await jobForSha(midClosePrHead);

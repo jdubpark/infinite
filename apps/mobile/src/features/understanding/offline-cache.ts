@@ -46,6 +46,7 @@ async function saveSummary(connection: Connection, data: WorkspaceUnderstanding)
 }
 
 export async function readUnderstandingSummary(connection: Connection, workspaceId: string): Promise<{ data: WorkspaceUnderstanding; cachedAt: string } | null> {
+  await indexWrites;
   const { scope, credential } = await identities(connection);
   const index = await readIndex();
   const entry = index.entries.find(candidate => candidate.scope === scope && candidate.credential === credential && candidate.workspaceId === workspaceId);

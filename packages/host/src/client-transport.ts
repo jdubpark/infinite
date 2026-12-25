@@ -84,7 +84,7 @@ export function terminalConnection(transport: ClientTransport, sessionId: string
       else terminal = stream;
     }).catch(error => {
       if (error instanceof RemoteError && error.code === "handshake-closed") fail(new NoAnswerError(error.message, error.code));
-      else if (error instanceof RemoteError && (error.status === 401 || error.status === 403)) onClose({ code: 1008 });
+      else if (error instanceof RemoteError && (error.status === 401 || error.status === 403 || error.code === "device-refused")) onClose({ code: 1008 });
       else fail(new Error("Terminal connection failed"));
     });
   } else {

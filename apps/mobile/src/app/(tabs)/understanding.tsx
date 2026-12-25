@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { ActivityIndicator, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { api, ApiError, connectionKey, type ProjectGroup, type ProjectGroupList, type ProjectGroupRepo } from "../../api/client";
+import { api, ApiError, connectionKey, deviceRefused, type ProjectGroup, type ProjectGroupList, type ProjectGroupRepo } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import { SearchField } from "../../components/SearchField";
 import { LiveStatus } from "../../components/Glass";
@@ -25,8 +25,9 @@ export default function UnderstandingIndex() {
     try {
       return { connection: key, machine: machineScope(connection), denied: false, groups: await api<ProjectGroupList>(connection, "/project-groups") };
     } catch (error) {
-      if (error instanceof ApiError && [401, 403].includes(error.status)) {
-        if (error.status === 403) closeMachine(connection);
+      const forbidden = error instanceof ApiError && error.status === 403;
+      if (forbidden || deviceRefused(error)) {
+        if (forbidden) closeMachine(connection);
         return { connection: key, machine: machineScope(connection), denied: true, groups: { groups: [], suggestions: [] } satisfies ProjectGroupList };
       }
       throw error;

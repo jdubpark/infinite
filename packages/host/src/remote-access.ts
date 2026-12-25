@@ -22,6 +22,7 @@ const MAX_ACTIVE_REQUESTS = 16;
 const MAX_BUFFERED_BYTES = MAX_FRAME_BYTES * 2;
 const MAX_REQUEST_FRAME = MAX_REQUEST_BYTES * 2 + 4096;
 const REQUEST_TIMEOUT_MS = 30000;
+const REFUSAL_LINGER_MS = 1000;
 const TEAM_LIST_RETRY_MS = 5 * 60_000;
 
 const PROJECT_ID = /^[a-z0-9-]{1,80}$/;
@@ -430,7 +431,8 @@ export function connectRemoteAccess(server: Server, config: Config): () => void 
           for (const key of candidates) if (key !== authenticatedKey) key.fill(0);
           if (!authenticatedKey) {
             refused = true;
-            if (!send(JSON.stringify(createRefusal()))) close();
+            if (send(JSON.stringify(createRefusal()))) setTimeout(close, REFUSAL_LINGER_MS).unref();
+            else close();
             return;
           }
           const welcome = createServerHello(authenticatedKey, hello, machineId!, randomBytes);

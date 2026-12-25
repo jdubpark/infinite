@@ -500,12 +500,37 @@ describe("mobile workspace navigation", () => {
     await page.getByText("Reads books offline.").waitFor();
     await page.route("**/api/**", route => route.abort());
     await pollUntil(page.getByText(/Offline · cached overview/));
-    await page.route("**/api/halt", route => route.fulfill({ status: 401, json: { code: "device-refused" } }));
+    await page.route("**/api/halt", route => route.fulfill({ status: 503, json: { code: "device-refused" } }));
     await pollUntil(page.getByRole("heading", { name: "Access unavailable" }));
     await page.route("**/api/halt", route => route.abort());
     await button("Try again").click();
     await pollUntil(page.getByText("No saved brief. Pull to retry."));
     assert.equal(await page.getByText(/cached overview/).count(), 0);
+  });
+
+  test("trying again while the saved overview is still being cleared does not bring it back", async t => {
+    const { page, button } = await open("/understanding/library");
+    t.after(() => page.close());
+    await page.getByText("Reads books offline.").waitFor();
+    await page.route("**/api/**", route => route.abort());
+    const cached = page.getByText(/Offline · cached overview/);
+    await pollUntil(cached);
+    await page.evaluate(() => {
+      const held = Promise.withResolvers<void>();
+      Object.assign(window, { storageHeld: held.promise, releaseStorage: held.resolve });
+    });
+    await page.route("**/api/halt", route => route.fulfill({ status: 503, json: { code: "device-refused" } }));
+    await pollUntil(page.getByRole("heading", { name: "Access unavailable" }));
+    await page.route("**/api/halt", route => route.abort());
+    await button("Try again").click();
+    for (let step = 0; step < 15; step++) {
+      await page.clock.fastForward(500);
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(await cached.count(), 0);
+    }
+    await page.evaluate(() => (window as unknown as { releaseStorage(): void }).releaseStorage());
+    await pollUntil(page.getByText("No saved brief. Pull to retry."));
+    assert.equal(await cached.count(), 0);
   });
 
   test("a machine that rejects the device key after the owner switches away stays hidden on return", async t => {
@@ -519,7 +544,7 @@ describe("mobile workspace navigation", () => {
     const endpoint = `${origin}/api/project-groups`;
     await page.route(endpoint, async route => {
       await gate.promise;
-      await route.fulfill({ status: 401, json: { error: "Expired" } });
+      await route.fulfill({ status: 503, json: { code: "device-refused" } });
     });
     const asked = page.waitForRequest(endpoint);
     await page.clock.fastForward(5100);

@@ -163,7 +163,7 @@ export function createRemoteClient(connection: RemoteConnection, options: Remote
         const frame: unknown = JSON.parse(event.data);
         if (conn.state === "connecting") {
           if (isRefusal(frame)) {
-            disconnect(new RemoteError("This machine does not recognize this device key. Pair this device again.", 401, undefined, "device-refused"));
+            disconnect(new RemoteError("This machine does not recognize this device key. Pair this device again.", 0, undefined, "device-refused"));
             return;
           }
           const welcome = acceptServerHello(key, hello, frame);

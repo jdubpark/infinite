@@ -177,8 +177,8 @@ test("the paired CLI shares a relay channel for session requests and terminal co
     assert.equal((await once(revoked, "close"))[0], 1, revokedOutput);
     assert.equal(upgrades.length, beforeRevocation + 1);
     assert.match(revokedOutput, /Terminal access was refused\. Check the paired device key/);
-    await assert.rejects(createClientApi(config).request("/me"), { status: 401, code: "device-refused" });
-    assert.match((await cli("sync", "--status")).stdout, /host returned HTTP 401/);
+    await assert.rejects(createClientApi(config).json("/missions", { requestId: randomUUID() }), (error: unknown) =>
+      error instanceof NoAnswerError && error.code === "device-refused" && !("status" in error));
   } finally { host.config.tokens = saved; if (revoked.exitCode === null) revoked.kill(); }
   const connection = terminalConnection(transport, requestId, 0, new AbortController().signal,
     { control: true, clientId: api.clientId });

@@ -83,6 +83,12 @@ export function watchRefusals(listener: (connection: Connection) => void) {
   refusalListeners.add(listener);
   return () => { refusalListeners.delete(listener); };
 }
+export function deviceRefused(error: unknown) {
+  return (error instanceof ApiError || error instanceof RemoteError) && (error.status === 401 || error.code === "device-refused");
+}
+export function reportRefusal(connection: Connection, error: unknown) {
+  if (deviceRefused(error)) for (const notify of refusalListeners) notify(connection);
+}
 
 export type ControlCode = "control-busy" | "control-lost";
 export class ControlRefusal extends ApiError {
@@ -131,7 +137,7 @@ export async function api<T>(
         const value = error.body as { error?: string; code?: string; attention?: Attention } | undefined;
         const code = value?.code ?? value?.error ?? error.code;
         if (code === "control-busy" || code === "control-lost") throw new ControlRefusal(error.message, code);
-        if (error.status === 401) for (const notify of refusalListeners) notify(connection);
+        reportRefusal(connection, error);
         throw new ApiError(error.message, error.status, code, value?.attention);
       }
       throw error;
@@ -166,6 +172,9 @@ export async function openEvents(connection: Connection, options: {
   const release = await limiter(connection).acquire();
   try {
     return await remote(connection).client.openEvents(options);
+  } catch (error) {
+    reportRefusal(connection, error);
+    throw error;
   } finally {
     release();
   }

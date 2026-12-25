@@ -768,8 +768,10 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
   const feedback = current.options.find(
     (o) => o.role === "reject-with-feedback",
   );
+  const plainClaudeNotice = teamRequest?.choice === "reject" && provider === "claude" &&
+    current.options[teamRequest.option]?.role === "reject" && isRequesterNotice(answerText);
   if (
-    answerText !== undefined &&
+    answerText !== undefined && !plainClaudeNotice &&
     (!prompt.acceptsText ||
       yesNo ||
       !feedback ||
@@ -901,7 +903,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
         if (delivery && result === "closed") closePrompt();
         record({
           kind: "answer", promptId: prompt.id, requestId: request.requestId,
-          option: { index: chosen.index, label: chosen.label }, text: answerText !== undefined, result,
+          option: { index: chosen.index, label: chosen.label }, text: result === "closed" && answerText !== undefined, result,
         }, "host");
       }
       if (!delivery) {

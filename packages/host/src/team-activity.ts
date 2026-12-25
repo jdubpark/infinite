@@ -1,8 +1,10 @@
+import { appendRunEvent } from "./run-events.js";
 import { digest } from "./team-kernel.js";
 import type { TeamMember, TeamRun } from "./team-types.js";
 import type { Stored } from "./teams.js";
 
 export interface TeamSaveSnapshot {
+  status: TeamRun["status"];
   persisted?: string;
   runState: string;
   activity: string;
@@ -126,11 +128,13 @@ function stateDigests(stored: Stored): { runState: string; activity: string } {
 }
 
 export function teamSaveSnapshot(stored: Stored): TeamSaveSnapshot {
-  return { persisted: persistedDigest(stored), ...stateDigests(stored) };
+  return { status: stored.run.status, persisted: persistedDigest(stored), ...stateDigests(stored) };
 }
 
 export class TeamSaveTracker {
   private readonly snapshots = new Map<string, TeamSaveSnapshot>();
+
+  constructor(private readonly checkpoint?: (stored: Stored) => string) {}
 
   seed(stored: Stored): void {
     this.snapshots.set(stored.run.id, teamSaveSnapshot(stored));
@@ -139,6 +143,14 @@ export class TeamSaveTracker {
   commit(stored: Stored, write: () => void, now: () => string, records?: ReadonlyMap<string, Stored>): boolean {
     const id = stored.run.id;
     const prior = this.snapshots.get(id);
+    const { run } = stored;
+    const previousEvents = run.events;
+    if (prior && prior.status !== run.status && !run.replay && !run.workspaceRemovedAt && this.checkpoint &&
+        ["paused", "blocked", "cancelled", "ready-for-review", "merged", "no-change"].includes(run.status)) {
+      const text = this.checkpoint(stored);
+      run.events = previousEvents.slice();
+      appendRunEvent(run, text);
+    }
     const persisted = persistedDigest(stored);
     if (prior?.persisted !== undefined && persisted === prior.persisted) return false;
     const { runState, activity } = stateDigests(stored);
@@ -158,14 +170,15 @@ export class TeamSaveTracker {
     try {
       write();
     } catch (error) {
+      run.events = previousEvents;
       stored.run.updatedAt = previousUpdatedAt;
       stored.run.lastActivityAt = previousLastActivityAt;
       if (prior !== undefined) {
-        this.snapshots.set(id, { persisted: undefined, runState: prior.runState, activity: prior.activity });
+        this.snapshots.set(id, { ...prior, persisted: undefined });
       }
       throw error;
     }
-    this.snapshots.set(id, { persisted, runState, activity });
+    this.snapshots.set(id, { status: run.status, persisted, runState, activity });
     if (records && this.snapshots.size > records.size + 64) {
       for (const key of this.snapshots.keys()) if (!records.has(key)) this.snapshots.delete(key);
     }

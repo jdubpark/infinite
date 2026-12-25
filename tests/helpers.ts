@@ -1,5 +1,6 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createServer } from "node:net";
+import { createInterface } from "node:readline";
 import { accessSync, chmodSync, constants as fsConstants, existsSync, lstatSync, mkdtempSync, mkdirSync, writeFileSync, readdirSync, readFileSync, rmSync, realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -81,9 +82,10 @@ function launching(config: Config) {
 
 const HOST_PORTS_BELOW_EPHEMERAL = [20_000, 32_000] as const;
 
-export async function freePort() {
+export async function freePort(exclude?: number) {
   for (let attempt = 0; attempt < 100; attempt++) {
     const port = randomInt(...HOST_PORTS_BELOW_EPHEMERAL);
+    if (port === exclude) continue;
     const server = createServer();
     const free = await new Promise<boolean>((resolve) => {
       server.once("error", () => resolve(false));
@@ -200,19 +202,19 @@ export async function startHost(options: { agents?: Config["agents"]; config?: P
     agents: options.agents ?? { demo: demoProfile() },
     ...options.config,
   };
-  const syncConfigOrigin = options.config?.origin === undefined || options.config.origin === listenerOrigin;
   const configFile = join(root, "config.json");
   writeFileSync(configFile, JSON.stringify(config));
   let child: ChildProcess | undefined;
 
   let client = apiClient(listenerOrigin, tokens);
   const fetchApi: Host["fetchApi"] = (...args) => client(...args);
-  const bindPort = (nextPort: number) => {
+  const bindPort = (nextPort: number, saved: Config) => {
     const previousListener = listenerOrigin;
-    config.port = nextPort;
+    saved.port = config.port = nextPort;
     listenerOrigin = `http://127.0.0.1:${nextPort}`;
-    if (syncConfigOrigin || config.origin === previousListener) config.origin = listenerOrigin;
-    writeFileSync(configFile, JSON.stringify(config));
+    if (saved.origin === previousListener) saved.origin = listenerOrigin;
+    if (config.origin === previousListener) config.origin = listenerOrigin;
+    writeFileSync(configFile, JSON.stringify(saved));
     client = apiClient(listenerOrigin, tokens);
   };
   const stopApi = async () => {
@@ -223,12 +225,16 @@ export async function startHost(options: { agents?: Config["agents"]; config?: P
       api.kill("SIGKILL");
     });
   };
-  const start = async () => {
+  const startOnce = async () => {
     const api = spawn(process.execPath, [...hostEntryArgs("cli"), "serve", "--config", configFile], {
       stdio: ["ignore", "pipe", "pipe"],
       ...(options.env ? { env: { ...process.env, ...options.env } } : {}),
     });
     child = api;
+    let listening = false;
+    createInterface({ input: api.stdout! }).on("line", line => {
+      if (line.startsWith("Infinite: ")) listening = true;
+    });
     let diagnostics = "";
     const stderrDone = new Promise<void>((resolveStderr) => {
       api.stderr!.once("end", resolveStderr);
@@ -250,7 +256,7 @@ export async function startHost(options: { agents?: Config["agents"]; config?: P
       const probe = apiClient(listenerOrigin, tokens, signal);
       return waitFor(async () => {
         if (acceptLock && loaded()) return true;
-        const response = await probe("/me").catch(() => undefined);
+        const response = listening ? await probe("/me").catch(() => undefined) : undefined;
         if (api.exitCode !== null || api.signalCode !== null) {
           await Promise.race([stderrDone, new Promise((resolveTimeout) => setTimeout(resolveTimeout, 1000))]);
           throw new Error(diagnostics || `Host exited before listening (${api.signalCode ?? api.exitCode})`);
@@ -283,22 +289,27 @@ export async function startHost(options: { agents?: Config["agents"]; config?: P
   };
 
   const canRebind = options.config?.port === undefined;
-  try {
+  const start = async () => {
     for (let attempt = 0; ; attempt++) {
       try {
-        await start();
-        break;
+        return await startOnce();
       } catch (error) {
-        if (!canRebind || attempt >= 4 || !/EADDRINUSE/.test(String(error))) throw error;
+        const conflict = /listen EADDRINUSE:.*127\.0\.0\.1:(\d+)\b/.exec(String(error));
+        if (!canRebind || attempt >= 4 || Number(conflict?.[1]) !== config.port) throw error;
         await stopApi();
-        bindPort(await freePort());
+        const saved: Config = JSON.parse(readFileSync(configFile, "utf8"));
+        if (saved.port !== config.port) throw error;
+        bindPort(await freePort(config.port), saved);
       }
     }
+  };
+  try {
+    await start();
   } catch (error) {
     await stop();
     throw error;
   }
-  return { origin: listenerOrigin, root, config, tokens, fetchApi, start, stopApi, stop };
+  return { get origin() { return listenerOrigin; }, root, config, tokens, fetchApi, start, stopApi, stop };
 }
 
 export async function claimControl(

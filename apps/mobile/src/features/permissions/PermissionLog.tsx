@@ -4,7 +4,7 @@ import { useRouter } from "expo-router";
 import { ago, api, connectionKey, type Connection } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import { Button } from "../../components/Button";
-import { Card, LiveStatus, Sheet, SheetRow, TopBar } from "../../components/Glass";
+import { LiveStatus, Sheet, SheetRow, TopBar } from "../../components/Glass";
 import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
 import { Section, t } from "../teams/parts";
@@ -82,7 +82,7 @@ function MachineLog({ connection }: { connection: Connection }) {
   const workspaces = workspaceChoices(permissionStatus?.workspaces, learned, filters.workspace);
   const workspaceLabel = filters.workspace ? workspaces.find(item => item.workspaceId === filters.workspace)?.name ?? filters.workspace : "All workspaces";
   const open = (id: string) => router.push({ pathname: "/permissions/[id]", params: { id, machine } });
-  function back() { if (router.canGoBack()) router.back(); else router.replace({ pathname: "/", params: { machine } }); }
+  function back() { if (router.canGoBack()) router.back(); else router.replace({ pathname: "/(tabs)/sessions", params: { machine } }); }
   async function showOlder() {
     if (!next || loadingOlder) return;
     const epoch = olderEpoch.current;
@@ -103,18 +103,20 @@ function MachineLog({ connection }: { connection: Connection }) {
       if (olderEpoch.current === epoch) setOlderLoad(null);
     }
   }
-  const top = <TopBar backLabel="Home" onBack={back} right={<LiveStatus online={log.online} loading={log.loading} seen={log.seen} stale={log.stale} />} />;
+  const top = <TopBar backLabel="Sessions" onBack={back} right={<LiveStatus online={log.online} loading={log.loading} seen={log.seen} stale={log.stale} />} />;
   return <View style={s.fill}>
     {top}
     {log.stale && current ? <Text style={t.banner}>Offline · last received decisions.</Text> : null}
-    <ScrollView style={s.fill} contentContainerStyle={s.body} stickyHeaderIndices={[1]}
+    <ScrollView style={s.fill} contentContainerStyle={s.body}
       refreshControl={<RefreshControl refreshing={log.refreshing || status.refreshing} onRefresh={() => { log.refresh(); candidates.refresh(); status.refresh(); }} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       <Text style={s.title} accessibilityRole="header">Permission decisions</Text>
-      <View style={s.sticky}>
-        <View style={s.filters} accessibilityRole="toolbar" accessibilityLabel="Filter decisions">
+      <View style={s.filterGroup}>
+        <View style={s.filters} accessibilityRole="toolbar" accessibilityLabel="Filter decision verdicts">
           <FilterChip label="All" selected={!filters.rejected && !filters.raised} onPress={() => setFilters(allVerdicts)} />
           <FilterChip label="Rejected" selected={filters.rejected} onPress={() => setFilters(previous => toggleFilter(previous, "rejected"))} />
           <FilterChip label="Raised" selected={filters.raised} onPress={() => setFilters(previous => toggleFilter(previous, "raised"))} />
+        </View>
+        <View style={s.filters} accessibilityRole="toolbar" accessibilityLabel="Filter decision scope">
           <FilterChip label={workspaceLabel} menu="Workspace" selected={Boolean(filters.workspace)} onPress={() => setPicker("workspace")} />
           <FilterChip label={SINCE_LABELS[filters.since]} menu="Time" selected={Boolean(filters.since)} onPress={() => setPicker("since")} />
         </View>
@@ -128,11 +130,6 @@ function MachineLog({ connection }: { connection: Connection }) {
         </View>)}
         <Text style={t.note}>{FLAG_RULE}</Text>
       </Section> : null}
-      {candidates.data?.candidates.length ? <Section title="Offered as replay cases" count={candidates.data.candidates.length}>
-        {candidates.data.candidates.map(candidate => <DecisionRow key={candidate.decisionId} entry={candidate.decision} onPress={() => open(candidate.decisionId)}
-          detail={`${candidate.sources.map(source => source === "reopened" ? "reopened" : "marked wrong").join(" and ")} · labelled ${candidate.label}`} />)}
-        <Text style={t.note}>You accept or drop each one in the replay set; nothing is added without you.</Text>
-      </Section> : null}
       <Section title="Decisions" count={rows.length || undefined}>
         {rows.map(entry => <DecisionRow key={entry.id} entry={entry} onPress={() => open(entry.id)}
           detail={[entry.workspaceName ?? entry.workspaceId, ago(entry.at), entry.marks.length ? "marked wrong" : "", aboveUsualRate(flags, entry) ? "above usual rate" : ""].filter(Boolean).join(" · ")} />)}
@@ -143,6 +140,11 @@ function MachineLog({ connection }: { connection: Connection }) {
           {paginationError ? <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={t.error}>{paginationError}</Text> : null}
         </View> : null}
       </Section>
+      {candidates.data?.candidates.length ? <Section title="Offered as replay cases" count={candidates.data.candidates.length}>
+        {candidates.data.candidates.map(candidate => <DecisionRow key={candidate.decisionId} entry={candidate.decision} onPress={() => open(candidate.decisionId)}
+          detail={`${candidate.sources.map(source => source === "reopened" ? "reopened" : "marked wrong").join(" and ")} · labelled ${candidate.label}`} />)}
+        <Text style={t.note}>You choose which decisions to add to the replay set.</Text>
+      </Section> : null}
     </ScrollView>
     <Sheet visible={picker === "workspace"} onClose={() => setPicker(null)} title="Workspace">
       <ScrollView style={s.sheetList}>
@@ -152,16 +154,18 @@ function MachineLog({ connection }: { connection: Connection }) {
       </ScrollView>
     </Sheet>
     <Sheet visible={picker === "since"} onClose={() => setPicker(null)} title="Time">
+      <ScrollView style={s.sheetList}>
       {SINCE_OPTIONS.map(since => <SheetRow key={since || "any"} label={SINCE_LABELS[since]} selected={filters.since === since}
         onPress={() => { setFilters(previous => ({ ...previous, since })); setPicker(null); }} />)}
+      </ScrollView>
     </Sheet>
   </View>;
 }
 
 function FilterChip({ label, menu, selected, onPress }: { label: string; menu?: string; selected: boolean; onPress: () => void }) {
-  return <Pressable accessibilityRole="button" accessibilityState={menu ? undefined : { selected }} accessibilityLabel={menu ? `${menu}: ${label}` : undefined}
+  return <Pressable accessibilityRole="button" accessibilityState={{ selected }} accessibilityLabel={menu ? `${menu}: ${label}` : undefined}
     onPress={onPress} style={({ pressed }) => [s.chip, selected && s.chipOn, pressed && s.pressed]}>
-    <Text style={[s.chipText, selected && s.chipTextOn]} numberOfLines={1}>{label}</Text>
+    <Text numberOfLines={menu ? 1 : undefined} style={[s.chipText, selected && s.chipTextOn]}>{label}</Text>
     {menu ? <Glyph name="down" size={11} color={selected ? theme.colors.white : theme.colors.secondaryInk} /> : null}
   </Pressable>;
 }
@@ -182,13 +186,13 @@ function RateSummary({ load, loading, note }: { load: StatusLoad | null; loading
 }
 
 function RateFigure({ label, rates }: { label: string; rates: Rates }) {
-  return <Card style={s.figure}>
+  return <View style={s.figure}>
     <View accessible accessibilityLabel={`${label}: ${rates.decisions} decisions, ${rateBreakdown(rates)}`} style={s.figureBody}>
       <Text style={s.figureLabel}>{label}</Text>
       <Text style={s.figureValue}>{rates.decisions}</Text>
       <Text style={t.note}>{rateBreakdown(rates)}</Text>
     </View>
-  </Card>;
+  </View>;
 }
 
 function DecisionRow({ entry, detail, onPress }: { entry: Pick<DecisionEntry, "action" | "verdict" | "code" | "interruptClass">; detail: string; onPress: () => void }) {
@@ -196,9 +200,9 @@ function DecisionRow({ entry, detail, onPress }: { entry: Pick<DecisionEntry, "a
   return <Pressable accessibilityRole="button" accessibilityLabel={`${verdictWords(entry)}: ${action}. ${detail}`} onPress={onPress} hitSlop={4} style={({ pressed }) => [s.row, pressed && s.pressed]}>
     <View style={[s.dot, { backgroundColor: verdictColors[entry.verdict] }]} />
     <View style={s.rowMain}>
-      <Text style={s.action} numberOfLines={2}>{action}</Text>
+      <Text style={s.action}>{action}</Text>
       <Text style={[s.verdict, { color: entry.verdict === "allow" ? theme.colors.secondaryInk : verdictColors[entry.verdict] }]}>{verdictWords(entry)}</Text>
-      <Text style={t.note} numberOfLines={1}>{detail}</Text>
+      <Text style={s.detail}>{detail}</Text>
     </View>
     <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
   </Pressable>;
@@ -208,26 +212,27 @@ const s = StyleSheet.create({
   fill: { flex: 1 },
   body: { paddingHorizontal: 16, paddingBottom: 28 },
   title: { fontSize: 28, lineHeight: 34, fontWeight: "700", letterSpacing: -0.6, color: theme.colors.ink, marginTop: 4 },
-  sticky: { backgroundColor: theme.colors.paper, paddingVertical: 8 },
+  filterGroup: { backgroundColor: theme.colors.paper, paddingVertical: 8, gap: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   filters: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  chip: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 44, minWidth: 44, maxWidth: "100%", paddingHorizontal: 14, borderRadius: theme.radius.capsule, backgroundColor: theme.colors.secondarySurface },
+  chip: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 48, minWidth: 48, maxWidth: "100%", paddingHorizontal: 14, borderRadius: theme.radius.control, backgroundColor: theme.colors.secondarySurface },
   chipOn: { backgroundColor: theme.colors.forest },
   chipText: { flexShrink: 1, fontSize: 13, fontWeight: "600", color: theme.colors.secondaryInk },
   chipTextOn: { color: theme.colors.white },
   rates: { gap: 8, marginTop: 8 },
-  figures: { flexDirection: "row", gap: 8 },
-  figure: { flex: 1, padding: 12, gap: 0 },
+  figures: { flexDirection: "row", flexWrap: "wrap", gap: 12 },
+  figure: { flexBasis: 136, flexGrow: 1, minWidth: 0, paddingVertical: 10, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   figureBody: { gap: 2 },
-  figureLabel: { fontSize: 12, fontWeight: "600", color: theme.colors.secondaryInk },
+  figureLabel: { fontSize: 13, fontWeight: "600", color: theme.colors.secondaryInk },
   figureValue: { fontSize: 22, lineHeight: 28, fontWeight: "600", letterSpacing: -0.4, color: theme.colors.ink, fontVariant: ["tabular-nums"] },
   sheetList: { flexGrow: 0 },
   flag: { gap: 3, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  row: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  row: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
   dot: { width: 8, height: 8, borderRadius: 4, alignSelf: "flex-start", marginTop: 6 },
-  rowMain: { flex: 1, gap: 3 },
-  action: { fontFamily: theme.mono, fontSize: 13, lineHeight: 18, color: theme.colors.ink },
-  verdict: { fontSize: 12, lineHeight: 17, fontWeight: "600" },
-  pressed: { opacity: 0.55 },
+  rowMain: { flex: 1, minWidth: 0, gap: 3 },
+  action: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink },
+  verdict: { fontSize: 13, lineHeight: 18, fontWeight: "600" },
+  detail: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
+  pressed: { backgroundColor: theme.colors.secondarySurface },
   older: { alignItems: "flex-start", gap: 6, paddingTop: 6 },
   spinner: { marginTop: 20 },
 });

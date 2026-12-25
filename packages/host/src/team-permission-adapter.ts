@@ -169,7 +169,10 @@ export function teamPermissionTarget(request: PermissionRequest, deps: TeamTarge
       const choice = notice === undefined && option === accept ? "accept" as const : notice !== undefined && option === reject ? "reject" as const : undefined;
       if (!choice) return "refused";
       const rejectOption = prompt.options.find(item => item.index === reject);
-      const withNotice = choice === "reject" && rejectOption?.role === "reject-with-feedback" && prompt.acceptsText;
+      const withNotice = choice === "reject" && (
+        (rejectOption?.role === "reject-with-feedback" && prompt.acceptsText) ||
+        (rejectOption?.role === "reject" && request.requester.provider === "claude")
+      );
       const deliveryId = randomUUID();
       deps.delivering?.(deliveryId, true);
       delivering = deliveryId;

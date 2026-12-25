@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Animated, PanResponder, type GestureResponderEvent, type GestureResponderHandlers, type ViewStyle } from "react-native";
 
-type CanvasSize = { contentWidth: number; contentHeight: number; frameWidth: number; frameHeight: number; frameOrigin?: Point };
+type CanvasSize = {
+  contentWidth: number;
+  contentHeight: number;
+  frameWidth: number;
+  frameHeight: number;
+  frameOrigin?: Point;
+  start?: { x: number; y: number; scale: number };
+};
 type Point = { x: number; y: number };
 type TouchPoint = Point & { pageX: number; pageY: number };
 type GestureState = {
@@ -42,12 +49,18 @@ class GestureStateStore {
 
 const MIN_SCALE = 0.5;
 const MAX_SCALE = 3;
+const MAX_FIT_SCALE = 1.6;
 const ZOOM_STOPS = [0.5, 0.75, 1, 1.5, 2, 3];
 const MOVE_THRESHOLD = 5;
 const ORIGIN = { x: 0, y: 0 };
 
 function clampScale(value: number, minScale: number): number {
   return Math.max(minScale, Math.min(MAX_SCALE, value));
+}
+
+function constrain(offset: number, frame: number, content: number): number {
+  const space = frame - content;
+  return space >= 0 ? space / 2 : Math.max(space, Math.min(0, offset));
 }
 
 function touchPoints(event: GestureResponderEvent): TouchPoint[] {
@@ -77,7 +90,7 @@ function localPoint(point: Point, origin: Point): Point {
   return { x: point.x - origin.x, y: point.y - origin.y };
 }
 
-export function useCanvasGestures({ contentWidth, contentHeight, frameWidth, frameHeight, frameOrigin = ORIGIN }: CanvasSize): {
+export function useCanvasGestures({ contentWidth, contentHeight, frameWidth, frameHeight, frameOrigin = ORIGIN, start }: CanvasSize): {
   panHandlers: GestureResponderHandlers;
   transform: Animated.AnimatedProps<ViewStyle>["transform"];
   scale: Animated.Value;
@@ -92,47 +105,39 @@ export function useCanvasGestures({ contentWidth, contentHeight, frameWidth, fra
   const [translateY] = useState(() => new Animated.Value(0));
   const [scale] = useState(() => new Animated.Value(1));
   const [state] = useState(() => new GestureStateStore());
-  const sizeKey = `${contentWidth}x${contentHeight}@${frameWidth}x${frameHeight}`;
+  const { x: startX, y: startY, scale: startScale } = start ?? { x: 0, y: 0, scale: 0 };
+  const sizeKey = `${contentWidth}x${contentHeight}@${frameWidth}x${frameHeight}/${startX},${startY},${startScale}`;
   const [zoomState, setZoomState] = useState<{ sizeKey: string; value: number | null }>({ sizeKey, value: null });
   if (zoomState.sizeKey !== sizeKey) {
     setZoomState({ sizeKey, value: null });
   }
 
-  const initialScale = contentWidth > 0 && contentHeight > 0 && frameWidth > 0 && frameHeight > 0
-    ? Math.min(1, frameWidth / contentWidth, frameHeight / contentHeight)
+  const fitScale = contentWidth > 0 && contentHeight > 0 && frameWidth > 0 && frameHeight > 0
+    ? Math.min(MAX_FIT_SCALE, frameWidth / contentWidth, frameHeight / contentHeight)
     : 1;
-  const minScale = Math.min(MIN_SCALE, initialScale);
+  const initialScale = Math.max(fitScale, startScale);
+  const minScale = Math.min(MIN_SCALE, fitScale);
   const currentDisplayScale = zoomState.sizeKey === sizeKey && zoomState.value !== null ? zoomState.value : initialScale;
 
-  const fit = useCallback(() => {
-    const fittedWidth = contentWidth * initialScale;
-    const fittedHeight = contentHeight * initialScale;
-    return {
-      x: (frameWidth - fittedWidth) / 2,
-      y: (frameHeight - fittedHeight) / 2,
-      scale: initialScale,
-    };
-  }, [contentHeight, contentWidth, frameHeight, frameWidth, initialScale]);
-
-  const setTransform = useCallback((x: number, y: number, nextScale: number) => {
+  const setTransform = useCallback((offsetX: number, offsetY: number, nextScale: number) => {
+    const x = constrain(offsetX, frameWidth, contentWidth * nextScale);
+    const y = constrain(offsetY, frameHeight, contentHeight * nextScale);
     state.update({ x, y, scale: nextScale });
     translateX.setValue(x);
     translateY.setValue(y);
     scale.setValue(nextScale);
-  }, [scale, state, translateX, translateY]);
+  }, [contentHeight, contentWidth, frameHeight, frameWidth, scale, state, translateX, translateY]);
 
-  const applyInitial = useCallback(() => {
-    const initial = fit();
+  useEffect(() => {
     state.update({ mode: null, scaleChanged: false });
-    setTransform(initial.x, initial.y, initial.scale);
-  }, [fit, setTransform, state]);
-
-  useEffect(() => applyInitial(), [applyInitial]);
+    setTransform(frameWidth / 2 - startX * initialScale, frameHeight / 2 - startY * initialScale, initialScale);
+  }, [frameHeight, frameWidth, initialScale, setTransform, startX, startY, state]);
 
   const reset = useCallback(() => {
-    applyInitial();
-    setZoomState({ sizeKey, value: null });
-  }, [applyInitial, sizeKey]);
+    state.update({ mode: null, scaleChanged: false });
+    setTransform(0, 0, fitScale);
+    setZoomState({ sizeKey, value: fitScale });
+  }, [fitScale, setTransform, sizeKey, state]);
 
   const zoomTo = useCallback((targetScale: number) => {
     const current = state.read();

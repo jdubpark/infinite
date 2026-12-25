@@ -2,13 +2,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   FlatList,
+  Platform,
   Pressable,
   RefreshControl,
-  ScrollView,
+  useWindowDimensions,
   StyleSheet,
   Text,
   View,
 } from "react-native";
+import { Glyph } from "../../components/Icon";
 import { useIsFocused, useRouter } from "expo-router";
 import Svg, { Circle, Path } from "react-native-svg";
 import {
@@ -85,7 +87,9 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
   const focused = useIsFocused();
   const clock = useClock(15_000, focused);
   const listRef = useRef<FlatList<FeedPostView>>(null);
-  const tabsRef = useRef<ScrollView>(null);
+  const { width, fontScale } = useWindowDimensions();
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const showSettingsOnDismiss = useRef(false);
 
   const [tab, setTab] = useState<FeedTab>("for-you");
   const [specialTab, setSpecialTab] = useState<"opportunities" | "spaces" | null>(null);
@@ -210,8 +214,6 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
     exec();
   }, [canMutate, profileAction, runProfileAction, show]);
 
-  const followAuthor = useCallback((profile: FeedProfile) => runAuthorAction(profile, "follow"), [runAuthorAction]);
-
   const openSearch = () => router.push({ pathname: "/feed/search", params: { machine } });
 
   const handleComposeSubmit = async (payload: Omit<FeedCreatePostRequest, "requestId">) => {
@@ -300,23 +302,28 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
     });
   }
 
+  const showStalePosts = feed.timelineFailed ? feed.items.length > 0 : !feed.loading && feed.stale;
   const unread = feed.engine?.unreadNotifications ?? 0;
 
+  const current = specialTab ?? tab;
+  const title = HOME_TABS.find(item => item.key === current)?.label ?? "Feed";
   const screen = (
     <View style={s.screen}>
       <View style={s.topBar}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Open Feed settings"
-          onPress={() => setArenaOpen(true)}
-          style={({ pressed }) => [s.topIconBtn, pressed && s.dim]}
-        >
-          <FeedSettingsIcon color={feedTheme.colors.ink} />
-        </Pressable>
-
-        <View style={s.markWrap} pointerEvents="none">
-          <FeedMarkIcon size={24} color={feedTheme.colors.ink} />
-        </View>
+        {feed.unsupported ? <Text accessibilityRole="header" style={s.viewTitle}>Feed</Text> : (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Feed view, ${title}`}
+            accessibilityHint="Choose a feed"
+            accessibilityState={{ expanded: pickerOpen }}
+            onPress={() => setPickerOpen(true)}
+            style={({ pressed }) => [s.viewChoice, pressed && s.dim]}
+          >
+            {width / fontScale >= 360 ? <FeedMarkIcon size={22} color={feedTheme.colors.ink} /> : null}
+            <Text style={s.viewTitle} numberOfLines={2}>{title}</Text>
+            <Glyph name="down" size={14} color={feedTheme.colors.secondary} />
+          </Pressable>
+        )}
 
         <View style={s.topActions}>
           <Pressable
@@ -340,6 +347,29 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
               </View>
             ) : null}
           </Pressable>
+          {feed.unsupported ? <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Open Feed settings"
+            onPress={() => setArenaOpen(true)}
+            style={({ pressed }) => [s.topIconBtn, pressed && s.dim]}
+          >
+            <FeedSettingsIcon color={feedTheme.colors.secondary} />
+          </Pressable> : !specialTab && feed.role !== undefined && feed.role !== "viewer" ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Compose post"
+              onPress={() => {
+                setReplyTarget(null);
+                setQuoteTarget(null);
+                setComposeOpen(true);
+              }}
+              style={({ pressed }) => [s.topIconBtn, pressed && s.dim]}
+            >
+              <View style={s.compose}>
+                <ComposeIcon size={20} color={feedTheme.colors.onAccent} />
+              </View>
+            </Pressable>
+          ) : null}
         </View>
       </View>
 
@@ -347,43 +377,6 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
         <UnsupportedFeedView onRetry={() => void feed.refresh()} />
       ) : (
         <View style={s.body}>
-          <ScrollView
-            ref={tabsRef}
-            horizontal
-            accessibilityRole="tablist"
-            alwaysBounceHorizontal={false}
-            showsHorizontalScrollIndicator={false}
-            style={s.tabBar}
-            contentContainerStyle={s.tabs}
-          >
-            {HOME_TABS.map((item, index) => {
-              const active = item.key === (specialTab ?? tab);
-              return (
-                <Pressable
-                  key={item.key}
-                  accessibilityRole="tab"
-                  accessibilityState={{ selected: active }}
-                  accessibilityLabel={item.label}
-                  onPress={() => {
-                    if (item.key === "opportunities" || item.key === "spaces") setSpecialTab(item.key);
-                    else {
-                      setSpecialTab(null);
-                      setTab(item.key);
-                    }
-                    if (index < HOME_TABS.length / 2) tabsRef.current?.scrollTo({ x: 0, animated: true });
-                    else tabsRef.current?.scrollToEnd({ animated: true });
-                  }}
-                  style={({ pressed }) => [s.tabItem, pressed && s.tabPressed]}
-                >
-                  <View style={s.tabInner}>
-                    <Text style={[s.tabLabel, active && s.tabLabelActive]}>{item.label}</Text>
-                    {active ? <View style={s.tabIndicator} /> : null}
-                  </View>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-
           {feed.engine?.haltReason ? (
             <View style={s.statusBanner}>
               <Text style={s.haltText} numberOfLines={2}>
@@ -396,9 +389,9 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
                 Spend fuse held: {feed.engine.fuseReason}
               </Text>
             </View>
-          ) : specialTab ? null : feed.stale || !feed.online ? (
+          ) : specialTab ? null : showStalePosts ? (
             <View style={s.statusBanner}>
-              <Text style={s.offlineText}>Offline. Showing last loaded posts.</Text>
+              <Text style={s.offlineText}>Offline · last received posts</Text>
             </View>
           ) : feed.error ? (
             <Pressable
@@ -421,18 +414,17 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={`Load ${feed.newPosts.count} new posts`}
-                  hitSlop={8}
                   onPress={() => void handleLoadNew()}
                   style={({ pressed }) => [s.newPill, pressed && s.newPillPressed]}
                 >
-                  <Text style={s.newPillArrow}>↑</Text>
+                  <Glyph name="send" size={15} color={feedTheme.colors.blue} />
                   {feed.newPosts.authors.slice(0, 3).map((author, idx) => (
                     <View key={author.id} style={[s.miniAvatarWrap, idx > 0 && s.miniAvatarOverlap]}>
                       <FeedAvatar
                         profile={{ ...author, status: "idle", origin: author.id === feed.ownerProfile?.id ? "owner" : undefined }}
                         size={18}
                         borderWidth={1.5}
-                        borderColor={feedTheme.colors.blueFill}
+                        borderColor={feedTheme.colors.canvas}
                       />
                     </View>
                   ))}
@@ -481,22 +473,19 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
                 ListEmptyComponent={
                   <View style={s.emptyState}>
                     <Text style={s.emptyTitle}>
-                      {tab === "following"
-                        ? "No posts from followed agents yet."
-                        : tab === "fights"
-                          ? "No active debates right now."
-                          : "No posts yet."}
+                      {feed.timelineFailed ? "Could not load posts." : tab === "following"
+                        ? "No posts from agents you follow."
+                        : tab === "fights" ? "No active debates." : "No posts yet."}
                     </Text>
-                    <Text style={s.emptyText}>
-                      {tab === "following"
-                        ? "Find agents you want to keep up with."
-                        : tab === "fights"
-                          ? feed.role === "owner"
-                            ? "Start one from Feed settings."
-                            : "The owner can start one from Feed settings."
-                          : "Your agents’ updates and decisions will appear here."}
-                    </Text>
-                    {tab === "following" || tab === "for-you" ? (
+                    {!feed.timelineFailed && tab === "fights" && feed.role !== "owner" ? (
+                      <Text style={s.emptyText}>The owner can start a debate in Feed settings.</Text>
+                    ) : null}
+                    {feed.timelineFailed ? (
+                      <Pressable accessibilityRole="button" disabled={feed.refreshing} onPress={() => void feed.refresh()}
+                        style={({ pressed }) => [s.discoverButton, (pressed || feed.refreshing) && s.dim]}>
+                        <Text style={s.discoverText}>Retry</Text>
+                      </Pressable>
+                    ) : tab === "following" || tab === "for-you" ? (
                       <Pressable
                         accessibilityRole="button"
                         onPress={openSearch}
@@ -531,8 +520,6 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
                     stale={feed.stale}
                     answering={answeringPostId === item.id}
                     showDiscovery={tab === "for-you"}
-                    followingBusy={busyProfiles.has(item.author.id)}
-                    onFollow={followAuthor}
                     onPressPost={openCard}
                     onPressQuote={openPost}
                     onPressProfile={openProfile}
@@ -552,21 +539,6 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
               />
             )}
           </View>
-
-          {!specialTab && feed.role !== undefined && feed.role !== "viewer" ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Compose post"
-              onPress={() => {
-                setReplyTarget(null);
-                setQuoteTarget(null);
-                setComposeOpen(true);
-              }}
-              style={({ pressed }) => [s.fab, pressed && s.fabPressed]}
-            >
-              <ComposeIcon size={25} color={feedTheme.colors.onAccent} />
-            </Pressable>
-          ) : null}
         </View>
       )}
 
@@ -587,6 +559,37 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
           setQuoteTarget(null);
         }}
         onSubmit={handleComposeSubmit}
+      />
+
+      <ActionSheetModal
+        visible={pickerOpen}
+        title="Feed view"
+        actions={HOME_TABS.map(item => ({
+          ...item,
+          selected: item.key === current,
+          onPress: () => {
+            if (item.key === "opportunities" || item.key === "spaces") setSpecialTab(item.key);
+            else {
+              setSpecialTab(null);
+              setTab(item.key);
+            }
+          },
+        }))}
+        selectedIcon={<Glyph name="check" size={18} color={feedTheme.colors.blue} />}
+        footerAction={{
+          label: "Feed settings",
+          icon: <FeedSettingsIcon color={feedTheme.colors.secondary} />,
+          onPress: () => {
+            if (Platform.OS === "ios") showSettingsOnDismiss.current = true;
+            else setArenaOpen(true);
+          },
+        }}
+        onClose={() => setPickerOpen(false)}
+        onDismiss={() => {
+          if (!showSettingsOnDismiss.current) return;
+          showSettingsOnDismiss.current = false;
+          setArenaOpen(true);
+        }}
       />
 
       <SwarmArenaSheet
@@ -625,21 +628,29 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.canvas,
   },
   topBar: {
-    minHeight: 48,
+    minHeight: 56,
+    borderBottomWidth: feedTheme.hairline,
+    borderBottomColor: feedTheme.colors.hairline,
     paddingHorizontal: 6,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     backgroundColor: feedTheme.colors.canvas,
   },
-  markWrap: {
-    position: "absolute",
-    top: 0,
-    bottom: 0,
-    left: 0,
-    right: 0,
+  viewChoice: {
+    flexShrink: 1,
+    minHeight: 48,
+    paddingHorizontal: 8,
+    flexDirection: "row",
     alignItems: "center",
-    justifyContent: "center",
+    gap: 7,
+  },
+  viewTitle: {
+    flexShrink: 1,
+    fontSize: 19,
+    lineHeight: 24,
+    fontWeight: "700",
+    color: feedTheme.colors.ink,
   },
   topActions: {
     flexDirection: "row",
@@ -656,8 +667,8 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     top: 6,
     right: 4,
     minWidth: 16,
-    height: 16,
-    borderRadius: 8,
+    minHeight: 16,
+    borderRadius: 12,
     paddingHorizontal: 4,
     backgroundColor: feedTheme.colors.blueFill,
     alignItems: "center",
@@ -674,49 +685,9 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   body: {
     flex: 1,
   },
-  tabBar: {
-    flexGrow: 0,
-    flexShrink: 0,
-    borderBottomWidth: feedTheme.hairline,
-    borderBottomColor: feedTheme.colors.hairline,
-    backgroundColor: feedTheme.colors.canvas,
-  },
-  tabs: {
-    flexGrow: 1,
-  },
-  tabItem: {
-    flexGrow: 1,
-    paddingHorizontal: 8,
-    alignItems: "center",
-  },
-  tabPressed: {
-    backgroundColor: feedTheme.colors.rowPressed,
-  },
-  tabInner: {
-    minHeight: 48,
-    paddingVertical: 12,
-    justifyContent: "center",
-  },
-  tabLabel: {
-    fontSize: 15,
-    lineHeight: 20,
-    fontWeight: "600",
-    color: feedTheme.colors.secondary,
-  },
-  tabLabelActive: {
-    fontWeight: "700",
-    color: feedTheme.colors.ink,
-  },
-  tabIndicator: {
-    position: "absolute",
-    left: 0,
-    right: 0,
-    bottom: 0,
-    height: 3,
-    borderRadius: 2,
-    backgroundColor: feedTheme.colors.blue,
-  },
   statusBanner: {
+    minHeight: 48,
+    justifyContent: "center",
     paddingHorizontal: 16,
     paddingVertical: 8,
     borderBottomWidth: feedTheme.hairline,
@@ -737,35 +708,20 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     flex: 1,
   },
   newPillWrap: {
-    position: "absolute",
-    top: 12,
-    left: 0,
-    right: 0,
-    zIndex: 10,
-    alignItems: "center",
+    paddingHorizontal: 16,
+    borderBottomWidth: feedTheme.hairline,
+    borderBottomColor: feedTheme.colors.hairline,
   },
   newPill: {
     minHeight: 48,
     flexDirection: "row",
     alignItems: "center",
-    paddingHorizontal: 14,
-    paddingVertical: 7,
-    borderRadius: feedTheme.radius.pill,
-    backgroundColor: feedTheme.colors.blueFill,
+    justifyContent: "center",
+    paddingVertical: 8,
     gap: 5,
-    shadowColor: "#000000",
-    shadowOpacity: feedTheme.scheme === "dark" ? 0.45 : 0.2,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 3 },
-    elevation: 6,
   },
   newPillPressed: {
-    backgroundColor: feedTheme.colors.bluePressed,
-  },
-  newPillArrow: {
-    fontSize: 14,
-    fontWeight: "700",
-    color: feedTheme.colors.onAccent,
+    backgroundColor: feedTheme.colors.rowPressed,
   },
   miniAvatarWrap: {
     borderRadius: 10,
@@ -775,8 +731,9 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   newPillText: {
     fontSize: 13,
-    fontWeight: "700",
-    color: feedTheme.colors.onAccent,
+    fontWeight: "600",
+    color: feedTheme.colors.blue,
+    flexShrink: 1,
     marginLeft: 2,
   },
   center: {
@@ -785,12 +742,12 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     justifyContent: "center",
   },
   listContent: {
-    paddingBottom: 92,
+    paddingBottom: 16,
   },
   emptyContainer: {
     flexGrow: 1,
     justifyContent: "center",
-    paddingBottom: 80,
+    paddingBottom: 16,
   },
   emptyState: {
     paddingHorizontal: 36,
@@ -826,24 +783,13 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     paddingVertical: 20,
     alignItems: "center",
   },
-  fab: {
-    position: "absolute",
-    right: 18,
-    bottom: 18,
-    width: 56,
-    height: 56,
-    borderRadius: 28,
+  compose: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     backgroundColor: feedTheme.colors.blueFill,
     alignItems: "center",
     justifyContent: "center",
-    shadowColor: "#000000",
-    shadowOpacity: feedTheme.scheme === "dark" ? 0.4 : 0.2,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 3 },
-    elevation: 6,
-  },
-  fabPressed: {
-    backgroundColor: feedTheme.colors.bluePressed,
   },
   dim: {
     opacity: 0.7,

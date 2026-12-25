@@ -1,75 +1,134 @@
 import { useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
-import { api, type Connection } from "../../api/client";
-import type { Diagram, KnowledgeRepositoryBrief, UnderstandingArtifact, UnderstandingCitation, UnderstandingPlan, UnderstandingRepository, WorkspaceUnderstanding } from "@infinite/remote";
+import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import type { Connection } from "../../api/client";
+import { workspaceApi } from "./WorkspaceAccess";
+import type { KnowledgeRepositoryBrief, UnderstandingArtifact, UnderstandingCitation, UnderstandingPlan, UnderstandingRepository, WorkspaceUnderstanding } from "@infinite/remote";
+import { Button } from "../../components/Button";
+import { Sheet, SheetRow } from "../../components/Glass";
+import { SearchField } from "../../components/SearchField";
+import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
-import { Disclosure } from "../teams/parts";
+import { Clamp, Disclosure } from "../teams/parts";
 import { DiagramView } from "./diagram/DiagramView";
 
 type Page<T> = { items: T[]; next: string | null };
 const MAX_PLANNED_PAGES = 20;
-const NOT_OBSERVED = "Not observed yet";
-const evidenceLabel = (head: string | null, at: string) => head ? `From commit ${short(head)}, observed ${relative(at)}` : `Observed ${relative(at)}`;
+function initialSource(data: WorkspaceUnderstanding) {
+  const recorded = new Set(data.knowledge?.briefs?.map(brief => brief.repositoryId));
+  const mapped = new Set(data.knowledge?.components.filter(item => !item.retired).flatMap(item => item.repositoryIds));
+  return data.repositories.find(repo => recorded.has(repo.id) || repo.current.length)?.id
+    ?? data.repositories.find(repo => mapped.has(repo.id))?.id
+    ?? data.repositories[0]?.id;
+}
 
-export function SystemOverview({ connection, workspaceId, data, offline, onOpenComponent }: {
-  connection: Connection; workspaceId: string; data: WorkspaceUnderstanding; offline: boolean; onOpenComponent: (componentId: string) => void;
+export function SystemOverview({ connection, workspaceId, data, offline, initialRepository, onOpenComponent }: {
+  connection: Connection; workspaceId: string; data: WorkspaceUnderstanding; offline: boolean;
+  initialRepository?: string; onOpenComponent: (componentId: string) => void;
 }) {
-  const knowledge = data.knowledge;
-  const componentCount = new Map<string, number>();
-  for (const component of knowledge?.components ?? []) if (!component.retired) for (const id of component.repositoryIds) componentCount.set(id, (componentCount.get(id) ?? 0) + 1);
+  const [selected, setSelected] = useState(() => initialRepository ?? initialSource(data));
+  const [choosing, setChoosing] = useState(false);
+  const [query, setQuery] = useState("");
+  const closePicker = () => { setChoosing(false); setQuery(""); };
+  const { repositories } = data;
+  const repo = repositories.find(item => item.id === selected) ?? repositories[0];
+  const matches = repositories.filter(item => item.name.toLowerCase().includes(query.trim().toLowerCase()));
+  if (!repo) return <Text style={s.note}>This workspace has no repositories yet.</Text>;
   return <View style={s.stack}>
-    {data.repositories.map(repo => {
-      const brief = newestBrief(knowledge?.briefs ?? [], repo.id);
-      const componentMap = (knowledge?.diagrams ?? []).find(diagram => diagram.kind === "components" && diagram.id === `components:${repo.id}`);
-      return <RepositorySections key={repo.id} connection={connection} workspaceId={workspaceId} repo={repo} brief={brief} componentMap={componentMap}
-        componentTotal={componentCount.get(repo.id) ?? 0} showName={data.repositories.length > 1} offline={offline} onOpenComponent={onOpenComponent} />;
-    })}
-    {!data.repositories.length ? <Text style={s.note}>No repositories are part of this workspace yet.</Text> : null}
+    {selected && selected !== repo.id ? <Text style={s.notice}>The selected repository is unavailable. Showing {repo.name}.</Text> : null}
+    {repositories.length > 1 ? <>
+      <Pressable accessibilityRole="button" accessibilityLabel={`Repository: ${repo.name}. Choose from ${repositories.length} repositories`}
+        accessibilityState={{ expanded: choosing }} onPress={() => setChoosing(true)}
+        style={({ pressed }) => [s.picker, pressed && s.pressed]}>
+        <Glyph name="folder" size={18} color={theme.colors.secondaryInk} />
+        <Text style={s.repoName} numberOfLines={2}>{repo.name}</Text>
+        <Text style={s.meta}>{repositories.indexOf(repo) + 1} of {repositories.length}</Text>
+        <Glyph name="down" size={14} color={theme.colors.forest} />
+      </Pressable>
+      <Sheet visible={choosing} title="Repositories" onClose={closePicker}>
+        <ScrollView keyboardShouldPersistTaps="handled">
+          {repositories.length >= 8 || query ? <SearchField label="Find a repository" value={query} onChange={setQuery} /> : null}
+          {!matches.length ? <Text style={s.note}>No matching repositories.</Text> : null}
+          {matches.map(item => <SheetRow key={item.id} label={item.name} glyph="folder" selected={item.id === repo.id}
+            detail={`${item.checkoutIds.length} ${item.checkoutIds.length === 1 ? "checkout" : "checkouts"} · ${item.state}`}
+            onPress={() => { setSelected(item.id); closePicker(); }} />)}
+        </ScrollView>
+      </Sheet>
+    </> : repo.name !== data.workspace.name ? <Text style={s.singleRepo}>{repo.name}</Text> : null}
+    <RepositorySections key={repo.id} repo={repo} connection={connection} workspaceId={workspaceId} data={data} offline={offline} onOpenComponent={onOpenComponent} />
   </View>;
 }
 
-function RepositorySections({ connection, workspaceId, repo, brief, componentMap, componentTotal, showName, offline, onOpenComponent }: {
-  connection: Connection; workspaceId: string; repo: UnderstandingRepository; brief: KnowledgeRepositoryBrief | undefined; componentMap: Diagram | undefined;
-  componentTotal: number; showName: boolean; offline: boolean; onOpenComponent: (componentId: string) => void;
+function RepositorySections({ connection, workspaceId, repo, data, offline, onOpenComponent }: {
+  connection: Connection; workspaceId: string; repo: UnderstandingRepository; data: WorkspaceUnderstanding;
+  offline: boolean; onOpenComponent: (componentId: string) => void;
 }) {
   const base = `/project-groups/${encodeURIComponent(workspaceId)}/understanding`;
+  const knowledge = data.knowledge;
+  const brief = newestBrief(knowledge?.briefs ?? [], repo.id);
   const artifacts = [...repo.current].sort((a, b) => b.generatedAt.localeCompare(a.generatedAt));
-  const fallback = artifacts[0];
-  const summary = brief?.brief.summary ?? fallback?.brief.summary;
-  const systemMap = brief?.diagrams.find(diagram => diagram.kind === "system");
-  const covered = systemMap ? new Set(systemMap.nodes.map(node => node.componentId).filter(Boolean)).size : 0;
-  const showComponentMap = Boolean(componentMap && componentMap.nodes.length && (!systemMap || covered < componentTotal));
+  const source = brief ?? artifacts[0];
+  const claims = source?.brief.architecture ?? [];
+  const systemMap = (brief?.diagrams ?? source?.brief.diagrams)?.find(diagram => diagram.kind === "system");
+  const components = knowledge?.components.filter(item => !item.retired && item.repositoryIds.includes(repo.id)) ?? [];
+  const componentMap = knowledge?.diagrams?.find(item => item.id === `components:${repo.id}` && item.nodes.length > 0);
+  const diagram = systemMap?.parseError && componentMap ? componentMap : systemMap ?? componentMap;
+  const covered = new Set(systemMap?.nodes.map(node => node.componentId).filter(Boolean));
   const stateLine = repoStateLine(repo, brief);
-  const briefEvidence = brief ? evidenceLabel(brief.head, brief.observedAt) : undefined;
-
+  const coverage = [...new Set([...data.coverage, ...repo.coverage, ...(source?.coverage ?? []), ...(knowledge?.coverage ?? [])])];
+  const partial = coverage.some(line => line.includes("shown here"));
+  const preview = (!diagram || diagram.parseError) && components.length > 0;
+  const remaining = preview ? components.slice(3) : components;
+  const componentLink = (item: typeof components[number]) =>
+    <Pressable key={item.id} accessibilityRole="button" accessibilityLabel={`Open component ${item.name}`} onPress={() => onOpenComponent(item.id)}
+      style={({ pressed }) => [s.picker, pressed && s.pressed]}>
+      <Glyph name="stack" size={17} color={theme.colors.secondaryInk} />
+      <Text style={s.repoName}>{item.name || "Component"}</Text>
+      <Glyph name="forward" size={13} color={theme.colors.forest} />
+    </Pressable>;
+  const warnings = [...new Set([stateLine, ...repo.warnings].filter(Boolean))];
+  const summary = source?.brief.summary.trim();
   return <View style={s.repo}>
-    {showName ? <Text style={s.repoName}>{repo.name}</Text> : null}
-
-    <Section title="What this workspace is" evidence={briefEvidence ?? (fallback ? evidenceLabel(fallback.head, fallback.generatedAt) : NOT_OBSERVED)}>
-      <Text selectable style={s.body}>{summary ?? "No explanation yet. The first observation runs within a few minutes of enrollment."}</Text>
-    </Section>
-    {brief?.state === "stale" ? <Text style={s.note}>Explanation is from an earlier commit; a refresh will update it.</Text> : null}
-
-    <Section title="Architecture" evidence={briefEvidence ?? NOT_OBSERVED}>
-      {systemMap ? <DiagramView diagram={systemMap} onOpenComponent={onOpenComponent} nodeTapAction="open-component" /> : null}
-      {brief?.brief.architecture.map((claim, index) => <Claim key={`architecture-${index}`} text={claim.text} citations={claim.citations} />)}
-      {!systemMap && !brief?.brief.architecture.length ? <Text style={s.note}>The map appears after the first successful brief.</Text> : null}
-    </Section>
-
-    {showComponentMap && componentMap ? <Section title="Components" evidence={briefEvidence ?? NOT_OBSERVED}>
-      <DiagramView diagram={componentMap} onOpenComponent={onOpenComponent} nodeTapAction="open-component" />
-    </Section> : null}
-
-    <Changes base={base} connection={connection} repo={repo} brief={brief} artifacts={artifacts} offline={offline} evidence={briefEvidence ?? (fallback ? evidenceLabel(fallback.head, fallback.generatedAt) : NOT_OBSERVED)} />
-
-    <Planned base={base} connection={connection} repo={repo} offline={offline} evidence={briefEvidence ?? (fallback ? evidenceLabel(fallback.head, fallback.generatedAt) : NOT_OBSERVED)} />
-
-    {stateLine ? <Text style={s.notice}>{stateLine}</Text> : null}
+    {warnings.map(line => <Text key={line} style={s.notice}>{line}</Text>)}
+    {brief?.state === "stale" ? <Text style={s.notice}>This brief describes an earlier commit.</Text> : null}
+    {summary ? <Clamp text={summary} lines={4} style={s.summary} /> : !diagram && !claims.length && !components.length && !warnings.length
+      ? <Text style={s.note}>No architecture brief yet. The owner can request an update in Maintenance.</Text> : null}
+    {source ? <Text style={s.meta}>{source.head ? `Commit ${short(source.head)} · ` : ""}{brief ? `observed ${relative(brief.observedAt)}` : `generated ${relative(source.generatedAt)}`}</Text> : null}
+    {diagram && !diagram.parseError ? <DiagramView diagram={diagram} onOpenComponent={onOpenComponent} nodeTapAction="open-component" /> : null}
+    {preview ? <View>
+      <Text style={s.sectionTitle} accessibilityRole="header">Components</Text>
+      {components.slice(0, 3).map(componentLink)}
+    </View> : null}
+    {claims.length ? <View style={s.explanation}>
+      <Text accessibilityRole="header" style={s.sectionTitle}>How it works</Text>
+      {claims.slice(0, 2).map((claim, index) => <Clamp key={index} text={claim.text} lines={4} style={s.body} />)}
+      {claims.length > 2 ? <Disclosure title={`More about the architecture (${claims.length - 2})`}>
+        {claims.slice(2).map((claim, index) => <Text selectable key={index} style={s.body}>{claim.text}</Text>)}
+      </Disclosure> : null}
+    </View> : null}
+    <View style={s.links}>
+      {remaining.length ? <Disclosure title={`${preview ? "More components" : "Components"} (${remaining.length})`}>
+        {diagram === systemMap && componentMap && components.some(item => !covered.has(item.id))
+          ? <DiagramView diagram={componentMap} onOpenComponent={onOpenComponent} nodeTapAction="open-component" /> : null}
+        {remaining.map(componentLink)}
+      </Disclosure> : null}
+      <Changes base={base} workspaceId={workspaceId} connection={connection} repo={repo} brief={brief} artifacts={artifacts} offline={offline} />
+      {repo.planned.length ? <Planned base={base} workspaceId={workspaceId} connection={connection} repo={repo} offline={offline} /> : null}
+      {partial ? <Text style={s.note}>This overview shows part of the workspace. See source coverage for details.</Text> : null}
+      {systemMap?.parseError ? <Disclosure title="Diagram unavailable"><DiagramView diagram={systemMap} /></Disclosure> : null}
+      {diagram?.parseError && diagram !== systemMap ? <Disclosure title="Component map unavailable"><DiagramView diagram={diagram} /></Disclosure> : null}
+      {source || coverage.length ? <Disclosure title="Sources and coverage">
+        {source ? <Text selectable style={s.meta}>Generated {date(source.generatedAt)} · revision {source.head ?? "not recorded"}</Text> : null}
+        {claims.filter(claim => claim.citations.length).map((claim, index) => <Claim key={index} {...claim} />)}
+        {source?.brief.unknowns.map((line, i) => <Text key={i} style={s.note}>{line}</Text>)}
+        {coverage.map(line => <Text key={line} style={s.note}>{line}</Text>)}
+        <Text style={s.note}>Code and work records alone cannot confirm deployment or approval.</Text>
+      </Disclosure> : null}
+    </View>
   </View>;
 }
 
-function Changes({ base, connection, repo, brief, artifacts, offline, evidence }: {
-  base: string; connection: Connection; repo: UnderstandingRepository; brief: KnowledgeRepositoryBrief | undefined; artifacts: UnderstandingArtifact[]; offline: boolean; evidence: string;
+function Changes({ base, workspaceId, connection, repo, brief, artifacts, offline }: {
+  base: string; workspaceId: string; connection: Connection; repo: UnderstandingRepository; brief: KnowledgeRepositoryBrief | undefined; artifacts: UnderstandingArtifact[]; offline: boolean;
 }) {
   const [earlier, setEarlier] = useState<UnderstandingArtifact[]>([]);
   const [next, setNext] = useState<string | null | undefined>(undefined);
@@ -80,7 +139,7 @@ function Changes({ base, connection, repo, brief, artifacts, offline, evidence }
     setBusy(true); setError("");
     try {
       const cursor = next ? `&cursor=${encodeURIComponent(next)}` : "";
-      const page = await api<Page<UnderstandingArtifact>>(connection, `${base}/briefs?repository=${encodeURIComponent(repo.id)}${cursor}`);
+      const page = await workspaceApi<Page<UnderstandingArtifact>>(connection, workspaceId, `${base}/briefs?repository=${encodeURIComponent(repo.id)}${cursor}`);
       setEarlier(previous => [...previous, ...page.items.filter(item => !shown.has(item.id))]);
       setNext(page.next);
     } catch {
@@ -89,15 +148,13 @@ function Changes({ base, connection, repo, brief, artifacts, offline, evidence }
   };
   const claims = brief?.brief.changes ?? [];
   const empty = !claims.length && !artifacts.length;
-  return <Section title="What changed" evidence={evidence}>
+  return <Disclosure title="Changes and earlier briefs">
     {claims.map((claim, index) => <Claim key={`change-${index}`} text={claim.text} citations={claim.citations} meta={brief ? `Generated ${date(brief.generatedAt)}` : undefined} />)}
     {[...artifacts, ...earlier].map(artifact => <ArtifactRow key={artifact.id} artifact={artifact} />)}
     {empty && next === undefined ? <Text style={s.note}>Nothing recorded since the first observation.</Text> : null}
-    {next !== null ? <Pressable accessibilityRole="button" disabled={busy || offline} onPress={() => void loadEarlier()} style={[s.button, (busy || offline) && s.disabled]}>
-      <Text style={s.buttonText}>{busy ? "Loading…" : "Show earlier briefs"}</Text>
-    </Pressable> : <Text style={s.note}>No earlier briefs.</Text>}
+    {next !== null ? <Button title="Show earlier briefs" secondary compact busy={busy} disabled={offline} onPress={() => void loadEarlier()} /> : <Text style={s.note}>No earlier briefs.</Text>}
     {error ? <Text accessibilityRole="alert" style={s.error}>{error}</Text> : null}
-  </Section>;
+  </Disclosure>;
 }
 
 function ArtifactRow({ artifact }: { artifact: UnderstandingArtifact }) {
@@ -135,7 +192,7 @@ function ArtifactRow({ artifact }: { artifact: UnderstandingArtifact }) {
   </View>;
 }
 
-function Planned({ base, connection, repo, offline, evidence }: { base: string; connection: Connection; repo: UnderstandingRepository; offline: boolean; evidence: string }) {
+function Planned({ base, workspaceId, connection, repo, offline }: { base: string; workspaceId: string; connection: Connection; repo: UnderstandingRepository; offline: boolean }) {
   const [full, setFull] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -144,7 +201,7 @@ function Planned({ base, connection, repo, offline, evidence }: { base: string; 
     try {
       let cursor: string | null = null;
       for (let page = 0; page < MAX_PLANNED_PAGES; page++) {
-        const result: Page<UnderstandingPlan> = await api<Page<UnderstandingPlan>>(connection, `${base}/planned?repository=${encodeURIComponent(repo.id)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
+        const result: Page<UnderstandingPlan> = await workspaceApi<Page<UnderstandingPlan>>(connection, workspaceId, `${base}/planned?repository=${encodeURIComponent(repo.id)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
         const match = result.items.find(item => item.workId === plan.workId);
         if (match) { setFull(previous => ({ ...previous, [plan.workId]: match.text })); return; }
         if (!result.next) break;
@@ -155,29 +212,18 @@ function Planned({ base, connection, repo, offline, evidence }: { base: string; 
       setError("The full request could not be loaded. Try again.");
     } finally { setBusy(""); }
   };
-  return <Section title="Planned" evidence={evidence}>
+  return <Disclosure title={`Planned work (${repo.planned.length})`}>
     {repo.planned.map((plan, index) => {
       const text = full[plan.workId] ?? plan.text;
       return <View key={`${plan.workId}/${index}`} style={s.row}>
         <Text style={s.rowTitle}>{plan.title}</Text>
         <Text style={s.meta}>{plan.status} · recorded {date(plan.updatedAt)}</Text>
         <Text selectable style={s.body}>{text}</Text>
-        {plan.excerpt && full[plan.workId] === undefined ? <Pressable accessibilityRole="button" disabled={busy === plan.workId || offline} onPress={() => void readFull(plan)} style={[s.button, (busy === plan.workId || offline) && s.disabled]}>
-          <Text style={s.buttonText}>{busy === plan.workId ? "Loading…" : "Read the full request"}</Text>
-        </Pressable> : null}
+        {plan.excerpt && full[plan.workId] === undefined ? <Button title="Read full request" secondary compact busy={busy === plan.workId} disabled={offline || Boolean(busy)} onPress={() => void readFull(plan)} /> : null}
       </View>;
     })}
-    {!repo.planned.length ? <Text style={s.note}>No requests recorded for this repository.</Text> : null}
     {error ? <Text accessibilityRole="alert" style={s.error}>{error}</Text> : null}
-  </Section>;
-}
-
-function Section({ title, evidence, children }: { title: string; evidence?: string; children: React.ReactNode }) {
-  return <View style={s.section}>
-    <Text accessibilityRole="header" style={s.sectionTitle}>{title}</Text>
-    {children}
-    {evidence ? <Text style={s.meta}>{evidence}</Text> : null}
-  </View>;
+  </Disclosure>;
 }
 
 function Claim({ text, citations, meta }: { text: string; citations: UnderstandingCitation[]; meta?: string }) {
@@ -195,7 +241,7 @@ function newestBrief(briefs: KnowledgeRepositoryBrief[], repositoryId: string) {
 function repoStateLine(repo: UnderstandingRepository, brief: KnowledgeRepositoryBrief | undefined): string {
   if (repo.state === "updating") return "Updating now";
   if (repo.state === "failed") return repo.warnings[0] ?? "The latest refresh failed";
-  if (repo.state === "empty") return brief ? "" : "Waiting for the first observation";
+  if (repo.state === "empty") return brief || repo.current.length ? "" : "Waiting for the first observation";
   if (repo.state === "unavailable") return "Source unavailable on the host";
   return "";
 }
@@ -214,23 +260,25 @@ function relative(value: string) {
 }
 
 const s = StyleSheet.create({
-  stack: { gap: 16 },
-  repo: { gap: 14 },
-  repoName: { fontSize: 17, fontWeight: "700", color: theme.colors.ink },
-  section: { gap: 8, paddingBottom: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  sectionTitle: { fontSize: 14, lineHeight: 20, fontWeight: "700", color: theme.colors.ink },
-  body: { fontSize: 13, lineHeight: 19, color: theme.colors.ink, flexShrink: 1 },
-  meta: { fontSize: 11, lineHeight: 16, color: theme.colors.mutedInk },
-  note: { fontSize: 12, lineHeight: 18, color: theme.colors.mutedInk },
-  evidence: { fontSize: 11, lineHeight: 16, color: theme.colors.secondaryInk, paddingLeft: 8 },
+  stack: { gap: 14 },
+  repo: { gap: 12 },
+  picker: { flexDirection: "row", alignItems: "center", gap: 10, minHeight: 48, paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  repoName: { flex: 1, fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.secondaryInk },
+  singleRepo: { fontSize: 15, fontWeight: "600", color: theme.colors.secondaryInk },
+  pressed: { backgroundColor: theme.colors.secondarySurface },
+  summary: { fontSize: 16, lineHeight: 24, color: theme.colors.ink },
+  explanation: { gap: 10, paddingTop: 6 },
+  links: { borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  sectionTitle: { fontSize: 17, lineHeight: 24, fontWeight: "700", color: theme.colors.ink },
+  body: { fontSize: 15, lineHeight: 22, color: theme.colors.ink, flexShrink: 1 },
+  meta: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
+  note: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
+  evidence: { fontSize: 13, lineHeight: 18, color: theme.colors.secondaryInk, paddingLeft: 8 },
   claim: { gap: 3 },
-  label: { fontSize: 11, lineHeight: 16, fontWeight: "700", color: theme.colors.secondaryInk },
+  label: { fontSize: 13, lineHeight: 18, fontWeight: "700", color: theme.colors.secondaryInk },
   review: { gap: 5, paddingVertical: 7, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   row: { gap: 5, paddingVertical: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  rowTitle: { fontSize: 14, lineHeight: 19, fontWeight: "600", color: theme.colors.ink },
-  notice: { fontSize: 12, lineHeight: 18, color: theme.colors.warningInk, backgroundColor: theme.colors.warningSurface, padding: 9, borderRadius: theme.radius.card },
-  button: { alignSelf: "flex-start", minHeight: 34, justifyContent: "center", paddingHorizontal: 12, borderRadius: theme.radius.capsule, backgroundColor: theme.colors.secondarySurface },
-  buttonText: { fontSize: 12, fontWeight: "600", color: theme.colors.forest },
-  disabled: { opacity: 0.5 },
-  error: { fontSize: 12, lineHeight: 18, color: theme.colors.error },
+  rowTitle: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink },
+  notice: { fontSize: 13, lineHeight: 19, color: theme.colors.warningInk, backgroundColor: theme.colors.warningSurface, padding: 9, borderRadius: theme.radius.card },
+  error: { fontSize: 13, lineHeight: 19, color: theme.colors.error },
 });

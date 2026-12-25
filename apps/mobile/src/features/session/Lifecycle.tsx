@@ -7,8 +7,8 @@ import { Button } from "../../components/Button";
 import { theme } from "../../theme";
 import { lifecycles } from "../../store/requests";
 
-export function Lifecycle({ connection, session, role, online, control, refresh }: {
-  connection: Connection; session: SessionDetail; role?: Me["role"]; online: boolean; control?: string; refresh: () => void;
+export function Lifecycle({ connection, session, role, online, control, refresh, actionsShown }: {
+  connection: Connection; session: SessionDetail; role?: Me["role"]; online: boolean; control?: string; refresh: () => void; actionsShown: boolean;
 }) {
   const router = useRouter();
   const key = `${connectionKey(connection)}/${session.id}`;
@@ -38,7 +38,7 @@ export function Lifecycle({ connection, session, role, online, control, refresh 
     try {
       const result = await api<SessionDetail & { state?: string }>(connection, `/sessions/${session.id}/${request.action}`, { body: { requestId: request.requestId }, control });
       if (result.state === "uncertain") throw new Error("The machine could not confirm the result.");
-      const settled = lifecycles.complete(key, request.requestId, request.action === "resume" && result.id ? { id: result.id } : undefined, request.action === "stop" ? "End requested. Refreshing the session state." : "");
+      const settled = lifecycles.complete(key, request.requestId, request.action === "resume" && result.id ? { id: result.id } : undefined, request.action === "stop" ? "End requested. Checking status…" : "");
       if (settled && mounted.current && request.action === "resume" && result.id) router.replace({ pathname: "/session/[id]", params: { id: result.id, machine: connectionKey(connection) } });
       if (mounted.current) refresh();
     } catch (error) {
@@ -81,26 +81,30 @@ export function Lifecycle({ connection, session, role, online, control, refresh 
     }
     if (!mounted.current) return;
     if (router.canGoBack()) router.back();
-    else router.replace({ pathname: "/", params: { machine: connectionKey(connection) } });
+    else router.replace({ pathname: "/(tabs)/sessions", params: { machine: connectionKey(connection) } });
   }
   if (role !== "owner") return null;
+  const hasActions = running || exited && !session.team || session.resumable && !session.team;
+  const required = Boolean(lifecycle.result || pending || (!running && session.resumable && !session.team));
+  const show = Boolean(actionsShown && hasActions || required);
+  if (!show && !lifecycle.message && !record.error) return null;
   return <View style={s.area}>
-    <View style={s.row}>
+    {show ? <View style={s.row}>
       {lifecycle.result ? <Button compact title="Open resumed session" onPress={() => router.replace({ pathname: "/session/[id]", params: { id: lifecycle.result!.id, machine: connectionKey(connection) } })} />
         : pending ? <Button compact title={busy ? "Waiting…" : `Retry ${pending.action === "stop" ? "end" : "resume"}`} secondary disabled={busy || !online || (pending.action === "stop" && !canStop)} onPress={() => void act(pending.action)} />
-          : running ? <Button compact title="End session…" secondary disabled={busy || !canStop} onPress={() => Alert.alert("End this session?", "This stops the agent process. Its recording is kept. Resume is available only when the provider has a saved conversation.", [{ text: "Keep running", style: "cancel" }, { text: "End session", style: "destructive", onPress: () => void act("stop") }])} />
+          : running ? <Button compact title="End session…" glyph="stop" destructive disabled={busy || !canStop} onPress={() => Alert.alert("End this session?", "This stops the agent process. Its recording is kept. Resume is available only when the provider has a saved conversation.", [{ text: "Keep running", style: "cancel" }, { text: "End session", style: "destructive", onPress: () => void act("stop") }])} />
             : <>
-              {session.resumable && !session.team ? <Button compact title="Resume session" disabled={busy || !online} onPress={() => void act("resume")} /> : null}
-              {exited && !session.team ? <>
+              {session.resumable && !session.team ? <Button compact title="Resume session" glyph="play" disabled={busy || !online || Boolean(record.busy)} onPress={() => void act("resume")} /> : null}
+              {actionsShown && exited && !session.team ? <>
                 <Button compact secondary title={session.archivedAt ? "Unarchive" : "Archive"} busy={record.busy === "archive"} disabled={!online || record.busy !== null} onPress={() => void archive(!session.archivedAt)} />
-                <Button compact destructive title="Delete…" busy={record.busy === "delete"} disabled={!online || record.busy !== null}
+                <Button compact destructive glyph="bin" title="Delete…" busy={record.busy === "delete"} disabled={!online || record.busy !== null}
                   onPress={() => Alert.alert("Delete this session?", "Removes its recording and chat from this machine. This cannot be undone.", [
                     { text: "Keep", style: "cancel" },
                     { text: "Delete", style: "destructive", onPress: () => void remove() },
                   ])} />
               </> : null}
             </>}
-    </View>
+    </View> : null}
     {lifecycle.message ? <Text style={s.note} accessibilityRole="alert">{lifecycle.message}</Text> : null}
     {record.error ? <Text style={s.note} accessibilityRole="alert">{record.error}</Text> : null}
   </View>;
@@ -108,5 +112,5 @@ export function Lifecycle({ connection, session, role, online, control, refresh 
 const s = StyleSheet.create({
   area: { gap: 6, marginTop: 8 },
   row: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
-  note: { color: theme.colors.warningInk, fontSize: 12, lineHeight: 18 },
+  note: { color: theme.colors.warningInk, fontSize: 13, lineHeight: 19 },
 });

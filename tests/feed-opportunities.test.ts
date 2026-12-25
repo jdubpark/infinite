@@ -428,15 +428,24 @@ async function mountPhoneFeed(t: TestContext) {
     return route.fulfill({ status, json: body });
   });
   const button = (name: string) => page.getByRole("button", { name, exact: true });
+  async function chooseFeedAction(action: string) {
+    const menu = page.getByRole("button", { name: /^Feed view, / });
+    await menu.click();
+    const sheet = page.getByRole("dialog");
+    const selected = sheet.getByRole("button", { pressed: true });
+    assert.equal(await menu.getAttribute("aria-label"), `Feed view, ${await selected.textContent()}`);
+    await sheet.getByRole("button", { name: action, exact: true }).click();
+    if (action !== "Feed settings") await button(`Feed view, ${action}`).waitFor();
+  }
   async function open(tab = "Opportunities") {
     await page.goto("http://127.0.0.1/");
     await page.addScriptTag({ content: bundle.outputFiles[0].text });
-    await page.getByRole("tab", { name: tab }).click();
+    await chooseFeedAction(tab);
     if (tab === "Opportunities") await page.getByText(/offer a preview before download/).first().waitFor();
   }
   async function checkAppearance(scheme: "dark" | "light") {
     await page.waitForFunction(({ canvas, ink }) => {
-      const button = document.querySelector('[role="tab"][aria-selected="true"] span');
+      const button = document.querySelector('[role="button"][aria-label^="Feed view, "] > span');
       const paint = document.createElement("span").style;
       paint.color = ink;
       paint.backgroundColor = canvas;
@@ -444,11 +453,11 @@ async function mountPhoneFeed(t: TestContext) {
         && Array.from(document.querySelectorAll("div")).some(div => div.contains(button) && div.style.backgroundColor === paint.backgroundColor);
     }, feedColors[scheme]);
   }
-  return { host, page, button, open, checkAppearance, errors, writes, asViewer: () => { role = "viewer"; } };
+  return { host, page, button, open, chooseFeedAction, checkAppearance, errors, writes, asViewer: () => { role = "viewer"; } };
 }
 
 test("Phone Spaces starts from a suggestion or typed topic, speaks the live transcript and lets viewers listen", { timeout: 40_000 }, async t => {
-  const { host, page, button, open, checkAppearance, errors, asViewer } = await mountPhoneFeed(t);
+  const { host, page, button, open, chooseFeedAction, checkAppearance, errors, asViewer } = await mountPhoneFeed(t);
   await page.emulateMedia({ colorScheme: "light" });
   await open("Spaces");
   const input = page.getByLabel("Discussion topic");
@@ -481,7 +490,7 @@ test("Phone Spaces starts from a suggestion or typed topic, speaks the live tran
   await input.fill(typed);
   await button("Start & listen").click();
   await page.waitForFunction(() => !!document.body.dataset.speech);
-  await page.getByRole("tab", { name: "For You" }).click();
+  await chooseFeedAction("For You");
   await page.waitForFunction(() => !document.body.dataset.speech);
   asViewer();
   await page.emulateMedia({ colorScheme: "dark" });
@@ -500,11 +509,11 @@ test("Phone Spaces starts from a suggestion or typed topic, speaks the live tran
 });
 
 test("Phone Feed previews work, restores a saved idea and retries a lost discussion receipt once", { timeout: 45_000 }, async t => {
-  const { host, page, button, open, checkAppearance, errors, writes, asViewer } = await mountPhoneFeed(t);
+  const { host, page, button, open, chooseFeedAction, checkAppearance, errors, writes, asViewer } = await mountPhoneFeed(t);
   await page.emulateMedia({ colorScheme: "light" });
   await open();
   await checkAppearance("light");
-  await button("Open Feed settings").click();
+  await chooseFeedAction("Feed settings");
   assert.equal(await button("Auto appearance").getAttribute("aria-pressed"), "true");
   await page.emulateMedia({ colorScheme: "dark" });
   await checkAppearance("dark");
@@ -519,7 +528,7 @@ test("Phone Feed previews work, restores a saved idea and retries a lost discuss
   await button("Later").waitFor();
   await button("Explore").click();
   await page.getByRole("link", { name: "Open source post" }).waitFor();
-  await button("Open Feed settings").click();
+  await chooseFeedAction("Feed settings");
   await button("Dark appearance").click();
   await checkAppearance("dark");
   await page.emulateMedia({ colorScheme: "light" });
@@ -550,7 +559,7 @@ test("Phone Feed previews work, restores a saved idea and retries a lost discuss
   asViewer();
   await open();
   await checkAppearance("dark");
-  await button("Open Feed settings").click();
+  await chooseFeedAction("Feed settings");
   await button("Auto appearance").click();
   await checkAppearance("light");
   await button("Close Feed settings").click();

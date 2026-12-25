@@ -32,16 +32,16 @@ export function PermissionDecision({ connection, id }: { connection: Connection;
     {decision.stale ? <Text style={t.banner}>Offline · last received record.</Text> : null}
     <ScrollView ref={page} style={s.fill} contentContainerStyle={[s.body, { paddingBottom: s.body.paddingBottom + keyboardPadding }]} keyboardShouldPersistTaps="handled"
       refreshControl={<RefreshControl refreshing={decision.refreshing} onRefresh={decision.refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
-      <Text style={s.eyebrow}>{project === workspace ? workspace : `${workspace} · ${project}`}</Text>
-      <Text style={s.action} accessibilityRole="header">{entry.action.summary || entry.action.tool}</Text>
+      <Text style={s.action} accessibilityRole="header" selectable>{entry.action.summary || entry.action.tool}</Text>
       <Text style={[s.verdict, { color: entry.verdict === "allow" ? theme.colors.running : verdictColors[entry.verdict] }]}>{verdictWords(entry)}</Text>
-      <Text style={t.note}>{[when(entry.at), entry.rejectState ? rejectStates[entry.rejectState] : ""].filter(Boolean).join(" · ")}</Text>
+      <Text style={s.meta}>{project === workspace ? workspace : `${workspace} · ${project}`}</Text>
+      <Text style={s.meta}>{[when(entry.at), entry.rejectState ? rejectStates[entry.rejectState] : ""].filter(Boolean).join(" · ")}</Text>
       {entry.rateFlagged ? <Text style={[t.banner, s.notice]}>This session is above its workspace’s usual decision rate. Nothing stops on it.</Text> : null}
       <Section title="Request">
         <Field label="Tool"><Text style={t.mono}>{entry.action.tool}</Text></Field>
         <Field label="Action"><Text style={t.mono} selectable>{entry.action.summary}</Text></Field>
         <Field label="Session">{isSessionId(entry.sessionId)
-          ? <Pressable accessibilityRole="link" onPress={() => router.push({ pathname: "/session/[id]", params: { id: entry.sessionId, machine } })} hitSlop={6}><Text style={[t.mono, s.link]}>{entry.sessionId.slice(0, 8)}</Text></Pressable>
+          ? <Pressable accessibilityRole="link" onPress={() => router.push({ pathname: "/session/[id]", params: { id: entry.sessionId, machine } })} style={s.linkTarget}><Text style={[t.mono, s.link]}>{entry.sessionId.slice(0, 8)}</Text></Pressable>
           : <Text style={t.mono}>{entry.sessionId}</Text>}{requester ? <Text style={t.note}>{requester}</Text> : null}</Field>
         <Field label="Task"><Text style={t.mono} selectable>{entry.taskId}</Text></Field>
         <Field label="Assignment"><Text style={t.mono} selectable>{entry.assignment}</Text></Field>
@@ -54,8 +54,8 @@ export function PermissionDecision({ connection, id }: { connection: Connection;
           {tier.tier === "strong" ? "Strong" : "Light"} · {tier.profileId} · {tier.family} · {seconds(Date.parse(tier.endedAt) - Date.parse(tier.startedAt))}</Text>)
           : <Text style={t.body}>{entry.replayOf ? "No model turn: a recorded verdict was replayed" : "No model turn"}</Text>}</Field>
         {entry.durationMs !== null ? <Field label="Time to decide"><Text style={t.body}>{seconds(entry.durationMs)}</Text></Field> : null}
-        {entry.replayOf ? <Field label="Replays"><Pressable accessibilityRole="link" onPress={() => openDecision(entry.replayOf!)} hitSlop={6}><Text style={[t.mono, s.link]}>{entry.replayOf}</Text></Pressable></Field> : null}
-        {entry.repeats ? <Field label="Repeats"><Pressable accessibilityRole="link" onPress={() => openDecision(entry.repeats!)} hitSlop={6}><Text style={[t.mono, s.link]}>{entry.repeats}</Text></Pressable></Field> : null}
+        {entry.replayOf ? <Field label="Replays"><Pressable accessibilityRole="link" onPress={() => openDecision(entry.replayOf!)} style={s.linkTarget}><Text style={[t.mono, s.link]}>{entry.replayOf}</Text></Pressable></Field> : null}
+        {entry.repeats ? <Field label="Repeats"><Pressable accessibilityRole="link" onPress={() => openDecision(entry.repeats!)} style={s.linkTarget}><Text style={[t.mono, s.link]}>{entry.repeats}</Text></Pressable></Field> : null}
         {entry.controls.map((control, index) => <Field key={index} label={control.kind === "reopen" ? "Reopened" : "Closed"}>
           <Text style={t.body}>{when(control.at)}{control.reason ? ` · ${control.reason.replaceAll("-", " ")}` : ""}</Text></Field>)}
       </Section>
@@ -117,13 +117,14 @@ const s = StyleSheet.create({
   fill: { flex: 1 },
   empty: { padding: 30, alignItems: "center" },
   body: { paddingHorizontal: 16, paddingTop: 2, gap: 6, paddingBottom: 28 },
-  eyebrow: { fontSize: 12, lineHeight: 17, color: theme.colors.forest },
-  action: { fontFamily: theme.mono, fontSize: 18, lineHeight: 25, color: theme.colors.ink },
+  meta: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
+  action: { fontSize: 22, lineHeight: 28, fontWeight: "600", color: theme.colors.ink },
   verdict: { fontSize: 14, lineHeight: 20, fontWeight: "600" },
   notice: { borderRadius: theme.radius.card, marginTop: 8 },
-  field: { flexDirection: "row", gap: 12, paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  fieldLabel: { width: 92, fontSize: 12, lineHeight: 18, color: theme.colors.mutedInk },
-  fieldValue: { flex: 1, gap: 3 },
+  field: { gap: 5, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  fieldLabel: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
+  fieldValue: { gap: 3 },
+  linkTarget: { minHeight: 48, justifyContent: "center", alignSelf: "flex-start", maxWidth: "100%" },
   link: { color: theme.colors.forest },
   mark: { gap: 3, paddingVertical: 6 },
   form: { gap: 8 },

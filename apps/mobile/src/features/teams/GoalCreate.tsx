@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
 import * as Crypto from "expo-crypto";
-import { creationCriteria, draftOfInput, objectiveRefusal } from "@infinite/attention";
+import { creationCriteria, draftNeedsPromotion, draftOfInput, objectiveRefusal } from "@infinite/attention";
 import { api, ApiError, connectionKey, type Connection, type Me, type ProjectGroupList } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import { checkoutsOf, groupContaining, preferredCheckout, visibleGroups } from "../projects/model";
@@ -15,7 +15,7 @@ import { theme } from "../../theme";
 import { DictationNotice, MicButton } from "../../dictation/DictationControls";
 import { useDictation, type Dictation } from "../../dictation/useDictation";
 import { lines, teamReady, type ProductGoal } from "./model";
-import { Choices, Disclosure, EvaluatorOverlapNotice, LineupView, t } from "./parts";
+import { ChoicePicker, Disclosure, EvaluatorOverlapNotice, LineupView, t } from "./parts";
 import { CreateCriteria } from "./GoalCriterionFields";
 import type { GoalCreationWithCriteria } from "./goal-criteria-requests";
 import { criterionNumberError, draftForCheckout, polledCheckout, type CheckoutDraft } from "./goal-criteria-view";
@@ -120,7 +120,7 @@ export function GoalCreate({ connection }: { connection: Connection }) {
   const field = (label: string, value: string, change: (text: string) => void, options: { placeholder?: string; multiline?: boolean; maxLength?: number; note?: string; literal?: boolean; dictation?: Dictation } = {}) => <>
     {options.dictation ? <View style={s.labelRow}>
       <Text style={[t.label, s.labelText]}>{label}</Text>
-      <MicButton dictation={options.dictation} size={36} disabled={locked} />
+      <MicButton dictation={options.dictation} size={48} disabled={locked} />
     </View> : <Text style={t.label}>{label}</Text>}
     <TextInput accessibilityLabel={label} value={value} onChangeText={text => { markEdited(); change(text); }} editable={!locked} multiline={options.multiline} maxLength={options.maxLength}
       autoCapitalize={options.literal ? "none" : undefined} autoCorrect={!options.literal}
@@ -128,47 +128,53 @@ export function GoalCreate({ connection }: { connection: Connection }) {
     {options.note ? <Text style={t.note}>{options.note}</Text> : null}
   </>;
   return <View style={[s.fill, s.overlayRoot, { paddingBottom: keyboardPadding }]}>
-    <TopBar backLabel="Goals" onBack={() => router.canGoBack() ? router.back() : router.replace({ pathname: "/", params: { machine, view: "goals" } })} right={<Text style={t.note} numberOfLines={1}>{connection.label || "Selected machine"}</Text>} />
+    <TopBar backLabel="Goals" onBack={() => router.canGoBack() ? router.back() : router.replace({ pathname: "/(tabs)/sessions", params: { machine, view: "goals" } })} right={<Text style={t.note} numberOfLines={1}>{connection.label || "Selected machine"}</Text>} />
     <FloatingNotice position="top" offset={58} message={stale ? me ? "Waiting for a fresh machine connection." : "Can't reach this machine." : null} actions={stale ? <Button compact title="Refresh" secondary onPress={refresh} /> : null} />
     <DictationNotice dictation={dictation} position="top" offset={110} />
     <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled">
-      <Text style={s.title}>New goal</Text>
-      <Text style={t.note}>Give the team an outcome and the evidence it should use. Agents choose scoped improvements and build reviewed cycles within these limits.</Text>
+      <Text style={s.title} accessibilityRole="header">New goal</Text>
+      <Text style={t.note}>Agents work in reviewed cycles within your limits.</Text>
       {me && me.role !== "owner" ? <Text style={t.warning}>An owner key is required to start a goal.</Text> : null}
       {me && (!me.goals?.enabled || !me.teams?.lineup) ? <Text style={t.warning}>Goals need a configured team lineup with strong coordinator and reviewer profiles.</Text> : null}
       {creation.result ? <View style={s.section}><Text style={t.note}>Goal started.</Text><Button title="Open goal" onPress={() => router.replace({ pathname: "/goal/[id]", params: { id: creation.result!.id, machine } })} /></View> : null}
       {field("Desired outcome", objective, setObjective, { multiline: true, maxLength: 12000, dictation, placeholder: "Describe what should improve for the people using this product…" })}
       {field("Success criteria", successCriteria, setSuccessCriteria, { multiline: true, maxLength: 4000, placeholder: "What evidence would show the goal was achieved?" })}
-      {field("Goal name (optional)", title, setTitle, { maxLength: 100, placeholder: "Uses the first line of the outcome" })}
-      <Text style={t.label}>Workspace</Text>
+
       {needsSelection ? <Text accessibilityRole="alert" style={t.warning}>Select a workspace to continue. The form cleared the checkout criteria and Linear issue.</Text> : null}
       {groups ? <>
-        <Choices values={groups.map(group => group.id)} selected={workspaceGroup?.id} disabled={locked}
+        <ChoicePicker title="Workspace" values={groups.map(group => group.id)} selected={workspaceGroup?.id} disabled={locked}
           onSelect={value => { const next = preferredCheckout(groups.find(group => group.id === value)!)?.projectId; if (next) setProject(next); }}
-          label={value => { const group = groups.find(candidate => candidate.id === value)!; return checkoutsOf(group).some(checkout => checkout.teamReady) ? group.name : `${group.name} · setup required`; }} />
+          label={(_, index) => { const group = groups[index]; return checkoutsOf(group).some(checkout => checkout.teamReady) ? group.name : `${group.name} · setup required`; }} />
         {checkouts.length > 1 ? <>
-          <Text style={t.label}>Checkout</Text>
-          <Choices values={checkouts.map(checkout => checkout.projectId)} selected={projectId} disabled={locked} onSelect={setProject}
-            label={value => checkouts.find(checkout => checkout.projectId === value)!.name} />
+          <ChoicePicker title="Checkout" values={checkouts.map(checkout => checkout.projectId)} selected={projectId} disabled={locked} onSelect={setProject}
+            label={(_, index) => checkouts[index].name} />
         </> : null}
-      </> : <Choices values={projects.map(value => value.id)} selected={projectId} disabled={locked} onSelect={setProject}
-        label={value => { const item = projects.find(candidate => candidate.id === value)!; return teamReady(item) ? item.name : `${item.name} · setup required`; }} />}
+      </> : <ChoicePicker title="Workspace" values={projects.map(value => value.id)} selected={projectId} disabled={locked} onSelect={setProject}
+        label={(_, index) => { const item = projects[index]; return teamReady(item) ? item.name : `${item.name} · setup required`; }} />}
       {selectedProject && !teamReady(selectedProject) ? <Text style={t.warning}>Select a workspace with required team checks.</Text> : null}
       {selectedProject?.team?.establishChecks ? <Text style={t.note}>The first team will establish build and test commands; later cycles keep the same commands.</Text> : null}
-      {selectedProject?.linear?.enabled ? field("Existing Linear issue (optional)", linearIssueId, value => updateCheckout({ linearIssueId: value }), { maxLength: 100, literal: true, placeholder: "Issue identifier or UUID", note: "Leave empty to create a goal issue. Each cycle gets a child issue; workflow states stay under your control." }) : null}
       {field("Allowed files and folders", allowedPaths, setAllowedPaths, { multiline: true, literal: true, note: "One repository-relative path per line. A single dot (.) allows changes across the entire project." })}
-      {field("Non-goals (optional)", nonGoals, setNonGoals, { multiline: true, placeholder: "What should the team leave out? One per line." })}
-      {field("Evidence and context (optional)", evidence, setEvidence, { multiline: true, placeholder: "One link, repository reference, or observation per line." })}
-      <CreateCriteria drafts={criteria} checks={selectedProject?.team?.checks ?? []} promote={promote} pending={pending} disabled={locked || !projectId}
-        change={value => updateCheckout({ criteria: value })} changePromote={value => updateCheckout({ promote: value })} />
-      <Text style={[t.label, s.limitsHeading]}>Work limits</Text>
-      {LIMITS.map(limit => <View key={limit.key} style={s.limit}>
-        <Text style={[t.body, s.fill]}>{limit.label} <Text style={t.note}>{limit.min}–{limit.max}</Text></Text>
-        <TextInput accessibilityLabel={limit.label} value={limits[limit.key]} onChangeText={value => { markEdited(); setLimits(previous => raiseCeiling(previous, limit.key, value)); }}
-          editable={!locked} keyboardType="number-pad" style={[t.input, s.number]} />
-      </View>)}
-      <Text style={t.note}>Limits cover the whole goal. The deadline starts when the host accepts it; pausing does not extend it. An extension applies only while an agent is active, and the total ceiling caps every extension. Use 0 to disable extensions.</Text>
-      <Text style={t.note}>The PM and coordinator adjust workers as work changes.</Text>
+      {selectedProject?.linear?.enabled ? <Text style={t.note}>
+        {linearIssueId.trim() ? `Use Linear issue ${linearIssueId.trim()}.` : "The host will create a Linear issue unless you choose an existing one below."} Each cycle gets a child issue.
+      </Text> : null}
+      <Disclosure title={[selectedProject?.linear?.enabled ? "Name, Linear issue and context" : "Name and context", title].filter(Boolean).join(" · ")}>
+        {field("Goal name (optional)", title, setTitle, { maxLength: 100, placeholder: "Uses the first line of the outcome" })}
+        {selectedProject?.linear?.enabled ? field("Existing Linear issue (optional)", linearIssueId, value => updateCheckout({ linearIssueId: value }), { maxLength: 100, literal: true, placeholder: "Issue identifier or UUID" }) : null}
+        {field("Non-goals (optional)", nonGoals, setNonGoals, { multiline: true, placeholder: "What should the team leave out? One per line." })}
+        {field("Evidence and context (optional)", evidence, setEvidence, { multiline: true, placeholder: "One link, repository reference, or observation per line." })}
+      </Disclosure>
+      <Disclosure title={`Objective criteria (${criteria.length})${draftNeedsPromotion(criteria) ? promote ? " · Upgrade selected" : " · Upgrade required" : ""}`}>
+        <CreateCriteria drafts={criteria} checks={selectedProject?.team?.checks ?? []} promote={promote} pending={pending} disabled={locked || !projectId}
+          change={value => updateCheckout({ criteria: value })} changePromote={value => updateCheckout({ promote: value })} />
+      </Disclosure>
+      <Disclosure title={`Work limits · ${limits.maxRuns} cycles · ${limits.maxMinutes} min · ${limits.maxMembers} agents`}>
+        {LIMITS.map(limit => <View key={limit.key} style={s.limit}>
+          <Text style={[t.body, s.fill]}>{limit.label} <Text style={t.note}>{limit.min}–{limit.max}</Text></Text>
+          <TextInput accessibilityLabel={limit.label} value={limits[limit.key]} onChangeText={value => { markEdited(); setLimits(previous => raiseCeiling(previous, limit.key, value)); }}
+            editable={!locked} keyboardType="number-pad" style={[t.input, s.number]} />
+        </View>)}
+        <Text style={t.note}>Limits cover the whole goal. The deadline starts when the host accepts it; pausing does not extend it. An extension applies only while an agent is active, and the total ceiling caps every extension. Use 0 to disable extensions.</Text>
+      </Disclosure>
       {me?.teams?.lineup ? <EvaluatorOverlapNotice ids={me.teams.evaluatorOverlaps} /> : null}
       {me?.teams?.lineup ? <Disclosure title="Configured agents and data use">
         <Text style={t.note}>The host records these requested settings when the goal starts. Provider policy may override them.</Text>
@@ -184,12 +190,11 @@ export function GoalCreate({ connection }: { connection: Connection }) {
 const s = StyleSheet.create({
   fill: { flex: 1 },
   overlayRoot: { position: "relative" },
-  body: { padding: 24, gap: 10, paddingBottom: 48 },
-  title: { fontSize: 28, lineHeight: 34, color: theme.colors.ink, fontWeight: "700", letterSpacing: -0.6 },
+  body: { paddingHorizontal: 16, paddingTop: 6, gap: 8, paddingBottom: 32 },
+  title: { fontSize: 22, lineHeight: 27, color: theme.colors.ink, fontWeight: "600", letterSpacing: -0.4 },
   section: { marginVertical: 16, gap: 12 },
-  limitsHeading: { fontSize: 16, marginTop: 24 },
   limit: { flexDirection: "row", alignItems: "center", gap: 12 },
-  number: { width: 88, textAlign: "right" },
+  number: { minWidth: 88, maxWidth: "40%", textAlign: "right" },
   labelRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 12 },
-  labelText: { marginTop: 0 },
+  labelText: { marginTop: 0, flex: 1 },
 });

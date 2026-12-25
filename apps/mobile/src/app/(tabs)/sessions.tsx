@@ -1,5 +1,5 @@
 import { ActivityIndicator, StyleSheet, View } from "react-native";
-import { useRouter } from "expo-router";
+import { useLocalSearchParams, useRouter } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { closeConnection } from "../../api/client";
 import { Inbox } from "../../features/inbox/Inbox";
@@ -9,6 +9,8 @@ import { theme } from "../../theme";
 
 export default function Sessions() {
   const router = useRouter();
+  const { view } = useLocalSearchParams<{ view?: string }>();
+  const initialView = view === "teams" || view === "goals" ? view : "sessions";
   const { loaded, active, connection, profiles, select } = useSharedMachine();
   async function disconnect() {
     if (!connection) return;
@@ -18,10 +20,10 @@ export default function Sessions() {
     await removal;
     if (profiles.length === 1) router.replace("/pair");
   }
-  if (!loaded || !connection) return <SafeAreaView style={s.safe}><ActivityIndicator style={s.loading} color={theme.colors.forest} /></SafeAreaView>;
-  return <SafeAreaView style={s.safe}>
+  if (!loaded || !connection) return <SafeAreaView style={s.safe} edges={["top", "left", "right"]}><ActivityIndicator style={s.loading} color={theme.colors.forest} /></SafeAreaView>;
+  return <SafeAreaView style={s.safe} edges={["top", "left", "right"]}>
     <View style={s.fill}>
-      <Inbox key={active} connection={connection} machines={profiles} onSelectMachine={key => void select(key)}
+      <Inbox key={`${active}/${initialView}`} initialView={initialView} connection={connection} machines={profiles} onSelectMachine={key => void select(key)}
         onAddMachine={() => router.push({ pathname: "/pair", params: { pair: "true" } })} onDisconnect={() => void disconnect()} />
     </View>
   </SafeAreaView>;

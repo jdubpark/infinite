@@ -6,10 +6,10 @@ import type { Fact, FurOrder, Monkey } from "./model";
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
 
-export type TaskTone = "integrated" | "active" | "idle" | "blocked";
+export type TaskTone = "integrated" | "active" | "idle" | "waiting" | "blocked";
 export type BoardTask = { key: string; title: string; status: string; tone: TaskTone; owner?: { name: string; fur?: number; status?: string; state?: AgentState } };
 
-const TASK_TONE: Record<TeamTask["status"], TaskTone> = { pending: "idle", running: "active", waiting: "idle", integrated: "integrated", blocked: "blocked" };
+const TASK_TONE: Record<TeamTask["status"], TaskTone> = { pending: "idle", running: "active", waiting: "waiting", integrated: "integrated", blocked: "blocked" };
 
 export function boardTasks(
   team: { tasks: readonly Pick<TeamTask, "id" | "title" | "status" | "memberId">[]; members: readonly Pick<TeamMember, "memberId" | "title">[] },

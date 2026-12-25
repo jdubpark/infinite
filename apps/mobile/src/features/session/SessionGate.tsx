@@ -23,11 +23,11 @@ export function SessionGate({
       .then((value) => {
         if (!active) return;
         if (value) setSaved({ connection: value, machine });
-        else { setError("This machine is not paired. Return to Machines and connect it first."); }
+        else { setError("Pair this machine to open the session."); }
       })
       .catch(() =>
         setError(
-          "Could not open the saved connection. Return to Sessions and pair again.",
+          "Could not open the saved connection. Pair again.",
         ),
       );
     return () => { active = false; };
@@ -37,9 +37,12 @@ export function SessionGate({
       {connection && id ? (
         <View key={`${machine}/${id}`} style={s.safe}>{render(connection, id)}</View>
       ) : error ? (
-        <View><Text accessibilityRole="alert" style={s.error}>{error}</Text><Button title="Machines" onPress={() => router.replace("/")} /></View>
+        <View style={s.center}>
+          <Text accessibilityRole="alert" style={s.error}>{error}</Text>
+          <Button glyph="machine" title="Machines" onPress={() => router.replace("/")} />
+        </View>
       ) : (
-        <ActivityIndicator style={s.loading} />
+        <ActivityIndicator style={s.center} color={theme.colors.forest} />
       )}
     </SafeAreaView>
   );
@@ -47,11 +50,11 @@ export function SessionGate({
 
 const s = StyleSheet.create({
   safe: { flex: 1, backgroundColor: theme.colors.paper },
-  loading: { marginTop: 100 },
+  center: { flex: 1, justifyContent: "center", alignItems: "center", gap: 16, padding: theme.space.section },
   error: {
     color: theme.colors.error,
-    fontSize: 13,
-    lineHeight: 20,
-    padding: theme.space.section,
+    fontSize: 15,
+    lineHeight: 21,
+    textAlign: "center",
   },
 });

@@ -334,6 +334,22 @@ function assertStaleReceipt(stdout: string) {
   assert.equal(report.runs[0].exit, 0);
 }
 
+test("a remote tip that advances during the last local scan invalidates the receipt", t => {
+  const { repo, env } = capacityFixture(t, ["fixture-runner"]);
+  const run = spawnSync("python3", ["-c", `import runpy, sys
+main = runpy.run_path(sys.argv.pop(1))["main"]
+g = main.__globals__
+scan = g["local_snapshot_matches"]
+def advance(*args):
+    g["advertised_tip"] = lambda *_: "0" * 40
+    return scan(*args)
+g.update(local_snapshot_matches=advance, advertised_tip=lambda root, *_: g["git"](root, "rev-parse", "HEAD").decode().strip())
+sys.exit(main())`, client, "--require-tip", "origin", "main", "--project-command", "--", "true"],
+    { cwd: repo, env, encoding: "utf8", timeout: 30000 });
+  assert.equal(run.status, 3, run.stdout + run.stderr);
+  assertStaleReceipt(run.stdout);
+});
+
 test("a replay sends the same complete archive from the start on both transfers", () => {
   execFileSync("python3", ["-c", `import hashlib, os, runpy, sys, tempfile
 launcher = runpy.run_path(sys.argv[1])

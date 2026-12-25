@@ -29,7 +29,9 @@ FOCUSED_TEST_FILES = 20
 
 def slot_kind(mode: str, argv: list[str]) -> str:
     command = " ".join(argv)
-    broad = FULL_SUITE.search(command) or len(TEST_FILE.findall(command)) > FOCUSED_TEST_FILES
+    embedded = (arg for arg in argv if "run-tests.mjs" in arg and len(arg.split()) > 1)
+    broad = FULL_SUITE.search(command) or any(FULL_SUITE.search(arg) for arg in embedded)
+    broad = broad or len(TEST_FILE.findall(command)) > FOCUSED_TEST_FILES
     return "full" if mode != "npm" or broad else "focused"
 
 

@@ -81,7 +81,7 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
   }, [invalidateReads, invalidateReview]);
   const loadConflict = async (request: Mutation) => {
     const sequence = ++reviewSequence.current;
-    setError("The workspace changed. Review the saved record before resubmitting your draft.");
+    setError("");
     try {
       const latest = await workspaceApi<KnowledgeCatalog>(connection, workspaceId, `${base}/catalog`);
       const component = request.collection === "components" && request.id
@@ -144,6 +144,9 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
   const reviewedRevision = reviewedCatalog?.revision ?? null;
   const newerRevisionArrived = conflict && reviewedRevision !== null && catalog !== null && catalog.revision > reviewedRevision;
   const needsConflictReload = conflict && (reviewedRevision === null || newerRevisionArrived);
+  const conflictNote = busy ? "The workspace changed. Loading the saved record…"
+    : !reviewedCatalog ? "The workspace changed. Reload the catalog before resubmitting."
+    : "The workspace changed. Review the saved record before resubmitting your draft.";
   const effectiveDetail = review?.component ?? applyComponentOverride(detail, catalog);
   const mutate = async (request: Mutation) => {
     if (busy) return;
@@ -236,7 +239,8 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
     {error || readError ? <View accessibilityRole="alert" style={k.error}><Text style={k.errorText}>{error || readError}</Text></View> : null}
     {offline ? <Text style={k.note}>Offline · changes and refresh are disabled.</Text> : !owner ? <Text style={k.note}>{role ? "Read only · only the owner can edit or refresh." : "Checking access…"}</Text> : null}
     {pending ? <View style={k.pending}>
-      <Text style={k.note}>{conflict ? "Conflict draft · choose to submit against the latest revision." : "Unconfirmed save · retry uses the same request."}</Text>
+      {conflict ? <Text accessibilityRole="alert" style={k.errorText}>{conflictNote}</Text>
+        : <Text style={k.note}>Unconfirmed save · retry uses the same request.</Text>}
       {conflict ? <Text style={k.note}>Latest catalog revision: {newerRevisionArrived ? catalog.revision : reviewedRevision ?? "not loaded"} · draft revision: {pending.revision}. Resubmitting replaces the saved record with your draft.</Text> : null}
       {newerRevisionArrived ? <Text style={k.errorText}>Newer catalog revision (r{catalog.revision}) arrived. Reload catalog to review it before resubmitting.</Text> : null}
       {conflict && reviewedCatalog ? <CurrentSavedRecord catalog={reviewedCatalog} collection={editor?.collection ?? pending.collection} id={editor?.id ?? pending.id} repositories={repositories} components={index?.components ?? []} work={work} /> : null}

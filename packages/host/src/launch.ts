@@ -484,7 +484,7 @@ export function buildLaunch(
         ...(withEntryTools ? { INFINITE_TEAM_ENTRY_TOOLS: "1" } : {}),
       },
     } } }));
-    if (!headlessLaunch(provider, profile).allowlist.some(rule => /^mcp__infinite_team__(?:mission_)?report$/.test(rule)))
+    if (!headlessLaunch(provider, profile).allowlist.includes("mcp__infinite_team__report"))
       args.push("--allowedTools", "mcp__infinite_team__report");
   }
   if (team && provider === "codex") {

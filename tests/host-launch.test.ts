@@ -182,8 +182,11 @@ test("Claude team launch exposes only its scoped report helper, allows that one 
   }
   const listed = buildLaunch("claude", { command: "claude", args: ["--allowedTools=Read,mcp__infinite_team__report"] }, "task", hooks, relay, enabled, true).args;
   assert.equal(listed.filter(arg => arg.startsWith("--allowedTools")).length, 1);
+  const shared = buildLaunch("claude", { command: "claude", args: ["--allowedTools=Read,mcp__infinite_team__mission_report"] }, "task", hooks, relay, enabled, true).args;
+  assert.deepEqual(headlessLaunch("claude", { command: "claude", args: shared }).allowlist, ["Read", "mcp__infinite_team__mission_report", "mcp__infinite_team__report"]);
   const mission = missionCoordinatorLaunch("claude", profile);
-  assert.ok(!buildLaunch("claude", mission, "task", hooks, relay, enabled, true).args.includes("mcp__infinite_team__report"), "A mission coordinator keeps its own report tool");
+  const coordinator = headlessLaunch("claude", { command: "claude", args: buildLaunch("claude", mission, "task", hooks, relay, enabled, true).args }).allowlist;
+  assert.deepEqual(coordinator, [...headlessLaunch("claude", mission).allowlist, "mcp__infinite_team__report"]);
   assert.throws(() => buildLaunch("claude", profile, "task", null, relay, enabled, true), /report|hook/i);
 });
 

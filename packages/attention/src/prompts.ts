@@ -324,7 +324,7 @@ function detectWorkspaceTrust(clean: string[]): DetectedPrompt | null {
     acceptsText: false,
     multiSelect: false,
     pinned: pinnedAfter(clean, end),
-    fingerprint: JSON.stringify([title, paths, options.map((option) => option.label)]),
+    fingerprint: JSON.stringify(["workspace-trust", title, paths, options.map((option) => option.label)]),
     blockStart: start,
     blockEnd: end,
   };

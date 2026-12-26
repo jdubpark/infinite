@@ -323,12 +323,21 @@ test("a row that moves between the detail and the options changes the fingerprin
   }
 });
 
-test("a folder name keeps its spaces in the trust dialog's identity, and a panel row cannot become an option", () => {
-  const trust = (path: string) => detectPrompt([
-    "Quick safety check: Is this a project you created or one you trust?", path, "", "❯ 1. No, exit", "  2. Yes, I trust this folder",
-  ], "claude")!.fingerprint;
-  assert.equal(trust("/srv/my  app"), trust("/srv/my  app"));
-  assert.notEqual(trust("/srv/my app"), trust("/srv/my  app"));
+test("the trust dialog's identity keeps the spaces in a folder name and survives a redraw", () => {
+  const path = "/srv/infinite-data/workspaces/teams/run/members/member";
+  const trust = (folder: string, change = (line: string) => line) =>
+    detectPrompt(screen("claude-trust").map(line => change(line.replace(path, folder))), "claude")!;
+  const first = trust("/srv/my  app");
+  assert.equal(first.detail, "/srv/my  app");
+  const moved = trust("/srv/my  app", line => line === "❯ No, exit" ? "  No, exit" : line === "  Yes, I trust this folder" ? "❯ Yes, I trust this folder" : line);
+  assert.deepEqual([first.highlighted, moved.highlighted], [0, 1]);
+  assert.equal(moved.fingerprint, first.fingerprint);
+  assert.notEqual(trust("/srv/my app").fingerprint, first.fingerprint);
+  const numbered = trust("/srv/my  app", line => line === "❯ No, exit" ? "❯ 1. No, exit" : line === "  Yes, I trust this folder" ? "  2. Yes, I trust this folder" : line);
+  assert.notEqual(numbered.fingerprint, first.fingerprint);
+});
+
+test("a command row in the Claude Bash panel cannot stand in for an option", () => {
   const rule = "╌".repeat(60);
   const panel = (command: string[], labels: string[]) => detectPrompt([
     "─".repeat(60), " Bash command", " Check state", rule, ...command.map(line => ` │ ${line}`), rule, "", " Do you want to proceed?",

@@ -140,6 +140,7 @@ describe("mobile workspace navigation", () => {
       await detail.waitFor({ state: "detached" });
       assert.equal(await page.getByText(/Update required|This work is no longer available/).count(), 0);
       if (!brief) await page.getByText(/Offline · cached overview/).waitFor();
+      else await page.getByText("Could not verify workspace access. Pull to retry.").waitFor();
       await page.route(membership, route => route.fulfill({ json: { groups: [] } }));
       if (brief) await page.route(endpoint, route => route.fulfill({ status: 404, json: { code: "understanding-work" } }));
       await page.clock.fastForward(5100);
@@ -164,7 +165,17 @@ describe("mobile workspace navigation", () => {
     const { page, button } = await open("/understanding/library");
     t.after(() => page.close());
     let saved = { ...catalog, policy: { enabled: false, synthesis: true, delivery: true, intervalMinutes: 30, dailyJobLimit: 10 } };
-    await page.route("**/understanding/catalog", route => route.fulfill({ json: saved }));
+    const reviewing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    t.after(() => release.resolve());
+    await page.route("**/understanding/catalog", async route => {
+      const snapshot = saved;
+      if (snapshot.revision === 2) {
+        reviewing.resolve();
+        await release.promise;
+      }
+      await route.fulfill({ json: snapshot });
+    });
     const endpoint = "**/understanding/catalog/policy";
     await page.route(endpoint, route => {
       saved = { ...saved, revision: 2, policy: { ...saved.policy, synthesis: false } };
@@ -175,9 +186,13 @@ describe("mobile workspace navigation", () => {
     const first = page.waitForRequest(endpoint);
     await page.getByRole("switch", { name: "Automatic updates" }).click();
     const original = (await first).postDataJSON();
-    await page.getByText("Current saved record (r2)").waitFor();
+    await reviewing.promise;
+    const refreshed = page.waitForResponse("**/understanding/catalog");
     saved = { ...saved, revision: 3, policy: { ...saved.policy, intervalMinutes: 120, dailyJobLimit: 4 } };
     await page.clock.fastForward(5100);
+    await (await refreshed).finished();
+    release.resolve();
+    await page.getByText("Current saved record (r2)").waitFor();
     await button("Reload catalog").waitFor();
     assert.ok(await button("Resubmit draft").isDisabled());
     await button("Reload catalog").click();
@@ -205,8 +220,9 @@ describe("mobile workspace navigation", () => {
     const component = { ...reader, current: { ...reader.current, snapshotId: "source" } };
     await page.route("**/understanding/components/reader", route => route.fulfill({ json: { component, relationships: [], coverage: [], behaviors } }));
     await page.route("**/understanding/behaviors/open", route => route.fulfill({ json: behaviors[0] }));
+    const earlier = { ...run, id: "recent", state: "interrupted", finishedAt: observedAt };
     await page.route("**/understanding/behaviors/close", route => route.fulfill({ json: {
-      ...behaviors[1], status: "stale", runs: [{ ...run, id: "recent", state: "interrupted", finishedAt: "2026-01-01T00:01:00Z" }],
+      ...behaviors[1], status: "stale", runs: [earlier],
     } }));
     const endpoint = "**/understanding/behaviors/open/run";
     const release = Promise.withResolvers<void>();
@@ -235,6 +251,11 @@ describe("mobile workspace navigation", () => {
     await button("Source and plan revisions (0 files)").click();
     await page.getByText("Current source · source").waitFor();
     assert.ok(await recent.isVisible());
+    await page.route("**/understanding/components/reader", route => route.fulfill({ json: {
+      component, relationships: [], coverage: [], behaviors: [behaviors[0], { ...behaviors[1], status: "running", runs: [earlier, run] }],
+    } }));
+    await page.clock.fastForward(5100);
+    await button("Select run 2, running").waitFor();
   });
 
   test("a cached overview hides an unsaved project and preserves the original retry after a timeout", async t => {

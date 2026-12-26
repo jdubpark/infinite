@@ -54,6 +54,12 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
   const [selectedProject, setSelectedProject] = useState("");
   const [editor, setEditor] = useState<{ collection: string; id?: string; values: Fields; baseRevision: number } | null>(null);
   const readSequence = useRef(0);
+  const reviewSequence = useRef(0);
+  const receiveCatalog = useCallback((next: KnowledgeCatalog) => {
+    setCatalog(current => current && current.revision > next.revision ? current : next);
+  }, []);
+  const invalidateReview = useCallback(() => { reviewSequence.current++; }, []);
+  useEffect(() => invalidateReview, [connection, invalidateReview, suspended, workspaceId]);
   const shownComponent = useRef<string | undefined>(undefined);
   useEffect(() => {
     shownComponent.current = detail?.component.id;
@@ -66,26 +72,27 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
   const base = `/project-groups/${encodeURIComponent(workspaceId)}/understanding`;
   const clearDeniedState = useCallback(() => {
     invalidateReads();
+    invalidateReview();
     hasPendingOrConflict.current = false;
     setCatalog(null); setIndex(null); setGenerated(null); setGeneratedError(""); setMaintenance(null); setRole(null);
     setPending(null); setConflict(false); setReview(undefined); setEditor(null); setPendingRuns({});
     setReadError("");
     setError("This device cannot make that change. Pull to refresh access.");
-  }, [invalidateReads]);
+  }, [invalidateReads, invalidateReview]);
   const loadConflict = async (request: Mutation) => {
-    const sequence = ++readSequence.current;
+    const sequence = ++reviewSequence.current;
+    setError("The workspace changed. Review the saved record before resubmitting your draft.");
     try {
       const latest = await workspaceApi<KnowledgeCatalog>(connection, workspaceId, `${base}/catalog`);
       const component = request.collection === "components" && request.id
         ? await workspaceApi<ComponentDetail>(connection, workspaceId, `${base}/components/${encodeURIComponent(request.id)}`)
         : undefined;
-      if (sequence !== readSequence.current) return;
+      if (sequence !== reviewSequence.current) return;
       if (component && component.component.id !== request.id) throw new Error("The host returned a different component.");
-      setCatalog(latest);
+      receiveCatalog(latest);
       setReview({ catalog: latest, component });
-      setError("The workspace changed. Review the saved record before resubmitting your draft.");
     } catch (cause) {
-      if (sequence !== readSequence.current) return;
+      if (sequence !== reviewSequence.current) return;
       if (cause instanceof ApiError && [401, 403].includes(cause.status)) clearDeniedState();
       else setError("The current record could not be loaded. Reload before resubmitting your draft.");
     }
@@ -100,7 +107,7 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
         area === "catalog" ? loadGenerated(connection, workspaceId, base) : null,
       ]);
       if (sequence !== readSequence.current) return;
-      setCatalog(nextCatalog);
+      receiveCatalog(nextCatalog);
       setIndex(nextIndex);
       if (nextGenerated?.data) { setGenerated(nextGenerated.data); setGeneratedError(""); }
       else if (nextGenerated) setGeneratedError(`From work could not be refreshed: ${nextGenerated.error}`);
@@ -112,7 +119,7 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
       if (cause instanceof ApiError && [401, 403].includes(cause.status)) clearDeniedState();
       else setReadError(cause instanceof Error ? cause.message : "Workspace knowledge could not be loaded.");
     }
-  }, [area, base, clearDeniedState, connection, workspaceId]);
+  }, [area, base, clearDeniedState, connection, receiveCatalog, workspaceId]);
 
   useEffect(() => {
     let current = true;
@@ -140,6 +147,7 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
   const effectiveDetail = review?.component ?? applyComponentOverride(detail, catalog);
   const mutate = async (request: Mutation) => {
     if (busy) return;
+    invalidateReview();
     setBusy(true); setError(""); setConflict(false); setReview(undefined);
     try {
       const suffix = `${base}/catalog/${request.collection}${request.id ? `/${encodeURIComponent(request.id)}` : ""}`;
@@ -147,7 +155,7 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
       const next = await workspaceApi<KnowledgeCatalog>(connection, workspaceId, suffix, { method: "POST", body });
       invalidateReads();
       hasPendingOrConflict.current = false;
-      setCatalog(next); setPending(null); setConflict(false); setReview(undefined); setEditor(null);
+      receiveCatalog(next); setPending(null); setConflict(false); setReview(undefined); setEditor(null);
       onCatalogSaved?.();
       await refreshReads();
     } catch (cause) {
@@ -248,7 +256,7 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
           void mutate({ ...pending, value: nextValue, requestId: Crypto.randomUUID(), revision: reviewedRevision });
         }} />
         {needsConflictReload ? <Button compact secondary title="Reload catalog" disabled={busy || offline} onPress={() => void reloadConflictCatalog()} /> : null}
-        <Button compact secondary title="Discard draft" disabled={busy} onPress={() => { hasPendingOrConflict.current = false; setPending(null); setConflict(false); setReview(undefined); setEditor(null); setError(""); }} />
+        <Button compact secondary title="Discard draft" disabled={busy} onPress={() => { invalidateReview(); hasPendingOrConflict.current = false; setPending(null); setConflict(false); setReview(undefined); setEditor(null); setError(""); }} />
       </View>
     </View> : null}
     {editor && owner ? <CatalogEditor collection={editor.collection} id={editor.id} values={editor.values}

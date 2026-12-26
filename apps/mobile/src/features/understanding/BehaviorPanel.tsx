@@ -13,19 +13,18 @@ type ModelSide = "current" | "planned";
 type PendingRun = { behaviorId: string; requestId: string; revision: number };
 const sides: SegmentOption<ModelSide>[] = [{ value: "current", label: "Current" }, { value: "planned", label: "Planned" }];
 const renderValue = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value);
-const sortRuns = (runs: KnowledgeBehavior["runs"]) => [...runs].sort((a, b) => a.startedAt.localeCompare(b.startedAt));
-function behaviorRank(item: KnowledgeBehavior): string {
-  const latest = sortRuns(item.runs).at(-1);
-  return [
-    String(item.revision).padStart(10, "0"),
-    item.updatedAt,
-    latest?.startedAt ?? "",
-    latest?.finishedAt ?? "",
-    String(item.runs.length).padStart(6, "0"),
-    latest ? (latest.state === "running" ? "0" : "1") : "0",
-    latest?.id ?? "",
-  ].join("\u0000");
+function compareBehaviors(left: KnowledgeBehavior, right: KnowledgeBehavior) {
+  const definition = left.revision - right.revision || Date.parse(left.updatedAt) - Date.parse(right.updatedAt);
+  if (definition) return definition;
+  const a = left.runs.at(-1);
+  const b = right.runs.at(-1);
+  if (!a || !b) return left.runs.length - right.runs.length;
+  if (a.id === b.id) return Number(a.state !== "running") - Number(b.state !== "running");
+  if (left.runs.some(run => run.id === b.id)) return 1;
+  if (right.runs.some(run => run.id === a.id)) return -1;
+  return Date.parse(a.startedAt) - Date.parse(b.startedAt) || left.runs.length - right.runs.length;
 }
+
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
@@ -66,7 +65,7 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
   const behavior = (() => {
     if (!remoteState || remoteState.value.id !== activeId) return listedBehavior;
     if (!listedBehavior) return remoteState.value;
-    const diff = behaviorRank(remoteState.value).localeCompare(behaviorRank(listedBehavior));
+    const diff = compareBehaviors(remoteState.value, listedBehavior);
     if (diff !== 0) return diff > 0 ? remoteState.value : listedBehavior;
     return listedBehavior === remoteState.listedRef ? remoteState.value : listedBehavior;
   })();
@@ -79,7 +78,7 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
     }
     revisionById.current.set(next.id, next.revision);
     const currentListed = listedBehaviorRef.current;
-    setRemoteState(current => current && current.value.id === next.id && behaviorRank(next).localeCompare(behaviorRank(current.value)) < 0
+    setRemoteState(current => current && current.value.id === next.id && compareBehaviors(next, current.value) < 0
       ? current
       : { value: next, listedRef: currentListed });
   }, [componentId]);
@@ -115,7 +114,7 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
     return () => clearInterval(timer);
   }, [activeId, isRunning, paused, refreshBehavior]);
 
-  const runs = useMemo(() => sortRuns(behavior?.runs ?? []), [behavior?.runs]);
+  const runs = behavior?.runs ?? [];
   const defaultRun = runs.filter(run => run.definitionRevision === behavior?.revision).at(-1) ?? runs.at(-1) ?? null;
   const selectedRun = runs.find(run => run.id === selectedRunId) ?? defaultRun;
   const model: BehaviorModel | null = !behavior ? null : side === "current" ? behavior.definition.current : behavior.definition.planned;

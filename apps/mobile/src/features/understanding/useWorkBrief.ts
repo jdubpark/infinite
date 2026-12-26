@@ -4,9 +4,10 @@ import { ApiError, type Connection, type Me } from "../../api/client";
 import { closeWorkspace, workspaceApi, workspaceScope, workspaceStatusAfter404 } from "./WorkspaceAccess";
 import { usePoll } from "../../api/usePoll";
 
+export type WorkBriefFailure = "missing" | "upgrade" | "denied" | "unavailable";
 export type WorkBriefResult =
   | { scope: string; state: "ready"; brief: WorkBrief; canRefresh: boolean }
-  | { scope: string; state: "missing" | "upgrade" | "denied"; error: string };
+  | { scope: string; state: WorkBriefFailure; error: string };
 
 export type RefreshState = "idle" | "sent" | "denied" | "failed";
 
@@ -41,8 +42,8 @@ export function useWorkBrief(connection: Connection, workspaceId: string, workId
     return REFRESH_ROLES.includes(roleFor.current.role);
   };
 
-  const poll = usePoll<WorkBriefResult | null>(async () => {
-    const fail = (state: "missing" | "upgrade" | "denied", error: string): WorkBriefResult => ({ scope, state, error });
+  const poll = usePoll<WorkBriefResult>(async () => {
+    const fail = (state: WorkBriefFailure, error: string): WorkBriefResult => ({ scope, state, error });
     let brief: WorkBrief;
     try {
       brief = await workspaceApi<WorkBrief>(connection, workspaceId, base);
@@ -53,9 +54,9 @@ export function useWorkBrief(connection: Connection, workspaceId: string, workId
           closeWorkspace(connection, workspaceId, "missing");
           return fail("missing", "This workspace is no longer available on this machine.");
         }
-        if (status === "unsupported") return fail("upgrade", "Update this host to read work briefs.");
+        if (status === "unknown") return fail("unavailable", "Could not verify workspace access. Pull to retry.");
         if (status === "present" && error.code === "understanding-work") return fail("missing", "This work is no longer available.");
-        return null;
+        return fail("upgrade", "Update this host to read work briefs.");
       }
       if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
         return fail("denied", "This device no longer has access to this workspace.");

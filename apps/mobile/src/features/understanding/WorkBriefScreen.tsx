@@ -9,7 +9,7 @@ import { theme } from "../../theme";
 import { WorkspaceAccess } from "./WorkspaceAccess";
 import { SectionMenu } from "./SectionMenu";
 import { BlockView } from "./blocks";
-import { useWorkBrief, type RefreshState } from "./useWorkBrief";
+import { useWorkBrief, type RefreshState, type WorkBriefFailure } from "./useWorkBrief";
 
 type BriefProps = { connection: Connection; workspaceId: string; workId: string; machine?: string };
 
@@ -55,7 +55,7 @@ function BriefContent({ connection, workspaceId, workId, machine }: BriefProps) 
   return <View style={s.fill}>
     <TopBar backLabel="workspace" onBack={back} title="Work brief"
       right={<>
-        <LiveStatus online={poll.online && brief !== null} loading={poll.loading} seen={poll.seen} stale={poll.stale} />
+        {unavailable ? null : <LiveStatus online={poll.online && brief !== null} loading={poll.loading} seen={poll.seen} stale={poll.stale} />}
         {sections.length > 1 ? <SectionMenu compact title="Jump to a section" selected={active} onSelect={jump}
           options={sections.map(section => ({ value: section.id, label: sectionLabel(section) }))} /> : null}
       </>} />
@@ -176,7 +176,7 @@ function sourceRoute(kind: WorkBrief["kind"]): "/mission/[id]" | "/team/[id]" | 
   return kind === "mission" ? "/mission/[id]" : kind === "team" ? "/team/[id]" : "/goal/[id]";
 }
 
-function unavailableTitle(state: "missing" | "upgrade" | "denied"): string {
+function unavailableTitle(state: WorkBriefFailure): string {
   return state === "upgrade" ? "Update required" : state === "denied" ? "Access unavailable" : "Work unavailable";
 }
 

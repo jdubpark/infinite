@@ -445,7 +445,7 @@ existing run save. Neither starts a command, model call or notification.
 
 Member entry tools are off by default. `config.teams.blackboard.tools` turns them on. The switch has no default, and it is part of the routine digest, so a routine blocks when it changes. A run pins the switch at creation only when it is `true` and the evidence store is ready. A run created otherwise keeps today's prompts and context files for its whole life. With the switch on, project managers, scouts, implementers, integrators, and reviewers get three tools: `entry_post`, `entry_list`, and `entry_get`. A post is one of `contract`, `finding`, `blocker`, or `handoff`, and a handoff needs the author's own task. Every member entry is a claim by its member, and it never changes an assignment, a scope, or the reporting rules. The session worker refuses a post that holds a private key, a known access token shape, the member's hook token or hook address, or a credential the host gave the session (a GitHub grant, an egress proxy password); the refusal names the field and never repeats the text. Caps per attempt: 20 posts and 64 KiB of bodies, 12 KiB per body, 16 KiB per request, and 256 KiB served across reads, with 200 read calls. A run holds at most 400 member entries. A member's context file carries a digest of at most 4,096 bytes. The owner withdraws an entry with `infinite team entry TEAM_ID ENTRY_ID withdraw`. Members then stop listing and getting it, and the owner still reads its body. The member tools declare their result types in `tools/list`, so a member's program can read a result's fields without printing it first. Each write result also carries its receipt sentence in `message`, because some clients show the model only the structured result.
 
-The host adds `--allowedTools` only for Claude scouts: the built-in read tools, `report`, and the three entry tools when they are on. For other Claude members the entry tools follow the profile's permission mode, as `report` does. A Claude profile whose own arguments set an allow-list must name `mcp__infinite_team__entry_post`, `mcp__infinite_team__entry_list`, and `mcp__infinite_team__entry_get`, or the provider refuses the three tools.
+The host adds `--allowedTools` for Claude scouts: the built-in read tools, `report`, and the three entry tools when they are on. For every other Claude member it adds `report` only, so the member can submit its final report without a permission prompt. Their entry tools follow the profile's permission mode. A Claude profile whose own arguments set an allow-list must name `mcp__infinite_team__entry_post`, `mcp__infinite_team__entry_list`, and `mcp__infinite_team__entry_get`. Without those names the profile's permission mode decides the three tools, by a prompt or by a refusal.
 
 ## Workspace retention
 
@@ -4743,9 +4743,11 @@ Claude Code and Codex team members receive a scoped MCP report tool
 Codex); OpenCode and other helper-command providers receive a command that
 accepts JSON on standard input. Reports include `plan`, `explore`,
 `findings`, `no-change`, `escalate`, `result`, `review`, `question`, and `blocked`;
-each role has a permitted subset. The report tool follows the configured provider
-profile, except for the dedicated permission coordinator: its constrained launch
-allows only its assignment's authenticated report tool. This keeps report JSON
+each role has a permitted subset. The host allows the report tool in advance for
+Claude Code and Codex members, because it is the only way a member can finish. A
+deny rule in the operator's profile still wins. The grant covers no
+other tool. The dedicated permission coordinator's constrained
+launch allows its assignment's report tool and the profile's own allow rules. This keeps report JSON
 out of Claude's shell-command parsing while preserving worker permission checks.
 The detached worker authenticates the report, validates its run,
 member and revision binding, and writes it to the encrypted journal before

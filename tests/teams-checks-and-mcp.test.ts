@@ -322,6 +322,7 @@ test("mixed teams pin real worker launches across configuration changes, restart
       if (expected.provider === "claude") {
         assert.equal(args[args.indexOf("--effort") + 1], expected.effort);
         assert.ok(args.includes("--mcp-config"));
+        assert.equal(args[args.indexOf("mcp__infinite_team__report") - 1], "--allowedTools", member.role);
       } else if (expected.provider === "codex") {
         const effortIndex = args.indexOf(`model_reasoning_effort="${expected.effort}"`);
         assert.ok(effortIndex > 0);

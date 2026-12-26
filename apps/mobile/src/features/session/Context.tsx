@@ -186,49 +186,52 @@ function ContextEditorScreen({ editor, online, onChange, onCancel, onSave, onUse
   const conflict = editor ? conflictMessage(editor.conflict) : undefined;
   return <Modal visible={editor !== null} animationType={reduced === false ? "slide" : "none"} presentationStyle="fullScreen" statusBarTranslucent navigationBarTranslucent onRequestClose={onCancel}>
     {editor ? <View accessibilityViewIsModal onAccessibilityEscape={onCancel}
-      style={[s.screen, { paddingTop: insets.top + 8, paddingBottom: Math.max(insets.bottom, keyboard) + 12, paddingLeft: insets.left + 16, paddingRight: insets.right + 16 }]}>
-      <View style={s.bar}>
-        <Button secondary title="Cancel" disabled={editor.saving} onPress={onCancel} />
-        <Text accessibilityRole="header" style={s.barTitle} numberOfLines={1}>Shared context</Text>
-        <Button busy={editor.saving} title="Save" disabled={!canSave(editor, online)} onPress={onSave} />
-      </View>
-      <Text style={s.note}>
-        v{editor.base.version} · {remaining(editor).toLocaleString()} characters left{isDirty(editor) ? " · unsaved changes" : ""}{online ? "" : " · offline, saving paused"}
-      </Text>
-      {conflict ? <View accessibilityLiveRegion="polite" style={s.conflict}>
-        <Text style={s.warning}>{conflict}</Text>
-        {editor.conflict && editor.conflict !== "loading" ? <View style={s.actions}>
-          <Button compact secondary title="Load newer text" onPress={onUseNewer} />
-          <Button compact secondary title="Save mine" disabled={!online} onPress={onSaveMine} />
+      style={[s.screen, { paddingTop: insets.top + theme.space.compact, paddingBottom: Math.max(insets.bottom, keyboard) + theme.space.row, paddingLeft: insets.left, paddingRight: insets.right }]}>
+      <View style={s.screenBody}>
+        <View style={s.bar}>
+          <Button secondary title="Cancel" disabled={editor.saving} onPress={onCancel} />
+          <Text accessibilityRole="header" style={s.barTitle} numberOfLines={1}>Shared context</Text>
+          <Button busy={editor.saving} title="Save" disabled={!canSave(editor, online)} onPress={onSave} />
+        </View>
+        <Text style={s.note}>
+          v{editor.base.version} · {remaining(editor).toLocaleString()} characters left{isDirty(editor) ? " · unsaved changes" : ""}{online ? "" : " · offline, saving paused"}
+        </Text>
+        {conflict ? <View accessibilityLiveRegion="polite" style={s.conflict}>
+          <Text style={s.warning}>{conflict}</Text>
+          {editor.conflict && editor.conflict !== "loading" ? <View style={s.actions}>
+            <Button compact secondary title="Load newer text" onPress={onUseNewer} />
+            <Button compact secondary title="Save mine" disabled={!online} onPress={onSaveMine} />
+          </View> : null}
         </View> : null}
-      </View> : null}
-      {editor.error ? <Text accessibilityRole="alert" style={s.error}>{editor.error}</Text> : null}
-      {editor.invalidated ? <>
-        <Text accessibilityRole="alert" style={s.warning}>The repository needs review. This draft cannot be saved. Copy any text you need, then close the editor and start a new edit after review.</Text>
-        <ScrollView style={s.fill}><Text selectable style={s.block}>{editor.draft}</Text></ScrollView>
-      </> : <TextInput accessibilityLabel="Shared project context" value={editor.draft} onChangeText={onChange} editable={!editor.saving}
-        multiline autoFocus maxLength={CONTEXT_LIMIT} scrollEnabled textAlignVertical="top" style={s.field}
-        placeholder="Context for new sessions…" placeholderTextColor={theme.colors.placeholder} />}
+        {editor.error ? <Text accessibilityRole="alert" style={s.error}>{editor.error}</Text> : null}
+        {editor.invalidated ? <>
+          <Text accessibilityRole="alert" style={s.warning}>The repository needs review. This draft cannot be saved. Copy any text you need, then close the editor and start a new edit after review.</Text>
+          <ScrollView style={s.fill}><Text selectable style={s.block}>{editor.draft}</Text></ScrollView>
+        </> : <TextInput accessibilityLabel="Shared project context" value={editor.draft} onChangeText={onChange} editable={!editor.saving}
+          multiline autoFocus maxLength={CONTEXT_LIMIT} scrollEnabled textAlignVertical="top" style={s.field}
+          placeholder="Context for new sessions…" placeholderTextColor={theme.colors.placeholder} />}
+      </View>
     </View> : null}
   </Modal>;
 }
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
-  body: { gap: 22, paddingVertical: 14 },
-  section: { gap: 8 },
-  row: { flexDirection: "row", alignItems: "center", gap: 8 },
-  heading: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
-  subheading: { fontSize: 14, fontWeight: "600", color: theme.colors.ink, marginTop: 6 },
-  note: { fontSize: 12, lineHeight: 19, color: theme.colors.mutedInk },
-  warning: { fontSize: 13, lineHeight: 20, color: theme.colors.warningInk },
-  error: { fontSize: 13, lineHeight: 20, color: theme.colors.error },
-  success: { fontSize: 13, lineHeight: 20, color: theme.colors.secondaryInk },
-  block: { fontFamily: theme.mono, fontSize: 12, lineHeight: 18, color: theme.colors.screenInk, backgroundColor: theme.colors.screenSurface, borderRadius: theme.radius.control, padding: 12, overflow: "hidden" },
-  screen: { flex: 1, gap: 10, backgroundColor: theme.colors.canvas },
-  bar: { flexDirection: "row", alignItems: "center", gap: 10 },
-  barTitle: { flex: 1, textAlign: "center", fontSize: 16, fontWeight: "600", color: theme.colors.ink },
-  conflict: { gap: 8, padding: 12, borderRadius: theme.radius.panel, backgroundColor: theme.colors.warningSurface },
-  actions: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  field: { flex: 1, borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.control, padding: 14, color: theme.colors.ink, backgroundColor: theme.colors.paper, fontSize: 15, lineHeight: 22 },
+  body: { gap: theme.space.section, paddingVertical: theme.space.row },
+  section: { gap: theme.space.compact },
+  row: { flexDirection: "row", alignItems: "center", gap: theme.space.compact },
+  heading: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
+  subheading: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink, marginTop: theme.space.iconGap },
+  note: { ...theme.type.caption, color: theme.colors.mutedInk },
+  warning: { ...theme.type.label, color: theme.colors.warningInk },
+  error: { ...theme.type.label, color: theme.colors.error },
+  success: { ...theme.type.label, color: theme.colors.secondaryInk },
+  block: { fontFamily: theme.mono, ...theme.type.caption, color: theme.colors.screenInk, backgroundColor: theme.colors.screenSurface, borderRadius: theme.radius.control, padding: theme.space.row, overflow: "hidden" },
+  screen: { flex: 1, backgroundColor: theme.colors.canvas },
+  screenBody: { flex: 1, ...theme.frame.reading, gap: theme.space.compact, paddingHorizontal: theme.space.inset },
+  bar: { flexDirection: "row", alignItems: "center", gap: theme.space.compact },
+  barTitle: { flex: 1, textAlign: "center", ...theme.type.body, fontWeight: "600", color: theme.colors.ink },
+  conflict: { gap: theme.space.compact, padding: theme.space.row, borderRadius: theme.radius.panel, backgroundColor: theme.colors.warningSurface },
+  actions: { flexDirection: "row", flexWrap: "wrap", gap: theme.space.compact },
+  field: { flex: 1, borderWidth: theme.stroke.thin, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.control, padding: theme.space.inset, color: theme.colors.ink, backgroundColor: theme.colors.paper, ...theme.type.compact },
 });

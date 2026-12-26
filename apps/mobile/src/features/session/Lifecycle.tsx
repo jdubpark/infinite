@@ -110,7 +110,7 @@ export function Lifecycle({ connection, session, role, online, control, refresh,
   </View>;
 }
 const s = StyleSheet.create({
-  area: { gap: 6, marginTop: 8 },
-  row: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
-  note: { color: theme.colors.warningInk, fontSize: 13, lineHeight: 19 },
+  area: { gap: theme.space.iconGap, marginTop: theme.space.compact },
+  row: { flexDirection: "row", flexWrap: "wrap", gap: theme.space.iconGap },
+  note: { color: theme.colors.warningInk, ...theme.type.label },
 });

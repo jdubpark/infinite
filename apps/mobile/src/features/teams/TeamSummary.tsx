@@ -25,7 +25,7 @@ function Bullets({ title, items, limit = 3 }: { title: string; items: string[]; 
     {(open ? shown : shown.slice(0, limit)).map((item, index) => <View key={index} style={s.bullet}>
       <View style={s.dot} /><Text selectable style={[t.body, s.fill]}>{item}</Text>
     </View>)}
-    {shown.length > limit ? <Pressable accessibilityRole="button" onPress={() => setOpen(value => !value)} hitSlop={8} style={s.more}>
+    {shown.length > limit ? <Pressable accessibilityRole="button" onPress={() => setOpen(value => !value)} style={s.more}>
       <Text style={s.moreText}>{open ? "Fewer" : `${shown.length - limit} more`}</Text>
     </Pressable> : null}
   </View>;
@@ -97,7 +97,7 @@ export function UnderstandingSummary({ connection, team }: { connection: Connect
         <Text style={s.heading}>Review first<Text style={s.count}>{`  ${brief.review.length}`}</Text></Text>
         {brief.review.map((item, index) => <View key={index} style={s.review}>
           <View style={s.reviewHead}>
-            <Text style={s.rank}>{index + 1}</Text>
+            <View style={s.rankBadge}><Text style={s.rank}>{index + 1}</Text></View>
             <Text selectable style={[t.strong, s.fill]} numberOfLines={2}>{item.area}</Text>
             {item.priority ? <Text style={[s.priority, item.priority === "high" && s.priorityHigh]}>{item.priority}</Text> : null}
           </View>
@@ -149,28 +149,29 @@ export function AgentLog({ connection, member, live, onOpen, onStaleChange }: { 
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
-  summary: { gap: 10 },
-  head: { flexDirection: "row", alignItems: "center", gap: 8 },
-  mark: { width: 20, height: 20, borderRadius: 6, backgroundColor: theme.colors.forest, alignItems: "center", justifyContent: "center" },
-  markText: { fontSize: 12, fontWeight: "800", color: theme.colors.white, includeFontPadding: false },
-  engine: { fontSize: 13, fontWeight: "700", color: theme.colors.ink },
-  group: { gap: 6 },
-  heading: { fontSize: 13, fontWeight: "700", color: theme.colors.ink },
+  summary: { gap: theme.space.compact },
+  head: { flexDirection: "row", alignItems: "center", gap: theme.space.compact },
+  mark: { width: theme.icon.action, height: theme.icon.action, borderRadius: theme.radius.small, backgroundColor: theme.colors.forest, alignItems: "center", justifyContent: "center" },
+  markText: { ...theme.type.caption, fontWeight: "800", color: theme.colors.white, includeFontPadding: false },
+  engine: { ...theme.type.label, fontWeight: "700", color: theme.colors.ink },
+  group: { gap: theme.space.iconGap },
+  heading: { ...theme.type.label, fontWeight: "700", color: theme.colors.ink },
   count: { fontWeight: "400", color: theme.colors.mutedInk },
-  bullet: { flexDirection: "row", gap: 9, alignItems: "flex-start" },
-  dot: { width: 5, height: 5, borderRadius: 3, marginTop: 8, backgroundColor: theme.colors.fieldRule },
-  more: { paddingVertical: 2, alignSelf: "flex-start" },
-  moreText: { fontSize: 13, fontWeight: "600", color: theme.colors.forest },
-  review: { gap: 3, paddingTop: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule },
-  reviewHead: { flexDirection: "row", alignItems: "center", gap: 8 },
-  rank: { width: 20, height: 20, borderRadius: 10, textAlign: "center", lineHeight: 20, fontSize: 11, fontWeight: "700", color: theme.colors.white, backgroundColor: theme.colors.forest, overflow: "hidden" },
-  priority: { fontSize: 10, fontWeight: "700", textTransform: "uppercase", color: theme.colors.mutedInk, backgroundColor: theme.colors.screenSurface, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, overflow: "hidden" },
+  bullet: { flexDirection: "row", gap: theme.space.compact, alignItems: "flex-start" },
+  dot: { width: theme.size.dot, height: theme.size.dot, borderRadius: theme.radius.capsule, marginTop: theme.space.compact, backgroundColor: theme.colors.fieldRule },
+  more: { minHeight: theme.size.target, minWidth: theme.size.target, justifyContent: "center", alignSelf: "flex-start" },
+  moreText: { ...theme.type.label, fontWeight: "600", color: theme.colors.forest },
+  review: { gap: theme.space.tight, paddingTop: theme.space.compact, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule },
+  reviewHead: { flexDirection: "row", alignItems: "center", gap: theme.space.compact },
+  rankBadge: { minWidth: theme.icon.action, minHeight: theme.icon.action, paddingHorizontal: theme.space.micro, borderRadius: theme.radius.capsule, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.forest },
+  rank: { textAlign: "center", ...theme.type.caption, fontWeight: "700", color: theme.colors.white, includeFontPadding: false },
+  priority: { ...theme.type.caption, fontWeight: "700", textTransform: "uppercase", color: theme.colors.mutedInk, backgroundColor: theme.colors.screenSurface, paddingHorizontal: theme.space.iconGap, paddingVertical: theme.space.micro, borderRadius: theme.radius.small, overflow: "hidden" },
   priorityHigh: { color: theme.colors.warningInk, backgroundColor: theme.colors.warningSurface },
-  question: { fontSize: 13, lineHeight: 19, color: theme.colors.secondaryInk, fontStyle: "italic" },
-  log: { gap: 8, paddingBottom: 10 },
-  screen: { borderRadius: theme.radius.panel, backgroundColor: theme.colors.terminalSurface, maxHeight: 260 },
-  screenContent: { padding: 12 },
-  screenText: { fontFamily: theme.mono, fontSize: 11, lineHeight: 16, color: theme.colors.terminalInk },
-  event: { flexDirection: "row", gap: 10 },
-  eventTime: { width: 64, fontSize: 11, lineHeight: 17, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
+  question: { ...theme.type.label, color: theme.colors.secondaryInk, fontStyle: "italic" },
+  log: { gap: theme.space.compact, paddingBottom: theme.space.row },
+  screen: { borderRadius: theme.radius.panel, backgroundColor: theme.colors.terminalSurface, maxHeight: theme.size.recordMax },
+  screenContent: { padding: theme.space.row },
+  screenText: { fontFamily: theme.mono, ...theme.type.caption, color: theme.colors.terminalInk },
+  event: { flexDirection: "row", gap: theme.space.compact },
+  eventTime: { width: theme.size.compactColumn, ...theme.type.caption, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
 });

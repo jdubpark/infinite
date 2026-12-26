@@ -13,4 +13,4 @@ export default function UnderstandingRoute() {
   return <SafeAreaView style={s.fill}><UnderstandingWorkspace key={`${connection.id ?? connection.url}|${connection.url}|${connection.relay?.machineId ?? "direct"}:${id}`} connection={connection} workspaceId={id} /></SafeAreaView>;
 }
 
-const s = StyleSheet.create({ fill: { flex: 1, backgroundColor: theme.colors.paper }, loading: { marginTop: 100 }, note: { padding: 20, color: theme.colors.mutedInk } });
+const s = StyleSheet.create({ fill: { flex: 1, backgroundColor: theme.colors.paper }, loading: { marginTop: theme.space.open }, note: { padding: theme.space.group, color: theme.colors.mutedInk } });

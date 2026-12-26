@@ -13,7 +13,18 @@ type ModelSide = "current" | "planned";
 type PendingRun = { behaviorId: string; requestId: string; revision: number };
 const sides: SegmentOption<ModelSide>[] = [{ value: "current", label: "Current" }, { value: "planned", label: "Planned" }];
 const renderValue = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value);
-const sortRuns = (runs: KnowledgeBehavior["runs"]) => [...runs].sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+function compareBehaviors(left: KnowledgeBehavior, right: KnowledgeBehavior) {
+  const definition = left.revision - right.revision || Date.parse(left.updatedAt) - Date.parse(right.updatedAt);
+  if (definition) return definition;
+  const a = left.runs.at(-1);
+  const b = right.runs.at(-1);
+  if (!a || !b) return left.runs.length - right.runs.length;
+  if (a.id === b.id) return Number(a.state !== "running") - Number(b.state !== "running");
+  if (left.runs.some(run => run.id === b.id)) return 1;
+  if (right.runs.some(run => run.id === a.id)) return -1;
+  return Date.parse(a.startedAt) - Date.parse(b.startedAt) || left.runs.length - right.runs.length;
+}
+
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
@@ -30,7 +41,7 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
 }) {
   const listed = useMemo(() => (behaviors ?? []).filter(item => item.definition.componentId === componentId), [behaviors, componentId]);
   const [selectedId, setSelectedId] = useState(() => listed[0]?.id ?? "");
-  const [remoteBehavior, setRemoteBehavior] = useState<KnowledgeBehavior | null>(null);
+  const [remoteState, setRemoteState] = useState<{ value: KnowledgeBehavior; listedRef: KnowledgeBehavior | null } | null>(null);
   const [side, setSide] = useState<ModelSide>("current");
   const [selectedRunId, setSelectedRunId] = useState("");
   const [selectedPropertyId, setSelectedPropertyId] = useState("");
@@ -45,10 +56,19 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
   const revisionById = useRef(new Map<string, number>());
   const base = `/project-groups/${encodeURIComponent(workspaceId)}/understanding`;
   const activeId = listed.some(item => item.id === selectedId) ? selectedId : listed[0]?.id ?? "";
+  const pendingRun = pendingRuns[activeId] ?? null;
   const activeIdRef = useRef(activeId);
   useEffect(() => { activeIdRef.current = activeId; }, [activeId]);
   const listedBehavior = listed.find(item => item.id === activeId) ?? null;
-  const behavior = remoteBehavior?.id === activeId && (!listedBehavior || remoteBehavior.revision > listedBehavior.revision || (remoteBehavior.revision === listedBehavior.revision && remoteBehavior.updatedAt >= listedBehavior.updatedAt)) ? remoteBehavior : listedBehavior;
+  const listedBehaviorRef = useRef(listedBehavior);
+  useEffect(() => { listedBehaviorRef.current = listedBehavior; }, [listedBehavior]);
+  const behavior = (() => {
+    if (!remoteState || remoteState.value.id !== activeId) return listedBehavior;
+    if (!listedBehavior) return remoteState.value;
+    const diff = compareBehaviors(remoteState.value, listedBehavior);
+    if (diff !== 0) return diff > 0 ? remoteState.value : listedBehavior;
+    return listedBehavior === remoteState.listedRef ? remoteState.value : listedBehavior;
+  })();
 
   const acceptBehavior = useCallback((next: KnowledgeBehavior) => {
     if (next.definition.componentId !== componentId) return;
@@ -57,7 +77,10 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
       setSelectedRunId(""); setSelectedPropertyId(""); setTraceIndex(0); setFocusedState(""); setFocusedTransition("");
     }
     revisionById.current.set(next.id, next.revision);
-    setRemoteBehavior(next);
+    const currentListed = listedBehaviorRef.current;
+    setRemoteState(current => current && current.value.id === next.id && compareBehaviors(next, current.value) < 0
+      ? current
+      : { value: next, listedRef: currentListed });
   }, [componentId]);
 
   const refreshBehavior = useCallback(async (id: string, quiet = false) => {
@@ -72,7 +95,7 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
       setError("");
     } catch (cause) {
       if (sequence !== readSequence.current || id !== activeId) return;
-      if (cause instanceof ApiError && [401, 403].includes(cause.status)) { setRemoteBehavior(null); onAccessDenied(); return; }
+      if (cause instanceof ApiError && [401, 403].includes(cause.status)) { setRemoteState(null); onAccessDenied(); return; }
       setError(cause instanceof Error ? cause.message : "Behavior details could not be loaded.");
     } finally { if (!quiet && sequence === readSequence.current) setLoading(false); }
   }, [acceptBehavior, activeId, base, componentId, connection, onAccessDenied, workspaceId]);
@@ -91,10 +114,9 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
     return () => clearInterval(timer);
   }, [activeId, isRunning, paused, refreshBehavior]);
 
-  const runs = useMemo(() => sortRuns(behavior?.runs ?? []), [behavior?.runs]);
+  const runs = behavior?.runs ?? [];
   const defaultRun = runs.filter(run => run.definitionRevision === behavior?.revision).at(-1) ?? runs.at(-1) ?? null;
   const selectedRun = runs.find(run => run.id === selectedRunId) ?? defaultRun;
-  const pendingRun = pendingRuns[activeId] ?? null;
   const model: BehaviorModel | null = !behavior ? null : side === "current" ? behavior.definition.current : behavior.definition.planned;
   const check: BehaviorCheckResult | null = selectedRun ? selectedRun[side] : null;
   const modelHashSource = model ? canonicalJson(model) : "";
@@ -130,7 +152,7 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
 
   const selectBehavior = (id: string) => {
     if (id === activeId) { if (selectedId !== id) setSelectedId(id); return; }
-    readSequence.current++; setSelectedId(id); setRemoteBehavior(null); setError(""); setSide("current");
+    readSequence.current++; setSelectedId(id); setRemoteState(null); setError(""); setSide("current");
     setSelectedRunId(""); setSelectedPropertyId(""); setTraceIndex(0); setFocusedState(""); setFocusedTransition("");
   };
   const settle = (request: PendingRun) => setPendingRuns(existing => {
@@ -145,16 +167,16 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
     try {
       const value = await workspaceApi<KnowledgeBehavior>(connection, workspaceId, `${base}/behaviors/${encodeURIComponent(request.behaviorId)}/run`, { method: "POST", body: { requestId: request.requestId, revision: request.revision } });
       if (value.id !== request.behaviorId || value.definition.componentId !== componentId) throw new Error("The host returned a behavior outside the selected component.");
-      acceptBehavior(value);
       settle(request);
       if (activeIdRef.current === request.behaviorId) {
+        acceptBehavior(value);
         setSelectedRunId(""); setSelectedPropertyId(""); setTraceIndex(0); setFocusedState(""); setFocusedTransition("");
         setError("Check accepted. Results are model evidence and do not prove implementation behavior.");
       }
     } catch (cause) {
       if (cause instanceof ApiError && [401, 403].includes(cause.status)) {
         settle(request);
-        if (activeIdRef.current === request.behaviorId) setRemoteBehavior(null);
+        if (activeIdRef.current === request.behaviorId) setRemoteState(null);
         onAccessDenied();
       }
       else if (cause instanceof ApiError && cause.status === 0) {
@@ -192,7 +214,7 @@ export function BehaviorPanel({ connection, workspaceId, componentId, currentSou
         <Text style={b.meta}>Source · {sourceFreshness} · Check · {behavior.freshness}</Text>
         <Pressable accessibilityRole="button" accessibilityState={{ expanded: sourcesExpanded }} style={b.evidenceToggle} onPress={() => setSourcesExpanded(value => !value)}>
           <Text style={b.label}>Source and plan revisions ({behavior.sources.length} files)</Text>
-          <Glyph name={sourcesExpanded ? "down" : "forward"} size={14} color={theme.colors.mutedInk} />
+          <Glyph name={sourcesExpanded ? "down" : "forward"} size={theme.icon.small} color={theme.colors.mutedInk} />
         </Pressable>
         {sourcesExpanded ? <>
           <Text style={b.meta}>Current source · {currentSourceSnapshotId || "unavailable"}</Text>
@@ -281,7 +303,7 @@ function ModelDiagram({ model, check, activeState, activeTransition, focusedStat
       <Pressable accessibilityRole="button" accessibilityLabel={`${edge.from} to ${edge.to}, ${edge.label}`} accessibilityState={{ selected: edge.id === activeTransition }} onPress={() => focusedTransition(edge.id)}>
         <View style={b.edgeGraph}>
           <Text numberOfLines={2} style={b.edgeNode}>{model.states.find(state => state.id === edge.from)?.label ?? edge.from}</Text>
-          <View style={b.arrowArea}><Text numberOfLines={1} style={b.edgeLabel}>{edge.label || edge.event}</Text><Glyph name="forward" size={15} color={theme.colors.forest} /></View>
+          <View style={b.arrowArea}><Text numberOfLines={1} style={b.edgeLabel}>{edge.label || edge.event}</Text><Glyph name="forward" size={theme.icon.small} color={theme.colors.forest} /></View>
           <Text numberOfLines={2} style={b.edgeNode}>{model.states.find(state => state.id === edge.to)?.label ?? edge.to}</Text>
         </View>
         <Text style={b.meta}>{edge.id} · {edge.actor} · {edge.event} · guard {JSON.stringify(edge.guard)}</Text>
@@ -300,7 +322,7 @@ function EvidenceDisclosure({ label, sources }: { label: string; sources: string
   if (!sources.length) return null;
   return <View>
     <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(value => !value)} style={b.evidenceToggle}>
-      <Glyph name={expanded ? "down" : "forward"} size={13} color={theme.colors.mutedInk} />
+      <Glyph name={expanded ? "down" : "forward"} size={theme.icon.inline} color={theme.colors.mutedInk} />
       <Text style={b.meta}>{expanded ? "Hide" : "Show"} {label.toLowerCase()} · {sources.length}</Text>
     </Pressable>
     {expanded ? sources.map((source, index) => <Text selectable key={index} style={b.evidence}>{source}</Text>) : null}
@@ -337,10 +359,10 @@ function statusLabel(status: KnowledgeBehavior["status"]): string {
 }
 
 const b = StyleSheet.create({
-  section: { gap: 10, paddingTop: 8 }, headingRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }, heading: { fontSize: 15, lineHeight: 21, fontWeight: "700", color: theme.colors.secondaryInk },
-  choices: { alignItems: "center", gap: 6, paddingVertical: 2 }, choice: { minHeight: 48, justifyContent: "center", paddingHorizontal: 10, borderRadius: theme.radius.card, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.white }, choiceSelected: { borderColor: theme.colors.forest, backgroundColor: theme.colors.secondarySurface }, choiceText: { fontSize: 13, color: theme.colors.ink }, choiceTextSelected: { color: theme.colors.forest, fontWeight: "700" },
-  card: { gap: 8, paddingVertical: 12, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, label: { fontSize: 13, lineHeight: 19, fontWeight: "700", color: theme.colors.secondaryInk }, title: { fontSize: 15, lineHeight: 21, fontWeight: "700", color: theme.colors.ink }, body: { fontSize: 15, lineHeight: 22, color: theme.colors.ink }, note: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk }, meta: { flexShrink: 1, fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk }, evidence: { fontSize: 12, lineHeight: 18, color: theme.colors.secondaryInk },
-  sides: { alignSelf: "flex-start" }, actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }, warning: { gap: 4, padding: 9, borderRadius: theme.radius.card, backgroundColor: theme.colors.warningSurface }, notice: { padding: 9, borderRadius: theme.radius.card, backgroundColor: theme.colors.secondarySurface },
-  nodes: { flexDirection: "row", flexWrap: "wrap", gap: 7 }, node: { minHeight: 48, minWidth: 110, maxWidth: "100%", flexGrow: 1, gap: 3, alignItems: "center", paddingHorizontal: 9, paddingVertical: 8, borderRadius: theme.radius.card, borderWidth: 1, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.secondarySurface }, initialNode: { borderColor: theme.colors.forest }, activeNode: { borderColor: theme.colors.forest, backgroundColor: theme.colors.warningSurface }, nodeText: { fontSize: 13, lineHeight: 18, fontWeight: "700", color: theme.colors.ink, textAlign: "center" },
-  edge: { gap: 5, padding: 8, borderRadius: theme.radius.card, backgroundColor: theme.colors.secondarySurface, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, activeEdge: { borderColor: theme.colors.forest, backgroundColor: theme.colors.warningSurface }, edgeGraph: { flexDirection: "row", alignItems: "center", gap: 4 }, edgeNode: { flex: 1, minHeight: 48, textAlignVertical: "center", textAlign: "center", paddingHorizontal: 5, paddingVertical: 4, borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.card, color: theme.colors.ink, fontSize: 12, fontWeight: "600" }, arrowArea: { minWidth: 48, alignItems: "center", justifyContent: "center" }, edgeLabel: { maxWidth: 88, fontSize: 11, color: theme.colors.secondaryInk }, evidenceToggle: { flexDirection: "row", gap: 8, minHeight: 48, alignItems: "center" },
+  section: { gap: theme.space.compact, paddingTop: theme.space.compact }, headingRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }, heading: { ...theme.type.compact, fontWeight: "700", color: theme.colors.secondaryInk },
+  choices: { alignItems: "center", gap: theme.space.iconGap, paddingVertical: theme.space.micro }, choice: { minHeight: theme.size.target, justifyContent: "center", paddingHorizontal: theme.space.row, borderRadius: theme.radius.panel, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.white }, choiceSelected: { borderColor: theme.colors.forest, backgroundColor: theme.colors.secondarySurface }, choiceText: { ...theme.type.label, color: theme.colors.ink }, choiceTextSelected: { color: theme.colors.forest, fontWeight: "700" },
+  card: { gap: theme.space.compact, paddingVertical: theme.space.row, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, label: { ...theme.type.label, fontWeight: "700", color: theme.colors.secondaryInk }, title: { ...theme.type.compact, fontWeight: "700", color: theme.colors.ink }, body: { ...theme.type.compact, color: theme.colors.ink }, note: { ...theme.type.label, color: theme.colors.mutedInk }, meta: { flexShrink: 1, ...theme.type.label, color: theme.colors.mutedInk }, evidence: { ...theme.type.caption, color: theme.colors.secondaryInk },
+  sides: { alignSelf: "flex-start" }, actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: theme.space.compact }, warning: { gap: theme.space.tight, padding: theme.space.compact, borderRadius: theme.radius.panel, backgroundColor: theme.colors.warningSurface }, notice: { padding: theme.space.compact, borderRadius: theme.radius.panel, backgroundColor: theme.colors.secondarySurface },
+  nodes: { flexDirection: "row", flexWrap: "wrap", gap: theme.space.compact }, node: { minHeight: theme.size.target, minWidth: theme.size.labelColumn, maxWidth: "100%", flexGrow: 1, gap: theme.space.tight, alignItems: "center", paddingHorizontal: theme.space.compact, paddingVertical: theme.space.compact, borderRadius: theme.radius.panel, borderWidth: theme.stroke.thin, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.secondarySurface }, initialNode: { borderColor: theme.colors.forest }, activeNode: { borderColor: theme.colors.forest, backgroundColor: theme.colors.warningSurface }, nodeText: { ...theme.type.label, fontWeight: "700", color: theme.colors.ink, textAlign: "center" },
+  edge: { gap: theme.space.tight, padding: theme.space.compact, borderRadius: theme.radius.panel, backgroundColor: theme.colors.secondarySurface, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, activeEdge: { borderColor: theme.colors.forest, backgroundColor: theme.colors.warningSurface }, edgeGraph: { flexDirection: "row", alignItems: "center", gap: theme.space.tight }, edgeNode: { flex: 1, minHeight: theme.size.target, textAlignVertical: "center", textAlign: "center", paddingHorizontal: theme.space.tight, paddingVertical: theme.space.tight, borderWidth: theme.stroke.thin, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.panel, color: theme.colors.ink, ...theme.type.caption, fontWeight: "600" }, arrowArea: { minWidth: theme.size.target, alignItems: "center", justifyContent: "center" }, edgeLabel: { maxWidth: theme.size.statusMax, ...theme.type.caption, color: theme.colors.secondaryInk }, evidenceToggle: { flexDirection: "row", gap: theme.space.compact, minHeight: theme.size.target, alignItems: "center" },
 });

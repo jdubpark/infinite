@@ -26,36 +26,45 @@ export function SystemOverview({ connection, workspaceId, data, offline, initial
   initialRepository?: string; onOpenComponent: (componentId: string) => void;
 }) {
   const [selected, setSelected] = useState(() => initialRepository ?? initialSource(data));
-  const [choosing, setChoosing] = useState(false);
-  const [query, setQuery] = useState("");
-  const closePicker = () => { setChoosing(false); setQuery(""); };
   const { repositories } = data;
   const repo = repositories.find(item => item.id === selected) ?? repositories[0];
-  const matches = repositories.filter(item => item.name.toLowerCase().includes(query.trim().toLowerCase()));
   if (!repo) return <Text style={s.note}>This workspace has no repositories yet.</Text>;
   return <View style={s.stack}>
     {selected && selected !== repo.id ? <Text style={s.notice}>The selected repository is unavailable. Showing {repo.name}.</Text> : null}
-    {repositories.length > 1 ? <>
-      <Pressable accessibilityRole="button" accessibilityLabel={`Repository: ${repo.name}. Choose from ${repositories.length} repositories`}
-        accessibilityState={{ expanded: choosing }} onPress={() => setChoosing(true)}
-        style={({ pressed }) => [s.picker, pressed && s.pressed]}>
-        <Glyph name="folder" size={18} color={theme.colors.secondaryInk} />
-        <Text style={s.repoName} numberOfLines={2}>{repo.name}</Text>
-        <Text style={s.meta}>{repositories.indexOf(repo) + 1} of {repositories.length}</Text>
-        <Glyph name="down" size={14} color={theme.colors.forest} />
-      </Pressable>
-      <Sheet visible={choosing} title="Repositories" onClose={closePicker}>
-        <ScrollView keyboardShouldPersistTaps="handled">
-          {repositories.length >= 8 || query ? <SearchField label="Find a repository" value={query} onChange={setQuery} /> : null}
-          {!matches.length ? <Text style={s.note}>No matching repositories.</Text> : null}
-          {matches.map(item => <SheetRow key={item.id} label={item.name} glyph="folder" selected={item.id === repo.id}
-            detail={`${item.checkoutIds.length} ${item.checkoutIds.length === 1 ? "checkout" : "checkouts"} · ${item.state}`}
-            onPress={() => { setSelected(item.id); closePicker(); }} />)}
-        </ScrollView>
-      </Sheet>
-    </> : repo.name !== data.workspace.name ? <Text style={s.singleRepo}>{repo.name}</Text> : null}
+    {repositories.length > 1 ? <RepositoryPicker repositories={repositories} selected={repo} onSelect={setSelected} />
+      : repo.name !== data.workspace.name ? <Text style={s.singleRepo}>{repo.name}</Text> : null}
     <RepositorySections key={repo.id} repo={repo} connection={connection} workspaceId={workspaceId} data={data} offline={offline} onOpenComponent={onOpenComponent} />
   </View>;
+}
+
+function RepositoryPicker({ repositories, selected, onSelect }: {
+  repositories: UnderstandingRepository[];
+  selected: UnderstandingRepository;
+  onSelect: (id: string) => void;
+}) {
+  const [choosing, setChoosing] = useState(false);
+  const [query, setQuery] = useState("");
+  const closePicker = () => { setChoosing(false); setQuery(""); };
+  const matches = repositories.filter(item => item.name.toLowerCase().includes(query.trim().toLowerCase()));
+  return <>
+    <Pressable accessibilityRole="button" accessibilityLabel={`Repository: ${selected.name}. Choose from ${repositories.length} repositories`}
+      accessibilityState={{ expanded: choosing }} onPress={() => setChoosing(true)}
+      style={({ pressed }) => [s.picker, pressed && s.pressed]}>
+      <Glyph name="folder" size={theme.icon.action} color={theme.colors.secondaryInk} />
+      <Text style={s.repoName} numberOfLines={2}>{selected.name}</Text>
+      <Text style={s.meta}>{repositories.indexOf(selected) + 1} of {repositories.length}</Text>
+      <Glyph name="down" size={theme.icon.small} color={theme.colors.forest} />
+    </Pressable>
+    <Sheet visible={choosing} title="Repositories" onClose={closePicker}>
+      <ScrollView keyboardShouldPersistTaps="handled">
+        {repositories.length >= 8 || query ? <SearchField label="Find a repository" value={query} onChange={setQuery} /> : null}
+        {!matches.length ? <Text style={s.note}>No matching repositories.</Text> : null}
+        {matches.map(item => <SheetRow key={item.id} label={item.name} glyph="folder" selected={item.id === selected.id}
+          detail={`${item.checkoutIds.length} ${item.checkoutIds.length === 1 ? "checkout" : "checkouts"} · ${item.state}`}
+          onPress={() => { onSelect(item.id); closePicker(); }} />)}
+      </ScrollView>
+    </Sheet>
+  </>;
 }
 
 function RepositorySections({ connection, workspaceId, repo, data, offline, onOpenComponent }: {
@@ -81,9 +90,9 @@ function RepositorySections({ connection, workspaceId, repo, data, offline, onOp
   const componentLink = (item: typeof components[number]) =>
     <Pressable key={item.id} accessibilityRole="button" accessibilityLabel={`Open component ${item.name}`} onPress={() => onOpenComponent(item.id)}
       style={({ pressed }) => [s.picker, pressed && s.pressed]}>
-      <Glyph name="stack" size={17} color={theme.colors.secondaryInk} />
+      <Glyph name="stack" size={theme.icon.small} color={theme.colors.secondaryInk} />
       <Text style={s.repoName}>{item.name || "Component"}</Text>
-      <Glyph name="forward" size={13} color={theme.colors.forest} />
+      <Glyph name="forward" size={theme.icon.inline} color={theme.colors.forest} />
     </Pressable>;
   const warnings = [...new Set([stateLine, ...repo.warnings].filter(Boolean))];
   const summary = source?.brief.summary.trim();
@@ -260,25 +269,25 @@ function relative(value: string) {
 }
 
 const s = StyleSheet.create({
-  stack: { gap: 14 },
-  repo: { gap: 12 },
-  picker: { flexDirection: "row", alignItems: "center", gap: 10, minHeight: 48, paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  repoName: { flex: 1, fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.secondaryInk },
-  singleRepo: { fontSize: 15, fontWeight: "600", color: theme.colors.secondaryInk },
+  stack: { gap: theme.space.inset },
+  repo: { gap: theme.space.row },
+  picker: { flexDirection: "row", alignItems: "center", gap: theme.space.compact, minHeight: theme.size.target, paddingVertical: theme.space.iconGap, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  repoName: { flex: 1, ...theme.type.compact, fontWeight: "600", color: theme.colors.secondaryInk },
+  singleRepo: { ...theme.type.compact, fontWeight: "600", color: theme.colors.secondaryInk },
   pressed: { backgroundColor: theme.colors.secondarySurface },
-  summary: { fontSize: 16, lineHeight: 24, color: theme.colors.ink },
-  explanation: { gap: 10, paddingTop: 6 },
+  summary: { ...theme.type.body, color: theme.colors.ink },
+  explanation: { gap: theme.space.compact, paddingTop: theme.space.iconGap },
   links: { borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  sectionTitle: { fontSize: 17, lineHeight: 24, fontWeight: "700", color: theme.colors.ink },
-  body: { fontSize: 15, lineHeight: 22, color: theme.colors.ink, flexShrink: 1 },
-  meta: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
-  note: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
-  evidence: { fontSize: 13, lineHeight: 18, color: theme.colors.secondaryInk, paddingLeft: 8 },
-  claim: { gap: 3 },
-  label: { fontSize: 13, lineHeight: 18, fontWeight: "700", color: theme.colors.secondaryInk },
-  review: { gap: 5, paddingVertical: 7, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  row: { gap: 5, paddingVertical: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  rowTitle: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink },
-  notice: { fontSize: 13, lineHeight: 19, color: theme.colors.warningInk, backgroundColor: theme.colors.warningSurface, padding: 9, borderRadius: theme.radius.card },
-  error: { fontSize: 13, lineHeight: 19, color: theme.colors.error },
+  sectionTitle: { ...theme.type.body, fontWeight: "700", color: theme.colors.ink },
+  body: { ...theme.type.compact, color: theme.colors.ink, flexShrink: 1 },
+  meta: { ...theme.type.label, color: theme.colors.mutedInk },
+  note: { ...theme.type.label, color: theme.colors.mutedInk },
+  evidence: { ...theme.type.label, color: theme.colors.secondaryInk, paddingLeft: theme.space.compact },
+  claim: { gap: theme.space.tight },
+  label: { ...theme.type.label, fontWeight: "700", color: theme.colors.secondaryInk },
+  review: { gap: theme.space.tight, paddingVertical: theme.space.compact, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  row: { gap: theme.space.tight, paddingVertical: theme.space.compact, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  rowTitle: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
+  notice: { ...theme.type.label, color: theme.colors.warningInk, backgroundColor: theme.colors.warningSurface, padding: theme.space.compact, borderRadius: theme.radius.panel },
+  error: { ...theme.type.label, color: theme.colors.error },
 });

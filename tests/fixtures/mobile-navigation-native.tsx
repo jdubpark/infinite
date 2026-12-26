@@ -3,13 +3,12 @@ import { View } from "./mobile-feed-native";
 
 export * from "./mobile-feed-native";
 export { default } from "./mobile-feed-native";
+export { Alert } from "./mobile-queue-answer-native";
 
 export const Defs = "defs", Marker = "marker", G = "g";
 export const Keyboard = { dismiss() {}, addListener: () => ({ remove() {} }) };
 export const Linking = { openURL: async () => {} };
 export const useWindowDimensions = () => ({ width: 360, height: 780, fontScale: 1 });
-export const MicButton = () => null;
-export const DictationNotice = () => null;
 export const useDictation = () => ({});
 export const Animated = {
   View,

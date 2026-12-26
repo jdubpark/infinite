@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   answerGate, answerSend, apiPath, controlStep, createQueueState, decisionForPath, hideCompleted, formatAnswer, kindLabel, moveQueue, orderedChoices, queueEntryLabel, reconcileQueue,
-  removeAnswered, settleAnsweredKeys, toggleChoice, visibleDecisions, QUEUE_SCREEN_POLL_MS, type QueueDecision,
+  removeAnswered, settleAnsweredKeys, toggleChoice, visibleDecisions, QUEUE_SCREEN_POLL_MS, QUEUE_SESSION_POLL_MS, type QueueDecision,
 } from "../apps/mobile/src/features/queue/model.ts";
 import { promptSummary } from "../apps/mobile/src/components/promptSummary.ts";
 
@@ -34,10 +34,11 @@ test("a feed link opens its own prompt and never substitutes another pending dec
 
 test("the screen polls no faster than every 1.8 seconds, and the hook uses that interval", () => {
   assert.ok(QUEUE_SCREEN_POLL_MS >= 1800);
+  assert.ok(QUEUE_SESSION_POLL_MS >= 1800);
   const hook = readFileSync(new URL("../apps/mobile/src/features/queue/useDecisionQueue.ts", import.meta.url), "utf8");
   assert.match(hook, /usePoll\(async \(\): Promise<Read> => \{[\s\S]*?\}, QUEUE_SCREEN_POLL_MS, \[connection\]\)/);
   const session = readFileSync(new URL("../apps/mobile/src/features/queue/QueueSessionAnswer.tsx", import.meta.url), "utf8");
-  assert.match(session, /\}, QUEUE_SESSION_POLL_MS, \[connection, id\]\)/);
+  assert.match(session, /\}, QUEUE_SESSION_POLL_MS, \[connection, id, summaryOnly\]\)/);
 });
 
 test("a team or mission answer sends the trimmed text to the host path with the decision's revision, and nothing for blank text", () => {

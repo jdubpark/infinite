@@ -1,3 +1,4 @@
+import { theme } from "../../theme";
 import { StyleSheet, Text, View } from "react-native";
 import { Disclosure, Section, t } from "../teams/parts";
 import type { PermissionStatus, ProjectCoverage, WorkspaceCoverage } from "./filters";
@@ -175,4 +176,4 @@ function Coverage({ workspaces, savedProjectGrants }: { workspaces: WorkspaceCov
   </View>;
 }
 
-const s = StyleSheet.create({ group: { gap: 6, paddingTop: 8, marginTop: 6 } });
+const s = StyleSheet.create({ group: { gap: theme.space.iconGap, paddingTop: theme.space.compact, marginTop: theme.space.iconGap } });

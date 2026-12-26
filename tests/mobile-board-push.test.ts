@@ -11,7 +11,7 @@ const standIns: Plugin = {
   setup(builder) {
     builder.onResolve(
       {
-        filter: /^(react|react\/jsx-runtime|react\/jsx-dev-runtime|react-native|expo-router|react-native-safe-area-context|expo-notifications|expo-device|expo-constants|expo-secure-store|\.\.\/api\/client|\.\.\/\.\.\/api\/client|\.\.\/\.\.\/store\/(connection|machines)|\.\/Board|\.\.\/\.\.\/components\/MachineAccess|\.\.\/\.\.\/theme)$/,
+        filter: /^(react|react\/jsx-runtime|react\/jsx-dev-runtime|react-native|expo-router|react-native-safe-area-context|expo-notifications|expo-device|expo-constants|expo-secure-store|\.\.\/api\/client|\.\.\/\.\.\/api\/client|\.\.\/\.\.\/store\/(connection|machines)|\.\/Board|\.\.\/\.\.\/components\/MachineAccess)$/,
       },
       () => ({ path: standInPath }),
     );

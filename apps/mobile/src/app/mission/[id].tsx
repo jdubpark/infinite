@@ -16,4 +16,4 @@ export default function MissionRoute() {
   return <SafeAreaView style={s.safe}><MachineAccess key={`${machine ?? ""}/${id}`} connection={connection}><MissionDetail connection={connection} id={id} /></MachineAccess></SafeAreaView>;
 }
 
-const s = StyleSheet.create({ safe: { flex: 1, backgroundColor: theme.colors.paper }, loading: { marginTop: 100 } });
+const s = StyleSheet.create({ safe: { flex: 1, backgroundColor: theme.colors.paper }, loading: { marginTop: theme.space.open } });

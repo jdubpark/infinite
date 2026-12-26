@@ -1,16 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { StyleSheet, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
 import * as Crypto from "expo-crypto";
 import { api, ApiError, connectionKey, type Connection, type Me } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import { Button } from "../../components/Button";
-import { useKeyboardPadding } from "../../components/keyboard";
-import { FloatingNotice } from "../../components/FloatingNotice";
 import { TopBar } from "../../components/Glass";
 import { teamCreations } from "../../store/requests";
 import { theme } from "../../theme";
-import { DictationNotice, MicButton } from "../../dictation/DictationControls";
+import { FormScrollView, MicButton } from "../../dictation/DictationControls";
 import { useDictation } from "../../dictation/useDictation";
 import { teamReady, type TeamView } from "./model";
 import { ChoicePicker, Disclosure, EvaluatorOverlapNotice, LineupView, providerName, t } from "./parts";
@@ -19,7 +17,6 @@ const inFlight = new Set<string>();
 
 export function TeamCreate({ connection }: { connection: Connection }) {
   const router = useRouter();
-  const keyboardPadding = useKeyboardPadding();
   const machine = connectionKey(connection);
   const creation = teamCreations.use(machine);
   const pending = creation.pending;
@@ -66,11 +63,11 @@ export function TeamCreate({ connection }: { connection: Connection }) {
       teamCreations.fail(machine, request.requestId, `${(error as Error).message}${rejected ? " Correct the request and try again." : " Delivery is unconfirmed. Check Teams or retry the same request."}`, rejected);
     } finally { inFlight.delete(request.requestId); if (mounted.current) setSending(false); }
   }
-  return <View style={[s.fill, s.overlayRoot, { paddingBottom: keyboardPadding }]}>
+  return <View style={s.fill}>
     <TopBar backLabel="Teams" onBack={() => router.canGoBack() ? router.back() : router.replace({ pathname: "/(tabs)/sessions", params: { machine, view: "teams" } })} right={<Text style={t.note} numberOfLines={1}>{connection.label || "Selected machine"}</Text>} />
-    <FloatingNotice position="top" offset={58} message={stale ? me ? "Waiting for a fresh machine connection." : "Can't reach this machine." : null} actions={stale ? <Button compact title="Refresh" secondary onPress={refresh} /> : null} />
-    <DictationNotice dictation={dictation} position="top" offset={110} />
-    <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled">
+    <FormScrollView dictation={dictation} contentContainerStyle={s.body}
+      message={stale ? me ? "Waiting for a fresh machine connection." : "Can't reach this machine." : null}
+      onRefresh={stale ? refresh : undefined}>
       <Text style={s.title} accessibilityRole="header">New team</Text>
       <Text style={t.note}>A coordinator assigns the work. A reviewer checks the result.</Text>
       {me && me.role !== "owner" ? <Text style={t.warning}>An owner key is required to start a team.</Text> : null}
@@ -78,7 +75,7 @@ export function TeamCreate({ connection }: { connection: Connection }) {
       {creation.result ? <View style={s.section}><Text style={t.note}>Team started.</Text><Button title="Open team" onPress={() => router.replace({ pathname: "/team/[id]", params: { id: creation.result!.id, machine } })} /></View> : null}
       <View style={s.labelRow}>
         <Text style={[t.label, s.labelText]}>Team objective</Text>
-        <MicButton dictation={dictation} size={48} disabled={locked} />
+        <MicButton dictation={dictation} size={theme.size.target} disabled={locked} />
       </View>
       <TextInput accessibilityLabel="Team objective" value={objective} onChangeText={setObjective} editable={!locked} multiline maxLength={24000}
         placeholder="What should the team build?" placeholderTextColor={theme.colors.placeholder} style={[t.input, s.objective]} />
@@ -107,17 +104,16 @@ export function TeamCreate({ connection }: { connection: Connection }) {
       <Text style={t.note}>Agents use isolated workspaces on {me?.machine?.label || connection.label || "this machine"}. Existing permissions apply. If a tool is refused, check the agent’s session.</Text>
       {creation.message ? <Text accessibilityRole="alert" style={t.warning}>{creation.message}</Text> : null}
       <View style={s.section}><Button busy={busy} title={pending && (!busy || retrying) ? "Retry same request" : "Start team"} disabled={busy || !allowed} onPress={() => void submit()} /></View>
-    </ScrollView>
+    </FormScrollView>
   </View>;
 }
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
-  overlayRoot: { position: "relative" },
-  body: { paddingHorizontal: 16, paddingTop: 6, gap: 8, paddingBottom: 32 },
-  title: { fontSize: 22, lineHeight: 27, color: theme.colors.ink, fontWeight: "600", letterSpacing: -0.4 },
-  section: { marginVertical: 16, gap: 12 },
-  objective: { minHeight: 160, textAlignVertical: "top" },
-  labelRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 12 },
+  body: { paddingHorizontal: theme.space.inset, paddingTop: theme.space.iconGap, gap: theme.space.compact, paddingBottom: theme.space.block },
+  title: { ...theme.type.title, color: theme.colors.ink, fontWeight: "600" },
+  section: { marginVertical: theme.space.inset, gap: theme.space.row },
+  objective: { minHeight: theme.size.editorMax, textAlignVertical: "top" },
+  labelRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: theme.space.compact, marginTop: theme.space.row },
   labelText: { marginTop: 0, flex: 1 },
 });

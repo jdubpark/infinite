@@ -227,9 +227,9 @@ function CycleDetail({ connection, goalId, teamId, verdictId }: CycleProps) {
 }
 
 const s = StyleSheet.create({
-  row: { gap: 4, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  rowHead: { flexDirection: "row", alignItems: "center", gap: 8 },
-  actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginTop: 4 },
+  row: { gap: theme.space.tight, paddingVertical: theme.space.row, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  rowHead: { flexDirection: "row", alignItems: "center", gap: theme.space.compact },
+  actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: theme.space.compact, marginTop: theme.space.tight },
   start: { alignItems: "flex-start" },
-  verdict: { gap: 2, paddingVertical: 4 },
+  verdict: { gap: theme.space.micro, paddingVertical: theme.space.tight },
 });

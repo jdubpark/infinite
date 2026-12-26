@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { StyleSheet, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
 import * as Crypto from "expo-crypto";
 import { creationCriteria, draftNeedsPromotion, draftOfInput, objectiveRefusal } from "@infinite/attention";
@@ -7,12 +7,10 @@ import { api, ApiError, connectionKey, type Connection, type Me, type ProjectGro
 import { usePoll } from "../../api/usePoll";
 import { checkoutsOf, groupContaining, preferredCheckout, visibleGroups } from "../projects/model";
 import { Button } from "../../components/Button";
-import { useKeyboardPadding } from "../../components/keyboard";
-import { FloatingNotice } from "../../components/FloatingNotice";
 import { TopBar } from "../../components/Glass";
 import { goalCreations } from "../../store/requests";
 import { theme } from "../../theme";
-import { DictationNotice, MicButton } from "../../dictation/DictationControls";
+import { FormScrollView, MicButton } from "../../dictation/DictationControls";
 import { useDictation, type Dictation } from "../../dictation/useDictation";
 import { lines, teamReady, type ProductGoal } from "./model";
 import { ChoicePicker, Disclosure, EvaluatorOverlapNotice, LineupView, t } from "./parts";
@@ -24,7 +22,6 @@ import { LIMITS, limitNumber, raiseCeiling, type LimitKey } from "./goal-limits"
 const inFlight = new Set<string>();
 export function GoalCreate({ connection }: { connection: Connection }) {
   const router = useRouter();
-  const keyboardPadding = useKeyboardPadding();
   const machine = connectionKey(connection);
   const creation = goalCreations.use(machine);
   const pending = creation.pending as GoalCreationWithCriteria | undefined;
@@ -120,18 +117,18 @@ export function GoalCreate({ connection }: { connection: Connection }) {
   const field = (label: string, value: string, change: (text: string) => void, options: { placeholder?: string; multiline?: boolean; maxLength?: number; note?: string; literal?: boolean; dictation?: Dictation } = {}) => <>
     {options.dictation ? <View style={s.labelRow}>
       <Text style={[t.label, s.labelText]}>{label}</Text>
-      <MicButton dictation={options.dictation} size={48} disabled={locked} />
+      <MicButton dictation={options.dictation} size={theme.size.target} disabled={locked} />
     </View> : <Text style={t.label}>{label}</Text>}
     <TextInput accessibilityLabel={label} value={value} onChangeText={text => { markEdited(); change(text); }} editable={!locked} multiline={options.multiline} maxLength={options.maxLength}
       autoCapitalize={options.literal ? "none" : undefined} autoCorrect={!options.literal}
       placeholder={options.placeholder} placeholderTextColor={theme.colors.placeholder} style={[t.input, options.multiline && t.multiline]} />
     {options.note ? <Text style={t.note}>{options.note}</Text> : null}
   </>;
-  return <View style={[s.fill, s.overlayRoot, { paddingBottom: keyboardPadding }]}>
+  return <View style={s.fill}>
     <TopBar backLabel="Goals" onBack={() => router.canGoBack() ? router.back() : router.replace({ pathname: "/(tabs)/sessions", params: { machine, view: "goals" } })} right={<Text style={t.note} numberOfLines={1}>{connection.label || "Selected machine"}</Text>} />
-    <FloatingNotice position="top" offset={58} message={stale ? me ? "Waiting for a fresh machine connection." : "Can't reach this machine." : null} actions={stale ? <Button compact title="Refresh" secondary onPress={refresh} /> : null} />
-    <DictationNotice dictation={dictation} position="top" offset={110} />
-    <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled">
+    <FormScrollView dictation={dictation} contentContainerStyle={s.body}
+      message={stale ? me ? "Waiting for a fresh machine connection." : "Can't reach this machine." : null}
+      onRefresh={stale ? refresh : undefined}>
       <Text style={s.title} accessibilityRole="header">New goal</Text>
       <Text style={t.note}>Agents work in reviewed cycles within your limits.</Text>
       {me && me.role !== "owner" ? <Text style={t.warning}>An owner key is required to start a goal.</Text> : null}
@@ -183,18 +180,17 @@ export function GoalCreate({ connection }: { connection: Connection }) {
       <Text style={t.note}>Review the team’s results. Delivery follows each repository’s policy. Provider permissions remain in force.</Text>
       {error || creation.message ? <Text accessibilityRole="alert" style={t.warning}>{error || creation.message}</Text> : null}
       <View style={s.section}><Button busy={busy} title={pending && (!busy || retrying) ? "Retry same request" : "Start goal"} disabled={busy || !allowed} onPress={() => void submit()} /></View>
-    </ScrollView>
+    </FormScrollView>
   </View>;
 }
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
-  overlayRoot: { position: "relative" },
-  body: { paddingHorizontal: 16, paddingTop: 6, gap: 8, paddingBottom: 32 },
-  title: { fontSize: 22, lineHeight: 27, color: theme.colors.ink, fontWeight: "600", letterSpacing: -0.4 },
-  section: { marginVertical: 16, gap: 12 },
-  limit: { flexDirection: "row", alignItems: "center", gap: 12 },
-  number: { minWidth: 88, maxWidth: "40%", textAlign: "right" },
-  labelRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 12 },
+  body: { paddingHorizontal: theme.space.inset, paddingTop: theme.space.iconGap, gap: theme.space.compact, paddingBottom: theme.space.block },
+  title: { ...theme.type.title, color: theme.colors.ink, fontWeight: "600" },
+  section: { marginVertical: theme.space.inset, gap: theme.space.row },
+  limit: { flexDirection: "row", alignItems: "center", gap: theme.space.row },
+  number: { minWidth: theme.size.numericField, maxWidth: "40%", textAlign: "right" },
+  labelRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: theme.space.compact, marginTop: theme.space.row },
   labelText: { marginTop: 0, flex: 1 },
 });

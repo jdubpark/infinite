@@ -1,0 +1,49 @@
+{
+  "space": {
+    "none": 0,
+    "micro": 2,
+    "tight": 4,
+    "iconGap": 6,
+    "compact": 8,
+    "iconInset": 10,
+    "row": 12,
+    "inset": 16,
+    "group": 20,
+    "section": 24,
+    "roomy": 28,
+    "block": 32,
+    "wide": 40,
+    "spacious": 48,
+    "open": 56
+  },
+  "radius": {
+    "none": 0,
+    "badge": 2,
+    "small": 4,
+    "control": 8,
+    "panel": 12,
+    "capsule": 999
+  },
+  "breakpoint": {
+    "medium": 480,
+    "large": 640,
+    "xLarge": 1024,
+    "xxLarge": 1366,
+    "xxxLarge": 1920
+  },
+  "iconSize": {
+    "inline": 12,
+    "status": 14,
+    "small": 16,
+    "action": 20,
+    "tab": 24,
+    "feature": 32,
+    "dot": 8
+  },
+  "strokeWidth": {
+    "thin": 1,
+    "outline": 1.5,
+    "emphasis": 2,
+    "heavy": 3
+  }
+}

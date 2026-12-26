@@ -34,6 +34,6 @@ export function CombineRow({ connection, suggestion, groups, onCombined, onError
 }
 
 const s = StyleSheet.create({
-  row: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  label: { flex: 1, fontSize: 15, lineHeight: 20, color: theme.colors.ink },
+  row: { minHeight: theme.size.bar, flexDirection: "row", alignItems: "center", gap: theme.space.compact, paddingVertical: theme.space.compact, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  label: { flex: 1, ...theme.type.compact, color: theme.colors.ink },
 });

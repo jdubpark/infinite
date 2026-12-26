@@ -5,7 +5,6 @@ import { api, connectionKey, type Board as BoardData, type Connection, type Me, 
 import { usePoll } from "../../api/usePoll";
 import { FloatingNotice } from "../../components/FloatingNotice";
 import { HaltBanner } from "../halt/HaltBanner";
-import { useKeyboardPadding } from "../../components/keyboard";
 import { Button } from "../../components/Button";
 import { LiveStatus, SheetRow, TopBar } from "../../components/Glass";
 import { Glyph, StatusIcon } from "../../components/Icon";
@@ -21,7 +20,6 @@ import { MissionProgressSection } from "./MissionProgressSection";
 
 export function MissionDetail({ connection, id }: { connection: Connection; id: string }) {
   const router = useRouter();
-  const keyboardPadding = useKeyboardPadding();
   const machine = connectionKey(connection);
   const poll = usePoll(async () => {
     const [mission, me, projects, board] = await Promise.all([
@@ -92,14 +90,15 @@ export function MissionDetail({ connection, id }: { connection: Connection; id: 
     : mission.status === "paused" ? "paused" : mission.status === "ready-for-review" ? "review"
       : mission.status === "cancelled" ? "cancelled" : "progress";
 
-  return <View style={[s.fill, { paddingBottom: keyboardPadding }]}>
+  return <View style={s.fill}>
     {top}
+    <FloatingNotice position="inline" message={poll.stale ? "Offline · last received state. Controls paused." : null} />
     <ScrollView style={s.fill} contentContainerStyle={s.body} keyboardShouldPersistTaps="handled"
       refreshControl={<RefreshControl refreshing={poll.refreshing} onRefresh={poll.refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       <View style={s.heading}>
         <Text accessibilityRole="header" style={t.title}>{mission.title}</Text>
         <View style={s.statusLine}>
-          <StatusIcon kind={statusIcon} size={18} />
+          <StatusIcon kind={statusIcon} size={theme.icon.action} />
           <Text style={[s.statusText, mission.status === "needs-input" || mission.status === "paused" ? s.statusWarning : mission.status === "blocked" ? s.statusError : undefined]}>{missionStatusLabel(mission.status, mission.stopReason)}</Text>
         </View>
         <Text style={s.rowNote}>{projectName}{attemptChip ? ` · ${attemptChip}` : ""} · Updated {age(mission.updatedAt, now)} · rev {mission.revision}</Text>
@@ -147,12 +146,12 @@ export function MissionDetail({ connection, id }: { connection: Connection; id: 
             accessibilityLabel={`${subtask.title}, ${repoName(subtask.repoProjectId)}, ${label}. Inspect subtask`}
             onPress={() => openSubtask(subtask.id)}
             style={({ pressed }) => [s.subtask, pressed && s.pressed]}>
-            <View style={s.subtaskIcon}><StatusIcon kind={subtask.status === "done" ? "done" : subtask.status === "running" ? "progress" : subtask.status === "blocked" ? "blocked" : subtask.status === "cancelled" ? "cancelled" : "todo"} size={15} /></View>
+            <View style={s.subtaskIcon}><StatusIcon kind={subtask.status === "done" ? "done" : subtask.status === "running" ? "progress" : subtask.status === "blocked" ? "blocked" : subtask.status === "cancelled" ? "cancelled" : "todo"} size={theme.icon.small} /></View>
             <View style={s.subtaskMain}>
               <Text style={s.subtaskTitle} numberOfLines={2}>{subtask.title}</Text>
               <Text style={s.rowNote}>{repoName(subtask.repoProjectId)} · {subtask.size} · {label}{subtask.size === "team" ? ` · ${subtask.parallelism} parallel` : ""}{subtask.dependsOn.length ? ` · after ${subtask.dependsOn.map(titleOf).join(", ")}` : ""}</Text>
             </View>
-            <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
+            <Glyph name="forward" size={theme.icon.inline} color={theme.colors.mutedInk} />
           </Pressable>;
         }) : <Text style={t.note}>No subtasks dispatched.</Text>}
       </Disclosure>
@@ -183,8 +182,7 @@ export function MissionDetail({ connection, id }: { connection: Connection; id: 
         note={mission.status === "paused" ? "Resume to steer." : !fresh ? "Offline · steering paused" : !controls.steer ? "Steering unavailable." : undefined}
         onSend={() => { const text = direction.trim(); if (text) send("steer", "Direction", { text }); }} />
     </View> : null}
-    {me?.role === "owner" ? <RequestStatus request={request} bottom={dockHeight + 10} canRetry={fresh} /> : null}
-    <FloatingNotice position="top" offset={58} message={poll.stale ? "Offline · last received state. Controls paused." : null} />
+    {me?.role === "owner" ? <RequestStatus request={request} bottom={dockHeight + theme.space.iconInset} canRetry={fresh} /> : null}
   </View>;
 }
 
@@ -203,28 +201,28 @@ function Decision({ question, options, recommendation, enabled, onAnswer }: { qu
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
-  empty: { alignItems: "center", gap: 12, padding: 28 },
-  body: { paddingHorizontal: 16, paddingBottom: 28 },
-  heading: { gap: 8, paddingTop: 4 },
-  statusLine: { flexDirection: "row", alignItems: "center", gap: 8 },
-  statusText: { flex: 1, fontSize: 16, fontWeight: "600", color: theme.colors.ink },
+  empty: { alignItems: "center", gap: theme.space.row, padding: theme.space.roomy },
+  body: { paddingHorizontal: theme.space.inset, paddingBottom: theme.space.roomy },
+  heading: { gap: theme.space.compact, paddingTop: theme.space.tight },
+  statusLine: { flexDirection: "row", alignItems: "center", gap: theme.space.compact },
+  statusText: { flex: 1, ...theme.type.body, fontWeight: "600", color: theme.colors.ink },
   statusWarning: { color: theme.colors.warningInk },
   statusError: { color: theme.colors.error },
-  primaryAction: { marginTop: 12, alignItems: "flex-start" },
-  controls: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  decisions: { marginTop: 16, gap: 16 },
-  decision: { gap: 9, paddingBottom: 14, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  decisionQuestion: { fontSize: 17, fontWeight: "600", lineHeight: 22, color: theme.colors.ink },
-  answerInput: { minHeight: 54, maxHeight: 150, borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.message, padding: 10, color: theme.colors.ink, backgroundColor: theme.colors.paper, fontSize: 15, lineHeight: 22 },
-  subtask: { minHeight: 58, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 9, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  primaryAction: { marginTop: theme.space.row, alignItems: "flex-start" },
+  controls: { flexDirection: "row", flexWrap: "wrap", gap: theme.space.compact },
+  decisions: { marginTop: theme.space.inset, gap: theme.space.inset },
+  decision: { gap: theme.space.compact, paddingBottom: theme.space.inset, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  decisionQuestion: { ...theme.type.body, fontWeight: "600", color: theme.colors.ink },
+  answerInput: { minHeight: theme.size.field, maxHeight: theme.size.editorMax, borderWidth: theme.stroke.thin, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.control, padding: theme.space.row, color: theme.colors.ink, backgroundColor: theme.colors.paper, ...theme.type.compact },
+  subtask: { minHeight: theme.size.row, flexDirection: "row", alignItems: "center", gap: theme.space.compact, paddingVertical: theme.space.compact, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   pressed: { backgroundColor: theme.colors.secondarySurface },
-  subtaskIcon: { width: 22, alignItems: "center" },
-  subtaskMain: { flex: 1, minWidth: 0, gap: 2 },
-  subtaskTitle: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
-  rowNote: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
-  record: { gap: 6, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  event: { flexDirection: "row", gap: 10, paddingVertical: 9, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  eventTime: { minWidth: 42, maxWidth: "28%", fontSize: 13, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
-  eventText: { flex: 1, fontSize: 15, lineHeight: 22, color: theme.colors.ink },
-  dock: { paddingHorizontal: 16, paddingTop: 6, paddingBottom: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule, backgroundColor: theme.colors.paper },
+  subtaskIcon: { width: theme.icon.action, alignItems: "center" },
+  subtaskMain: { flex: 1, minWidth: 0, gap: theme.space.micro },
+  subtaskTitle: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
+  rowNote: { ...theme.type.label, color: theme.colors.mutedInk },
+  record: { gap: theme.space.iconGap, paddingVertical: theme.space.row, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  event: { flexDirection: "row", gap: theme.space.compact, paddingVertical: theme.space.compact, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  eventTime: { minWidth: theme.size.iconButton, maxWidth: "28%", ...theme.type.label, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
+  eventText: { flex: 1, ...theme.type.compact, color: theme.colors.ink },
+  dock: { paddingHorizontal: theme.space.inset, paddingTop: theme.space.iconGap, paddingBottom: theme.space.compact, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule, backgroundColor: theme.colors.paper },
 });

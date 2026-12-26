@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { theme } from "../../theme";
+import { useCallback, useState } from "react";
 import {
   ActivityIndicator,
   FlatList,
@@ -10,6 +11,7 @@ import {
 } from "react-native";
 import { Modal } from "../../components/Modal";
 import { useIsFocused, useRouter } from "expo-router";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
   formatCompactCount,
   type FeedAgentStatus,
@@ -48,6 +50,8 @@ import { feedStyles, useFeedTheme } from "./theme";
 import { TweetCard } from "./TweetCard";
 import { useFeedProfile } from "./useFeed";
 import { useReceiptNotice } from "./useFeedShared";
+
+const profileAvatarSize = theme.size.avatar + theme.space.block;
 
 type ProfileTab = "posts" | "replies" | "likes";
 
@@ -88,6 +92,9 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
   const [answeringPostId, setAnsweringPostId] = useState<string | null>(null);
 
   const profile = data.profile;
+  const { engage, answerDecision, profileByHandle } = data;
+  const { show } = receipt;
+  const insets = useSafeAreaInsets();
   const canMutate = data.role !== undefined && data.role !== "viewer" && data.online && !data.stale;
 
   const back = () => {
@@ -95,36 +102,54 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
     else router.replace("/(tabs)/feed");
   };
 
-  const openPost = (id: string) => {
+  const openPost = useCallback((id: string) => {
     router.push({ pathname: "/feed/post/[id]", params: { id, machine } });
-  };
+  }, [machine, router]);
 
-  const openProfile = (target: FeedProfile) => {
+  const openCard = useCallback((selected: FeedPostView) => openPost(selected.id), [openPost]);
+
+  const openProfile = useCallback((target: FeedProfile) => {
     if (target.id === profileId) return;
     router.push({ pathname: "/feed/profile/[id]", params: { id: target.id, machine } });
-  };
+  }, [machine, profileId, router]);
 
-  const openMention = (handle: string) => {
-    const id = data.profileByHandle.get(handle.toLowerCase())?.id;
+  const openMention = useCallback((handle: string) => {
+    const id = profileByHandle.get(handle.toLowerCase())?.id;
     if (id && id !== profileId) router.push({ pathname: "/feed/profile/[id]", params: { id, machine } });
     else if (!id) router.push({ pathname: "/feed/search", params: { machine, q: `@${handle}` } });
-  };
+  }, [machine, profileByHandle, profileId, router]);
 
-  const openTag = (tag: string) => {
+  const openTag = useCallback((tag: string) => {
     router.push({ pathname: "/feed/search", params: { machine, q: `#${tag}` } });
-  };
+  }, [machine, router]);
 
-  const openEntity = (entity: FeedLinkedEntity) => {
+  const openEntity = useCallback((entity: FeedLinkedEntity) => {
     openLinkedEntity(router, entity, machine);
-  };
+  }, [machine, router]);
 
-  const openDecisions = (decision: string) => {
+  const openDecisions = useCallback((decision: string) => {
     router.push({ pathname: "/decisions", params: { machine, decision } });
-  };
+  }, [machine, router]);
 
-  const openSession = (sessionId: string) => {
+  const openSession = useCallback((sessionId: string) => {
     router.push({ pathname: "/session/[id]", params: { id: sessionId, machine } });
-  };
+  }, [machine, router]);
+
+  const handleLike = useCallback(async (post: FeedPostView) => {
+    try {
+      await engage(post.id, "like", !post.viewer.liked);
+    } catch {
+      return;
+    }
+  }, [engage]);
+
+  const handleBookmark = useCallback(async (post: FeedPostView) => {
+    try {
+      await engage(post.id, "bookmark", !post.viewer.bookmarked);
+    } catch {
+      return;
+    }
+  }, [engage]);
 
   const togglePause = (target: FeedProfile) => {
     if (data.role !== "owner" || !canMutate) return;
@@ -174,9 +199,9 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
           destructive: !profile.paused,
           disabled: !canMutate,
           icon: profile.paused ? (
-            <PlayIcon size={14} color={feedTheme.colors.repost} />
+            <PlayIcon size={theme.icon.small} color={feedTheme.colors.repost} />
           ) : (
-            <PauseIcon size={14} color={feedTheme.colors.fight} />
+            <PauseIcon size={theme.icon.small} color={feedTheme.colors.fight} />
           ),
           onPress: () => togglePause(profile),
         });
@@ -187,7 +212,7 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
       profileMenuActions.push({
         key: "entity",
         label: linkedEntityLabel(entity),
-        icon: <ShareLinkIcon size={16} color={feedTheme.colors.blue} />,
+        icon: <ShareLinkIcon size={theme.icon.small} color={feedTheme.colors.blue} />,
         onPress: () => openLinkedEntity(router, entity, machine),
       });
     }
@@ -200,7 +225,7 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
           label: repostSheetPost.viewer.reposted ? "Undo repost" : "Repost & boost priority",
           icon: (
             <RepostIcon
-              size={18}
+              size={theme.icon.action}
               color={repostSheetPost.viewer.reposted ? feedTheme.colors.repost : feedTheme.colors.ink}
             />
           ),
@@ -224,7 +249,7 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
       postMenuActions.push({
         key: "entity",
         label: linkedEntityLabel(entity),
-        icon: <ShareLinkIcon size={16} color={feedTheme.colors.blue} />,
+        icon: <ShareLinkIcon size={theme.icon.small} color={feedTheme.colors.blue} />,
         onPress: () => openLinkedEntity(router, entity, machine),
       });
     }
@@ -235,22 +260,22 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
     });
   }
 
-  const handleAnswerDecision = async (post: FeedPostView, answer: FeedDecisionAnswerPayload) => {
+  const handleAnswerDecision = useCallback(async (post: FeedPostView, answer: FeedDecisionAnswerPayload) => {
     setAnsweringPostId(post.id);
     try {
-      const res = await data.answerDecision(post.id, { ...answer, revision: post.decision?.revision });
-      receipt.show(res.receipt.detail);
+      const res = await answerDecision(post.id, { ...answer, revision: post.decision?.revision });
+      show(res.receipt.detail);
     } catch {
       return;
     } finally {
       setAnsweringPostId((current) => (current === post.id ? null : current));
     }
-  };
+  }, [answerDecision, show]);
 
   const simpleHeader = (
     <View style={s.simpleBar}>
-      <Pressable accessibilityRole="button" accessibilityLabel="Back" hitSlop={10} onPress={back} style={s.simpleBack}>
-        <BackIcon size={21} color={feedTheme.colors.ink} />
+      <Pressable accessibilityRole="button" accessibilityLabel="Back" hitSlop={theme.space.iconInset} onPress={back} style={s.simpleBack}>
+        <BackIcon size={theme.icon.action} color={feedTheme.colors.ink} />
       </Pressable>
       <Text style={s.simpleTitle}>Profile</Text>
     </View>
@@ -313,21 +338,21 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Back"
-          hitSlop={8}
+          hitSlop={theme.space.compact}
           onPress={back}
           style={({ pressed }) => [s.bannerIconBtn, pressed && s.dim]}
         >
-          <BackIcon size={19} color={feedTheme.colors.onAccent} />
+          <BackIcon size={theme.icon.action} color={feedTheme.colors.onAccent} />
         </Pressable>
         {profileMenuActions.length > 0 ? (
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="More profile options"
-            hitSlop={8}
+            hitSlop={theme.space.compact}
             onPress={() => setMoreOpen(true)}
             style={({ pressed }) => [s.bannerIconBtn, pressed && s.dim]}
           >
-            <MoreIcon size={19} color={feedTheme.colors.onAccent} />
+            <MoreIcon size={theme.icon.action} color={feedTheme.colors.onAccent} />
           </Pressable>
         ) : null}
       </View>
@@ -337,7 +362,7 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
           <View style={s.avatarWrap}>
             <FeedAvatar
               profile={profile}
-              size={72}
+              size={profileAvatarSize}
               borderWidth={4}
               borderColor={feedTheme.colors.canvas}
               showStatus
@@ -358,9 +383,9 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
                   ]}
                 >
                   {profile.paused ? (
-                    <PlayIcon size={12} color={feedTheme.colors.repost} />
+                    <PlayIcon size={theme.icon.inline} color={feedTheme.colors.repost} />
                   ) : (
-                    <PauseIcon size={12} color={feedTheme.colors.ink} />
+                    <PauseIcon size={theme.icon.inline} color={feedTheme.colors.ink} />
                   )}
                   <Text style={[s.pauseText, profile.paused && s.resumeText]}>
                     {profile.paused ? "Resume" : "Pause"}
@@ -393,7 +418,7 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
 
         <View style={s.nameRow}>
           <Text style={s.displayName} accessibilityRole="header">{profile.displayName}</Text>
-          <BadgeIcon badge={profile.badge} size={18} />
+          <BadgeIcon badge={profile.badge} size={theme.icon.action} />
         </View>
         <Text style={s.handle}>{profileByline(profile)}</Text>
 
@@ -428,7 +453,7 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
               onPress={() => openEntity(profile.linkedEntity!)}
               style={({ pressed }) => [s.entityBtn, pressed && s.dim]}
             >
-              <ShareLinkIcon size={13} color={feedTheme.colors.blue} />
+              <ShareLinkIcon size={theme.icon.inline} color={feedTheme.colors.blue} />
               <Text style={s.entityText}>{linkedEntityLabel(profile.linkedEntity)}</Text>
             </Pressable>
           ) : null}
@@ -499,6 +524,7 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
   const screen = (
     <View style={s.screen}>
       <FlatList<FeedPostView>
+        keyboardShouldPersistTaps="handled"
         data={items}
         keyExtractor={(item) => item.id}
         ListHeaderComponent={header}
@@ -530,16 +556,16 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
             online={data.online}
             stale={data.stale}
             answering={answeringPostId === item.id}
-            onPressPost={(selected) => openPost(selected.id)}
+            onPressPost={openCard}
             onPressQuote={openPost}
             onPressProfile={openProfile}
             onPressMention={openMention}
             onPressTag={openTag}
-            onPressReply={(target) => openPost(target.id)}
-            onPressRepost={(target) => setRepostSheetPost(target)}
-            onPressLike={(target) => void data.engage(target.id, "like", !target.viewer.liked).catch(() => {})}
-            onPressBookmark={(target) => void data.engage(target.id, "bookmark", !target.viewer.bookmarked).catch(() => {})}
-            onPressMore={(target) => setPostMoreSheet(target)}
+            onPressReply={openCard}
+            onPressRepost={setRepostSheetPost}
+            onPressLike={handleLike}
+            onPressBookmark={handleBookmark}
+            onPressMore={setPostMoreSheet}
             onPressLinkedEntity={openEntity}
             onAnswerDecision={handleAnswerDecision}
             onOpenDecisions={openDecisions}
@@ -551,13 +577,14 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
       <Modal visible={Boolean(listModal)} transparent animationType="slide" onRequestClose={() => setListModal(null)}>
         <View style={s.modalBackdrop}>
           <Pressable style={s.modalDismiss} onPress={() => setListModal(null)} />
-          <View style={s.modalSheet}>
+          <View style={[s.modalSheet, { paddingBottom: Math.max(insets.bottom, theme.space.row) + theme.space.compact }]}>
             <View style={s.modalHeader}>
               <Text style={s.modalTitle}>
                 {listModal === "followers" ? "Followers" : "Following"}
               </Text>
-              <Pressable accessibilityRole="button" accessibilityLabel="Close list" hitSlop={10} onPress={() => setListModal(null)}>
-                <CloseIcon size={18} color={feedTheme.colors.secondary} />
+              <Pressable accessibilityRole="button" accessibilityLabel="Close list" onPress={() => setListModal(null)}
+                style={({ pressed }) => [s.modalClose, pressed && s.dim]}>
+                <CloseIcon size={theme.icon.action} color={feedTheme.colors.secondary} />
               </Pressable>
             </View>
             <FlatList<FeedProfile>
@@ -578,13 +605,13 @@ export function FeedProfileScreen({ connection, profileId }: { connection: Conne
                   }}
                   style={({ pressed }) => [s.modalRow, pressed && s.tabPressed]}
                 >
-                  <FeedAvatar profile={item} size={38} showStatus />
+                  <FeedAvatar profile={item} size={theme.size.avatar} showStatus />
                   <View style={s.modalRowText}>
                     <View style={s.modalNameRow}>
                       <Text style={s.modalName} numberOfLines={1}>
                         {item.displayName}
                       </Text>
-                      <BadgeIcon badge={item.badge} size={14} />
+                      <BadgeIcon badge={item.badge} size={theme.icon.small} />
                     </View>
                     <Text style={s.modalHandle} numberOfLines={1}>
                       {profileByline(item)}
@@ -611,22 +638,22 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.canvas,
   },
   simpleBar: {
-    minHeight: 48,
-    paddingHorizontal: 12,
+    minHeight: theme.size.bar,
+    paddingHorizontal: theme.space.inset,
     flexDirection: "row",
     alignItems: "center",
-    gap: 14,
+    gap: theme.space.row,
     borderBottomWidth: feedTheme.hairline,
     borderBottomColor: feedTheme.colors.hairline,
   },
   simpleBack: {
-    width: 36,
-    height: 36,
+    width: theme.size.target,
+    height: theme.size.target,
     alignItems: "center",
     justifyContent: "center",
   },
   simpleTitle: {
-    fontSize: 19,
+    ...theme.type.heading,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
@@ -635,61 +662,61 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.canvas,
     alignItems: "center",
     justifyContent: "center",
-    gap: 10,
+    gap: theme.space.iconInset,
   },
   emptyTitle: {
-    fontSize: 17,
+    ...theme.type.body,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   emptyText: {
-    fontSize: 14,
+    ...theme.type.compact,
     color: feedTheme.colors.secondary,
   },
   retryBtn: {
-    paddingHorizontal: 20,
-    paddingVertical: 9,
-    borderRadius: feedTheme.radius.pill,
-    borderWidth: 1,
+    paddingHorizontal: theme.space.group,
+    paddingVertical: theme.space.compact,
+    borderRadius: theme.radius.capsule,
+    borderWidth: theme.stroke.thin,
     borderColor: feedTheme.colors.buttonOutline,
   },
   retryText: {
-    fontSize: 14,
+    ...theme.type.compact,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   banner: {
-    height: 120,
-    paddingHorizontal: 14,
-    paddingTop: 12,
+    height: profileAvatarSize + theme.size.target,
+    paddingHorizontal: theme.space.inset,
+    paddingTop: theme.space.row,
     flexDirection: "row",
     alignItems: "flex-start",
     justifyContent: "space-between",
   },
   bannerIconBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
+    width: theme.size.iconButton,
+    height: theme.size.iconButton,
+    borderRadius: theme.radius.capsule,
     backgroundColor: feedTheme.colors.overlayDark,
     alignItems: "center",
     justifyContent: "center",
   },
   profileInfo: {
-    paddingHorizontal: 16,
-    paddingBottom: 12,
-    gap: 6,
+    paddingHorizontal: theme.space.inset,
+    paddingBottom: theme.space.row,
+    gap: theme.space.iconGap,
   },
   avatarActionRow: {
     flexDirection: "row",
     alignItems: "flex-start",
     justifyContent: "space-between",
-    gap: 8,
-    marginTop: 6,
-    marginBottom: 4,
+    gap: theme.space.compact,
+    marginTop: theme.space.iconGap,
+    marginBottom: theme.space.tight,
   },
   avatarWrap: {
-    marginTop: -42,
-    borderRadius: 40,
+    marginTop: -profileAvatarSize / 2 - theme.space.iconGap,
+    borderRadius: theme.radius.capsule,
   },
   actionPills: {
     flexShrink: 1,
@@ -697,47 +724,47 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     justifyContent: "flex-end",
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    gap: theme.space.compact,
   },
   followPill: {
-    minHeight: 48,
-    paddingHorizontal: 18,
-    borderRadius: feedTheme.radius.pill,
+    minHeight: theme.size.target,
+    paddingHorizontal: theme.space.inset,
+    borderRadius: theme.radius.capsule,
     backgroundColor: feedTheme.colors.ink,
     alignItems: "center",
     justifyContent: "center",
   },
   followText: {
-    fontSize: 14,
+    ...theme.type.compact,
     fontWeight: "700",
     color: feedTheme.colors.onInk,
   },
   followingPill: {
-    minHeight: 48,
-    paddingHorizontal: 16,
-    borderRadius: feedTheme.radius.pill,
-    borderWidth: 1,
+    minHeight: theme.size.target,
+    paddingHorizontal: theme.space.inset,
+    borderRadius: theme.radius.capsule,
+    borderWidth: theme.stroke.thin,
     borderColor: feedTheme.colors.buttonOutline,
     alignItems: "center",
     justifyContent: "center",
   },
   followingText: {
-    fontSize: 14,
+    ...theme.type.compact,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   pausePill: {
-    minHeight: 48,
-    paddingHorizontal: 12,
-    borderRadius: feedTheme.radius.pill,
-    borderWidth: 1,
+    minHeight: theme.size.target,
+    paddingHorizontal: theme.space.row,
+    borderRadius: theme.radius.capsule,
+    borderWidth: theme.stroke.thin,
     borderColor: feedTheme.colors.buttonOutline,
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    gap: theme.space.iconGap,
   },
   pauseText: {
-    fontSize: 13,
+    ...theme.type.label,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
@@ -747,48 +774,46 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   nameRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    gap: theme.space.iconGap,
     flexWrap: "wrap",
   },
   displayName: {
     flexShrink: 1,
-    fontSize: 22,
-    lineHeight: 26,
+    ...theme.type.title,
     fontWeight: "800",
     color: feedTheme.colors.ink,
   },
   handle: {
-    fontSize: 15,
+    ...theme.type.compact,
     color: feedTheme.colors.secondary,
-    marginTop: -4,
+    marginTop: -theme.space.tight,
   },
   bio: {
-    fontSize: 15,
-    lineHeight: 21,
+    ...theme.type.compact,
     color: feedTheme.colors.ink,
-    marginTop: 4,
+    marginTop: theme.space.tight,
   },
   metaLine: {
-    fontSize: 13,
+    ...theme.type.label,
     color: feedTheme.colors.secondary,
   },
   statusRow: {
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
-    gap: 8,
-    marginTop: 2,
+    gap: theme.space.compact,
+    marginTop: theme.space.micro,
   },
   statusPill: {
-    borderRadius: feedTheme.radius.pill,
+    borderRadius: theme.radius.capsule,
     borderWidth: feedTheme.hairline,
     borderColor: feedTheme.colors.hairline,
     backgroundColor: feedTheme.colors.surface,
-    paddingHorizontal: 10,
-    paddingVertical: 3,
+    paddingHorizontal: theme.space.iconInset,
+    paddingVertical: theme.space.micro,
   },
   statusText: {
-    fontSize: 12,
+    ...theme.type.caption,
     fontWeight: "600",
     color: feedTheme.colors.secondary,
   },
@@ -802,28 +827,28 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     color: feedTheme.colors.fight,
   },
   entityBtn: {
-    minHeight: 48,
+    minHeight: theme.size.target,
     maxWidth: "100%",
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
-    paddingVertical: 3,
+    gap: theme.space.tight,
+    paddingVertical: theme.space.micro,
   },
   entityText: {
     flexShrink: 1,
-    fontSize: 13,
+    ...theme.type.label,
     fontWeight: "600",
     color: feedTheme.colors.blue,
   },
   countsRow: {
     flexWrap: "wrap",
     flexDirection: "row",
-    gap: 16,
-    marginTop: 4,
+    gap: theme.space.inset,
+    marginTop: theme.space.tight,
   },
-  countButton: { minHeight: 48, justifyContent: "center" },
+  countButton: { minHeight: theme.size.target, justifyContent: "center" },
   countLabel: {
-    fontSize: 14,
+    ...theme.type.compact,
     color: feedTheme.colors.secondary,
   },
   countStrong: {
@@ -832,7 +857,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     fontVariant: ["tabular-nums"],
   },
   errorText: {
-    fontSize: 13,
+    ...theme.type.label,
     color: feedTheme.colors.fight,
   },
   tabBar: {
@@ -842,7 +867,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   tabItem: {
     flex: 1,
-    minHeight: 48,
+    minHeight: theme.size.target,
     alignItems: "center",
     justifyContent: "flex-end",
   },
@@ -850,29 +875,29 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.rowPressed,
   },
   tabLabel: {
-    fontSize: 15,
+    ...theme.type.compact,
     fontWeight: "600",
     color: feedTheme.colors.secondary,
-    marginBottom: 10,
+    marginBottom: theme.space.iconInset,
   },
   tabLabelActive: {
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   tabIndicator: {
-    width: 48,
-    height: 3,
-    borderRadius: 2,
+    width: theme.size.target,
+    height: theme.size.progress,
+    borderRadius: theme.radius.badge,
     backgroundColor: "transparent",
   },
   tabIndicatorActive: {
     backgroundColor: feedTheme.colors.blue,
   },
   listContent: {
-    paddingBottom: 40,
+    paddingBottom: theme.space.wide,
   },
   emptyTab: {
-    paddingVertical: 40,
+    paddingVertical: theme.space.wide,
     alignItems: "center",
   },
   modalBackdrop: {
@@ -880,64 +905,70 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.scrim,
     justifyContent: "flex-end",
   },
-  modalDismiss: {
-    flex: 1,
-  },
+  modalDismiss: theme.frame.backdrop,
   modalSheet: {
+    ...theme.frame.sheet,
     maxHeight: "72%",
     backgroundColor: feedTheme.colors.surface,
-    borderTopLeftRadius: feedTheme.radius.sheet,
-    borderTopRightRadius: feedTheme.radius.sheet,
+    borderTopLeftRadius: theme.radius.panel,
+    borderTopRightRadius: theme.radius.panel,
     borderTopWidth: feedTheme.hairline,
     borderColor: feedTheme.colors.hairline,
-    paddingBottom: 24,
+    paddingBottom: theme.space.section,
   },
   modalHeader: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: 20,
-    paddingVertical: 14,
+    paddingHorizontal: theme.space.group,
+    paddingRight: theme.space.tight,
+    paddingVertical: theme.space.tight,
     borderBottomWidth: feedTheme.hairline,
     borderBottomColor: feedTheme.colors.hairline,
   },
+  modalClose: {
+    width: theme.size.target,
+    height: theme.size.target,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   modalTitle: {
-    fontSize: 18,
+    ...theme.type.heading,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   modalEmpty: {
-    padding: 28,
-    fontSize: 14,
+    padding: theme.space.roomy,
+    ...theme.type.compact,
     color: feedTheme.colors.secondary,
     textAlign: "center",
   },
   modalRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 12,
-    paddingHorizontal: 20,
-    paddingVertical: 12,
+    gap: theme.space.row,
+    paddingHorizontal: theme.space.group,
+    paddingVertical: theme.space.row,
     borderBottomWidth: feedTheme.hairline,
     borderBottomColor: feedTheme.colors.hairline,
   },
   modalRowText: {
     flex: 1,
-    minWidth: 0,
+    minWidth: theme.space.none,
   },
   modalNameRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
+    gap: theme.space.tight,
   },
   modalName: {
     flexShrink: 1,
-    fontSize: 15,
+    ...theme.type.compact,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   modalHandle: {
-    fontSize: 13,
+    ...theme.type.label,
     color: feedTheme.colors.secondary,
   },
   disabled: {

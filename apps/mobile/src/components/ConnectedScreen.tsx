@@ -20,9 +20,9 @@ export function ConnectedScreen({ missing, render }: { missing: string; render: 
     return () => { active = false; };
   }, [machine]);
   return <SafeAreaView style={{ flex: 1, backgroundColor: theme.colors.paper }}>
-    {connection ? <MachineAccess connection={connection}>{render(connection, machine)}</MachineAccess> : <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 16, padding: 24 }}>
+    {connection ? <MachineAccess connection={connection}>{render(connection, machine)}</MachineAccess> : <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: theme.space.inset, padding: theme.space.section }}>
       {!loaded ? <ActivityIndicator color={theme.colors.forest} /> : <>
-        <Text accessibilityRole="alert" style={{ textAlign: "center", color: theme.colors.mutedInk, fontSize: 15, lineHeight: 21 }}>{missing}</Text>
+        <Text accessibilityRole="alert" style={{ textAlign: "center", color: theme.colors.mutedInk, ...theme.type.compact }}>{missing}</Text>
         <Button title="Machines" glyph="machine" onPress={() => router.replace("/")} />
       </>}
     </View>}

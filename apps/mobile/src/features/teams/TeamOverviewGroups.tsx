@@ -92,7 +92,7 @@ export function TeamOverviewGroups({
           <View style={s.rowHead}>
             <Text style={s.criterionId}>{group.id}</Text>
             <Text style={[t.note, s.fill]} numberOfLines={1}>{group.check}</Text>
-            <ProgressBar done={group.done} total={group.total} width={44} />
+            <ProgressBar done={group.done} total={group.total} width={theme.size.progressShort} />
           </View>
           <Clamp text={group.statement} lines={3} />
           <Text style={t.note}>{group.integrationSummary}</Text>
@@ -105,7 +105,7 @@ export function TeamOverviewGroups({
         </View>)}
       </Card> : <Card style={s.card}>
         <View style={s.rowHead}>
-          <ProgressBar done={progress.done} total={progress.total} width={44} />
+          <ProgressBar done={progress.done} total={progress.total} width={theme.size.progressShort} />
           <Text style={t.strong}>{progress.done} of {progress.total} tasks integrated</Text>
         </View>
         <Text style={t.note}>No pinned goal criteria for this run.</Text>
@@ -148,7 +148,7 @@ export function TeamOverviewGroups({
             onPress={() => onSelectMember(member)}
             style={({ pressed }) => [s.rosterRow, index > 0 && s.rowRule, pressed && s.pressed]}
           >
-            <StatusIcon kind={memberKind(member.status)} size={14} />
+            <StatusIcon kind={memberKind(member.status)} size={theme.icon.small} />
             <View style={s.fill}>
               <Text style={s.memberTitle} numberOfLines={1}>
                 {roleName}{taskTitle ? ` · ${taskTitle}` : ""}
@@ -174,7 +174,7 @@ export function TeamOverviewGroups({
           const notices = memberScreenNotices(member);
           return <View key={member.memberId} style={s.finishedRow}>
             <View style={s.rowHead}>
-              <StatusIcon kind={memberKind(member.status)} size={13} />
+              <StatusIcon kind={memberKind(member.status)} size={theme.icon.inline} />
               <Text style={[s.memberTitle, s.fill]} numberOfLines={1}>
                 {roleName}{taskTitle ? ` · ${taskTitle}` : ""}
               </Text>
@@ -213,21 +213,21 @@ export function TeamOverviewGroups({
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
-  card: { gap: 10 },
-  waitRow: { gap: 6 },
-  waitRowGap: { paddingTop: 10 },
-  waitHead: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
+  card: { gap: theme.space.compact },
+  waitRow: { gap: theme.space.iconGap },
+  waitRowGap: { paddingTop: theme.space.row },
+  waitHead: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: theme.space.compact },
   timing: { flexShrink: 1 },
-  groupRow: { gap: 6, paddingTop: 8 },
+  groupRow: { gap: theme.space.iconGap, paddingTop: theme.space.compact },
   rowRule: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule },
-  rowHead: { flexDirection: "row", alignItems: "center", gap: 8 },
-  criterionId: { fontFamily: theme.mono, fontSize: 12, fontWeight: "700", color: theme.colors.secondaryInk },
-  chips: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
-  claimItem: { gap: 4, paddingTop: 8 },
+  rowHead: { flexDirection: "row", alignItems: "center", gap: theme.space.compact },
+  criterionId: { fontFamily: theme.mono, ...theme.type.caption, fontWeight: "700", color: theme.colors.secondaryInk },
+  chips: { flexDirection: "row", flexWrap: "wrap", gap: theme.space.iconGap },
+  claimItem: { gap: theme.space.tight, paddingTop: theme.space.compact },
   rosterCard: { padding: 0, gap: 0, overflow: "hidden" },
-  rosterRow: { flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 12, paddingVertical: 10, minHeight: 48 },
+  rosterRow: { flexDirection: "row", alignItems: "center", gap: theme.space.compact, paddingHorizontal: theme.space.row, paddingVertical: theme.space.row, minHeight: theme.size.target },
   pressed: { backgroundColor: theme.colors.secondarySurface },
-  memberTitle: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
-  finishedRow: { gap: 6, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  actions: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  memberTitle: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
+  finishedRow: { gap: theme.space.iconGap, paddingVertical: theme.space.compact, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  actions: { flexDirection: "row", flexWrap: "wrap", gap: theme.space.compact },
 });

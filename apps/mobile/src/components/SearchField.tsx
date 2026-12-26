@@ -11,15 +11,15 @@ export function SearchField({ label, value, onChange, autoFocus, placeholder = l
   placeholder?: string;
 }) {
   return <View style={s.field}>
-    <Glyph name="search" size={18} color={theme.colors.mutedInk} />
+    <Glyph name="search" size={theme.icon.action} color={theme.colors.mutedInk} />
     <TextInput accessibilityLabel={label} value={value} onChangeText={onChange} placeholder={placeholder}
       autoFocus={autoFocus} autoCorrect={false} autoCapitalize="none" returnKeyType="search"
       placeholderTextColor={theme.colors.placeholder} style={s.input} />
-    {value ? <GlassButton glyph="close" size={48} label="Clear search" onPress={() => onChange("")} /> : null}
+    {value ? <GlassButton glyph="close" size={theme.size.target} label="Clear search" onPress={() => onChange("")} /> : null}
   </View>;
 }
 
 const s = StyleSheet.create({
-  field: { flexDirection: "row", gap: 10, alignItems: "center", marginVertical: 8, paddingLeft: 12, borderRadius: theme.radius.message, backgroundColor: theme.colors.secondarySurface },
-  input: { flex: 1, minWidth: 0, minHeight: 48, paddingVertical: 8, paddingRight: 6, fontSize: 15, color: theme.colors.ink },
+  field: { flexDirection: "row", gap: theme.space.compact, alignItems: "center", marginVertical: theme.space.compact, paddingLeft: theme.space.row, borderRadius: theme.radius.control, backgroundColor: theme.colors.secondarySurface },
+  input: { flex: 1, minWidth: 0, minHeight: theme.size.target, paddingVertical: theme.space.compact, paddingRight: theme.space.iconGap, ...theme.type.compact, color: theme.colors.ink },
 });

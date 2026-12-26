@@ -1,8 +1,8 @@
+import { theme } from "../../theme";
 import { useEffect, useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { useIsFocused, useLocalSearchParams, useRouter } from "expo-router";
-import { StatusBar } from "expo-status-bar";
+import { useLocalSearchParams, useRouter } from "expo-router";
 import { connectionKey, type Connection } from "../../api/client";
 import { MachineAccess } from "../../components/MachineAccess";
 import { loadConnection, useConnections } from "../../store/connection";
@@ -23,7 +23,6 @@ export function FeedGate({
   const s = styles(feedTheme);
   const { id, machine, q } = useLocalSearchParams<{ id?: string; machine?: string; q?: string }>();
   const router = useRouter();
-  const focused = useIsFocused();
   const { profiles } = useConnections();
   const [saved, setSaved] = useState<LoadedState | null>(null);
 
@@ -56,7 +55,6 @@ export function FeedGate({
 
   return (
     <SafeAreaView edges={["top", "left", "right", "bottom"]} style={s.safe}>
-      {focused ? <StatusBar style={feedTheme.scheme === "dark" ? "light" : "dark"} /> : null}
       {connection ? (
         <View key={`${machine ?? "default"}:${id ?? ""}:${q ?? ""}`} style={s.fill}>
           <MachineAccess connection={connection}>{render({ connection, id, machine, query: q })}</MachineAccess>
@@ -86,16 +84,16 @@ export function FeedGate({
 const styles = feedStyles((feedTheme) => StyleSheet.create({
   safe: { flex: 1, backgroundColor: feedTheme.colors.canvas },
   fill: { flex: 1 },
-  center: { flex: 1, alignItems: "center", justifyContent: "center", padding: 24, gap: 16 },
-  missing: { fontSize: 15, lineHeight: 21, color: feedTheme.colors.secondary, textAlign: "center" },
+  center: { flex: 1, alignItems: "center", justifyContent: "center", padding: theme.space.section, gap: theme.space.inset },
+  missing: { ...theme.type.compact, color: feedTheme.colors.secondary, textAlign: "center" },
   button: {
-    minHeight: 48,
+    minHeight: theme.size.target,
     justifyContent: "center",
-    paddingHorizontal: 20,
-    paddingVertical: 10,
-    borderRadius: feedTheme.radius.pill,
+    paddingHorizontal: theme.space.group,
+    paddingVertical: theme.space.iconInset,
+    borderRadius: theme.radius.capsule,
     backgroundColor: feedTheme.colors.ink,
   },
   buttonPressed: { opacity: 0.85 },
-  buttonText: { fontSize: 15, fontWeight: "700", color: feedTheme.colors.onInk },
+  buttonText: { ...theme.type.compact, fontWeight: "700", color: feedTheme.colors.onInk },
 }));

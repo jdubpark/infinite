@@ -13,7 +13,7 @@ export function FloatingNotice({
   onDismiss,
 }: {
   message?: string | null;
-  position?: "top" | "bottom";
+  position?: "top" | "bottom" | "inline";
   offset?: number;
   kind?: "warning" | "error" | "success";
   accessibilityRole?: "alert";
@@ -21,24 +21,31 @@ export function FloatingNotice({
   onDismiss?: () => void;
 }) {
   if (!message) return null;
-  const placement: ViewStyle = position === "top" ? { top: offset } : { bottom: offset };
+  const inline = position === "inline";
   const ink = kind === "success" ? theme.colors.secondaryInk : kind === "error" ? theme.colors.error : theme.colors.warningInk;
-  const content = <View style={[s.surface, kind === "success" && s.success]}>
-    <Text accessibilityRole={accessibilityRole} accessibilityLiveRegion="polite" numberOfLines={3} style={[s.text, { color: ink }]}>{message}</Text>
-    {actions || onDismiss ? <View style={s.actions}>
+  const content = <View style={[s.surface, inline ? s.strip : s.lifted, inline && !!actions && s.wrap, kind === "success" && s.success]}>
+    <Text accessibilityRole={accessibilityRole} accessibilityLiveRegion="polite" numberOfLines={inline ? undefined : 3} style={[s.text, inline && !!actions && s.actionText, { color: ink }]}>{message}</Text>
+    {actions || onDismiss ? <View style={[s.actions, inline && s.inlineActions]}>
       {actions}
-      {onDismiss ? <Pressable accessibilityRole="button" accessibilityLabel="Dismiss notice" onPress={onDismiss} hitSlop={8} style={({ pressed }) => [s.dismiss, pressed && s.pressed]}><Glyph name="close" size={16} color={ink} /></Pressable> : null}
+      {onDismiss ? <Pressable accessibilityRole="button" accessibilityLabel="Dismiss notice" onPress={onDismiss} style={({ pressed }) => [s.dismiss, pressed && s.pressed]}><Glyph name="close" size={theme.icon.small} color={ink} /></Pressable> : null}
     </View> : null}
   </View>;
+  if (inline) return content;
+  const placement: ViewStyle = position === "top" ? { top: offset } : { bottom: offset };
   return <View pointerEvents="box-none" style={[s.anchor, placement]}>{content}</View>;
 }
 
 const s = StyleSheet.create({
-  anchor: { position: "absolute", left: 12, right: 12, zIndex: 20, alignItems: "stretch" },
-  surface: { minHeight: 36, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingHorizontal: 12, paddingVertical: 5, borderRadius: 14, backgroundColor: theme.colors.warningSurface, ...theme.lift },
-  text: { flex: 1, fontSize: 13, lineHeight: 18 },
-  actions: { flexDirection: "row", alignItems: "center", gap: 4 },
+  anchor: { position: "absolute", left: theme.space.row, right: theme.space.row, zIndex: 20, alignItems: "stretch" },
+  surface: { minHeight: theme.size.iconButton, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: theme.space.compact, paddingHorizontal: theme.space.row, paddingVertical: theme.space.tight, backgroundColor: theme.colors.warningSurface },
+  lifted: { borderRadius: theme.radius.panel, ...theme.lift },
+  strip: { paddingHorizontal: theme.space.inset },
+  text: { flex: 1, ...theme.type.label },
+  wrap: { flexWrap: "wrap" },
+  actionText: { flexBasis: theme.size.labelColumn },
+  inlineActions: { alignSelf: "flex-end", flexWrap: "wrap", maxWidth: "100%", justifyContent: "flex-end", marginStart: "auto" },
+  actions: { flexDirection: "row", alignItems: "center", gap: theme.space.tight },
   success: { backgroundColor: theme.colors.screenSurface },
-  dismiss: { width: 32, height: 32, alignItems: "center", justifyContent: "center", borderRadius: 12 },
+  dismiss: { minWidth: theme.size.target, minHeight: theme.size.target, alignItems: "center", justifyContent: "center", borderRadius: theme.radius.control },
   pressed: { opacity: 0.6 },
 });

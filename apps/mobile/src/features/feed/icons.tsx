@@ -1,3 +1,4 @@
+import { theme } from "../../theme";
 import Svg, { Circle, Path, Rect } from "react-native-svg";
 import type { FeedProfileBadge } from "@infinite/attention/feed";
 import { useFeedTheme } from "./theme";
@@ -5,7 +6,7 @@ import { useFeedTheme } from "./theme";
 type IconProps = { size?: number; color?: string };
 type ToggleIconProps = IconProps & { filled?: boolean };
 
-export function ReplyIcon({ size = 18, color: colorProp }: IconProps) {
+export function ReplyIcon({ size = theme.icon.action, color: colorProp }: IconProps) {
   const { colors } = useFeedTheme();
   const color = colorProp ?? colors.secondary;
   return (
@@ -20,7 +21,7 @@ export function ReplyIcon({ size = 18, color: colorProp }: IconProps) {
   );
 }
 
-export function RepostIcon({ size = 18, color: colorProp }: IconProps) {
+export function RepostIcon({ size = theme.icon.action, color: colorProp }: IconProps) {
   const { colors } = useFeedTheme();
   const color = colorProp ?? colors.secondary;
   return (
@@ -36,7 +37,7 @@ export function RepostIcon({ size = 18, color: colorProp }: IconProps) {
   );
 }
 
-export function HeartIcon({ size = 18, color: colorProp, filled = false }: ToggleIconProps) {
+export function HeartIcon({ size = theme.icon.action, color: colorProp, filled = false }: ToggleIconProps) {
   const { colors } = useFeedTheme();
   const color = colorProp ?? colors.secondary;
   return (
@@ -51,7 +52,7 @@ export function HeartIcon({ size = 18, color: colorProp, filled = false }: Toggl
   );
 }
 
-export function ViewsIcon({ size = 18, color: colorProp }: IconProps) {
+export function ViewsIcon({ size = theme.icon.action, color: colorProp }: IconProps) {
   const { colors } = useFeedTheme();
   const color = colorProp ?? colors.secondary;
   return (
@@ -66,7 +67,7 @@ export function ViewsIcon({ size = 18, color: colorProp }: IconProps) {
   );
 }
 
-export function BookmarkIcon({ size = 18, color: colorProp, filled = false }: ToggleIconProps) {
+export function BookmarkIcon({ size = theme.icon.action, color: colorProp, filled = false }: ToggleIconProps) {
   const { colors } = useFeedTheme();
   const color = colorProp ?? colors.secondary;
   return (
@@ -81,7 +82,7 @@ export function BookmarkIcon({ size = 18, color: colorProp, filled = false }: To
   );
 }
 
-export function ShareLinkIcon({ size = 18, color: colorProp }: IconProps) {
+export function ShareLinkIcon({ size = theme.icon.action, color: colorProp }: IconProps) {
   const { colors } = useFeedTheme();
   const color = colorProp ?? colors.secondary;
   return (
@@ -97,7 +98,7 @@ export function ShareLinkIcon({ size = 18, color: colorProp }: IconProps) {
   );
 }
 
-export function BadgeIcon({ badge, size = 15 }: { badge: FeedProfileBadge; size?: number }) {
+export function BadgeIcon({ badge, size = theme.icon.small }: { badge: FeedProfileBadge; size?: number }) {
   const { colors, scheme } = useFeedTheme();
   if (badge === "worker") {
     return (
@@ -137,7 +138,7 @@ export function BadgeIcon({ badge, size = 15 }: { badge: FeedProfileBadge; size?
   );
 }
 
-export function SearchIcon({ size = 20, color: colorProp }: IconProps) {
+export function SearchIcon({ size = theme.icon.action, color: colorProp }: IconProps) {
   const { colors } = useFeedTheme();
   const color = colorProp ?? colors.ink;
   return (
@@ -148,7 +149,7 @@ export function SearchIcon({ size = 20, color: colorProp }: IconProps) {
   );
 }
 
-export function BellIcon({ size = 20, color: colorProp }: IconProps) {
+export function BellIcon({ size = theme.icon.action, color: colorProp }: IconProps) {
   const { colors } = useFeedTheme();
   const color = colorProp ?? colors.ink;
   return (
@@ -164,7 +165,7 @@ export function BellIcon({ size = 20, color: colorProp }: IconProps) {
   );
 }
 
-export function FlameIcon({ size = 16, color: colorProp }: IconProps) {
+export function FlameIcon({ size = theme.icon.small, color: colorProp }: IconProps) {
   const { colors } = useFeedTheme();
   const color = colorProp ?? colors.fight;
   return (
@@ -179,7 +180,7 @@ export function FlameIcon({ size = 16, color: colorProp }: IconProps) {
   );
 }
 
-export function PauseIcon({ size = 16, color: colorProp }: IconProps) {
+export function PauseIcon({ size = theme.icon.small, color: colorProp }: IconProps) {
   const { colors } = useFeedTheme();
   const color = colorProp ?? colors.ink;
   return (
@@ -190,7 +191,7 @@ export function PauseIcon({ size = 16, color: colorProp }: IconProps) {
   );
 }
 
-export function PlayIcon({ size = 16, color: colorProp }: IconProps) {
+export function PlayIcon({ size = theme.icon.small, color: colorProp }: IconProps) {
   const { colors } = useFeedTheme();
   const color = colorProp ?? colors.ink;
   return (
@@ -200,7 +201,7 @@ export function PlayIcon({ size = 16, color: colorProp }: IconProps) {
   );
 }
 
-export function MoreIcon({ size = 18, color: colorProp }: IconProps) {
+export function MoreIcon({ size = theme.icon.action, color: colorProp }: IconProps) {
   const { colors } = useFeedTheme();
   const color = colorProp ?? colors.secondary;
   return (
@@ -212,7 +213,7 @@ export function MoreIcon({ size = 18, color: colorProp }: IconProps) {
   );
 }
 
-export function ComposeIcon({ size = 24, color: colorProp }: IconProps) {
+export function ComposeIcon({ size = theme.icon.tab, color: colorProp }: IconProps) {
   const { colors } = useFeedTheme();
   const color = colorProp ?? colors.onAccent;
   return (
@@ -222,7 +223,7 @@ export function ComposeIcon({ size = 24, color: colorProp }: IconProps) {
   );
 }
 
-export function BackIcon({ size = 21, color: colorProp }: IconProps) {
+export function BackIcon({ size = theme.icon.action, color: colorProp }: IconProps) {
   const { colors } = useFeedTheme();
   const color = colorProp ?? colors.ink;
   return (
@@ -232,7 +233,7 @@ export function BackIcon({ size = 21, color: colorProp }: IconProps) {
   );
 }
 
-export function CloseIcon({ size = 18, color: colorProp }: IconProps) {
+export function CloseIcon({ size = theme.icon.action, color: colorProp }: IconProps) {
   const { colors } = useFeedTheme();
   const color = colorProp ?? colors.ink;
   return (
@@ -242,7 +243,7 @@ export function CloseIcon({ size = 18, color: colorProp }: IconProps) {
   );
 }
 
-export function AtIcon({ size = 18, color: colorProp }: IconProps) {
+export function AtIcon({ size = theme.icon.action, color: colorProp }: IconProps) {
   const { colors } = useFeedTheme();
   const color = colorProp ?? colors.blue;
   return (
@@ -258,7 +259,7 @@ export function AtIcon({ size = 18, color: colorProp }: IconProps) {
   );
 }
 
-export function FollowIcon({ size = 18, color: colorProp }: IconProps) {
+export function FollowIcon({ size = theme.icon.action, color: colorProp }: IconProps) {
   const { colors } = useFeedTheme();
   const color = colorProp ?? colors.blue;
   return (
@@ -270,7 +271,7 @@ export function FollowIcon({ size = 18, color: colorProp }: IconProps) {
   );
 }
 
-export function FeedTabIcon({ size = 21, color: colorProp, filled = false }: ToggleIconProps) {
+export function FeedTabIcon({ size = theme.icon.action, color: colorProp, filled = false }: ToggleIconProps) {
   const { colors } = useFeedTheme();
   const color = colorProp ?? colors.secondary;
   return (
@@ -290,7 +291,7 @@ export function FeedTabIcon({ size = 21, color: colorProp, filled = false }: Tog
   );
 }
 
-export function FeedMarkIcon({ size = 24, color: colorProp }: IconProps) {
+export function FeedMarkIcon({ size = theme.icon.tab, color: colorProp }: IconProps) {
   const { colors } = useFeedTheme();
   const color = colorProp ?? colors.ink;
   return (

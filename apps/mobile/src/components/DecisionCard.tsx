@@ -10,6 +10,7 @@ export type DecisionStatus =
   | { kind: "sending" }
   | { kind: "sent" }
   | { kind: "still-open" }
+  | { kind: "stale" }
   | { kind: "error"; message: string; retry: boolean; option?: number };
 
 const READ_ONLY_TEXT = "This device key can view but not steer.";
@@ -43,28 +44,34 @@ export function DecisionCard({
   const busy = status.kind === "sending" || status.kind === "sent";
   const needsTerminal = terminalOnlyPrompt(prompt, backend);
   const quickPermission = Boolean(choices);
-  const canRetry = canAnswer && (!queue || (!readOnly && !needsTerminal));
-  const unresolved = (quickPermission && status.kind === "still-open") || (queue && status.kind === "error" && status.retry);
+  const canRetry = canAnswer && !readOnly && !needsTerminal;
+  const unresolved = status.kind === "stale" || (quickPermission && status.kind === "still-open") || (status.kind === "error" && status.retry);
   const enabled = canRetry && !busy && !unresolved;
   const visibleOptions = choices ? prompt.options.filter(option => option.index !== choices.approve && option.index !== choices.reject) : prompt.options;
   const textReply = prompt.acceptsText && prompt.kind !== "yes-no" && (backend !== "cmux" || prompt.source === "protocol");
   const statusLine = (
     <View style={queue ? s.queueStatusSlot : s.statusSlot}>
       {busy ? (
-        <Text accessibilityLiveRegion="polite" numberOfLines={1} style={s.status}>
+        <Text accessibilityLiveRegion="polite" style={s.status}>
           Sent, waiting for the dialog to close…
         </Text>
       ) : null}
       {status.kind === "still-open" ? (
-        <Text accessibilityLiveRegion="polite" numberOfLines={queue ? undefined : 1} style={s.statusWarn}>
+        <Text accessibilityLiveRegion="polite" style={s.statusWarn}>
           The dialog is still open. Check the terminal.
+        </Text>
+      ) : null}
+      {status.kind === "stale" ? (
+        <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={s.statusWarn}>
+          {queue ? "The request changed after your answer. Open the session to check whether it arrived."
+            : "The request changed after your answer. Check the terminal before answering again."}
         </Text>
       ) : null}
       {status.kind === "error" ? (
         <>
           <View style={s.statusActions}>
-            <Text accessibilityRole="alert" accessibilityLiveRegion="polite" numberOfLines={queue ? undefined : 1} style={[s.statusWarn, s.statusText]}>{status.message}</Text>
-            {status.retry ? <Pressable accessibilityRole="button" accessibilityState={{ disabled: !canRetry }} disabled={!canRetry} onPress={onRetry} hitSlop={4} style={[s.retry, queue && s.queueRetry]}><Text style={s.retryText}>Retry</Text></Pressable> : null}
+            <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={[s.statusWarn, s.statusText]}>{status.message}</Text>
+            {status.retry ? <Pressable accessibilityRole="button" accessibilityState={{ disabled: !canRetry }} disabled={!canRetry} onPress={onRetry} hitSlop={theme.space.tight} style={({ pressed }) => [s.retry, queue && s.queueRetry, (pressed || !canRetry) && s.dim]}><Text style={s.retryText}>Retry</Text></Pressable> : null}
           </View>
           {queue && status.retry ? <Text style={s.hint}>Retry sends the original answer{status.option === undefined ? "" : ` (${prompt.options.find(item => item.index === status.option)?.label ?? "selected option"})`}.</Text> : null}
         </>
@@ -192,31 +199,30 @@ export function DecisionCard({
 const s = StyleSheet.create({
   card: {
     backgroundColor: theme.colors.warningSurface,
-    borderRadius: theme.radius.card,
-    padding: 14,
-    gap: 8,
+    borderRadius: theme.radius.panel,
+    padding: theme.space.inset,
+    gap: theme.space.compact,
   },
-  quickCard: { gap: 8 },
-  promptType: { fontSize: 12, color: theme.colors.warningInk, fontWeight: "700" },
-  title: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink },
+  quickCard: { gap: theme.space.compact },
+  promptType: { ...theme.type.caption, color: theme.colors.warningInk, fontWeight: "700" },
+  title: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
   detail: {
     fontFamily: theme.mono,
-    fontSize: 12,
-    lineHeight: 18,
+    ...theme.type.caption,
     color: theme.colors.screenInk,
-    backgroundColor: theme.colors.paper,
-    padding: 12,
+    backgroundColor: theme.colors.screenSurface,
+    padding: theme.space.row,
     borderRadius: theme.radius.control,
   },
-  destructive: { color: theme.colors.error, fontSize: 13, fontWeight: "600" },
-  hint: { fontSize: 13, color: theme.colors.mutedInk, lineHeight: 20 },
-  options: { gap: 6, marginTop: 2 },
+  destructive: { color: theme.colors.error, ...theme.type.label, fontWeight: "600" },
+  hint: { ...theme.type.label, color: theme.colors.mutedInk },
+  options: { gap: theme.space.iconGap, marginTop: theme.space.micro },
   option: {
-    minHeight: 48,
+    minHeight: theme.size.target,
     justifyContent: "center",
-    paddingHorizontal: 16,
-    paddingVertical: 9,
-    borderRadius: 23,
+    paddingHorizontal: theme.space.inset,
+    paddingVertical: theme.space.compact,
+    borderRadius: theme.radius.control,
     backgroundColor: theme.colors.white,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: theme.colors.fieldRule,
@@ -226,31 +232,31 @@ const s = StyleSheet.create({
     borderColor: theme.colors.secondarySurface,
   },
   optionHighlighted: { borderColor: theme.colors.forest },
-  optionText: { fontSize: 14, lineHeight: 20, color: theme.colors.ink },
+  optionText: { ...theme.type.compact, color: theme.colors.ink },
   optionAcceptText: { color: theme.colors.secondaryInk, fontWeight: "600" },
-  quickOptions: { flexDirection: "row", gap: 8 },
+  quickOptions: { flexDirection: "row", gap: theme.space.compact },
   quickOption: { flex: 1, alignItems: "center" },
   quickText: { textAlign: "center", fontWeight: "600" },
   dim: { opacity: 0.5 },
-  reply: { gap: 8, marginTop: 6 },
+  reply: { gap: theme.space.compact, marginTop: theme.space.iconGap },
   replyInput: {
-    minHeight: 56,
-    maxHeight: 140,
-    borderWidth: 1,
+    minHeight: theme.size.bar,
+    maxHeight: theme.size.editorMax,
+    borderWidth: theme.stroke.thin,
     borderColor: theme.colors.fieldRule,
-    borderRadius: theme.radius.card,
-    padding: 12,
-    fontSize: 14,
+    borderRadius: theme.radius.panel,
+    padding: theme.space.row,
+    ...theme.type.compact,
     color: theme.colors.ink,
     backgroundColor: theme.colors.white,
   },
-  status: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
-  statusSlot: { minHeight: 30, justifyContent: "center" },
-  queueStatusSlot: { minHeight: 30, justifyContent: "center", gap: 4 },
-  statusActions: { flexDirection: "row", alignItems: "center", gap: 6 },
+  status: { ...theme.type.label, color: theme.colors.mutedInk },
+  statusSlot: { minHeight: theme.size.target, justifyContent: "center" },
+  queueStatusSlot: { minHeight: theme.size.target, justifyContent: "center", gap: theme.space.tight },
+  statusActions: { flexDirection: "row", alignItems: "center", gap: theme.space.iconGap },
   statusText: { flex: 1 },
-  statusWarn: { fontSize: 13, lineHeight: 19, color: theme.colors.warningInk },
-  retry: { minHeight: 26, minWidth: 52, alignItems: "center", justifyContent: "center", borderRadius: 13, backgroundColor: theme.colors.secondarySurface },
-  queueRetry: { minHeight: 48, minWidth: 64, borderRadius: 22 },
-  retryText: { fontSize: 12, fontWeight: "600", color: theme.colors.forest },
+  statusWarn: { ...theme.type.label, color: theme.colors.warningInk },
+  retry: { minHeight: theme.size.target, minWidth: theme.size.target, alignItems: "center", justifyContent: "center", borderRadius: theme.radius.control, backgroundColor: theme.colors.secondarySurface },
+  queueRetry: { minWidth: theme.size.row },
+  retryText: { ...theme.type.caption, fontWeight: "600", color: theme.colors.forest },
 });

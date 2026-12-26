@@ -1,7 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  KeyboardAvoidingView,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -83,10 +81,7 @@ export function Pair({
     }
   }
   return (
-    <KeyboardAvoidingView
-      behavior={Platform.OS === "ios" ? "padding" : undefined}
-      style={s.fill}
-    >
+    <View style={s.fill}>
       <ScrollView
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={s.pair}
@@ -105,12 +100,12 @@ export function Pair({
         <Field label="Machine name" optional value={label} onChangeText={setLabel} maxLength={80} editable={!busy} />
         <Pressable accessibilityRole="button" accessibilityState={{ expanded: networkOpen }} disabled={busy}
           onPress={() => setNetworkOpen(value => !value)} style={({ pressed }) => [s.network, pressed && s.dim]}>
-          <Glyph name="settings" color={theme.colors.forest} size={19} />
+          <Glyph name="settings" color={theme.colors.forest} size={theme.icon.action} />
           <View style={s.fill}>
             <Text style={s.networkLabel}>Relay and Cloudflare Access</Text>
             {!networkOpen && networkSummary ? <Text style={s.note}>{networkSummary}</Text> : null}
           </View>
-          <Glyph name={networkOpen ? "up" : "down"} color={theme.colors.forest} size={15} />
+          <Glyph name={networkOpen ? "up" : "down"} color={theme.colors.forest} size={theme.icon.small} />
         </Pressable>
         {networkOpen ? <View style={s.details}>
           <Text style={s.note}>For a relay, enter the machine ID. Add both credentials only if the relay uses Cloudflare Access.</Text>
@@ -123,11 +118,11 @@ export function Pair({
         <Button title={busy ? "Connecting…" : "Connect"} glyph="link" busy={busy}
           disabled={busy || !url.trim() || !token.trim()} onPress={pair} />
         <View style={s.privacy}>
-          <Glyph name="shield" size={17} color={theme.colors.mutedInk} />
+          <Glyph name="shield" size={theme.icon.small} color={theme.colors.mutedInk} />
           <Text style={[s.note, s.fill]}>Keys stay in secure storage on this phone. Owners can start and end sessions. Controllers can steer existing sessions.</Text>
         </View>
       </ScrollView>
-    </KeyboardAvoidingView>
+    </View>
   );
 }
 
@@ -143,24 +138,24 @@ function Field({ label, optional, ...props }: TextInputProps & { label: string; 
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
-  pair: { paddingHorizontal: 24, paddingTop: 12, paddingBottom: 32 },
-  top: { minHeight: 48, flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
-  brand: { fontSize: 23, letterSpacing: -0.8, fontWeight: "700", color: theme.colors.forest },
-  hero: { fontSize: 39, lineHeight: 44, fontWeight: "500", color: theme.colors.ink, letterSpacing: -1.1, marginTop: 20, marginBottom: 28 },
-  cancel: { minHeight: 48, justifyContent: "center" },
-  cancelText: { fontSize: 15, fontWeight: "500", color: theme.colors.forest },
-  field: { gap: 7, marginBottom: 18 },
-  label: { fontSize: 14, fontWeight: "600", color: theme.colors.ink },
+  pair: { paddingHorizontal: theme.space.section, paddingTop: theme.space.row, paddingBottom: theme.space.block },
+  top: { minHeight: theme.size.target, flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  brand: { ...theme.type.title, fontWeight: "700", color: theme.colors.forest },
+  hero: { ...theme.type.large, fontWeight: "500", color: theme.colors.ink, marginTop: theme.space.group, marginBottom: theme.space.roomy },
+  cancel: { minWidth: theme.size.target, minHeight: theme.size.target, justifyContent: "center", alignItems: "center" },
+  cancelText: { ...theme.type.compact, fontWeight: "500", color: theme.colors.forest },
+  field: { gap: theme.space.compact, marginBottom: theme.space.group },
+  label: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
   optional: { fontWeight: "400", color: theme.colors.mutedInk },
-  input: { borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.control, backgroundColor: theme.colors.white,
-    paddingHorizontal: 14, paddingVertical: 12, fontSize: 16, minHeight: 50, color: theme.colors.ink },
+  input: { borderWidth: theme.stroke.thin, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.control, backgroundColor: theme.colors.white,
+    paddingHorizontal: theme.space.inset, paddingVertical: theme.space.row, ...theme.type.body, minHeight: theme.size.field, color: theme.colors.ink },
   focused: { borderColor: theme.colors.forest },
   dim: { opacity: 0.6 },
-  network: { minHeight: 52, flexDirection: "row", alignItems: "center", gap: 10, marginBottom: 16,
-    borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule, paddingVertical: 8 },
-  networkLabel: { color: theme.colors.forest, fontSize: 15, fontWeight: "600" },
-  details: { marginBottom: 20, gap: 4 },
-  note: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
-  error: { color: theme.colors.error, fontSize: 14, lineHeight: 20, marginBottom: 14 },
-  privacy: { flexDirection: "row", gap: 8, marginTop: 18, alignItems: "flex-start" },
+  network: { minHeight: theme.size.field, flexDirection: "row", alignItems: "center", gap: theme.space.compact, marginBottom: theme.space.inset,
+    borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule, paddingVertical: theme.space.compact },
+  networkLabel: { color: theme.colors.forest, ...theme.type.compact, fontWeight: "600" },
+  details: { marginBottom: theme.space.group, gap: theme.space.tight },
+  note: { ...theme.type.label, color: theme.colors.mutedInk },
+  error: { color: theme.colors.error, ...theme.type.compact, marginBottom: theme.space.inset },
+  privacy: { flexDirection: "row", gap: theme.space.compact, marginTop: theme.space.group, alignItems: "flex-start" },
 });

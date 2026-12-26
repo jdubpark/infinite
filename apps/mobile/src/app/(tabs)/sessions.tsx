@@ -30,4 +30,4 @@ export default function Sessions() {
   </SafeAreaView>;
 }
 
-const s = StyleSheet.create({ safe: { flex: 1, backgroundColor: theme.colors.paper }, fill: { flex: 1 }, loading: { marginTop: 100 } });
+const s = StyleSheet.create({ safe: { flex: 1, backgroundColor: theme.colors.paper }, fill: { flex: 1 }, loading: { marginTop: theme.space.open } });

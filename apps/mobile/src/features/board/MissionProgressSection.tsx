@@ -150,12 +150,12 @@ export function MissionProgressSection({
 
     {snapshot?.mission.coordinator ? <Pressable accessibilityRole="button" accessibilityLabel={`Open coordinator session, recorded ${snapshot.mission.coordinator.recordedStatus}, worker ${snapshot.mission.coordinator.workerStatus}`}
       onPress={() => onOpenSession(snapshot.mission.coordinator!.sessionId)} style={({ pressed }) => [s.coordinatorRow, pressed && s.pressed]}>
-      <Glyph name="terminal" size={18} color={theme.colors.secondaryInk} />
+      <Glyph name="terminal" size={theme.icon.action} color={theme.colors.secondaryInk} />
       <View style={s.fill}>
         <Text style={s.itemTitle}>Coordinator</Text>
         <Text style={s.itemNote}>Recorded {snapshot.mission.coordinator.recordedStatus} · worker {snapshot.mission.coordinator.workerStatus}</Text>
       </View>
-      <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
+      <Glyph name="forward" size={theme.icon.inline} color={theme.colors.mutedInk} />
     </Pressable> : null}
 
     {active.length ? <View>
@@ -170,17 +170,17 @@ export function MissionProgressSection({
             onPress={() => onOpenSubtask(subtask.id)}
             style={({ pressed }) => [s.itemRow, pressed && s.pressed]}
           >
-            <StatusIcon kind={subtaskIconKind(subtask.status)} size={15} />
+            <StatusIcon kind={subtaskIconKind(subtask.status)} size={theme.icon.small} />
             <View style={s.fill}>
               <Text style={s.itemTitle} numberOfLines={2}>{subtask.title}</Text>
               <Text style={s.itemNote}>{repoName(subtask.repoProjectId)} · {childSummary}</Text>
             </View>
-            <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
+            <Glyph name="forward" size={theme.icon.inline} color={theme.colors.mutedInk} />
           </Pressable>
           {subtask.status === "blocked" && replacement && replacementTeamId ? <Pressable accessibilityRole="button"
             onPress={() => onOpenTeam(replacementTeamId)} style={({ pressed }) => [s.replacement, pressed && s.pressed]}>
             <Text style={s.replacementLabel}>Jump to replacement</Text>
-            <Glyph name="forward" size={12} color={theme.colors.forest} />
+            <Glyph name="forward" size={theme.icon.inline} color={theme.colors.forest} />
           </Pressable> : null}
         </View>;
       })}
@@ -198,17 +198,17 @@ export function MissionProgressSection({
             onPress={() => onOpenSubtask(subtask.id)}
             style={({ pressed }) => [s.itemRowCompact, pressed && s.pressed]}
           >
-            <StatusIcon kind={subtaskIconKind(subtask.status)} size={14} />
+            <StatusIcon kind={subtaskIconKind(subtask.status)} size={theme.icon.small} />
             <View style={s.fill}>
               <Text style={s.itemTitle} numberOfLines={2}>{subtask.title}</Text>
               <Text style={s.itemNote}>{repoName(subtask.repoProjectId)} · {childSummary}</Text>
             </View>
-            <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
+            <Glyph name="forward" size={theme.icon.inline} color={theme.colors.mutedInk} />
           </Pressable>
           {replacement && replacementTeamId ? <Pressable accessibilityRole="button"
             onPress={() => onOpenTeam(replacementTeamId)} style={({ pressed }) => [s.replacement, pressed && s.pressed]}>
             <Text style={s.replacementLabel}>Jump to replacement</Text>
-            <Glyph name="forward" size={12} color={theme.colors.forest} />
+            <Glyph name="forward" size={theme.icon.inline} color={theme.colors.forest} />
           </Pressable> : null}
         </View>;
       })}
@@ -228,20 +228,20 @@ export function MissionProgressSection({
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
-  banner: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10 },
-  bannerText: { flexGrow: 1, flexBasis: 160 },
-  loader: { paddingVertical: 12 },
-  coordinatorRow: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  itemWrap: { gap: 4 },
+  banner: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: theme.space.compact },
+  bannerText: { flexGrow: 1, flexBasis: theme.size.summaryMin },
+  loader: { paddingVertical: theme.space.row },
+  coordinatorRow: { minHeight: theme.size.bar, flexDirection: "row", alignItems: "center", gap: theme.space.compact, paddingVertical: theme.space.row, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  itemWrap: { gap: theme.space.tight },
   rowRule: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule },
-  itemRow: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10 },
-  itemRowCompact: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8 },
+  itemRow: { minHeight: theme.size.bar, flexDirection: "row", alignItems: "center", gap: theme.space.compact, paddingVertical: theme.space.row },
+  itemRowCompact: { minHeight: theme.size.target, flexDirection: "row", alignItems: "center", gap: theme.space.compact, paddingVertical: theme.space.compact },
   pressed: { backgroundColor: theme.colors.secondarySurface },
-  itemTitle: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
-  itemNote: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
-  replacement: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 8, marginLeft: 25, paddingVertical: 8 },
-  replacementLabel: { flex: 1, fontSize: 15, fontWeight: "600", color: theme.colors.forest },
-  finishedRow: { gap: 6, paddingVertical: 4, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  obsRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 4 },
-  seq: { fontSize: 13, fontVariant: ["tabular-nums"], fontWeight: "600", color: theme.colors.secondaryInk },
+  itemTitle: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
+  itemNote: { ...theme.type.label, color: theme.colors.mutedInk },
+  replacement: { minHeight: theme.size.target, flexDirection: "row", alignItems: "center", gap: theme.space.compact, marginLeft: theme.space.section, paddingVertical: theme.space.compact },
+  replacementLabel: { flex: 1, ...theme.type.compact, fontWeight: "600", color: theme.colors.forest },
+  finishedRow: { gap: theme.space.iconGap, paddingVertical: theme.space.tight, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  obsRow: { flexDirection: "row", alignItems: "center", gap: theme.space.compact, paddingVertical: theme.space.tight },
+  seq: { ...theme.type.label, fontVariant: ["tabular-nums"], fontWeight: "600", color: theme.colors.secondaryInk },
 });

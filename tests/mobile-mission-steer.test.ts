@@ -38,7 +38,6 @@ function loadMissionDetailEnv() {
         specifier === "../teams/parts" ||
         specifier === "../../components/FloatingNotice" ||
         specifier === "../halt/HaltBanner" ||
-        specifier === "../../components/keyboard" ||
         specifier === "../../components/Button" ||
         specifier === "../../components/Glass" ||
         specifier === "../../components/Icon" ||

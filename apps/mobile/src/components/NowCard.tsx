@@ -126,7 +126,7 @@ function Card({
   return (
     <View style={s.card} accessibilityRole="summary">
       <View style={s.head}>
-        <StatusIcon kind={SESSION_KIND[state]} size={16} />
+        <StatusIcon kind={SESSION_KIND[state]} size={theme.icon.small} />
         <Text style={s.heading}>{heading}</Text>
         {time ? <Text style={s.meta}>{time}</Text> : null}
       </View>
@@ -137,17 +137,17 @@ function Card({
 
 const s = StyleSheet.create({
   card: {
-    paddingBottom: 12,
+    paddingBottom: theme.space.row,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderColor: theme.colors.rule,
-    gap: 5,
+    gap: theme.space.tight,
   },
-  head: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
-  heading: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
-  body: { fontSize: 14, lineHeight: 21, color: theme.colors.ink },
-  headline: { fontSize: 15, lineHeight: 22, fontWeight: "600", color: theme.colors.ink },
-  meta: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
-  toggle: { minHeight: 48, justifyContent: "center", alignSelf: "flex-start" },
+  head: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: theme.space.compact },
+  heading: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
+  body: { ...theme.type.compact, color: theme.colors.ink },
+  headline: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
+  meta: { ...theme.type.label, color: theme.colors.mutedInk },
+  toggle: { minHeight: theme.size.target, justifyContent: "center", alignSelf: "flex-start" },
   pressed: { opacity: 0.6 },
-  toggleText: { fontSize: 14, fontWeight: "600", color: theme.colors.forest },
+  toggleText: { ...theme.type.compact, fontWeight: "600", color: theme.colors.forest },
 });

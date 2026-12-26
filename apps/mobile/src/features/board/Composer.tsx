@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Keyboard, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { Modal } from "../../components/Modal";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -15,7 +15,6 @@ import { missionCreations, type MissionCreationRequest } from "../../store/reque
 import { theme } from "../../theme";
 
 const LAST_PROJECT_KEY = "infinite.mobile.last-project";
-const inFlight = new Set<string>();
 
 export function Composer({ connection, project, groups, items, suggestions, owner, onCreated, onManage, onChanged }: {
   connection: Connection; project: ProjectGroup | undefined; groups: ProjectGroup[]; items: BoardItem[]; suggestions: ProjectGroupSuggestion[]; owner: boolean;
@@ -26,25 +25,37 @@ export function Composer({ connection, project, groups, items, suggestions, owne
   const pending = state.pending;
   const insets = useSafeAreaInsets();
   const [open, setOpen] = useState(false);
-  const [groupId, setGroupId] = useState(pending?.groupId ?? "");
-  const [typed, setTyped] = useState(pending?.objective ?? "");
-  const [resumed, setResumed] = useState(Boolean(pending));
-  const objective = resumed && !pending && state.result ? "" : typed;
-  const setObjective = (text: string) => { setTyped(text); setResumed(false); };
+  const { groupId, objective } = pending ?? state.draft ?? { groupId: "", objective: "" };
   const lastProject = useRef("");
   const [pickerOpen, setPickerOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [sending, setSending] = useState(false);
   const [pickerMessage, setPickerMessage] = useState<string | null>(null);
   const mounted = useRef(true);
   const latest = useRef(onCreated);
   useEffect(() => { latest.current = onCreated; });
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  const busy = sending || Boolean(pending && inFlight.has(`${machine}/${pending.requestId}`));
+  useEffect(() => { if (!open) Keyboard.dismiss(); }, [open]);
+  if (open && state.result) {
+    setOpen(false);
+    setPickerOpen(false);
+  }
+  const busy = Boolean(pending && !state.message);
   const visible = useMemo(() => visibleGroups(groups), [groups]);
+  const activityByGroup = useMemo(() => {
+    const grouped = new Map<string, BoardItem[]>();
+    for (const item of items) {
+      if (!item.groupId) continue;
+      const list = grouped.get(item.groupId);
+      if (list) list.push(item);
+      else grouped.set(item.groupId, [item]);
+    }
+    const labels = new Map<string, string>();
+    for (const [id, list] of grouped) labels.set(id, groupActivity(list, id));
+    return labels;
+  }, [items]);
   const selected = pending ? groups.find(group => group.id === pending.groupId) : visible.find(group => group.id === groupId);
   const matches = visible.filter(group => group.name.toLowerCase().includes(query.trim().toLowerCase()));
-  const sendDisabled = !selected || !objective.trim() || busy || Boolean(pending);
+  const sendDisabled = !selected || !objective.trim() || Boolean(pending);
 
   useEffect(() => {
     let live = true;
@@ -57,47 +68,48 @@ export function Composer({ connection, project, groups, items, suggestions, owne
   function beginDraft() {
     if (!pending && !objective.trim()) {
       const recent = visible.find(group => group.id === lastProject.current);
-      setGroupId(project?.id ?? recent?.id ?? visible[0]?.id ?? "");
+      missionCreations.edit(machine, { groupId: project?.id ?? recent?.id ?? visible[0]?.id ?? "", objective });
     }
     setOpen(true);
   }
 
   function choose(group: ProjectGroup) {
     Keyboard.dismiss();
-    setGroupId(group.id);
+    missionCreations.edit(machine, { groupId: group.id, objective });
     lastProject.current = group.id;
     setPickerOpen(false);
     void SecureStore.setItemAsync(LAST_PROJECT_KEY, group.id).catch(() => {});
   }
 
-  const transmit = useCallback(async (request: MissionCreationRequest) => {
-    const requestKey = `${machine}/${request.requestId}`;
-    if (inFlight.has(requestKey)) return;
-    inFlight.add(requestKey);
-    setSending(true);
+  async function transmit(request: MissionCreationRequest) {
     try {
       const mission = await api<Mission>(connection, "/missions", { method: "POST", body: request });
       const settled = missionCreations.complete(machine, request.requestId, { id: mission.id });
-      if (settled && mounted.current) { setTyped(""); setOpen(false); setPickerOpen(false); Keyboard.dismiss(); latest.current(mission); }
+      if (settled && mounted.current) latest.current(mission);
     } catch (error) {
       const refused = error instanceof ApiError && error.status >= 400 && error.status < 500;
       missionCreations.fail(machine, request.requestId, refused
         ? `${(error as Error).message} Review the project and request before sending again.`
         : `${(error as Error).message} Delivery is unconfirmed. Retry sends this exact request.`, refused);
-    } finally {
-      inFlight.delete(requestKey);
-      if (mounted.current) setSending(false);
     }
-  }, [connection, machine]);
+  }
 
   function submit() {
-    if (!selected || busy || pending || !objective.trim()) return;
+    if (busy || missionCreations.read(machine) !== state) return;
+    if (pending) {
+      missionCreations.clearMessage(machine);
+      void transmit(pending);
+      return;
+    }
+    if (!selected || !objective.trim()) return;
     void transmit(missionCreations.begin(machine, {
       requestId: Crypto.randomUUID(), groupId: selected.id, objective: objective.trim(),
     }));
   }
 
   function close() {
+    const current = missionCreations.read(machine);
+    if (!current.pending && current.message && !current.draft?.objective.trim()) missionCreations.clear(machine);
     Keyboard.dismiss();
     setOpen(false);
     setPickerOpen(false);
@@ -113,8 +125,8 @@ export function Composer({ connection, project, groups, items, suggestions, owne
       <View style={s.overlay}>
         <Pressable accessible={false} style={s.scrim} onPress={close} />
         <KeyboardAvoidingView pointerEvents="box-none" behavior={Platform.OS === "ios" ? "padding" : "height"} style={s.overlay}>
-          <View pointerEvents="box-none" style={[s.center, { paddingTop: insets.top + 16, paddingBottom: insets.bottom + 16,
-            paddingLeft: insets.left + 16, paddingRight: insets.right + 16 }]}>
+          <View pointerEvents="box-none" style={[s.center, { paddingTop: insets.top + theme.space.inset, paddingBottom: insets.bottom + theme.space.inset,
+            paddingLeft: insets.left + theme.space.inset, paddingRight: insets.right + theme.space.inset }]}>
             <View accessibilityViewIsModal onAccessibilityEscape={close} style={s.dialog}>
               <View style={s.heading}>
                 {pickerOpen ? <GlassButton glyph="back" label="Back to new mission" onPress={() => setPickerOpen(false)} /> : null}
@@ -126,7 +138,7 @@ export function Composer({ connection, project, groups, items, suggestions, owne
                 {visible.length >= 8 || query ? <SearchField label="Search projects" value={query} onChange={setQuery} /> : null}
                 {!matches.length ? <Text style={s.pickerNote}>{visible.length ? "No matching projects." : "No visible projects."}</Text> : null}
                 {matches.map(group => <SheetRow key={group.id} selected={group.id === selected?.id} glyph="folder" label={group.name}
-                  detail={groupActivity(items, group.id)} onPress={() => choose(group)} />)}
+                  detail={activityByGroup.get(group.id) ?? "Nothing running"} onPress={() => choose(group)} />)}
                 {owner ? suggestions.map(suggestion => <CombineRow key={suggestion.groupIds.join("+")} connection={connection}
                   suggestion={suggestion} groups={groups} onCombined={() => { setPickerMessage(null); onChanged(); }}
                   onError={setPickerMessage} />) : null}
@@ -135,23 +147,24 @@ export function Composer({ connection, project, groups, items, suggestions, owne
                 <View style={s.field}>
                   <Text style={s.label}>Project</Text>
                   <Pressable accessibilityRole="button" accessibilityLabel={`Choose project, ${selected?.name ?? "none selected"}`}
-                    accessibilityState={{ disabled: busy || Boolean(pending) }} disabled={busy || Boolean(pending)}
+                    accessibilityState={{ disabled: Boolean(pending) }} disabled={Boolean(pending)}
                     onPress={() => { Keyboard.dismiss(); setQuery(""); setPickerOpen(true); }}
-                    style={({ pressed }) => [s.workspace, (pressed || busy || pending) && s.dim]}>
-                    <Glyph name="folder" size={20} color={theme.colors.secondaryInk} />
+                    style={({ pressed }) => [s.workspace, (pressed || pending) && s.dim]}>
+                    <Glyph name="folder" size={theme.icon.action} color={theme.colors.secondaryInk} />
                     <Text style={s.workspaceName}>{selected?.name ?? (pending || groupId ? "Project unavailable" : visible.length ? "Choose a project" : "No visible projects")}</Text>
-                    <Glyph name="down" size={14} color={theme.colors.mutedInk} />
+                    <Glyph name="down" size={theme.icon.small} color={theme.colors.mutedInk} />
                   </Pressable>
                 </View>
                 {groupId && !selected && !pending ? <Text accessibilityRole="alert" style={s.message}>Choose another project before you start this mission.</Text> : null}
                 <View style={s.field}>
                   <Text style={s.label}>Objective</Text>
-                  <TextInput accessibilityLabel="Mission objective" value={pending?.objective ?? objective} onChangeText={setObjective}
+                  <TextInput accessibilityLabel="Mission objective" value={objective}
+                    onChangeText={text => missionCreations.edit(machine, { groupId, objective: text })}
                     placeholder="What should we work on?" placeholderTextColor={theme.colors.placeholder}
-                    multiline maxLength={24000} editable={!busy && !pending} style={s.input} textAlignVertical="top" />
+                    multiline maxLength={24000} editable={!pending} style={s.input} textAlignVertical="top" />
                 </View>
                 {state.message ? <Text accessibilityLiveRegion="polite" style={s.message}>{state.message}</Text> : null}
-                {pending && !busy ? <Button title="Retry" onPress={() => void transmit(pending)} /> :
+                {pending && !busy ? <Button title="Retry" onPress={submit} /> :
                   <Button glyph="send" title={busy ? "Sending…" : "Start mission"} busy={busy} disabled={sendDisabled} onPress={submit} />}
               </ScrollView>}
             </View>
@@ -163,23 +176,23 @@ export function Composer({ connection, project, groups, items, suggestions, owne
 }
 
 const s = StyleSheet.create({
-  dock: { alignItems: "flex-end", backgroundColor: theme.colors.paper, paddingHorizontal: 16, paddingVertical: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  dock: { alignItems: "flex-end", backgroundColor: theme.colors.paper, paddingHorizontal: theme.space.inset, paddingVertical: theme.space.compact, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   overlay: { flex: 1 },
-  scrim: { position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: theme.colors.scrim },
+  scrim: { ...theme.frame.backdrop, backgroundColor: theme.colors.scrim },
   center: { flex: 1, justifyContent: "center", alignItems: "center" },
-  dialog: { width: "100%", maxWidth: 480, maxHeight: "100%", padding: 16, borderRadius: theme.radius.sheet, backgroundColor: theme.colors.paper, ...theme.lift },
-  heading: { flexDirection: "row", alignItems: "center", gap: 10, marginBottom: 16 },
-  title: { flex: 1, fontSize: 22, fontWeight: "600", color: theme.colors.ink },
+  dialog: { ...theme.frame.sheet, maxHeight: "100%", padding: theme.space.inset, borderRadius: theme.radius.panel, backgroundColor: theme.colors.paper, ...theme.lift },
+  heading: { flexDirection: "row", alignItems: "center", gap: theme.space.compact, marginBottom: theme.space.inset },
+  title: { flex: 1, ...theme.type.title, fontWeight: "600", color: theme.colors.ink },
   scroll: { flexShrink: 1 },
-  form: { gap: 16 },
-  field: { gap: 8 },
-  label: { fontSize: 13, fontWeight: "600", color: theme.colors.ink },
-  workspace: { flexDirection: "row", alignItems: "center", gap: 10, minHeight: 52, padding: 12, borderRadius: theme.radius.panel, backgroundColor: theme.colors.secondarySurface },
-  workspaceName: { flex: 1, fontSize: 15, fontWeight: "500", color: theme.colors.ink },
-  input: { minHeight: 112, maxHeight: 176, padding: 12, borderRadius: theme.radius.panel, borderWidth: 1, borderColor: theme.colors.fieldRule,
-    backgroundColor: theme.colors.white, fontSize: 15, lineHeight: 21, color: theme.colors.ink },
+  form: { gap: theme.space.inset },
+  field: { gap: theme.space.compact },
+  label: { ...theme.type.label, fontWeight: "600", color: theme.colors.ink },
+  workspace: { flexDirection: "row", alignItems: "center", gap: theme.space.compact, minHeight: theme.size.field, padding: theme.space.row, borderRadius: theme.radius.panel, backgroundColor: theme.colors.secondarySurface },
+  workspaceName: { flex: 1, ...theme.type.compact, fontWeight: "500", color: theme.colors.ink },
+  input: { minHeight: theme.size.editorMin, maxHeight: theme.size.editorMax, padding: theme.space.row, borderRadius: theme.radius.panel, borderWidth: theme.stroke.thin, borderColor: theme.colors.fieldRule,
+    backgroundColor: theme.colors.white, ...theme.type.compact, color: theme.colors.ink },
   dim: { opacity: 0.45 },
-  message: { color: theme.colors.warningInk, fontSize: 13, lineHeight: 18 },
-  pickerMessage: { marginVertical: 8, paddingHorizontal: 10, fontSize: 13, lineHeight: 18, color: theme.colors.error },
-  pickerNote: { marginVertical: 8, fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
+  message: { color: theme.colors.warningInk, ...theme.type.label },
+  pickerMessage: { marginVertical: theme.space.compact, paddingHorizontal: theme.space.row, ...theme.type.label, color: theme.colors.error },
+  pickerNote: { marginVertical: theme.space.compact, ...theme.type.label, color: theme.colors.mutedInk },
 });

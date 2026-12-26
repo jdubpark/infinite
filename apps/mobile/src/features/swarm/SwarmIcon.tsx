@@ -1,3 +1,4 @@
+import { theme } from "../../theme";
 import Svg, { Path } from "react-native-svg";
 
 type Mark = { line?: string; solid?: string };
@@ -85,10 +86,10 @@ const marks = {
   },
 };
 
-export function SwarmIcon({ name, color, size = 18, selected }: { name: keyof typeof marks; selected?: boolean; color: string; size?: number }) {
+export function SwarmIcon({ name, color, size = theme.icon.action, selected }: { name: keyof typeof marks; selected?: boolean; color: string; size?: number }) {
   const { solid, line }: Mark = marks[name];
   return <Svg accessible={false} pointerEvents="none" width={size} height={size} viewBox="0 0 24 24">
     {solid ? <Path d={solid} fill={color} /> : null}
-    {line ? <Path d={line} fill={selected ? color : "none"} stroke={color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" /> : null}
+    {line ? <Path d={line} fill={selected ? color : "none"} stroke={color} strokeWidth={theme.stroke.emphasis} strokeLinecap="round" strokeLinejoin="round" /> : null}
   </Svg>;
 }

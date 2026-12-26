@@ -1,6 +1,6 @@
 import { StyleSheet, Text, View } from "react-native";
 import { initials } from "../status";
-import { theme } from "../theme";
+import { avatarMetrics, theme } from "../theme";
 
 const TONES: Record<string, { fill: string; ink: string }> = {
   claude: { fill: "#efe2d3", ink: "#74461f" },
@@ -10,22 +10,22 @@ const TONES: Record<string, { fill: string; ink: string }> = {
 };
 const NEUTRAL = { fill: theme.colors.secondarySurface, ink: theme.colors.secondaryInk };
 
-export function Avatar({ label, provider, size = 24, state }: { label: string; provider?: string; size?: number; state?: "live" | "attention" }) {
+export function Avatar({ label, provider, size = theme.size.avatarSmall, state }: { label: string; provider?: string; size?: number; state?: "live" | "attention" }) {
   const tone = (provider && TONES[provider]) || NEUTRAL;
-  const dot = Math.max(7, size * 0.34);
+  const { dot, initials: text } = avatarMetrics(size);
   return <View accessible accessibilityLabel={label} style={{ width: size, height: size }}>
-    <View style={[s.face, { width: size, height: size, borderRadius: size, backgroundColor: tone.fill }]}>
-      <Text style={[s.text, { color: tone.ink, fontSize: size * 0.42 }]}>{initials(label)}</Text>
+    <View style={[s.face, { width: size, height: size, borderRadius: theme.radius.capsule, backgroundColor: tone.fill }]}>
+      <Text numberOfLines={1} adjustsFontSizeToFit style={[s.text, text, { color: tone.ink }]}>{initials(label)}</Text>
     </View>
-    {state ? <View style={[s.dot, { width: dot, height: dot, borderRadius: dot, backgroundColor: state === "live" ? theme.colors.running : theme.colors.warningInk }]} /> : null}
+    {state ? <View style={[s.dot, { width: dot, height: dot, borderRadius: theme.radius.capsule, backgroundColor: state === "live" ? theme.colors.running : theme.colors.warningInk }]} /> : null}
   </View>;
 }
 
-export function AvatarStack({ people, size = 22, max = 4 }: { people: { key: string; label: string; provider?: string; state?: "live" | "attention" }[]; size?: number; max?: number }) {
+export function AvatarStack({ people, size = theme.size.avatarSmall, max = 4 }: { people: { key: string; label: string; provider?: string; state?: "live" | "attention" }[]; size?: number; max?: number }) {
   const shown = people.slice(0, max);
   const rest = people.length - shown.length;
   return <View style={s.stack} accessible accessibilityLabel={`${people.length} ${people.length === 1 ? "agent" : "agents"}`}>
-    {shown.map((person, index) => <View key={person.key} style={[s.ring, { borderRadius: size, marginLeft: index ? -size * 0.3 : 0, zIndex: max - index }]}>
+    {shown.map((person, index) => <View key={person.key} style={[s.ring, { borderRadius: theme.radius.capsule, marginLeft: index ? -Math.round(size / 3) : 0, zIndex: max - index }]}>
       <Avatar label={person.label} provider={person.provider} size={size} state={person.state} />
     </View>)}
     {rest > 0 ? <Text style={s.more}>+{rest}</Text> : null}
@@ -34,9 +34,9 @@ export function AvatarStack({ people, size = 22, max = 4 }: { people: { key: str
 
 const s = StyleSheet.create({
   face: { alignItems: "center", justifyContent: "center" },
-  text: { fontWeight: "700", letterSpacing: -0.2, includeFontPadding: false },
-  dot: { position: "absolute", right: -1, bottom: -1, borderWidth: 1.5, borderColor: theme.colors.paper },
+  text: { fontWeight: "700", includeFontPadding: false },
+  dot: { position: "absolute", right: -theme.stroke.thin, bottom: -theme.stroke.thin, borderWidth: theme.stroke.outline, borderColor: theme.colors.paper },
   stack: { flexDirection: "row", alignItems: "center" },
-  ring: { borderWidth: 1.5, borderColor: theme.colors.paper },
-  more: { marginLeft: 4, fontSize: 11, fontWeight: "600", color: theme.colors.mutedInk },
+  ring: { borderWidth: theme.stroke.outline, borderColor: theme.colors.paper },
+  more: { marginLeft: theme.space.tight, ...theme.type.caption, fontWeight: "600", color: theme.colors.mutedInk },
 });

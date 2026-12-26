@@ -1,8 +1,7 @@
-import { useMemo, useState } from "react";
+import { theme } from "../../theme";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
-  KeyboardAvoidingView,
-  Platform,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -63,7 +62,8 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
   const [answeringPostId, setAnsweringPostId] = useState<string | null>(null);
 
   const canMutate = thread.role !== undefined && thread.role !== "viewer" && thread.online && !thread.stale;
-  const { ancestors, focal, replies } = thread;
+  const { ancestors, focal, replies, engage, answerDecision, profileByHandle } = thread;
+  const { show } = receipt;
   const openDecisionsCount = ancestors.filter(post => post.decision && !post.decision.resolved).length;
   const showAncestors = ancestorsExpanded ?? openDecisionsCount > 0;
   const targetPost = useMemo(() => {
@@ -74,48 +74,74 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
   const targetMissing = Boolean(replyTargetId && !targetPost);
   const steering = useFeedSteering(thread.role, targetPost);
   const { target: steerTarget, enabled: effectiveSteer } = steering;
+  const resetSteeringRef = useRef(steering.reset);
+  useEffect(() => {
+    resetSteeringRef.current = steering.reset;
+  }, [steering.reset]);
 
-  const selectReplyTarget = (id: string | null) => {
+  const selectReplyTarget = useCallback((id: string | null) => {
     if (sending) return;
     setReplyTargetId(id);
-    steering.reset();
-  };
+    resetSteeringRef.current();
+  }, [sending]);
 
   const back = () => {
     if (router.canGoBack()) router.back();
     else router.replace("/(tabs)/feed");
   };
 
-  const openPost = (id: string) => {
+  const openPost = useCallback((id: string) => {
     if (id === postId) return;
     router.push({ pathname: "/feed/post/[id]", params: { id, machine } });
-  };
+  }, [machine, postId, router]);
 
-  const openProfile = (profile: FeedProfile) => {
+  const openCard = useCallback((selected: FeedPostView) => openPost(selected.id), [openPost]);
+
+  const openProfile = useCallback((profile: FeedProfile) => {
     router.push({ pathname: "/feed/profile/[id]", params: { id: profile.id, machine } });
-  };
+  }, [machine, router]);
 
-  const openMention = (handle: string) => {
-    const id = thread.profileByHandle.get(handle.toLowerCase())?.id;
+  const openMention = useCallback((handle: string) => {
+    const id = profileByHandle.get(handle.toLowerCase())?.id;
     if (id) router.push({ pathname: "/feed/profile/[id]", params: { id, machine } });
     else router.push({ pathname: "/feed/search", params: { machine, q: `@${handle}` } });
-  };
+  }, [machine, profileByHandle, router]);
 
-  const openTag = (tag: string) => {
+  const openTag = useCallback((tag: string) => {
     router.push({ pathname: "/feed/search", params: { machine, q: `#${tag}` } });
-  };
+  }, [machine, router]);
 
-  const openEntity = (entity: FeedLinkedEntity) => {
+  const openEntity = useCallback((entity: FeedLinkedEntity) => {
     openLinkedEntity(router, entity, machine);
-  };
+  }, [machine, router]);
 
-  const openDecisions = (decision: string) => {
+  const openDecisions = useCallback((decision: string) => {
     router.push({ pathname: "/decisions", params: { machine, decision } });
-  };
+  }, [machine, router]);
 
-  const openSession = (sessionId: string) => {
+  const openSession = useCallback((sessionId: string) => {
     router.push({ pathname: "/session/[id]", params: { id: sessionId, machine } });
-  };
+  }, [machine, router]);
+
+  const handleReply = useCallback((target: FeedPostView) => {
+    selectReplyTarget(target.id);
+  }, [selectReplyTarget]);
+
+  const handleLike = useCallback(async (target: FeedPostView) => {
+    try {
+      await engage(target.id, "like", !target.viewer.liked);
+    } catch {
+      return;
+    }
+  }, [engage]);
+
+  const handleBookmark = useCallback(async (target: FeedPostView) => {
+    try {
+      await engage(target.id, "bookmark", !target.viewer.bookmarked);
+    } catch {
+      return;
+    }
+  }, [engage]);
 
   const canSendReply =
     Boolean(targetPost) &&
@@ -149,17 +175,17 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
     }
   };
 
-  const handleAnswerDecision = async (post: FeedPostView, answer: FeedDecisionAnswerPayload) => {
+  const handleAnswerDecision = useCallback(async (post: FeedPostView, answer: FeedDecisionAnswerPayload) => {
     setAnsweringPostId(post.id);
     try {
-      const res = await thread.answerDecision(post.id, { ...answer, revision: post.decision?.revision });
-      receipt.show(res.receipt.detail);
+      const res = await answerDecision(post.id, { ...answer, revision: post.decision?.revision });
+      show(res.receipt.detail);
     } catch {
       return;
     } finally {
       setAnsweringPostId((current) => (current === post.id ? null : current));
     }
-  };
+  }, [answerDecision, show]);
 
   const runAuthorAction = (post: FeedPostView, action: "follow" | "unfollow" | "mute" | "unmute" | "pause" | "resume") => {
     const exec = () => {
@@ -184,7 +210,7 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
           label: repostSheetPost.viewer.reposted ? "Undo repost" : "Repost & boost priority",
           icon: (
             <RepostIcon
-              size={18}
+              size={theme.icon.action}
               color={repostSheetPost.viewer.reposted ? feedTheme.colors.repost : feedTheme.colors.ink}
             />
           ),
@@ -196,7 +222,7 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
         {
           key: "quote",
           label: "Quote post",
-          icon: <ComposeIcon size={17} color={feedTheme.colors.blue} />,
+          icon: <ComposeIcon size={theme.icon.small} color={feedTheme.colors.blue} />,
           disabled: !canMutate,
           onPress: () => setQuoteTarget(repostSheetPost),
         },
@@ -226,9 +252,9 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
           destructive: !author.paused,
           disabled: !canMutate,
           icon: author.paused ? (
-            <PlayIcon size={14} color={feedTheme.colors.repost} />
+            <PlayIcon size={theme.icon.small} color={feedTheme.colors.repost} />
           ) : (
-            <PauseIcon size={14} color={feedTheme.colors.fight} />
+            <PauseIcon size={theme.icon.small} color={feedTheme.colors.fight} />
           ),
           onPress: () => runAuthorAction(moreSheetPost, author.paused ? "resume" : "pause"),
         });
@@ -239,7 +265,7 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
       moreActions.push({
         key: "open-entity",
         label: linkedEntityLabel(target),
-        icon: <ShareLinkIcon size={16} color={feedTheme.colors.blue} />,
+        icon: <ShareLinkIcon size={theme.icon.small} color={feedTheme.colors.blue} />,
         onPress: () => openLinkedEntity(router, target, machine),
       });
     }
@@ -251,7 +277,7 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
   }
 
   const screen = (
-    <KeyboardAvoidingView style={s.screen} behavior={Platform.OS === "ios" ? "padding" : "height"}>
+    <View style={s.screen}>
       <View style={s.header}>
         <Pressable
           accessibilityRole="button"
@@ -259,7 +285,7 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
           onPress={back}
           style={({ pressed }) => [s.backBtn, pressed && s.dim]}
         >
-          <BackIcon size={21} color={feedTheme.colors.ink} />
+          <BackIcon size={theme.icon.action} color={feedTheme.colors.ink} />
         </Pressable>
         <Text style={s.headerTitle} accessibilityRole="header">
           Post
@@ -320,38 +346,40 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
                 onPress={() => setAncestorsExpanded(!showAncestors)}
                 style={({ pressed }) => [s.ancestorToggle, pressed && s.dim]}>
                 <Text style={s.ancestorLabel}>Earlier posts ({ancestors.length}){openDecisionsCount ? ` · ${openDecisionsCount} pending` : ""}</Text>
-                <Glyph name={showAncestors ? "up" : "down"} size={14} color={feedTheme.colors.secondary} />
+                <Glyph name={showAncestors ? "up" : "down"} size={theme.icon.small} color={feedTheme.colors.secondary} />
               </Pressable>
             ) : null}
-            <View style={!showAncestors && s.collapsed}>
-              {ancestors.map((ancestor, idx) => (
-                <TweetCard
-                  key={ancestor.id}
-                  post={ancestor}
-                  connectAbove={idx > 0}
-                  connectBelow
-                  nowMs={clock || undefined}
-                  role={thread.role}
-                  online={thread.online}
-                  stale={thread.stale}
-                  answering={answeringPostId === ancestor.id}
-                  onPressPost={(selected) => openPost(selected.id)}
-                  onPressQuote={openPost}
-                  onPressProfile={openProfile}
-                  onPressMention={openMention}
-                  onPressTag={openTag}
-                  onPressReply={(target) => selectReplyTarget(target.id)}
-                  onPressRepost={(target) => setRepostSheetPost(target)}
-                  onPressLike={(target) => void thread.engage(target.id, "like", !target.viewer.liked).catch(() => {})}
-                  onPressBookmark={(target) => void thread.engage(target.id, "bookmark", !target.viewer.bookmarked).catch(() => {})}
-                  onPressMore={(target) => setMoreSheetPost(target)}
-                  onPressLinkedEntity={openEntity}
-                  onAnswerDecision={handleAnswerDecision}
-                  onOpenDecisions={openDecisions}
-                  onOpenSession={openSession}
-                />
-              ))}
-            </View>
+            {showAncestors || openDecisionsCount > 0 ? (
+              <View style={!showAncestors && s.collapsed}>
+                {ancestors.map((ancestor, idx) => (
+                  <TweetCard
+                    key={ancestor.id}
+                    post={ancestor}
+                    connectAbove={idx > 0}
+                    connectBelow
+                    nowMs={clock || undefined}
+                    role={thread.role}
+                    online={thread.online}
+                    stale={thread.stale}
+                    answering={answeringPostId === ancestor.id}
+                    onPressPost={openCard}
+                    onPressQuote={openPost}
+                    onPressProfile={openProfile}
+                    onPressMention={openMention}
+                    onPressTag={openTag}
+                    onPressReply={handleReply}
+                    onPressRepost={setRepostSheetPost}
+                    onPressLike={handleLike}
+                    onPressBookmark={handleBookmark}
+                    onPressMore={setMoreSheetPost}
+                    onPressLinkedEntity={openEntity}
+                    onAnswerDecision={handleAnswerDecision}
+                    onOpenDecisions={openDecisions}
+                    onOpenSession={openSession}
+                  />
+                ))}
+              </View>
+            ) : null}
 
             <TweetCard
               post={thread.focal}
@@ -365,11 +393,11 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
               onPressProfile={openProfile}
               onPressMention={openMention}
               onPressTag={openTag}
-              onPressReply={() => selectReplyTarget(thread.focal!.id)}
-              onPressRepost={(target) => setRepostSheetPost(target)}
-              onPressLike={(target) => void thread.engage(target.id, "like", !target.viewer.liked).catch(() => {})}
-              onPressBookmark={(target) => void thread.engage(target.id, "bookmark", !target.viewer.bookmarked).catch(() => {})}
-              onPressMore={(target) => setMoreSheetPost(target)}
+              onPressReply={handleReply}
+              onPressRepost={setRepostSheetPost}
+              onPressLike={handleLike}
+              onPressBookmark={handleBookmark}
+              onPressMore={setMoreSheetPost}
               onPressLinkedEntity={openEntity}
               onAnswerDecision={handleAnswerDecision}
               onOpenDecisions={openDecisions}
@@ -392,16 +420,16 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
                   online={thread.online}
                   stale={thread.stale}
                   answering={answeringPostId === item.id}
-                  onPressPost={(selected) => openPost(selected.id)}
+                  onPressPost={openCard}
                   onPressQuote={openPost}
                   onPressProfile={openProfile}
                   onPressMention={openMention}
                   onPressTag={openTag}
-                  onPressReply={(target) => selectReplyTarget(target.id)}
-                  onPressRepost={(target) => setRepostSheetPost(target)}
-                  onPressLike={(target) => void thread.engage(target.id, "like", !target.viewer.liked).catch(() => {})}
-                  onPressBookmark={(target) => void thread.engage(target.id, "bookmark", !target.viewer.bookmarked).catch(() => {})}
-                  onPressMore={(target) => setMoreSheetPost(target)}
+                  onPressReply={handleReply}
+                  onPressRepost={setRepostSheetPost}
+                  onPressLike={handleLike}
+                  onPressBookmark={handleBookmark}
+                  onPressMore={setMoreSheetPost}
                   onPressLinkedEntity={openEntity}
                   onAnswerDecision={handleAnswerDecision}
                   onOpenDecisions={openDecisions}
@@ -445,7 +473,7 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
                         onPress={steering.toggle}
                         style={({ pressed }) => [s.steerChip, effectiveSteer && s.steerChipActive, pressed && s.dim]}
                       >
-                        {effectiveSteer ? <Glyph name="check" size={15} color={feedTheme.colors.blue} /> : null}
+                        {effectiveSteer ? <Glyph name="check" size={theme.icon.small} color={feedTheme.colors.blue} /> : null}
                         <Text style={[s.steerChipText, effectiveSteer && s.steerChipTextActive]}>
                           Steer {steerTarget.kind}
                         </Text>
@@ -547,7 +575,7 @@ export function FeedThreadScreen({ connection, postId }: { connection: Connectio
         actions={moreActions}
         onClose={() => setMoreSheetPost(null)}
       />
-    </KeyboardAvoidingView>
+    </View>
   );
   return <FeedHandles.Provider value={thread.profileByHandle}>{screen}</FeedHandles.Provider>;
 }
@@ -558,93 +586,92 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.canvas,
   },
   header: {
-    minHeight: 48,
-    paddingHorizontal: 12,
+    minHeight: theme.size.bar,
+    paddingHorizontal: theme.space.inset,
     flexDirection: "row",
     alignItems: "center",
-    gap: 16,
+    gap: theme.space.inset,
     borderBottomWidth: feedTheme.hairline,
     borderBottomColor: feedTheme.colors.hairline,
   },
   backBtn: {
-    width: 48,
-    height: 48,
+    width: theme.size.target,
+    height: theme.size.target,
     alignItems: "center",
     justifyContent: "center",
   },
   headerTitle: {
-    fontSize: 19,
+    ...theme.type.heading,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   banner: {
-    paddingHorizontal: 16,
-    paddingVertical: 8,
+    paddingHorizontal: theme.space.inset,
+    paddingVertical: theme.space.compact,
     backgroundColor: feedTheme.colors.surface,
     borderBottomWidth: feedTheme.hairline,
     borderBottomColor: feedTheme.colors.hairline,
   },
   offlineText: {
-    fontSize: 13,
+    ...theme.type.label,
     color: feedTheme.colors.amber,
     textAlign: "center",
   },
   errorText: {
-    fontSize: 13,
+    ...theme.type.label,
     color: feedTheme.colors.fight,
   },
   scroll: {
     flex: 1,
   },
   scrollBody: {
-    paddingBottom: 24,
+    paddingBottom: theme.space.section,
   },
   center: {
     flex: 1,
     alignItems: "center",
     justifyContent: "center",
-    paddingHorizontal: 32,
-    gap: 8,
+    paddingHorizontal: theme.space.block,
+    gap: theme.space.compact,
   },
   emptyTitle: {
-    fontSize: 18,
+    ...theme.type.heading,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   emptyText: {
-    fontSize: 14,
-    lineHeight: 20,
+    ...theme.type.compact,
     color: feedTheme.colors.secondary,
     textAlign: "center",
   },
   retryBtn: {
-    marginTop: 8,
-    minHeight: 48,
+    marginTop: theme.space.compact,
+    minHeight: theme.size.target,
     justifyContent: "center",
-    paddingHorizontal: 20,
-    paddingVertical: 9,
-    borderRadius: feedTheme.radius.pill,
-    borderWidth: 1,
+    paddingHorizontal: theme.space.group,
+    paddingVertical: theme.space.compact,
+    borderRadius: theme.radius.capsule,
+    borderWidth: theme.stroke.thin,
     borderColor: feedTheme.colors.buttonOutline,
   },
   retryText: {
-    fontSize: 14,
+    ...theme.type.compact,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   ancestorToggle: {
-    minHeight: 48,
+    minHeight: theme.size.target,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 8,
-    paddingHorizontal: 16,
+    gap: theme.space.compact,
+    paddingHorizontal: theme.space.inset,
     borderBottomWidth: feedTheme.hairline,
     borderBottomColor: feedTheme.colors.hairline,
   },
   ancestorLabel: {
     color: feedTheme.colors.secondary,
-    fontSize: 14,
+    ...theme.type.compact,
     fontWeight: "600",
     flexShrink: 1,
   },
@@ -652,43 +679,43 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     display: "none",
   },
   noReplies: {
-    paddingVertical: 32,
+    paddingVertical: theme.space.block,
     alignItems: "center",
   },
   composerBar: {
     borderTopWidth: feedTheme.hairline,
     borderTopColor: feedTheme.colors.hairline,
     backgroundColor: feedTheme.colors.canvas,
-    paddingHorizontal: 14,
-    paddingTop: 8,
-    paddingBottom: 10,
-    gap: 6,
+    paddingHorizontal: theme.space.inset,
+    paddingTop: theme.space.compact,
+    paddingBottom: theme.space.iconInset,
+    gap: theme.space.iconGap,
   },
   targetRow: {
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 8,
+    gap: theme.space.compact,
   },
   targetControls: {
     flexDirection: "row",
     flexWrap: "wrap",
     maxWidth: "100%",
     alignItems: "center",
-    gap: 8,
+    gap: theme.space.compact,
   },
   steerChip: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
-    minHeight: 48,
+    gap: theme.space.tight,
+    minHeight: theme.size.target,
     maxWidth: "100%",
     justifyContent: "center",
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: feedTheme.radius.pill,
-    borderWidth: 1,
+    paddingHorizontal: theme.space.iconInset,
+    paddingVertical: theme.space.tight,
+    borderRadius: theme.radius.capsule,
+    borderWidth: theme.stroke.thin,
     borderColor: feedTheme.colors.hairline,
     backgroundColor: feedTheme.colors.canvas,
   },
@@ -698,7 +725,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   steerChipText: {
     flexShrink: 1,
-    fontSize: 13,
+    ...theme.type.label,
     fontWeight: "600",
     color: feedTheme.colors.secondary,
   },
@@ -708,18 +735,18 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   targetLabel: {
     flexGrow: 1,
     flexShrink: 1,
-    flexBasis: 116,
-    minWidth: 0,
-    fontSize: 13,
+    flexBasis: 2 * theme.size.target + theme.space.inset,
+    minWidth: theme.space.none,
+    ...theme.type.label,
     color: feedTheme.colors.secondary,
   },
   resetButton: {
-    minHeight: 48,
-    minWidth: 48,
+    minHeight: theme.size.target,
+    minWidth: theme.size.target,
     justifyContent: "center",
   },
   resetTarget: {
-    fontSize: 13,
+    ...theme.type.label,
     fontWeight: "600",
     color: feedTheme.colors.blue,
   },
@@ -729,26 +756,25 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   inputRow: {
     flexDirection: "row",
     alignItems: "flex-end",
-    gap: 10,
+    gap: theme.space.iconInset,
   },
   input: {
     flex: 1,
-    minHeight: 48,
-    maxHeight: 110,
-    fontSize: 16,
-    lineHeight: 22,
+    minHeight: theme.size.target,
+    maxHeight: theme.size.editorMax,
+    ...theme.type.body,
     color: feedTheme.colors.ink,
     backgroundColor: feedTheme.colors.input,
-    borderRadius: 18,
-    paddingHorizontal: 14,
-    paddingTop: 9,
-    paddingBottom: 9,
+    borderRadius: theme.radius.capsule,
+    paddingHorizontal: theme.space.inset,
+    paddingTop: theme.space.compact,
+    paddingBottom: theme.space.compact,
   },
   replyBtn: {
-    minHeight: 48,
-    minWidth: 68,
-    paddingHorizontal: 16,
-    borderRadius: feedTheme.radius.pill,
+    minHeight: theme.size.target,
+    minWidth: theme.size.target + theme.space.group,
+    paddingHorizontal: theme.space.inset,
+    borderRadius: theme.radius.capsule,
     backgroundColor: feedTheme.colors.blueFill,
     alignItems: "center",
     justifyContent: "center",
@@ -757,24 +783,24 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.bluePressed,
   },
   replyBtnText: {
-    fontSize: 14,
+    ...theme.type.compact,
     fontWeight: "700",
     color: feedTheme.colors.onAccent,
   },
   counterText: {
-    fontSize: 12,
+    ...theme.type.caption,
     color: feedTheme.colors.amber,
     textAlign: "right",
   },
   readOnlyBar: {
     borderTopWidth: feedTheme.hairline,
     borderTopColor: feedTheme.colors.hairline,
-    paddingVertical: 12,
-    paddingHorizontal: 16,
+    paddingVertical: theme.space.row,
+    paddingHorizontal: theme.space.inset,
     alignItems: "center",
   },
   readOnlyText: {
-    fontSize: 13,
+    ...theme.type.label,
     color: feedTheme.colors.secondary,
   },
   disabled: {

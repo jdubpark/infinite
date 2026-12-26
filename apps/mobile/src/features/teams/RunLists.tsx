@@ -102,7 +102,7 @@ function TeamRunRow({ connection, team: received, role, machine, now, kind, done
     <View style={s.listRow}>
       <Pressable accessibilityRole="button" accessibilityLabel={rowAccessibilityLabel}
         onPress={onOpen} style={({ pressed }) => [s.rowContent, pressed && s.pressed]}>
-        <View style={s.icon}><StatusIcon kind={rowKind} fraction={team.status === "blocked" ? 0 : teamKind(team).fraction} size={18} /></View>
+        <View style={s.icon}><StatusIcon kind={rowKind} fraction={team.status === "blocked" ? 0 : teamKind(team).fraction} size={theme.icon.action} /></View>
         <View style={s.main}>
           <View style={s.line}>
             <Text style={s.title} numberOfLines={2}>{team.title}</Text>
@@ -110,8 +110,8 @@ function TeamRunRow({ connection, team: received, role, machine, now, kind, done
           </View>
           <View style={s.metaLine}>
             <Text style={[s.state, (rowKind === "attention" || rowKind === "paused") && s.attentionText, rowKind === "blocked" && s.errorText]} numberOfLines={1}>{TEAM_LABELS[team.status]}{open ? ` · ${open} ${open === 1 ? "decision" : "decisions"}` : ""}{asks ? ` · ${asks} ${asks === 1 ? "approval" : "approvals"}` : ""}</Text>
-            {total ? <><ProgressBar done={done} total={total} width={40} /><Text style={s.meta}>{done}/{total}</Text></> : null}
-            <AvatarStack size={20} max={3} people={agents.map(member => ({
+            {total ? <><ProgressBar done={done} total={total} width={theme.size.progressShort} /><Text style={s.meta}>{done}/{total}</Text></> : null}
+            <AvatarStack size={theme.size.avatarSmall} max={3} people={agents.map(member => ({
               key: member.memberId, label: member.modelProfile?.label ?? providerName(member.provider ?? team.provider), provider: member.modelProfile?.provider ?? member.provider ?? team.provider,
               state: attention.has(member.sessionId) ? "attention" as const : member.status === "running" ? "live" as const : undefined,
             }))} />
@@ -153,7 +153,7 @@ export function GoalList({ connection, me, goals, now }: { connection: Connectio
           const alert = goal.reason && !["cancelled", "achieved"].includes(goal.status) ? goal.reason : "";
           return <Pressable key={goal.id} accessibilityRole="button" accessibilityLabel={`Open goal ${goal.title}, ${GOAL_LABELS[goal.status]}`}
             onPress={() => router.push({ pathname: "/goal/[id]", params: { id: goal.id, machine } })} style={({ pressed }) => [s.row, pressed && s.pressed]}>
-            <View style={s.icon}><StatusIcon kind={kind} fraction={fraction} size={18} /></View>
+            <View style={s.icon}><StatusIcon kind={kind} fraction={fraction} size={theme.icon.action} /></View>
             <View style={s.main}>
               <View style={s.line}>
                 <Text style={s.title} numberOfLines={2}>{goal.title}</Text>
@@ -161,7 +161,7 @@ export function GoalList({ connection, me, goals, now }: { connection: Connectio
               </View>
               <View style={s.metaLine}>
                 <Text style={[s.state, (kind === "attention" || kind === "paused") && s.attentionText, kind === "blocked" && s.errorText]} numberOfLines={1}>{GOAL_LABELS[goal.status]}</Text>
-                {goal.maxRuns !== undefined ? <ProgressBar done={goal.cycles.length} total={goal.maxRuns} width={40} /> : null}
+                {goal.maxRuns !== undefined ? <ProgressBar done={goal.cycles.length} total={goal.maxRuns} width={theme.size.progressShort} /> : null}
                 <Text style={s.meta}>{goal.maxRuns !== undefined ? `${goal.cycles.length}/${goal.maxRuns} cycles` : `${goal.cycles.length} cycles · standing`}</Text>
               </View>
               {alert ? <Text style={s.alert} numberOfLines={1}>{alert}</Text>
@@ -179,30 +179,30 @@ export function GoalList({ connection, me, goals, now }: { connection: Connectio
 
 export const listStyles = StyleSheet.create({
   runRowWrap: { position: "relative", borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  listRow: { flexDirection: "row", alignItems: "center", minHeight: 48 },
-  rowContent: { flex: 1, flexDirection: "row", gap: 10, paddingVertical: 12 },
-  actionRow: { flexDirection: "row", justifyContent: "flex-end", flexWrap: "wrap", gap: 10, paddingBottom: 10 },
-  row: { flexDirection: "row", gap: 10, minHeight: 58, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  listRow: { flexDirection: "row", alignItems: "center", minHeight: theme.size.target },
+  rowContent: { flex: 1, flexDirection: "row", gap: theme.space.compact, paddingVertical: theme.space.row },
+  actionRow: { flexDirection: "row", justifyContent: "flex-end", flexWrap: "wrap", gap: theme.space.compact, paddingBottom: theme.space.row },
+  row: { flexDirection: "row", gap: theme.space.compact, minHeight: theme.size.row, paddingVertical: theme.space.row, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
   pressed: { backgroundColor: theme.colors.secondarySurface },
-  icon: { width: 20, alignItems: "center", paddingTop: 2 },
-  main: { flex: 1, gap: 4 },
-  line: { flexDirection: "row", alignItems: "center", gap: 7 },
-  metaLine: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 8, rowGap: 4 },
+  icon: { width: theme.icon.action, alignItems: "center", paddingTop: theme.space.micro },
+  main: { flex: 1, gap: theme.space.tight },
+  line: { flexDirection: "row", alignItems: "center", gap: theme.space.compact },
+  metaLine: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: theme.space.compact, rowGap: theme.space.tight },
   fill: { flex: 1 },
-  title: { flex: 1, fontSize: 15, fontWeight: "600", color: theme.colors.ink },
-  age: { fontSize: 13, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
-  state: { fontSize: 13, fontWeight: "600", color: theme.colors.secondaryInk, flexShrink: 1 },
+  title: { flex: 1, ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
+  age: { ...theme.type.label, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
+  state: { ...theme.type.label, fontWeight: "600", color: theme.colors.secondaryInk, flexShrink: 1 },
   attentionText: { color: theme.colors.warningInk },
   errorText: { color: theme.colors.error },
-  meta: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk, flexShrink: 1 },
-  alert: { fontSize: 13, lineHeight: 18, color: theme.colors.warningInk },
-  waitRow: { flexDirection: "row", alignItems: "center", gap: 4 },
-  waitLine: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk, flexShrink: 1 },
+  meta: { ...theme.type.label, color: theme.colors.mutedInk, flexShrink: 1 },
+  alert: { ...theme.type.label, color: theme.colors.warningInk },
+  waitRow: { flexDirection: "row", alignItems: "center", gap: theme.space.tight },
+  waitLine: { ...theme.type.label, color: theme.colors.mutedInk, flexShrink: 1 },
   waitLabel: { fontWeight: "600" },
-  waitExtra: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk, flexShrink: 0 },
-  blockedReason: { fontSize: 13, lineHeight: 19, color: theme.colors.error, flexShrink: 1 },
-  notice: { backgroundColor: theme.colors.warningSurface, color: theme.colors.warningInk, fontSize: 12, lineHeight: 18, padding: 12, borderRadius: theme.radius.card, marginTop: 12 },
-  empty: { paddingVertical: 40, paddingHorizontal: 12, gap: 8, alignItems: "center" },
-  emptyTitle: { fontSize: 16, fontWeight: "600", color: theme.colors.ink },
+  waitExtra: { ...theme.type.label, color: theme.colors.mutedInk, flexShrink: 0 },
+  blockedReason: { ...theme.type.label, color: theme.colors.error, flexShrink: 1 },
+  notice: { backgroundColor: theme.colors.warningSurface, color: theme.colors.warningInk, ...theme.type.caption, padding: theme.space.row, borderRadius: theme.radius.panel, marginTop: theme.space.row },
+  empty: { paddingVertical: theme.space.wide, paddingHorizontal: theme.space.row, gap: theme.space.compact, alignItems: "center" },
+  emptyTitle: { ...theme.type.body, fontWeight: "600", color: theme.colors.ink },
 });
 const s = listStyles;

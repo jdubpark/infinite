@@ -264,6 +264,41 @@ for (const [name, open, overlay, close, leave] of [
   });
 }
 
+test("a revision that changes while another request is drawn shows the notice on return", async t => {
+  for (const early of [false, true]) {
+    const ui = await openWorkbench(t, [a, b]);
+    assert.ok(ui.screen().includes(a.decision.question));
+    ui.send("j");
+    assert.equal(ui.state().decisions.activeKey, b.key);
+    await ui.update({ ...a, revision: 2 }, b);
+    ui.paint();
+    assert.ok(!ui.screen().includes(DECISION_DRIFT_NOTICE));
+    ui.send(early ? "k1\r" : "k");
+    assert.equal(ui.state().decisions.activeKey, a.key);
+    assert.ok(ui.screen().includes(DECISION_DRIFT_NOTICE), "the first frame with the card shows the notice");
+    assert.deepEqual(ui.posts(), []);
+    if (early) continue;
+    ui.send("1\r");
+    assert.deepEqual(ui.answers(), [[a.answerPath, 2, "Yes"]]);
+  }
+});
+
+test("a request that left the queue and returned shows no notice", async t => {
+  const ui = await openWorkbench(t, [a, b]);
+  assert.ok(ui.screen().includes(a.decision.question));
+  ui.send("j");
+  await ui.update(b);
+  ui.paint();
+  await ui.update({ ...a, revision: 2 }, b);
+  ui.paint();
+  ui.send("k");
+  assert.equal(ui.state().decisions.activeKey, a.key);
+  assert.ok(ui.screen().includes(a.decision.question));
+  assert.ok(!ui.screen().includes(DECISION_DRIFT_NOTICE));
+  ui.send("1\r");
+  assert.deepEqual(ui.answers(), [[a.answerPath, 2, "Yes"]]);
+});
+
 test("a request first drawn after an overlay closes shows no notice", async t => {
   const ui = await openWorkbench(t, [b, a]);
   assert.ok(ui.screen().includes(b.decision.question));

@@ -88,7 +88,7 @@ export function resolveEntryReceipt(state: WorkbenchState, entry: MutationEntry,
 
 export class DecisionFrames {
   private shown?: DrawnDecision;
-  private lastDrawn?: DrawnDecision;
+  private readonly lastDrawn = new Map<string, DrawnDecision>();
   private pendingNotice?: DecisionFrame;
   private readonly drafts = new Map<string, { text: string; revision: DecisionFrame["revision"] }>();
   private awaitingPaint = false;
@@ -100,8 +100,8 @@ export class DecisionFrames {
   readonly needsNotice = (frame: DrawnDecision): boolean => {
     const pending = this.pendingNotice;
     if (pending?.targetKey === frame.targetKey && pending.revision === frame.revision) return true;
-    const previous = this.lastDrawn;
-    return previous?.targetKey === frame.targetKey && previous.revision !== frame.revision && previous.content === frame.content;
+    const previous = this.lastDrawn.get(frame.targetKey);
+    return previous !== undefined && previous.revision !== frame.revision && previous.content === frame.content;
   };
 
   paint(frame: DrawnDecision | undefined, state: WorkbenchState): void {
@@ -111,7 +111,7 @@ export class DecisionFrames {
     }
     if (frame) {
       this.pendingNotice = this.needsNotice(frame) ? frame : undefined;
-      this.lastDrawn = frame;
+      this.lastDrawn.set(frame.targetKey, frame);
     }
     if (frame?.signature !== this.shown?.signature) this.shown = frame;
     else if (frame && this.shown) this.shown.content = frame.content;
@@ -166,11 +166,12 @@ export class DecisionFrames {
 
   retain(decisions: readonly QueueDecision[]): void {
     const live = new Set(decisions.map(decision => decisionTargetKey(decision.key)));
-    for (const key of this.drafts.keys()) {
-      if (!live.has(key)) this.drafts.delete(key);
+    for (const records of [this.drafts, this.lastDrawn]) {
+      for (const key of records.keys()) {
+        if (!live.has(key)) records.delete(key);
+      }
     }
     if (this.painted && !live.has(this.painted.targetKey)) this.shown = undefined;
-    if (this.lastDrawn && !live.has(this.lastDrawn.targetKey)) this.lastDrawn = undefined;
     if (this.pendingNotice && !live.has(this.pendingNotice.targetKey)) this.pendingNotice = undefined;
   }
 }

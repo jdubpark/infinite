@@ -23,7 +23,7 @@ export function MomentRow({ moment }: { moment: Moment }) {
       style={({ pressed }) => [s.row, pressed && s.pressed]}
     >
       <View style={s.glyph}>
-        <Glyph name={GLYPHS[moment.kind]} size={17} color={moment.kind === "turn" ? theme.colors.forest : theme.colors.mutedInk} />
+        <Glyph name={GLYPHS[moment.kind]} size={theme.icon.small} color={moment.kind === "turn" ? theme.colors.forest : theme.colors.mutedInk} />
       </View>
       <View style={s.body}>
         <Text
@@ -60,34 +60,33 @@ export function MomentRow({ moment }: { moment: Moment }) {
           {moment.source === "screen" ? " · detected from screen" : ""}
         </Text>
       </View>
-      <View style={s.toggle}><Glyph name={open ? "up" : "down"} size={14} color={theme.colors.mutedInk} /></View>
+      <View style={s.toggle}><Glyph name={open ? "up" : "down"} size={theme.icon.small} color={theme.colors.mutedInk} /></View>
     </Pressable>
   );
 }
 
 const s = StyleSheet.create({
   row: {
-    minHeight: 48,
+    minHeight: theme.size.target,
     flexDirection: "row",
-    paddingVertical: theme.space.label,
+    paddingVertical: theme.space.row,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: theme.colors.rule,
   },
-  glyph: { width: 27, paddingTop: 2 },
-  toggle: { paddingLeft: 8, paddingTop: 3 },
+  glyph: { width: theme.size.iconColumn, paddingTop: theme.space.micro },
+  toggle: { paddingLeft: theme.space.compact, paddingTop: theme.space.tight },
   pressed: { backgroundColor: theme.colors.secondarySurface },
-  body: { flex: 1, gap: 3 },
-  title: { fontSize: 14, lineHeight: 20, color: theme.colors.ink },
+  body: { flex: 1, gap: theme.space.tight },
+  title: { ...theme.type.compact, color: theme.colors.ink },
   mono: {
     fontFamily: theme.mono,
-    fontSize: 12,
-    lineHeight: 18,
+    ...theme.type.caption,
     color: theme.colors.ink,
   },
   failed: { color: theme.colors.warningInk },
   destructive: { color: theme.colors.error },
-  detail: { fontSize: 12, lineHeight: 18, color: theme.colors.mutedInk },
-  expanded: { gap: 2, marginTop: 4 },
-  expandedLabel: { fontSize: 11, lineHeight: 17, color: theme.colors.mutedInk },
-  time: { fontSize: 12, lineHeight: 18, fontVariant: ["tabular-nums"], color: theme.colors.mutedInk },
+  detail: { ...theme.type.caption, color: theme.colors.mutedInk },
+  expanded: { gap: theme.space.micro, marginTop: theme.space.tight },
+  expandedLabel: { ...theme.type.caption, color: theme.colors.mutedInk },
+  time: { ...theme.type.caption, fontVariant: ["tabular-nums"], color: theme.colors.mutedInk },
 });

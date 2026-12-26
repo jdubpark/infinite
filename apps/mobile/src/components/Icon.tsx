@@ -57,14 +57,14 @@ const drawings = {
 
 export type GlyphName = keyof typeof drawings;
 
-export function Glyph({ name, size = 18, color = theme.colors.ink, selected }: {
+export function Glyph({ name, size = theme.icon.action, color = theme.colors.ink, selected }: {
   name: GlyphName; size?: number; color?: string; selected?: boolean;
 }) {
   const { line, solid, active }: Drawing = drawings[name];
   const fill = selected && active ? active : solid;
   return <Svg accessible={false} pointerEvents="none" width={size} height={size} viewBox="0 0 24 24">
     {fill ? <Path d={fill} fill={color} fillRule="evenodd" /> : null}
-    {line && !(selected && active) ? <Path d={line} fill="none" stroke={color} strokeWidth={size < 16 ? 2.3 : 1.9} strokeLinecap="round" strokeLinejoin="round" /> : null}
+    {line && !(selected && active) ? <Path d={line} fill="none" stroke={color} strokeWidth={size < theme.icon.small ? 2.3 : 1.9} strokeLinecap="round" strokeLinejoin="round" /> : null}
   </Svg>;
 }
 
@@ -91,7 +91,7 @@ const quarters = [
   "M12 5.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 1 1 0-13",
 ];
 
-export function StatusIcon({ kind, fraction = 0.5, size = 16 }: { kind: StatusKind; fraction?: number; size?: number }) {
+export function StatusIcon({ kind, fraction = 0.5, size = theme.icon.small }: { kind: StatusKind; fraction?: number; size?: number }) {
   const color = RING[kind];
   const filled = kind === "done" || kind === "attention" || kind === "blocked" || kind === "cancelled";
   const mark = marks[kind];

@@ -38,6 +38,6 @@ export function DecisionOptions({ options, recommendation, disabled, onAnswer }:
 }
 
 const s = StyleSheet.create({
-  block: { gap: 3, paddingTop: 10, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  label: { fontSize: 12, fontWeight: "600", color: theme.colors.forest },
+  block: { gap: theme.space.tight, paddingTop: theme.space.row, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  label: { ...theme.type.caption, fontWeight: "600", color: theme.colors.forest },
 });

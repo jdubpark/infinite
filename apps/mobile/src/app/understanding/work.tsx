@@ -16,4 +16,4 @@ export default function UnderstandingWorkRoute() {
   </SafeAreaView>;
 }
 
-const s = StyleSheet.create({ fill: { flex: 1, backgroundColor: theme.colors.paper }, loading: { marginTop: 100 }, note: { padding: 20, color: theme.colors.mutedInk } });
+const s = StyleSheet.create({ fill: { flex: 1, backgroundColor: theme.colors.paper }, loading: { marginTop: theme.space.open }, note: { padding: theme.space.group, color: theme.colors.mutedInk } });

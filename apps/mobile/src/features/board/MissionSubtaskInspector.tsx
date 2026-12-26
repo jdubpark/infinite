@@ -73,24 +73,24 @@ export function MissionSubtaskInspector({ connection, missionId, subtaskId }: { 
 
   return <View style={s.fill}>
     {top}
-    <FloatingNotice position="top" offset={58} message={missionPoll.stale ? "Offline · last received state." : progressPoll.stale && progressPoll.data ? "Last received subteam progress" : null} />
+    <FloatingNotice position="inline" message={missionPoll.stale ? "Offline · last received state." : progressPoll.stale && progressPoll.data ? "Last received subteam progress" : null} />
     <ScrollView style={s.fill} contentContainerStyle={s.body}
       refreshControl={<RefreshControl refreshing={missionPoll.refreshing} onRefresh={refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       <View style={s.head}>
         <Text style={t.title} accessibilityRole="header">{subtask.title}</Text>
         <Text style={s.crumb} numberOfLines={2}>{mission.title}</Text>
         <View style={s.statusLine}>
-          <StatusIcon kind={SUBTASK_KIND[subtask.status]} size={18} />
+          <StatusIcon kind={SUBTASK_KIND[subtask.status]} size={theme.icon.action} />
           <Text accessibilityLabel={`Subtask state: ${label}`} style={[s.statusText, subtask.status === "blocked" && s.error]}>{label}</Text>
         </View>
         <Text style={s.note}>{subtaskMetaLine(subtask, repoName(subtask.repoProjectId), titleOf)}</Text>
         {teamId && resolved.kind === "linked" ? <Pressable accessibilityRole="button" onPress={openTeam} style={({ pressed }) => [s.openTeam, pressed && s.pressed]}>
-          <Glyph name="people" size={18} color={theme.colors.forest} />
+          <Glyph name="people" size={theme.icon.action} color={theme.colors.forest} />
           <View style={s.fill}>
             <Text style={s.itemTitle}>Open team</Text>
             <Text style={s.note}>{TEAM_LABELS[resolved.child.status] ?? resolved.child.status}</Text>
           </View>
-          <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
+          <Glyph name="forward" size={theme.icon.inline} color={theme.colors.mutedInk} />
         </Pressable> : null}
       </View>
 
@@ -149,7 +149,7 @@ function LinkedChild({ child }: { child: MissionProgressLinkedChild }) {
       {child.checks.length ? <View>
         {child.checks.map((check, index) => <View key={`${check.startedAt}/${index}`} style={[s.checkRow, index > 0 && s.rule]}
           accessible accessibilityLabel={`Check ${check.status}, revision ${check.revision}${check.exitCode !== undefined && check.exitCode !== null ? `, exit ${check.exitCode}` : ""}`}>
-          <StatusIcon kind={CHECK_KIND[check.status]} size={15} />
+          <StatusIcon kind={CHECK_KIND[check.status]} size={theme.icon.small} />
           <View style={s.fill}>
             <Text style={check.status === "failed" ? t.error : t.strong}>{check.status} · rev {check.revision}{check.round !== undefined ? ` · round ${check.round}` : ""}{check.exitCode !== undefined && check.exitCode !== null ? ` · exit ${check.exitCode}` : ""}</Text>
             <Text style={t.note}>{check.headCommit ? `${check.headCommit.slice(0, 8)} · ` : ""}{shortDate(check.finishedAt ?? check.startedAt)}</Text>
@@ -174,24 +174,24 @@ function AssignmentLine({ member }: { member: MissionProgressMember }) {
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
-  empty: { padding: 30, gap: 14, alignItems: "center" },
-  body: { paddingHorizontal: 16, paddingBottom: 28, gap: 10 },
-  head: { gap: 8, paddingBottom: 4 },
-  crumb: { fontSize: 13, color: theme.colors.mutedInk },
-  statusLine: { flexDirection: "row", alignItems: "center", gap: 8 },
-  statusText: { flex: 1, fontSize: 16, fontWeight: "600", color: theme.colors.ink },
-  note: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
+  empty: { padding: theme.space.block, gap: theme.space.inset, alignItems: "center" },
+  body: { paddingHorizontal: theme.space.inset, paddingBottom: theme.space.roomy, gap: theme.space.compact },
+  head: { gap: theme.space.compact, paddingBottom: theme.space.tight },
+  crumb: { ...theme.type.label, color: theme.colors.mutedInk },
+  statusLine: { flexDirection: "row", alignItems: "center", gap: theme.space.compact },
+  statusText: { flex: 1, ...theme.type.body, fontWeight: "600", color: theme.colors.ink },
+  note: { ...theme.type.label, color: theme.colors.mutedInk },
   error: { color: theme.colors.error },
   attention: { color: theme.colors.warningInk },
   live: { color: theme.colors.forest },
-  openTeam: { minHeight: 52, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  openTeam: { minHeight: theme.size.field, flexDirection: "row", alignItems: "center", gap: theme.space.compact, paddingVertical: theme.space.compact, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   pressed: { backgroundColor: theme.colors.secondarySurface },
-  gapTop: { marginTop: 8, gap: 6 },
-  loader: { paddingVertical: 10 },
-  item: { gap: 6, paddingVertical: 10 },
-  itemTitle: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
+  gapTop: { marginTop: theme.space.compact, gap: theme.space.iconGap },
+  loader: { paddingVertical: theme.space.row },
+  item: { gap: theme.space.iconGap, paddingVertical: theme.space.row },
+  itemTitle: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
   rule: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule },
-  assignment: { gap: 6 },
-  finished: { gap: 4, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  checkRow: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10 },
+  assignment: { gap: theme.space.iconGap },
+  finished: { gap: theme.space.tight, paddingVertical: theme.space.compact, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  checkRow: { flexDirection: "row", alignItems: "center", gap: theme.space.compact, paddingVertical: theme.space.row },
 });

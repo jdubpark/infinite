@@ -343,7 +343,7 @@ export function TeamEvidenceSection({
   return <Section
     title={title}
     count={mergedEntries.length}
-    right={<Pressable accessibilityRole="button" onPress={() => { manualRefreshRef.current = true; poll.refresh(); }} hitSlop={8}><Text style={s.refresh}>Refresh</Text></Pressable>}
+    right={<Pressable accessibilityRole="button" onPress={() => { manualRefreshRef.current = true; poll.refresh(); }} style={s.refreshButton}><Text style={s.refresh}>Refresh</Text></Pressable>}
   >
     <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.filters}>
       {(["all", ...TEAM_ENTRY_KINDS] as const).map(kind => <Chip
@@ -488,25 +488,26 @@ export function TeamEvidenceSection({
 }
 
 const s = StyleSheet.create({
-  refresh: { fontSize: 13, fontWeight: "600", color: theme.colors.forest },
-  filters: { flexDirection: "row", gap: 6, paddingVertical: 2 },
-  loader: { paddingVertical: 14 },
+  refresh: { ...theme.type.label, fontWeight: "600", color: theme.colors.forest },
+  refreshButton: { minHeight: theme.size.target, minWidth: theme.size.target, justifyContent: "center" },
+  filters: { flexDirection: "row", gap: theme.space.iconGap, paddingVertical: theme.space.micro },
+  loader: { paddingVertical: theme.space.row },
   listCard: { padding: 0, gap: 0, overflow: "hidden" },
-  entryRow: { gap: 6, paddingHorizontal: 14, paddingVertical: 12 },
+  entryRow: { gap: theme.space.iconGap, paddingHorizontal: theme.space.inset, paddingVertical: theme.space.row },
   rowRule: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule },
   pressed: { backgroundColor: theme.colors.secondarySurface },
-  entryMeta: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
-  seq: { fontFamily: theme.mono, fontSize: 12, fontWeight: "700", color: theme.colors.secondaryInk },
-  commit: { fontFamily: theme.mono, fontSize: 11, color: theme.colors.mutedInk },
-  entryTags: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
-  staleBanner: { gap: 6 },
+  entryMeta: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: theme.space.compact },
+  seq: { fontFamily: theme.mono, ...theme.type.caption, fontWeight: "700", color: theme.colors.secondaryInk },
+  commit: { fontFamily: theme.mono, ...theme.type.caption, color: theme.colors.mutedInk },
+  entryTags: { flexDirection: "row", flexWrap: "wrap", gap: theme.space.iconGap },
+  staleBanner: { gap: theme.space.iconGap },
   inactiveText: { color: theme.colors.mutedInk },
   sheetScroll: { flexShrink: 1 },
-  sheetBody: { gap: 10, paddingHorizontal: 8, paddingBottom: 12 },
-  detailSections: { gap: 8 },
-  field: { gap: 2 },
+  sheetBody: { gap: theme.space.compact, paddingHorizontal: theme.space.compact, paddingBottom: theme.space.row },
+  detailSections: { gap: theme.space.compact },
+  field: { gap: theme.space.micro },
   outputBox: { borderRadius: theme.radius.panel, backgroundColor: theme.colors.terminalSurface },
-  outputContent: { padding: 10 },
-  outputText: { fontFamily: theme.mono, fontSize: 11, lineHeight: 16, color: theme.colors.terminalInk },
-  sheetActions: { flexDirection: "row", flexWrap: "wrap", gap: 8, paddingTop: 6 },
+  outputContent: { padding: theme.space.row },
+  outputText: { fontFamily: theme.mono, ...theme.type.caption, color: theme.colors.terminalInk },
+  sheetActions: { flexDirection: "row", flexWrap: "wrap", gap: theme.space.compact, paddingTop: theme.space.iconGap },
 });

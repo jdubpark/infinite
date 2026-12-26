@@ -5,7 +5,7 @@ import { theme } from "../../theme";
 import { curveRuns, valueText, type Curve } from "./goal-curve";
 import { t } from "./parts";
 
-const HEIGHT = 56, INSET = 4;
+const HEIGHT = theme.size.chartHeight, INSET = theme.space.tight;
 
 export function CurveChart({ curve }: { curve: Curve }) {
   const [width, setWidth] = useState(0);
@@ -36,6 +36,6 @@ export function CurveRow({ curve }: { curve: Curve }) {
 }
 
 const s = StyleSheet.create({
-  row: { gap: 3, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  row: { gap: theme.space.tight, paddingVertical: theme.space.compact, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
   chart: { height: HEIGHT },
 });

@@ -37,13 +37,13 @@ export function TeamUsageCard({ usage, enabled, title = "Agent spend" }: { usage
 }
 
 const s = StyleSheet.create({
-  card: { gap: 4, marginTop: 8 },
-  head: { flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 10 },
-  total: { flexShrink: 1, fontSize: 17, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
-  value: { fontSize: 14, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
+  card: { gap: theme.space.tight, marginTop: theme.space.compact },
+  head: { flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: theme.space.compact },
+  total: { flexShrink: 1, ...theme.type.body, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
+  value: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
   prefix: { color: theme.colors.mutedInk, fontWeight: "400" },
   muted: { color: theme.colors.mutedInk, fontWeight: "400" },
-  row: { gap: 2, paddingVertical: 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule },
-  rowHead: { flexDirection: "row", alignItems: "baseline", gap: 10 },
+  row: { gap: theme.space.micro, paddingVertical: theme.space.iconGap, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule },
+  rowHead: { flexDirection: "row", alignItems: "baseline", gap: theme.space.compact },
   label: { flex: 1 },
 });

@@ -1,3 +1,4 @@
+import { fitsInline, theme } from "../../theme";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -66,7 +67,7 @@ const HOME_TABS: { key: FeedTab | "opportunities" | "spaces"; label: string }[] 
 
 function FeedSettingsIcon({ color }: { color: string }) {
   return (
-    <Svg key={color} width={22} height={22} viewBox="0 0 24 24" fill="none">
+    <Svg key={color} width={theme.icon.tab} height={theme.icon.tab} viewBox="0 0 24 24" fill="none">
       <Path
         d="M4 7.5h8.5M17.5 7.5H20M4 16.5h2.5M11.5 16.5H20"
         stroke={color}
@@ -231,7 +232,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
             : "Boost this post in your agents' active context.",
           icon: (
             <RepostIcon
-              size={18}
+              size={theme.icon.action}
               color={repostSheetPost.viewer.reposted ? feedTheme.colors.repost : feedTheme.colors.ink}
             />
           ),
@@ -244,7 +245,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
           key: "quote",
           label: "Quote post",
           detail: "Add your direction above this post.",
-          icon: <ComposeIcon size={17} color={feedTheme.colors.blue} />,
+          icon: <ComposeIcon size={theme.icon.small} color={feedTheme.colors.blue} />,
           disabled: !canMutate,
           onPress: () => {
             setReplyTarget(null);
@@ -278,9 +279,9 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
           destructive: !author.paused,
           disabled: !canMutate || busyProfiles.has(author.id),
           icon: author.paused ? (
-            <PlayIcon size={14} color={feedTheme.colors.repost} />
+            <PlayIcon size={theme.icon.small} color={feedTheme.colors.repost} />
           ) : (
-            <PauseIcon size={14} color={feedTheme.colors.fight} />
+            <PauseIcon size={theme.icon.small} color={feedTheme.colors.fight} />
           ),
           onPress: () => runAuthorAction(author, author.paused ? "resume" : "pause"),
         });
@@ -291,7 +292,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
       moreActions.push({
         key: "open-entity",
         label: linkedEntityLabel(target),
-        icon: <ShareLinkIcon size={16} color={feedTheme.colors.blue} />,
+        icon: <ShareLinkIcon size={theme.icon.small} color={feedTheme.colors.blue} />,
         onPress: () => openLinkedEntity(router, target, machine),
       });
     }
@@ -319,9 +320,9 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
             onPress={() => setPickerOpen(true)}
             style={({ pressed }) => [s.viewChoice, pressed && s.dim]}
           >
-            {width / fontScale >= 360 ? <FeedMarkIcon size={22} color={feedTheme.colors.ink} /> : null}
+            {fitsInline(width, fontScale) ? <FeedMarkIcon size={theme.icon.tab} color={feedTheme.colors.ink} /> : null}
             <Text style={s.viewTitle} numberOfLines={2}>{title}</Text>
-            <Glyph name="down" size={14} color={feedTheme.colors.secondary} />
+            <Glyph name="down" size={theme.icon.small} color={feedTheme.colors.secondary} />
           </Pressable>
         )}
 
@@ -332,7 +333,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
             onPress={openSearch}
             style={({ pressed }) => [s.topIconBtn, pressed && s.dim]}
           >
-            <SearchIcon size={20} color={feedTheme.colors.ink} />
+            <SearchIcon size={theme.icon.action} color={feedTheme.colors.ink} />
           </Pressable>
           <Pressable
             accessibilityRole="button"
@@ -340,7 +341,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
             onPress={() => router.push({ pathname: "/feed/notifications", params: { machine } })}
             style={({ pressed }) => [s.topIconBtn, pressed && s.dim]}
           >
-            <BellIcon size={20} color={feedTheme.colors.ink} />
+            <BellIcon size={theme.icon.action} color={feedTheme.colors.ink} />
             {unread > 0 ? (
               <View style={s.unreadBadge}>
                 <Text style={s.unreadText}>{unread > 99 ? "99+" : unread}</Text>
@@ -366,7 +367,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
               style={({ pressed }) => [s.topIconBtn, pressed && s.dim]}
             >
               <View style={s.compose}>
-                <ComposeIcon size={20} color={feedTheme.colors.onAccent} />
+                <ComposeIcon size={theme.icon.action} color={feedTheme.colors.onAccent} />
               </View>
             </Pressable>
           ) : null}
@@ -417,13 +418,13 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
                   onPress={() => void handleLoadNew()}
                   style={({ pressed }) => [s.newPill, pressed && s.newPillPressed]}
                 >
-                  <Glyph name="send" size={15} color={feedTheme.colors.blue} />
+                  <Glyph name="send" size={theme.icon.small} color={feedTheme.colors.blue} />
                   {feed.newPosts.authors.slice(0, 3).map((author, idx) => (
                     <View key={author.id} style={[s.miniAvatarWrap, idx > 0 && s.miniAvatarOverlap]}>
                       <FeedAvatar
                         profile={{ ...author, status: "idle", origin: author.id === feed.ownerProfile?.id ? "owner" : undefined }}
-                        size={18}
-                        borderWidth={1.5}
+                        size={theme.size.badge}
+                        borderWidth={theme.stroke.outline}
                         borderColor={feedTheme.colors.canvas}
                       />
                     </View>
@@ -456,6 +457,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
               </View>
             ) : (
               <FlatList<FeedPostView>
+                keyboardShouldPersistTaps="handled"
                 ref={listRef}
                 data={feed.items}
                 keyExtractor={(item) => item.id}
@@ -575,7 +577,7 @@ export function FeedHomeScreen({ connection }: { connection: Connection }) {
             }
           },
         }))}
-        selectedIcon={<Glyph name="check" size={18} color={feedTheme.colors.blue} />}
+        selectedIcon={<Glyph name="check" size={theme.icon.action} color={feedTheme.colors.blue} />}
         footerAction={{
           label: "Feed settings",
           icon: <FeedSettingsIcon color={feedTheme.colors.secondary} />,
@@ -628,10 +630,10 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.canvas,
   },
   topBar: {
-    minHeight: 56,
+    minHeight: theme.size.bar,
     borderBottomWidth: feedTheme.hairline,
     borderBottomColor: feedTheme.colors.hairline,
-    paddingHorizontal: 6,
+    paddingHorizontal: theme.space.inset,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
@@ -639,16 +641,14 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   viewChoice: {
     flexShrink: 1,
-    minHeight: 48,
-    paddingHorizontal: 8,
+    minHeight: theme.size.target,
     flexDirection: "row",
     alignItems: "center",
-    gap: 7,
+    gap: theme.space.iconGap,
   },
   viewTitle: {
     flexShrink: 1,
-    fontSize: 19,
-    lineHeight: 24,
+    ...theme.type.heading,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
@@ -657,28 +657,27 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     alignItems: "center",
   },
   topIconBtn: {
-    width: 48,
-    height: 48,
+    width: theme.size.target,
+    height: theme.size.target,
     alignItems: "center",
     justifyContent: "center",
   },
   unreadBadge: {
     position: "absolute",
-    top: 6,
-    right: 4,
-    minWidth: 16,
-    minHeight: 16,
-    borderRadius: 12,
-    paddingHorizontal: 4,
+    top: theme.space.iconGap,
+    right: theme.space.tight,
+    minWidth: theme.size.badge,
+    minHeight: theme.size.badge,
+    borderRadius: theme.radius.capsule,
+    paddingHorizontal: theme.space.tight,
     backgroundColor: feedTheme.colors.blueFill,
     alignItems: "center",
     justifyContent: "center",
-    borderWidth: 1.5,
+    borderWidth: theme.stroke.outline,
     borderColor: feedTheme.colors.canvas,
   },
   unreadText: {
-    fontSize: 10,
-    lineHeight: 12,
+    ...theme.type.caption,
     fontWeight: "700",
     color: feedTheme.colors.onAccent,
   },
@@ -686,21 +685,21 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     flex: 1,
   },
   statusBanner: {
-    minHeight: 48,
+    minHeight: theme.size.target,
     justifyContent: "center",
-    paddingHorizontal: 16,
-    paddingVertical: 8,
+    paddingHorizontal: theme.space.inset,
+    paddingVertical: theme.space.compact,
     borderBottomWidth: feedTheme.hairline,
     borderBottomColor: feedTheme.colors.hairline,
     backgroundColor: feedTheme.colors.surface,
   },
   offlineText: {
-    fontSize: 13,
+    ...theme.type.label,
     color: feedTheme.colors.amber,
     textAlign: "center",
   },
   haltText: {
-    fontSize: 13,
+    ...theme.type.label,
     color: feedTheme.colors.fight,
     textAlign: "center",
   },
@@ -708,33 +707,33 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     flex: 1,
   },
   newPillWrap: {
-    paddingHorizontal: 16,
+    paddingHorizontal: theme.space.inset,
     borderBottomWidth: feedTheme.hairline,
     borderBottomColor: feedTheme.colors.hairline,
   },
   newPill: {
-    minHeight: 48,
+    minHeight: theme.size.target,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    paddingVertical: 8,
-    gap: 5,
+    paddingVertical: theme.space.compact,
+    gap: theme.space.tight,
   },
   newPillPressed: {
     backgroundColor: feedTheme.colors.rowPressed,
   },
   miniAvatarWrap: {
-    borderRadius: 10,
+    borderRadius: theme.radius.capsule,
   },
   miniAvatarOverlap: {
-    marginLeft: -8,
+    marginLeft: -theme.space.compact,
   },
   newPillText: {
-    fontSize: 13,
+    ...theme.type.label,
     fontWeight: "600",
     color: feedTheme.colors.blue,
     flexShrink: 1,
-    marginLeft: 2,
+    marginLeft: theme.space.micro,
   },
   center: {
     flex: 1,
@@ -742,51 +741,50 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     justifyContent: "center",
   },
   listContent: {
-    paddingBottom: 16,
+    paddingBottom: theme.space.inset,
   },
   emptyContainer: {
     flexGrow: 1,
     justifyContent: "center",
-    paddingBottom: 16,
+    paddingBottom: theme.space.inset,
   },
   emptyState: {
-    paddingHorizontal: 36,
+    paddingHorizontal: theme.space.block,
     alignItems: "center",
-    gap: 8,
+    gap: theme.space.compact,
   },
   emptyTitle: {
-    fontSize: 18,
+    ...theme.type.heading,
     fontWeight: "700",
     color: feedTheme.colors.ink,
     textAlign: "center",
   },
   emptyText: {
-    fontSize: 14,
-    lineHeight: 20,
+    ...theme.type.compact,
     color: feedTheme.colors.secondary,
     textAlign: "center",
   },
   discoverButton: {
-    marginTop: 8,
-    paddingHorizontal: 22,
-    minHeight: 48,
+    marginTop: theme.space.compact,
+    paddingHorizontal: theme.space.group,
+    minHeight: theme.size.target,
     justifyContent: "center",
     backgroundColor: feedTheme.colors.blueFill,
-    borderRadius: feedTheme.radius.pill,
+    borderRadius: theme.radius.capsule,
   },
   discoverText: {
     color: feedTheme.colors.onAccent,
-    fontSize: 15,
+    ...theme.type.compact,
     fontWeight: "700",
   },
   footerLoader: {
-    paddingVertical: 20,
+    paddingVertical: theme.space.group,
     alignItems: "center",
   },
   compose: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+    width: theme.size.iconButton,
+    height: theme.size.iconButton,
+    borderRadius: theme.radius.capsule,
     backgroundColor: feedTheme.colors.blueFill,
     alignItems: "center",
     justifyContent: "center",

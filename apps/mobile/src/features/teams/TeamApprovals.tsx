@@ -1,4 +1,3 @@
-import { useEffect } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { api, type Connection, type Me, type SessionDetail } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
@@ -6,6 +5,7 @@ import { Avatar } from "../../components/Avatar";
 import { DecisionCard } from "../../components/DecisionCard";
 import { FloatingNotice } from "../../components/FloatingNotice";
 import { theme } from "../../theme";
+import { ownerPrompt } from "../queue/model";
 import { useAnswer } from "../session/useAnswer";
 import { useControlSync, useSessionControl } from "../session/useSessionControl";
 import { ROLE_NAMES, type PermissionDecision, type TeamMember } from "./model";
@@ -23,39 +23,36 @@ export function AgentApproval({ connection, member, agent, provider, decision, m
   }, 2000, [connection, id]);
   useControlSync(control, poll.data, poll.stale);
   const session = poll.data?.session ?? null;
-  const requiresControl = session?.capabilities?.inputControl === 1;
+  const requiresControl = session?.capabilities?.inputControl === 1 && !session.managedBy;
   const prompt = session?.attention.state === "needs-you" ? session.attention.prompt : undefined;
-  const answering = useAnswer(connection, id, prompt, poll.refresh, control, requiresControl);
-  const permitted = me !== null && me.role !== "viewer" && me.capabilities?.answer !== false && !answering.forbidden;
+  const ownerOnly = me?.role === "controller" && prompt && ownerPrompt(prompt);
+  const permitted = me !== null && me.role !== "viewer" && me.capabilities?.answer !== false;
   const running = session?.status === "running";
-  const sent = answering.status.kind === "sent";
-  const { lease, forget } = control;
-  useEffect(() => { if (sent && lease) forget(true); }, [sent, lease, forget]);
-
-  async function answer(option?: number, text?: string) {
-    if (requiresControl && !control.lease) await control.claim(false);
-    answering.answer(option, text);
-  }
+  const available = permitted && poll.online && running && !ownerOnly;
+  const answering = useAnswer(connection, id, prompt, control, {
+    available, requiresControl, claim: true, refresh: poll.refresh,
+  });
 
   return <View style={s.wrap}>
     <View style={s.head}>
-      <Avatar label={agent} provider={provider} size={22} state="attention" />
+      <Avatar label={agent} provider={provider} size={theme.size.avatarSmall} state="attention" />
       <Text style={s.who} numberOfLines={1}>{ROLE_NAMES[member.role]}</Text>
     </View>
     {decision?.status === "escalated" || decision?.status === "stale" || decision?.status === "uncertain"
       ? <Text style={s.reason} numberOfLines={3}>{decision.status === "escalated" ? "Escalated" : decision.status === "stale" ? "Coordinator's decision went stale" : "Coordinator unsure it landed"}{decision.reason ? `: ${decision.reason}` : ""}</Text> : null}
     {control.message && !control.lease ? <Text style={t.note}>{control.message}</Text> : null}
     {prompt ? <DecisionCard key={prompt.id} prompt={prompt} backend={session?.backend} status={answering.status}
-      canAnswer={permitted && poll.online && running && !control.busy} readOnly={!permitted && me !== null}
-      onAnswer={(option, text) => void answer(option, text)} onRetry={answering.retry} onOpenTerminal={onOpenSession} />
+      canAnswer={available && !answering.forbidden && !control.busy && !answering.checking}
+      readOnly={answering.forbidden || (!permitted && me !== null)} gate={ownerOnly ? "Only the owner can answer this request." : undefined}
+      onAnswer={answering.answer} onRetry={answering.retry} onOpenTerminal={onOpenSession} />
       : <Text style={t.note}>{poll.loading ? "Loading…" : "No longer open."}</Text>}
     <FloatingNotice position="bottom" offset={0} message={answering.notice} accessibilityRole="alert" onDismiss={answering.dismissNotice} />
   </View>;
 }
 
 const s = StyleSheet.create({
-  wrap: { gap: 8, position: "relative" },
-  head: { flexDirection: "row", alignItems: "center", gap: 8 },
-  who: { flex: 1, fontSize: 12, fontWeight: "700", color: theme.colors.warningInk },
-  reason: { fontSize: 13, lineHeight: 19, color: theme.colors.warningInk },
+  wrap: { gap: theme.space.compact, position: "relative" },
+  head: { flexDirection: "row", alignItems: "center", gap: theme.space.compact },
+  who: { flex: 1, ...theme.type.caption, fontWeight: "700", color: theme.colors.warningInk },
+  reason: { ...theme.type.label, color: theme.colors.warningInk },
 });

@@ -40,8 +40,8 @@ export function RepairLoops({ load, projectId }: { load: ReturnType<typeof useRe
       <Text style={[s.badge, vm.gate.baselineGateMet ? tones.resolved : tones.active]}>{vm.gate.statusLabel}</Text>
       {vm.incompleteCoverageNotice ? <Text style={s.warning}>{vm.incompleteCoverageNotice}</Text> : null}
     </View>
-    <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} onPress={() => setOpen(value => !value)} hitSlop={4} style={({ pressed }) => [s.toggle, pressed && s.pressed]}>
-      <Glyph name={open ? "down" : "forward"} size={12} color={theme.colors.secondaryInk} />
+    <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} onPress={() => setOpen(value => !value)} hitSlop={theme.space.tight} style={({ pressed }) => [s.toggle, pressed && s.pressed]}>
+      <Glyph name={open ? "down" : "forward"} size={theme.icon.inline} color={theme.colors.secondaryInk} />
       <Text style={s.toggleText}>{open ? "Hide loop details" : vm.samples.length ? `Show ${vm.samples.length} of ${vm.loopsTotal} ${vm.loopsTotal === 1 ? "loop" : "loops"} and coverage` : "Show coverage"}</Text>
     </Pressable>
     {open ? <Details vm={vm} showProject={!projectId} /> : null}
@@ -87,24 +87,24 @@ function Sample({ sample, showProject }: { sample: RepairLoopSampleView; showPro
 
 const s = StyleSheet.create({
   heading: { flexShrink: 1, textAlign: "right" },
-  retry: { gap: 8, alignItems: "flex-start" },
-  gate: { gap: 4, alignItems: "flex-start" },
-  badge: { fontSize: 11, lineHeight: 15, fontWeight: "600", paddingHorizontal: 8, paddingVertical: 2, borderRadius: theme.radius.capsule, overflow: "hidden" },
-  grid: { flexDirection: "row", flexWrap: "wrap", gap: 12 },
-  figure: { flexBasis: 136, flexGrow: 1, minWidth: 0, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  figureBody: { gap: 2 },
-  figureLabel: { fontSize: 13, fontWeight: "600", color: theme.colors.secondaryInk },
-  figureValue: { fontSize: 22, lineHeight: 28, fontWeight: "600", letterSpacing: -0.4, color: theme.colors.ink, fontVariant: ["tabular-nums"] },
-  figureSmall: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
+  retry: { gap: theme.space.compact, alignItems: "flex-start" },
+  gate: { gap: theme.space.tight, alignItems: "flex-start" },
+  badge: { ...theme.type.caption, fontWeight: "600", paddingHorizontal: theme.space.compact, paddingVertical: theme.space.micro, borderRadius: theme.radius.capsule, overflow: "hidden" },
+  grid: { flexDirection: "row", flexWrap: "wrap", gap: theme.space.row },
+  figure: { flexBasis: theme.size.figureMin, flexGrow: 1, minWidth: 0, paddingVertical: theme.space.row, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  figureBody: { gap: theme.space.micro },
+  figureLabel: { ...theme.type.label, fontWeight: "600", color: theme.colors.secondaryInk },
+  figureValue: { ...theme.type.title, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
+  figureSmall: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
   figureMuted: { color: theme.colors.placeholder, fontWeight: "400" },
-  warning: { fontSize: 12, lineHeight: 17, color: theme.colors.warningInk, backgroundColor: theme.colors.warningSurface, borderRadius: theme.radius.control, padding: 8, overflow: "hidden" },
-  toggle: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 48 },
-  toggleText: { flexShrink: 1, fontSize: 13, fontWeight: "600", color: theme.colors.secondaryInk },
+  warning: { ...theme.type.caption, color: theme.colors.warningInk, backgroundColor: theme.colors.warningSurface, borderRadius: theme.radius.control, padding: theme.space.compact, overflow: "hidden" },
+  toggle: { flexDirection: "row", alignItems: "center", gap: theme.space.iconGap, minHeight: theme.size.target },
+  toggleText: { flexShrink: 1, ...theme.type.label, fontWeight: "600", color: theme.colors.secondaryInk },
   pressed: { opacity: 0.55 },
-  details: { gap: 8 },
-  sample: { gap: 3, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  sampleHead: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
+  details: { gap: theme.space.compact },
+  sample: { gap: theme.space.tight, paddingVertical: theme.space.compact, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  sampleHead: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: theme.space.compact },
   sampleTitle: { flex: 1, minWidth: 0 },
-  cost: { fontSize: 12, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
-  foot: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
+  cost: { ...theme.type.caption, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
+  foot: { ...theme.type.label, color: theme.colors.mutedInk },
 });

@@ -1,3 +1,4 @@
+import { theme } from "../../theme";
 import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -60,13 +61,13 @@ function AgentDirectoryRow({
         onPress={onOpen}
         style={({ pressed }) => [s.agentIdentity, pressed && s.dim]}
       >
-        <FeedAvatar profile={profile} size={42} showStatus />
+        <FeedAvatar profile={profile} size={theme.size.avatar} showStatus />
         <View style={s.agentText}>
           <View style={s.agentNameRow}>
             <Text style={s.agentName} numberOfLines={1}>
               {profile.displayName}
             </Text>
-            <BadgeIcon badge={profile.badge} size={14} />
+            <BadgeIcon badge={profile.badge} size={theme.icon.small} />
           </View>
           <Text style={s.agentHandle} numberOfLines={1}>
             {profile.origin === "swarm-persona" ? `@${profile.handle} · Debate persona` : profileByline(profile)}
@@ -194,7 +195,7 @@ export function FeedSearchScreen({
           label: repostSheetPost.viewer.reposted ? "Undo repost" : "Repost & boost priority",
           icon: (
             <RepostIcon
-              size={18}
+              size={theme.icon.action}
               color={repostSheetPost.viewer.reposted ? feedTheme.colors.repost : feedTheme.colors.ink}
             />
           ),
@@ -218,7 +219,7 @@ export function FeedSearchScreen({
       moreActions.push({
         key: "entity",
         label: linkedEntityLabel(entity),
-        icon: <ShareLinkIcon size={16} color={feedTheme.colors.blue} />,
+        icon: <ShareLinkIcon size={theme.icon.small} color={feedTheme.colors.blue} />,
         onPress: () => openLinkedEntity(router, entity, machine),
       });
     }
@@ -232,11 +233,11 @@ export function FeedSearchScreen({
   const screen = (
     <View style={s.screen}>
       <View style={s.header}>
-        <Pressable accessibilityRole="button" accessibilityLabel="Back" hitSlop={8} onPress={back} style={({ pressed }) => [s.backBtn, pressed && s.dim]}>
-          <BackIcon size={21} color={feedTheme.colors.ink} />
+        <Pressable accessibilityRole="button" accessibilityLabel="Back" hitSlop={theme.space.compact} onPress={back} style={({ pressed }) => [s.backBtn, pressed && s.dim]}>
+          <BackIcon size={theme.icon.action} color={feedTheme.colors.ink} />
         </Pressable>
         <View style={s.searchPill}>
-          <SearchIcon size={16} color={feedTheme.colors.secondary} />
+          <SearchIcon size={theme.icon.small} color={feedTheme.colors.secondary} />
           <TextInput
             style={s.input}
             value={query}
@@ -255,11 +256,11 @@ export function FeedSearchScreen({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Clear search"
-              hitSlop={8}
+              hitSlop={theme.space.compact}
               onPress={() => setQuery("")}
               style={({ pressed }) => [s.clearBtn, pressed && s.dim]}
             >
-              <CloseIcon size={14} color={feedTheme.colors.secondary} />
+              <CloseIcon size={theme.icon.small} color={feedTheme.colors.secondary} />
             </Pressable>
           ) : null}
         </View>
@@ -280,7 +281,7 @@ export function FeedSearchScreen({
               {search.error ? (
                 <View style={s.errorBar}>
                   <Text style={s.errorText}>{search.error}</Text>
-                  <Pressable accessibilityRole="button" hitSlop={8} onPress={refresh}>
+                  <Pressable accessibilityRole="button" onPress={refresh} style={({ pressed }) => [s.retry, pressed && s.dim]}>
                     <Text style={s.retryLink}>Retry</Text>
                   </Pressable>
                 </View>
@@ -330,7 +331,7 @@ export function FeedSearchScreen({
                               {trend.fightCount > 0 ? ` · ${trend.fightCount} ${trend.fightCount === 1 ? "debate" : "debates"}` : ""}
                             </Text>
                           </View>
-                          {trend.fightCount > 0 ? <FlameIcon size={16} color={feedTheme.colors.fight} /> : null}
+                          {trend.fightCount > 0 ? <FlameIcon size={theme.icon.small} color={feedTheme.colors.fight} /> : null}
                         </Pressable>
                       ))
                     )}
@@ -412,41 +413,41 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.canvas,
   },
   header: {
-    minHeight: 60,
-    paddingHorizontal: 12,
+    minHeight: theme.size.row,
+    paddingHorizontal: theme.space.inset,
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    gap: theme.space.compact,
     borderBottomWidth: feedTheme.hairline,
     borderBottomColor: feedTheme.colors.hairline,
   },
   backBtn: {
-    width: 34,
-    height: 36,
+    width: theme.size.target,
+    height: theme.size.target,
     alignItems: "center",
     justifyContent: "center",
   },
   searchPill: {
     flex: 1,
-    marginVertical: 6,
-    minHeight: 48,
-    borderRadius: feedTheme.radius.pill,
+    marginVertical: theme.space.iconGap,
+    minHeight: theme.size.target,
+    borderRadius: theme.radius.capsule,
     backgroundColor: feedTheme.colors.input,
     flexDirection: "row",
     alignItems: "center",
-    paddingHorizontal: 14,
-    gap: 8,
+    paddingHorizontal: theme.space.row,
+    gap: theme.space.compact,
   },
   input: {
     flex: 1,
-    fontSize: 15,
+    ...theme.type.compact,
     color: feedTheme.colors.ink,
-    paddingVertical: 0,
+    paddingVertical: theme.space.none,
   },
   clearBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
+    width: theme.size.smallButton,
+    height: theme.size.smallButton,
+    borderRadius: theme.radius.capsule,
     backgroundColor: feedTheme.colors.surface,
     alignItems: "center",
     justifyContent: "center",
@@ -455,34 +456,40 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     flex: 1,
   },
   body: {
-    paddingBottom: 32,
+    paddingBottom: theme.space.block,
   },
   center: {
-    paddingVertical: 48,
+    paddingVertical: theme.space.spacious,
     alignItems: "center",
   },
   refreshing: {
-    paddingVertical: 8,
+    paddingVertical: theme.space.compact,
     alignItems: "center",
   },
   errorBar: {
-    paddingHorizontal: 16,
-    paddingVertical: 8,
+    paddingHorizontal: theme.space.inset,
+    paddingVertical: theme.space.tight,
     backgroundColor: feedTheme.colors.surface,
     borderBottomWidth: feedTheme.hairline,
     borderBottomColor: feedTheme.colors.hairline,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 12,
+    gap: theme.space.row,
   },
   errorText: {
     flex: 1,
-    fontSize: 13,
+    ...theme.type.label,
     color: feedTheme.colors.fight,
   },
+  retry: {
+    minHeight: theme.size.target,
+    minWidth: theme.size.target,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   retryLink: {
-    fontSize: 13,
+    ...theme.type.label,
     fontWeight: "700",
     color: feedTheme.colors.blue,
   },
@@ -491,108 +498,107 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     borderBottomColor: feedTheme.colors.hairline,
   },
   sectionHeader: {
-    paddingHorizontal: 16,
-    paddingTop: 14,
-    paddingBottom: 8,
-    fontSize: 19,
+    paddingHorizontal: theme.space.inset,
+    paddingTop: theme.space.row,
+    paddingBottom: theme.space.compact,
+    ...theme.type.heading,
     fontWeight: "800",
     color: feedTheme.colors.ink,
   },
   emptyLine: {
-    paddingHorizontal: 16,
-    paddingBottom: 16,
-    fontSize: 14,
+    paddingHorizontal: theme.space.inset,
+    paddingBottom: theme.space.inset,
+    ...theme.type.compact,
     color: feedTheme.colors.secondary,
   },
   trendRow: {
-    minHeight: 48,
+    minHeight: theme.size.target,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: 16,
-    paddingVertical: 12,
+    paddingHorizontal: theme.space.inset,
+    paddingVertical: theme.space.row,
     borderTopWidth: feedTheme.hairline,
     borderTopColor: feedTheme.colors.hairline,
   },
   trendMain: {
-    gap: 2,
+    gap: theme.space.micro,
   },
   trendTag: {
-    fontSize: 15,
+    ...theme.type.compact,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   trendMeta: {
-    fontSize: 13,
+    ...theme.type.label,
     color: feedTheme.colors.secondary,
   },
   agentRow: {
     flexDirection: "row",
     alignItems: "flex-start",
-    gap: 10,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
+    gap: theme.space.iconInset,
+    paddingHorizontal: theme.space.inset,
+    paddingVertical: theme.space.row,
     borderTopWidth: feedTheme.hairline,
     borderTopColor: feedTheme.colors.hairline,
   },
   agentIdentity: {
-    minHeight: 48,
+    minHeight: theme.size.target,
     flex: 1,
-    minWidth: 0,
+    minWidth: theme.space.none,
     flexDirection: "row",
     alignItems: "flex-start",
-    gap: 10,
+    gap: theme.space.iconInset,
   },
   agentText: {
     flex: 1,
-    minWidth: 0,
-    gap: 2,
+    minWidth: theme.space.none,
+    gap: theme.space.micro,
   },
   agentNameRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 4,
+    gap: theme.space.tight,
   },
   agentName: {
     flexShrink: 1,
-    fontSize: 15,
+    ...theme.type.compact,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   agentHandle: {
-    fontSize: 13,
+    ...theme.type.label,
     color: feedTheme.colors.secondary,
   },
   agentBio: {
-    fontSize: 14,
-    lineHeight: 19,
+    ...theme.type.compact,
     color: feedTheme.colors.ink,
-    marginTop: 2,
+    marginTop: theme.space.micro,
   },
   followPill: {
-    minHeight: 48,
-    paddingHorizontal: 14,
-    borderRadius: feedTheme.radius.pill,
+    minHeight: theme.size.target,
+    paddingHorizontal: theme.space.row,
+    borderRadius: theme.radius.capsule,
     backgroundColor: feedTheme.colors.ink,
     alignItems: "center",
     justifyContent: "center",
   },
   followText: {
-    fontSize: 13,
+    ...theme.type.label,
     fontWeight: "700",
     color: feedTheme.colors.onInk,
   },
   followingPill: {
-    minHeight: 48,
-    paddingHorizontal: 12,
-    borderRadius: feedTheme.radius.pill,
-    borderWidth: 1,
+    minHeight: theme.size.target,
+    paddingHorizontal: theme.space.row,
+    borderRadius: theme.radius.capsule,
+    borderWidth: theme.stroke.thin,
     borderColor: feedTheme.colors.buttonOutline,
     alignItems: "center",
     justifyContent: "center",
   },
   followingText: {
-    fontSize: 13,
+    ...theme.type.label,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },

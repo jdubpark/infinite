@@ -9,6 +9,9 @@ import { createLimiter, type Limiter } from "./limiter";
 
 export type Connection = { id?: string; machineId?: string; label?: string; url: string; token: string; relay?: { machineId: string }; access?: RemoteAccessToken };
 export const connectionKey = (connection: Connection) => connection.id ?? `${connection.url}/${connection.relay?.machineId ?? "direct"}`;
+export function connectionHost(connection: Pick<Connection, "url">) {
+  try { return new URL(connection.url).host || "Machine"; } catch { return "Machine"; }
+}
 type Remote = { secrets: string; client: ReturnType<typeof createRemoteClient>; calls: number };
 const remotes = new Map<string, Remote>();
 const sessionReaders = new Map<string, ReturnType<typeof sessionListReader<SessionRow>>>();

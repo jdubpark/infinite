@@ -56,7 +56,7 @@ const s = StyleSheet.create({
   fill: { flex: 1 },
   withheld: { display: "none" },
   page: { flex: 1, backgroundColor: theme.colors.paper },
-  notice: { padding: 20, gap: 16 },
-  title: { fontSize: 20, fontWeight: "600", color: theme.colors.ink },
-  body: { fontSize: 15, lineHeight: 22, color: theme.colors.secondaryInk },
+  notice: { padding: theme.space.group, gap: theme.space.inset },
+  title: { ...theme.type.title, fontWeight: "600", color: theme.colors.ink },
+  body: { ...theme.type.compact, color: theme.colors.secondaryInk },
 });

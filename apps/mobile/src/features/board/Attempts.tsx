@@ -23,7 +23,7 @@ export function Attempts({ attempts, current, machine, now }: { attempts: BoardI
       return <Pressable key={`${attempt.kind}/${attempt.id}`} accessibilityRole="button" accessibilityState={{ selected: viewing, disabled: viewing }}
         accessibilityLabel={`Attempt ${number}, ${boardStatusLabel(attempt)}${progress ? `, ${progress} subtasks` : ""}${started ? `, started ${started} ago` : ""}${viewing ? ", viewing" : ""}`}
         disabled={viewing} onPress={() => open(attempt)} style={({ pressed }) => [s.row, pressed && !viewing && s.pressed]}>
-        <View style={s.icon}><StatusIcon kind={boardKind(attempt)} size={15} /></View>
+        <View style={s.icon}><StatusIcon kind={boardKind(attempt)} size={theme.icon.small} /></View>
         <View style={s.main}>
           <View style={s.line}>
             <Text style={s.number}>Attempt {number}</Text>
@@ -41,12 +41,12 @@ export function Attempts({ attempts, current, machine, now }: { attempts: BoardI
 }
 
 const s = StyleSheet.create({
-  row: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  row: { minHeight: theme.size.target, flexDirection: "row", alignItems: "center", gap: theme.space.compact, paddingVertical: theme.space.row, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   pressed: { backgroundColor: theme.colors.secondarySurface },
-  icon: { width: 20, alignItems: "center" },
-  main: { flex: 1, minWidth: 0, gap: 2 },
-  line: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 },
-  number: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
-  progress: { fontSize: 13, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
-  viewing: { fontSize: 13, fontWeight: "600", color: theme.colors.forest },
+  icon: { width: theme.icon.action, alignItems: "center" },
+  main: { flex: 1, minWidth: 0, gap: theme.space.micro },
+  line: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: theme.space.compact },
+  number: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
+  progress: { ...theme.type.label, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
+  viewing: { ...theme.type.label, fontWeight: "600", color: theme.colors.forest },
 });

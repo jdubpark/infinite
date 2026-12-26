@@ -142,7 +142,7 @@ export function FuseBanner({ connection, projectId, names, role, online, style }
 
   return <View accessible accessibilityLabel={[title, ...entries.map(entry => summaryLine(entry.scope))].join(". ")} style={[s.banner, style]}>
     <View style={s.head}>
-      <Glyph name="stop" size={14} color={theme.colors.warningInk} />
+      <Glyph name="stop" size={theme.icon.small} color={theme.colors.warningInk} />
       <Text style={s.title}>{title}</Text>
     </View>
     {entries.map(entry => <View key={entry.key} style={s.entry}>
@@ -174,11 +174,11 @@ export function FuseBanner({ connection, projectId, names, role, online, style }
 }
 
 const s = StyleSheet.create({
-  banner: { borderRadius: theme.radius.panel, backgroundColor: theme.colors.warningSurface, paddingHorizontal: 13, paddingVertical: 11, gap: 4 },
-  head: { flexDirection: "row", alignItems: "center", gap: 7 },
-  title: { flex: 1, fontSize: 14, lineHeight: 19, fontWeight: "600", color: theme.colors.warningInk },
-  entry: { gap: 4 },
-  meta: { fontSize: 12, lineHeight: 17, color: theme.colors.warningInk },
-  actions: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 2 },
-  error: { fontSize: 12, lineHeight: 17, color: theme.colors.error, marginTop: 2 },
+  banner: { borderRadius: theme.radius.panel, backgroundColor: theme.colors.warningSurface, paddingHorizontal: theme.space.row, paddingVertical: theme.space.row, gap: theme.space.tight },
+  head: { flexDirection: "row", alignItems: "center", gap: theme.space.compact },
+  title: { flex: 1, ...theme.type.compact, fontWeight: "600", color: theme.colors.warningInk },
+  entry: { gap: theme.space.tight },
+  meta: { ...theme.type.caption, color: theme.colors.warningInk },
+  actions: { flexDirection: "row", flexWrap: "wrap", gap: theme.space.compact, marginTop: theme.space.micro },
+  error: { ...theme.type.caption, color: theme.colors.error, marginTop: theme.space.micro },
 });

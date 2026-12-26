@@ -10,7 +10,7 @@ export type GoalCreationRequest = {
 };
 export type MissionCreationRequest = { requestId: string; groupId: string; objective: string };
 export type RunRequest = { requestId: string; revision: number; path: string; label: string; fields: Record<string, string | number> };
-type RequestState<Request, Result> = { pending?: Request; result?: Result; message: string };
+type RequestState<Request, Result> = { draft?: Omit<Request, "requestId">; pending?: Request; result?: Result; message: string };
 
 function requestStore<Request extends { requestId: string }, Result>() {
   const empty: RequestState<Request, Result> = { message: "" };
@@ -23,10 +23,14 @@ function requestStore<Request extends { requestId: string }, Result>() {
   };
   return {
     read,
+    edit(key: string, draft: Omit<Request, "requestId">) {
+      const { pending, message } = read(key);
+      if (!pending) write(key, { draft, message });
+    },
     begin(key: string, request: Request): Request {
-      const pending = read(key).pending;
+      const { pending, draft } = read(key);
       if (pending) return pending;
-      write(key, { pending: request, message: "" });
+      write(key, { draft, pending: request, message: "" });
       return request;
     },
     complete(key: string, requestId: string, result?: Result, message = "") {
@@ -43,7 +47,7 @@ function requestStore<Request extends { requestId: string }, Result>() {
     clearMessage(key: string) {
       const current = read(key);
       if (!current.message && !current.result) return;
-      write(key, current.pending ? { pending: current.pending, message: "" } : empty);
+      write(key, current.pending ? { ...current, message: "" } : empty);
     },
     clearMachine(machine: string) {
       for (const key of values.keys()) if (key === machine || key.startsWith(`${machine}/`)) write(key, empty);

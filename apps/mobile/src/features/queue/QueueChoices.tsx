@@ -26,7 +26,7 @@ export function QueueChoices({ record, selected, enabled, onToggle, onAnswer }: 
         return <Pressable key={choice} accessibilityRole="checkbox" accessibilityState={{ checked: on, disabled: !enabled }}
           accessibilityLabel={recommended.has(choice) ? `${choice}, recommended` : choice} disabled={!enabled} onPress={() => onToggle(choice)}
           style={({ pressed }) => [s.choice, on && s.choiceOn, (pressed || !enabled) && s.dim]}>
-          <View style={[s.box, on && s.checked]}>{on ? <Glyph name="check" color={theme.colors.white} size={14} /> : null}</View>
+          <View style={[s.box, on && s.checked]}>{on ? <Glyph name="check" color={theme.colors.white} size={theme.icon.small} /> : null}</View>
           <Text style={[s.choiceText, on && s.choiceTextOn]}>{choice}</Text>
         </Pressable>;
       })}
@@ -43,14 +43,14 @@ export function QueueChoices({ record, selected, enabled, onToggle, onAnswer }: 
 }
 
 const s = StyleSheet.create({
-  wrap: { gap: 9 },
-  question: { fontSize: 16, fontWeight: "600", lineHeight: 23, color: theme.colors.ink },
-  choice: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 16, paddingVertical: 9, borderRadius: 23, backgroundColor: theme.colors.white, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.fieldRule },
+  wrap: { gap: theme.space.compact },
+  question: { ...theme.type.body, fontWeight: "600", color: theme.colors.ink },
+  choice: { minHeight: theme.size.target, flexDirection: "row", alignItems: "center", gap: theme.space.compact, paddingHorizontal: theme.space.inset, paddingVertical: theme.space.compact, borderRadius: theme.radius.capsule, backgroundColor: theme.colors.white, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.fieldRule },
   choiceOn: { borderColor: theme.colors.forest, backgroundColor: theme.colors.secondarySurface },
-  box: { width: 19, height: 19, borderRadius: 5, borderWidth: 1.5, borderColor: theme.colors.mutedInk, alignItems: "center", justifyContent: "center" },
+  box: { width: theme.size.check, height: theme.size.check, borderRadius: theme.radius.small, borderWidth: theme.stroke.outline, borderColor: theme.colors.mutedInk, alignItems: "center", justifyContent: "center" },
   checked: { borderColor: theme.colors.forest, backgroundColor: theme.colors.forest },
-  choiceText: { flex: 1, fontSize: 14, lineHeight: 20, color: theme.colors.ink },
+  choiceText: { flex: 1, ...theme.type.compact, color: theme.colors.ink },
   choiceTextOn: { fontWeight: "600", color: theme.colors.secondaryInk },
   dim: { opacity: 0.5 },
-  input: { minHeight: 54, maxHeight: 150, borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.message, padding: 10, color: theme.colors.ink, backgroundColor: theme.colors.paper, fontSize: 14, lineHeight: 20 },
+  input: { minHeight: theme.size.field, maxHeight: theme.size.editorMax, borderWidth: theme.stroke.thin, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.control, padding: theme.space.row, color: theme.colors.ink, backgroundColor: theme.colors.paper, ...theme.type.compact },
 });

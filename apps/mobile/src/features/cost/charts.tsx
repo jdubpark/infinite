@@ -4,23 +4,25 @@ import Svg, { Circle, G, Line, Path, Rect } from "react-native-svg";
 import { theme } from "../../theme";
 import { shortDay, usd, type DailyPoint } from "./model";
 
-const GAP = 2, RADIUS = 4, AXIS_BAND = 16, TOP_LABEL = 14;
+const GAP = theme.space.micro, RADIUS = theme.radius.small;
+const AXIS_BAND = theme.type.caption.lineHeight + GAP;
+const chart = { dateWidth: 64, point: 10, plotHeight: 152, interval: 120 } as const;
 
 function cap(x: number, y: number, w: number, h: number, r: number) {
   return `M${x},${y + h} L${x},${y + r} Q${x},${y} ${x + r},${y} L${x + w - r},${y} Q${x + w},${y} ${x + w},${y + r} L${x + w},${y + h} Z`;
 }
 
-export function StackedBars({ days, accounts, colors, selected, onSelect, height = 150 }: {
+export function StackedBars({ days, accounts, colors, selected, onSelect, height = chart.plotHeight }: {
   days: DailyPoint[]; accounts: string[]; colors: Record<string, string>; selected?: string; onSelect: (date: string | undefined) => void; height?: number;
 }) {
   const [width, setWidth] = useState(0);
   const max = Math.max(0.01, ...days.map(day => day.usd));
   const total = days.reduce((sum, day) => sum + day.usd, 0);
   const highest = days.reduce<DailyPoint | undefined>((best, day) => !best || day.usd > best.usd ? day : best, undefined);
-  const plotHeight = height - AXIS_BAND, top = TOP_LABEL, baseline = plotHeight - StyleSheet.hairlineWidth;
+  const plotHeight = height - AXIS_BAND, top = AXIS_BAND, baseline = plotHeight - StyleSheet.hairlineWidth;
   const band = days.length ? width / days.length : 0, bar = Math.min(24, Math.max(1, band - GAP)), radius = Math.min(RADIUS, bar / 2);
   const scale = (value: number) => value / max * (baseline - top);
-  const labelAt = [0, Math.floor(days.length / 2), days.length - 1].filter((index, position, all) => index >= 0 && all.indexOf(index) === position);
+  const labelAt = [0, Math.floor(days.length / 2), days.length - 1].filter((index, position, all) => index >= 0 && index < days.length && all.indexOf(index) === position);
   return <View onLayout={event => setWidth(event.nativeEvent.layout.width)} style={[s.wrap, { height }]} accessible
     accessibilityLabel={`30-day spend ${usd(total)}${highest && highest.usd > 0 ? `, highest ${usd(highest.usd)} on ${shortDay(highest.date)}` : ""}`}>
     {width > 0 ? <>
@@ -50,14 +52,14 @@ export function StackedBars({ days, accounts, colors, selected, onSelect, height
       </Svg>
       {labelAt.map(index => {
         const day = days[index]!;
-        const edge = index === 0 ? { left: 0, textAlign: "left" as const } : index === days.length - 1 ? { right: 0, textAlign: "right" as const } : { left: (index + 0.5) * band - 32, textAlign: "center" as const };
-        return <Text key={day.date} style={[s.day, { top: plotHeight + 2 }, edge]} numberOfLines={1}>{shortDay(day.date)}</Text>;
+        const edge = index === 0 ? { left: 0, textAlign: "left" as const } : index === days.length - 1 ? { right: 0, textAlign: "right" as const } : { left: (index + 0.5) * band - chart.dateWidth / 2, textAlign: "center" as const };
+        return <Text key={day.date} style={[s.day, { top: plotHeight + GAP }, edge]} numberOfLines={1}>{shortDay(day.date)}</Text>;
       })}
     </> : null}
   </View>;
 }
 
-export function Sparkline({ values, color, width = 64, height = 20 }: { values: number[]; color: string; width?: number; height?: number }) {
+export function Sparkline({ values, color, width = theme.size.sparklineWidth, height = theme.type.compact.lineHeight }: { values: number[]; color: string; width?: number; height?: number }) {
   const max = Math.max(0, ...values);
   const inset = 3;
   const points = values.map((value, index) => [
@@ -74,7 +76,7 @@ export function Sparkline({ values, color, width = 64, height = 20 }: { values: 
   </Svg>;
 }
 
-export function IntervalBar({ rate, interval, enough, width = 120 }: { rate: number; interval: [number, number] | null; enough: boolean; width?: number }) {
+export function IntervalBar({ rate, interval, enough, width = chart.interval }: { rate: number; interval: [number, number] | null; enough: boolean; width?: number }) {
   const clamp = (value: number) => Math.max(0, Math.min(1, value));
   const left = interval ? clamp(interval[0]) * width : 0;
   const span = interval ? Math.max(0, clamp(interval[1]) * width - left) : 0;
@@ -83,16 +85,16 @@ export function IntervalBar({ rate, interval, enough, width = 120 }: { rate: num
   return <View accessible accessibilityLabel={label} style={[s.interval, { width }]}>
     <View style={[s.track, { width }]} />
     {interval ? <View style={[s.band, { left, width: span, backgroundColor: tint }]} /> : null}
-    {interval ? <View style={[s.point, { left: Math.max(0, Math.min(width - 10, clamp(rate) * width - 5)), backgroundColor: tint }]} /> : null}
+    {interval ? <View style={[s.point, { left: Math.max(0, Math.min(width - chart.point, clamp(rate) * width - chart.point / 2)), backgroundColor: tint }]} /> : null}
   </View>;
 }
 
 const s = StyleSheet.create({
   wrap: { width: "100%" },
-  axis: { position: "absolute", zIndex: 1, fontSize: 10, lineHeight: 12, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
-  day: { position: "absolute", width: 64, fontSize: 10, lineHeight: 12, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
-  interval: { height: 16, justifyContent: "center" },
-  track: { position: "absolute", height: 4, borderRadius: 2, backgroundColor: theme.colors.rule },
-  band: { position: "absolute", height: 4, borderRadius: 2, opacity: 0.35 },
-  point: { position: "absolute", width: 10, height: 10, borderRadius: 5, borderWidth: 2, borderColor: theme.colors.white },
+  axis: { position: "absolute", zIndex: 1, ...theme.type.caption, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
+  day: { position: "absolute", width: chart.dateWidth, ...theme.type.caption, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
+  interval: { height: theme.type.caption.lineHeight, justifyContent: "center" },
+  track: { position: "absolute", height: theme.size.progress, borderRadius: theme.radius.badge, backgroundColor: theme.colors.rule },
+  band: { position: "absolute", height: theme.size.progress, borderRadius: theme.radius.badge, opacity: 0.35 },
+  point: { position: "absolute", width: chart.point, height: chart.point, borderRadius: theme.radius.capsule, borderWidth: theme.stroke.emphasis, borderColor: theme.colors.white },
 });

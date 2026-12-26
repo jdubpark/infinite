@@ -135,7 +135,7 @@ export function ProjectDetail({ connection, id }: { connection: Connection; id: 
               {checkout.primary ? <Text style={s.primary}>Primary checkout</Text> : null}
               <Text style={[t.mono, s.path]} selectable>{checkout.path}</Text>
             </View>
-            {movable ? <Glyph name="more" size={18} color={theme.colors.secondaryInk} /> : null}
+            {movable ? <Glyph name="more" size={theme.icon.action} color={theme.colors.secondaryInk} /> : null}
           </>;
           return movable
             ? <Pressable key={checkout.projectId} accessibilityRole="button" accessibilityLabel={`${checkout.name}${checkout.primary ? ", primary checkout" : ""}, ${checkout.path}, options`}
@@ -149,18 +149,18 @@ export function ProjectDetail({ connection, id }: { connection: Connection; id: 
 
 const s = StyleSheet.create({
   fill: { flex: 1, backgroundColor: theme.colors.paper },
-  content: { paddingHorizontal: 16, paddingBottom: 32 },
-  halt: { marginTop: 8 },
-  loading: { marginTop: 100 },
-  empty: { alignItems: "center", gap: 8, padding: 24 },
-  actions: { alignItems: "flex-start", marginVertical: 4 },
-  label: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
-  checkout: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  checkoutMain: { flex: 1, minWidth: 0, gap: 4 },
+  content: { paddingHorizontal: theme.space.inset, paddingBottom: theme.space.block },
+  halt: { marginTop: theme.space.compact },
+  loading: { marginTop: theme.space.open },
+  empty: { alignItems: "center", gap: theme.space.compact, padding: theme.space.section },
+  actions: { alignItems: "flex-start", marginVertical: theme.space.tight },
+  label: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
+  checkout: { minHeight: theme.size.bar, flexDirection: "row", alignItems: "center", gap: theme.space.compact, paddingVertical: theme.space.row, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  checkoutMain: { flex: 1, minWidth: 0, gap: theme.space.tight },
   pressed: { backgroundColor: theme.colors.secondarySurface },
-  checkoutName: { fontSize: 16, fontWeight: "600", color: theme.colors.ink },
-  primary: { fontSize: 13, lineHeight: 18, color: theme.colors.forest, fontWeight: "600" },
-  path: { fontSize: 13, lineHeight: 18 },
-  note: { marginTop: 6, fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
-  message: { marginVertical: 8, fontSize: 13, lineHeight: 18, color: theme.colors.error },
+  checkoutName: { ...theme.type.body, fontWeight: "600", color: theme.colors.ink },
+  primary: { ...theme.type.label, color: theme.colors.forest, fontWeight: "600" },
+  path: { ...theme.type.label },
+  note: { marginTop: theme.space.iconGap, ...theme.type.label, color: theme.colors.mutedInk },
+  message: { marginVertical: theme.space.compact, ...theme.type.label, color: theme.colors.error },
 });

@@ -1,23 +1,23 @@
 import { useState } from "react";
-import { ActivityIndicator, Alert, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, Alert, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
 import { api, connectionKey, type Connection, type GoalAssessment, type GoalMetricsView, type Me } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import { Button } from "../../components/Button";
-import { useKeyboardPadding } from "../../components/keyboard";
 import { Card, Chip, LiveStatus, ProgressBar, TopBar } from "../../components/Glass";
 import { Glyph, StatusIcon } from "../../components/Icon";
 import { FloatingNotice } from "../../components/FloatingNotice";
 import { HaltBanner } from "../halt/HaltBanner";
 import { FuseBanner } from "../halt/FuseBanner";
 import { theme } from "../../theme";
-import { DictationNotice } from "../../dictation/DictationControls";
+import { useDockLayout } from "../../components/keyboard";
+import { FormScrollView } from "../../dictation/DictationControls";
 import { useDictation } from "../../dictation/useDictation";
 import {
   GOAL_LABELS, goalControls, goalExtendable, goalKind, goalStopped, newer, openDecisions, OUTCOME_LABELS, shortDate, TEAM_LABELS, teamKind, teamTone, workerStatus,
   type GoalResult, type ProductGoal, type TeamStatus, type TeamView,
 } from "./model";
-import { Choices, Clamp, Disclosure, LinearChip, LineupView, RequestStatus, RunPill, Section, SteerBox, t } from "./parts";
+import { Choices, Clamp, Disclosure, LinearChip, LineupView, RunDock, RunPill, Section, SteerBox, t } from "./parts";
 import { useRunRequest } from "./useRunRequest";
 import { buildCurves, NO_NUMBERS_NOTE, omittedText } from "./goal-curve";
 import { CurveRow } from "./GoalCurves";
@@ -29,7 +29,6 @@ import { missionExtendChoices } from "../board/model";
 
 export function GoalDetail({ connection, id }: { connection: Connection; id: string }) {
   const router = useRouter();
-  const keyboardPadding = useKeyboardPadding();
   const machine = connectionKey(connection);
   const poll = usePoll(async () => ({ goal: await api<ProductGoal>(connection, `/goals/${id}`), receivedAt: Date.now() }), 2000, [connection, id]);
   const curve = usePoll(() => api<GoalMetricsView>(connection, `/goals/${id}/metrics`), 10000, [connection, id]);
@@ -41,7 +40,7 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
   const activeTeam = active.data?.id === activeId ? active.data : null;
   const [direction, setDirection] = useState("");
   const [extendOpen, setExtendOpen] = useState(false);
-  const [dockHeight, setDockHeight] = useState(0);
+  const layout = useDockLayout();
   const request = useRunRequest<ProductGoal>(connection, `${machine}/goal/${id}`, {
     accepted: (result, sent) => { setRecorded(result); if (sent.path.endsWith("/steer")) setDirection(""); poll.refresh(); },
     refused: poll.refresh,
@@ -60,8 +59,8 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
   }
   const openTeam = (teamId: string) => router.push({ pathname: "/team/[id]", params: { id: teamId, machine } });
   const owns = me?.role === "owner" && goal && !["cancelled", "achieved"].includes(goal.status);
-  const header = <TopBar backLabel="Goals" onBack={back} right={<LiveStatus online={fresh} loading={poll.loading} seen={poll.seen} stale={poll.stale} />} />;
-  if (!goal) return <View style={[s.fill, s.overlayRoot]}>{header}<FloatingNotice position="top" offset={58} message={poll.stale ? "Can't reach this machine." : null} actions={poll.stale ? <Button compact title="Refresh" secondary onPress={poll.refresh} /> : null} /><View style={s.empty}><ActivityIndicator /><Text style={t.note}>{poll.loading ? "Loading goal…" : "The goal could not be loaded. Check the machine and try again."}</Text></View></View>;
+  const header = <TopBar onLayout={layout.onHeaderLayout} backLabel="Goals" onBack={back} right={<LiveStatus online={fresh} loading={poll.loading} seen={poll.seen} stale={poll.stale} />} />;
+  if (!goal) return <View style={s.fill}>{header}<FloatingNotice position="inline" message={poll.stale ? "Can't reach this machine." : null} actions={poll.stale ? <Button compact title="Refresh" secondary onPress={poll.refresh} /> : null} /><View style={s.empty}><ActivityIndicator /><Text style={t.note}>{poll.loading ? "Loading goal…" : "The goal could not be loaded. Check the machine and try again."}</Text></View></View>;
 
   const controls = goalControls(goal, me?.role, fresh, poll.data?.receivedAt);
   const expired = !goal.standing && Date.parse(goal.deadlineAt) <= (poll.data?.receivedAt ?? 0);
@@ -74,11 +73,10 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
   const provisional = awaitsProvisionalAnswer(goal);
   const curves = curve.data ? buildCurves(curve.data, goal.cycles) : [];
 
-  return <View style={[s.fill, s.overlayRoot, { paddingBottom: keyboardPadding }]}>
+  return <View style={s.fill} onLayout={layout.onLayout}>
     {header}
-    <FloatingNotice position="top" offset={58} message={poll.stale ? "Offline · last received state. Controls paused." : active.stale ? activeTeam ? "Active cycle may be out of date." : "Can't load the active cycle." : null} />
-    <DictationNotice dictation={dictation} position="top" offset={110} />
-    <ScrollView style={s.fill} contentContainerStyle={s.body} keyboardShouldPersistTaps="handled"
+    <FormScrollView style={layout.record} dictation={dictation} contentContainerStyle={s.body}
+      message={poll.stale ? "Offline · last received state. Controls paused." : active.stale ? activeTeam ? "Active cycle may be out of date." : "Can't load the active cycle." : null}
       refreshControl={<RefreshControl refreshing={poll.refreshing} onRefresh={() => { poll.refresh(); curve.refresh(); }} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       <View style={s.titleBlock}>
         <Text style={t.title} accessibilityRole="header">{goal.title}</Text>
@@ -90,7 +88,7 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
           <Text style={t.note}>Revision {goal.revision}</Text>
         </View>
         <View style={s.metaRow}>
-          {goal.maxRuns !== undefined ? <ProgressBar done={goal.cycles.length} total={goal.maxRuns} width={38} /> : null}
+          {goal.maxRuns !== undefined ? <ProgressBar done={goal.cycles.length} total={goal.maxRuns} width={theme.size.progressShort} /> : null}
           <Text style={t.note}>{goal.maxRuns !== undefined ? `${goal.cycles.length}/${goal.maxRuns} cycles` : `${goal.cycles.length} cycles · standing`} · {goal.memberCount}/{goal.maxMembers} agents</Text>
         </View>
         <Text style={t.note}>{goal.standing ? `Every ${goal.standing.cadenceMinutes}m` : `Due ${shortDate(goal.deadlineAt)}`}</Text>
@@ -104,7 +102,7 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
       {goal.activeTeamId ? <Section title="Active cycle">
         <Card attention={decisions.length > 0}>
           <View style={s.metaRow}>
-            {activeTeam ? <StatusIcon kind={teamKind(activeTeam).kind} fraction={teamKind(activeTeam).fraction} size={16} /> : null}
+            {activeTeam ? <StatusIcon kind={teamKind(activeTeam).kind} fraction={teamKind(activeTeam).fraction} size={theme.icon.small} /> : null}
             <Text style={[t.strong, s.fill]}>{activeTeam?.title ?? "Team cycle"}</Text>
           </View>
           {activeTeam ? <Text style={t.note}>{TEAM_LABELS[activeTeam.status]} · {workerStatus(activeTeam)}</Text> : null}
@@ -187,10 +185,10 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
         <Text style={t.strong}>Total <MoneyText value={goal.tasks.reduce((total, task) => ({
           usd: total.usd + (task.usage?.usd ?? 0), unpriced: total.unpriced + (task.usage?.unpriced ?? 0), unmeasured: total.unmeasured + (task.usage ? 0 : 1),
         }), { usd: 0, unpriced: 0, unmeasured: 0 })} />{goal.tasks.some(task => !task.usage) ? <Text style={t.note}>  {goal.tasks.filter(task => !task.usage).length} unmeasured</Text> : null}</Text>
-        {goal.tasks.map(task => <Pressable key={`${task.teamId}/${task.taskId}`} accessibilityRole="button" accessibilityLabel={`Open ${task.title}`} onPress={() => openTeam(task.teamId)} hitSlop={5}
+        {goal.tasks.map(task => <Pressable key={`${task.teamId}/${task.taskId}`} accessibilityRole="button" accessibilityLabel={`Open ${task.title}`} onPress={() => openTeam(task.teamId)} hitSlop={theme.space.tight}
           style={({ pressed }) => [s.taskRow, pressed && s.taskPressed]}>
           <View style={s.taskMain}><Text style={s.taskTitle} numberOfLines={2}>{task.title}</Text><CostLine usage={task.usage} /></View>
-          <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
+          <Glyph name="forward" size={theme.icon.inline} color={theme.colors.mutedInk} />
         </Pressable>)}
       </Disclosure> : null}
 
@@ -211,16 +209,16 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
         {[...goal.events].reverse().map((event, index) => <Text key={`${event.at}/${index}`} style={t.note}>{shortDate(event.at)} · {event.text}</Text>)}
       </Disclosure> : null}
 
-    </ScrollView>
-    <View style={s.dock} onLayout={(event) => setDockHeight(event.nativeEvent.layout.height)}>
+    </FormScrollView>
+    <RunDock style={layout.dock} request={request}
+      canRetry={fresh && me?.role !== undefined && me.role !== "viewer" && (me.role === "owner" || /\/(steer|outcome)$/.test(request.pending?.path ?? ""))}>
       <SteerBox value={direction} onChange={setDirection} dictation={dictation} placeholder="Update the goal’s direction or add evidence…"
         enabled={controls.steer && !locked} busy={request.busy}
         note={me?.role === "viewer" ? "View only."
           : goal.status === "paused" ? !expired ? "Resume to steer." : me?.role === "owner" ? "The time limit has passed. Extend time, then resume to steer." : "This goal’s time limit has passed. An owner can extend it."
             : !["running", "needs-input"].includes(goal.status) ? goal.status === "achieved" ? "The achieved outcome was recorded by a person." : "This goal will start no further cycles. Start a new goal to approve further changes." : undefined}
         onSend={() => { const text = direction.trim(); if (text) send("steer", "Direction", { text }); }} />
-    </View>
-    <RequestStatus request={request} bottom={dockHeight + 10} canRetry={fresh && me?.role !== undefined && me.role !== "viewer" && (me.role === "owner" || /\/(steer|outcome)$/.test(request.pending?.path ?? ""))} />
+    </RunDock>
   </View>;
 }
 
@@ -269,16 +267,14 @@ function OutcomeForm({ disabled, busy, onSubmit }: { disabled: boolean; busy: bo
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
-  overlayRoot: { position: "relative" },
-  empty: { padding: 30, gap: 15, alignItems: "center" },
-  titleBlock: { paddingBottom: 4, gap: 8 },
-  metaRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 },
-  body: { paddingHorizontal: 16, paddingTop: 2, gap: 10, paddingBottom: 24 },
-  extend: { gap: 6 },
-  record: { gap: 4, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  dock: { gap: 6, paddingHorizontal: 12, paddingTop: 6, paddingBottom: 10 },
-  taskRow: { flexDirection: "row", alignItems: "center", gap: 8, minHeight: 54, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  taskMain: { flex: 1, gap: 2 },
-  taskTitle: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink },
+  empty: { padding: theme.space.block, gap: theme.space.inset, alignItems: "center" },
+  titleBlock: { paddingBottom: theme.space.tight, gap: theme.space.compact },
+  metaRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: theme.space.iconGap },
+  body: { paddingHorizontal: theme.space.inset, paddingTop: theme.space.micro, gap: theme.space.compact, paddingBottom: theme.space.section },
+  extend: { gap: theme.space.iconGap },
+  record: { gap: theme.space.tight, paddingVertical: theme.space.compact, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  taskRow: { flexDirection: "row", alignItems: "center", gap: theme.space.compact, minHeight: theme.size.field, paddingVertical: theme.space.row, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  taskMain: { flex: 1, gap: theme.space.micro },
+  taskTitle: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
   taskPressed: { opacity: 0.55 },
 });

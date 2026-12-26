@@ -50,10 +50,10 @@ export function Conversation({ connection, id, onStaleChange }: { connection: Co
   </View>;
 }
 const s = StyleSheet.create({
-  list: { gap: 10, paddingVertical: 6 }, note: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk, marginBottom: 2 },
-  message: { paddingVertical: 10, gap: 4 },
+  list: { gap: theme.space.compact, paddingVertical: theme.space.iconGap }, note: { ...theme.type.label, color: theme.colors.mutedInk, marginBottom: theme.space.micro },
+  message: { paddingVertical: theme.space.row, gap: theme.space.tight },
   theirs: { alignSelf: "stretch", borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  mine: { alignSelf: "flex-end", paddingHorizontal: 12, maxWidth: "92%", backgroundColor: theme.colors.selectedRow, borderRadius: theme.radius.message },
-  role: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk, fontWeight: "600" },
-  text: { fontSize: 15, lineHeight: 23, color: theme.colors.ink },
+  mine: { alignSelf: "flex-end", paddingHorizontal: theme.space.row, maxWidth: "92%", backgroundColor: theme.colors.selectedRow, borderRadius: theme.radius.control },
+  role: { ...theme.type.label, color: theme.colors.mutedInk, fontWeight: "600" },
+  text: { ...theme.type.compact, color: theme.colors.ink },
 });

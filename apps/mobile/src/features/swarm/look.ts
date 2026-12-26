@@ -1,3 +1,4 @@
+import { space } from "../../layout";
 import {
   MONKEY_COLORS, MONKEY_FURS, monkeyFur, monkeyPixels, STATE_MARK,
   type AgentState, type MonkeyKind, type MonkeySize, type PixelGrid, type Rgb,
@@ -100,7 +101,7 @@ export function spriteBlinks(state: AgentState): boolean {
 }
 
 const MINI = monkeySprite("orchestrator", 0, "working", 0, "mini");
-export const SEAT = { columns: MINI.columns, rows: MINI.rows, pixel: 4, gap: 6, text: 56, glyph: 7, crown: 13, pad: 6 } as const;
+export const SEAT = { columns: MINI.columns, rows: MINI.rows, pixel: 4, gap: space.iconGap, text: 56, glyph: 7, crown: 13, pad: space.iconGap } as const;
 export const seatWidth = (pixel: number = SEAT.pixel) => SEAT.columns * pixel + SEAT.gap + SEAT.text + SEAT.pad;
 
 const seatsPerRow = (width: number, pixel: number) => Math.max(1, Math.floor(width / seatWidth(pixel)));

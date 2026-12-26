@@ -57,9 +57,9 @@ export function AddProject({ connection }: { connection: Connection }) {
 
 const s = StyleSheet.create({
   fill: { flex: 1, backgroundColor: theme.colors.paper },
-  content: { paddingHorizontal: 16, paddingBottom: 24, gap: 12 },
-  title: { fontSize: 28, lineHeight: 34, fontWeight: "700", color: theme.colors.ink, letterSpacing: -0.6, marginTop: 4 },
-  label: { fontSize: 14, lineHeight: 19, fontWeight: "600", color: theme.colors.ink },
-  note: { fontSize: 12, lineHeight: 17, color: theme.colors.mutedInk },
-  message: { fontSize: 13, lineHeight: 18, color: theme.colors.error },
+  content: { paddingHorizontal: theme.space.inset, paddingBottom: theme.space.section, gap: theme.space.row },
+  title: { ...theme.type.screen, fontWeight: "700", color: theme.colors.ink, marginTop: theme.space.tight },
+  label: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
+  note: { ...theme.type.caption, color: theme.colors.mutedInk },
+  message: { ...theme.type.label, color: theme.colors.error },
 });

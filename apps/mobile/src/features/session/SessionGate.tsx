@@ -51,11 +51,10 @@ export function SessionGate({
 
 const s = StyleSheet.create({
   safe: { flex: 1, backgroundColor: theme.colors.paper },
-  center: { flex: 1, justifyContent: "center", alignItems: "center", gap: 16, padding: theme.space.section },
+  center: { flex: 1, justifyContent: "center", alignItems: "center", gap: theme.space.inset, padding: theme.space.section },
   error: {
     color: theme.colors.error,
-    fontSize: 15,
-    lineHeight: 21,
+    ...theme.type.compact,
     textAlign: "center",
   },
 });

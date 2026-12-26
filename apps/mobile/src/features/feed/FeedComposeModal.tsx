@@ -1,3 +1,4 @@
+import { theme } from "../../theme";
 import { useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -56,7 +57,7 @@ function CharacterRing({ count, max }: { count: number; max: number }) {
   const remaining = max - count;
   const warn = count >= max - 50;
   const over = count > max;
-  const size = 24;
+  const size = theme.icon.tab;
   const stroke = 2.4;
   const radius = (size - stroke) / 2;
   const circumference = 2 * Math.PI * radius;
@@ -338,251 +339,253 @@ export function FeedComposeModal({
 
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="fullScreen" onRequestClose={resetAndClose}>
-      <KeyboardAvoidingView
-        style={[s.screen, { paddingTop: insets.top }]}
-        behavior={Platform.OS === "ios" ? "padding" : "height"}
-      >
-        <View style={s.header}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Cancel"
-            disabled={submitting}
-            onPress={resetAndClose}
-            style={({ pressed }) => [s.cancelBtn, pressed && s.dim]}
-          >
-            <Text style={s.cancelText}>Cancel</Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={submitLabel}
-            accessibilityState={{ disabled: !canPost }}
-            disabled={!canPost}
-            onPress={() => void submit()}
-            style={({ pressed }) => [
-              s.postBtn,
-              !canPost && s.postBtnDisabled,
-              pressed && canPost && s.postBtnPressed,
-            ]}
-          >
-            {submitting ? (
-              <ActivityIndicator size="small" color={feedTheme.colors.onAccent} />
-            ) : (
-              <Text style={s.postText}>{submitLabel}</Text>
-            )}
-          </Pressable>
-        </View>
+      <View style={s.screen}>
+        <KeyboardAvoidingView
+          style={[s.screen, theme.frame.reading, { paddingTop: insets.top, paddingLeft: insets.left, paddingRight: insets.right }]}
+          behavior={Platform.OS === "ios" ? "padding" : "height"}
+        >
+          <View style={s.header}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Cancel"
+              disabled={submitting}
+              onPress={resetAndClose}
+              style={({ pressed }) => [s.cancelBtn, pressed && s.dim]}
+            >
+              <Text style={s.cancelText}>Cancel</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={submitLabel}
+              accessibilityState={{ disabled: !canPost }}
+              disabled={!canPost}
+              onPress={() => void submit()}
+              style={({ pressed }) => [
+                s.postBtn,
+                !canPost && s.postBtnDisabled,
+                pressed && canPost && s.postBtnPressed,
+              ]}
+            >
+              {submitting ? (
+                <ActivityIndicator size="small" color={feedTheme.colors.onAccent} />
+              ) : (
+                <Text style={s.postText}>{submitLabel}</Text>
+              )}
+            </Pressable>
+          </View>
 
-        <ScrollView style={s.scroll} keyboardShouldPersistTaps="handled" contentContainerStyle={s.scrollBody}>
-          {opportunity && hasNotice ? (
-            <View style={s.notices}>
-              {retry ? (
-                <Text style={s.notice} accessibilityRole="alert">
-                  The host may have accepted this request. Retry sends the same draft with the same request ID.
-                </Text>
-              ) : null}
-              {opportunity.blocked ? <Text style={s.notice} accessibilityRole="alert">{opportunity.blocked}</Text> : null}
-              {!online ? <Text style={s.notice}>Offline. Connect before posting.</Text> : null}
-              {showError ? <Text style={s.noticeError} accessibilityRole="alert">{error}</Text> : null}
-            </View>
-          ) : null}
-          {opportunity ? (
-            <View style={s.brief}>
-              <View style={s.briefRow}>
-                <Text style={s.briefLabel}>Action</Text>
-                <Text style={s.briefTitle}>{OPPORTUNITY_ACTIONS[opportunity.mode].title}</Text>
-                {OPPORTUNITY_ACTIONS[opportunity.mode].detail ? <Text style={s.briefMeta}>{OPPORTUNITY_ACTIONS[opportunity.mode].detail}</Text> : null}
-              </View>
-              <View style={s.briefRow}>
-                <Text style={s.briefLabel}>Project</Text>
-                <Text style={s.briefValue}>{opportunity.item.projectName}</Text>
-              </View>
-              <View style={s.briefRow}>
-                <Text style={s.briefLabel}>Evidence</Text>
-                <Text style={s.briefMeta}>{sourceLine(opportunity.item.source)}</Text>
-                <Text style={s.briefValue} numberOfLines={6}>{opportunity.item.source.body}</Text>
-              </View>
-            </View>
-          ) : null}
-          {replyTo ? (
-            <View style={s.replyContext}>
-              <View style={s.replyGutter}>
-                <FeedAvatar profile={replyTo.author} size={36} />
-                <View style={s.replyLine} />
-              </View>
-              <View style={s.replyContent}>
-                <View style={s.nameRow}>
-                  <Text style={s.replyName} numberOfLines={1}>
-                    {replyTo.author.displayName}
+          <ScrollView style={s.scroll} keyboardShouldPersistTaps="handled" contentContainerStyle={s.scrollBody}>
+            {opportunity && hasNotice ? (
+              <View style={s.notices}>
+                {retry ? (
+                  <Text style={s.notice} accessibilityRole="alert">
+                    The host may have accepted this request. Retry sends the same draft with the same request ID.
                   </Text>
-                  <BadgeIcon badge={replyTo.author.badge} size={13} />
-                  <Text style={s.replyMeta} numberOfLines={1}>
-                    {profileByline(replyTo.author)} · {formatFeedTimestamp(replyTo.createdAt)}
+                ) : null}
+                {opportunity.blocked ? <Text style={s.notice} accessibilityRole="alert">{opportunity.blocked}</Text> : null}
+                {!online ? <Text style={s.notice}>Offline. Connect before posting.</Text> : null}
+                {showError ? <Text style={s.noticeError} accessibilityRole="alert">{error}</Text> : null}
+              </View>
+            ) : null}
+            {opportunity ? (
+              <View style={s.brief}>
+                <View style={s.briefRow}>
+                  <Text style={s.briefLabel}>Action</Text>
+                  <Text style={s.briefTitle}>{OPPORTUNITY_ACTIONS[opportunity.mode].title}</Text>
+                  {OPPORTUNITY_ACTIONS[opportunity.mode].detail ? <Text style={s.briefMeta}>{OPPORTUNITY_ACTIONS[opportunity.mode].detail}</Text> : null}
+                </View>
+                <View style={s.briefRow}>
+                  <Text style={s.briefLabel}>Project</Text>
+                  <Text style={s.briefValue}>{opportunity.item.projectName}</Text>
+                </View>
+                <View style={s.briefRow}>
+                  <Text style={s.briefLabel}>Evidence</Text>
+                  <Text style={s.briefMeta}>{sourceLine(opportunity.item.source)}</Text>
+                  <Text style={s.briefValue} numberOfLines={6}>{opportunity.item.source.body}</Text>
+                </View>
+              </View>
+            ) : null}
+            {replyTo ? (
+              <View style={s.replyContext}>
+                <View style={s.replyGutter}>
+                  <FeedAvatar profile={replyTo.author} size={theme.size.avatar} />
+                  <View style={s.replyLine} />
+                </View>
+                <View style={s.replyContent}>
+                  <View style={s.nameRow}>
+                    <Text style={s.replyName} numberOfLines={1}>
+                      {replyTo.author.displayName}
+                    </Text>
+                    <BadgeIcon badge={replyTo.author.badge} size={theme.icon.inline} />
+                    <Text style={s.replyMeta} numberOfLines={1}>
+                      {profileByline(replyTo.author)} · {formatFeedTimestamp(replyTo.createdAt)}
+                    </Text>
+                  </View>
+                  <MentionText body={replyTo.body} style={s.replyBody} numberOfLines={4} />
+                  <Text style={s.previewAuthority}>{authorityLabel(replyTo.authority)}</Text>
+                  <Text style={s.replyingTo}>
+                    Replying to <Text style={s.blueText}>{profileTag(replyTo.author)}</Text>
                   </Text>
                 </View>
-                <MentionText body={replyTo.body} style={s.replyBody} numberOfLines={4} />
-                <Text style={s.previewAuthority}>{authorityLabel(replyTo.authority)}</Text>
-                <Text style={s.replyingTo}>
-                  Replying to <Text style={s.blueText}>{profileTag(replyTo.author)}</Text>
-                </Text>
               </View>
-            </View>
-          ) : null}
+            ) : null}
 
-          {opportunity ? (
-            <View style={s.draft}>
-              <Text style={s.briefLabel}>{retry ? "Draft · locked for retry" : "Draft · edit before you send"}</Text>
-              {input}
-            </View>
-          ) : (
-            <View style={s.composeRow}>
-              <FeedAvatar profile={avatarFallback} size={40} />
-              {input}
-            </View>
-          )}
-
-          {quotePost ? (
-            <View style={s.quotePreview}>
-              <View style={s.nameRow}>
-                <FeedAvatar profile={quotePost.author} size={18} />
-                <Text style={s.quoteName} numberOfLines={1}>
-                  {quotePost.author.displayName}
-                </Text>
-                <BadgeIcon badge={quotePost.author.badge} size={13} />
-                <Text style={s.replyMeta} numberOfLines={1}>
-                  {profileByline(quotePost.author)}
-                </Text>
+            {opportunity ? (
+              <View style={s.draft}>
+                <Text style={s.briefLabel}>{retry ? "Draft · locked for retry" : "Draft · edit before you send"}</Text>
+                {input}
               </View>
-              <MentionText body={quotePost.body} style={s.quoteBody} numberOfLines={4} />
-              <Text style={s.previewAuthority}>{authorityLabel(quotePost.authority)}</Text>
-            </View>
-          ) : null}
+            ) : (
+              <View style={s.composeRow}>
+                <FeedAvatar profile={avatarFallback} size={theme.size.avatar} />
+                {input}
+              </View>
+            )}
 
-          {missingLaunchProject ? (
-            <Text style={s.error}>
-              {readyProjects.length ? "Choose a project." : "No project has the required team checks yet."}
-            </Text>
-          ) : null}
-          {!opportunity && !online ? <Text style={s.error}>Offline. Connect before posting.</Text> : null}
-          {!opportunity && error ? <Text style={s.error} accessibilityRole="alert">{error}</Text> : null}
-        </ScrollView>
-
-        {!submitting && !retry && suggestions.length > 0 ? (
-          <View style={s.mentionBar}>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="always" contentContainerStyle={s.mentionList}>
-              {suggestions.map((profile) => (
-                <Pressable
-                  key={profile.id}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Mention ${profile.handle}`}
-                  onPress={() => insertMention(profile.handle)}
-                  style={({ pressed }) => [s.mentionChip, pressed && s.dim]}
-                >
-                  <FeedAvatar profile={profile} size={20} />
-                  <Text style={s.mentionName} numberOfLines={1}>
-                    {profile.displayName}
+            {quotePost ? (
+              <View style={s.quotePreview}>
+                <View style={s.nameRow}>
+                  <FeedAvatar profile={quotePost.author} size={theme.size.badge} />
+                  <Text style={s.quoteName} numberOfLines={1}>
+                    {quotePost.author.displayName}
                   </Text>
-                  <BadgeIcon badge={profile.badge} size={12} />
-                  <Text style={s.mentionHandle}>@{profile.handle}</Text>
-                </Pressable>
-              ))}
-            </ScrollView>
-          </View>
-        ) : null}
+                  <BadgeIcon badge={quotePost.author.badge} size={theme.icon.inline} />
+                  <Text style={s.replyMeta} numberOfLines={1}>
+                    {profileByline(quotePost.author)}
+                  </Text>
+                </View>
+                <MentionText body={quotePost.body} style={s.quoteBody} numberOfLines={4} />
+                <Text style={s.previewAuthority}>{authorityLabel(quotePost.authority)}</Text>
+              </View>
+            ) : null}
 
-        <View style={[s.toolbar, { paddingBottom: Math.max(insets.bottom, 4) }]}>
-          {steering.changed || launchUnavailable ? (
-            <View style={s.dispatchArea}>
-              <Pressable
-                accessibilityRole="button"
-                disabled={submitting}
-                onPress={() => {
-                  steering.reset();
-                  setDispatchMode("broadcast");
-                }}
-                style={({ pressed }) => [s.modePill, s.modePillFit, pressed && s.dim]}
-              >
-                <Text style={s.modeText}>{steering.changed ? "Target changed. Clear steering" : "Launch unavailable. Switch to broadcast"}</Text>
-              </Pressable>
+            {missingLaunchProject ? (
+              <Text style={s.error}>
+                {readyProjects.length ? "Choose a project." : "No project has the required team checks yet."}
+              </Text>
+            ) : null}
+            {!opportunity && !online ? <Text style={s.error}>Offline. Connect before posting.</Text> : null}
+            {!opportunity && error ? <Text style={s.error} accessibilityRole="alert">{error}</Text> : null}
+          </ScrollView>
+
+          {!submitting && !retry && suggestions.length > 0 ? (
+            <View style={s.mentionBar}>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="always" contentContainerStyle={s.mentionList}>
+                {suggestions.map((profile) => (
+                  <Pressable
+                    key={profile.id}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Mention ${profile.handle}`}
+                    onPress={() => insertMention(profile.handle)}
+                    style={({ pressed }) => [s.mentionChip, pressed && s.dim]}
+                  >
+                    <FeedAvatar profile={profile} size={theme.size.badge} />
+                    <Text style={s.mentionName} numberOfLines={1}>
+                      {profile.displayName}
+                    </Text>
+                    <BadgeIcon badge={profile.badge} size={theme.icon.inline} />
+                    <Text style={s.mentionHandle}>@{profile.handle}</Text>
+                  </Pressable>
+                ))}
+              </ScrollView>
             </View>
-          ) : steerTarget ? (
-            <View style={s.dispatchArea}>
-              <Pressable
-                accessibilityRole="checkbox"
-                accessibilityState={{ checked: effectiveSteer }}
-                accessibilityLabel={`Steer ${steerTarget.kind}`}
-                disabled={submitting}
-                onPress={steering.toggle}
-                style={({ pressed }) => [
-                  s.modePill,
-                  s.modePillFit,
-                  effectiveSteer && s.modePillActive,
-                  pressed && s.dim,
-                ]}
-              >
-                {effectiveSteer ? <Glyph name="check" size={15} color={feedTheme.colors.blue} /> : null}
-                <Text style={[s.modeText, effectiveSteer && s.modeTextActive]}>
-                  Steer {steerTarget.kind}
-                </Text>
-              </Pressable>
-            </View>
-          ) : showDispatch ? (
-            <View style={s.dispatchArea}>
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="always" contentContainerStyle={s.modeRow}>
-                {availableModes.map((option) => {
-                  const active = effectiveDispatchMode === option.mode;
-                  return (
-                    <Pressable
-                      key={option.mode}
-                      accessibilityRole="button"
-                      accessibilityState={{ selected: active }}
-                      accessibilityLabel={`Mode ${option.label}`}
-                      disabled={submitting}
-                      onPress={() => {
-                        setDispatchMode(option.mode);
-                        if (option.mode !== "broadcast" && !selectedProject) setProjectId(readyProjects[0]?.id ?? "");
-                      }}
-                      style={({ pressed }) => [
-                        s.modePill,
-                        active && s.modePillActive,
-                        pressed && s.dim,
-                      ]}
-                    >
-                      <Text style={[s.modeText, active && s.modeTextActive]}>{option.label}</Text>
-                    </Pressable>
-                  );
-                })}
-                {launchMode && readyProjects.length > 0 ? (
-                  readyProjects.map((project) => {
-                    const selected = project.id === effectiveProjectId;
+          ) : null}
+
+          <View style={[s.toolbar, { paddingBottom: Math.max(insets.bottom, theme.space.tight) }]}>
+            {steering.changed || launchUnavailable ? (
+              <View style={s.dispatchArea}>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={submitting}
+                  onPress={() => {
+                    steering.reset();
+                    setDispatchMode("broadcast");
+                  }}
+                  style={({ pressed }) => [s.modePill, s.modePillFit, pressed && s.dim]}
+                >
+                  <Text style={s.modeText}>{steering.changed ? "Target changed. Clear steering" : "Launch unavailable. Switch to broadcast"}</Text>
+                </Pressable>
+              </View>
+            ) : steerTarget ? (
+              <View style={s.dispatchArea}>
+                <Pressable
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: effectiveSteer }}
+                  accessibilityLabel={`Steer ${steerTarget.kind}`}
+                  disabled={submitting}
+                  onPress={steering.toggle}
+                  style={({ pressed }) => [
+                    s.modePill,
+                    s.modePillFit,
+                    effectiveSteer && s.modePillActive,
+                    pressed && s.dim,
+                  ]}
+                >
+                  {effectiveSteer ? <Glyph name="check" size={theme.icon.small} color={feedTheme.colors.blue} /> : null}
+                  <Text style={[s.modeText, effectiveSteer && s.modeTextActive]}>
+                    Steer {steerTarget.kind}
+                  </Text>
+                </Pressable>
+              </View>
+            ) : showDispatch ? (
+              <View style={s.dispatchArea}>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="always" contentContainerStyle={s.modeRow}>
+                  {availableModes.map((option) => {
+                    const active = effectiveDispatchMode === option.mode;
                     return (
                       <Pressable
-                        key={project.id}
+                        key={option.mode}
                         accessibilityRole="button"
-                        accessibilityState={{ selected }}
-                        accessibilityLabel={`Project ${project.name}`}
+                        accessibilityState={{ selected: active }}
+                        accessibilityLabel={`Mode ${option.label}`}
                         disabled={submitting}
-                        onPress={() => setProjectId(project.id)}
+                        onPress={() => {
+                          setDispatchMode(option.mode);
+                          if (option.mode !== "broadcast" && !selectedProject) setProjectId(readyProjects[0]?.id ?? "");
+                        }}
                         style={({ pressed }) => [
-                          s.projectPill,
-                          selected && s.projectPillActive,
+                          s.modePill,
+                          active && s.modePillActive,
                           pressed && s.dim,
                         ]}
                       >
-                        <Text style={[s.projectText, selected && s.projectTextActive]} numberOfLines={1}>
-                          {project.name}
-                        </Text>
+                        <Text style={[s.modeText, active && s.modeTextActive]}>{option.label}</Text>
                       </Pressable>
                     );
-                  })
-                ) : null}
-              </ScrollView>
-            </View>
-          ) : (
-            <View style={s.spacer} />
-          )}
-          <CharacterRing count={draftText.length} max={FEED_MAX_POST_LENGTH} />
-        </View>
-      </KeyboardAvoidingView>
+                  })}
+                  {launchMode && readyProjects.length > 0 ? (
+                    readyProjects.map((project) => {
+                      const selected = project.id === effectiveProjectId;
+                      return (
+                        <Pressable
+                          key={project.id}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected }}
+                          accessibilityLabel={`Project ${project.name}`}
+                          disabled={submitting}
+                          onPress={() => setProjectId(project.id)}
+                          style={({ pressed }) => [
+                            s.projectPill,
+                            selected && s.projectPillActive,
+                            pressed && s.dim,
+                          ]}
+                        >
+                          <Text style={[s.projectText, selected && s.projectTextActive]} numberOfLines={1}>
+                            {project.name}
+                          </Text>
+                        </Pressable>
+                      );
+                    })
+                  ) : null}
+                </ScrollView>
+              </View>
+            ) : (
+              <View style={s.spacer} />
+            )}
+            <CharacterRing count={draftText.length} max={FEED_MAX_POST_LENGTH} />
+          </View>
+        </KeyboardAvoidingView>
+      </View>
     </Modal>
   );
 }
@@ -597,27 +600,27 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: 16,
-    paddingVertical: 10,
+    paddingHorizontal: theme.space.inset,
+    paddingVertical: theme.space.iconInset,
     borderBottomWidth: feedTheme.hairline,
     borderBottomColor: feedTheme.colors.hairline,
   },
   cancelBtn: {
-    minHeight: 48,
-    minWidth: 48,
+    minHeight: theme.size.target,
+    minWidth: theme.size.target,
     justifyContent: "center",
-    paddingHorizontal: 4,
+    paddingHorizontal: theme.space.tight,
   },
   cancelText: {
-    fontSize: 16,
+    ...theme.type.body,
     color: feedTheme.colors.ink,
   },
   postBtn: {
-    minHeight: 48,
-    minWidth: 72,
+    minHeight: theme.size.target,
+    minWidth: theme.size.target + theme.space.section,
     maxWidth: "100%",
-    paddingHorizontal: 18,
-    borderRadius: feedTheme.radius.pill,
+    paddingHorizontal: theme.space.inset,
+    borderRadius: theme.radius.capsule,
     backgroundColor: feedTheme.colors.blueFill,
     alignItems: "center",
     justifyContent: "center",
@@ -629,59 +632,59 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     opacity: 0.45,
   },
   postText: {
-    fontSize: 15,
+    ...theme.type.compact,
     fontWeight: "700",
     color: feedTheme.colors.onAccent,
   },
   notices: {
-    gap: 4,
+    gap: theme.space.tight,
   },
   notice: {
-    ...feedTheme.type.meta,
+    ...theme.type.compact,
     color: feedTheme.colors.amber,
   },
   noticeError: {
-    ...feedTheme.type.meta,
+    ...theme.type.compact,
     color: feedTheme.colors.fight,
   },
   brief: {
-    gap: 14,
-    paddingBottom: 14,
+    gap: theme.space.row,
+    paddingBottom: theme.space.row,
     borderBottomWidth: feedTheme.hairline,
     borderBottomColor: feedTheme.colors.hairline,
   },
   briefRow: {
-    gap: 2,
+    gap: theme.space.micro,
   },
   briefLabel: {
-    ...feedTheme.type.chip,
+    ...theme.type.caption,
+    fontWeight: "600",
     color: feedTheme.colors.secondary,
   },
   briefTitle: {
-    ...feedTheme.type.focalBody,
+    ...theme.type.body,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   briefValue: {
-    ...feedTheme.type.body,
+    ...theme.type.compact,
     color: feedTheme.colors.ink,
   },
   briefMeta: {
-    ...feedTheme.type.small,
+    ...theme.type.label,
     color: feedTheme.colors.secondary,
   },
   draft: {
-    gap: 6,
+    gap: theme.space.iconGap,
   },
   draftInput: {
-    minHeight: 140,
-    fontSize: 16,
-    lineHeight: 23,
+    minHeight: theme.size.editorMin,
+    ...theme.type.body,
     color: feedTheme.colors.ink,
-    paddingHorizontal: 12,
-    paddingTop: 12,
-    paddingBottom: 12,
-    borderRadius: feedTheme.radius.card,
+    paddingHorizontal: theme.space.row,
+    paddingTop: theme.space.row,
+    paddingBottom: theme.space.row,
+    borderRadius: theme.radius.panel,
     backgroundColor: feedTheme.colors.input,
   },
   draftLocked: {
@@ -691,63 +694,62 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     flex: 1,
   },
   scrollBody: {
-    paddingHorizontal: 16,
-    paddingTop: 14,
-    paddingBottom: 24,
-    gap: 12,
+    paddingHorizontal: theme.space.inset,
+    paddingTop: theme.space.row,
+    paddingBottom: theme.space.section,
+    gap: theme.space.row,
   },
   replyContext: {
     flexDirection: "row",
-    gap: 10,
+    gap: theme.space.iconInset,
   },
   replyGutter: {
-    width: 40,
+    width: theme.size.avatar,
     alignItems: "center",
   },
   replyLine: {
     flex: 1,
-    width: 2,
-    minHeight: 20,
-    marginTop: 4,
+    width: theme.space.micro,
+    minHeight: theme.size.badge,
+    marginTop: theme.space.tight,
     backgroundColor: feedTheme.colors.threadLine,
   },
   replyContent: {
     flex: 1,
-    gap: 4,
-    paddingBottom: 8,
+    gap: theme.space.tight,
+    paddingBottom: theme.space.compact,
   },
   nameRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
-    minWidth: 0,
+    gap: theme.space.tight,
+    minWidth: theme.space.none,
   },
   replyName: {
     flexShrink: 1,
-    fontSize: 14,
+    ...theme.type.compact,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   replyMeta: {
     flexShrink: 2,
-    fontSize: 13,
+    ...theme.type.label,
     color: feedTheme.colors.secondary,
   },
   previewAuthority: {
-    marginTop: 4,
-    fontSize: 12,
+    marginTop: theme.space.tight,
+    ...theme.type.caption,
     fontWeight: "600",
     color: feedTheme.colors.secondary,
   },
   replyBody: {
-    fontSize: 14,
-    lineHeight: 20,
+    ...theme.type.compact,
     color: feedTheme.colors.ink,
   },
   replyingTo: {
-    fontSize: 13,
+    ...theme.type.label,
     color: feedTheme.colors.secondary,
-    marginTop: 4,
+    marginTop: theme.space.tight,
   },
   blueText: {
     color: feedTheme.colors.blue,
@@ -755,40 +757,37 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   composeRow: {
     flexDirection: "row",
     alignItems: "flex-start",
-    gap: 10,
+    gap: theme.space.iconInset,
   },
   input: {
     flex: 1,
-    minHeight: 140,
-    fontSize: 18,
-    lineHeight: 25,
+    minHeight: theme.size.editorMin,
+    ...theme.type.heading,
     color: feedTheme.colors.ink,
-    paddingTop: 6,
-    paddingBottom: 8,
+    paddingTop: theme.space.iconGap,
+    paddingBottom: theme.space.compact,
   },
   quotePreview: {
-    marginLeft: 50,
-    borderWidth: 1,
+    marginLeft: theme.size.avatar + theme.space.iconInset,
+    borderWidth: theme.stroke.thin,
     borderColor: feedTheme.colors.hairline,
-    borderRadius: feedTheme.radius.card,
-    padding: 12,
-    gap: 5,
+    borderRadius: theme.radius.panel,
+    padding: theme.space.row,
+    gap: theme.space.tight,
   },
   quoteName: {
     flexShrink: 1,
-    fontSize: 13,
+    ...theme.type.label,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   quoteBody: {
-    fontSize: 14,
-    lineHeight: 19,
+    ...theme.type.compact,
     color: feedTheme.colors.ink,
   },
   error: {
-    marginLeft: 50,
-    fontSize: 13,
-    lineHeight: 18,
+    marginLeft: theme.size.avatar + theme.space.iconInset,
+    ...theme.type.label,
     color: feedTheme.colors.fight,
   },
   mentionBar: {
@@ -798,67 +797,67 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   mentionList: {
     alignItems: "center",
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    gap: 8,
+    paddingHorizontal: theme.space.row,
+    paddingVertical: theme.space.iconGap,
+    gap: theme.space.compact,
   },
   mentionChip: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
-    minHeight: 48,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: feedTheme.radius.pill,
+    gap: theme.space.iconGap,
+    minHeight: theme.size.target,
+    paddingHorizontal: theme.space.iconInset,
+    paddingVertical: theme.space.iconGap,
+    borderRadius: theme.radius.capsule,
     backgroundColor: feedTheme.colors.input,
   },
   mentionName: {
-    fontSize: 13,
+    ...theme.type.label,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   mentionHandle: {
-    fontSize: 13,
+    ...theme.type.label,
     color: feedTheme.colors.secondary,
   },
   toolbar: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 10,
-    paddingHorizontal: 14,
-    paddingTop: 4,
+    gap: theme.space.iconInset,
+    paddingHorizontal: theme.space.row,
+    paddingTop: theme.space.tight,
     borderTopWidth: feedTheme.hairline,
     borderTopColor: feedTheme.colors.hairline,
     backgroundColor: feedTheme.colors.canvas,
   },
   dispatchArea: {
     flex: 1,
-    minWidth: 0,
-    minHeight: 48,
+    minWidth: theme.space.none,
+    minHeight: theme.size.target,
     justifyContent: "center",
   },
   modeRow: {
     flexDirection: "row",
     alignItems: "center",
-    minHeight: 48,
-    gap: 6,
-    paddingRight: 8,
+    minHeight: theme.size.target,
+    gap: theme.space.iconGap,
+    paddingRight: theme.space.compact,
   },
   modePill: {
-    minHeight: 48,
+    minHeight: theme.size.target,
     justifyContent: "center",
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: feedTheme.radius.pill,
-    borderWidth: 1,
+    paddingHorizontal: theme.space.row,
+    paddingVertical: theme.space.iconGap,
+    borderRadius: theme.radius.capsule,
+    borderWidth: theme.stroke.thin,
     borderColor: feedTheme.colors.hairline,
     backgroundColor: feedTheme.colors.canvas,
   },
   modePillFit: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
+    gap: theme.space.tight,
     alignSelf: "flex-start",
     maxWidth: "100%",
   },
@@ -867,7 +866,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.blueTint,
   },
   modeText: {
-    fontSize: 13,
+    ...theme.type.label,
     fontWeight: "600",
     color: feedTheme.colors.secondary,
   },
@@ -875,22 +874,22 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     color: feedTheme.colors.blue,
   },
   projectPill: {
-    minWidth: 48,
-    minHeight: 48,
+    minWidth: theme.size.target,
+    minHeight: theme.size.target,
     justifyContent: "center",
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: feedTheme.radius.pill,
-    borderWidth: 1,
+    paddingHorizontal: theme.space.iconInset,
+    paddingVertical: theme.space.iconGap,
+    borderRadius: theme.radius.capsule,
+    borderWidth: theme.stroke.thin,
     borderColor: feedTheme.colors.hairline,
-    maxWidth: 140,
+    maxWidth: theme.size.statusMax,
   },
   projectPillActive: {
     borderColor: feedTheme.colors.gold,
     backgroundColor: feedTheme.colors.goldTint,
   },
   projectText: {
-    fontSize: 12,
+    ...theme.type.caption,
     fontWeight: "600",
     color: feedTheme.colors.secondary,
   },
@@ -903,11 +902,11 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   counterWrap: {
     flexDirection: "row",
     alignItems: "center",
-    minHeight: 48,
-    gap: 6,
+    minHeight: theme.size.target,
+    gap: theme.space.iconGap,
   },
   counterNum: {
-    fontSize: 12,
+    ...theme.type.caption,
     fontWeight: "700",
     fontVariant: ["tabular-nums"],
   },

@@ -27,8 +27,8 @@ function Field({ label, value, change, disabled, placeholder, multiline, maxLeng
 
 export function CheckRow({ label, checked, disabled, onChange }: { label: string; checked: boolean; disabled?: boolean; onChange: (value: boolean) => void }) {
   return <Pressable accessibilityRole="checkbox" accessibilityLabel={label} accessibilityState={{ checked, disabled }} disabled={disabled} onPress={() => onChange(!checked)}
-    hitSlop={4} style={({ pressed }) => [s.check, (pressed || disabled) && s.dim]}>
-    <View style={[s.box, checked && s.boxOn]}>{checked ? <Glyph name="check" size={14} color={theme.colors.white} /> : null}</View>
+    hitSlop={theme.space.tight} style={({ pressed }) => [s.check, (pressed || disabled) && s.dim]}>
+    <View style={[s.box, checked && s.boxOn]}>{checked ? <Glyph name="check" size={theme.icon.small} color={theme.colors.white} /> : null}</View>
     <Text style={[t.body, s.fill]}>{label}</Text>
   </Pressable>;
 }
@@ -113,16 +113,16 @@ export function CreateCriteria({ drafts, checks, promote, pending, disabled, cha
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
-  fields: { gap: 6 },
-  multiline: { minHeight: 76, textAlignVertical: "top" },
-  pair: { flexDirection: "row", gap: 10, alignItems: "flex-end" },
-  check: { flexDirection: "row", alignItems: "center", gap: 10, minHeight: 44, paddingVertical: 6 },
-  box: { width: 22, height: 22, borderRadius: 6, borderWidth: 1.5, borderColor: theme.colors.fieldRule, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.white },
+  fields: { gap: theme.space.iconGap },
+  multiline: { minHeight: theme.size.shortEditor, textAlignVertical: "top" },
+  pair: { flexDirection: "row", gap: theme.space.compact, alignItems: "flex-end" },
+  check: { flexDirection: "row", alignItems: "center", gap: theme.space.compact, minHeight: theme.size.target, paddingVertical: theme.space.iconGap },
+  box: { width: theme.size.check, height: theme.size.check, borderRadius: theme.radius.small, borderWidth: theme.stroke.outline, borderColor: theme.colors.fieldRule, alignItems: "center", justifyContent: "center", backgroundColor: theme.colors.white },
   boxOn: { backgroundColor: theme.colors.forest, borderColor: theme.colors.forest },
   dim: { opacity: 0.55 },
-  promote: { gap: 2, marginTop: 6 },
-  create: { gap: 10, marginTop: 24 },
-  heading: { fontSize: 16, marginTop: 0 },
-  cardHead: { flexDirection: "row", alignItems: "center", gap: 8 },
+  promote: { gap: theme.space.micro, marginTop: theme.space.iconGap },
+  create: { gap: theme.space.compact, marginTop: theme.space.section },
+  heading: { ...theme.type.body, marginTop: 0 },
+  cardHead: { flexDirection: "row", alignItems: "center", gap: theme.space.compact },
   start: { alignItems: "flex-start" },
 });

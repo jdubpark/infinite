@@ -3,52 +3,57 @@ import { useIsFocused } from "expo-router";
 import { Alert, StyleSheet, Text, View } from "react-native";
 import type { Prompt } from "@infinite/attention";
 import { api, type Connection, type Me, type SessionDetail } from "../../api/client";
-import { inForeground, onForegroundChange } from "../../api/foreground";
 import { usePoll } from "../../api/usePoll";
+import { RequestSummary } from "../../components/RequestSummary";
 import { Button } from "../../components/Button";
 import { DecisionCard } from "../../components/DecisionCard";
 import { FloatingNotice } from "../../components/FloatingNotice";
+import { theme } from "../../theme";
 import { useAnswer } from "../session/useAnswer";
 import { useControlSync, useSessionControl } from "../session/useSessionControl";
 import { t } from "../teams/parts";
 import { controlStep, ownerPrompt, QUEUE_SESSION_POLL_MS, type QueueDecision } from "./model";
-import { answerConfirmation, permissionChoices, promptKey, samePrompt } from "./permissionChoices";
+import { answerConfirmation, permissionChoices, samePrompt } from "./permissionChoices";
 
 type SessionQueueDecision = Extract<QueueDecision, { kind: "session" }>;
 
-export function QueueSessionAnswer({ connection, decision, permitted, online, onClosed, onSending, onOpenSession }: {
-  connection: Connection; decision: SessionQueueDecision; permitted: boolean; online: boolean;
-  onClosed: () => void; onSending: (sending: boolean) => void; onOpenSession: () => void;
+export function QueueSessionAnswer({ connection, decision, me, online, onAccessChanged, onClosed, onSending, onOpenSession }: {
+  connection: Connection; decision: SessionQueueDecision; me: Pick<Me, "role" | "capabilities"> | undefined; online: boolean;
+  onAccessChanged?: (me: Me) => void; onClosed: () => void; onSending: (sending: boolean) => void; onOpenSession: () => void;
 }) {
   const id = decision.origin.id;
+  const summaryOnly = Boolean(decision.terminalOnly || (me?.role === "controller" && ownerPrompt(decision.prompt)));
+  const permitted = !!me && me.role !== "viewer" && me.capabilities?.answer !== false && !summaryOnly;
   const focused = useIsFocused();
-  const [checking, setChecking] = useState(false);
   const [warning, setWarning] = useState("");
-  const inFlight = useRef(false);
-  const generation = useRef(0);
   const control = useSessionControl(connection, id);
   const poll = usePoll(async () => {
+    if (summaryOnly) return null;
     const revision = control.generation();
     const session = await api<SessionDetail>(connection, `/sessions/${id}`);
     return { session, revision };
-  }, QUEUE_SESSION_POLL_MS, [connection, id]);
+  }, QUEUE_SESSION_POLL_MS, [connection, id, summaryOnly]);
   useControlSync(control, poll.data, poll.stale);
   const session = poll.data?.session ?? null;
   const requiresControl = session?.capabilities?.inputControl === 1 && !session.managedBy;
-  const answering = useAnswer(connection, id, decision.prompt, undefined, control, requiresControl);
   const running = session?.status === "running";
-  const sending = checking || answering.status.kind === "sending";
+  const live = session?.attention.state === "needs-you" ? session.attention.prompt : undefined;
+  const current = samePrompt(decision.prompt, live);
+  const available = permitted && online && focused && poll.online && running && current;
+  const step = controlStep({ requiresControl, hasLease: Boolean(control.lease), holderLabel: control.holder?.label });
+  const canClaim = step.kind === "take" && !step.takeover;
+  const answering = useAnswer(connection, id, decision.prompt, control, {
+    available, requiresControl, claim: canClaim, refresh: poll.refresh, onAccessChanged,
+  });
+  const sending = answering.checking || answering.status.kind === "sending";
   const sent = answering.status.kind === "sent";
   const { lease, forget } = control;
   const closed = useRef(false);
-  const [sentFor, setSentFor] = useState<Prompt>();
   const handlers = useRef({ onClosed, onSending });
   useEffect(() => { handlers.current = { onClosed, onSending }; });
   const unconfirmed = answering.status.kind === "error" && answering.status.retry;
-  const live = session?.attention.state === "needs-you" ? session.attention.prompt : undefined;
-  const stale = unconfirmed && sentFor !== undefined &&
-    (!samePrompt(sentFor, decision.prompt) || (live !== undefined && !samePrompt(sentFor, live)));
-  useEffect(() => { handlers.current.onSending(!stale && (sending || unconfirmed)); }, [sending, unconfirmed, stale]);
+  const stale = answering.status.kind === "stale" || (unconfirmed && session !== null && !current);
+  useEffect(() => { handlers.current.onSending(permitted && !stale && (sending || unconfirmed)); }, [permitted, sending, unconfirmed, stale]);
   useEffect(() => () => handlers.current.onSending(false), []);
   useEffect(() => {
     if (!sent || closed.current) return;
@@ -57,64 +62,13 @@ export function QueueSessionAnswer({ connection, decision, permitted, online, on
     handlers.current.onClosed();
   }, [sent, lease, forget]);
 
-  const step = controlStep({ requiresControl, hasLease: Boolean(control.lease), holderLabel: control.holder?.label });
   const choices = permissionChoices(decision.prompt);
-  const current = samePrompt(decision.prompt, live);
-  const available = permitted && online && focused && poll.online && running && current && !answering.forbidden;
-  const canClaim = step.kind === "take" && !step.takeover;
-  const enabled = available && !control.busy && !sending && !sent && !stale && (step.kind !== "take" || canClaim);
+  const enabled = available && !answering.forbidden && !control.busy && !sending && !sent && !stale && (step.kind !== "take" || canClaim);
 
-  const shown = promptKey(decision.prompt);
-  useLayoutEffect(() => {
-    const invalidate = () => { generation.current++; };
-    const unsubscribe = onForegroundChange(invalidate);
-    return () => { invalidate(); unsubscribe(); };
-  }, [connection, decision.key, shown, available, stale]);
-
-  async function submit(option?: number, text?: string, retry = false) {
-    if (!enabled || !inForeground() || inFlight.current || (unconfirmed && !retry)) return;
-    const attempt = generation.current;
-    inFlight.current = true;
+  function submit(option?: number, text?: string) {
+    if (!enabled || unconfirmed) return;
     setWarning("");
-    setChecking(true);
-    let acquired: string | undefined;
-    try {
-      if (canClaim) {
-        acquired = await control.claim(false);
-        if (!acquired || generation.current !== attempt) return;
-      }
-      const [fresh, me] = await Promise.all([
-        api<SessionDetail>(connection, `/sessions/${id}`),
-        api<Me>(connection, "/me"),
-      ]);
-      if (generation.current !== attempt || !inForeground()) return;
-      const held = acquired ?? control.leaseId();
-      if (me.capabilities?.answer === false || (me.role !== "owner" && (me.role !== "controller" || ownerPrompt(decision.prompt)))) {
-        setWarning("Your access changed. No answer was sent.");
-        return;
-      }
-      if (fresh.status !== "running" || fresh.id !== id ||
-          (requiresControl && (!held || fresh.control?.id !== held || control.leaseId() !== held)) ||
-          (fresh.capabilities?.inputControl === 1 && !fresh.managedBy) !== requiresControl ||
-          fresh.attention.state !== "needs-you" ||
-          !samePrompt(decision.prompt, fresh.attention.prompt)) {
-        setWarning("The request or control changed. No answer was sent.");
-        return;
-      }
-      setChecking(false);
-      if (retry) await answering.retry();
-      else {
-        setSentFor(decision.prompt);
-        await answering.answer(option, text);
-      }
-    } catch {
-      setWarning("Could not check the session. No answer was sent.");
-    } finally {
-      if (acquired && control.leaseId() === acquired) forget(true);
-      setChecking(false);
-      if (generation.current === attempt) void poll.refresh();
-      inFlight.current = false;
-    }
+    void answering.answer(option, text);
   }
 
   const confirmed = useRef<{ prompt: Prompt; submit: typeof submit } | undefined>(undefined);
@@ -138,25 +92,34 @@ export function QueueSessionAnswer({ connection, decision, permitted, online, on
     ]);
   }
 
+  if (summaryOnly) return <>
+    <RequestSummary prompt={decision.prompt} titleStyle={s.question} detailStyle={t.mono} />
+    {unconfirmed ? <Text accessibilityRole="alert" style={t.warning}>Your earlier answer is still unconfirmed.</Text> : null}
+  </>;
+
   const gate = !session ? (poll.loading ? "Checking the session…" : "The session could not be read. Answers stay off until it can.")
     : !running ? "The session is not running."
     : !current ? "The prompt changed. Waiting for the current request."
     : !poll.online ? "Waiting for the session to reconnect."
-    : checking ? "Checking the current request…"
+    : answering.checking ? "Checking the current request…"
     : canClaim ? "Your choice takes control for this answer only." : undefined;
   return <View style={s.wrap}>
     {warning ? <Text accessibilityRole="alert" style={t.warning}>{warning}</Text> : null}
     {control.message && !control.lease ? <Text style={t.note}>{control.message}</Text> : null}
     {permitted && running && step.kind === "take" && step.takeover ? <View style={s.control}>
       <Text style={t.note}>{control.holder?.label} has control of this session.</Text>
-      <Button compact title="Take over" disabled={!available || control.busy || sending} onPress={() => void control.claim(true)} />
+      <Button compact title="Take over" disabled={!available || answering.forbidden || control.busy || sending} onPress={() => void control.claim(true)} />
     </View> : null}
     <DecisionCard key={decision.prompt.id} prompt={decision.prompt} backend={session?.backend}
-      status={stale ? { kind: "error", message: "The request changed after your answer. Open the session to check whether it arrived.", retry: false } : answering.status}
+      status={stale ? { kind: "stale" } : answering.status}
       queue choices={choices} canAnswer={enabled} readOnly={!permitted || answering.forbidden}
-      gate={gate} onAnswer={choose} onRetry={() => void submit(undefined, undefined, true)} onOpenTerminal={onOpenSession} />
+      gate={gate} onAnswer={choose} onRetry={answering.retry} onOpenTerminal={onOpenSession} />
     <FloatingNotice position="bottom" offset={0} message={answering.notice} accessibilityRole="alert" onDismiss={answering.dismissNotice} />
   </View>;
 }
 
-const s = StyleSheet.create({ wrap: { gap: 8, position: "relative" }, control: { gap: 8 } });
+const s = StyleSheet.create({
+  wrap: { gap: theme.space.compact, position: "relative" },
+  control: { gap: theme.space.compact },
+  question: { ...theme.type.body, fontWeight: "600", color: theme.colors.ink },
+});

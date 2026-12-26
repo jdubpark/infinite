@@ -1,11 +1,11 @@
 import { useMemo, useRef, useState } from "react";
 import { Pressable, RefreshControl, ScrollView, Text, useWindowDimensions, View } from "react-native";
 import { useIsFocused, useRouter } from "expo-router";
-import { SafeAreaView } from "react-native-safe-area-context";
-import { connectionKey, type Connection } from "../../api/client";
+import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
+import { connectionHost, connectionKey, type Connection } from "../../api/client";
 import { useClock } from "../../api/useClock";
 import { Glyph } from "../../components/Icon";
-import { theme } from "../../theme";
+import { readingWidth, theme } from "../../theme";
 import { FuseBanner } from "../halt/FuseBanner";
 import { HaltBanner } from "../halt/HaltBanner";
 import { queueEntryLabel } from "../queue/model";
@@ -29,13 +29,7 @@ import { TreeCard } from "./TreeCard";
 import { useCodeContext, useResources } from "./useCodeContext";
 import { useSwarm } from "./useSwarm";
 
-const CONTENT_INSET = 32;
 let lastView: SwarmViewName = "cards";
-
-function machineName(connection: Connection): string {
-  if (connection.label) return connection.label;
-  try { return new URL(connection.url).host; } catch { return "Machine"; }
-}
 
 export function RowGroup({ title, rows, footer, collapsible, onOpen }: { title: string; rows: SwarmRow[]; footer?: string; collapsible?: boolean; onOpen: (target: NonNullable<SwarmRow["open"]>) => void }) {
   const { palette, s } = useSwarmTheme();
@@ -49,7 +43,7 @@ export function RowGroup({ title, rows, footer, collapsible, onOpen }: { title: 
         style={({ pressed }) => [s.disclosure, s.banner, pressed && s.pressed]}>
         <Text style={s.headingTitle}>{title}</Text>
         <Text style={s.headingCount}>{rows.length}</Text>
-        <View style={s.sectionEnd}><Glyph name={expanded ? "up" : "down"} size={12} color={palette.mutedInk} /></View>
+        <View style={s.sectionEnd}><Glyph name={expanded ? "up" : "down"} size={theme.icon.inline} color={palette.mutedInk} /></View>
       </Pressable>
       : <View style={s.heading} accessibilityRole="header">
         <Text style={s.headingTitle}>{title}</Text>
@@ -60,13 +54,13 @@ export function RowGroup({ title, rows, footer, collapsible, onOpen }: { title: 
       const tint = row.tone === "hot" ? palette.hot : palette.mutedInk;
       const body = <>
         <View style={s.rowIcon}>
-          <SwarmIcon name={row.kind} size={19} color={tint} />
+          <SwarmIcon name={row.kind} size={theme.icon.action} color={tint} />
         </View>
         <View style={s.rowMain}>
           <Text style={s.rowTitle} numberOfLines={2}>{row.title}</Text>
           <Text style={[s.rowDetail, row.tone === "hot" && s.hotText, row.tone === "live" && s.liveText]} numberOfLines={2}>{row.detail}</Text>
         </View>
-        {target ? <Glyph name="forward" size={12} color={palette.mutedInk} /> : null}
+        {target ? <Glyph name="forward" size={theme.icon.inline} color={palette.mutedInk} /> : null}
       </>;
       const spoken = `${row.kind} ${row.title}, ${row.detail}`;
       return target
@@ -87,7 +81,9 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
   const focused = useIsFocused();
   const clock = useClock(15_000, focused);
   const reduced = useReduceMotion();
-  const { width } = useWindowDimensions();
+  const { width, fontScale } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const rosterWidth = Math.max(1, readingWidth(width) - insets.left - insets.right - 2 * theme.space.inset);
   const [selectedKey, setSelectedKey] = useState("");
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [view, setView] = useState<SwarmViewName>(lastView);
@@ -136,7 +132,7 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
   return <SafeAreaView edges={["top", "left", "right"]} style={s.safe}>
     <View style={s.fill}>
       <View style={s.header}>
-        <Text style={s.machine} numberOfLines={2}>{machineName(connection)}</Text>
+        <Text style={s.machine} numberOfLines={2}>{connection.label || connectionHost(connection)}</Text>
         <FeedStatus online={feed.online} loading={feed.loading} seen={feed.seen} stale={feed.stale} behind={feed.behind} />
       </View>
       <ScrollView ref={scroll} style={s.fill} contentContainerStyle={s.content}
@@ -167,8 +163,8 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
         <FeedNote text={feed.notes.teams} />
         <FeedNote text={feed.notes.missions} />
         <RowGroup title="Held missions" rows={held} onOpen={open} />
-        {trees.map(tree => <TreeCard key={tree.key} tree={tree} width={Math.max(120, width - CONTENT_INSET)} onOpen={openTree(tree)} onOpenTeam={openBoard} onPressMonkey={pressMonkey} />)}
-        {lanes && model.live.length ? <LanesView lanes={lanes} width={Math.max(120, width - CONTENT_INSET)} onOpenTeam={openBoard} onPressMonkey={pressMonkey}
+        {trees.map(tree => <TreeCard key={tree.key} tree={tree} width={rosterWidth} fontScale={fontScale} onOpen={openTree(tree)} onOpenTeam={openBoard} onPressMonkey={pressMonkey} />)}
+        {lanes && model.live.length ? <LanesView lanes={lanes} width={rosterWidth} fontScale={fontScale} onOpenTeam={openBoard} onPressMonkey={pressMonkey}
           onJump={y => scroll.current?.scrollTo({ y: Math.max(0, y - 8), animated: reduced === false })} /> : null}
         {areas && model.live.length ? <GraphView areas={areas} maps={code.maps} onOpenSession={openSession}
           state={{ available: contextAvailable, unshared: code.unshared, failing: code.failing, reading: code.reading }} /> : null}
@@ -185,7 +181,7 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
           <Pressable accessibilityRole="button" accessibilityState={{ expanded: detailsOpen }} onPress={() => setDetailsOpen(value => !value)}
             style={({ pressed }) => [s.disclosure, pressed && s.pressed]}>
             <Text style={s.headingTitle}>{counts.length && machineResources ? "Agent states and resources" : counts.length ? "Agent states" : "Machine resources"}</Text>
-            <View style={s.sectionEnd}><Glyph name={detailsOpen ? "up" : "down"} size={12} color={palette.mutedInk} /></View>
+            <View style={s.sectionEnd}><Glyph name={detailsOpen ? "up" : "down"} size={theme.icon.inline} color={palette.mutedInk} /></View>
           </Pressable>
           {detailsOpen ? <>
             {counts.length ? <View style={s.legend}>

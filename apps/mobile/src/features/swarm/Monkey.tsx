@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Pressable, ScrollView, Text, useWindowDimensions, View } from "react-native";
+import { Pressable, ScrollView, Text, View } from "react-native";
 import type { AgentState } from "@infinite/attention/swarm";
 import { Glyph } from "../../components/Icon";
 import { Sheet, SheetRow } from "../../components/Glass";
@@ -24,15 +24,14 @@ function Seat({ monkey, span, fontScale, onPress }: { monkey: Monkey; span: numb
     style={({ pressed }) => [s.seat, { width: span }, pressed && s.pressed]}>
     <AgentIcon state={agent.state} />
     <Text style={[s.seatName, agent.earlier && s.earlier, hot && s.hotText]} numberOfLines={2}>
-      {seatName(monkey, (span - 18 - SEAT.gap - SEAT.pad) / fontScale)}
+      {seatName(monkey, (span - theme.icon.action - SEAT.gap - SEAT.pad) / fontScale)}
     </Text>
   </Pressable>;
 }
 
-export function Roster({ monkeys, width, onPress }: { monkeys: readonly Monkey[]; width: number; onPress: (monkey: Monkey) => void }) {
+export function Roster({ monkeys, width, fontScale, onPress }: { monkeys: readonly Monkey[]; width: number; fontScale: number; onPress: (monkey: Monkey) => void }) {
   const { palette, s } = useSwarmTheme();
   const [open, setOpen] = useState(false);
-  const { fontScale } = useWindowDimensions();
   if (!monkeys.length) return null;
   const { seats, folded } = seating(monkeys);
   const items: (Monkey | Folded)[] = folded ? [...seats, folded, ...(open ? folded.monkeys : [])] : seats;
@@ -45,7 +44,7 @@ export function Roster({ monkeys, width, onPress }: { monkeys: readonly Monkey[]
         : <Pressable key="folded" accessibilityRole="button" accessibilityState={{ expanded: open }} accessibilityLabel={foldedLabel(item, open)}
           onPress={() => setOpen(value => !value)} style={({ pressed }) => [s.seat, { width: span }, pressed && s.pressed]}>
           <Text style={s.foldedText}>{open ? "Less" : `+${item.count}`}</Text>
-          <Glyph name={open ? "up" : "down"} size={13} color={palette.mutedInk} />
+          <Glyph name={open ? "up" : "down"} size={theme.icon.inline} color={palette.mutedInk} />
         </Pressable>)}
     </View>)}
   </View>;

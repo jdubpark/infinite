@@ -1,3 +1,4 @@
+import { theme } from "../../theme";
 import { useMemo, useState } from "react";
 import {
   ActivityIndicator,
@@ -55,19 +56,19 @@ function NotificationIcon({ kind }: { kind: FeedNotificationKind }) {
   const feedTheme = useFeedTheme();
   switch (kind) {
     case "mention":
-      return <AtIcon size={18} color={feedTheme.colors.blue} />;
+      return <AtIcon size={theme.icon.action} color={feedTheme.colors.blue} />;
     case "reply":
-      return <ReplyIcon size={18} color={feedTheme.colors.blue} />;
+      return <ReplyIcon size={theme.icon.action} color={feedTheme.colors.blue} />;
     case "fight":
-      return <FlameIcon size={18} color={feedTheme.colors.fight} />;
+      return <FlameIcon size={theme.icon.action} color={feedTheme.colors.fight} />;
     case "decision":
-      return <BadgeIcon badge="verifier" size={18} />;
+      return <BadgeIcon badge="verifier" size={theme.icon.action} />;
     case "repost":
-      return <RepostIcon size={18} color={feedTheme.colors.repost} />;
+      return <RepostIcon size={theme.icon.action} color={feedTheme.colors.repost} />;
     case "like":
-      return <HeartIcon size={18} filled color={feedTheme.colors.like} />;
+      return <HeartIcon size={theme.icon.action} filled color={feedTheme.colors.like} />;
     case "follow":
-      return <FollowIcon size={18} color={feedTheme.colors.blue} />;
+      return <FollowIcon size={theme.icon.action} color={feedTheme.colors.blue} />;
   }
 }
 
@@ -109,8 +110,8 @@ export function FeedNotificationsScreen({ connection }: { connection: Connection
   const screen = (
     <View style={s.screen}>
       <View style={s.header}>
-        <Pressable accessibilityRole="button" accessibilityLabel="Back" hitSlop={10} onPress={back} style={({ pressed }) => [s.backBtn, pressed && s.rowPressed]}>
-          <BackIcon size={21} color={feedTheme.colors.ink} />
+        <Pressable accessibilityRole="button" accessibilityLabel="Back" hitSlop={theme.space.iconInset} onPress={back} style={({ pressed }) => [s.backBtn, pressed && s.rowPressed]}>
+          <BackIcon size={theme.icon.action} color={feedTheme.colors.ink} />
         </Pressable>
         <Text style={s.title} accessibilityRole="header">
           Notifications
@@ -200,7 +201,7 @@ export function FeedNotificationsScreen({ connection }: { connection: Connection
                   </View>
                   <View style={s.content}>
                     <View style={s.topRow}>
-                      <FeedAvatar profile={item.actor} size={32} />
+                      <FeedAvatar profile={item.actor} size={theme.size.smallButton} />
                       <Text style={s.stamp}>{formatFeedTimestamp(item.createdAt, clock || undefined)}</Text>
                     </View>
                     <Text style={s.summary}>
@@ -228,21 +229,21 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.canvas,
   },
   header: {
-    minHeight: 48,
-    paddingHorizontal: 12,
+    minHeight: theme.size.bar,
+    paddingHorizontal: theme.space.inset,
     flexDirection: "row",
     alignItems: "center",
-    gap: 14,
+    gap: theme.space.row,
   },
   backBtn: {
-    width: 36,
-    height: 36,
+    width: theme.size.target,
+    height: theme.size.target,
     alignItems: "center",
     justifyContent: "center",
   },
   title: {
     flexShrink: 1,
-    fontSize: 19,
+    ...theme.type.heading,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
@@ -253,38 +254,38 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   tabItem: {
     flex: 1,
-    minHeight: 48,
+    minHeight: theme.size.target,
     alignItems: "center",
     justifyContent: "flex-end",
   },
   tabLabel: {
-    fontSize: 15,
+    ...theme.type.compact,
     fontWeight: "600",
     color: feedTheme.colors.secondary,
-    marginBottom: 10,
+    marginBottom: theme.space.iconInset,
   },
   tabLabelActive: {
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   tabIndicator: {
-    width: 52,
-    height: 3,
-    borderRadius: 2,
+    width: theme.size.target,
+    height: theme.size.progress,
+    borderRadius: theme.radius.badge,
     backgroundColor: "transparent",
   },
   tabIndicatorActive: {
     backgroundColor: feedTheme.colors.blue,
   },
   banner: {
-    paddingHorizontal: 16,
-    paddingVertical: 8,
+    paddingHorizontal: theme.space.inset,
+    paddingVertical: theme.space.compact,
     backgroundColor: feedTheme.colors.surface,
     borderBottomWidth: feedTheme.hairline,
     borderBottomColor: feedTheme.colors.hairline,
   },
   offlineText: {
-    fontSize: 13,
+    ...theme.type.label,
     color: feedTheme.colors.amber,
     textAlign: "center",
   },
@@ -294,30 +295,30 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     justifyContent: "center",
   },
   listContent: {
-    paddingBottom: 32,
+    paddingBottom: theme.space.block,
   },
   emptyContainer: {
     flexGrow: 1,
     justifyContent: "center",
   },
   emptyState: {
-    paddingHorizontal: 32,
+    paddingHorizontal: theme.space.block,
     alignItems: "center",
-    gap: 6,
+    gap: theme.space.iconGap,
   },
   emptyTitle: {
     textAlign: "center",
-    fontSize: 17,
+    ...theme.type.body,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
-  retry: { minHeight: 48, paddingHorizontal: 16, justifyContent: "center" },
+  retry: { minHeight: theme.size.target, paddingHorizontal: theme.space.inset, justifyContent: "center" },
   retryText: { fontWeight: "600", color: feedTheme.colors.blue },
   row: {
     flexDirection: "row",
-    gap: 10,
-    paddingHorizontal: 16,
-    paddingVertical: 12,
+    gap: theme.space.iconInset,
+    paddingHorizontal: theme.space.inset,
+    paddingVertical: theme.space.row,
     borderBottomWidth: feedTheme.hairline,
     borderBottomColor: feedTheme.colors.hairline,
   },
@@ -328,13 +329,13 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.rowPressed,
   },
   iconCol: {
-    width: 30,
+    width: theme.size.smallButton,
     alignItems: "flex-end",
-    paddingTop: 6,
+    paddingTop: theme.space.iconGap,
   },
   content: {
     flex: 1,
-    gap: 4,
+    gap: theme.space.tight,
   },
   topRow: {
     flexDirection: "row",
@@ -342,12 +343,11 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     justifyContent: "space-between",
   },
   stamp: {
-    fontSize: 13,
+    ...theme.type.label,
     color: feedTheme.colors.secondary,
   },
   summary: {
-    fontSize: 15,
-    lineHeight: 20,
+    ...theme.type.compact,
     color: feedTheme.colors.ink,
   },
   actorName: {
@@ -358,8 +358,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     color: feedTheme.colors.ink,
   },
   excerpt: {
-    fontSize: 14,
-    lineHeight: 19,
+    ...theme.type.compact,
     color: feedTheme.colors.secondary,
   },
 }));

@@ -2,6 +2,9 @@ import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { QueueSessionAnswer } from "../../apps/mobile/src/features/queue/QueueSessionAnswer";
 import { DecisionQueueScreen } from "../../apps/mobile/src/features/queue/DecisionQueueScreen";
+import { AgentApproval } from "../../apps/mobile/src/features/teams/TeamApprovals";
+import { Terminal } from "../../apps/mobile/src/features/session/Terminal";
+import { Brief } from "../../apps/mobile/src/features/session/Brief";
 import type { QueueDecision } from "../../apps/mobile/src/features/queue/model";
 
 import { prompt, sessionId, since } from "./mobile-queue-answer-data";
@@ -20,11 +23,16 @@ function Probe() {
   return <>
     <output aria-label="Closed decisions">{closed}</output>
     <output aria-label="Queue navigation">{sending ? "Locked" : "Ready"}</output>
-    {closed === 0 && <QueueSessionAnswer connection={connection} decision={decision} {...gate}
+    {closed === 0 && <QueueSessionAnswer connection={connection} decision={decision} online={gate.online} me={{ role: gate.permitted ? "owner" : "viewer" }}
       onClosed={() => setClosed(value => value + 1)} onSending={setSending} onOpenSession={() => {}} />}
   </>;
 }
 
 if (typeof document !== "undefined") createRoot(document.getElementById("root")!).render(
-  window.location.hash === "#queue" ? <DecisionQueueScreen connection={connection} requested={decision.key} /> : <Probe />,
+  window.location.hash === "#terminal" ? <Terminal connection={connection} id={sessionId} /> :
+  window.location.hash === "#brief" ? <Brief connection={connection} id={sessionId} /> :
+  window.location.hash === "#team" ? <AgentApproval connection={connection} agent="Agent" me={{ role: "owner", environment: "test" }}
+    member={{ memberId: "member", sessionId, revision: 1, title: "Report", status: "running", role: "implementer" }}
+    onOpenSession={() => {}} /> :
+    window.location.hash === "#queue" ? <DecisionQueueScreen connection={connection} requested={decision.key} /> : <Probe />,
 );

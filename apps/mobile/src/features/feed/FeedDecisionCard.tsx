@@ -1,3 +1,4 @@
+import { theme } from "../../theme";
 import { useState } from "react";
 import { Alert, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import { Glyph } from "../../components/Icon";
@@ -155,7 +156,7 @@ export function FeedDecisionCard({
                 ]}
               >
                 <View style={[s.box, checked && s.checked]}>
-                  {checked ? <Glyph name="check" size={14} color={feedTheme.colors.onAccent} /> : null}
+                  {checked ? <Glyph name="check" size={theme.icon.small} color={feedTheme.colors.onAccent} /> : null}
                 </View>
                 <Text style={[s.optionLabel, isDanger && s.optionLabelDanger]}>
                   {option.label}
@@ -245,66 +246,64 @@ export function FeedDecisionCard({
 
 const styles = feedStyles((feedTheme) => StyleSheet.create({
   card: {
-    marginTop: 6,
-    borderRadius: feedTheme.radius.card,
-    borderWidth: 1,
+    marginTop: theme.space.iconGap,
+    borderRadius: theme.radius.panel,
+    borderWidth: theme.stroke.thin,
     borderColor: feedTheme.colors.hairline,
     backgroundColor: feedTheme.colors.surface,
-    padding: 12,
-    gap: 8,
+    padding: theme.space.row,
+    gap: theme.space.compact,
   },
   top: {
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 8,
+    gap: theme.space.compact,
   },
   kind: {
-    fontSize: 12,
+    ...theme.type.caption,
     fontWeight: "700",
     color: feedTheme.colors.goldInk,
   },
   ownerTag: {
-    fontSize: 12,
+    ...theme.type.caption,
     fontWeight: "600",
     color: feedTheme.colors.secondary,
   },
   question: {
-    fontSize: 15,
-    lineHeight: 20,
+    ...theme.type.compact,
     fontWeight: "600",
     color: feedTheme.colors.ink,
   },
   resolved: {
-    fontSize: 13,
-    lineHeight: 18,
+    ...theme.type.label,
     color: feedTheme.colors.repost,
     fontWeight: "600",
   },
   optionList: {
-    gap: 6,
+    gap: theme.space.iconGap,
   },
   controlActions: {
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: 8,
+    gap: theme.space.compact,
   },
   optionPill: {
-    minHeight: 48,
+    minHeight: theme.size.target,
     flexWrap: "wrap",
-    borderRadius: feedTheme.radius.card,
-    borderWidth: 1,
+    borderRadius: theme.radius.panel,
+    borderWidth: theme.stroke.thin,
     borderColor: feedTheme.colors.buttonOutline,
-    paddingHorizontal: 14,
-    paddingVertical: 8,
+    paddingHorizontal: theme.space.row,
+    paddingVertical: theme.space.compact,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 8,
+    gap: theme.space.compact,
     backgroundColor: feedTheme.colors.canvas,
   },
-  box: { width: 19, height: 19, borderWidth: 1.5, borderRadius: 5, borderColor: feedTheme.colors.buttonOutline,
+  box: { width: theme.size.check, height: theme.size.check, borderWidth: theme.stroke.outline, borderRadius: theme.radius.small, borderColor: feedTheme.colors.buttonOutline,
     alignItems: "center", justifyContent: "center" },
   checked: { backgroundColor: feedTheme.colors.blueFill, borderColor: feedTheme.colors.blueFill },
   optionChecked: {
@@ -320,9 +319,8 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   optionLabel: {
     flexGrow: 1,
     flexShrink: 1,
-    flexBasis: 110,
-    fontSize: 14,
-    lineHeight: 18,
+    flexBasis: 2 * theme.size.target + theme.space.inset,
+    ...theme.type.compact,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
@@ -330,28 +328,27 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     color: feedTheme.colors.fight,
   },
   recommendedTag: {
-    fontSize: 12,
+    ...theme.type.caption,
     fontWeight: "700",
     color: feedTheme.colors.blue,
   },
   input: {
-    minHeight: 54,
-    maxHeight: 130,
-    borderRadius: feedTheme.radius.card,
-    borderWidth: 1,
+    minHeight: theme.size.field,
+    maxHeight: theme.size.editorMax,
+    borderRadius: theme.radius.panel,
+    borderWidth: theme.stroke.thin,
     borderColor: feedTheme.colors.buttonOutline,
     backgroundColor: feedTheme.colors.canvas,
     color: feedTheme.colors.ink,
-    fontSize: 14,
-    lineHeight: 20,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
+    ...theme.type.compact,
+    paddingHorizontal: theme.space.row,
+    paddingVertical: theme.space.iconInset,
     textAlignVertical: "top",
   },
   primaryBtn: {
-    minHeight: 48,
-    paddingHorizontal: 16,
-    borderRadius: feedTheme.radius.pill,
+    minHeight: theme.size.target,
+    paddingHorizontal: theme.space.inset,
+    borderRadius: theme.radius.capsule,
     backgroundColor: feedTheme.colors.blueFill,
     alignItems: "center",
     justifyContent: "center",
@@ -360,22 +357,22 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.bluePressed,
   },
   primaryBtnText: {
-    fontSize: 14,
+    ...theme.type.compact,
     fontWeight: "700",
     color: feedTheme.colors.onAccent,
   },
   secondaryBtn: {
-    minHeight: 48,
-    paddingHorizontal: 16,
-    borderRadius: feedTheme.radius.pill,
-    borderWidth: 1,
+    minHeight: theme.size.target,
+    paddingHorizontal: theme.space.inset,
+    borderRadius: theme.radius.capsule,
+    borderWidth: theme.stroke.thin,
     borderColor: feedTheme.colors.buttonOutline,
     backgroundColor: feedTheme.colors.canvas,
     alignItems: "center",
     justifyContent: "center",
   },
   secondaryBtnText: {
-    fontSize: 14,
+    ...theme.type.compact,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
@@ -386,8 +383,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     opacity: 0.45,
   },
   note: {
-    fontSize: 12,
-    lineHeight: 16,
+    ...theme.type.caption,
     color: feedTheme.colors.secondary,
   },
 }));

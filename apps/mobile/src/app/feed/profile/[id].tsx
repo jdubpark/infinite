@@ -1,3 +1,4 @@
+import { theme } from "../../../theme";
 import { StyleSheet, Text, View } from "react-native";
 import { FeedGate } from "../../../features/feed/FeedGate";
 import { FeedProfileScreen } from "../../../features/feed/FeedProfileScreen";
@@ -22,5 +23,5 @@ export default function FeedProfileRoute() {
 
 const styles = feedStyles((feedTheme) => StyleSheet.create({
   center: { flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: feedTheme.colors.canvas },
-  text: { fontSize: 15, color: feedTheme.colors.secondary },
+  text: { ...theme.type.compact, color: feedTheme.colors.secondary },
 }));

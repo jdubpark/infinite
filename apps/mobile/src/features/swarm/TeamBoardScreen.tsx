@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import { Pressable, RefreshControl, ScrollView, Text, useWindowDimensions, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
 import { connectionKey, getTeamEntry, type Connection } from "../../api/client";
 import { Glyph } from "../../components/Icon";
-import { theme } from "../../theme";
+import { readingWidth, theme } from "../../theme";
 import { useDecisionCount } from "../queue/useDecisionQueue";
 import { TEAM_LABELS } from "../teams/model";
 import { boardMessage, boardPosts, boardTasks, latestPosts, rosterLine, taskProgress, type BoardTask } from "./board-model";
@@ -25,7 +26,9 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
   const { palette, s } = useSwarmTheme();
   const board = useTeamBoard(connection, id);
   const decisions = useDecisionCount(connection);
-  const { width } = useWindowDimensions();
+  const { width, fontScale } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const rosterWidth = Math.max(1, readingWidth(width) - insets.left - insets.right - 2 * theme.space.inset);
   const [selectedKey, setSelectedKey] = useState("");
   const [postKey, setPostKey] = useState("");
   const [objectiveOpen, setObjectiveOpen] = useState(false);
@@ -67,7 +70,7 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
     <View style={s.header}>
       <View style={s.headerLead}>
         <Pressable accessibilityRole="button" accessibilityLabel="Back to Swarm" onPress={back} style={({ pressed }) => [s.iconButton, pressed && s.pressed]}>
-          <Glyph name="back" size={23} color={palette.ink} />
+          <Glyph name="back" size={theme.icon.tab} color={palette.ink} />
         </Pressable>
         <Text style={s.machine} numberOfLines={1}>Team board</Text>
       </View>
@@ -83,15 +86,15 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
             </View>
             <Pressable accessibilityRole="button" accessibilityLabel="Team controls" accessibilityHint="Open the team screen with steering, decisions and evidence"
               onPress={() => router.push({ pathname: "/team/[id]", params: { id, machine } })} style={({ pressed }) => [s.iconButton, pressed && s.pressed]}>
-              <SwarmIcon name="controls" size={22} color={palette.ink} />
+              <SwarmIcon name="controls" size={theme.icon.tab} color={palette.ink} />
             </Pressable>
           </View>
           <View style={s.inline} accessible accessibilityLabel={status}>
-            {statusNote ? <SwarmIcon name={statusNote.icon} size={16} color={statusNote.hot ? palette.hot : palette.mutedInk} /> : null}
+            {statusNote ? <SwarmIcon name={statusNote.icon} size={theme.icon.small} color={statusNote.hot ? palette.hot : palette.mutedInk} /> : null}
             <Text style={[s.subtitle, statusNote?.hot && s.hotText]}>{status}</Text>
           </View>
           {team.branch ? <View style={s.inline} accessible accessibilityLabel={`Branch ${team.branch}${team.delivery?.baseBranch ? `, base branch ${team.delivery.baseBranch}` : ""}`}>
-            <SwarmIcon name="branch" size={14} color={palette.mutedInk} />
+            <SwarmIcon name="branch" size={theme.icon.small} color={palette.mutedInk} />
             <View style={s.taskMain}>
               <Text style={s.subtitle}>{team.branch}</Text>
               {team.delivery?.baseBranch ? <Text style={s.subtitle}>Base branch · {team.delivery.baseBranch}</Text> : null}
@@ -99,15 +102,15 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
           </View> : null}
         </View>
         {note && !statusNote ? <View style={[s.note, s.banner]}>
-          <SwarmIcon name={note.icon} size={16} color={note.hot ? palette.hot : palette.mutedInk} />
+          <SwarmIcon name={note.icon} size={theme.icon.small} color={note.hot ? palette.hot : palette.mutedInk} />
           <Text style={[s.noteText, note.hot && s.hotText]}>{note.text}</Text>
         </View> : null}
         {team.objective ? <View style={s.banner}>
           <Pressable accessibilityRole="button" accessibilityState={{ expanded: objectiveOpen }} onPress={() => setObjectiveOpen(value => !value)}
             style={({ pressed }) => [s.disclosure, pressed && s.pressed]}>
-            <SwarmIcon name="goal" size={17} color={palette.mutedInk} />
+            <SwarmIcon name="goal" size={theme.icon.small} color={palette.mutedInk} />
             <Text style={s.headingTitle}>Objective</Text>
-            <View style={s.sectionEnd}><Glyph name={objectiveOpen ? "up" : "down"} size={12} color={palette.mutedInk} /></View>
+            <View style={s.sectionEnd}><Glyph name={objectiveOpen ? "up" : "down"} size={theme.icon.inline} color={palette.mutedInk} /></View>
           </Pressable>
           {objectiveOpen ? <Text style={s.body}>{team.objective}</Text> : null}
         </View> : null}
@@ -130,7 +133,7 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
           <Text style={s.headingCount}>{monkeys.length}</Text>
         </View>
         <FeedNote text={board.notes.agents} />
-        {monkeys.length ? <Roster monkeys={monkeys} width={Math.max(120, width - 32)} onPress={pressMonkey} />
+        {monkeys.length ? <Roster monkeys={monkeys} width={rosterWidth} fontScale={fontScale} onPress={pressMonkey} />
           : board.notes.agents || board.stale ? null
             : <Text style={s.aside}>{board.loaded ? "No live agents." : "Reading agent states…"}</Text>}
 
@@ -139,7 +142,7 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
           {earlier ? <Pressable accessibilityRole="button" accessibilityLabel={`Show earlier posts (${earlier})`} onPress={() => setPostLimit(limit => limit + POSTS_STEP)}
             style={({ pressed }) => [s.disclosure, pressed && s.pressed]}>
             <Text style={s.headingCount}>{`Earlier (${earlier})`}</Text>
-            <Glyph name="up" size={12} color={palette.mutedInk} />
+            <Glyph name="up" size={theme.icon.inline} color={palette.mutedInk} />
           </Pressable> : null}
         </View>
         <FeedNote text={board.notes.posts} />
@@ -159,7 +162,7 @@ export function TeamBoardScreen({ connection, id }: { connection: Connection; id
                   <Text style={s.postMeta}>{item.authority}</Text>
                 </>}
               </View>
-              <Glyph name={message ? "up" : "down"} size={12} color={palette.mutedInk} />
+              <Glyph name={message ? "up" : "down"} size={theme.icon.inline} color={palette.mutedInk} />
             </Pressable>
             {message ? <View style={s.message}>
               {message.facts.map(fact => <View key={fact.label}>

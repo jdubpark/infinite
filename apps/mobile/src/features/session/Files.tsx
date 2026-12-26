@@ -35,11 +35,11 @@ export function Files({ connection, id, online }: { connection: Connection; id: 
   </View>;
 }
 const s = StyleSheet.create({
-  body: { gap: 12, paddingVertical: 14 },
-  label: { fontSize: 14, fontWeight: "600", color: theme.colors.ink },
-  note: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk }, error: { color: theme.colors.error, fontSize: 13 },
-  input: { fontSize: 16, backgroundColor: theme.colors.white, padding: 12, minHeight: 48, borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.control, color: theme.colors.ink },
-  code: { fontFamily: theme.mono, fontSize: 13, lineHeight: 19, color: theme.colors.screenInk, backgroundColor: theme.colors.screenSurface, padding: 14 },
-  image: { width: "100%", height: 320 },
+  body: { gap: theme.space.row, paddingVertical: theme.space.row },
+  label: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
+  note: { ...theme.type.label, color: theme.colors.mutedInk }, error: { color: theme.colors.error, ...theme.type.label },
+  input: { ...theme.type.body, backgroundColor: theme.colors.white, padding: theme.space.row, minHeight: theme.size.target, borderWidth: theme.stroke.thin, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.control, color: theme.colors.ink },
+  code: { fontFamily: theme.mono, ...theme.type.label, color: theme.colors.screenInk, backgroundColor: theme.colors.screenSurface, padding: theme.space.inset },
+  image: { width: "100%", height: theme.size.preview },
   previewBusy: { opacity: 0.55 },
 });

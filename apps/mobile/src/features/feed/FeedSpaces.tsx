@@ -1,3 +1,4 @@
+import { theme } from "../../theme";
 import { useState, useSyncExternalStore } from "react";
 import {
   ActivityIndicator,
@@ -45,8 +46,8 @@ export function FeedSpaces({ connection, feed, focused }: {
   feed: ReturnType<typeof useFeedTimeline>;
   focused: boolean;
 }) {
-  const theme = useFeedTheme();
-  const s = styles(theme);
+  const feedTheme = useFeedTheme();
+  const s = styles(feedTheme);
   const foreground = useSyncExternalStore(subscribeAppState, appActive);
   const active = focused && foreground;
   const rooms = useFeedSpaces(connection, active);
@@ -115,7 +116,7 @@ export function FeedSpaces({ connection, feed, focused }: {
       keyboardDismissMode="on-drag"
       automaticallyAdjustKeyboardInsets
       refreshControl={
-        <RefreshControl refreshing={rooms.refreshing} onRefresh={refresh} tintColor={theme.colors.blue} colors={[theme.colors.blue]} />
+        <RefreshControl refreshing={rooms.refreshing} onRefresh={refresh} tintColor={feedTheme.colors.blue} colors={[feedTheme.colors.blue]} />
       }
     >
       {notice || error ? (
@@ -127,7 +128,7 @@ export function FeedSpaces({ connection, feed, focused }: {
       ) : null}
 
       {status === "loading" && !response ? (
-        <ActivityIndicator style={s.loader} color={theme.colors.blue} accessibilityLabel="Loading Spaces" />
+        <ActivityIndicator style={s.loader} color={feedTheme.colors.blue} accessibilityLabel="Loading Spaces" />
       ) : null}
 
       {speech.error ? <Text accessibilityRole="alert" style={s.warning}>{speech.error}</Text> : null}
@@ -161,7 +162,7 @@ export function FeedSpaces({ connection, feed, focused }: {
                         accessibilityLabel="Follow-up question"
                         style={s.input}
                         placeholder="What should they discuss next?"
-                        placeholderTextColor={theme.colors.secondary}
+                        placeholderTextColor={feedTheme.colors.secondary}
                         value={question}
                         onChangeText={body => setDraft({ spaceId: space.id, body, open: true })}
                         maxLength={FEED_SPACE_TOPIC_LIMIT}
@@ -196,7 +197,7 @@ export function FeedSpaces({ connection, feed, focused }: {
                   accessibilityLabel="Discussion topic"
                   style={s.input}
                   placeholder="Enter a topic"
-                  placeholderTextColor={theme.colors.secondary}
+                  placeholderTextColor={feedTheme.colors.secondary}
                   value={topic}
                   onChangeText={setTopic}
                   maxLength={FEED_SPACE_TOPIC_LIMIT}
@@ -270,7 +271,7 @@ function SpaceStage({ space, mode, connected, listening, speech }: {
         {stage.map(profile => (
           <View key={profile.id} style={s.speaker} accessible accessibilityLabel={`${profile.displayName}, ${speaking === profile.id ? "speaking" : "on stage"}`}>
             <View style={[s.avatarRing, speaking === profile.id && s.speakingRing]}>
-              <FeedAvatar profile={profile} size={52} />
+              <FeedAvatar profile={profile} size={theme.size.field} />
             </View>
             <Text style={s.speakerName}>{profile.displayName}</Text>
           </View>
@@ -317,7 +318,7 @@ function SpaceTranscript({ space }: { space: FeedSpace }) {
         if (event.kind === "speech") {
           return (
             <View key={event.seq} style={s.transcriptRow}>
-              {profile ? <FeedAvatar profile={profile} size={34} /> : null}
+              {profile ? <FeedAvatar profile={profile} size={theme.size.smallButton} /> : null}
               <View style={s.transcriptBody}>
                 <Text style={s.byline}>{name}</Text>
                 <Text selectable style={s.body}>{event.body}</Text>
@@ -353,69 +354,69 @@ function SpaceButton({ label, onPress, disabled = false, tone = "accent", hint }
   );
 }
 
-const styles = feedStyles(theme => StyleSheet.create({
+const styles = feedStyles(feedTheme => StyleSheet.create({
   fill: { flex: 1 },
-  content: { padding: 16, paddingBottom: 40, gap: 18 },
-  loader: { marginTop: 40 },
-  heading: { ...theme.type.title, fontSize: 24, lineHeight: 30, color: theme.colors.ink },
-  intro: { ...theme.type.focalBody, color: theme.colors.ink },
-  lobby: { gap: 12 },
-  modeTitle: { ...theme.type.name, color: theme.colors.ink, marginTop: 4 },
-  followUp: { gap: 8 },
-  sectionTitle: { ...theme.type.name, fontSize: 18, lineHeight: 24, color: theme.colors.ink },
-  body: { ...theme.type.body, color: theme.colors.ink },
-  meta: { ...theme.type.meta, color: theme.colors.secondary },
-  notice: { backgroundColor: theme.colors.surface, borderRadius: theme.radius.card, padding: 12, gap: 4 },
-  warning: { ...theme.type.meta, color: theme.colors.amber },
+  content: { padding: theme.space.inset, paddingBottom: theme.space.wide, gap: theme.space.inset },
+  loader: { marginTop: theme.space.wide },
+  heading: { ...theme.type.screen, fontWeight: "700", color: feedTheme.colors.ink },
+  intro: { ...theme.type.body, color: feedTheme.colors.ink },
+  lobby: { gap: theme.space.row },
+  modeTitle: { ...theme.type.compact, fontWeight: "700", color: feedTheme.colors.ink, marginTop: theme.space.tight },
+  followUp: { gap: theme.space.compact },
+  sectionTitle: { ...theme.type.heading, fontWeight: "700", color: feedTheme.colors.ink },
+  body: { ...theme.type.compact, color: feedTheme.colors.ink },
+  meta: { ...theme.type.compact, color: feedTheme.colors.secondary },
+  notice: { backgroundColor: feedTheme.colors.surface, borderRadius: theme.radius.panel, padding: theme.space.row, gap: theme.space.tight },
+  warning: { ...theme.type.compact, color: feedTheme.colors.amber },
   input: {
-    ...theme.type.body,
-    minHeight: 76,
-    padding: 12,
+    ...theme.type.compact,
+    minHeight: theme.size.field + 2 * theme.space.row,
+    padding: theme.space.row,
     textAlignVertical: "top",
-    color: theme.colors.ink,
-    backgroundColor: theme.colors.input,
-    borderRadius: theme.radius.card,
-    borderColor: theme.colors.hairline,
-    borderWidth: 1,
+    color: feedTheme.colors.ink,
+    backgroundColor: feedTheme.colors.input,
+    borderRadius: theme.radius.panel,
+    borderColor: feedTheme.colors.hairline,
+    borderWidth: theme.stroke.thin,
   },
-  suggestions: { gap: 6 },
+  suggestions: { gap: theme.space.iconGap },
   suggestion: {
-    minHeight: 52,
-    paddingVertical: 10,
-    paddingHorizontal: 12,
-    borderWidth: 1,
-    borderColor: theme.colors.hairline,
-    borderRadius: theme.radius.card,
-    gap: 4,
+    minHeight: theme.size.field,
+    paddingVertical: theme.space.iconInset,
+    paddingHorizontal: theme.space.row,
+    borderWidth: theme.stroke.thin,
+    borderColor: feedTheme.colors.hairline,
+    borderRadius: theme.radius.panel,
+    gap: theme.space.tight,
   },
-  selectedSuggestion: { borderColor: theme.colors.blue, backgroundColor: theme.colors.blueWash },
-  suggestionText: { ...theme.type.body, color: theme.colors.ink },
-  suggestionAction: { ...theme.type.small, fontWeight: "600", color: theme.colors.blue },
-  stage: { backgroundColor: theme.colors.surface, borderRadius: theme.radius.sheet, padding: 16, gap: 10 },
-  stageMeta: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10 },
-  liveBadge: { flexDirection: "row", alignItems: "center", gap: 6 },
-  liveDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: theme.colors.fight },
-  liveLabel: { ...theme.type.name, color: theme.colors.fight },
-  speakerGrid: { flexDirection: "row", flexWrap: "wrap", gap: 8, justifyContent: "center", paddingVertical: 12 },
-  speaker: { flexBasis: 88, flexGrow: 1, maxWidth: "100%", alignItems: "center", gap: 6 },
-  avatarRing: { padding: 4, borderWidth: 2, borderColor: "transparent", borderRadius: 32 },
-  speakingRing: { borderColor: theme.colors.blue },
-  speakerName: { ...theme.type.name, textAlign: "center", color: theme.colors.ink },
-  audioStatus: { ...theme.type.meta, textAlign: "center", color: theme.colors.blue, fontWeight: "600" },
-  controls: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  button: { maxWidth: "100%", minHeight: 48, paddingHorizontal: 16, paddingVertical: 12, flexGrow: 1, justifyContent: "center", alignItems: "center", borderRadius: theme.radius.pill },
-  accentButton: { backgroundColor: theme.colors.blueFill },
-  outlineButton: { borderWidth: 1, borderColor: theme.colors.buttonOutline },
-  buttonText: { ...theme.type.name, color: theme.colors.ink, textAlign: "center" },
-  accentText: { color: theme.colors.onAccent },
-  quietText: { color: theme.colors.blue },
+  selectedSuggestion: { borderColor: feedTheme.colors.blue, backgroundColor: feedTheme.colors.blueWash },
+  suggestionText: { ...theme.type.compact, color: feedTheme.colors.ink },
+  suggestionAction: { ...theme.type.label, fontWeight: "600", color: feedTheme.colors.blue },
+  stage: { backgroundColor: feedTheme.colors.surface, borderRadius: theme.radius.panel, padding: theme.space.inset, gap: theme.space.iconInset },
+  stageMeta: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: theme.space.iconInset },
+  liveBadge: { flexDirection: "row", alignItems: "center", gap: theme.space.iconGap },
+  liveDot: { width: theme.size.dot, height: theme.size.dot, borderRadius: theme.radius.small, backgroundColor: feedTheme.colors.fight },
+  liveLabel: { ...theme.type.compact, fontWeight: "700", color: feedTheme.colors.fight },
+  speakerGrid: { flexDirection: "row", flexWrap: "wrap", gap: theme.space.compact, justifyContent: "center", paddingVertical: theme.space.row },
+  speaker: { flexBasis: theme.size.speakerColumn, flexGrow: 1, maxWidth: "100%", alignItems: "center", gap: theme.space.iconGap },
+  avatarRing: { padding: theme.space.tight, borderWidth: theme.stroke.emphasis, borderColor: "transparent", borderRadius: theme.radius.capsule },
+  speakingRing: { borderColor: feedTheme.colors.blue },
+  speakerName: { ...theme.type.compact, fontWeight: "700", textAlign: "center", color: feedTheme.colors.ink },
+  audioStatus: { ...theme.type.compact, textAlign: "center", color: feedTheme.colors.blue, fontWeight: "600" },
+  controls: { flexDirection: "row", flexWrap: "wrap", gap: theme.space.compact },
+  button: { maxWidth: "100%", minHeight: theme.size.target, paddingHorizontal: theme.space.inset, paddingVertical: theme.space.row, flexGrow: 1, justifyContent: "center", alignItems: "center", borderRadius: theme.radius.capsule },
+  accentButton: { backgroundColor: feedTheme.colors.blueFill },
+  outlineButton: { borderWidth: theme.stroke.thin, borderColor: feedTheme.colors.buttonOutline },
+  buttonText: { ...theme.type.compact, fontWeight: "700", color: feedTheme.colors.ink, textAlign: "center" },
+  accentText: { color: feedTheme.colors.onAccent },
+  quietText: { color: feedTheme.colors.blue },
   disabled: { opacity: 0.45 },
   pressed: { opacity: 0.72 },
-  transcript: { borderTopWidth: theme.hairline, borderTopColor: theme.colors.hairline, paddingTop: 16, gap: 12 },
-  topicTitle: { ...theme.type.focalBody, color: theme.colors.ink, fontWeight: "700" },
-  transcriptRow: { flexDirection: "row", gap: 10, alignItems: "flex-start" },
-  transcriptBody: { flex: 1, minWidth: 0, gap: 3 },
-  byline: { ...theme.type.name, color: theme.colors.ink },
-  eventNotice: { ...theme.type.small, color: theme.colors.secondary, marginLeft: 44 },
-  ownerQuestion: { backgroundColor: theme.colors.blueWash, padding: 12, borderRadius: theme.radius.card, gap: 4 },
+  transcript: { borderTopWidth: feedTheme.hairline, borderTopColor: feedTheme.colors.hairline, paddingTop: theme.space.inset, gap: theme.space.row },
+  topicTitle: { ...theme.type.body, color: feedTheme.colors.ink, fontWeight: "700" },
+  transcriptRow: { flexDirection: "row", gap: theme.space.iconInset, alignItems: "flex-start" },
+  transcriptBody: { flex: 1, minWidth: theme.space.none, gap: theme.space.micro },
+  byline: { ...theme.type.compact, fontWeight: "700", color: feedTheme.colors.ink },
+  eventNotice: { ...theme.type.label, color: feedTheme.colors.secondary, marginLeft: theme.size.smallButton + theme.space.iconInset },
+  ownerQuestion: { backgroundColor: feedTheme.colors.blueWash, padding: theme.space.row, borderRadius: theme.radius.panel, gap: theme.space.tight },
 }));

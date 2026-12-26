@@ -99,7 +99,7 @@ export function setupWorkspacePhone() {
       plugins: [{
         name: "phone",
         setup(builder) {
-          builder.onResolve({ filter: /^(react-native(-svg|-safe-area-context)?|expo-router|expo-crypto|expo-speech|expo-secure-store|.*\/store\/machines|.*\/dictation\/(DictationControls|useDictation))$/ },
+          builder.onResolve({ filter: /^(react-native(-svg|-safe-area-context)?|expo-router|expo-crypto|expo-speech|expo-secure-store|.*\/store\/machines|.*\/dictation\/useDictation)$/ },
             () => ({ path: here("./mobile-navigation-native.tsx") }));
           builder.onResolve({ filter: /^@infinite\/remote$/ }, args =>
             args.importer.endsWith("/api/client.ts") ? { path: here("./mobile-queue-answer-native.tsx") } : undefined);

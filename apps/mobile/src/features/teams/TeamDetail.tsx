@@ -5,7 +5,6 @@ import { api, connectionKey, listSessions, type Board as BoardData, type BoardIt
 import { usePoll } from "../../api/usePoll";
 import { useLive } from "../../api/useLive";
 import { Avatar } from "../../components/Avatar";
-import { useKeyboardPadding } from "../../components/keyboard";
 import { Button } from "../../components/Button";
 import { Card, Chip, GlassButton, GroupHeader, LiveStatus, ProgressBar, Segmented, TopBar } from "../../components/Glass";
 import { Glyph, StatusIcon } from "../../components/Icon";
@@ -14,13 +13,14 @@ import { HaltBanner } from "../halt/HaltBanner";
 import { FuseBanner } from "../halt/FuseBanner";
 import type { StatusKind } from "../../status";
 import { theme } from "../../theme";
-import { DictationNotice } from "../../dictation/DictationControls";
+import { useDockLayout } from "../../components/keyboard";
+import { FormScrollView } from "../../dictation/DictationControls";
 import { useDictation } from "../../dictation/useDictation";
 import {
   directionSourceLabel, MEMBER_LABELS, memberKind, newer, openDecisions, pendingApprovals, ROLE_NAMES, shortDate, TEAM_LABELS, taskGroups, taskKind, canContinueBlockedTeam, teamControls, teamKind, teamPhases, teamProgress, workerStatus,
   type ModelProfile, type PhaseState, type TeamCheck, type TeamDecision, type TeamMember, type TeamTask, type TeamView,
 } from "./model";
-import { Clamp, Disclosure, LinearChip, LinearIssueDetail, LineupView, ProfileLine, providerName, RequestStatus, Section, SteerBox, t } from "./parts";
+import { Clamp, Disclosure, LinearChip, LinearIssueDetail, LineupView, ProfileLine, providerName, RunDock, Section, SteerBox, t } from "./parts";
 import { DecisionOptions, OutcomeNote, RecommendationBlock } from "./Recommendation";
 import { useRunRequest } from "./useRunRequest";
 import { AgentApproval } from "./TeamApprovals";
@@ -42,7 +42,6 @@ const live = (member: TeamMember) => member.status === "running" || member.statu
 
 export function TeamDetail({ connection, id }: { connection: Connection; id: string }) {
   const router = useRouter();
-  const keyboardPadding = useKeyboardPadding();
   const machine = connectionKey(connection);
   const poll = useLive<TeamView>(connection, {
     topics: ["teams"], intervalMs: 2000, deps: [id],
@@ -61,7 +60,7 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
   const [agentId, setAgentId] = useState("");
   const [finishedOpen, setFinishedOpen] = useState(false);
   const [agentStale, setAgentStale] = useState(false);
-  const [dockHeight, setDockHeight] = useState(0);
+  const layout = useDockLayout();
   const [taskId, setTaskId] = useState("");
   const request = useRunRequest<TeamView>(connection, `${machine}/team/${id}`, {
     accepted: (result, sent) => { setRecorded(result); if (sent.path.endsWith("/steer") || sent.path.endsWith("/continue")) setDirection(""); poll.refresh(); },
@@ -81,8 +80,8 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
   }
   const openSession = (sessionId: string) => router.push({ pathname: "/session/[id]", params: { id: sessionId, machine } });
   const owns = me?.role === "owner" && team && !team.goal && !team.missionId && team.status !== "cancelled";
-  const top = <TopBar backLabel="Teams" onBack={back} right={<LiveStatus online={fresh} loading={poll.loading} seen={poll.seen} stale={poll.stale} />} />;
-  if (!team) return <View style={[s.fill, s.overlayRoot]}>{top}<FloatingNotice position="top" offset={58} message={poll.stale ? "Can't reach this machine." : null} actions={poll.stale ? <Button compact title="Refresh" secondary onPress={poll.refresh} /> : null} /><View style={s.empty}><ActivityIndicator /><Text style={t.note}>{poll.loading ? "Loading…" : "Could not load the team."}</Text></View></View>;
+  const top = <TopBar onLayout={layout.onHeaderLayout} backLabel="Teams" onBack={back} right={<LiveStatus online={fresh} loading={poll.loading} seen={poll.seen} stale={poll.stale} />} />;
+  if (!team) return <View style={s.fill}>{top}<FloatingNotice position="inline" message={poll.stale ? "Can't reach this machine." : null} actions={poll.stale ? <Button compact title="Refresh" secondary onPress={poll.refresh} /> : null} /><View style={s.empty}><ActivityIndicator /><Text style={t.note}>{poll.loading ? "Loading…" : "Could not load the team."}</Text></View></View>;
 
   const controls = teamControls(team, me?.role, fresh);
   const offered = teamControls(team, me?.role, true);
@@ -169,11 +168,11 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
     return <View key={member.memberId}>
       <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} accessibilityLabel={accessibilityParts.join(". ")}
         onPress={() => setAgentId(open ? "" : member.memberId)} style={({ pressed }) => [s.row, pressed && s.pressed]}>
-        <Avatar label={agentLabel(member)} provider={member.modelProfile?.provider ?? member.provider ?? team.provider} size={30} state={agentState(member)} />
+        <Avatar label={agentLabel(member)} provider={member.modelProfile?.provider ?? member.provider ?? team.provider} size={theme.size.avatarMedium} state={agentState(member)} />
         <View style={s.main}>
           <View style={s.line}>
             <Text style={s.rowTitle} numberOfLines={1}>{ROLE_NAMES[member.role]}</Text>
-            <StatusIcon kind={memberKind(member.status)} size={12} />
+            <StatusIcon kind={memberKind(member.status)} size={theme.icon.inline} />
             <Text style={s.state}>{MEMBER_LABELS[member.status] ?? member.status}</Text>
             {member.revision !== team.revision ? <Text style={t.note}>rev {member.revision}</Text> : null}
           </View>
@@ -187,7 +186,7 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
           ))}
           {member.stoppedReason ? <Text style={t.warning} numberOfLines={2}>Stopped: {member.stoppedReason}</Text> : null}
         </View>
-        <Glyph name={open ? "down" : "forward"} size={12} color={theme.colors.mutedInk} />
+        <Glyph name={open ? "down" : "forward"} size={theme.icon.inline} color={theme.colors.mutedInk} />
       </Pressable>
       {open ? <>
         {approval ? <View style={s.approval}>{approvalCard(approval)}</View> : null}
@@ -211,11 +210,10 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
     </View>;
   };
 
-  return <View style={[s.fill, s.overlayRoot, { paddingBottom: keyboardPadding }]}>
+  return <View style={s.fill} onLayout={layout.onLayout}>
     {top}
-    <FloatingNotice position="top" offset={58} message={poll.stale ? "Offline · last received state. Controls paused." : agentStale ? "Agent screen may be stale." : null} />
-    <DictationNotice dictation={dictation} position="top" offset={110} />
-    <ScrollView style={s.fill} contentContainerStyle={s.body} keyboardShouldPersistTaps="handled" stickyHeaderIndices={[1]}
+    <FormScrollView style={layout.record} dictation={dictation} contentContainerStyle={s.body}
+      message={poll.stale ? "Offline · last received state. Controls paused." : agentStale ? "Agent screen may be stale." : null} stickyHeaderIndices={[1]}
       refreshControl={<RefreshControl refreshing={poll.refreshing} onRefresh={poll.refresh} tintColor={theme.colors.forest} colors={[theme.colors.forest]} />}>
       <View style={s.head}>
         <Text style={t.title} accessibilityRole="header">{team.title}</Text>
@@ -223,7 +221,7 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
         <View style={s.chips}>
           <Chip kind={kind} fraction={fraction} label={TEAM_LABELS[team.status]} tone={kind === "attention" || kind === "paused" ? "attention" : kind === "blocked" ? "error" : undefined} accessibilityLabel={`State: ${TEAM_LABELS[team.status]}`} />
           {attemptChip ? <Chip label={attemptChip} /> : null}
-          <Chip icon={<Avatar label={lead?.label ?? providerName(team.provider)} provider={lead?.provider ?? team.provider} size={16} />} label={lead?.label ?? providerName(team.provider)} accessibilityLabel={`Lead: ${lead?.label ?? providerName(team.provider)}`} />
+          <Chip icon={<Avatar label={lead?.label ?? providerName(team.provider)} provider={lead?.provider ?? team.provider} size={theme.size.avatarSmall} />} label={lead?.label ?? providerName(team.provider)} accessibilityLabel={`Lead: ${lead?.label ?? providerName(team.provider)}`} />
           <LinearChip tracking={team.linear} fresh={fresh} />
         </View>
         <HaltBanner connection={connection} place={{ projectIds: [team.projectId] }} role={me?.role} online={fresh} names={projectId => me?.projects?.find(value => value.id === projectId)?.name} />
@@ -250,16 +248,16 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
         </Section> : null}
         <Card style={s.console}>
           {latest ? <View style={s.lead}>
-            <Avatar label={lead?.label ?? providerName(team.provider)} provider={lead?.provider ?? team.provider} size={22} state={coordinator && live(coordinator) ? "live" : undefined} />
+            <Avatar label={lead?.label ?? providerName(team.provider)} provider={lead?.provider ?? team.provider} size={theme.size.avatarSmall} state={coordinator && live(coordinator) ? "live" : undefined} />
             <Text style={[t.body, s.fill]} numberOfLines={2}>{latest}</Text>
           </View> : null}
           {team.reason && !approvals.length && !sessionsPoll.loading ? <Text style={kind === "blocked" ? t.error : t.warning}>{team.reason}</Text> : null}
-          <Disclosure title={`Progress · ${done}/${total} tasks · ${working.length} agents${failedChecks ? ` · ${failedChecks} failed checks` : ""}`}>
+          <Disclosure title={`Progress · ${done}/${total} tasks · ${working.length}/${current.length} agents working${failedChecks ? ` · ${failedChecks} failed checks` : ""}`}>
             <PhaseTrack phases={teamPhases(team)} kind={kind} />
             <View style={s.stats}>
-              <Stat icon={<ProgressBar done={done} total={total} width={34} />} value={total ? `${done}/${total}` : "—"} caption="Tasks" label={`${done} of ${total} tasks integrated`} />
-              <Stat icon={<Glyph name="people" size={14} color={theme.colors.mutedInk} />} value={`${working.length}/${current.length}`} caption="Agents" label={`${working.length} of ${current.length} agents working`} onPress={() => setTab("agents")} />
-              {checksNow.length ? <Stat icon={<StatusIcon kind={checksNow.some(check => check.status === "failed") ? "blocked" : "done"} size={13} />} value={`${checksNow.filter(check => check.status === "passed").length}/${checksNow.length}`} caption="Checks" label={`${checksNow.filter(check => check.status === "passed").length} of ${checksNow.length} checks passed`} onPress={() => setTab("activity")} /> : null}
+              <Stat icon={<ProgressBar done={done} total={total} width={theme.size.progressShort} />} value={total ? `${done}/${total}` : "—"} caption="Tasks" label={`${done} of ${total} tasks integrated`} />
+              <Stat icon={<Glyph name="people" size={theme.icon.small} color={theme.colors.mutedInk} />} value={`${working.length}/${current.length}`} caption="Agents" label={`${working.length} of ${current.length} agents working`} onPress={() => setTab("agents")} />
+              {checksNow.length ? <Stat icon={<StatusIcon kind={checksNow.some(check => check.status === "failed") ? "blocked" : "done"} size={theme.icon.inline} />} value={`${checksNow.filter(check => check.status === "passed").length}/${checksNow.length}`} caption="Checks" label={`${checksNow.filter(check => check.status === "passed").length} of ${checksNow.length} checks passed`} onPress={() => setTab("activity")} /> : null}
               <Text style={s.rev}>rev {team.revision}</Text>
             </View>
           </Disclosure>
@@ -289,11 +287,11 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
             onPress={() => send("/continue", "Continue development", direction.trim() ? { text: direction.trim() } : {})} />
         </Card> : null}
         {team.status === "ready-for-review" ? <Card style={s.gapTop}>
-          <View style={s.line}><StatusIcon kind="review" size={16} /><Text style={[t.strong, s.fill]}>Ready for your review</Text><Text style={t.note}>team report</Text></View>
+          <View style={s.line}><StatusIcon kind="review" size={theme.icon.small} /><Text style={[t.strong, s.fill]}>Ready for your review</Text><Text style={t.note}>team report</Text></View>
           <Button compact secondary title="Evidence" onPress={() => setTab("activity")} />
         </Card> : null}
         {team.deliveryReceipt ? <Card style={s.gapTop}>
-          <View style={s.line}><StatusIcon kind="review" size={16} /><Text style={[t.strong, s.fill]}>Merge reported</Text><Text style={t.note}>agent claim · unverified</Text></View>
+          <View style={s.line}><StatusIcon kind="review" size={theme.icon.small} /><Text style={[t.strong, s.fill]}>Merge reported</Text><Text style={t.note}>agent claim · unverified</Text></View>
           <Clamp text={team.deliveryReceipt.summary} lines={3} />
           <Text style={t.note}>Revision {team.deliveryReceipt.revision} · {shortDate(team.deliveryReceipt.reportedAt)}</Text>
           <Text selectable style={t.mono} numberOfLines={1} ellipsizeMode="middle">head {team.deliveryReceipt.headCommit}</Text>
@@ -302,7 +300,7 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
         </Card> : null}
 
         {team.pullRequest ? <Card style={s.gapTop}>
-          <View style={s.line}><StatusIcon kind="review" size={16} /><Text style={[t.strong, s.fill]}>Pull request open for the reviewed commit.</Text><Text style={t.note}>agent claim · unverified</Text></View>
+          <View style={s.line}><StatusIcon kind="review" size={theme.icon.small} /><Text style={[t.strong, s.fill]}>Pull request open for the reviewed commit.</Text><Text style={t.note}>agent claim · unverified</Text></View>
           <Clamp text={team.pullRequest.summary} lines={3} />
           <Text style={t.note}>Revision {team.pullRequest.revision} · {shortDate(team.pullRequest.reportedAt)}</Text>
           <Text selectable style={t.mono} numberOfLines={1} ellipsizeMode="middle">head {team.pullRequest.headCommit}</Text>
@@ -316,11 +314,11 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
           {team.noChange.evidence.map((item, index) => <Text key={index} style={t.note}>{item.source}: {item.observation}</Text>)}
         </Section> : null}
 
-        {working.length ? <Section title="Now" count={working.length} right={<Pressable accessibilityRole="button" onPress={() => setTab("agents")} hitSlop={10}><Text style={s.link}>All agents</Text></Pressable>}>
+        {working.length ? <Section title="Now" count={working.length} right={<Pressable accessibilityRole="button" onPress={() => setTab("agents")} style={s.linkButton}><Text style={s.link}>All agents</Text></Pressable>}>
           <View>
             {working.map((member, index) => <Pressable key={member.memberId} accessibilityRole="button" accessibilityLabel={`${ROLE_NAMES[member.role]}${work(member) ? `: ${work(member)}` : ""}. Show log`}
               onPress={() => showAgent(member)} style={({ pressed }) => [s.nowRow, index > 0 && s.nowRule, pressed && s.pressed]}>
-              <Avatar label={agentLabel(member)} provider={member.modelProfile?.provider ?? member.provider ?? team.provider} size={24} state={agentState(member)} />
+              <Avatar label={agentLabel(member)} provider={member.modelProfile?.provider ?? member.provider ?? team.provider} size={theme.size.avatarSmall} state={agentState(member)} />
               <View style={s.main}>
                 <Text style={s.nowTitle} numberOfLines={1}><Text style={s.role}>{ROLE_NAMES[member.role]}</Text>{work(member) ? ` · ${work(member)}` : ""}</Text>
                 <Text style={t.note} numberOfLines={1}>{listed.get(member.sessionId)?.attention.now || MEMBER_LABELS[member.status] || member.status}</Text>
@@ -348,14 +346,14 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
             return <View key={task.id}>
               <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} accessibilityLabel={`${task.title}, ${group.title}${assignee ? `, assigned to ${assignee}` : ", unassigned"}`}
                 onPress={() => setTaskId(open ? "" : task.id)} style={({ pressed }) => [s.row, pressed && s.pressed]}>
-                <View style={s.icon}><StatusIcon kind={taskKind(task, team.tasks)} size={16} /></View>
+                <View style={s.icon}><StatusIcon kind={taskKind(task, team.tasks)} size={theme.icon.small} /></View>
                 <View style={s.main}>
                   <Text style={s.rowTitle} numberOfLines={open ? undefined : 2}>{task.title}</Text>
                   <Text style={t.note} numberOfLines={1}>{[task.id, after.length ? `after ${after.join(", ")}` : "", assignee].filter(Boolean).join(" · ")}</Text>
                   <CostLine usage={task.usage} />
                   {task.escalation ? <Text style={t.warning} numberOfLines={open ? undefined : 1}>Escalated to {task.escalation.toProfileId}: {task.escalation.reason}</Text> : null}
                 </View>
-                {assignee ? <Avatar label={assignee} provider={profile?.provider ?? member?.provider ?? team.provider} size={24} state={member ? agentState(member) : undefined} /> : <View style={s.unassigned} accessible accessibilityLabel="Unassigned" />}
+                {assignee ? <Avatar label={assignee} provider={profile?.provider ?? member?.provider ?? team.provider} size={theme.size.avatarSmall} state={member ? agentState(member) : undefined} /> : <View style={s.unassigned} accessible accessibilityLabel="Unassigned" />}
               </Pressable>
               {open ? <View style={s.detail}>
                 {task.summary ? <><Text style={t.label}>Reported</Text><Clamp text={task.summary} lines={4} /></> : null}
@@ -443,8 +441,9 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
           </Disclosure> : null}
         </Disclosure> : null}
       </View> : null}
-    </ScrollView>
-    <View style={s.dock} onLayout={(event) => setDockHeight(event.nativeEvent.layout.height)}>
+    </FormScrollView>
+    <RunDock style={layout.dock} request={request}
+      canRetry={fresh && me?.role !== undefined && me.role !== "viewer" && (me.role === "owner" || /\/(steer|answer)$/.test(request.pending?.path ?? ""))}>
       {team.missionId ? <MissionManagedLine missionId={team.missionId} machine={machine} /> : continuationEligible ? <Text style={t.note}>{me?.role === "owner" ? "Continue this run from Overview." : "Only an owner can continue this blocked run."}</Text> : <SteerBox value={direction} onChange={setDirection} dictation={dictation} placeholder="Direct the team…"
         enabled={controls.steer && !locked} busy={request.busy}
         note={team.status === "delivering" || team.status === "merged" || team.deliveryReceipt ? "Delivery started · check its PR first."
@@ -452,8 +451,7 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
           : team.goal ? "Steer from its goal."
           : team.status === "cancelled" ? "Cancelled." : undefined}
         onSend={() => { const text = direction.trim(); if (text) send("/steer", "Direction", { text }); }} />}
-    </View>
-    <RequestStatus request={request} bottom={dockHeight + 10} canRetry={fresh && me?.role !== undefined && me.role !== "viewer" && (me.role === "owner" || /\/(steer|answer)$/.test(request.pending?.path ?? ""))} />
+    </RunDock>
   </View>;
 }
 
@@ -477,7 +475,7 @@ function PhaseTrack({ phases, kind }: { phases: { label: string; state: PhaseSta
       <View style={s.stepLine}>
         <View style={[s.rail, index === 0 && s.railHidden, phase.state !== "todo" && s.railDone]} />
         <View style={[s.node, phase.state === "done" && s.nodeDone, phase.state === "current" && { borderColor: tone, backgroundColor: theme.colors.white }]}>
-          {phase.state === "done" ? <Glyph name="check" size={9} color={theme.colors.white} /> : phase.state === "current" ? <View style={[s.nodeCore, { backgroundColor: tone }]} /> : null}
+          {phase.state === "done" ? <Glyph name="check" size={theme.icon.inline} color={theme.colors.white} /> : phase.state === "current" ? <View style={[s.nodeCore, { backgroundColor: tone }]} /> : null}
         </View>
         <View style={[s.rail, index === phases.length - 1 && s.railHidden, phase.state === "done" && s.railDone]} />
       </View>
@@ -498,7 +496,7 @@ function DecisionCard({ decision, member, disabled, onAnswer }: { decision: Team
     <View style={s.answer}>
       <TextInput accessibilityLabel="Your answer" value={text} onChangeText={setText} editable={!disabled} multiline maxLength={8000}
         placeholder={decision.options.length ? "Or write an answer…" : "Write your answer…"} placeholderTextColor={theme.colors.placeholder} style={s.answerInput} />
-      <GlassButton primary glyph="send" size={38} label="Send answer" disabled={disabled || !text.trim()} onPress={() => onAnswer(text.trim())} />
+      <GlassButton primary glyph="send" size={theme.size.iconButton} label="Send answer" disabled={disabled || !text.trim()} onPress={() => onAnswer(text.trim())} />
     </View>
   </Card>;
 }
@@ -508,12 +506,12 @@ function CheckRow({ check }: { check: TeamCheck }) {
   return <View>
     <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} accessibilityLabel={`Check ${check.status}: ${[check.command.command, ...check.command.args].join(" ")}`}
       onPress={() => setOpen(value => !value)} style={({ pressed }) => [s.row, pressed && s.pressed]}>
-      <View style={s.icon}><StatusIcon kind={CHECK_KIND[check.status]} size={16} /></View>
+      <View style={s.icon}><StatusIcon kind={CHECK_KIND[check.status]} size={theme.icon.small} /></View>
       <View style={s.main}>
         <Text style={t.mono} numberOfLines={open ? undefined : 1}>{[open ? check.command.command : check.command.command.split("/").pop(), ...check.command.args].join(" ")}</Text>
         <Text style={check.status === "failed" ? t.error : t.note}>{check.phase === "setup" ? "Setup · " : ""}{check.status} · rev {check.revision} · {shortDate(check.startedAt)}{check.exitCode !== undefined ? ` · exit ${String(check.exitCode)}` : ""}</Text>
       </View>
-      <Glyph name={open ? "down" : "forward"} size={12} color={theme.colors.mutedInk} />
+      <Glyph name={open ? "down" : "forward"} size={theme.icon.inline} color={theme.colors.mutedInk} />
     </Pressable>
     {open ? <ScrollView horizontal style={s.output} contentContainerStyle={s.outputContent}>
       <Text selectable style={s.outputText}>{check.output ? check.output.slice(-6000) : "No output recorded."}</Text>
@@ -530,64 +528,61 @@ function HistoryRow({ at, day, text }: { at: string; day: string; text: string }
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
-  overlayRoot: { position: "relative" },
-  empty: { padding: 30, gap: 15, alignItems: "center" },
-  body: { paddingHorizontal: 16, paddingBottom: 24 },
-  head: { gap: 8, paddingBottom: 12 },
-  workerStatus: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
-  workerControl: { gap: 4 },
-  crumb: { fontSize: 13, color: theme.colors.mutedInk },
-  chips: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
-  sticky: { backgroundColor: theme.colors.paper, paddingVertical: 6 },
-  gapTop: { marginTop: 12 },
-  line: { flexDirection: "row", alignItems: "center", gap: 7 },
-  row: { flexDirection: "row", alignItems: "center", gap: 10, minHeight: 54, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  empty: { padding: theme.space.block, gap: theme.space.inset, alignItems: "center" },
+  body: { paddingHorizontal: theme.space.inset, paddingBottom: theme.space.section },
+  head: { gap: theme.space.compact, paddingBottom: theme.space.row },
+  workerStatus: { ...theme.type.label, color: theme.colors.mutedInk },
+  crumb: { ...theme.type.label, color: theme.colors.mutedInk },
+  chips: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: theme.space.iconGap },
+  sticky: { backgroundColor: theme.colors.paper, paddingVertical: theme.space.iconGap },
+  gapTop: { marginTop: theme.space.row },
+  line: { flexDirection: "row", alignItems: "center", gap: theme.space.compact },
+  row: { flexDirection: "row", alignItems: "center", gap: theme.space.compact, minHeight: theme.size.field, paddingVertical: theme.space.row, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
   pressed: { backgroundColor: theme.colors.secondarySurface },
-  icon: { width: 18, alignItems: "center" },
-  main: { flex: 1, gap: 2 },
-  rowTitle: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink, flexShrink: 1 },
-  state: { fontSize: 13, fontWeight: "600", color: theme.colors.secondaryInk },
-  now: { fontSize: 13, lineHeight: 18, color: theme.colors.ink },
+  icon: { width: theme.icon.action, alignItems: "center" },
+  main: { flex: 1, gap: theme.space.micro },
+  rowTitle: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink, flexShrink: 1 },
+  state: { ...theme.type.label, fontWeight: "600", color: theme.colors.secondaryInk },
+  now: { ...theme.type.label, color: theme.colors.ink },
   attentionText: { color: theme.colors.warningInk },
-  approval: { paddingBottom: 10 },
+  approval: { paddingBottom: theme.space.row },
   role: { fontWeight: "700", color: theme.colors.ink },
-  link: { fontSize: 13, fontWeight: "600", color: theme.colors.forest },
-  unassigned: { width: 24, height: 24, borderRadius: 12, borderWidth: 1.5, borderStyle: "dashed", borderColor: theme.colors.fieldRule },
-  detail: { gap: 6, paddingLeft: 30, paddingBottom: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  prompt: { flexDirection: "row", alignItems: "center", gap: 12, padding: 12, borderRadius: theme.radius.card, backgroundColor: theme.colors.warningSurface },
-  nowRow: { flexDirection: "row", alignItems: "center", gap: 10, minHeight: 54, paddingVertical: 10 },
+  link: { ...theme.type.label, fontWeight: "600", color: theme.colors.forest },
+  linkButton: { minHeight: theme.size.target, minWidth: theme.size.target, justifyContent: "center" },
+  unassigned: { width: theme.icon.tab, height: theme.icon.tab, borderRadius: theme.radius.panel, borderWidth: theme.stroke.outline, borderStyle: "dashed", borderColor: theme.colors.fieldRule },
+  detail: { gap: theme.space.iconGap, paddingLeft: theme.space.block, paddingBottom: theme.space.row, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  nowRow: { flexDirection: "row", alignItems: "center", gap: theme.space.compact, minHeight: theme.size.field, paddingVertical: theme.space.row },
   nowRule: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule },
-  nowTitle: { fontSize: 15, lineHeight: 21, color: theme.colors.ink },
+  nowTitle: { ...theme.type.compact, color: theme.colors.ink },
   keys: { gap: 0 },
-  key: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  keyLabel: { width: 76, fontSize: 12, color: theme.colors.mutedInk },
-  record: { gap: 3, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  history: { flexDirection: "row", gap: 10, paddingVertical: 3 },
-  historyTime: { width: 64, fontSize: 11, lineHeight: 17, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
-  output: { borderRadius: theme.radius.panel, backgroundColor: theme.colors.terminalSurface, maxHeight: 280, marginBottom: 8 },
-  outputContent: { padding: 12 },
-  outputText: { fontFamily: theme.mono, fontSize: 11, lineHeight: 16, color: theme.colors.terminalInk },
-  decisionMeta: { fontSize: 13, fontWeight: "600", color: theme.colors.warningInk },
-  options: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
-  answer: { flexDirection: "row", alignItems: "flex-end", gap: 8, padding: 4, paddingLeft: 4, borderRadius: 22, backgroundColor: theme.colors.white },
-  answerInput: { flex: 1, minHeight: 48, maxHeight: 120, paddingHorizontal: 10, paddingVertical: 8, fontSize: 15, color: theme.colors.ink },
-  dock: { gap: 6, paddingHorizontal: 12, paddingTop: 6, paddingBottom: 10 },
-  console: { gap: 10, marginTop: 8 },
-  stats: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12 },
-  stat: { justifyContent: "center", minHeight: 48, minWidth: 60, gap: 2 },
-  statValue: { fontSize: 15, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
-  rev: { fontSize: 12, color: theme.colors.mutedInk },
-  lead: { flexDirection: "row", alignItems: "flex-start", gap: 8 },
-  controls: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
+  key: { flexDirection: "row", alignItems: "center", gap: theme.space.compact, paddingVertical: theme.space.row, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  keyLabel: { width: theme.size.keyColumn, ...theme.type.caption, color: theme.colors.mutedInk },
+  record: { gap: theme.space.tight, paddingVertical: theme.space.compact, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  history: { flexDirection: "row", gap: theme.space.compact, paddingVertical: theme.space.tight },
+  historyTime: { width: theme.size.compactColumn, ...theme.type.caption, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
+  output: { borderRadius: theme.radius.panel, backgroundColor: theme.colors.terminalSurface, maxHeight: theme.size.recordMax, marginBottom: theme.space.compact },
+  outputContent: { padding: theme.space.row },
+  outputText: { fontFamily: theme.mono, ...theme.type.caption, color: theme.colors.terminalInk },
+  decisionMeta: { ...theme.type.label, fontWeight: "600", color: theme.colors.warningInk },
+  options: { flexDirection: "row", flexWrap: "wrap", gap: theme.space.iconGap },
+  answer: { flexDirection: "row", alignItems: "flex-end", gap: theme.space.compact, padding: theme.space.tight, paddingLeft: theme.space.tight, borderRadius: theme.radius.panel, backgroundColor: theme.colors.white },
+  answerInput: { flex: 1, minHeight: theme.size.target, maxHeight: theme.size.editorMax, paddingHorizontal: theme.space.row, paddingVertical: theme.space.compact, ...theme.type.compact, color: theme.colors.ink },
+  console: { gap: theme.space.compact, marginTop: theme.space.compact },
+  stats: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: theme.space.row },
+  stat: { justifyContent: "center", minHeight: theme.size.target, minWidth: theme.size.compactColumn, gap: theme.space.micro },
+  statValue: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
+  rev: { ...theme.type.caption, color: theme.colors.mutedInk },
+  lead: { flexDirection: "row", alignItems: "flex-start", gap: theme.space.compact },
+  controls: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: theme.space.compact },
   track: { flexDirection: "row" },
-  step: { flex: 1, alignItems: "center", gap: 4 },
+  step: { flex: 1, alignItems: "center", gap: theme.space.tight },
   stepLine: { flexDirection: "row", alignItems: "center", alignSelf: "stretch" },
-  rail: { flex: 1, height: 2, backgroundColor: theme.colors.rule },
+  rail: { flex: 1, height: theme.stroke.emphasis, backgroundColor: theme.colors.rule },
   railDone: { backgroundColor: theme.colors.running },
   railHidden: { opacity: 0 },
-  node: { width: 16, height: 16, borderRadius: 8, borderWidth: 2, borderColor: theme.colors.fieldRule, alignItems: "center", justifyContent: "center" },
+  node: { width: theme.icon.small, height: theme.icon.small, borderRadius: theme.radius.capsule, borderWidth: theme.stroke.emphasis, borderColor: theme.colors.fieldRule, alignItems: "center", justifyContent: "center" },
   nodeDone: { backgroundColor: theme.colors.running, borderColor: theme.colors.running },
-  nodeCore: { width: 6, height: 6, borderRadius: 3 },
-  stepLabel: { fontSize: 11, textAlign: "center", color: theme.colors.mutedInk },
+  nodeCore: { width: theme.size.dot, height: theme.size.dot, borderRadius: theme.radius.capsule },
+  stepLabel: { ...theme.type.caption, textAlign: "center", color: theme.colors.mutedInk },
   stepDone: { color: theme.colors.secondaryInk },
 });

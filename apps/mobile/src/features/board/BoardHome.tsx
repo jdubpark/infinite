@@ -52,4 +52,4 @@ export function BoardHome() {
   </SafeAreaView>;
 }
 
-const s = StyleSheet.create({ safe: { flex: 1, backgroundColor: theme.colors.paper }, loading: { marginTop: 100 } });
+const s = StyleSheet.create({ safe: { flex: 1, backgroundColor: theme.colors.paper }, loading: { marginTop: theme.space.open } });

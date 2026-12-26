@@ -6,14 +6,13 @@ import { usePoll } from "../../api/usePoll";
 import { useClock } from "../../api/useClock";
 import { Button } from "../../components/Button";
 import { LiveStatus, TopBar } from "../../components/Glass";
-import { RequestSummary } from "../../components/RequestSummary";
 import { age } from "../../status";
 import { theme } from "../../theme";
 import { runRequests } from "../../store/requests";
 import { decisionLogAvailable } from "../permissions/model";
 import { useRunRequest } from "../teams/useRunRequest";
 import { t } from "../teams/parts";
-import { answerGate, answerSend, createQueueState, decisionForPath, kindLabel, moveQueue, ownerPrompt, queueRequestKey, QUEUE_ME_POLL_MS, reconcileQueue, removeAnswered, SWAP_GUARD_MS, toggleChoice, type QueueDecision } from "./model";
+import { answerGate, answerSend, createQueueState, decisionForPath, kindLabel, moveQueue, queueRequestKey, QUEUE_ME_POLL_MS, reconcileQueue, removeAnswered, SWAP_GUARD_MS, toggleChoice, type QueueDecision } from "./model";
 import { QueueChoices } from "./QueueChoices";
 import { QueueSessionAnswer } from "./QueueSessionAnswer";
 import { useDecisionQueue } from "./useDecisionQueue";
@@ -23,7 +22,12 @@ export function DecisionQueueScreen({ connection, requested }: { connection: Con
   const router = useRouter();
   const machine = connectionKey(connection);
   const feed = useDecisionQueue(connection);
-  const me = usePoll(() => api<Me>(connection, "/me"), QUEUE_ME_POLL_MS, [connection]);
+  const [denied, setDenied] = useState<Me>();
+  const access = usePoll(async () => ({
+    afterDenial: denied,
+    user: await api<Me>(connection, "/me"),
+  }), QUEUE_ME_POLL_MS, [connection, denied]);
+  const me = access.data?.afterDenial === denied ? access.data?.user : denied;
   const [state, setState] = useState(() => createQueueState([], requested));
   const [sessionSending, setSessionSending] = useState(false);
   const known = useRef<string[]>([]);
@@ -37,8 +41,8 @@ export function DecisionQueueScreen({ connection, requested }: { connection: Con
     if (feed.decisions) setState(previous => reconcileQueue(previous, feed.decisions ?? []));
   }
   const active = state.decisions.find(decision => decision.key === state.activeKey);
-  const role = me.data?.role;
-  const projects = me.data?.projects;
+  const role = me?.role;
+  const projects = me?.projects;
 
   useEffect(() => {
     if (!feed.decisions) return;
@@ -72,9 +76,8 @@ export function DecisionQueueScreen({ connection, requested }: { connection: Con
     refused: feed.refresh,
   });
 
-  const promptAnswers = me.data?.capabilities?.answer !== false;
-  const permitted = role !== undefined && role !== "viewer" && promptAnswers;
-  const gate = active && me.data ? answerGate({ decision: active, role, promptAnswers, online: feed.online && me.online }) : undefined;
+  const promptAnswers = me?.capabilities?.answer !== false;
+  const gate = active && me ? answerGate({ decision: active, role, promptAnswers, online: feed.online && access.online }) : undefined;
   const canAnswer = gate?.kind === "answer" && armedKey === activeKey;
   const navigationLocked = run.busy || sessionSending;
   const index = active ? state.decisions.findIndex(decision => decision.key === active.key) : -1;
@@ -112,12 +115,11 @@ export function DecisionQueueScreen({ connection, requested }: { connection: Con
             {gate?.kind === "blocked" ? <Text style={t.warning} accessibilityRole="alert">{gate.note}</Text> : null}
             {active.kind === "session" ? <>
               {active.reviewReason ? <Text style={t.note}>{active.reviewReason}</Text> : null}
-              {active.terminalOnly || (role === "controller" && ownerPrompt(active.prompt))
-                ? <RequestSummary key={activeKey} prompt={active.prompt} titleStyle={s.question} detailStyle={t.mono} />
-                : <QueueSessionAnswer key={activeKey} connection={connection} decision={active} permitted={permitted} online={canAnswer}
-                onClosed={() => settle(active.key)} onSending={setSessionSending} onOpenSession={() => openSession(active.origin.id)} />}
+              <QueueSessionAnswer key={activeKey} connection={connection} decision={active} me={me} online={canAnswer}
+                onAccessChanged={setDenied} onClosed={() => settle(active.key)} onSending={setSessionSending}
+                onOpenSession={() => openSession(active.origin.id)} />
               <Button compact secondary glyph="terminal" title="Open session" onPress={() => openSession(active.origin.id)} />
-              {active.prompt.kind === "permission" && me.data && decisionLogAvailable(me.data)
+              {active.prompt.kind === "permission" && me && decisionLogAvailable(me)
                 ? <Button compact secondary glyph="shield" title="Permission agent status" disabled={navigationLocked}
                   onPress={() => router.push({ pathname: "/permissions", params: { machine } })} />
                 : null}
@@ -146,15 +148,14 @@ export function DecisionQueueScreen({ connection, requested }: { connection: Con
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
-  body: { paddingHorizontal: 16, paddingBottom: 32, gap: 10 },
-  title: { fontSize: 28, lineHeight: 34, fontWeight: "700", color: theme.colors.ink, letterSpacing: -0.6, marginTop: 4 },
-  empty: { paddingVertical: 32, fontSize: 15, color: theme.colors.mutedInk, textAlign: "center" },
-  count: { fontSize: 13, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"], marginTop: 6 },
-  card: { gap: 10, paddingVertical: 16, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule },
-  kind: { fontSize: 12, fontWeight: "700", color: theme.colors.warningInk },
-  origin: { fontSize: 18, lineHeight: 24, fontWeight: "600", color: theme.colors.ink, letterSpacing: -0.2 },
-  question: { fontSize: 16, fontWeight: "600", lineHeight: 23, color: theme.colors.ink },
-  unconfirmed: { gap: 8 },
-  nav: { flexDirection: "row", gap: 10 },
+  body: { paddingHorizontal: theme.space.inset, paddingBottom: theme.space.block, gap: theme.space.compact },
+  title: { ...theme.type.screen, fontWeight: "700", color: theme.colors.ink, marginTop: theme.space.tight },
+  empty: { paddingVertical: theme.space.block, ...theme.type.compact, color: theme.colors.mutedInk, textAlign: "center" },
+  count: { ...theme.type.label, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"], marginTop: theme.space.iconGap },
+  card: { gap: theme.space.compact, paddingVertical: theme.space.inset, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule },
+  kind: { ...theme.type.caption, fontWeight: "700", color: theme.colors.warningInk },
+  origin: { ...theme.type.heading, fontWeight: "600", color: theme.colors.ink },
+  unconfirmed: { gap: theme.space.compact },
+  nav: { flexDirection: "row", gap: theme.space.compact },
   navButton: { flex: 1 },
 });

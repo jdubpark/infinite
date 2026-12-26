@@ -1,3 +1,4 @@
+import { theme } from "../../theme";
 import { useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { Sheet, SheetRow } from "../../components/Glass";
@@ -17,7 +18,7 @@ function Heat({ row }: { row: AreaRow }) {
   const side = 8 + Math.min(row.agents.length, 4) * 3;
   const tint = row.hot ? ALERT : palette.reached;
   return <View style={s.heat}>
-    <View style={{ width: side, height: side, borderRadius: 3, borderWidth: 1, borderColor: tint, backgroundColor: mix(palette.card, tint, 0.2 + 0.15 * Math.min(row.agents.length, 4)) }} />
+    <View style={{ width: side, height: side, borderRadius: theme.radius.badge, borderWidth: theme.stroke.thin, borderColor: tint, backgroundColor: mix(palette.card, tint, 0.2 + 0.15 * Math.min(row.agents.length, 4)) }} />
   </View>;
 }
 

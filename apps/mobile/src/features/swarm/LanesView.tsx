@@ -22,14 +22,14 @@ export function ViewSwitch({ value, onChange }: { value: SwarmViewName; onChange
   return <>
     <Pressable accessibilityRole="button" accessibilityLabel={`${label} view`} accessibilityHint="Change Swarm view"
       accessibilityState={{ expanded: open }} onPress={() => setOpen(true)} style={({ pressed }) => [s.viewChoice, pressed && s.pressed]}>
-      <SwarmIcon name={value} size={20} color={palette.ink} />
+      <SwarmIcon name={value} size={theme.icon.action} color={palette.ink} />
       <Text style={s.viewLabel}>{label}</Text>
-      <Glyph name="down" size={12} color={palette.mutedInk} />
+      <Glyph name="down" size={theme.icon.inline} color={palette.mutedInk} />
     </Pressable>
     <Sheet visible={open} onClose={() => setOpen(false)} title="Swarm view">
       <ScrollView>
         {VIEWS.map(view => <SheetRow key={view.value} label={view.label} selected={view.value === value}
-          icon={<SwarmIcon name={view.value} size={22} color={theme.colors.ink} />}
+          icon={<SwarmIcon name={view.value} size={theme.icon.tab} color={theme.colors.ink} />}
           onPress={() => { setOpen(false); onChange(view.value); }} />)}
       </ScrollView>
     </Sheet>
@@ -46,31 +46,33 @@ export function MachineLine({ resources }: { resources: MachineResources }) {
 
 type PressMonkey = (monkey: Monkey) => void;
 
-function LaneCard({ unit, width, onOpenTeam, onPressMonkey }: { unit: LaneUnit; width: number; onOpenTeam: (teamId: string) => void; onPressMonkey: PressMonkey }) {
+function LaneCard({ unit, width, fontScale, onOpenTeam, onPressMonkey }: { unit: LaneUnit; width: number; fontScale: number; onOpenTeam: (teamId: string) => void; onPressMonkey: PressMonkey }) {
   const { palette, s } = useSwarmTheme();
   const spoken = [`Open team ${unit.title}`, unit.context, unit.trackLabel, unit.facts, unit.cost?.spoken, unit.waiting ? `${unit.waiting} waiting on you` : ""].filter(Boolean).join(", ");
   return <View style={s.lane}>
     <Pressable accessibilityRole="button" accessibilityLabel={spoken} onPress={() => onOpenTeam(unit.teamId)} style={({ pressed }) => [s.headMain, pressed && s.pressed]}>
       <View style={s.titleRow}>
-        <SwarmIcon name="team" size={20} color={palette.ink} />
+        <SwarmIcon name="team" size={theme.icon.action} color={palette.ink} />
         <Text style={s.cardTitle} numberOfLines={2}>{unit.title}</Text>
         <WaitingCount count={unit.waiting} />
-        <Glyph name="forward" size={12} color={palette.mutedInk} />
+        <Glyph name="forward" size={theme.icon.inline} color={palette.mutedInk} />
       </View>
       <View style={s.detailRow}>
         <Text style={s.detail} numberOfLines={2}>{unit.context}</Text>
         <StageDots track={unit.track} label={unit.trackLabel} />
-        {unit.cost ? <Text style={s.cost}>{unit.cost.text}</Text> : null}
       </View>
-      {unit.facts ? <View style={s.detailRow}><Text style={s.detail} numberOfLines={2}>{unit.facts}</Text></View> : null}
+      {unit.facts || unit.cost ? <View style={s.detailRow}>
+        {unit.facts ? <Text style={s.detail} numberOfLines={2}>{unit.facts}</Text> : null}
+        {unit.cost ? <Text style={s.cost}>{unit.cost.text}</Text> : null}
+      </View> : null}
     </Pressable>
     {unit.note ? <WaitNote note={unit.note} /> : null}
-    <Roster monkeys={unit.monkeys} width={width} onPress={onPressMonkey} />
+    <Roster monkeys={unit.monkeys} width={width} fontScale={fontScale} onPress={onPressMonkey} />
   </View>;
 }
 
-export function LanesView({ lanes, width, onOpenTeam, onPressMonkey, onJump }: {
-  lanes: Lanes; width: number; onOpenTeam: (teamId: string) => void; onPressMonkey: PressMonkey; onJump: (y: number) => void;
+export function LanesView({ lanes, width, fontScale, onOpenTeam, onPressMonkey, onJump }: {
+  lanes: Lanes; width: number; fontScale: number; onOpenTeam: (teamId: string) => void; onPressMonkey: PressMonkey; onJump: (y: number) => void;
 }) {
   const { palette, s } = useSwarmTheme();
   const base = useRef(0);
@@ -86,7 +88,7 @@ export function LanesView({ lanes, width, onOpenTeam, onPressMonkey, onJump }: {
         style={({ pressed }) => [s.stop, !stop.units && s.stopEmpty, pressed && s.pressed]}>
         <Text style={s.stopCount}>{stop.units}</Text>
         <View style={s.inline}>
-          {stop.waiting > 0 ? <SwarmIcon name="needs-you" color={palette.hot} size={14} /> : null}
+          {stop.waiting > 0 ? <SwarmIcon name="needs-you" color={palette.hot} size={theme.icon.small} /> : null}
           <Text style={[s.stopLabel, stop.waiting > 0 && s.hotText]} numberOfLines={1}>{stop.label}</Text>
         </View>
       </Pressable>)}
@@ -96,7 +98,7 @@ export function LanesView({ lanes, width, onOpenTeam, onPressMonkey, onJump }: {
         <Text style={s.headingTitle}>Coordinators and solo sessions</Text>
         <Text style={s.headingCount}>{lanes.loose.length}</Text>
       </View>
-      <Roster monkeys={lanes.loose} width={width} onPress={onPressMonkey} />
+      <Roster monkeys={lanes.loose} width={width} fontScale={fontScale} onPress={onPressMonkey} />
     </View> : null}
     {lanes.sections.map(section => <View key={section.stage} onLayout={event => { offsets.current.set(section.stage, event.nativeEvent.layout.y); }}>
       <View style={s.heading} accessible accessibilityRole="header" accessibilityLabel={`${section.title}, ${sectionLine(section)}`}>
@@ -104,7 +106,7 @@ export function LanesView({ lanes, width, onOpenTeam, onPressMonkey, onJump }: {
         <Text style={s.headingCount}>{section.units.length}</Text>
         <WaitingCount count={section.waiting} />
       </View>
-      {section.units.map(unit => <LaneCard key={unit.key} unit={unit} width={width} onOpenTeam={onOpenTeam} onPressMonkey={onPressMonkey} />)}
+      {section.units.map(unit => <LaneCard key={unit.key} unit={unit} width={width} fontScale={fontScale} onOpenTeam={onOpenTeam} onPressMonkey={onPressMonkey} />)}
     </View>)}
     {lanes.ghosts.length ? <View>
       <View style={s.heading} accessibilityRole="header">

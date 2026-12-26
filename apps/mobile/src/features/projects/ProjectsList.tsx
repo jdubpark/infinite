@@ -70,27 +70,27 @@ function ProjectRow({ group, onPress }: { group: ProjectGroup; onPress: () => vo
   const detail = `${repos} ${repos === 1 ? "repository" : "repositories"}${checkouts > repos ? ` · ${checkouts} checkouts` : ""}`;
   return <Pressable accessibilityRole="button" accessibilityLabel={`Open project ${group.name}, ${detail}`} onPress={onPress}
     style={({ pressed }) => [s.row, pressed && s.pressed]}>
-    <Glyph name="folder" size={20} color={theme.colors.secondaryInk} />
+    <Glyph name="folder" size={theme.icon.action} color={theme.colors.secondaryInk} />
     <View style={s.main}>
       <Text style={s.rowTitle} numberOfLines={2}>{group.name}</Text>
       <Text style={s.detail}>{detail}</Text>
     </View>
-    <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
+    <Glyph name="forward" size={theme.icon.inline} color={theme.colors.mutedInk} />
   </Pressable>;
 }
 
 const s = StyleSheet.create({
   fill: { flex: 1, backgroundColor: theme.colors.paper },
-  content: { paddingHorizontal: 16, paddingBottom: 24 },
-  title: { fontSize: 28, lineHeight: 34, fontWeight: "700", color: theme.colors.ink, letterSpacing: -0.6, marginTop: 4, marginBottom: 8 },
-  row: { minHeight: 60, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  content: { paddingHorizontal: theme.space.inset, paddingBottom: theme.space.section },
+  title: { ...theme.type.screen, fontWeight: "700", color: theme.colors.ink, marginTop: theme.space.tight, marginBottom: theme.space.compact },
+  row: { minHeight: theme.size.row, flexDirection: "row", alignItems: "center", gap: theme.space.compact, paddingVertical: theme.space.row, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
   closed: { display: "none" },
   pressed: { backgroundColor: theme.colors.secondarySurface },
-  main: { flex: 1, minWidth: 0, gap: 3 },
-  rowTitle: { fontSize: 16, fontWeight: "600", color: theme.colors.ink },
-  detail: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
-  add: { marginVertical: 12 },
-  note: { marginVertical: 12, fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
-  empty: { alignItems: "center", gap: 8, paddingVertical: 24 },
-  message: { marginVertical: 8, fontSize: 13, lineHeight: 18, color: theme.colors.error },
+  main: { flex: 1, minWidth: 0, gap: theme.space.tight },
+  rowTitle: { ...theme.type.body, fontWeight: "600", color: theme.colors.ink },
+  detail: { ...theme.type.label, color: theme.colors.mutedInk },
+  add: { marginVertical: theme.space.row },
+  note: { marginVertical: theme.space.row, ...theme.type.label, color: theme.colors.mutedInk },
+  empty: { alignItems: "center", gap: theme.space.compact, paddingVertical: theme.space.section },
+  message: { marginVertical: theme.space.compact, ...theme.type.label, color: theme.colors.error },
 });

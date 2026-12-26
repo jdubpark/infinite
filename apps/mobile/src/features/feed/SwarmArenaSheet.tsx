@@ -1,5 +1,7 @@
+import { theme } from "../../theme";
 import { useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Modal } from "../../components/Modal";
 import {
   FEED_SPEEDS,
@@ -70,6 +72,7 @@ export function SwarmArenaSheet({
 }) {
   const feedTheme = useFeedTheme();
   const s = styles(feedTheme);
+  const insets = useSafeAreaInsets();
   const { choice, saved } = useFeedAppearance();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -92,18 +95,22 @@ export function SwarmArenaSheet({
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <View style={s.backdrop}>
         <Pressable style={s.dismiss} accessible={false} onPress={onClose} />
-        <ScrollView style={s.sheet} contentContainerStyle={s.sheetContent} bounces={false}>
+        <ScrollView
+          style={s.sheet}
+          contentContainerStyle={[s.sheetContent, { paddingBottom: Math.max(insets.bottom, theme.space.row) + theme.space.compact }]}
+          bounces={false}
+        >
           <View style={s.handle} />
           <View style={s.header}>
             <Text style={s.title} accessibilityRole="header">Feed settings</Text>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Close Feed settings"
-              hitSlop={10}
+              hitSlop={theme.space.iconInset}
               onPress={onClose}
               style={s.closeBtn}
             >
-              <CloseIcon size={18} color={feedTheme.colors.secondary} />
+              <CloseIcon size={theme.icon.action} color={feedTheme.colors.secondary} />
             </Pressable>
           </View>
 
@@ -184,11 +191,11 @@ export function SwarmArenaSheet({
                       >
                         {speed === "paused" ? (
                           <PauseIcon
-                            size={12}
+                            size={theme.icon.inline}
                             color={active ? feedTheme.colors.onInk : feedTheme.colors.ink}
                           />
                         ) : active ? (
-                          <PlayIcon size={12} color={feedTheme.colors.onInk} />
+                          <PlayIcon size={theme.icon.inline} color={feedTheme.colors.onInk} />
                         ) : null}
                         <Text style={[s.speedText, active && s.speedTextActive]}>
                           {speedLabel(speed)}
@@ -214,7 +221,7 @@ export function SwarmArenaSheet({
                     <ActivityIndicator size="small" color={feedTheme.colors.onAccent} />
                   ) : (
                     <>
-                      <FlameIcon size={16} color={feedTheme.colors.onAccent} />
+                      <FlameIcon size={theme.icon.small} color={feedTheme.colors.onAccent} />
                       <Text style={s.burstText}>Start a debate now</Text>
                     </>
                   )}
@@ -249,7 +256,7 @@ export function SwarmArenaSheet({
                     <Text style={s.badgeText}>{engine.pendingDecisions}</Text>
                   </View>
                 ) : null}
-                <Glyph name="forward" size={15} color={feedTheme.colors.secondary} />
+                <Glyph name="forward" size={theme.icon.small} color={feedTheme.colors.secondary} />
               </View>
             </Pressable>
 
@@ -263,7 +270,7 @@ export function SwarmArenaSheet({
               style={({ pressed }) => [s.navRow, pressed && s.navPressed]}
             >
               <Text style={s.navText}>Swarm</Text>
-              <Glyph name="forward" size={15} color={feedTheme.colors.secondary} />
+              <Glyph name="forward" size={theme.icon.small} color={feedTheme.colors.secondary} />
             </Pressable>
           </View>
         </ScrollView>
@@ -289,28 +296,27 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.scrim,
     justifyContent: "flex-end",
   },
-  dismiss: {
-    flex: 1,
-  },
+  dismiss: theme.frame.backdrop,
   sheet: {
+    ...theme.frame.sheet,
     backgroundColor: feedTheme.colors.surface,
-    borderTopLeftRadius: feedTheme.radius.sheet,
-    borderTopRightRadius: feedTheme.radius.sheet,
+    borderTopLeftRadius: theme.radius.panel,
+    borderTopRightRadius: theme.radius.panel,
     borderTopWidth: feedTheme.hairline,
     borderColor: feedTheme.colors.hairline,
     flexGrow: 0,
     maxHeight: "90%",
   },
   sheetContent: {
-    paddingHorizontal: 20,
-    paddingTop: 10,
-    paddingBottom: 32,
-    gap: 14,
+    paddingHorizontal: theme.space.group,
+    paddingTop: theme.space.iconInset,
+    paddingBottom: theme.space.block,
+    gap: theme.space.row,
   },
   handle: {
-    width: 36,
-    height: 4,
-    borderRadius: 2,
+    width: theme.size.grabber,
+    height: theme.size.progress,
+    borderRadius: theme.radius.badge,
     backgroundColor: feedTheme.colors.buttonOutline,
     alignSelf: "center",
   },
@@ -321,32 +327,31 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   title: {
     flexShrink: 1,
-    fontSize: 20,
+    ...theme.type.title,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   closeBtn: {
-    width: 48,
-    height: 48,
+    width: theme.size.target,
+    height: theme.size.target,
     alignItems: "center",
     justifyContent: "center",
   },
   alertBox: {
-    borderWidth: 1,
+    borderWidth: theme.stroke.thin,
     borderColor: feedTheme.colors.fight,
-    borderRadius: feedTheme.radius.card,
-    padding: 12,
+    borderRadius: theme.radius.panel,
+    padding: theme.space.row,
     backgroundColor: feedTheme.colors.fightTint,
-    gap: 2,
+    gap: theme.space.micro,
   },
   alertTitle: {
-    fontSize: 13,
+    ...theme.type.label,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   alertText: {
-    fontSize: 13,
-    lineHeight: 18,
+    ...theme.type.label,
     color: feedTheme.colors.ink,
   },
   metricsGrid: {
@@ -354,36 +359,36 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     borderTopWidth: feedTheme.hairline,
     borderBottomWidth: feedTheme.hairline,
     borderColor: feedTheme.colors.hairline,
-    paddingVertical: 12,
+    paddingVertical: theme.space.row,
   },
   metricCell: {
     flex: 1,
     alignItems: "center",
-    gap: 2,
+    gap: theme.space.micro,
   },
   metricValue: {
-    fontSize: 18,
+    ...theme.type.heading,
     fontWeight: "700",
     color: feedTheme.colors.ink,
     fontVariant: ["tabular-nums"],
   },
   metricLabel: {
-    fontSize: 12,
+    ...theme.type.caption,
     color: feedTheme.colors.secondary,
   },
   section: {
-    gap: 10,
+    gap: theme.space.iconInset,
   },
   sectionLabel: {
-    fontSize: 13,
+    ...theme.type.label,
     fontWeight: "700",
     color: feedTheme.colors.secondary,
   },
   appearanceRow: {
     flexDirection: "row",
     flexWrap: "wrap",
-    padding: 3,
-    borderRadius: feedTheme.radius.card,
+    padding: theme.space.micro,
+    borderRadius: theme.radius.panel,
     backgroundColor: feedTheme.colors.canvas,
   },
   appearanceChoice: {
@@ -391,45 +396,45 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     flexBasis: "auto",
     minWidth: "33.33%",
     maxWidth: "100%",
-    minHeight: 48,
-    paddingHorizontal: 8,
-    paddingVertical: 6,
+    minHeight: theme.size.target,
+    paddingHorizontal: theme.space.compact,
+    paddingVertical: theme.space.iconGap,
     alignItems: "center",
     justifyContent: "center",
-    borderRadius: feedTheme.radius.card - 3,
+    borderRadius: theme.radius.control,
   },
   appearanceSelected: {
     backgroundColor: feedTheme.colors.ink,
   },
   appearanceText: {
-    ...feedTheme.type.body,
+    ...theme.type.compact,
     fontWeight: "600",
     color: feedTheme.colors.ink,
   },
   speedRow: {
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: 8,
+    gap: theme.space.compact,
   },
   speedPill: {
     flexGrow: 1,
-    minWidth: 64,
-    paddingHorizontal: 12,
-    minHeight: 48,
-    borderRadius: feedTheme.radius.pill,
-    borderWidth: 1,
+    minWidth: theme.size.compactColumn,
+    paddingHorizontal: theme.space.row,
+    minHeight: theme.size.target,
+    borderRadius: theme.radius.capsule,
+    borderWidth: theme.stroke.thin,
     borderColor: feedTheme.colors.buttonOutline,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    gap: 4,
+    gap: theme.space.tight,
   },
   speedPillActive: {
     backgroundColor: feedTheme.colors.ink,
     borderColor: feedTheme.colors.ink,
   },
   speedText: {
-    fontSize: 13,
+    ...theme.type.label,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
@@ -437,69 +442,68 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     color: feedTheme.colors.onInk,
   },
   burstBtn: {
-    minHeight: 48,
-    borderRadius: feedTheme.radius.pill,
+    minHeight: theme.size.target,
+    borderRadius: theme.radius.capsule,
     backgroundColor: feedTheme.colors.blueFill,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    gap: 8,
+    gap: theme.space.compact,
   },
   burstBtnPressed: {
     backgroundColor: feedTheme.colors.bluePressed,
   },
   burstText: {
-    fontSize: 15,
+    ...theme.type.compact,
     fontWeight: "700",
     color: feedTheme.colors.onAccent,
   },
   note: {
-    fontSize: 12,
-    lineHeight: 17,
+    ...theme.type.caption,
     color: feedTheme.colors.secondary,
   },
   error: {
-    fontSize: 13,
+    ...theme.type.label,
     color: feedTheme.colors.fight,
   },
   navList: {
     borderTopWidth: feedTheme.hairline,
     borderTopColor: feedTheme.colors.hairline,
-    paddingTop: 6,
+    paddingTop: theme.space.iconGap,
   },
   navRow: {
-    minHeight: 48,
+    minHeight: theme.size.target,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingHorizontal: 4,
-    borderRadius: feedTheme.radius.card,
+    paddingHorizontal: theme.space.tight,
+    borderRadius: theme.radius.panel,
   },
   navPressed: {
     backgroundColor: feedTheme.colors.rowPressed,
   },
   navText: {
     flexShrink: 1,
-    fontSize: 16,
+    ...theme.type.body,
     fontWeight: "600",
     color: feedTheme.colors.ink,
   },
   navRight: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
+    gap: theme.space.iconInset,
   },
   badge: {
-    minWidth: 22,
-    height: 22,
-    borderRadius: 11,
-    paddingHorizontal: 6,
+    minWidth: theme.size.badge,
+    minHeight: theme.size.badge,
+    borderRadius: theme.radius.capsule,
+    paddingHorizontal: theme.space.iconGap,
     backgroundColor: feedTheme.colors.blueFill,
     alignItems: "center",
     justifyContent: "center",
   },
   badgeText: {
-    fontSize: 12,
+    ...theme.type.caption,
     fontWeight: "700",
     color: feedTheme.colors.onAccent,
   },

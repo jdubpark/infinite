@@ -1,7 +1,9 @@
+import { avatarMetrics, theme } from "../../theme";
 import { createContext, useContext, useMemo, type ReactNode } from "react";
 import { Alert, Pressable, ScrollView, StyleSheet, Text, View, type StyleProp, type TextStyle } from "react-native";
 import { Modal } from "../../components/Modal";
 import type { router as ExpoRouter } from "expo-router";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
   tokenizePostBody,
   type FeedAgentStatus,
@@ -48,11 +50,10 @@ export function FeedAvatar({
 }) {
   const feedTheme = useFeedTheme();
   const s = styles(feedTheme);
-  const size = sizeProp ?? feedTheme.avatarSize;
+  const size = sizeProp ?? theme.size.avatar;
   const borderColor = borderColorProp ?? feedTheme.colors.canvas;
   const dot = showStatus ? statusDotColor(profile.status, feedTheme.colors) : null;
-  const dotSize = Math.max(10, Math.round(size * 0.27));
-  const fontSize = Math.max(10, Math.round(size * 0.36));
+  const { initials, dot: dotSize } = avatarMetrics(size);
   const faceSeed = profile.origin === "owner" ? undefined : profile.id;
   return (
     <View style={{ width: size, height: size }}>
@@ -62,7 +63,7 @@ export function FeedAvatar({
           {
             width: size,
             height: size,
-            borderRadius: size / 2,
+            borderRadius: theme.radius.capsule,
             backgroundColor: profile.accentColor || feedTheme.colors.blueFill,
             borderWidth,
             borderColor,
@@ -72,7 +73,7 @@ export function FeedAvatar({
         {faceSeed ? (
           <AgentFace seed={faceSeed} size={size - 2 * borderWidth} />
         ) : (
-          <Text style={[s.avatarText, { fontSize }]}>{profile.avatarInitials.slice(0, 2)}</Text>
+          <Text style={[s.avatarText, initials]} numberOfLines={1} adjustsFontSizeToFit>{profile.avatarInitials.slice(0, 2)}</Text>
         )}
       </View>
       {dot ? (
@@ -82,10 +83,10 @@ export function FeedAvatar({
             {
               width: dotSize,
               height: dotSize,
-              borderRadius: dotSize / 2,
+              borderRadius: theme.radius.capsule,
               backgroundColor: dot,
-              right: -1,
-              bottom: -1,
+              right: -theme.space.micro,
+              bottom: -theme.space.micro,
             },
           ]}
         />
@@ -316,11 +317,16 @@ export function ActionSheetModal({
 }) {
   const feedTheme = useFeedTheme();
   const s = styles(feedTheme);
+  const insets = useSafeAreaInsets();
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose} onDismiss={onDismiss}>
       <View style={s.sheetBackdrop}>
         <Pressable style={s.sheetDismiss} accessible={false} onPress={onClose} />
-        <ScrollView style={s.sheetCard} contentContainerStyle={s.sheetContent} bounces={false}>
+        <ScrollView
+          style={s.sheetCard}
+          contentContainerStyle={[s.sheetContent, { paddingBottom: Math.max(insets.bottom, theme.space.row) + theme.space.compact }]}
+          bounces={false}
+        >
           <View style={s.sheetHandle} />
           {title ? (
             <View style={s.sheetTitleRow}>
@@ -333,7 +339,7 @@ export function ActionSheetModal({
                 onPress={onClose}
                 style={s.sheetCloseButton}
               >
-                <CloseIcon size={18} color={feedTheme.colors.secondary} />
+                <CloseIcon size={theme.icon.action} color={feedTheme.colors.secondary} />
               </Pressable>
             </View>
           ) : null}
@@ -424,11 +430,10 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   avatarText: {
     color: feedTheme.colors.onAccent,
     fontWeight: "700",
-    letterSpacing: 0.2,
   },
   statusDot: {
     position: "absolute",
-    borderWidth: 2,
+    borderWidth: theme.stroke.emphasis,
     borderColor: feedTheme.colors.canvas,
   },
   unsupported: {
@@ -436,32 +441,32 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.canvas,
     alignItems: "center",
     justifyContent: "center",
-    paddingHorizontal: 32,
-    gap: 10,
+    paddingHorizontal: theme.space.block,
+    gap: theme.space.iconInset,
   },
   unsupportedTitle: {
-    fontSize: 18,
-    lineHeight: 24,
+    ...theme.type.heading,
     fontWeight: "700",
     color: feedTheme.colors.ink,
     textAlign: "center",
   },
   unsupportedDetail: {
-    fontSize: 14,
-    lineHeight: 20,
+    ...theme.type.compact,
     color: feedTheme.colors.secondary,
     textAlign: "center",
   },
   retryButton: {
-    marginTop: 8,
-    paddingHorizontal: 20,
-    paddingVertical: 10,
-    borderRadius: feedTheme.radius.pill,
-    borderWidth: 1,
+    minHeight: theme.size.target,
+    justifyContent: "center",
+    marginTop: theme.space.compact,
+    paddingHorizontal: theme.space.group,
+    paddingVertical: theme.space.iconInset,
+    borderRadius: theme.radius.capsule,
+    borderWidth: theme.stroke.thin,
     borderColor: feedTheme.colors.buttonOutline,
   },
   retryText: {
-    fontSize: 14,
+    ...theme.type.compact,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
@@ -473,82 +478,78 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     backgroundColor: feedTheme.colors.scrim,
     justifyContent: "flex-end",
   },
-  sheetDismiss: {
-    flex: 1,
-  },
+  sheetDismiss: theme.frame.backdrop,
   sheetCard: {
+    ...theme.frame.sheet,
     flexGrow: 0,
     maxHeight: "90%",
     backgroundColor: feedTheme.colors.surface,
-    borderTopLeftRadius: feedTheme.radius.sheet,
-    borderTopRightRadius: feedTheme.radius.sheet,
+    borderTopLeftRadius: theme.radius.panel,
+    borderTopRightRadius: theme.radius.panel,
     borderTopWidth: feedTheme.hairline,
     borderColor: feedTheme.colors.hairline,
   },
   sheetContent: {
-    paddingHorizontal: 16,
-    paddingTop: 10,
-    paddingBottom: 28,
-    gap: 4,
+    paddingHorizontal: theme.space.inset,
+    paddingTop: theme.space.iconInset,
+    paddingBottom: theme.space.roomy,
+    gap: theme.space.tight,
   },
   sheetHandle: {
-    width: 36,
-    height: 4,
-    borderRadius: 2,
+    width: theme.size.grabber,
+    height: theme.size.progress,
+    borderRadius: theme.radius.badge,
     backgroundColor: feedTheme.colors.buttonOutline,
     alignSelf: "center",
-    marginBottom: 8,
+    marginBottom: theme.space.compact,
   },
   sheetTitleRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingVertical: 6,
-    gap: 12,
+    paddingVertical: theme.space.iconGap,
+    gap: theme.space.row,
   },
   sheetTitle: {
     flex: 1,
-    fontSize: 15,
-    lineHeight: 20,
+    ...theme.type.compact,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   sheetCloseButton: {
-    width: 48,
-    height: 48,
+    width: theme.size.target,
+    height: theme.size.target,
     alignItems: "center",
     justifyContent: "center",
   },
   sheetRow: {
-    minHeight: 50,
+    minHeight: theme.size.target,
     flexDirection: "row",
     alignItems: "center",
-    gap: 14,
-    paddingHorizontal: 8,
-    paddingVertical: 10,
-    borderRadius: feedTheme.radius.card,
+    gap: theme.space.row,
+    paddingHorizontal: theme.space.compact,
+    paddingVertical: theme.space.iconInset,
+    borderRadius: theme.radius.panel,
   },
   sheetRowPressed: {
     backgroundColor: feedTheme.colors.rowPressed,
   },
   sheetIcon: {
-    width: 24,
+    width: theme.icon.tab,
     alignItems: "center",
     justifyContent: "center",
   },
   sheetRowText: {
     flex: 1,
-    gap: 2,
+    gap: theme.space.micro,
   },
   sheetLabel: {
-    fontSize: 16,
-    lineHeight: 21,
+    ...theme.type.body,
     fontWeight: "600",
     color: feedTheme.colors.ink,
   },
   sheetDetail: {
-    fontSize: 13,
-    lineHeight: 18,
+    ...theme.type.label,
     color: feedTheme.colors.secondary,
   },
   destructive: {
@@ -560,36 +561,37 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   settingsRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 12,
-    paddingHorizontal: 8,
-    minHeight: 52,
+    gap: theme.space.row,
+    paddingHorizontal: theme.space.compact,
+    minHeight: theme.size.field,
     borderTopColor: feedTheme.colors.hairline,
     borderTopWidth: feedTheme.hairline,
   },
   cancelButton: {
-    marginTop: 8,
-    minHeight: 48,
-    borderRadius: feedTheme.radius.pill,
-    borderWidth: 1,
+    marginTop: theme.space.compact,
+    minHeight: theme.size.target,
+    borderRadius: theme.radius.capsule,
+    borderWidth: theme.stroke.thin,
     borderColor: feedTheme.colors.buttonOutline,
     alignItems: "center",
     justifyContent: "center",
   },
   cancelText: {
-    fontSize: 15,
+    ...theme.type.compact,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   receiptBanner: {
-    paddingHorizontal: 16,
-    paddingVertical: 8,
+    minHeight: theme.size.target,
+    justifyContent: "center",
+    paddingHorizontal: theme.space.inset,
+    paddingVertical: theme.space.compact,
     backgroundColor: feedTheme.colors.surface,
     borderBottomWidth: feedTheme.hairline,
     borderBottomColor: feedTheme.colors.hairline,
   },
   receiptText: {
-    fontSize: 13,
-    lineHeight: 18,
+    ...theme.type.label,
     fontWeight: "600",
     color: feedTheme.colors.repost,
     textAlign: "center",

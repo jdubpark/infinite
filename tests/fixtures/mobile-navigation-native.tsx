@@ -3,6 +3,7 @@ import { View } from "./mobile-feed-native";
 
 export * from "./mobile-feed-native";
 export { default } from "./mobile-feed-native";
+export { Alert } from "./mobile-queue-answer-native";
 
 export const Defs = "defs", Marker = "marker", G = "g";
 export const Keyboard = { dismiss() {}, addListener: () => ({ remove() {} }) };

@@ -24,10 +24,42 @@ import { Note } from "../blocks/Note";
 import { ArrowMarker, NodeShape } from "./shapes";
 import { useCanvasGestures } from "./useCanvasGestures";
 
-const DEFAULT_HEIGHT = 260;
+const DEFAULT_HEIGHT = theme.size.recordMax;
 const EDGE_OPACITY = 0.35;
 const EMPTY_SET: ReadonlySet<string> = new Set();
 const EMPTY_LAYOUT: DiagramLayout = { width: 1, height: 1, nodes: [], edges: [], groups: [] };
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  const object = value as Record<string, unknown>;
+  const entries = Object.keys(object)
+    .sort()
+    .filter(key => object[key] !== undefined)
+    .map(key => `${JSON.stringify(key)}:${canonicalJson(object[key])}`);
+  return `{${entries.join(",")}}`;
+}
+
+function diagramSnapshot(diagram: Diagram): string {
+  return canonicalJson({
+    id: diagram.id,
+    title: diagram.title,
+    kind: diagram.kind,
+    basis: diagram.basis,
+    direction: diagram.direction,
+    nodes: diagram.nodes,
+    edges: diagram.edges,
+    groups: diagram.groups,
+    sequence: diagram.sequence,
+    source: diagram.source,
+    sourceText: diagram.sourceText,
+    parseError: diagram.parseError,
+    citations: diagram.citations,
+    coverage: diagram.coverage,
+    repositoryId: diagram.repositoryId,
+    head: diagram.head,
+  });
+}
 
 function contentKey(diagram: Diagram): string {
   const text = JSON.stringify([diagram.id, diagram.direction, diagram.nodes, diagram.edges, diagram.groups, diagram.sequence ?? null]);
@@ -121,12 +153,23 @@ function DiagramCanvas({
     measureFrameOrigin();
   };
 
+  const selectedLabel = !diagram.parseError && selected ? `${selected.label}${selected.change ? `, ${selected.change}` : ""}` : undefined;
+  const selectedComponent = !diagram.parseError ? selected?.componentId : undefined;
+  const openSelected = selectedComponent && onOpenComponent ? () => onOpenComponent(selectedComponent) : undefined;
+  const modalHeader = onClose ? <View style={s.modalHeader}>
+    {openSelected ? <Pressable accessibilityRole="button" accessibilityLabel={`Open component ${selectedLabel}`}
+      onPress={openSelected} style={({ pressed }) => [s.modalLink, pressed && s.pressed]}>
+      <Text numberOfLines={1} style={s.modalLinkText}>Open {selectedLabel}</Text>
+      <Glyph name="forward" size={theme.icon.small} color={theme.colors.forest} />
+    </Pressable> : <Text accessibilityRole="header" accessibilityLiveRegion="polite" numberOfLines={1} style={s.modalTitle}>
+      {selectedLabel ?? (diagram.title || "Diagram")}
+    </Text>}
+    <Button title="Close" onPress={onClose} secondary compact />
+  </View> : null;
+
   if (diagram.parseError) {
-    return <View style={s.diagramBody}>
-      {onClose ? <View style={s.modalHeader}>
-        <Text accessibilityRole="header" numberOfLines={1} style={s.modalTitle}>{diagram.title}</Text>
-        <Button title="Close" onPress={onClose} secondary compact />
-      </View> : null}
+    return <View style={[s.diagramBody, !preview && s.flex]}>
+      {modalHeader}
       <Text style={s.note}>This diagram could not be drawn.</Text>
       <View style={s.frame}>
         <ScrollView style={s.sourceScroll} nestedScrollEnabled>
@@ -139,20 +182,8 @@ function DiagramCanvas({
     </View>;
   }
 
-  const selectedLabel = selected ? `${selected.label}${selected.change ? `, ${selected.change}` : ""}` : undefined;
-  const selectedComponent = selected?.componentId;
-  const openSelected = selectedComponent && onOpenComponent ? () => onOpenComponent(selectedComponent) : undefined;
   return <View style={[s.diagramBody, !preview && s.flex]}>
-    {onClose ? <View style={s.modalHeader}>
-      {openSelected ? <Pressable accessibilityRole="button" accessibilityLabel={`Open component ${selectedLabel}`}
-        onPress={openSelected} style={({ pressed }) => [s.modalLink, pressed && s.pressed]}>
-        <Text numberOfLines={1} style={s.modalLinkText}>Open {selectedLabel}</Text>
-        <Glyph name="forward" size={14} color={theme.colors.forest} />
-      </Pressable> : <Text accessibilityRole="header" accessibilityLiveRegion="polite" numberOfLines={1} style={s.modalTitle}>
-        {selectedLabel ?? diagram.title}
-      </Text>}
-      <Button title="Close" onPress={onClose} secondary compact />
-    </View> : null}
+    {modalHeader}
     <View ref={frameRef} {...(preview ? {} : gestures.panHandlers)} onLayout={onFrameLayout}
       onTouchStart={preview ? undefined : measureFrameOrigin} style={[s.frame, preview ? { height } : s.flex]}>
       {frameWidth > 0 ? <>
@@ -181,7 +212,7 @@ function DiagramCanvas({
                 <G x={x} y={y}>
                   <NodeShape shape="box" w={w} h={h} fill={theme.colors.white} stroke={theme.colors.fieldRule} opacity={opacity} />
                   {lines.map((line, index) => <SvgText key={`line-${index}`} x={w / 2} y={firstBaseline + index * 15} opacity={opacity}
-                    fill={theme.colors.ink} fontSize={12} textAnchor="middle">{line}</SvgText>)}
+                    fill={theme.colors.ink} fontSize={theme.type.caption.fontSize} textAnchor="middle">{line}</SvgText>)}
                 </G>
               </G>;
             }) : null}
@@ -189,9 +220,9 @@ function DiagramCanvas({
               const related = !selectedId || relatedGroups.has(group.id);
               const groupOpacity = related ? 1 : EDGE_OPACITY;
               return <G key={`group-${group.id}`}>
-                <Rect x={group.x} y={group.y} width={group.w} height={group.h} rx={10} fill={theme.colors.secondarySurface} fillOpacity={0.55}
+                <Rect x={group.x} y={group.y} width={group.w} height={group.h} rx={theme.radius.panel} fill={theme.colors.secondarySurface} fillOpacity={0.55}
                   stroke={theme.colors.fieldRule} strokeWidth={1} strokeDasharray="5 4" opacity={groupOpacity} />
-                <SvgText x={group.x + 9} y={group.y + 15} fill={theme.colors.mutedInk} fontSize={11} fontWeight="700" opacity={groupOpacity}>{group.label}</SvgText>
+                <SvgText x={group.x + theme.space.compact} y={group.y + theme.type.caption.lineHeight} fill={theme.colors.mutedInk} fontSize={theme.type.caption.fontSize} fontWeight="700" opacity={groupOpacity}>{group.label}</SvgText>
               </G>;
             })}
             {layout.edges.map((edge, index) => {
@@ -200,14 +231,14 @@ function DiagramCanvas({
               const width = edge.style === "thick" ? 2.5 : 1.5;
               const message = diagram.sequence?.messages[index];
               const label = diagram.sequence ? `${index + 1}. ${message?.text ?? ""}` : edge.label;
-              const labelWidth = label ? Math.max(26, Array.from(label).length * 6.5 + 12) : 0;
+              const labelWidth = label ? Math.max(theme.size.chip, Array.from(label).length * theme.type.caption.fontSize * 0.6 + theme.space.row) : 0;
               const labelY = edge.labelAt[1] - (diagram.sequence ? 12 : 0);
               return <G key={`edge-${edge.from}-${edge.to}-${index}`}>
                 <Path d={curve(edge.points)} fill="none" stroke={theme.colors.forest} strokeWidth={width} opacity={opacity}
                   strokeDasharray={edge.style === "dashed" ? "6 4" : undefined} markerEnd="url(#arrow)" />
                 {label ? <G>
-                  <Rect x={edge.labelAt[0] - labelWidth / 2} y={labelY - 10} width={labelWidth} height={20} rx={8} fill={theme.colors.paper} opacity={opacity} />
-                  <SvgText x={edge.labelAt[0]} y={labelY + 4} fill={theme.colors.secondaryInk} fontSize={10} textAnchor="middle" opacity={opacity}>{label}</SvgText>
+                  <Rect x={edge.labelAt[0] - labelWidth / 2} y={labelY - theme.size.badge / 2} width={labelWidth} height={theme.size.badge} rx={theme.radius.control} fill={theme.colors.paper} opacity={opacity} />
+                  <SvgText x={edge.labelAt[0]} y={labelY + 4} fill={theme.colors.secondaryInk} fontSize={theme.type.caption.fontSize} textAnchor="middle" opacity={opacity}>{label}</SvgText>
                 </G> : null}
               </G>;
             })}
@@ -228,7 +259,7 @@ function DiagramCanvas({
                   : change === "removed" ? theme.colors.error
                     : linked ? theme.colors.forest : theme.colors.fieldRule;
               const strokeWidth = !change && linked ? 2 : 1.5;
-              const lineHeight = 15;
+              const lineHeight = theme.type.caption.lineHeight;
               const lines = isCollapsedGroup && position.lines.length > 0
                 ? [`+ ${position.lines[0]}`, ...position.lines.slice(1)]
                 : position.lines;
@@ -238,7 +269,7 @@ function DiagramCanvas({
                 <NodeShape shape={node.shape ?? "box"} w={position.w} h={position.h} fill={fill} stroke={stroke}
                   strokeWidth={strokeWidth} dashed={change === "removed" || isCollapsedGroup} opacity={nodeOpacity} />
                 {lines.map((line, index) => <SvgText key={`line-${index}`} x={position.w / 2} y={firstBaseline + index * lineHeight} opacity={nodeOpacity}
-                  fill={theme.colors.ink} fontSize={12} textAnchor="middle" textDecoration={change === "removed" ? "line-through" : "none"}>{line}</SvgText>)}
+                  fill={theme.colors.ink} fontSize={theme.type.caption.fontSize} textAnchor="middle" textDecoration={change === "removed" ? "line-through" : "none"}>{line}</SvgText>)}
               </G>;
             })}
           </Svg>
@@ -275,9 +306,9 @@ function DiagramCanvas({
     {!preview || canCollapseGroups ? <View style={s.controls}>
       {!preview ? <>
         <View style={s.zoomRow}>
-          <GlassButton glyph="minus" label="Zoom out" disabled={!gestures.canZoomOut} onPress={gestures.zoomOut} size={48} />
+          <GlassButton glyph="minus" label="Zoom out" disabled={!gestures.canZoomOut} onPress={gestures.zoomOut} size={theme.size.target} />
           <Text style={s.note}>{gestures.zoomPercent}%</Text>
-          <GlassButton glyph="plus" label="Zoom in" disabled={!gestures.canZoomIn} onPress={gestures.zoomIn} size={48} />
+          <GlassButton glyph="plus" label="Zoom in" disabled={!gestures.canZoomIn} onPress={gestures.zoomIn} size={theme.size.target} />
         </View>
         <Button title="Fit" accessibilityLabel="Fit diagram to screen" onPress={gestures.reset} secondary compact />
       </> : null}
@@ -309,7 +340,7 @@ function MapPreview({ diagram, onOpenComponent }: { diagram: Diagram; onOpenComp
         accessibilityHint={detail || undefined} onPress={() => onOpenComponent(componentId)}
         style={({ pressed }) => [s.previewRow, pressed && s.pressed]}>
         {content}
-        <Glyph name="forward" size={13} color={theme.colors.forest} />
+        <Glyph name="forward" size={theme.icon.inline} color={theme.colors.forest} />
       </Pressable> : <View key={node.id} style={s.previewRow}>{content}</View>;
     })}
   </View>;
@@ -331,14 +362,17 @@ export function DiagramView({
   nodeTapAction?: "select" | "open-component";
 }) {
   const [expandedModal, setExpandedModal] = useState(false);
-  const { width, height: screenHeight, fontScale } = useWindowDimensions();
+  const { width: windowWidth, height: screenHeight, fontScale } = useWindowDimensions();
+  const width = Math.min(windowWidth, theme.breakpoint.large);
   const [cardWidth, setCardWidth] = useState(0);
   const [expandedGroupState, setExpandedGroupState] = useState<{ diagramId: string; ids: ReadonlySet<string> }>({
     diagramId: diagram.id,
     ids: EMPTY_SET,
   });
   const insets = useSafeAreaInsets();
-  const normalized = useMemo(() => normalizeDiagram(diagram), [diagram]);
+  const diagramKey = diagramSnapshot(diagram);
+  const stableDiagram = useMemo(() => JSON.parse(diagramKey) as Diagram, [diagramKey]);
+  const normalized = useMemo(() => normalizeDiagram(stableDiagram), [stableDiagram]);
   const expandedGroups = expandedGroupState.diagramId === normalized.id ? expandedGroupState.ids : EMPTY_SET;
   const startCollapsed = !normalized.sequence && normalized.groups.length > 0 && normalized.nodes.length > collapsedGroupsAbove;
 
@@ -350,9 +384,9 @@ export function DiagramView({
   const layout = useMemo(() => {
     if (drawn.parseError) return EMPTY_LAYOUT;
     const original = layoutDiagram(drawn);
-    if (drawn.sequence || drawn.direction !== "LR" || width >= screenHeight || original.width <= width - 32) return original;
+    if (drawn.sequence || drawn.direction !== "LR" || width >= screenHeight || original.width <= width - 2 * theme.space.inset) return original;
     const portrait = layoutDiagram({ ...drawn, direction: "TD" });
-    const fit = (map: DiagramLayout) => Math.min((width - 32) / map.width, (screenHeight - 120) / map.height);
+    const fit = (map: DiagramLayout) => Math.min((width - 2 * theme.space.inset) / map.width, (screenHeight - 2 * theme.size.bar - theme.space.compact) / map.height);
     return fit(portrait) > fit(original) ? portrait : original;
   }, [drawn, screenHeight, width]);
 
@@ -366,8 +400,8 @@ export function DiagramView({
   const collapseAllGroups = () => setExpandedGroupState({ diagramId: normalized.id, ids: EMPTY_SET });
 
   const previewHeight = nodeTapAction === "open-component" && !normalized.sequence && !normalized.parseError
-    ? Math.min(Math.ceil(layout.height * 1.15), Math.max(height, 320)) : height;
-  const previewScale = Math.min((cardWidth || width - 32) / layout.width, previewHeight / layout.height);
+    ? Math.min(Math.ceil(layout.height * 1.15), Math.max(height, theme.size.preview)) : height;
+  const previewScale = Math.min((cardWidth || width - 2 * theme.space.inset) / layout.width, previewHeight / layout.height);
   const useRows = nodeTapAction === "open-component" && !normalized.sequence && !normalized.parseError
     && normalized.nodes.length > 0 && previewScale < 1.1 * fontScale;
 
@@ -380,7 +414,7 @@ export function DiagramView({
       onPress={() => setExpandedModal(true)} style={({ pressed }) => [s.diagramHead, pressed && s.pressed]}>
       <Text style={s.title} numberOfLines={2}>{showTitle && normalized.title ? normalized.title : "Diagram"}</Text>
       {useRows ? <Text style={s.mapLink}>Full map ({normalized.nodes.length})</Text> : null}
-      <Glyph name="expand" size={18} color={theme.colors.forest} />
+      <Glyph name="expand" size={theme.icon.action} color={theme.colors.forest} />
     </Pressable> : showTitle && normalized.title ? <Text accessible accessibilityLabel={summaryLabel} style={s.title}>{normalized.title}</Text> : null}
     {useRows && onOpenComponent ? <MapPreview diagram={normalized} onOpenComponent={onOpenComponent} /> : <DiagramCanvas
       diagram={drawn}
@@ -395,7 +429,7 @@ export function DiagramView({
     />}
     {(normalized.coverage ?? []).map((line, index) => <Note key={`coverage-${index}`} tone="info" text={line} />)}
     <Modal visible={expandedModal} animationType="slide" onRequestClose={() => setExpandedModal(false)} statusBarTranslucent navigationBarTranslucent>
-      <View style={[s.modal, { paddingTop: insets.top + 8, paddingBottom: insets.bottom + 8, paddingLeft: insets.left + 12, paddingRight: insets.right + 12 }]}>
+      <View style={[s.modal, { paddingTop: insets.top + theme.space.compact, paddingBottom: insets.bottom + theme.space.compact, paddingLeft: insets.left + theme.space.row, paddingRight: insets.right + theme.space.row }]}>
         <DiagramCanvas
           diagram={drawn}
           layout={layout}
@@ -417,38 +451,38 @@ export function DiagramView({
 }
 
 const s = StyleSheet.create({
-  card: { gap: 4 },
-  mapLink: { color: theme.colors.forest, fontSize: 14, fontWeight: "600", flexShrink: 1 },
-  previewRow: { minHeight: 52, flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 9,
+  card: { gap: theme.space.tight },
+  mapLink: { color: theme.colors.forest, ...theme.type.compact, fontWeight: "600", flexShrink: 1 },
+  previewRow: { minHeight: theme.size.field, flexDirection: "row", alignItems: "center", gap: theme.space.compact, paddingVertical: theme.space.compact,
     borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule },
-  previewName: { fontSize: 15, lineHeight: 21, color: theme.colors.ink, fontWeight: "600" },
+  previewName: { ...theme.type.compact, color: theme.colors.ink, fontWeight: "600" },
   flex: { flex: 1 },
-  diagramHead: { flexDirection: "row", alignItems: "center", gap: 8, minHeight: 48, paddingRight: 6 },
+  diagramHead: { flexDirection: "row", alignItems: "center", gap: theme.space.compact, minHeight: theme.size.target, paddingRight: theme.space.iconGap },
   pressed: { backgroundColor: theme.colors.secondarySurface },
-  title: { flexShrink: 1, flexGrow: 1, fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink },
-  note: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
-  diagramBody: { gap: 6, backgroundColor: theme.colors.paper },
-  frame: { width: "100%", overflow: "hidden", borderRadius: theme.radius.card, borderWidth: StyleSheet.hairlineWidth,
+  title: { flexShrink: 1, flexGrow: 1, ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
+  note: { ...theme.type.label, color: theme.colors.mutedInk, fontVariant: ["tabular-nums"] },
+  diagramBody: { gap: theme.space.iconGap, backgroundColor: theme.colors.paper },
+  frame: { width: "100%", overflow: "hidden", borderRadius: theme.radius.panel, borderWidth: StyleSheet.hairlineWidth,
     borderColor: theme.colors.rule, backgroundColor: theme.colors.paper, alignItems: "center", justifyContent: "center" },
   backgroundTapTarget: { position: "absolute", top: 0, right: 0, bottom: 0, left: 0 },
   canvas: { position: "absolute", left: 0, top: 0 },
-  controls: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, paddingTop: 2 },
-  zoomRow: { flexDirection: "row", alignItems: "center", gap: 8 },
-  detail: { minHeight: 48, flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12, paddingHorizontal: 12, paddingVertical: 6,
+  controls: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: theme.space.compact, paddingTop: theme.space.micro },
+  zoomRow: { flexDirection: "row", alignItems: "center", gap: theme.space.compact },
+  detail: { minHeight: theme.size.target, flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: theme.space.row, paddingHorizontal: theme.space.row, paddingVertical: theme.space.iconGap,
     borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule, backgroundColor: theme.colors.paper },
-  detailCopy: { flex: 1, flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 },
-  detailLabel: { flexShrink: 1, color: theme.colors.ink, fontSize: 13, fontWeight: "600" },
-  detailChange: { color: theme.colors.mutedInk, fontSize: 11, textTransform: "capitalize" },
+  detailCopy: { flex: 1, flexDirection: "row", alignItems: "center", gap: theme.space.compact, minWidth: 0 },
+  detailLabel: { flexShrink: 1, color: theme.colors.ink, ...theme.type.label, fontWeight: "600" },
+  detailChange: { color: theme.colors.mutedInk, ...theme.type.caption, textTransform: "capitalize" },
   added: { color: theme.colors.forest },
   modified: { color: theme.colors.warningInk },
   removed: { color: theme.colors.error, textDecorationLine: "line-through" },
-  sourceScroll: { width: "100%", height: 180, backgroundColor: theme.colors.screenSurface },
-  sourceContent: { padding: 12, flexGrow: 0 },
-  sourceText: { flexShrink: 0, color: theme.colors.screenInk, fontFamily: theme.mono, fontSize: 12, lineHeight: 18 },
-  parseError: { width: "100%", paddingHorizontal: 12, paddingVertical: 4, color: theme.colors.error, fontSize: 12 },
+  sourceScroll: { width: "100%", height: theme.size.sourcePreview, backgroundColor: theme.colors.screenSurface },
+  sourceContent: { padding: theme.space.row, flexGrow: 0 },
+  sourceText: { flexShrink: 0, color: theme.colors.screenInk, fontFamily: theme.mono, ...theme.type.caption },
+  parseError: { width: "100%", paddingHorizontal: theme.space.row, paddingVertical: theme.space.tight, color: theme.colors.error, ...theme.type.caption },
   modal: { flex: 1, backgroundColor: theme.colors.paper },
-  modalHeader: { minHeight: 48, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 },
-  modalLink: { flex: 1, minHeight: 48, flexDirection: "row", alignItems: "center", gap: 8 },
-  modalLinkText: { flexShrink: 1, fontSize: 16, fontWeight: "600", color: theme.colors.forest },
-  modalTitle: { flex: 1, color: theme.colors.ink, fontSize: 16, fontWeight: "600" },
+  modalHeader: { minHeight: theme.size.target, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: theme.space.row },
+  modalLink: { flex: 1, minHeight: theme.size.target, flexDirection: "row", alignItems: "center", gap: theme.space.compact },
+  modalLinkText: { flexShrink: 1, ...theme.type.body, fontWeight: "600", color: theme.colors.forest },
+  modalTitle: { flex: 1, color: theme.colors.ink, ...theme.type.body, fontWeight: "600" },
 });

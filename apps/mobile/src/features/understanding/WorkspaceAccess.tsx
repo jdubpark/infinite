@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
-import { api, ApiError, connectionKey, watchRefusals, type Connection } from "../../api/client";
+import { api, ApiError, connectionKey, watchRefusals, type Connection, type ProjectGroupList } from "../../api/client";
 import { Button } from "../../components/Button";
 import { TopBar } from "../../components/Glass";
 import { theme } from "../../theme";
@@ -51,6 +51,19 @@ function close(connection: Connection, reason: Closed, workspaceId?: string) {
   void clearUnderstandingSummary(connection, workspaceId).catch(() => {});
 }
 
+export async function workspaceStatusAfter404(connection: Connection, workspaceId: string, error: ApiError) {
+  if (error.code === "project-group-not-found") return "missing";
+  if (error.code === "route-not-found") return "unsupported";
+  try {
+    const groups = await workspaceApi<ProjectGroupList>(connection, workspaceId, "/project-groups");
+    if (!groups.groups.some(group => group.id === workspaceId)) return "missing";
+    return error.code === "understanding-work" || error.code === "understanding-catalog" ? "present" : "unsupported";
+  } catch (cause) {
+    if (cause instanceof ApiError && [401, 403].includes(cause.status)) throw cause;
+    return "unknown";
+  }
+}
+
 export function WorkspaceAccess({ connection, workspaceId, children }: {
   connection: Connection; workspaceId: string; children: ReactNode;
 }) {
@@ -76,7 +89,7 @@ export function WorkspaceAccess({ connection, workspaceId, children }: {
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
-  notice: { padding: 20, gap: 16 },
-  title: { fontSize: 20, fontWeight: "600", color: theme.colors.ink },
-  body: { fontSize: 15, lineHeight: 22, color: theme.colors.secondaryInk },
+  notice: { padding: theme.space.group, gap: theme.space.inset },
+  title: { ...theme.type.title, fontWeight: "600", color: theme.colors.ink },
+  body: { ...theme.type.compact, color: theme.colors.secondaryInk },
 });

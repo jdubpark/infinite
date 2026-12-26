@@ -6,6 +6,7 @@ export function loadPhone() {
   const hooks = new URL("./react-hooks.ts", import.meta.url).href;
   const stubs: Record<string, string> = {
     "react-native": native,
+    "react-native-safe-area-context": native,
     "react-native-svg": native,
     "expo-crypto": native,
     "expo-secure-store": native,

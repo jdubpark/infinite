@@ -1,6 +1,6 @@
 ---
 name: Infinite
-description: A quiet working journal for persistent agent sessions.
+description: Native controls and readable records for persistent agent sessions.
 colors:
   canvas: '#eeeee7'
   paper: '#fafaf6'
@@ -34,304 +34,226 @@ colors:
   glass-rim: 'rgba(34,42,39,0.10)'
   scrim: 'rgba(24,30,27,0.28)'
 typography:
-  display:
-    fontFamily: Instrument Sans, sans-serif
-    fontSize: 43px
-    fontWeight: 500
-    lineHeight: 1.12
-    letterSpacing: -0.035em
-  headline:
-    fontFamily: Instrument Sans, sans-serif
-    fontSize: 34px
-    fontWeight: 500
-    lineHeight: 1.12
-    letterSpacing: -0.035em
-  session-title:
-    fontFamily: Instrument Sans, sans-serif
-    fontSize: 31px
-    fontWeight: 500
-    lineHeight: 1.12
-    letterSpacing: -0.035em
-  title:
-    fontFamily: Instrument Sans, sans-serif
-    fontSize: 18px
-    fontWeight: 600
-    letterSpacing: -0.02em
-  body:
-    fontFamily: Instrument Sans, sans-serif
-    fontSize: 15px
-    fontWeight: 400
-    lineHeight: 1.6
+  caption:
+    fontFamily: system-ui, sans-serif
+    fontSize: 12px
+    lineHeight: 16px
   label:
-    fontFamily: Instrument Sans, sans-serif
+    fontFamily: system-ui, sans-serif
     fontSize: 13px
-    fontWeight: 500
-  metadata:
-    fontFamily: Instrument Sans, sans-serif
-    fontSize: 12px
-    fontWeight: 400
+    lineHeight: 18px
+  compact:
+    fontFamily: system-ui, sans-serif
+    fontSize: 14px
+    lineHeight: 20px
+  body:
+    fontFamily: system-ui, sans-serif
+    fontSize: 16px
+    lineHeight: 24px
+  heading:
+    fontFamily: system-ui, sans-serif
+    fontSize: 18px
+    lineHeight: 24px
+  title:
+    fontFamily: system-ui, sans-serif
+    fontSize: 20px
+    lineHeight: 24px
   screen:
-    fontFamily: ui-monospace, SFMono-Regular, Menlo, monospace
-    fontSize: 12px
-    fontWeight: 400
-    lineHeight: 1.7
+    fontFamily: system-ui, sans-serif
+    fontSize: 24px
+    lineHeight: 32px
+  large:
+    fontFamily: system-ui, sans-serif
+    fontSize: 34px
+    lineHeight: 44px
 rounded:
+  none: 0px
+  badge: 2px
+  small: 4px
   control: 8px
-  native-message: 10px
   panel: 12px
-  pairing-sheet: 16px
-  native-card: 16px
-  native-sheet: 28px
   capsule: 999px
 spacing:
+  none: 0px
+  micro: 2px
+  tight: 4px
+  iconGap: 6px
   compact: 8px
-  label: 12px
-  control-x: 18px
-  inset: 20px
+  iconInset: 10px
+  row: 12px
+  inset: 16px
+  group: 20px
   section: 24px
-  detail-x: 42px
+  roomy: 28px
+  block: 32px
+  wide: 40px
   spacious: 48px
+  open: 56px
 components:
   button-primary:
     backgroundColor: '{colors.forest}'
     textColor: '{colors.white}'
+    typography: '{typography.body}'
     rounded: '{rounded.control}'
-    padding: 13px 18px
-  button-icon:
-    backgroundColor: transparent
-    textColor: '{colors.ink}'
-    rounded: '{rounded.control}'
-    size: 44px
+    padding: 12px 16px
   button-secondary-native:
     backgroundColor: '{colors.secondary-surface}'
     textColor: '{colors.secondary-ink}'
+    typography: '{typography.body}'
     rounded: '{rounded.control}'
-    padding: 13px 18px
+    padding: 12px 16px
   field:
-    backgroundColor: '{colors.paper}'
-    textColor: '{colors.ink}'
-    rounded: '{rounded.control}'
-    padding: 13px 14px
-  session-row:
-    backgroundColor: transparent
-    textColor: '{colors.ink}'
-    rounded: '{rounded.control}'
-    padding: 16px 14px
-  session-row-selected:
-    backgroundColor: '{colors.selected-row}'
-    textColor: '{colors.ink}'
-    rounded: '{rounded.control}'
-    padding: 16px 14px
-  tab:
-    backgroundColor: transparent
-    textColor: '{colors.muted-ink}'
-    padding: 15px 0 16px
-  tab-selected:
-    backgroundColor: transparent
-    textColor: '{colors.forest}'
-    padding: 15px 0 16px
-  screen-snapshot:
-    backgroundColor: '{colors.screen-surface}'
-    textColor: '{colors.screen-ink}'
-    typography: '{typography.screen}'
-    rounded: '{rounded.panel}'
-    padding: 22px
-  pairing-sheet:
-    backgroundColor: '{colors.paper}'
-    rounded: '{rounded.pairing-sheet}'
-    padding: 48px
-  terminal-panel:
-    backgroundColor: '{colors.terminal-surface}'
-    textColor: '{colors.terminal-ink}'
-    rounded: '{rounded.panel}'
-    padding: 18px
-  composer:
     backgroundColor: '{colors.white}'
     textColor: '{colors.ink}'
-    rounded: '{rounded.panel}'
-    padding: 8px
-  native-glass-control:
-    backgroundColor: '{colors.glass}'
-    textColor: '{colors.ink}'
-    rounded: '{rounded.capsule}'
-    size: 42px
+    typography: '{typography.body}'
+    rounded: '{rounded.control}'
+    padding: 12px 16px
   native-status-chip:
     backgroundColor: '{colors.white}'
     textColor: '{colors.ink}'
+    typography: '{typography.label}'
     rounded: '{rounded.capsule}'
-    padding: 0 9px
+    padding: 4px 8px
   native-sheet:
     backgroundColor: '{colors.paper}'
-    rounded: '{rounded.native-sheet}'
-    padding: 8px 12px
+    rounded: '{rounded.panel}'
 ---
 
-# Design System: Infinite
+# Infinite design system
 
 ## Overview
 
-The web client was removed on 2026-12-22 (see `PRODUCT.md`). Rules and tokens labelled "web" in this document describe that removed client. They stay as the reference that the native clients adapted, and they bind no current code. The native rules are the ones in force.
+Infinite uses [Fluent 2](https://fluent2.microsoft.design/layout) for mobile layout, spacing, type and shape. A person checking an agent on a phone needs to see the current record, its freshness and any pending decision together. The four-unit scale keeps related actions close together. The [type scales](https://fluent2.microsoft.design/typography) use system fonts on Android and iOS.
 
-**Creative North Star: "Working journal"**
-
-Infinite presents persistent agent work as a readable record: a warm sheet, dark ink, ruled session rows, and forest-green controls. The visual density leaves room around titles while keeping process state, recorded output, and steering controls close together. The same restrained materials carry pairing, an empty workspace, a busy session list, and a long recording.
-
-This is a code-led description of the local prototype, merged from the earlier design note. The working-journal direction is an implementation assumption, not a user-approved brand or attended visual choice. The reproduced concept-seed evidence is preserved verbatim in `.impeccable/concept-seed.txt` (seed `7872f499`, assigned grounded index `6`). That evidence does not establish an original candidate list, challenger evaluation, or visual approval; none is reconstructed here.
-
-### THESIS
-
-Make returning to a persistent session feel like reopening a working record: identify the session, read what the host last reported, then give the process a direction. State and freshness remain legible alongside the content they qualify.
-
-### OWN-WORLD
-
-Warm paper, restrained green, lightly curved controls, and rules between records define the world. Instrument Sans gives the web client its voice; native screens use the system typeface on Android and iOS. Monospace identifies terminal content and stable session IDs. Tonal panels provide depth without ornamental shadows.
-
-### STORY
-
-An unpaired device starts with a host connection. A paired device opens the session list. Selecting a session exposes its title, provider, process state, execution location, and the recorded work. Catch up, terminal or recording, and context are views of the same session. The composer stays available below the record when the device has steering access.
-
-### FIRST VIEWPORT
-
-Desktop opens with a session rail beside the overview; a selected session replaces the overview with its detail and composer. The rail includes host type, connection state, and the last successful check time. Narrow web layouts and the native phone show the list first, then a single detail view. Session titles lead; provider and status appear underneath. Native detail also shows the host address and last successful check time.
-
-### FORM
-
-Use a continuous sheet, horizontal rules, compact metadata, and softly rounded controls. The reusable signature is the stable session frame around interchangeable record views. Web view entry uses a brief blur-to-clear transition only when reduced motion is not requested. Native interaction uses immediate pressed feedback and standard phone navigation.
+Keep the phone's warm sheet, dark ink, ruled rows and forest controls. Keep the Mac's dark palette and native window controls. The web client retired on 2026-12-22. Its viewport rules no longer apply. The visual direction comes from the existing code. The [concept seed](.impeccable/concept-seed.txt) records its origin. It does not establish visual approval.
 
 Native screens put the current record first. Plain icons handle navigation. The main action uses a forest fill. A labeled picker opens a sheet for less frequent choices. The sheet leaves room for the keyboard and system navigation.
 
-**Key Characteristics:**
+### Comparison of the six guides
 
-- Warm sheet and canvas with ink-led hierarchy.
-- Ruled session records with provider, state, and a short stable ID.
-- Separate connection freshness, process state, and delivery receipts.
-- A persistent composer below interchangeable record views.
-- Instrument Sans on web and deliberate native system typography on Android.
+The figures below describe each source. Infinite uses the Fluent scale for layout. Breakpoints are lower bounds. Web values use CSS pixels.
+
+| System | Grid and adaptation | Spacing, alignment and hierarchy |
+| --- | --- | --- |
+| [Apple HIG](https://developer.apple.com/design/human-interface-guidelines/layout) | Use the safe area, readable content guides and horizontal and vertical size classes. Compact and regular depend on the available space. | Use system margins and align related labels along their leading edge. Keep primary content first. Let larger text reflow. Apple gives no single numeric spacing scale for all its platforms. |
+| [Material 3](https://m3.material.io/foundations/layout/canonical-examples/overview) | Feed, list and detail, and supporting panes can change the column count and pane placement. Retain selection on resize. [Window widths](https://m3.material.io/foundations/layout/breakpoints) change at 600, 840, 1200 and 1600 dp. | [Grid examples](https://m3.material.io/foundations/layout/grids-spacing) align content across columns. Compact margins start at 16 dp and medium margins at 24 dp. Give the primary pane more space. |
+| [Fluent 2](https://fluent2.microsoft.design/layout) | Use a baseline grid for rows, a single column for reading, or a column or modular grid for comparison. Fixed and fluid regions can share a window. Widths start at 320, 480, 640, 1024, 1366 and 1920. | Use 4-unit steps with 2, 6 and 10 for fine alignment. The full ramp spans 0 through 56. Align text and reserve more space around a change of subject. |
+| [Carbon](https://carbondesignsystem.com/building-blocks/foundations/spacing/overview) | The [2x grid](https://carbondesignsystem.com/elements/2x-grid/overview/) uses 4, 8 or 16 columns. Widths start at 320, 672, 1056, 1312 and 1584. | The scale is 2, 4, 8, 12, 16, 24, 32, 40, 48, 64, 80, 96 and 160. Let the parent set gaps between siblings. Use larger gaps to separate dense sections. |
+| [Atlassian](https://atlassian.design/foundations/spacing/) | Its [grid](https://atlassian.design/foundations/grid/) uses 2, 6 or 12 columns. Widths start at 320, 480, 768, 1024, 1440 and 1768. | The 8-unit base gives 0, 2, 4, 6, 8, 12, 16, 20, 24, 32, 40, 48, 64 and 80. Repeat the same inset for peers. Use 12 or 16 for gutters. |
+| [Ant Design](https://ant.design/docs/spec/layout/) | Its [24-column grid](https://ant.design/components/grid/) changes at 576, 768, 992, 1200, 1600 and 1920. A fixed sidebar can sit beside fluid content. | Use an 8-unit base. Align blocks to common edges, hold gutters steady as columns grow and group actions near their content. |
+
+### Token ownership
+
+[apps/design-tokens.json](apps/design-tokens.json) defines shared spacing, corner radii, width thresholds, icon sizes and stroke widths. React Native reads it through [layout.ts](apps/mobile/src/layout.ts). [theme.ts](apps/mobile/src/theme.ts) pairs type sizes with line heights and names mobile component sizes. Feed keeps its appearance settings and uses the same measurements.
+
+Phone measurements use logical units. The frontmatter and [design preview](.impeccable/design.json) show the Android defaults at normal text size.
+
+The mobile linter rejects literal sizes in common style properties and icon props. The [contract tests](tests/mobile-design-tokens.test.ts) check the tab targets and the reading column at different widths and text scales. Run them with `infinite-check -- node --import tsx --test tests/mobile-design-tokens.test.ts`.
 
 ## Colors
 
-Forest green sits within a warm neutral palette; state colors identify actual operational conditions. The frontmatter owns the exact values. The sidecar’s generated tonal ramps are preview metadata, not additional implemented palette tokens.
-
-### Primary
-
-- **Forest** (`forest`): primary actions, selected tabs, caret, connection text, and delivery receipts.
-- **Running green** (`running`): the small running or connected indicator, paired with a text label.
-- **Focus green** (`focus`): web keyboard outlines and the composer focus boundary.
-
-### Neutral
-
-- **Warm canvas** (`canvas`): desktop rail and the ground around the pairing sheet.
-- **Paper** (`paper`): the main sheet, form fields, and native safe area.
-- **Ink / muted ink** (`ink`, `muted-ink`): titles and controls versus supporting metadata.
-- **Rule / field rule** (`rule`, `field-rule`): quiet content divisions versus editable boundaries.
-- **Selected row** (`selected-row`): the active web session in the rail.
-- **Secondary surface / ink** (`secondary-surface`, `secondary-ink`): native secondary controls and pressed rows.
-- **Screen surface / ink** (`screen-surface`, `screen-ink`): readable captured output and shared-context panels.
-- **White** (`white`): primary-button text and the web composer interior.
-- **Placeholder** (`placeholder`): empty-field prompts on both clients.
-- **Terminal surface / ink** (`terminal-surface`, `terminal-ink`): the web terminal replay only.
-- **Instrument canvas / ink** (`instrument-canvas`, `instrument-ink`, `instrument-muted-ink`): the web Swarm view only. Its variables are scoped to that view.
-- **Agent state colours** (`state-needs-you`, `state-in-review`, `state-working`, `state-fault`): agent marks on the instrument canvas. Waiting, queued, reported, and stopped use neutral inks. Every state also has its own shape.
-
-Warnings use `warning-surface` with `warning-ink`; errors use `error`. Provider initials in the web overview have muted provider-specific fills. Those small identification accents do not define separate product themes.
+On the phone, use `paper` for the reading surface and `canvas` around it. Use `ink` for content and `mutedInk` for supporting text. Use `forest` for the primary action and selected tab. Use `rule` between records and `fieldRule` around editable fields. Warnings use `warningInk` on `warningSurface`. Errors use `error`. The terminal uses its own dark surface. Mac uses the [native palette](apps/macos/Sources/InfiniteDesktop/Glass.swift) for the same roles.
 
 **The State With Words Rule.** Pair operational color with a readable state label. A green indicator alone cannot establish freshness, successful execution, or task completion.
 
 ## Typography
 
-**Display Font:** Instrument Sans, with sans-serif fallback, on web.
-**Body Font:** Instrument Sans on web; platform system typography on native.
-**Label/Mono Font:** UI monospace, SFMono-Regular, Menlo, monospace on web; Menlo on iOS and monospace on Android for recorded output and IDs.
-
-The web face uses moderate weights and tight title spacing. Native keeps the same hierarchy through the platform font as a deliberate adaptation. The frontmatter describes the web hierarchy; native sizes below are React Native logical font sizes and remain subject to system font scaling.
-
-### Hierarchy
-
-- **Display:** the desktop overview uses `display`; web pairing uses a slightly smaller title (42px, line-height 1.1). Native pairing uses a title (39, line-height 44, weight 500).
-- **Headline:** `headline` supplies the web form heading; `session-title` supplies desktop session detail. Narrow detail uses a smaller title (27px). Native titles use the compact roles below.
-- **Title:** `title` anchors web subsections. Native subsections use an 18-size, weight-500 title; native list rows use a 17-size, weight-500 title.
-- **Body:** `body` sets the web base. Native prose uses size 15 with line-height 24. Dense web activity and context text use smaller body text (13px).
-- **Label:** `label` describes view and section labels. Supporting metadata uses `metadata`, with denser event and receipt text (11px). Native metadata uses size 12 with line-height 17.
-- **Native compact roles:** home list screens use a 28-size, weight-700 title; detail titles use 22, weight 600; list rows use a 15-size, weight-600 title over one line of 13-size activity.
-- **Screen:** `screen` preserves terminal formatting. Narrow web snapshots use smaller text (11px); native snapshots use size 11 with line-height 19.
-
 **The Title First Rule.** Put the session title before provider and status metadata. Keep process qualifiers subordinate without hiding them.
 
-**The Record Type Rule.** Use monospace for captured output, code, and stable IDs. Ordinary navigation and prose retain the client’s body face; time labels use tabular figures where the web source specifies them.
+Apply a complete type role. Each pair gives the font size and line height at the default text scale. Keep the platform's letter spacing. Allow text to scale and wrap. Hide optional icons when labels need the space.
+
+| Role | Android | iOS | Use |
+| --- | --- | --- | --- |
+| `caption` | 12/16 | 12/16 | Counters and supporting details |
+| `label` | 13/18 | 13/18 | Timestamps, status and captions |
+| `compact` | 14/20 | 15/20 | Dense rows, tabs and field labels |
+| `body` | 16/24 | 17/22 | Messages, input and actions |
+| `heading` | 18/24 | 20/25 | Section headings |
+| `title` | 20/24 | 22/28 | Record titles |
+| `screen` | 24/32 | 28/34 | Screen titles |
+| `large` | 34/44 | 34/41 | Pairing heading and key totals |
+
+Keep code, terminal output and stable identifiers in monospace. Use tabular figures for changing numbers and align each amount to the trailing edge of its column.
 
 ## Layout
 
-Desktop uses a two-column grid: a session rail (264px) and a flexible main sheet. At the compact desktop breakpoint (1000px and below), the rail narrows (225px) and detail insets reduce. At the phone breakpoint (700px and below), list and detail become separate full-height views with a back control. Wide detail views increase horizontal insets at 1500px. These exact media queries are recorded in the sidecar.
+### Grid and breakpoints
 
-The main sheet contains a top bar, session heading, view tabs, a scrolling record body, and a composer that does not shrink. The overview has a bounded width (1020px); creation and context content are narrower (760px). There is no separate contextual side panel in the current build: context occupies a tab within session detail.
+| Available width | Phone layout |
+| --- | --- |
+| Below 480 | Keep one column inside the safe area. With three or more segments, hide optional glyphs and move any counts under their labels. Keep actions and freshness visible. |
+| 480 through 639 | Keep one column. Let segmented controls show inline counts when text fits. Center sheets and limit them to 480. |
+| 640 and above | Center the navigation stack and reading views at a maximum of 640. A full-screen map may use the whole window for zooming. |
 
-Native uses safe-area-aware list and detail screens with standard route navigation. Pairing scrolls when space is constrained; a saved connection bypasses pairing on return. Detail has a scrolling record area above the composer. Command keys wrap onto further rows as needed. Native tabs and buttons have a minimum target of 48 logical units, reached through hit slop where a compact control draws smaller; web icon, tab, and command controls have a minimum 44px target. Primary web buttons and fields are taller (46px minimum), and native pairing fields are at least 50 logical units tall.
+For text-sensitive controls, `fitsInline` divides the reading width by the text scale, with a minimum scale of one. At 1.3 scale a 480-unit window uses compact controls. At 640 they fit inline. The larger Fluent thresholds of 1024, 1366 and 1920 name width classes. They add no extra phone columns.
 
-The Feed title opens its views and settings. The compose button sits in the top bar so it leaves the posts and their actions clear. The Feed settings sheet offers Auto, Light and Dark. The phone applies the choice to the Feed, its detail screens and its controls. Auto follows the appearance reported by the app. `apps/mobile/app.json` still requests light appearance at the app level. App-wide dark mode, tablet layouts and native iPhone runtime verification remain future work. The dark terminal replay panel is a content surface, not an alternate app theme. The local Android review verified legibility at 1.3 font scale and under OS dark appearance, with the app remaining light and command controls wrapping.
+### Alignment and whitespace
 
-**The Stable Frame Rule.** Keep the selected session and composer in place when switching between its record views. Let the record body scroll independently of the steering controls.
+Put titles, labels and record text on a common leading edge. Align text in adjacent columns by its first baseline. Center an icon in its control and align the control to the row. Reserve the same column for the header and each value. Let the parent set the space between siblings.
+
+| Space tokens | Values | Relationship |
+| --- | --- | --- |
+| `none`, `micro`, `tight` | 0, 2, 4 | Use no gap between ruled rows. Keep metadata beside its title. |
+| `iconGap`, `compact`, `iconInset` | 6, 8, 10 | Account for space inside an icon. Keep its label close. |
+| `row`, `inset` | 12, 16 | Use row padding inside controls and a common outer edge for a list. |
+| `group`, `section`, `roomy` | 20, 24, 28 | Separate field groups, sections and the pairing title. |
+| `block`, `wide`, `spacious`, `open` | 32, 40, 48, 56 | Separate major regions or leave space around a short form. |
+
+Keep the space inside a group smaller than the space before the next group. Prefer a gap over a new panel. Let the record scroll above the composer. Preserve the selection and the position of the controls when the record changes.
 
 ## Elevation & Depth
 
-The web client uses no decorative shadows. Canvas, paper, selected-row fills, pale output panels, and single-pixel rules separate regions. The terminal replay is the deepest tonal surface. Keyboard focus adds an outline to the active control; it does not lift the control or alter the page geometry. On native, only floating controls and sheets carry the shared lift; records, rows, and cards stay flat.
-
-**The Tonal Depth Rule.** Use the existing sheet, inset panel, selection fill, and divider roles to separate content. Preserve their hierarchy before adding a new surface treatment.
+Use a rule, a selected row or a pale inset surface to separate records. Reserve the shared lift for floating controls and sheets. Keep the terminal, Swarm seats and graph nodes flat. Preserve the contrast of each state when transparency or motion is reduced.
 
 ## Shapes
 
-Controls and web session rows share the `control` radius. Captured output, context blocks, provider initials, the terminal shell, and the web composer share the `panel` radius. The pairing sheet has a broader `pairing-sheet` radius. The native message field uses `native-message` rounding. Status dots remain small circles with adjacent labels.
+Use the [Fluent corner scale](https://fluent2.microsoft.design/shapes/). Use `none` for adjoining edges, `badge` (2) for thin bars, `small` (4) for small surfaces, `control` (8) for fields and buttons, and `panel` (12) for sheets and grouped content. Use `capsule` for circles and pills. Its large value lets the renderer clamp the curve to the shorter side.
 
-Dividers follow the content width. Session records remain rows rather than elevated cards. Fields have a visible one-pixel boundary; selected web tabs use a two-pixel underline. Web UI icons are line SVGs. Native icons use custom SVG paths on a 24-unit grid. Selected tabs use filled shapes. A dashed circle marks backlog and an empty circle marks to do. Progress fills in quarters. Review uses a check ring. Done uses a filled check. Attention, blocked, and cancelled use filled marks. Native buttons have rounded corners. Status chips stay compact. A forest underline marks the selected segment. An icon-only control carries an accessibility label, and a status icon stays beside its state words. The Linear chip is the exception: its icon carries the issue state beside the issue identifier, and the state is spoken in its accessibility label.
+Native icons use custom SVG paths on a 24-unit grid. Selected tabs use filled shapes. A dashed circle marks backlog and an empty circle marks to do. Progress fills in quarters. Review uses a check ring. Done uses a filled check. Attention, blocked and cancelled use filled marks. The Linear chip pairs the issue state icon with its identifier and includes the state in its accessibility label.
 
 ## Components
 
-### Buttons
+### Controls
 
-Primary controls are filled forest green with white text and softly curved corners. Web primary buttons use the frontmatter padding and a minimum 46px height; native buttons use the same inset proportions with a minimum 48 logical-unit height. Native secondary controls use a pale surface and darker green text. Web icon and command buttons use a transparent surface.
+Choose a role by its job. A touch target and a major section gap happen to share a value. Changing one must leave the other intact.
 
-Web button background transitions last 140ms with ease-out; hover darkens the existing fill slightly. A three-pixel focus outline sits three pixels outside standard web controls. Disabled web buttons reduce opacity to one half. Native buttons use 0.72 opacity while pressed and 0.45 when disabled. A busy button shows a spinner and ignores further taps. Pressed rows use the secondary surface. These state treatments are captured in the sidecar snippets.
+| Phone role | Logical units | Behavior |
+| --- | --- | --- |
+| `icon.inline`, `small`, `action`, `tab`, `feature` | 12, 16, 20, 24, 32 | Keep the visual mark separate from its touch target. Give icon buttons an accessible name. |
+| `size.target` | 48 | Use as the minimum touch target. Extend the hit area for smaller visible buttons. |
+| `size.field`, `bar`, `row` | 52, 56, 64 | Let fields and rows grow for wrapped labels. Add safe area space to the tab bar. |
 
-### Cards / Containers
-
-The pairing sheet is the only broad standalone sheet container. Session lists rely on rows and rules. Screen and context panels use the pale screen surface; terminal replay uses the dark terminal surface. All remain flat. A snapshot wraps long output, preserves whitespace, and scrolls when it reaches its available height.
-
-### Inputs / Fields
-
-Web fields use the paper surface, field rule, control radius, and green caret. Native pairing fields keep the visible outline on the paper screen. Labels remain visible above their fields. Errors appear as text adjacent to the affected form or composer.
-
-The web composer is a white inset within the paper sheet. It receives a shared focus outline so the textarea and send button read as one input area. The native message field has its own rounded outline beside a text-labeled Send or Retry control. An uncertain send retains the input for an explicit retry; controls visually disable when the session cannot be steered.
+A primary action uses forest and white. A secondary action uses pale green and dark ink. A busy button keeps its spinner in the icon slot and ignores repeat taps. Keep labels above their fields. Put errors beside the field or composer. Let command keys wrap. Keep an uncertain message available for explicit retry.
 
 ### Navigation
 
-The desktop session rail identifies each record with title, provider, text state, and an eight-character stable ID. The selected row gains a quiet fill. The overview and list remain useful before a session is selected.
-
-The phone opens on Board. The bottom tabs also lead to Sessions, Swarm, Feed and Understand. The Board project filter opens a searchable list for larger workspaces. The machine menu holds connection settings. Sessions groups records by state and folds stopped groups. Search also finds sessions that belong to a team. The Sessions title opens the list of views and machine tools. A waiting request in another list has a direct link. The creation button follows the selected list of sessions, teams or goals.
+The phone opens on Board. The bottom tabs also lead to Sessions, Swarm, Feed and Understand. At the default caption size, reserve 56 units for Sessions and 80 for Understand. The other three tabs each need a 48 unit target. The labels grow at the same rate until the row fills or the text reaches 150%. The Board project filter opens a searchable list for larger workspaces. The machine menu holds connection settings. Sessions groups records by state and folds stopped groups. Search also finds sessions that belong to a team. The Sessions title opens the list of views and machine tools. A waiting request in another list has a direct link. The creation button follows the selected list of sessions, teams or goals.
 
 Understand opens a workspace on its architecture. A repository picker appears when the workspace contains several repositories. A linked diagram node opens the component directly. On narrow screens a large diagram previews the first connections. Its full map opens at a readable scale. Fit shows the entire graph. The Sections menu leads to the component index, work records, projects and plans, delivery and maintenance. Back returns to the previous view. An offline saved overview only shows the workspace and repository labels and states.
 
 The owner directs a team through its coordinator. A team agent's session links to the team. An approval that needs a person appears on the team with the coordinator's reason. The overview keeps pending approvals visible and groups progress and team controls separately.
 
-Native copy stays terse. Icons, counts, and chips carry state; sentences remain only where a decision or an honesty qualifier needs them, shortened to markers such as "agent claim", "not approval", and "Offline · last received".
+Native copy stays terse. Icons, counts, and chips carry state. Sentences remain only where a decision or an honesty qualifier needs them, shortened to markers such as "agent claim", "not approval", and "Offline · last received".
 
-The web workspace navigation leads with Swarm, the landing view, followed by Sessions, Decisions, Teams, Goals, and Cost, three to a row. Decisions names in words how many decisions wait on a person, under its label, and shows no count when none wait, or when the queue read fails or goes stale.
+The Feed title opens its views and settings. The compose button sits in the top bar so it leaves the posts and their actions clear. The Feed settings sheet offers Auto, Light and Dark. The phone applies the choice to the Feed, its detail screens and its controls. Auto follows the appearance reported by the app. `apps/mobile/app.json` still requests light appearance at the app level.
 
-Web detail exposes Catch up, Full terminal, and Context. Native sessions open on Chat. The top bar lets the reader switch to Activity, Files, Context and Details. Session controls live in Details. Resume and unconfirmed requests stay visible in Chat. Native team detail has Overview, Tasks, Agents and Activity.
+Native sessions open on Chat. The top bar lets the reader switch to Activity, Files, Context and Details. Session controls live in Details. Resume and unconfirmed requests stay visible in Chat. Native team detail has Overview, Tasks, Agents and Activity.
 
-### Session Record and Composer
+### Session record and composer
 
-The session heading starts with the title, then provider and process state. Execution location and process ID remain nearby. Web catch-up pairs the current screen with recent control activity and labels stale snapshots. Native detail includes the host address and successful check time. Connection warnings remain distinct from the process state shown in the record.
+The session heading starts with the title, then provider and process state. Keep the execution location and host check time nearby. Connection warnings remain distinct from the process state shown in the record.
+
+The app measures keyboard overlap once around the navigation stack. Both phone platforms hide the bottom tabs during text entry. Each native modal has its own window and handles the keyboard there. A screen inside the stack must not add the keyboard height again.
+
+Below 480 units of available height, Chat and Terminal keep the message field compact. They reserve one touch target for the record when it fits above a row of controls. When larger text leaves too little width for the message and its controls, the controls move below the field. Connection and dictation notices can scroll below the title. When the screen cannot fit both a notice and a row of controls above the keyboard, the notices scroll with the composer.
 
 A delivery receipt sits immediately above the composer. It describes delivery to the terminal and explicitly leaves agent execution unconfirmed. View-only devices do not receive active steering controls. Context carries its version and source explanation. These labels are part of the visual hierarchy because they determine how confidently the user can act.
 
-### Swarm View
+### Swarm and terminal
 
-The Swarm view is the web client's instrument surface: a dark canvas, monospace labels, marks and numerals in place of prose. It is the one web view that leaves the paper sheet, and its palette is scoped to it. See [Swarm view](docs/swarm.md) for what each mark means.
+Keep [Swarm](docs/swarm.md) marks stable between polls. Pair each state with a distinct shape and an accessible name. Leave room for stale status. Preserve the ordering and position of unchanged agents.
 
-The canvas is flat content that runs edge to edge: lanes, tiles, and graph nodes carry no shadow and no blur. Controls that act on the whole view float above it as glass and content scrolls under them: the vitals strip, the view switch, the focus toggle, the legend, and the inspector. Web glass is a translucent fill with backdrop blur and saturation, a light rim with a brighter top edge, and one shared lift. Shapes are capsules. Glass never sits on glass. With reduced transparency, or without backdrop-filter support, glass becomes an opaque fill with the same rim.
-
-Agent state is carried by shape and colour together: filled disc for working, half disc for waiting, ringed disc with a mark for needs you, ringed disc for in review, dashed outline for queued, hollow disc for reported, small square for stopped, diamond for fault. The legend is always visible, each mark has an accessible name, and its tooltip states the state in words. This is how the view meets the State With Words rule while staying nearly free of text.
-
-Every region keeps its size. A blank slot keeps its space, rows keep their order between polls, and graph nodes keep their position when only state changes. A stale feed dims the canvas and fills a status slot that is always present.
+The terminal and [CLI](packages/tui/src/theme/tokens.ts) measure output in character cells. Keep terminal font metrics, pixel art, vector coordinates and graph geometry within their renderers. Apply the shared tokens to surrounding controls and insets.
 
 ## App icon and mark
 
@@ -339,26 +261,11 @@ The mark is an infinity loop left open at its upper right, with a live dot in th
 
 App icons show a paper loop and a mint dot (`#8fe3b5`) on forest. The splash screen shows the mark on the paper sheet. Android's themed icon and the notification icon are white silhouettes. Favicons, notifications, and Mac icons of 32 points or less use a heavier cut with a wider opening.
 
-`scripts/brand-icons.swift` draws every size from one geometry. Change the mark there and run `swift scripts/brand-icons.swift` on a Mac.
+`scripts/brand-icons.swift` draws every size from one geometry. Run `swift scripts/brand-icons.swift` on an enrolled Mac after changing the mark.
 
 ## Do's and Don'ts
 
-### Do:
-
-- **Do** keep the warm sheet, ink hierarchy, and forest primary action consistent across pairing, lists, and detail.
-- **Do** place session titles before provider and status, and retain short stable IDs in list rows.
-- **Do** show connection freshness separately from process status and input delivery.
-- **Do** keep layout still while status changes. A stale or offline warning appears only after the view has stayed stale for about three seconds, and then floats over content or lives in an existing status element. Time in a hidden tab does not count toward those seconds. A request in flight shows its busy state inside its own control. Receipts float and dismiss themselves, or sit in a slot that is always there. Controls still pause the moment a view goes stale.
-- **Do** preserve minimum 44px web and 48-unit native control targets, visible focus, and wrapping native command keys.
-- **Do** use platform system typography on native while preserving the web hierarchy and Instrument Sans identity.
-- **Do** respect reduced motion: web view entry has no blur animation when reduced motion is requested.
-
-### Don't:
-
-- **Don't** imply task completion from a running label, idle screen, connection indicator, or terminal delivery receipt.
-- **Don't** remove stale-view warnings while displaying cached session content.
-- **Don't** insert or remove lines, banners, or words in the flow for a temporary state such as loading, sending, a single failed poll, or a fresh receipt. Content should not jump up and down.
-- **Don't** substitute provider-colored page themes for the shared palette.
-- **Don't** treat the terminal’s dark surface or the Swarm instrument canvas as a delivered dark app theme. The instrument canvas belongs to the Swarm view only.
-- **Don't** put glass on Swarm content, draw an agent state with colour alone, or let a Swarm mark imply completion, approval, or a merge.
-- **Don't** describe the inferred working-journal direction or seed assignment as user-approved visual identity.
+- Use a named type, spacing, shape or component role. Preserve the sizing constraints of the existing Mac windows when choosing desktop widths. Add a missing role in the owning theme with a specific use. Keep measured content, safe area and keyboard offsets dynamic.
+- Keep the frame still while status changes. Show temporary progress inside the existing control. Pause controls as soon as the view goes stale. Show the warning after about three visible seconds in a reserved slot or overlay. Exclude time in a hidden tab.
+- Keep stale warnings with cached records. Distinguish a host check, process state and delivery receipt. None proves task completion, approval or merge.
+- Keep provider accents local to their marks. Feed appearance and the dark terminal do not change the whole app's theme.

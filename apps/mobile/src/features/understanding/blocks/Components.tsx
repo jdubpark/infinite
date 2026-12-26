@@ -44,8 +44,8 @@ function ComponentCard({ item, onOpenComponent }: { item: ComponentChange; onOpe
       {item.taskIds.map(id => <Chip key={id} label={id} />)}
     </View> : null}
     {item.files.length ? <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} accessibilityLabel={`Files for ${item.name}`}
-      onPress={() => setOpen(value => !value)} hitSlop={8} style={styles.disclosure}>
-      <Glyph name={open ? "down" : "forward"} size={12} color={theme.colors.secondaryInk} />
+      onPress={() => setOpen(value => !value)} hitSlop={theme.space.compact} style={styles.disclosure}>
+      <Glyph name={open ? "down" : "forward"} size={theme.icon.inline} color={theme.colors.secondaryInk} />
       <Text style={styles.disclosureText}>Files</Text>
     </Pressable> : null}
     {open ? <View style={styles.stack}>

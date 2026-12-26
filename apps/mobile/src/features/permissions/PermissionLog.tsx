@@ -166,7 +166,7 @@ function FilterChip({ label, menu, selected, onPress }: { label: string; menu?: 
   return <Pressable accessibilityRole="button" accessibilityState={{ selected }} accessibilityLabel={menu ? `${menu}: ${label}` : undefined}
     onPress={onPress} style={({ pressed }) => [s.chip, selected && s.chipOn, pressed && s.pressed]}>
     <Text numberOfLines={menu ? 1 : undefined} style={[s.chipText, selected && s.chipTextOn]}>{label}</Text>
-    {menu ? <Glyph name="down" size={11} color={selected ? theme.colors.white : theme.colors.secondaryInk} /> : null}
+    {menu ? <Glyph name="down" size={theme.icon.inline} color={selected ? theme.colors.white : theme.colors.secondaryInk} /> : null}
   </Pressable>;
 }
 
@@ -197,42 +197,42 @@ function RateFigure({ label, rates }: { label: string; rates: Rates }) {
 
 function DecisionRow({ entry, detail, onPress }: { entry: Pick<DecisionEntry, "action" | "verdict" | "code" | "interruptClass">; detail: string; onPress: () => void }) {
   const action = entry.action.summary || entry.action.tool;
-  return <Pressable accessibilityRole="button" accessibilityLabel={`${verdictWords(entry)}: ${action}. ${detail}`} onPress={onPress} hitSlop={4} style={({ pressed }) => [s.row, pressed && s.pressed]}>
+  return <Pressable accessibilityRole="button" accessibilityLabel={`${verdictWords(entry)}: ${action}. ${detail}`} onPress={onPress} hitSlop={theme.space.tight} style={({ pressed }) => [s.row, pressed && s.pressed]}>
     <View style={[s.dot, { backgroundColor: verdictColors[entry.verdict] }]} />
     <View style={s.rowMain}>
       <Text style={s.action}>{action}</Text>
       <Text style={[s.verdict, { color: entry.verdict === "allow" ? theme.colors.secondaryInk : verdictColors[entry.verdict] }]}>{verdictWords(entry)}</Text>
       <Text style={s.detail}>{detail}</Text>
     </View>
-    <Glyph name="forward" size={12} color={theme.colors.mutedInk} />
+    <Glyph name="forward" size={theme.icon.inline} color={theme.colors.mutedInk} />
   </Pressable>;
 }
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
-  body: { paddingHorizontal: 16, paddingBottom: 28 },
-  title: { fontSize: 28, lineHeight: 34, fontWeight: "700", letterSpacing: -0.6, color: theme.colors.ink, marginTop: 4 },
-  filterGroup: { backgroundColor: theme.colors.paper, paddingVertical: 8, gap: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  filters: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  chip: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 48, minWidth: 48, maxWidth: "100%", paddingHorizontal: 14, borderRadius: theme.radius.control, backgroundColor: theme.colors.secondarySurface },
+  body: { paddingHorizontal: theme.space.inset, paddingBottom: theme.space.roomy },
+  title: { ...theme.type.screen, fontWeight: "700", color: theme.colors.ink, marginTop: theme.space.tight },
+  filterGroup: { backgroundColor: theme.colors.paper, paddingVertical: theme.space.compact, gap: theme.space.iconGap, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  filters: { flexDirection: "row", flexWrap: "wrap", gap: theme.space.compact },
+  chip: { flexDirection: "row", alignItems: "center", gap: theme.space.iconGap, minHeight: theme.size.target, minWidth: theme.size.target, maxWidth: "100%", paddingHorizontal: theme.space.inset, borderRadius: theme.radius.control, backgroundColor: theme.colors.secondarySurface },
   chipOn: { backgroundColor: theme.colors.forest },
-  chipText: { flexShrink: 1, fontSize: 13, fontWeight: "600", color: theme.colors.secondaryInk },
+  chipText: { flexShrink: 1, ...theme.type.label, fontWeight: "600", color: theme.colors.secondaryInk },
   chipTextOn: { color: theme.colors.white },
-  rates: { gap: 8, marginTop: 8 },
-  figures: { flexDirection: "row", flexWrap: "wrap", gap: 12 },
-  figure: { flexBasis: 136, flexGrow: 1, minWidth: 0, paddingVertical: 10, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  figureBody: { gap: 2 },
-  figureLabel: { fontSize: 13, fontWeight: "600", color: theme.colors.secondaryInk },
-  figureValue: { fontSize: 22, lineHeight: 28, fontWeight: "600", letterSpacing: -0.4, color: theme.colors.ink, fontVariant: ["tabular-nums"] },
+  rates: { gap: theme.space.compact, marginTop: theme.space.compact },
+  figures: { flexDirection: "row", flexWrap: "wrap", gap: theme.space.row },
+  figure: { flexBasis: theme.size.figureMin, flexGrow: 1, minWidth: 0, paddingVertical: theme.space.row, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  figureBody: { gap: theme.space.micro },
+  figureLabel: { ...theme.type.label, fontWeight: "600", color: theme.colors.secondaryInk },
+  figureValue: { ...theme.type.title, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
   sheetList: { flexGrow: 0 },
-  flag: { gap: 3, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  row: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  dot: { width: 8, height: 8, borderRadius: 4, alignSelf: "flex-start", marginTop: 6 },
-  rowMain: { flex: 1, minWidth: 0, gap: 3 },
-  action: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink },
-  verdict: { fontSize: 13, lineHeight: 18, fontWeight: "600" },
-  detail: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
+  flag: { gap: theme.space.tight, paddingVertical: theme.space.compact, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  row: { minHeight: theme.size.bar, flexDirection: "row", alignItems: "center", gap: theme.space.compact, paddingVertical: theme.space.row, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  dot: { width: theme.size.dot, height: theme.size.dot, borderRadius: theme.radius.capsule, alignSelf: "flex-start", marginTop: theme.space.iconGap },
+  rowMain: { flex: 1, minWidth: 0, gap: theme.space.tight },
+  action: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
+  verdict: { ...theme.type.label, fontWeight: "600" },
+  detail: { ...theme.type.label, color: theme.colors.mutedInk },
   pressed: { backgroundColor: theme.colors.secondarySurface },
-  older: { alignItems: "flex-start", gap: 6, paddingTop: 6 },
-  spinner: { marginTop: 20 },
+  older: { alignItems: "flex-start", gap: theme.space.iconGap, paddingTop: theme.space.iconGap },
+  spinner: { marginTop: theme.space.group },
 });

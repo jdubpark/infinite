@@ -1,6 +1,7 @@
 import { Linking, ScrollView, Text, View } from "react-native";
 import type { Basis, Inline, RichNode } from "@infinite/remote";
 import { BasisLabel } from "./BasisLabel";
+import { theme } from "../../../theme";
 import { styles } from "./styles";
 
 export function safeOpen(url: string) {
@@ -11,7 +12,7 @@ export function safeOpen(url: string) {
   }
 }
 
-const HEADING_SIZE = { 1: 20, 2: 17, 3: 15, 4: 14 } as const;
+const headings = { 1: theme.type.title, 2: theme.type.heading, 3: theme.type.body, 4: theme.type.compact } as const;
 
 export function RichText({ nodes, basis, compact = false }: { nodes: RichNode[]; basis?: Basis; compact?: boolean }) {
   return <View style={styles.stack}>
@@ -23,7 +24,7 @@ export function RichText({ nodes, basis, compact = false }: { nodes: RichNode[];
 function NodeView({ node, compact }: { node: RichNode; compact: boolean }) {
   switch (node.type) {
     case "heading":
-      return <Text style={[styles.heading, { fontSize: HEADING_SIZE[node.level] }]}>{inlines(node.inlines)}</Text>;
+      return <Text style={[styles.heading, headings[node.level]]}>{inlines(node.inlines)}</Text>;
     case "paragraph":
       return <Text style={compact ? styles.paragraphCompact : styles.paragraph}>{inlines(node.inlines)}</Text>;
     case "list":

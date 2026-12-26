@@ -67,25 +67,25 @@ export function ProjectCost({ connection, id }: { connection: Connection; id: st
 }
 
 function CostRow({ label, detail, total, onPress }: { label: string; detail?: string; total: Money; onPress: () => void }) {
-  return <Pressable accessibilityRole="button" accessibilityLabel={`Open ${label}: ${total.unpriced ? "at least " : ""}${usd(total.usd)}`} onPress={onPress} hitSlop={5} style={({ pressed }) => [s.row, pressed && s.pressed]}>
+  return <Pressable accessibilityRole="button" accessibilityLabel={`Open ${label}: ${total.unpriced ? "at least " : ""}${usd(total.usd)}`} onPress={onPress} hitSlop={theme.space.tight} style={({ pressed }) => [s.row, pressed && s.pressed]}>
     <View style={s.rowMain}><Text style={s.rowTitle}>{label}</Text>{detail ? <Text style={t.note}>{detail}</Text> : null}</View>
-    <MoneyText value={total} style={s.figure} /><Glyph name="forward" size={12} color={theme.colors.mutedInk} />
+    <MoneyText value={total} style={s.figure} /><Glyph name="forward" size={theme.icon.inline} color={theme.colors.mutedInk} />
   </Pressable>;
 }
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
-  empty: { padding: 30, alignItems: "center" },
-  halt: { marginHorizontal: 16, marginTop: 2 },
-  body: { paddingHorizontal: 16, paddingTop: 2, gap: 10, paddingBottom: 28 },
-  head: { gap: 4, paddingTop: 12 },
-  totalLabel: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
-  total: { fontSize: 34, lineHeight: 40, fontWeight: "600", letterSpacing: -0.8, color: theme.colors.ink, fontVariant: ["tabular-nums"] },
-  totalPrefix: { fontSize: 22, fontWeight: "500", letterSpacing: 0 },
-  chart: { gap: 8, marginTop: 4 },
-  row: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  rowMain: { flex: 1, minWidth: 0, gap: 2 },
-  rowTitle: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink },
-  figure: { flexShrink: 1, fontSize: 15, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
+  empty: { padding: theme.space.block, alignItems: "center" },
+  halt: { marginHorizontal: theme.space.inset, marginTop: theme.space.micro },
+  body: { paddingHorizontal: theme.space.inset, paddingTop: theme.space.micro, gap: theme.space.compact, paddingBottom: theme.space.roomy },
+  head: { gap: theme.space.tight, paddingTop: theme.space.row },
+  totalLabel: { ...theme.type.label, color: theme.colors.mutedInk },
+  total: { ...theme.type.large, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
+  totalPrefix: { ...theme.type.title, fontWeight: "500" },
+  chart: { gap: theme.space.compact, marginTop: theme.space.tight },
+  row: { minHeight: theme.size.bar, flexDirection: "row", alignItems: "center", gap: theme.space.compact, paddingVertical: theme.space.row, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  rowMain: { flex: 1, minWidth: 0, gap: theme.space.micro },
+  rowTitle: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
+  figure: { flexShrink: 1, ...theme.type.compact, fontWeight: "600", color: theme.colors.ink, fontVariant: ["tabular-nums"] },
   pressed: { backgroundColor: theme.colors.secondarySurface },
 });

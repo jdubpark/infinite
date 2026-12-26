@@ -1,3 +1,4 @@
+import { theme } from "../../theme";
 import { ActivityIndicator, StyleSheet } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useIsFocused } from "expo-router";
@@ -30,5 +31,5 @@ export default function FeedTab() {
 
 const styles = feedStyles((feedTheme) => StyleSheet.create({
   safe: { flex: 1, backgroundColor: feedTheme.colors.canvas },
-  loading: { marginTop: 100 },
+  loading: { marginTop: theme.space.open },
 }));

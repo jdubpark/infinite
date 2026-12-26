@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
-import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View, type LayoutChangeEvent } from "react-native";
-import { theme } from "../theme";
+import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, useWindowDimensions, View, type LayoutChangeEvent } from "react-native";
+import { readingWidth, theme } from "../theme";
 import { MicButton } from "../dictation/DictationControls";
 import type { Dictation } from "../dictation/useDictation";
 import { Button } from "./Button";
@@ -10,7 +10,7 @@ export type ComposerAccess =
   | { kind: "take"; holder?: string; busy: boolean; disabled?: boolean; onTake: () => void }
   | { kind: "held"; onRelease: () => void };
 
-const ONE_LINE = 32;
+const ONE_LINE = theme.type.compact.lineHeight + theme.space.iconInset + theme.space.iconInset + theme.space.row;
 const SHORT_TEXT = 24;
 
 function TakeStrip({ access }: { access: Extract<ComposerAccess, { kind: "take" }> }) {
@@ -27,8 +27,8 @@ function HeldRow({ onRelease }: { onRelease: () => void }) {
   return (
     <View style={s.held}>
       <View style={[s.dot, s.dotOn]} />
-      <Text style={s.heldText} numberOfLines={1}>You have control</Text>
-      <Pressable accessibilityRole="button" accessibilityLabel="Release control" onPress={onRelease} hitSlop={10} style={({ pressed }) => pressed && s.dim}>
+      <Text style={s.heldText}>You have control</Text>
+      <Pressable accessibilityRole="button" accessibilityLabel="Release control" onPress={onRelease} style={({ pressed }) => [s.releaseButton, pressed && s.dim]}>
         <Text style={s.release}>Release</Text>
       </Pressable>
     </View>
@@ -47,6 +47,7 @@ export function ControlDock({ access, onLayout }: { access: ComposerAccess; onLa
 
 export function Composer({
   canSteer,
+  compact,
   busy,
   pending,
   blocked,
@@ -61,6 +62,7 @@ export function Composer({
   dictation,
 }: {
   canSteer: boolean;
+  compact: boolean;
   busy: boolean;
   pending: boolean;
   blocked?: string;
@@ -75,7 +77,12 @@ export function Composer({
   dictation?: Dictation;
 }) {
   const [wrapped, setWrapped] = useState(false);
-  const tall = text.includes("\n") || (wrapped && text.length >= SHORT_TEXT);
+  const { width, fontScale } = useWindowDimensions();
+  const tools = Number(!pending || busy) + Number(Boolean(onInterrupt)) + Number(Boolean(dictation?.available));
+  const toolWidth = tools ? tools * theme.size.target + (tools - 1) * theme.space.compact + theme.space.iconGap : 0;
+  const fieldWidth = readingWidth(width) - 2 * (theme.space.row + theme.space.tight + StyleSheet.hairlineWidth) - toolWidth;
+  const tall = fieldWidth < theme.size.labelColumn * fontScale || (!compact && (text.includes("\n") || (wrapped && text.length >= SHORT_TEXT)));
+  const lineHeight = Math.ceil(theme.type.compact.lineHeight * fontScale);
   const change = (value: string) => {
     if (wrapped && value.length < SHORT_TEXT && !value.includes("\n")) setWrapped(false);
     onChangeText(value);
@@ -92,8 +99,8 @@ export function Composer({
   const send = busy
     ? <View accessible accessibilityRole="progressbar" accessibilityLabel={pending ? "Retrying delivery" : "Sending"} style={s.busyButton}><ActivityIndicator color={theme.colors.forest} /></View>
     : pending
-      ? <Button compact title="Retry" onPress={onSend} disabled={!canType || !text.trim()} />
-      : <GlassButton primary glyph="send" size={36} label="Send" onPress={onSend} disabled={!canType || !text.trim()} />;
+      ? null
+      : <GlassButton primary glyph="send" size={theme.size.iconButton} label="Send" onPress={onSend} disabled={!canType || !text.trim()} />;
   return (
     <View style={s.area} onLayout={onLayout}>
       <View style={s.box}>
@@ -105,20 +112,20 @@ export function Composer({
             multiline
             value={text}
             onChangeText={change}
-            onContentSizeChange={(event) => { if (!tall && event.nativeEvent.contentSize.height > ONE_LINE) setWrapped(true); }}
+            onContentSizeChange={(event) => { if (!compact && !tall && event.nativeEvent.contentSize.height > ONE_LINE) setWrapped(true); }}
             editable={editable}
-            placeholder={!canSteer ? "Reconnecting…" : blocked ? blockedPlaceholder : "Message agent"}
+            placeholder={!canSteer ? "Reconnecting…" : blocked ? blockedPlaceholder : compact ? "Message" : "Message agent"}
             placeholderTextColor={theme.colors.placeholder}
-            style={[s.message, tall && s.messageTall]}
+            style={[s.message, tall && s.messageTall, compact && { maxHeight: Math.max(theme.size.target, lineHeight + 2 * theme.space.tight), paddingVertical: theme.space.tight }]}
             textAlignVertical="top"
             maxLength={32000}
           />
-          <View style={[s.controls, tall && s.controlsWide]}>
-            {onInterrupt ? <GlassButton glyph="stop" size={36} label="Interrupt" onPress={onInterrupt} disabled={!canSteer || busy} /> : null}
-            {dictation ? <MicButton dictation={dictation} size={36} disabled={!editable} /> : null}
+          {tools > 0 ? <View style={[s.controls, tall && s.controlsWide]}>
+            {onInterrupt ? <GlassButton glyph="stop" size={theme.size.iconButton} label="Interrupt" onPress={onInterrupt} disabled={!canSteer || busy} /> : null}
+            {dictation ? <MicButton dictation={dictation} size={theme.size.iconButton} disabled={!editable} /> : null}
             {tall ? <View style={s.fill} /> : null}
             {send}
-          </View>
+          </View> : null}
         </View>
       </View>
       {children ? <View style={s.keys}>{children}</View> : null}
@@ -130,53 +137,51 @@ const s = StyleSheet.create({
   fill: { flex: 1 },
   dim: { opacity: 0.6 },
   area: {
-    paddingHorizontal: 12,
-    paddingTop: 6,
-    paddingBottom: 8,
+    paddingHorizontal: theme.space.row,
+    paddingTop: theme.space.iconGap,
+    paddingBottom: theme.space.compact,
   },
   box: {
-    padding: 5,
-    borderRadius: 24,
+    padding: theme.space.tight,
+    borderRadius: theme.radius.panel,
     backgroundColor: theme.colors.glass,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: theme.colors.glassRim,
     ...theme.lift,
   },
-  strip: { flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 9, minHeight: 36 },
-  stripText: { flex: 1, minWidth: 0, fontSize: 13, fontWeight: "600", color: theme.colors.ink },
-  dot: { width: 7, height: 7, borderRadius: 4, backgroundColor: theme.colors.placeholder },
+  strip: { flexDirection: "row", alignItems: "center", gap: theme.space.compact, paddingLeft: theme.space.compact, minHeight: theme.size.iconButton },
+  stripText: { flex: 1, minWidth: 0, ...theme.type.label, fontWeight: "600", color: theme.colors.ink },
+  dot: { width: theme.size.dot, height: theme.size.dot, borderRadius: theme.radius.panel, backgroundColor: theme.colors.placeholder },
   dotOn: { backgroundColor: theme.colors.running },
-  held: { flexDirection: "row", alignItems: "center", gap: 7, paddingLeft: 9, paddingRight: 8, paddingTop: 4, paddingBottom: 2 },
-  heldText: { flex: 1, fontSize: 12, fontWeight: "600", color: theme.colors.secondaryInk },
-  release: { fontSize: 12, fontWeight: "600", color: theme.colors.forest, paddingVertical: 8 },
+  held: { flexDirection: "row", alignItems: "center", gap: theme.space.compact, paddingLeft: theme.space.compact, paddingRight: theme.space.compact, paddingTop: theme.space.tight, paddingBottom: theme.space.micro },
+  heldText: { flex: 1, ...theme.type.caption, fontWeight: "600", color: theme.colors.secondaryInk },
+  releaseButton: { minHeight: theme.size.target, minWidth: theme.size.target, justifyContent: "center" },
+  release: { ...theme.type.caption, fontWeight: "600", color: theme.colors.forest, paddingVertical: theme.space.compact },
   hint: {
-    fontSize: 12,
-    lineHeight: 17,
+    ...theme.type.caption,
     color: theme.colors.warningInk,
-    paddingHorizontal: 9,
-    paddingTop: 4,
+    paddingHorizontal: theme.space.compact,
+    paddingTop: theme.space.tight,
   },
-  row: { flexDirection: "row", alignItems: "flex-end", gap: 6 },
+  row: { flexDirection: "row", alignItems: "flex-end", gap: theme.space.iconGap },
   column: { flexDirection: "column" },
-  controls: { flexDirection: "row", alignItems: "center", gap: 6 },
-  controlsWide: { paddingTop: 4 },
-  busyButton: { width: 36, height: 36, alignItems: "center", justifyContent: "center" },
+  controls: { flexDirection: "row", alignItems: "center", minHeight: theme.size.target, gap: theme.space.compact },
+  controlsWide: { paddingTop: theme.space.tight },
+  busyButton: { width: theme.size.target, height: theme.size.target, alignItems: "center", justifyContent: "center" },
   message: {
     flex: 1,
-    minHeight: 36,
-    maxHeight: 168,
-    paddingHorizontal: 10,
-    paddingVertical: 0,
-    marginVertical: 7,
-    fontSize: 15,
-    lineHeight: 21,
+    minHeight: theme.size.target,
+    maxHeight: theme.size.editorMax,
+    paddingHorizontal: theme.space.row,
+    paddingVertical: theme.space.iconInset,
+    ...theme.type.compact,
     color: theme.colors.ink,
   },
-  messageTall: { flex: 0, marginTop: 9, marginBottom: 4 },
+  messageTall: { flex: 0, marginTop: theme.space.compact, marginBottom: theme.space.tight },
   keys: {
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: 6,
-    paddingTop: 6,
+    gap: theme.space.iconGap,
+    paddingTop: theme.space.iconGap,
   },
 });

@@ -1,16 +1,16 @@
 import {
   ActivityIndicator,
-  Alert,
   ScrollView,
   StyleSheet,
   Text,
   View,
 } from "react-native";
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 import { useRouter } from "expo-router";
 import { PROVIDER_NAMES } from "@infinite/attention";
 import {
   api,
+  connectionHost,
   connectionKey,
   type Connection,
   type Me,
@@ -18,14 +18,14 @@ import {
 } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import { Button } from "../../components/Button";
-import { useKeyboardPadding } from "../../components/keyboard";
 import { Composer, type ComposerAccess } from "../../components/Composer";
 import { LiveStatus, TopBar } from "../../components/Glass";
-import { FloatingNotice } from "../../components/FloatingNotice";
 import { theme } from "../../theme";
-import { DictationNotice } from "../../dictation/DictationControls";
+import { InputNotices } from "../../dictation/DictationControls";
 import { useDictation } from "../../dictation/useDictation";
 import { MissionManagedLine } from "../board/MissionManagedLine";
+import { useDockLayout } from "../../components/keyboard";
+import { SessionDock } from "./SessionDock";
 import { useControlSync, useSessionControl } from "./useSessionControl";
 import { KEYS, useSteering } from "./useSteering";
 
@@ -39,8 +39,7 @@ export function Terminal({
   backLabel?: string;
 }) {
   const router = useRouter();
-  const keyboardPadding = useKeyboardPadding();
-  const [composerHeight, setComposerHeight] = useState(0);
+  const layout = useDockLayout();
   const control = useSessionControl(connection, id);
   const { data, online, stale, seen, refresh } = usePoll(
     async () => {
@@ -103,12 +102,13 @@ export function Terminal({
     if (router.canGoBack()) router.back();
     else router.replace({ pathname: "/", params: { machine: connectionKey(connection) } });
   }
+  const status = stale ? session ? "Last received view. Input is paused until the host reconnects." : "Can't reach this machine." : null;
+  const notices = status || dictation.notice ? <InputNotices dictation={dictation} message={status}
+    embedded={layout.short && !!session} onRefresh={stale && !session ? refresh : undefined} /> : null;
   return (
-    <View style={[s.fill, s.overlayRoot, { paddingBottom: keyboardPadding }]}>
-      <TopBar backLabel={backLabel} onBack={back} title="Terminal" right={<LiveStatus online={online} seen={seen} stale={stale} />} />
-      <FloatingNotice position="top" offset={58}
-        message={stale ? session ? "Last received view. Input is paused until the host reconnects." : "Can't reach this machine." : null}
-        actions={stale && !session ? <Button compact title="Refresh" secondary onPress={refresh} /> : null} />
+    <View style={s.fill} onLayout={layout.onLayout}>
+      <TopBar onLayout={layout.onHeaderLayout} backLabel={backLabel} onBack={back} title="Terminal" right={<LiveStatus online={online} seen={seen} stale={stale} />} />
+      {!layout.short || !session ? notices : null}
       {!session ? (
         <View style={s.empty}>
           <ActivityIndicator />
@@ -116,7 +116,7 @@ export function Terminal({
         </View>
       ) : (
         <>
-          <ScrollView style={s.fill} contentContainerStyle={s.scrollBody}>
+          <ScrollView style={layout.record} contentContainerStyle={s.scrollBody}>
             <View style={s.titleBlock}>
               <Text style={s.title} accessibilityRole="header" numberOfLines={2}>{session.title}</Text>
               <Text style={s.small}>
@@ -127,7 +127,7 @@ export function Terminal({
                 {session.pid ? `PID ${session.pid}` : "No live process"}
               </Text>
               <Text style={s.small}>
-                {connection.label ? `${connection.label} · ` : ""}{new URL(connection.url).host} ·{" "}
+                {connection.label ? `${connection.label} · ` : ""}{connectionHost(connection)} ·{" "}
                 {online
                   ? `Updated ${seen}`
                   : seen
@@ -140,10 +140,11 @@ export function Terminal({
               {session.screen || "This process has no current screen."}
             </Text>
           </ScrollView>
-          <View onLayout={(event) => setComposerHeight(event.nativeEvent.layout.height)}>
+          <SessionDock style={layout.dock} notices={layout.short ? notices : null} control={control} steering={steering} canSend={canSend} send={send}>
             {missionId ? <MissionManagedLine missionId={missionId} machine={connectionKey(connection)} style={s.managedLine} /> : null}
             {composerShown ? (
               <Composer
+                compact={layout.compact}
                 canSteer={canSteer}
                 access={access}
                 busy={steering.busy}
@@ -153,72 +154,63 @@ export function Terminal({
                 onSend={send}
                 dictation={dictation}
               >
-                {KEYS.map((key) => (
-                  <Button
-                    key={key}
-                    compact
-                    title={key[0].toUpperCase() + key.slice(1)}
-                    onPress={() => steering.sendKey(key)}
-                    secondary
-                    disabled={!canSteer || steering.busy}
-                  />
-                ))}
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  keyboardShouldPersistTaps="handled"
+                  style={s.fill}
+                  contentContainerStyle={s.keysRow}
+                >
+                  {KEYS.map((key) => (
+                    <Button
+                      key={key}
+                      compact
+                      title={key[0].toUpperCase() + key.slice(1)}
+                      onPress={() => steering.sendKey(key)}
+                      secondary
+                      disabled={!canSteer || steering.busy}
+                    />
+                  ))}
+                </ScrollView>
               </Composer>
             ) : null}
-          </View>
+          </SessionDock>
         </>
       )}
-      <DictationNotice dictation={dictation} position="top" offset={110} />
-      <FloatingNotice position="bottom" offset={composerHeight + 10}
-        message={control.message || steering.error || (steering.pending && !steering.busy ? "Delivery is unconfirmed. Retry sends the same request ID." : steering.receipt)}
-        kind={control.message || steering.error ? "error" : steering.receipt ? "success" : "warning"}
-        onDismiss={control.message ? control.dismiss : steering.error || steering.receipt ? steering.dismissStatus : undefined}
-        actions={steering.pending && !steering.busy ? <View style={s.noticeActions}>
-          <Button compact title="Retry" disabled={!canSend} onPress={send} />
-          <Button compact title="Clear…" secondary onPress={() => Alert.alert("Clear the unconfirmed delivery?", "The host may have received it. Clearing only forgets the request on this phone.", [
-            { text: "Keep pending", style: "cancel" },
-            { text: "Clear", style: "destructive", onPress: steering.clearPending },
-          ])} />
-        </View> : null} />
     </View>
   );
 }
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
-  overlayRoot: { position: "relative" },
-  noticeActions: { flexDirection: "row", gap: 6 },
-  managedLine: { marginHorizontal: 16, marginTop: 6, marginBottom: 10 },
-  small: { fontSize: 12, lineHeight: 18, color: theme.colors.mutedInk },
-  empty: { padding: 30, gap: 15 },
+  keysRow: { flexDirection: "row", alignItems: "center", gap: theme.space.iconGap },
+  managedLine: { marginHorizontal: theme.space.inset, marginTop: theme.space.iconGap, marginBottom: theme.space.compact },
+  small: { ...theme.type.caption, color: theme.colors.mutedInk },
+  empty: { padding: theme.space.block, gap: theme.space.inset },
   body: {
-    fontSize: 15,
-    lineHeight: 24,
+    ...theme.type.compact,
     color: theme.colors.mutedInk,
-    marginBottom: 20,
+    marginBottom: theme.space.group,
   },
-  titleBlock: { paddingBottom: 12, gap: 3 },
+  titleBlock: { paddingBottom: theme.space.row, gap: theme.space.tight },
   title: {
-    fontSize: 22,
-    lineHeight: 27,
+    ...theme.type.title,
     fontWeight: "600",
     color: theme.colors.ink,
-    letterSpacing: -0.3,
-    marginBottom: 3,
+    marginBottom: theme.space.tight,
   },
-  scrollBody: { paddingHorizontal: 16, paddingTop: 2, paddingBottom: 12 },
+  scrollBody: { paddingHorizontal: theme.space.inset, paddingTop: theme.space.micro, paddingBottom: theme.space.row },
   label: {
-    fontSize: 13,
+    ...theme.type.label,
     fontWeight: "600",
     color: theme.colors.ink,
-    marginBottom: 6,
-    marginTop: 8,
+    marginBottom: theme.space.iconGap,
+    marginTop: theme.space.compact,
   },
   screen: {
     fontFamily: theme.mono,
-    fontSize: 11,
-    lineHeight: 19,
-    padding: 16,
+    ...theme.type.caption,
+    padding: theme.space.inset,
     borderRadius: theme.radius.panel,
     backgroundColor: theme.colors.screenSurface,
     color: theme.colors.screenInk,

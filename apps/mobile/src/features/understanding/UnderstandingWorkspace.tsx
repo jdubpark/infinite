@@ -13,7 +13,7 @@ import { workspaceHaltScope } from "../halt/model";
 import { Disclosure } from "../teams/parts";
 import { KnowledgePanel, type ComponentDetail } from "./KnowledgePanel";
 import { SectionMenu } from "./SectionMenu";
-import { closeWorkspace, WorkspaceAccess, workspaceApi, workspaceScope } from "./WorkspaceAccess";
+import { closeWorkspace, WorkspaceAccess, workspaceApi, workspaceScope, workspaceStatusAfter404 } from "./WorkspaceAccess";
 import { SystemOverview } from "./SystemOverview";
 import { clearUnderstandingSummary, readUnderstandingSummary, saveUnderstandingSummary } from "./offline-cache";
 
@@ -104,11 +104,14 @@ function WorkspaceContent({ connection, workspaceId }: WorkspaceProps) {
       last.current = result;
       return result;
     } catch (error) {
-      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
-        if (error.status === 404) await clearUnderstandingSummary(connection, workspaceId).catch(() => {});
-        const result: ReadResult = error.status === 404 && confirmedGroupName
+      const status = error instanceof ApiError && error.status === 404
+        ? await workspaceStatusAfter404(connection, workspaceId, error) : null;
+      if (status === "missing" || status === "unsupported" || (error instanceof ApiError && [401, 403].includes(error.status))) {
+        if (status === "missing") closeWorkspace(connection, workspaceId, "missing");
+        else if (status === "unsupported") await clearUnderstandingSummary(connection, workspaceId).catch(() => {});
+        const result: ReadResult = status === "unsupported"
           ? { scope, state: "upgrade", groupName: confirmedGroupName, error: "Update this host to use Workspace Understanding." }
-          : error.status === 404
+          : status === "missing"
             ? { scope, state: "missing", groupName: "", error: "This workspace is no longer available on this machine." }
             : { scope, state: "denied", groupName: confirmedGroupName, error: "This device no longer has access to this workspace." };
         last.current = result;
@@ -181,7 +184,7 @@ function WorkspaceContent({ connection, workspaceId }: WorkspaceProps) {
     {data && !result?.cachedAt ? <View style={s.header}>
       {params.component ? <Pressable accessibilityRole="button" accessibilityLabel="All components" onPress={() => open("components")}
         style={({ pressed }) => [s.allComponents, pressed && s.pressed]}>
-        <Glyph name="stack" size={17} color={theme.colors.forest} />
+        <Glyph name="stack" size={theme.icon.small} color={theme.colors.forest} />
         <Text style={s.linkText}>All components</Text>
       </Pressable> : <Text accessibilityRole="header" style={s.title}>{view.label}</Text>}
       <SectionMenu title="Workspace sections" options={views} selected={view.value}
@@ -206,6 +209,7 @@ function WorkspaceContent({ connection, workspaceId }: WorkspaceProps) {
         readGeneration={`${poll.seen}|${data.observedAt}/${data.workspace.revision}`} detail={params.component ? result?.component : undefined}
         navigateComponent={openComponent} repositories={data.repositories} work={data.work} offline={offline}
         onBeginEdit={() => scroll.current?.scrollTo({ y: 0, animated: false })}
+        onCatalogSaved={() => poll.refresh()}
         suspended={Boolean(result?.cachedAt) || componentUnavailable} /> : null}
     </ScrollView>
   </View>;
@@ -221,17 +225,17 @@ function WorkCard({ item, now, repoById, onOpen, onOpenRepo }: {
   const repoNames = item.repositoryIds.map(id => repoById.get(id)).filter((repo): repo is UnderstandingRepository => Boolean(repo));
   const links = repoNames.map(repo => <Pressable key={repo.id} accessibilityRole="button" accessibilityLabel={`Open architecture for ${repo.name}`}
     onPress={() => onOpenRepo(repo.id)} style={({ pressed }) => [s.repositoryLink, pressed && s.pressed]}>
-    <Glyph name="architecture" size={16} color={theme.colors.forest} />
+    <Glyph name="architecture" size={theme.icon.small} color={theme.colors.forest} />
     <Text style={s.linkText}>{repo.name}</Text>
   </Pressable>);
   return <View style={s.card}>
     <Pressable accessibilityRole="button" accessibilityLabel={`Open work brief for ${item.title}, ${item.status}, updated ${date(item.updatedAt)}`} onPress={onOpen} style={({ pressed }) => [s.workHead, pressed && s.pressed]}>
-      <Glyph name="file" size={20} color={theme.colors.forest} />
+      <Glyph name="file" size={theme.icon.action} color={theme.colors.forest} />
       <View style={s.workMain}>
         <Text style={s.workTitle}>{item.title}</Text>
         <Text style={s.meta}>{kindLabel(item.kind)} · {item.status.replaceAll("-", " ")} · {age(item.updatedAt, now)}</Text>
       </View>
-      <Glyph name="forward" size={13} color={theme.colors.mutedInk} />
+      <Glyph name="forward" size={theme.icon.inline} color={theme.colors.mutedInk} />
     </Pressable>
     {item.scope === "partial" ? <Text style={s.notice}>This work spans other workspaces. Some details are hidden.</Text> : null}
     {links.length > 2 ? <Disclosure title={`Repositories (${links.length})`}>{links}</Disclosure> : links}
@@ -242,12 +246,12 @@ function MembershipMap({ repositories, onPress }: { repositories: UnderstandingR
   return <View style={s.map}>
     <Text accessibilityRole="header" style={s.heading}>Repositories <Text style={s.count}>{repositories.length}</Text></Text>
     {repositories.map(repo => <Pressable key={repo.id} accessibilityRole="button" accessibilityLabel={`Open repository ${repo.name}`} onPress={() => onPress(repo.id)} style={({ pressed }) => [s.repoNode, pressed && s.pressed]}>
-      <Glyph name="folder" size={20} color={theme.colors.forest} />
+      <Glyph name="folder" size={theme.icon.action} color={theme.colors.forest} />
       <View style={s.workMain}>
         <Text style={s.nodeText}>{repo.name}</Text>
         <Text style={s.meta}>{repo.checkoutIds.length} {repo.checkoutIds.length === 1 ? "checkout" : "checkouts"}</Text>
       </View>
-      <Glyph name="forward" size={13} color={theme.colors.mutedInk} />
+      <Glyph name="forward" size={theme.icon.inline} color={theme.colors.mutedInk} />
     </Pressable>)}
     {!repositories.length ? <Text style={s.note}>No repository membership is recorded.</Text> : null}
   </View>;
@@ -258,28 +262,28 @@ function date(value: string) { const parsed = new Date(value); return Number.isN
 
 const s = StyleSheet.create({
   fill: { flex: 1, backgroundColor: theme.colors.paper },
-  header: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", columnGap: 8, paddingHorizontal: 16 },
-  title: { fontSize: 23, lineHeight: 30, fontWeight: "700", color: theme.colors.ink, flexShrink: 1 },
-  halt: { marginHorizontal: 16, marginBottom: 4 },
-  content: { paddingHorizontal: 16, paddingTop: 10, paddingBottom: 36 },
-  stack: { gap: 8 },
-  heading: { marginTop: 8, fontSize: 17, fontWeight: "700", color: theme.colors.ink },
-  count: { fontSize: 13, fontWeight: "400", color: theme.colors.mutedInk },
-  map: { gap: 6, marginTop: 10 },
-  repoNode: { minHeight: 52, flexDirection: "row", alignItems: "center", gap: 12, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  nodeText: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
-  card: { borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule, paddingVertical: 6 },
-  workHead: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 10 },
-  workMain: { flex: 1, minWidth: 0, gap: 4 },
-  workTitle: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink },
-  meta: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk },
-  allComponents: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 8 },
-  repositoryLink: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 8, marginLeft: 30, alignSelf: "flex-start" },
-  linkText: { fontSize: 14, color: theme.colors.forest, fontWeight: "600", flexShrink: 1 },
-  notice: { marginVertical: 4, fontSize: 13, lineHeight: 19, color: theme.colors.warningInk, backgroundColor: theme.colors.warningSurface, padding: 9, borderRadius: theme.radius.card },
-  note: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
-  empty: { paddingVertical: 42, gap: 8, alignItems: "center" },
-  emptyTitle: { fontSize: 16, fontWeight: "700", color: theme.colors.ink },
-  loading: { marginTop: 54 },
+  header: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", columnGap: theme.space.compact, paddingHorizontal: theme.space.inset },
+  title: { ...theme.type.title, fontWeight: "700", color: theme.colors.ink, flexShrink: 1 },
+  halt: { marginHorizontal: theme.space.inset, marginBottom: theme.space.tight },
+  content: { paddingHorizontal: theme.space.inset, paddingTop: theme.space.row, paddingBottom: theme.space.block },
+  stack: { gap: theme.space.compact },
+  heading: { marginTop: theme.space.compact, ...theme.type.body, fontWeight: "700", color: theme.colors.ink },
+  count: { ...theme.type.label, fontWeight: "400", color: theme.colors.mutedInk },
+  map: { gap: theme.space.iconGap, marginTop: theme.space.compact },
+  repoNode: { minHeight: theme.size.field, flexDirection: "row", alignItems: "center", gap: theme.space.row, paddingVertical: theme.space.row, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  nodeText: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
+  card: { borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule, paddingVertical: theme.space.iconGap },
+  workHead: { minHeight: theme.size.target, flexDirection: "row", alignItems: "center", gap: theme.space.compact },
+  workMain: { flex: 1, minWidth: 0, gap: theme.space.tight },
+  workTitle: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
+  meta: { ...theme.type.label, color: theme.colors.mutedInk },
+  allComponents: { minHeight: theme.size.target, flexDirection: "row", alignItems: "center", gap: theme.space.compact },
+  repositoryLink: { minHeight: theme.size.target, flexDirection: "row", alignItems: "center", gap: theme.space.compact, marginLeft: theme.space.block, alignSelf: "flex-start" },
+  linkText: { ...theme.type.compact, color: theme.colors.forest, fontWeight: "600", flexShrink: 1 },
+  notice: { marginVertical: theme.space.tight, ...theme.type.label, color: theme.colors.warningInk, backgroundColor: theme.colors.warningSurface, padding: theme.space.compact, borderRadius: theme.radius.panel },
+  note: { ...theme.type.label, color: theme.colors.mutedInk },
+  empty: { paddingVertical: theme.space.wide, gap: theme.space.compact, alignItems: "center" },
+  emptyTitle: { ...theme.type.body, fontWeight: "700", color: theme.colors.ink },
+  loading: { marginTop: theme.space.open },
   pressed: { backgroundColor: theme.colors.secondarySurface },
 });

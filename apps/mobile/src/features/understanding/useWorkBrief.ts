@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import type { WorkBrief, WorkNarrativeStatus } from "@infinite/remote";
 import { ApiError, type Connection, type Me } from "../../api/client";
-import { workspaceApi, workspaceScope } from "./WorkspaceAccess";
+import { closeWorkspace, workspaceApi, workspaceScope, workspaceStatusAfter404 } from "./WorkspaceAccess";
 import { usePoll } from "../../api/usePoll";
 
 export type WorkBriefResult =
@@ -41,16 +41,21 @@ export function useWorkBrief(connection: Connection, workspaceId: string, workId
     return REFRESH_ROLES.includes(roleFor.current.role);
   };
 
-  const poll = usePoll<WorkBriefResult>(async () => {
+  const poll = usePoll<WorkBriefResult | null>(async () => {
     const fail = (state: "missing" | "upgrade" | "denied", error: string): WorkBriefResult => ({ scope, state, error });
     let brief: WorkBrief;
     try {
       brief = await workspaceApi<WorkBrief>(connection, workspaceId, base);
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) {
-        return error.code === "understanding-work"
-          ? fail("missing", "This work is no longer available.")
-          : fail("upgrade", "Update this host to read work briefs.");
+        const status = await workspaceStatusAfter404(connection, workspaceId, error);
+        if (status === "missing") {
+          closeWorkspace(connection, workspaceId, "missing");
+          return fail("missing", "This workspace is no longer available on this machine.");
+        }
+        if (status === "unsupported") return fail("upgrade", "Update this host to read work briefs.");
+        if (status === "present" && error.code === "understanding-work") return fail("missing", "This work is no longer available.");
+        return null;
       }
       if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
         return fail("denied", "This device no longer has access to this workspace.");
@@ -58,6 +63,7 @@ export function useWorkBrief(connection: Connection, workspaceId: string, workId
       throw error;
     }
     if (brief.schemaVersion !== 1 || brief.workId !== workId) return fail("upgrade", "This host returned an unsupported work brief version.");
+    if (brief.workspaceId !== workspaceId) return fail("missing", "This work is not available in this workspace.");
     const canRefresh = await canRefreshFor(scope);
     if (canRefresh && needsNarrative(brief.narrative) && requestedFor.current !== scope) {
       requestedFor.current = scope;

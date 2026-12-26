@@ -1,5 +1,5 @@
-import { useEffect, useState, type ReactNode } from "react";
-import { ActivityIndicator, Alert, Linking, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { ActivityIndicator, Alert, Linking, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type ViewStyle } from "react-native";
 import { PROVIDER_NAMES, type Provider } from "@infinite/attention";
 import { ago } from "../../api/client";
 import { Button } from "../../components/Button";
@@ -54,7 +54,7 @@ export function Disclosure({ title, expanded, onToggle, children }: { title: str
   const toggle = onToggle ?? (() => setLocalOpen(value => !value));
   return <View>
     <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} onPress={toggle} style={s.disclosure}>
-      <Glyph name={open ? "down" : "forward"} size={12} color={theme.colors.secondaryInk} />
+      <Glyph name={open ? "down" : "forward"} size={theme.icon.inline} color={theme.colors.secondaryInk} />
       <Text style={s.disclosureText}>{title}</Text>
     </Pressable>
     {open ? <View style={s.disclosed}>{children}</View> : null}
@@ -101,9 +101,9 @@ export function LinearChip({ tracking, fresh }: { tracking?: LinearTracking; fre
   const label = issue ? issue.identifier : "Linear";
   const status = tracking.status === "pending" ? ", syncing" : trouble ? `, tracking ${tracking.status}` : !fresh ? ", last received" : "";
   const open = issue && /^https:\/\//.test(issue.url) ? () => void Linking.openURL(issue.url) : undefined;
-  const icon = trouble ? <StatusIcon kind="error" size={13} />
+  const icon = trouble ? <StatusIcon kind="error" size={theme.icon.inline} />
     : loading ? <View style={s.spinner}><ActivityIndicator size="small" color={theme.colors.mutedInk} style={s.spinnerScale} /></View>
-      : <StatusIcon kind={issue ? linearKind(issue.state.name) : "todo"} size={13} />;
+      : <StatusIcon kind={issue ? linearKind(issue.state.name) : "todo"} size={theme.icon.inline} />;
   return <Chip icon={icon} label={label} tone={trouble ? "error" : undefined} onPress={open}
     accessibilityLabel={`Linear ${label}${issue ? `, ${issue.state.name}` : ""}${status}${issue ? `: ${issue.title}` : ""}${tracking.reason ? `. ${tracking.reason}` : ""}`} />;
 }
@@ -118,20 +118,34 @@ export function LinearIssueDetail({ tracking, fresh }: { tracking?: LinearTracki
     <Text style={t.note}>{LINEAR_STATUS_LABELS[tracking.status]} · Linear state {issue.state.name} · {linearCheckedLine(tracking, !fresh, at => ago(at))}</Text>
     {description ? <Clamp text={description} lines={8} /> : <Text style={t.note}>The issue has no description.</Text>}
     <Text style={t.note}>Linear workflow state is separate from execution and product outcomes. Infinite does not change it automatically.</Text>
-    {link ? <Pressable accessibilityRole="link" accessibilityLabel={`Open ${issue.identifier} in Linear`} onPress={() => void Linking.openURL(link)} hitSlop={8} style={s.more}>
+    {link ? <Pressable accessibilityRole="link" accessibilityLabel={`Open ${issue.identifier} in Linear`} onPress={() => void Linking.openURL(link)} hitSlop={theme.space.compact} style={s.more}>
       <Text style={s.moreText}>Open in Linear</Text>
     </Pressable> : null}
   </Disclosure>;
 }
 
-export function RequestStatus({ request, canRetry, bottom = 0 }: { request: RunRequestControl; canRetry: boolean; bottom?: number }) {
+type RunStatus = { request: RunRequestControl; canRetry: boolean };
+
+export function RunDock({ request, canRetry, style, children }: RunStatus & { style: ViewStyle; children: ReactNode }) {
+  const scroll = useRef<ScrollView>(null);
+  useLayoutEffect(() => {
+    if (!request.busy && (request.pending || request.message)) scroll.current?.scrollTo({ y: 0, animated: false });
+  }, [request.busy, request.pending, request.message]);
+  return <ScrollView ref={scroll} style={style} scrollsToTop={false} keyboardShouldPersistTaps="handled">
+    <RequestStatus request={request} canRetry={canRetry} />
+    <View style={s.dock}>{children}</View>
+  </ScrollView>;
+}
+
+export function RequestStatus({ request, canRetry, bottom }: RunStatus & { bottom?: number }) {
+  const position = bottom === undefined ? "inline" : "bottom";
   const pending = request.pending;
   useEffect(() => {
     if (!request.recorded || !request.message) return;
     const timer = setTimeout(request.dismissMessage, 4000);
     return () => clearTimeout(timer);
   }, [request.dismissMessage, request.recorded, request.message]);
-  if (pending && !request.busy) return <FloatingNotice position="bottom" offset={bottom}
+  if (pending && !request.busy) return <FloatingNotice position={position} offset={bottom}
     message={`${request.message || `Unconfirmed ${pending.label.toLowerCase()} · revision ${pending.revision}${pending.fields.text ? ` · “${pending.fields.text}”` : ""}`}. Retry sends the same request.`}
     accessibilityRole={request.message ? "alert" : undefined}
     actions={<View style={s.requestActions}>
@@ -141,7 +155,7 @@ export function RequestStatus({ request, canRetry, bottom = 0 }: { request: RunR
           { text: "Clear", style: "destructive", onPress: request.discard },
         ])} />
     </View>} />;
-  if (!request.busy && request.message) return <FloatingNotice position="bottom" offset={bottom} message={request.message}
+  if (!request.busy && request.message) return <FloatingNotice position={position} offset={bottom} message={request.message}
     kind={request.recorded ? "success" : "error"} onDismiss={request.dismissMessage} />;
   return null;
 }
@@ -150,7 +164,7 @@ export function SteerBox({ value, onChange, placeholder, enabled, busy, note, on
   value: string; onChange: (text: string) => void; placeholder: string; enabled: boolean; busy: boolean; note?: string; onSend: () => void; dictation?: Dictation;
 }) {
   if (note) return <Text style={[t.note, s.steerNote]}>{note}</Text>;
-  const mic = dictation ? <MicButton dictation={dictation} size={40} disabled={!enabled || busy} /> : null;
+  const mic = dictation ? <MicButton dictation={dictation} size={theme.size.iconButton} disabled={!enabled || busy} /> : null;
   if (busy) return <View style={s.steer}>
     <TextInput accessibilityLabel="Direction" value={value} onChangeText={onChange} editable={false} multiline maxLength={8000} placeholder={placeholder} placeholderTextColor={theme.colors.placeholder} style={s.steerInput} />
     {mic}
@@ -160,7 +174,7 @@ export function SteerBox({ value, onChange, placeholder, enabled, busy, note, on
     <TextInput accessibilityLabel="Direction" value={value} onChangeText={onChange} editable={enabled && !busy} multiline maxLength={8000}
       placeholder={placeholder} placeholderTextColor={theme.colors.placeholder} style={s.steerInput} />
     {mic}
-    <GlassButton primary glyph="send" label={busy ? "Sending" : "Send direction"} size={40} disabled={!enabled || busy || !value.trim()} onPress={onSend} />
+    <GlassButton primary glyph="send" label={busy ? "Sending" : "Send direction"} size={theme.size.iconButton} disabled={!enabled || busy || !value.trim()} onPress={onSend} />
   </View>;
 }
 
@@ -171,7 +185,7 @@ export function Choices<T extends string | number>({ values, selected, label, di
     const active = selected === value;
     return <Pressable key={String(value)} accessibilityRole="radio" accessibilityState={{ checked: active, disabled }}
       disabled={disabled} onPress={() => onSelect(value)} style={({ pressed }) => [s.choice, active && s.choiceSelected, (pressed || disabled) && s.choiceDim]}>
-      <View style={!active && s.choiceHidden}><Glyph name="check" size={15} color={theme.colors.forest} /></View>
+      <View style={!active && s.choiceHidden}><Glyph name="check" size={theme.icon.small} color={theme.colors.forest} /></View>
       <Text style={[s.choiceText, active && s.choiceTextSelected]}>{label(value, index)}</Text>
     </Pressable>;
   })}</View>;
@@ -196,7 +210,7 @@ export function ChoicePicker<T extends string | number>({ title, values, selecte
         <Text style={t.note}>{title}</Text>
         <Text style={t.strong}>{summary}</Text>
       </View>}
-      {!locked ? <Glyph name="down" size={14} color={theme.colors.secondaryInk} /> : null}
+      {!locked ? <Glyph name="down" size={theme.icon.small} color={theme.colors.secondaryInk} /> : null}
     </Pressable>
     <Sheet visible={open} onClose={close} title={title}>
       <ScrollView style={s.pickerList} keyboardShouldPersistTaps="handled">
@@ -210,53 +224,52 @@ export function ChoicePicker<T extends string | number>({ title, values, selecte
 }
 
 export const t = StyleSheet.create({
-  title: { fontSize: 22, lineHeight: 27, fontWeight: "600", color: theme.colors.ink, letterSpacing: -0.4 },
-  body: { fontSize: 15, lineHeight: 23, color: theme.colors.ink },
-  strong: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink },
-  note: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
-  warning: { fontSize: 13, lineHeight: 19, color: theme.colors.warningInk },
-  error: { fontSize: 13, lineHeight: 19, color: theme.colors.error },
-  label: { fontSize: 15, fontWeight: "600", color: theme.colors.ink, marginTop: 12 },
-  mono: { fontFamily: theme.mono, fontSize: 12, color: theme.colors.screenInk },
-  banner: { backgroundColor: theme.colors.warningSurface, color: theme.colors.warningInk, fontSize: 12, lineHeight: 17, paddingHorizontal: 16, paddingVertical: 8 },
-  input: { borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.card, padding: 13, minHeight: 48, color: theme.colors.ink, fontSize: 15, backgroundColor: theme.colors.white },
-  multiline: { minHeight: 110, textAlignVertical: "top" },
-  card: { borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule, borderRadius: theme.radius.card, padding: 14, gap: 6, backgroundColor: theme.colors.white },
+  title: { ...theme.type.title, fontWeight: "600", color: theme.colors.ink },
+  body: { ...theme.type.compact, color: theme.colors.ink },
+  strong: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
+  note: { ...theme.type.label, color: theme.colors.mutedInk },
+  warning: { ...theme.type.label, color: theme.colors.warningInk },
+  error: { ...theme.type.label, color: theme.colors.error },
+  label: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink, marginTop: theme.space.row },
+  mono: { fontFamily: theme.mono, ...theme.type.caption, color: theme.colors.screenInk },
+  banner: { backgroundColor: theme.colors.warningSurface, color: theme.colors.warningInk, ...theme.type.caption, paddingHorizontal: theme.space.inset, paddingVertical: theme.space.compact },
+  input: { borderWidth: theme.stroke.thin, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.panel, padding: theme.space.row, minHeight: theme.size.target, color: theme.colors.ink, ...theme.type.compact, backgroundColor: theme.colors.white },
+  multiline: { minHeight: theme.size.editorMin, textAlignVertical: "top" },
+  card: { borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule, borderRadius: theme.radius.panel, padding: theme.space.inset, gap: theme.space.iconGap, backgroundColor: theme.colors.white },
   attention: { borderColor: theme.colors.warningSurface, backgroundColor: theme.colors.warningSurface },
 });
 
 const s = StyleSheet.create({
-  section: { gap: 8, marginTop: 20 },
-  spinner: { width: 13, height: 13, alignItems: "center", justifyContent: "center" },
+  section: { gap: theme.space.compact, marginTop: theme.space.group },
+  spinner: { width: theme.icon.small, height: theme.icon.small, alignItems: "center", justifyContent: "center" },
   spinnerScale: { transform: [{ scale: 0.65 }] },
-  sectionHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
-  heading: { flexShrink: 1, fontSize: 18, fontWeight: "600", color: theme.colors.ink },
+  sectionHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: theme.space.compact },
+  heading: { flexShrink: 1, ...theme.type.heading, fontWeight: "600", color: theme.colors.ink },
   count: { fontWeight: "400", color: theme.colors.mutedInk },
-  more: { minHeight: 48, minWidth: 48, justifyContent: "center", alignSelf: "flex-start" },
-  moreText: { fontSize: 13, fontWeight: "600", color: theme.colors.forest },
-  disclosure: { flexDirection: "row", alignItems: "center", gap: 8, minHeight: 48, paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  disclosureText: { flex: 1, fontSize: 15, fontWeight: "600", color: theme.colors.secondaryInk },
-  disclosed: { gap: 6, paddingBottom: 6 },
-  lineup: { gap: 2 },
-  pending: { gap: 6 },
-  requestActions: { flexDirection: "row", alignItems: "center", gap: 6 },
-  row: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  picker: { flexDirection: "row", alignItems: "center", gap: 12, minHeight: 48, paddingVertical: 10, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
-  inlinePicker: { flexDirection: "row", alignSelf: "flex-start", maxWidth: "100%", alignItems: "center", gap: 6, minHeight: 48 },
-  inlineLabel: { fontSize: 17, lineHeight: 22, fontWeight: "600", color: theme.colors.ink, flexShrink: 1 },
-  pickerMain: { flex: 1, gap: 2 },
+  more: { minHeight: theme.size.target, minWidth: theme.size.target, justifyContent: "center", alignSelf: "flex-start" },
+  moreText: { ...theme.type.label, fontWeight: "600", color: theme.colors.forest },
+  disclosure: { flexDirection: "row", alignItems: "center", gap: theme.space.compact, minHeight: theme.size.target, paddingVertical: theme.space.iconGap, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  disclosureText: { flex: 1, ...theme.type.compact, fontWeight: "600", color: theme.colors.secondaryInk },
+  disclosed: { gap: theme.space.iconGap, paddingBottom: theme.space.iconGap },
+  lineup: { gap: theme.space.micro },
+  dock: { gap: theme.space.iconGap, paddingHorizontal: theme.space.row, paddingTop: theme.space.iconGap, paddingBottom: theme.space.row },
+  requestActions: { flexDirection: "row", maxWidth: "100%", flexWrap: "wrap", alignItems: "center", gap: theme.space.iconGap },
+  picker: { flexDirection: "row", alignItems: "center", gap: theme.space.row, minHeight: theme.size.target, paddingVertical: theme.space.row, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.colors.rule },
+  inlinePicker: { flexDirection: "row", alignSelf: "flex-start", maxWidth: "100%", alignItems: "center", gap: theme.space.iconGap, minHeight: theme.size.target },
+  inlineLabel: { ...theme.type.body, fontWeight: "600", color: theme.colors.ink, flexShrink: 1 },
+  pickerMain: { flex: 1, gap: theme.space.micro },
   pickerList: { flexShrink: 1 },
-  wrap: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  choice: { minHeight: 48, maxWidth: "100%", flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 13, paddingVertical: 8,
-    borderRadius: theme.radius.control, borderWidth: 1, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.white },
+  wrap: { flexDirection: "row", flexWrap: "wrap", gap: theme.space.compact },
+  choice: { minHeight: theme.size.target, maxWidth: "100%", flexDirection: "row", alignItems: "center", gap: theme.space.iconGap, paddingHorizontal: theme.space.row, paddingVertical: theme.space.compact,
+    borderRadius: theme.radius.control, borderWidth: theme.stroke.thin, borderColor: theme.colors.fieldRule, backgroundColor: theme.colors.white },
   choiceSelected: { backgroundColor: theme.colors.selectedRow, borderColor: theme.colors.forest },
   choiceDim: { opacity: 0.45 },
   choiceHidden: { opacity: 0 },
-  choiceText: { fontSize: 14, fontWeight: "500", color: theme.colors.ink, flexShrink: 1 },
+  choiceText: { ...theme.type.compact, fontWeight: "500", color: theme.colors.ink, flexShrink: 1 },
   choiceTextSelected: { color: theme.colors.forest },
-  steer: { flexDirection: "row", alignItems: "flex-end", gap: 8, padding: 5, paddingLeft: 6, borderRadius: 26,
+  steer: { flexDirection: "row", alignItems: "flex-end", gap: theme.space.compact, padding: theme.space.tight, paddingLeft: theme.space.iconGap, borderRadius: theme.radius.panel,
     backgroundColor: theme.colors.glass, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.glassRim, ...theme.lift },
-  steerInput: { flex: 1, paddingHorizontal: 12, paddingTop: 10, paddingBottom: 10, minHeight: 40, maxHeight: 130, color: theme.colors.ink, fontSize: 15 },
-  steerNote: { textAlign: "center", paddingHorizontal: 8 },
-  busyButton: { width: 40, height: 40, alignItems: "center", justifyContent: "center" },
+  steerInput: { flex: 1, paddingHorizontal: theme.space.row, paddingTop: theme.space.row, paddingBottom: theme.space.row, minHeight: theme.size.target, maxHeight: theme.size.editorMax, color: theme.colors.ink, ...theme.type.compact },
+  steerNote: { textAlign: "center", paddingHorizontal: theme.space.compact },
+  busyButton: { width: theme.size.target, height: theme.size.target, alignItems: "center", justifyContent: "center" },
 });

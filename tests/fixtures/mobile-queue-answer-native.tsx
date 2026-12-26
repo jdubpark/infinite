@@ -1,7 +1,31 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { RemoteError, type RemoteConnection, type RemoteRequestOptions } from "../../packages/remote/src/index";
 export { RemoteError, sessionListReader } from "../../packages/remote/src/index";
 export { ActivityIndicator, AppState, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View, useIsFocused, useRouter } from "./mobile-permissions-native";
+export { LiveStatus, TopBar, t } from "./mobile-permissions-native";
+export const Keyboard = {
+  addListener(name: string, listener: EventListener) {
+    window.addEventListener(name, listener);
+    return { remove: () => window.removeEventListener(name, listener) };
+  },
+};
+export const useWindowDimensions = () => ({ width: window.innerWidth, height: window.innerHeight, fontScale: 1, scale: 1 });
+export function useDictation() {
+  const [notice, setNotice] = useState<{ message: string; kind: "error" } | null>(null);
+  return {
+    available: true, state: "idle", notice, dismiss: () => setNotice(null),
+    toggle: () => setNotice({ message: "Dictation stopped. Try again.", kind: "error" }),
+  };
+}
+const Empty = () => null;
+export {
+  Empty as Chip, Empty as ChoicePicker,
+  Empty as Context, Empty as Conversation, Empty as Files, Empty as HaltBanner, Empty as Lifecycle,
+};
+
+export function GlassButton({ label, disabled, onPress }: { label: string; disabled?: boolean; onPress: () => void }) {
+  return <button aria-label={label} disabled={disabled} onClick={onPress} />;
+}
 
 export const useFocusEffect = (effect: () => void | (() => void)) => useEffect(effect, [effect]);
 export const randomUUID = () => crypto.randomUUID();
@@ -36,6 +60,7 @@ export function TextInput({ value, onChangeText, editable, accessibilityLabel }:
 
 export function createRemoteClient(connection: RemoteConnection) {
   return {
+    async openEvents() { return { close() {} }; },
     async request<T>(path: string, init: RemoteRequestOptions = {}): Promise<T> {
       const response = await fetch(`${connection.url}${path.startsWith("/api/") ? path : `/api${path}`}`, {
         method: init.method ?? (init.body === undefined ? "GET" : "POST"),

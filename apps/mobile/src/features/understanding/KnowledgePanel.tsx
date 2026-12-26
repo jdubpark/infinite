@@ -21,7 +21,7 @@ type ComponentsIndex = { components: Pick<KnowledgeComponent, "id" | "name" | "d
 export type ComponentDetail = { component: KnowledgeComponent; relationships: KnowledgeRelationship[]; coverage: string[]; behaviors?: KnowledgeBehavior[] };
 type GeneratedFromWork = Pick<GeneratedCatalogPage, "projects" | "plans" | "coverage"> & { note?: string };
 
-export function KnowledgePanel({ connection, workspaceId, knowledge, readGeneration, area, detail, repositories, work, offline, suspended, onBeginEdit, navigateComponent }: {
+export function KnowledgePanel({ connection, workspaceId, knowledge, readGeneration, area, detail, repositories, work, offline, suspended, onBeginEdit, onCatalogSaved, navigateComponent }: {
   connection: Connection;
   workspaceId: string;
   knowledge?: WorkspaceKnowledge;
@@ -33,6 +33,7 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
   offline: boolean;
   suspended: boolean;
   onBeginEdit: () => void;
+  onCatalogSaved?: () => void;
   navigateComponent: (id: string) => void;
 }) {
   const router = useRouter();
@@ -47,8 +48,7 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState<Mutation | null>(null);
   const [conflict, setConflict] = useState(false);
-  const [latestRevision, setLatestRevision] = useState<number | null>(null);
-  const [latestComponent, setLatestComponent] = useState<ComponentDetail>();
+  const [review, setReview] = useState<{ catalog: KnowledgeCatalog; component?: ComponentDetail }>();
   const [pendingRuns, setPendingRuns] = useState<PendingRuns>({});
   const [catalogTab, setCatalogTab] = useState<CatalogTab>("projects");
   const [selectedProject, setSelectedProject] = useState("");
@@ -59,32 +59,42 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
     shownComponent.current = detail?.component.id;
     return () => { shownComponent.current = undefined; };
   }, [detail]);
+  const hasPendingOrConflict = useRef(false);
+  useEffect(() => { hasPendingOrConflict.current = Boolean(pending) || conflict; }, [conflict, pending]);
   const invalidateReads = useCallback(() => { readSequence.current++; }, []);
 
   const base = `/project-groups/${encodeURIComponent(workspaceId)}/understanding`;
   const clearDeniedState = useCallback(() => {
     invalidateReads();
+    hasPendingOrConflict.current = false;
     setCatalog(null); setIndex(null); setGenerated(null); setGeneratedError(""); setMaintenance(null); setRole(null);
-    setPending(null); setConflict(false); setLatestRevision(null); setEditor(null); setPendingRuns({});
+    setPending(null); setConflict(false); setReview(undefined); setEditor(null); setPendingRuns({});
     setReadError("");
     setError("This device cannot make that change. Pull to refresh access.");
   }, [invalidateReads]);
-  const readConflict = useCallback(async (request: Mutation) => {
-    const latest = await workspaceApi<KnowledgeCatalog>(connection, workspaceId, `${base}/catalog`);
-    if (request.collection !== "components" || !request.id) return { latest, component: undefined, reviewed: latest.revision };
+  const loadConflict = async (request: Mutation) => {
+    const sequence = ++readSequence.current;
     try {
-      const component = await workspaceApi<ComponentDetail>(connection, workspaceId, `${base}/components/${encodeURIComponent(request.id)}`);
-      return { latest, component, reviewed: latest.revision };
+      const latest = await workspaceApi<KnowledgeCatalog>(connection, workspaceId, `${base}/catalog`);
+      const component = request.collection === "components" && request.id
+        ? await workspaceApi<ComponentDetail>(connection, workspaceId, `${base}/components/${encodeURIComponent(request.id)}`)
+        : undefined;
+      if (sequence !== readSequence.current) return;
+      if (component && component.component.id !== request.id) throw new Error("The host returned a different component.");
+      setCatalog(latest);
+      setReview({ catalog: latest, component });
+      setError("The workspace changed. Review the saved record before resubmitting your draft.");
     } catch (cause) {
-      if (cause instanceof ApiError && [401, 403].includes(cause.status)) throw cause;
-      return { latest, component: undefined, reviewed: null };
+      if (sequence !== readSequence.current) return;
+      if (cause instanceof ApiError && [401, 403].includes(cause.status)) clearDeniedState();
+      else setError("The current record could not be loaded. Reload before resubmitting your draft.");
     }
-  }, [base, connection, workspaceId]);
+  };
   const refreshReads = useCallback(async () => {
     const sequence = ++readSequence.current;
     try {
-      const [{ latest: nextCatalog, component, reviewed }, nextIndex, me, nextGenerated] = await Promise.all([
-        conflict && pending ? readConflict(pending) : workspaceApi<KnowledgeCatalog>(connection, workspaceId, `${base}/catalog`).then(latest => ({ latest, component: undefined, reviewed: null })),
+      const [nextCatalog, nextIndex, me, nextGenerated] = await Promise.all([
+        workspaceApi<KnowledgeCatalog>(connection, workspaceId, `${base}/catalog`),
         workspaceApi<ComponentsIndex>(connection, workspaceId, `${base}/components`),
         workspaceApi<Me>(connection, workspaceId, "/me"),
         area === "catalog" ? loadGenerated(connection, workspaceId, base) : null,
@@ -96,13 +106,13 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
       else if (nextGenerated) setGeneratedError(`From work could not be refreshed: ${nextGenerated.error}`);
       setRole(me.role);
       setReadError("");
-      if (conflict) { setLatestRevision(reviewed); setLatestComponent(component); }
+      if (!hasPendingOrConflict.current) setError("");
     } catch (cause) {
       if (sequence !== readSequence.current) return;
       if (cause instanceof ApiError && [401, 403].includes(cause.status)) clearDeniedState();
       else setReadError(cause instanceof Error ? cause.message : "Workspace knowledge could not be loaded.");
     }
-  }, [area, base, clearDeniedState, conflict, connection, pending, readConflict, workspaceId]);
+  }, [area, base, clearDeniedState, connection, workspaceId]);
 
   useEffect(() => {
     let current = true;
@@ -123,15 +133,22 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
 
   const owner = role === "owner";
   const canEdit = owner && !busy && !pending && !offline;
+  const reviewedCatalog = review?.catalog;
+  const reviewedRevision = reviewedCatalog?.revision ?? null;
+  const newerRevisionArrived = conflict && reviewedRevision !== null && catalog !== null && catalog.revision > reviewedRevision;
+  const needsConflictReload = conflict && (reviewedRevision === null || newerRevisionArrived);
+  const effectiveDetail = review?.component ?? applyComponentOverride(detail, catalog);
   const mutate = async (request: Mutation) => {
     if (busy) return;
-    setBusy(true); setError(""); setConflict(false); setLatestRevision(null);
+    setBusy(true); setError(""); setConflict(false); setReview(undefined);
     try {
       const suffix = `${base}/catalog/${request.collection}${request.id ? `/${encodeURIComponent(request.id)}` : ""}`;
       const body = { requestId: request.requestId, revision: request.revision, action: request.action, ...(request.value === undefined ? {} : { value: request.value }) };
       const next = await workspaceApi<KnowledgeCatalog>(connection, workspaceId, suffix, { method: "POST", body });
       invalidateReads();
-      setCatalog(next); setPending(null); setConflict(false); setLatestRevision(null); setEditor(null);
+      hasPendingOrConflict.current = false;
+      setCatalog(next); setPending(null); setConflict(false); setReview(undefined); setEditor(null);
+      onCatalogSaved?.();
       await refreshReads();
     } catch (cause) {
       if (cause instanceof ApiError && [401, 403].includes(cause.status)) {
@@ -139,22 +156,15 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
         return;
       }
       if (cause instanceof ApiError && cause.status === 409) {
+        hasPendingOrConflict.current = true;
         setPending(request); setConflict(true);
-        setLatestRevision(null); setLatestComponent(undefined);
-        setError("The workspace changed while this form was open. Your draft is kept. Review the latest catalog revision, then explicitly resubmit it.");
-        const sequence = ++readSequence.current;
-        try {
-          const { latest, component, reviewed } = await readConflict(request);
-          if (sequence !== readSequence.current) return;
-          setCatalog(latest); setLatestRevision(reviewed); setLatestComponent(component);
-        } catch {
-          if (sequence !== readSequence.current) return;
-          setError("The workspace rejected this revision. Your draft is kept, but the latest catalog could not be loaded yet. Reload before resubmitting.");
-        }
+        await loadConflict(request);
       } else if (cause instanceof ApiError && cause.status === 0) {
+        hasPendingOrConflict.current = true;
         setPending(request);
         setError("Delivery is uncertain. Retry sends the same request ID and form contents, so the host can safely return the recorded result.");
       } else {
+        hasPendingOrConflict.current = false;
         setError(cause instanceof Error ? cause.message : "This change could not be saved.");
         setPending(null);
       }
@@ -167,17 +177,7 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
   const reloadConflictCatalog = async () => {
     if (busy || !conflict || !pending) return;
     setBusy(true);
-    const sequence = ++readSequence.current;
-    try {
-      const { latest, component, reviewed } = await readConflict(pending);
-      if (sequence !== readSequence.current) return;
-      setCatalog(latest); setLatestRevision(reviewed); setLatestComponent(component);
-      setError(reviewed === null ? "The current component could not be loaded. Reload before resubmitting your draft." : "Latest catalog loaded. Review this revision before explicitly resubmitting your draft.");
-    } catch (cause) {
-      if (sequence !== readSequence.current) return;
-      if (cause instanceof ApiError && [401, 403].includes(cause.status)) clearDeniedState();
-      else setError(cause instanceof Error ? cause.message : "The latest catalog is still unavailable.");
-    }
+    try { await loadConflict(pending); }
     finally { setBusy(false); }
   };
 
@@ -204,7 +204,7 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
     try {
       const { revision } = await workspaceApi<KnowledgeCatalog>(connection, workspaceId, `${base}/catalog`);
       const { component } = await workspaceApi<ComponentDetail>(connection, workspaceId, `${base}/components/${encodeURIComponent(id)}`);
-      if (shownComponent.current !== id) return;
+      if (shownComponent.current !== id || component.id !== id) return;
       setEditor({ collection: "components", id: component.id, values: editorFields("components", component), baseRevision: revision });
       onBeginEdit();
     } catch (cause) {
@@ -229,11 +229,26 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
     {offline ? <Text style={k.note}>Offline · changes and refresh are disabled.</Text> : !owner ? <Text style={k.note}>{role ? "Read only · only the owner can edit or refresh." : "Checking access…"}</Text> : null}
     {pending ? <View style={k.pending}>
       <Text style={k.note}>{conflict ? "Conflict draft · choose to submit against the latest revision." : "Unconfirmed save · retry uses the same request."}</Text>
-      {conflict ? <Text style={k.note}>Latest catalog revision: {latestRevision ?? "not loaded"} · draft revision: {pending.revision}. The current records are below the form. Resubmitting replaces them with your draft.</Text> : null}
+      {conflict ? <Text style={k.note}>Latest catalog revision: {newerRevisionArrived ? catalog.revision : reviewedRevision ?? "not loaded"} · draft revision: {pending.revision}. Resubmitting replaces the saved record with your draft.</Text> : null}
+      {newerRevisionArrived ? <Text style={k.errorText}>Newer catalog revision (r{catalog.revision}) arrived. Reload catalog to review it before resubmitting.</Text> : null}
+      {conflict && reviewedCatalog ? <CurrentSavedRecord catalog={reviewedCatalog} collection={editor?.collection ?? pending.collection} id={editor?.id ?? pending.id} repositories={repositories} components={index?.components ?? []} work={work} /> : null}
       <View style={k.actions}>
-        <Button compact title={busy ? "Saving…" : conflict ? "Resubmit draft" : "Retry same save"} disabled={busy || offline || !catalog || !owner || (conflict && latestRevision === null)} onPress={() => void mutate(conflict ? { ...pending, requestId: Crypto.randomUUID(), revision: latestRevision! } : pending)} />
-        {conflict && latestRevision === null ? <Button compact secondary title="Reload catalog" disabled={busy || offline} onPress={() => void reloadConflictCatalog()} /> : null}
-        <Button compact secondary title="Discard draft" disabled={busy} onPress={() => { setPending(null); setConflict(false); setLatestRevision(null); setEditor(null); setError(""); }} />
+        <Button compact title={busy ? "Saving…" : conflict ? "Resubmit draft" : "Retry same save"} disabled={busy || offline || !catalog || !owner || needsConflictReload} onPress={() => {
+          if (!conflict) { void mutate(pending); return; }
+          if (needsConflictReload || reviewedRevision === null) return;
+          const nextValue = !editor && pending.collection === "policy" && reviewedCatalog?.policy && pending.value && typeof pending.value === "object"
+            ? {
+              enabled: Boolean((pending.value as Partial<KnowledgePolicy>).enabled),
+              synthesis: reviewedCatalog.policy.synthesis,
+              delivery: reviewedCatalog.policy.delivery,
+              intervalMinutes: reviewedCatalog.policy.intervalMinutes,
+              dailyJobLimit: reviewedCatalog.policy.dailyJobLimit,
+            } satisfies Pick<KnowledgePolicy, "enabled" | "synthesis" | "delivery" | "intervalMinutes" | "dailyJobLimit">
+            : pending.value;
+          void mutate({ ...pending, value: nextValue, requestId: Crypto.randomUUID(), revision: reviewedRevision });
+        }} />
+        {needsConflictReload ? <Button compact secondary title="Reload catalog" disabled={busy || offline} onPress={() => void reloadConflictCatalog()} /> : null}
+        <Button compact secondary title="Discard draft" disabled={busy} onPress={() => { hasPendingOrConflict.current = false; setPending(null); setConflict(false); setReview(undefined); setEditor(null); setError(""); }} />
       </View>
     </View> : null}
     {editor && owner ? <CatalogEditor collection={editor.collection} id={editor.id} values={editor.values}
@@ -248,11 +263,112 @@ export function KnowledgePanel({ connection, workspaceId, knowledge, readGenerat
       {catalogTab === "plans" ? <><GeneratedPlans note={generatedError || generated?.note} items={generated?.plans ?? []} canEdit={canEdit} onPromote={plan => openEditor("plans", undefined, { title: plan.title, text: plan.objective, repositoryIds: plan.repositoryIds, workId: plan.workId, status: "proposed" })} /><PlanList items={catalog?.plans ?? []} canEdit={canEdit} onCreate={() => openEditor("plans")} onEdit={item => openEditor("plans", item.id, item)} onArchive={item => confirmArchive(item.title, () => void submit("plans", "archive", item.id))} /></> : null}
       <Coverage lines={[...(catalog?.coverage ?? []), ...(generated?.coverage ?? [])]} />
     </> : null}
-    {area === "components" ? <ComponentArea index={index} repositories={repositories} detail={conflict && latestComponent ? latestComponent : detail} checks={{ pendingRuns, setPendingRuns, paused: Boolean(editor) }} onSelect={navigateComponent} canEdit={canEdit} onAccessDenied={clearDeniedState} connection={connection} workspaceId={workspaceId} onEdit={item => void editComponent(item.id)} /> : null}
+    {area === "components" ? <ComponentArea index={index} repositories={repositories} detail={effectiveDetail} checks={{ pendingRuns, setPendingRuns, paused: Boolean(editor) }} onSelect={navigateComponent} canEdit={canEdit} onAccessDenied={clearDeniedState} connection={connection} workspaceId={workspaceId} onEdit={item => void editComponent(item.id)} /> : null}
     {area === "delivery" ? <DeliveryArea delivery={knowledge?.delivery ?? []} /> : null}
     {area === "maintenance" ? <MaintenanceArea knowledge={knowledge} maintenance={maintenance} catalog={catalog} canEdit={canEdit} owner={owner} busy={busy} onRefresh={refreshSources} onToggleUpdates={policy => void submit("policy", "update", undefined, { enabled: !policy.enabled, synthesis: policy.synthesis, delivery: policy.delivery, intervalMinutes: policy.intervalMinutes, dailyJobLimit: policy.dailyJobLimit } satisfies Pick<KnowledgePolicy, "enabled" | "synthesis" | "delivery" | "intervalMinutes" | "dailyJobLimit">)} onEditPolicy={() => openEditor("policy", undefined, catalog?.policy)} /> : null}
     </View>
-    {!catalog && !error && !readError ? <ActivityIndicator color={theme.colors.forest} style={{ marginTop: 16 }} /> : null}
+    {!catalog && !error && !readError ? <ActivityIndicator color={theme.colors.forest} style={{ marginTop: theme.space.inset }} /> : null}
+  </View>;
+}
+
+function applyComponentOverride(detail: ComponentDetail | undefined, catalog: KnowledgeCatalog | null): ComponentDetail | undefined {
+  if (!detail) return undefined;
+  const override = catalog?.componentOverrides?.find(item => item.id === detail.component.id);
+  if (!override) return detail;
+  return {
+    ...detail,
+    component: {
+      ...detail.component,
+      name: override.name,
+      description: override.description,
+      repositoryIds: override.repositoryIds,
+      redirectTo: override.redirectTo,
+      pinned: override.pinned,
+    },
+  };
+}
+
+function CurrentSavedRecord({ catalog, collection, id, repositories, components, work }: {
+  catalog: KnowledgeCatalog;
+  collection: string;
+  id?: string;
+  repositories: UnderstandingRepository[];
+  components: ComponentsIndex["components"];
+  work: UnderstandingWork[];
+}) {
+  const repoNames = (ids: string[]) => ids.length ? ids.map(repoId => repositories.find(repo => repo.id === repoId)?.name ?? repoId).join(", ") : "None";
+  const componentNames = (ids: string[]) => ids.length ? ids.map(componentId => components.find(component => component.id === componentId)?.name ?? componentId).join(", ") : "None";
+  const workNames = (ids: string[]) => ids.length ? ids.map(workId => work.find(entry => entry.id === workId)?.title ?? workId).join(", ") : "None";
+  const header = <Text style={k.label}>Current saved record (r{catalog.revision})</Text>;
+  if (collection === "policy") {
+    const policy = catalog.policy as KnowledgePolicy | undefined;
+    return <View style={k.savedRecord}>
+      {header}
+      {policy ? <>
+        <Text style={k.body}>Automatic updates {policy.enabled ? "on" : "off"} · explanations {policy.synthesis ? "on" : "off"} · delivery {policy.delivery ? "on" : "off"}</Text>
+        <Text style={k.meta}>Every {policy.intervalMinutes} min · daily limit {policy.dailyJobLimit}</Text>
+        {policy.editedAt ? <Text style={k.meta}>Edited {date(policy.editedAt)}</Text> : null}
+      </> : <Text style={k.note}>Policy is unavailable in r{catalog.revision}.</Text>}
+    </View>;
+  }
+  if (collection === "projects") {
+    const item = id ? catalog.projects.find(project => project.id === id) : undefined;
+    return <View style={k.savedRecord}>
+      {header}
+      {!id ? <Text style={k.note}>Creating a new project. Active projects: {catalog.projects.filter(project => !project.archived).length}.</Text>
+        : !item ? <Text style={k.note}>This project is not in r{catalog.revision}.</Text>
+          : <>
+            <Text style={k.title}>{item.name}{item.archived ? " · Archived" : ""}</Text>
+            {item.description ? <Text style={k.body}>{item.description}</Text> : null}
+            <Text style={k.meta}>Repositories: {repoNames(item.repositoryIds)}</Text>
+            <Text style={k.meta}>Record r{item.revision} · updated {date(item.updatedAt)}</Text>
+          </>}
+    </View>;
+  }
+  if (collection === "features") {
+    const item = id ? catalog.features.find(feature => feature.id === id) : undefined;
+    return <View style={k.savedRecord}>
+      {header}
+      {!id ? <Text style={k.note}>Creating a new feature. Active features: {catalog.features.filter(feature => !feature.archived).length}.</Text>
+        : !item ? <Text style={k.note}>This feature is not in r{catalog.revision}.</Text>
+          : <>
+            <Text style={k.title}>{item.title}{item.archived ? " · Archived" : ""}</Text>
+            <Text style={k.meta}>{featureStatus(item.status)} · Project: {catalog.projects.find(project => project.id === item.projectId)?.name ?? "None"}</Text>
+            {item.description ? <Text style={k.body}>{item.description}</Text> : null}
+            <Text style={k.meta}>Repositories: {repoNames(item.repositoryIds)} · Components: {componentNames(item.componentIds)}</Text>
+            <Text style={k.meta}>Related work: {workNames(item.workIds)}</Text>
+            {item.sourceUrl ? <Text style={k.meta}>Source: {item.sourceUrl}</Text> : null}
+            <Text style={k.meta}>Record r{item.revision} · updated {date(item.updatedAt)}</Text>
+          </>}
+    </View>;
+  }
+  if (collection === "plans") {
+    const item = id ? catalog.plans.find(plan => plan.id === id) : undefined;
+    return <View style={k.savedRecord}>
+      {header}
+      {!id ? <Text style={k.note}>Creating a new plan. Active plans: {catalog.plans.filter(plan => !plan.archived).length}.</Text>
+        : !item ? <Text style={k.note}>This plan is not in r{catalog.revision}.</Text>
+          : <>
+            <Text style={k.title}>{item.title}{item.archived ? " · Archived" : ""}</Text>
+            <Text style={k.meta}>{item.status} · Component: {componentNames([item.componentId])}</Text>
+            {item.text ? <Text style={k.body}>{item.text}</Text> : null}
+            <Text style={k.meta}>Repositories: {repoNames(item.repositoryIds)}</Text>
+            {item.workId ? <Text style={k.meta}>Related work: {workNames([item.workId])}</Text> : null}
+            {item.sourceUrl ? <Text style={k.meta}>Source: {item.sourceUrl}</Text> : null}
+            <Text style={k.meta}>Record r{item.revision} · updated {date(item.updatedAt)}</Text>
+          </>}
+    </View>;
+  }
+  const override = id ? (catalog.componentOverrides ?? []).find(item => item.id === id) : undefined;
+  return <View style={k.savedRecord}>
+    {header}
+    {!override ? <Text style={k.note}>No saved component override in r{catalog.revision}.</Text> : <>
+      <Text style={k.title}>{override.name}{override.pinned ? " · Pinned" : ""}</Text>
+      {override.description ? <Text style={k.body}>{override.description}</Text> : null}
+      <Text style={k.meta}>Repositories: {repoNames(override.repositoryIds)}</Text>
+      <Text style={k.meta}>Redirect: {override.redirectTo ? componentNames([override.redirectTo]) : "None"}</Text>
+      <Text style={k.meta}>Record r{override.revision} · updated {date(override.updatedAt)}</Text>
+    </>}
   </View>;
 }
 
@@ -372,8 +488,8 @@ function ComponentArea({ index, repositories, detail, checks, onSelect, canEdit,
     {entries.length >= 8 || query ? <SearchField label="Find a component" value={query} onChange={setQuery} /> : null}
     {entries.length && !matches.length ? <Text style={k.note}>No matching components.</Text> : null}
     {matches.map(item => <Pressable key={item.id} accessibilityRole="button" accessibilityLabel={`Open ${item.name || "component"}`} onPress={() => onSelect(item.id)} style={({ pressed }) => [k.componentRow, pressed && k.selected]}>
-      <View style={{ flex: 1, gap: 4 }}><Text style={k.title}>{item.name || "Component"}{item.pinned ? " · Pinned" : ""}{item.retired ? " · Retired" : ""}</Text>{componentDescription(item.description) ? <Text numberOfLines={2} style={k.meta}>{componentDescription(item.description)}</Text> : null}{repositories.length > 1 ? <Text style={k.meta}>{belonging(item.repositoryIds)}</Text> : null}</View>
-      <Glyph name="forward" size={13} color={theme.colors.mutedInk} />
+      <View style={{ flex: 1, gap: theme.space.tight }}><Text style={k.title}>{item.name || "Component"}{item.pinned ? " · Pinned" : ""}{item.retired ? " · Retired" : ""}</Text>{componentDescription(item.description) ? <Text numberOfLines={2} style={k.meta}>{componentDescription(item.description)}</Text> : null}{repositories.length > 1 ? <Text style={k.meta}>{belonging(item.repositoryIds)}</Text> : null}</View>
+      <Glyph name="forward" size={theme.icon.inline} color={theme.colors.mutedInk} />
     </Pressable>)}
     {index && !entries.length ? <Text style={k.note}>No components yet. The owner can refresh sources in Maintenance.</Text> : null}
     {index?.coverage.length ? <KnowledgeDisclosure title="Source coverage"><Coverage lines={index.coverage} /></KnowledgeDisclosure> : null}
@@ -415,7 +531,7 @@ function ComponentDetailView({ detail, checks, repository, components, canEdit, 
           <Pressable accessibilityRole="button" accessibilityLabel={`${fromName} ${edge.kind} ${toName}. Open ${nameOf(neighbor)}.`} onPress={() => onSelect(neighbor)} style={k.relationshipLink}>
             <View style={k.relationshipRow}>
               <Text style={[k.body, { flex: 1 }]}><Text style={k.title}>{fromName}</Text> {edge.kind} <Text style={k.title}>{toName}</Text></Text>
-              <Glyph name="forward" size={14} color={theme.colors.forest} />
+              <Glyph name="forward" size={theme.icon.small} color={theme.colors.forest} />
             </View>
             {summary ? <Text style={k.body}>{summary}</Text> : null}
             <Text style={k.meta}>{edge.basis} evidence</Text>
@@ -459,7 +575,7 @@ function KnowledgeDisclosure({ title, detail, children }: { title: string; detai
         <Text style={k.disclosureTitle}>{title}</Text>
         {detail && (!expanded || detail.length < 120) ? <Text style={k.meta} numberOfLines={expanded ? undefined : 2}>{detail}</Text> : null}
       </View>
-      <Glyph name={expanded ? "down" : "forward"} size={14} color={theme.colors.mutedInk} />
+      <Glyph name={expanded ? "down" : "forward"} size={theme.icon.small} color={theme.colors.mutedInk} />
     </Pressable>
     {expanded ? <View style={k.group}>
       {detail && detail.length >= 120 ? <Clamp text={detail} style={k.body} /> : null}
@@ -517,7 +633,7 @@ function MaintenanceArea({ knowledge, maintenance, catalog, canEdit, owner, busy
         <Text style={k.meta}>Every {policy.intervalMinutes} minutes · up to {policy.dailyJobLimit} refreshes a day</Text>
         {policy.editedAt ? <Text style={k.meta}>Edited {date(policy.editedAt)}{policy.editedBy === "owner" ? " by an owner" : policy.editedBy === "migration" ? " by a migration" : ""}</Text> : null}
       </> : <Text style={k.note}>Policy is unavailable.</Text>}
-      {policy ? <Pressable disabled={!canEdit} accessibilityRole="switch" accessibilityLabel="Automatic updates" accessibilityState={{ checked: policy.enabled, disabled: !canEdit }} onPress={() => onToggleUpdates(policy)} style={k.toggle}><View style={[k.toggleCheck, policy.enabled && k.toggleSelected]}>{policy.enabled ? <Glyph name="check" size={16} color={theme.colors.white} /> : null}</View><Text style={k.body}>Automatic updates</Text></Pressable> : null}
+      {policy ? <Pressable disabled={!canEdit} accessibilityRole="switch" accessibilityLabel="Automatic updates" accessibilityState={{ checked: policy.enabled, disabled: !canEdit }} onPress={() => onToggleUpdates(policy)} style={k.toggle}><View style={[k.toggleCheck, policy.enabled && k.toggleSelected]}>{policy.enabled ? <Glyph name="check" size={theme.icon.small} color={theme.colors.white} /> : null}</View><Text style={k.body}>Automatic updates</Text></Pressable> : null}
       <Button compact secondary title="Edit saved policy" disabled={!canEdit} onPress={onEditPolicy} />
       {!owner ? <Text style={k.note}>{catalog ? "Only workspace owners can change policy." : "Policy is read-only until the workspace is available."}</Text> : null}
     </View>
@@ -570,7 +686,7 @@ function CatalogChoice({ label, options, value, multiple, disabled, onChange }: 
         <Text style={k.meta}>{label}</Text>
         <Text style={k.title} numberOfLines={2}>{summary}</Text>
       </View>
-      {options.length && !disabled ? <Glyph name="down" size={14} color={theme.colors.forest} /> : null}
+      {options.length && !disabled ? <Glyph name="down" size={theme.icon.small} color={theme.colors.forest} /> : null}
     </Pressable>
     {open ? <Sheet visible onClose={close} title={label}>
       <ScrollView keyboardShouldPersistTaps="handled">
@@ -591,7 +707,7 @@ function CatalogEditor({ collection, id, values, setValues, catalog, repositorie
   const workChoices = work.map(entry => ({ id: entry.id, label: `${entry.title} · ${entry.kind} · ${entry.status}` }));
 
   const field = (key: string, label: string, multiline = false, hint?: string) => <View key={key} style={k.inputGroup}><Text style={k.label}>{label}</Text><TextInput accessibilityLabel={label} value={values[key] ?? ""} onChangeText={text => setValues(old => ({ ...old, [key]: text }))} editable={!busy && !locked} multiline={multiline} autoCapitalize="sentences" placeholder={hint} placeholderTextColor={theme.colors.mutedInk} style={[k.input, multiline && k.multiline, (busy || locked) && k.inputLocked]} /></View>;
-  const toggle = (key: string, label: string) => <Pressable key={key} disabled={busy || locked} accessibilityRole="checkbox" accessibilityState={{ checked: values[key] === "true", disabled: busy || locked }} onPress={() => setValues(old => ({ ...old, [key]: old[key] === "true" ? "false" : "true" }))} style={k.toggle}><View style={[k.toggleCheck, values[key] === "true" && k.toggleSelected]}>{values[key] === "true" ? <Glyph name="check" size={16} color={theme.colors.white} /> : null}</View><Text style={k.body}>{label}</Text></Pressable>;
+  const toggle = (key: string, label: string) => <Pressable key={key} disabled={busy || locked} accessibilityRole="checkbox" accessibilityState={{ checked: values[key] === "true", disabled: busy || locked }} onPress={() => setValues(old => ({ ...old, [key]: old[key] === "true" ? "false" : "true" }))} style={k.toggle}><View style={[k.toggleCheck, values[key] === "true" && k.toggleSelected]}>{values[key] === "true" ? <Glyph name="check" size={theme.icon.small} color={theme.colors.white} /> : null}</View><Text style={k.body}>{label}</Text></Pressable>;
   const choose = (key: string, label: string, options: FieldOption[], multiple = true) =>
     <CatalogChoice key={key} label={label} options={options} value={values[key] ?? ""} multiple={multiple}
       disabled={busy || locked} onChange={value => setValues(old => ({ ...old, [key]: value }))} />;
@@ -636,12 +752,12 @@ function date(value: string | null) { if (!value) return "not recorded"; const p
 function featureStatus(status: KnowledgeFeature["status"]) { return status.charAt(0).toUpperCase() + status.slice(1); }
 
 const k = StyleSheet.create({
-  disclosureText: { flex: 1, gap: 3 },
-  componentDetail: { gap: 18 }, componentTitle: { fontSize: 22, fontWeight: "600", color: theme.colors.ink }, relationshipLink: { gap: 8, minHeight: 48, justifyContent: "center" }, disclosure: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule }, disclosureToggle: { minHeight: 48, paddingVertical: 8, flexDirection: "row", alignItems: "center", gap: 12 }, disclosureTitle: { fontSize: 15, fontWeight: "600", color: theme.colors.ink },
-  wrap: { gap: 12 }, closed: { display: "none" }, stack: { gap: 12 }, group: { gap: 8, paddingTop: 8 },
-  intro: { fontSize: 13, lineHeight: 18, color: theme.colors.secondaryInk }, heading: { fontSize: 17, fontWeight: "700", color: theme.colors.ink }, sectionTitle: { fontSize: 16, fontWeight: "700", color: theme.colors.ink, marginTop: 5 }, label: { fontSize: 13, lineHeight: 18, fontWeight: "700", color: theme.colors.secondaryInk },
-  sectionHead: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }, card: { gap: 7, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, title: { fontSize: 15, lineHeight: 21, fontWeight: "600", color: theme.colors.ink }, body: { flexShrink: 1, fontSize: 15, lineHeight: 22, color: theme.colors.ink }, note: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk }, meta: { fontSize: 13, lineHeight: 18, color: theme.colors.mutedInk }, evidence: { fontSize: 12, lineHeight: 18, color: theme.colors.secondaryInk }, linkTarget: { minHeight: 48, justifyContent: "center" }, link: { fontSize: 13, fontWeight: "600", color: theme.colors.forest, textDecorationLine: "underline" },
-  actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginTop: 4 }, componentRow: { minHeight: 56, flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 11, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, selected: { borderColor: theme.colors.forest, backgroundColor: theme.colors.secondarySurface }, detail: { gap: 8, padding: 12, borderRadius: theme.radius.card, backgroundColor: theme.colors.secondarySurface }, plan: { gap: 5, paddingTop: 8, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, edge: { gap: 4, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, evidenceClaim: { gap: 3, paddingVertical: 5 },
-  relationshipRow: { flexDirection: "row", alignItems: "center", gap: 12 },
-  error: { borderRadius: theme.radius.card, padding: 10, backgroundColor: theme.colors.warningSurface }, errorText: { color: theme.colors.warningInk, fontSize: 13, lineHeight: 18 }, pending: { gap: 7, padding: 10, borderRadius: theme.radius.card, backgroundColor: theme.colors.warningSurface }, editor: { gap: 10, padding: 12, borderRadius: theme.radius.card, backgroundColor: theme.colors.secondarySurface }, inputGroup: { gap: 5 }, input: { minHeight: 48, paddingHorizontal: 10, paddingVertical: 8, borderRadius: theme.radius.card, color: theme.colors.ink, backgroundColor: theme.colors.white, borderWidth: 1, borderColor: theme.colors.fieldRule, fontSize: 15 }, inputLocked: { opacity: 0.8 }, multiline: { minHeight: 82, textAlignVertical: "top" }, chips: { flexDirection: "row", flexWrap: "wrap", gap: 6 }, toggle: { minHeight: 48, flexDirection: "row", alignItems: "center", gap: 8 }, toggleCheck: { width: 24, height: 24, alignItems: "center", justifyContent: "center", borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: 5 }, toggleSelected: { backgroundColor: theme.colors.forest, borderColor: theme.colors.forest },
+  disclosureText: { flex: 1, gap: theme.space.tight },
+  componentDetail: { gap: theme.space.group }, componentTitle: { ...theme.type.title, fontWeight: "600", color: theme.colors.ink }, relationshipLink: { gap: theme.space.compact, minHeight: theme.size.target, justifyContent: "center" }, disclosure: { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.rule }, disclosureToggle: { minHeight: theme.size.target, paddingVertical: theme.space.compact, flexDirection: "row", alignItems: "center", gap: theme.space.row }, disclosureTitle: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink },
+  wrap: { gap: theme.space.row }, closed: { display: "none" }, stack: { gap: theme.space.row }, group: { gap: theme.space.compact, paddingTop: theme.space.compact },
+  intro: { ...theme.type.label, color: theme.colors.secondaryInk }, heading: { ...theme.type.body, fontWeight: "700", color: theme.colors.ink }, sectionTitle: { ...theme.type.body, fontWeight: "700", color: theme.colors.ink, marginTop: theme.space.tight }, label: { ...theme.type.label, fontWeight: "700", color: theme.colors.secondaryInk },
+  sectionHead: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: theme.space.compact }, card: { gap: theme.space.compact, paddingVertical: theme.space.row, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, title: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink }, body: { flexShrink: 1, ...theme.type.compact, color: theme.colors.ink }, note: { ...theme.type.label, color: theme.colors.mutedInk }, meta: { ...theme.type.label, color: theme.colors.mutedInk }, evidence: { ...theme.type.caption, color: theme.colors.secondaryInk }, linkTarget: { minHeight: theme.size.target, justifyContent: "center" }, link: { ...theme.type.label, fontWeight: "600", color: theme.colors.forest, textDecorationLine: "underline" },
+  actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: theme.space.compact, marginTop: theme.space.tight }, componentRow: { minHeight: theme.size.bar, flexDirection: "row", alignItems: "center", gap: theme.space.compact, paddingVertical: theme.space.row, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, selected: { borderColor: theme.colors.forest, backgroundColor: theme.colors.secondarySurface }, detail: { gap: theme.space.compact, padding: theme.space.row, borderRadius: theme.radius.panel, backgroundColor: theme.colors.secondarySurface }, plan: { gap: theme.space.tight, paddingTop: theme.space.compact, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, edge: { gap: theme.space.tight, paddingVertical: theme.space.compact, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, evidenceClaim: { gap: theme.space.tight, paddingVertical: theme.space.tight },
+  relationshipRow: { flexDirection: "row", alignItems: "center", gap: theme.space.row },
+  error: { borderRadius: theme.radius.panel, padding: theme.space.row, backgroundColor: theme.colors.warningSurface }, errorText: { color: theme.colors.warningInk, ...theme.type.label }, pending: { gap: theme.space.compact, padding: theme.space.row, borderRadius: theme.radius.panel, backgroundColor: theme.colors.warningSurface }, savedRecord: { gap: theme.space.tight, padding: theme.space.compact, borderRadius: theme.radius.panel, backgroundColor: theme.colors.paper, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule }, editor: { gap: theme.space.compact, padding: theme.space.row, borderRadius: theme.radius.panel, backgroundColor: theme.colors.secondarySurface }, inputGroup: { gap: theme.space.tight }, input: { minHeight: theme.size.target, paddingHorizontal: theme.space.row, paddingVertical: theme.space.compact, borderRadius: theme.radius.panel, color: theme.colors.ink, backgroundColor: theme.colors.white, borderWidth: theme.stroke.thin, borderColor: theme.colors.fieldRule, ...theme.type.compact }, inputLocked: { opacity: 0.8 }, multiline: { minHeight: theme.size.shortEditor, textAlignVertical: "top" }, chips: { flexDirection: "row", flexWrap: "wrap", gap: theme.space.iconGap }, toggle: { minHeight: theme.size.target, flexDirection: "row", alignItems: "center", gap: theme.space.compact }, toggleCheck: { width: theme.icon.tab, height: theme.icon.tab, alignItems: "center", justifyContent: "center", borderWidth: theme.stroke.thin, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.small }, toggleSelected: { backgroundColor: theme.colors.forest, borderColor: theme.colors.forest },
 });

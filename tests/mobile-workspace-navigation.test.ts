@@ -1,144 +1,10 @@
 import assert from "node:assert/strict";
-import { after, before, describe, test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { build } from "esbuild";
-import { chromium, type Browser, type Locator } from "playwright";
-
-const here = (path: string) => fileURLToPath(new URL(path, import.meta.url));
-const origin = "http://127.0.0.1";
-const groups = [
-  { id: "library", name: "Library", repos: ["client", "server"].map(projectId => ({ projectId, name: projectId, checkouts: [] })) },
-  ...["Reader", "Notes", "Design", "Accounts", "Shelf"].map(name => ({ id: name.toLowerCase(), name, repos: [] })),
-];
-const repositories = ["client", "server"].map(id => ({
-  id, name: id, state: "ready", checkoutIds: [id], current: [], warnings: [], planned: [], coverage: [],
-}));
-const observedAt = "2026-01-01T00:00:00Z";
-const catalog = { revision: 1, projects: [], features: [], plans: [], coverage: [] };
-const reader = {
-  id: "reader", name: "Book reader", description: "Shows each book.", repositoryIds: ["client"],
-  current: { state: "ready", summary: "Reads stored pages.", sources: [], claims: [] },
-  difference: { state: "no plans", planRevisions: [], claims: [] }, planned: [], history: [], coverage: [], paths: [], files: [],
-};
-const work = {
-  schemaVersion: 1, workId: "mission:sync", kind: "mission", title: "Sync work brief", source: { status: "working" },
-  narrative: { state: "ready" }, coverage: [], sections: [{ id: "changes", title: "Changes", blocks: [{
-    kind: "components", items: [{ componentId: reader.id, name: reader.name, repositoryId: "client", path: "src",
-      files: [], filesTotal: 0, taskIds: [], change: "modified" }],
-  }] }],
-};
-const workspace = {
-  schemaVersion: 1, workspace: { id: "library", name: "Library", revision: 1 }, observedAt, repositories, coverage: [],
-  work: [{ id: "mission:sync", kind: "mission", title: "Sync books", status: "working", repositoryIds: ["server"], updatedAt: observedAt }],
-  knowledge: {
-    catalog, components: [reader], coverage: [],
-    briefs: repositories.map(repo => ({
-      repositoryId: repo.id, observedAt, generatedAt: observedAt, state: "ready", diagrams: [], coverage: [],
-      brief: { summary: repo.id === "server" ? "Stores the collection." : "Reads books offline.", architecture: [], changes: [], unknowns: [] },
-    })),
-  },
-};
-
-async function pollUntil(shown: Locator) {
-  const page = shown.page();
-  for (let step = 0; step < 100 && !await shown.isVisible(); step++) {
-    await page.clock.fastForward(500);
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
-  await shown.waitFor();
-}
+import { describe, test } from "node:test";
+import type { Page } from "playwright";
+import { catalog, groups, observedAt, origin, pollUntil, reader, setupWorkspacePhone, work } from "./fixtures/mobile-workspace-harness.ts";
 
 describe("mobile workspace navigation", () => {
-  let browser: Browser;
-  let script: string;
-
-  before(async () => {
-    const result = await build({
-      stdin: {
-        resolveDir: here("."), loader: "tsx",
-        contents: `import { useEffect, useState } from "react";
-          import { createRoot } from "react-dom/client";
-          import { FeedHomeScreen } from "../apps/mobile/src/features/feed/FeedHomeScreen";
-          import { Inbox } from "../apps/mobile/src/features/inbox/Inbox";
-          import { Board } from "../apps/mobile/src/features/board/Board";
-          import { UnderstandingWorkspace } from "../apps/mobile/src/features/understanding/UnderstandingWorkspace";
-          import { Create } from "../apps/mobile/src/features/create/Create";
-          import { TreeCard } from "../apps/mobile/src/features/swarm/TreeCard";
-          import { WorkBriefScreen } from "../apps/mobile/src/features/understanding/WorkBriefScreen";
-          import Index from "../apps/mobile/src/app/(tabs)/understanding";
-          import Projects from "../apps/mobile/src/app/projects/index";
-          import { MachineAccess } from "../apps/mobile/src/components/MachineAccess";
-          import { saveConnection } from "../apps/mobile/src/store/connection";
-          import { Stack, connection } from "./fixtures/mobile-navigation-native";
-          void saveConnection({ ...connection, id: "den", label: "Den" }).then(() => saveConnection(connection));
-          function Reopened({ children }) {
-            const [visit, setVisit] = useState(0);
-            useEffect(() => { window.reopen = () => setVisit(value => value + 1); }, []);
-            return <div key={visit}>{children}</div>;
-          }
-          createRoot(document.querySelector("#root")).render(<Stack render={path => path === "/board"
-            ? <MachineAccess tab connection={connection}><Reopened><Board connection={connection} machines={[connection]} /></Reopened></MachineAccess>
-            : path === "/projects" ? <Projects />
-            : path === "/new" ? <Create connection={connection} />
-            : path === "/tree" ? <TreeCard width={320} onOpenTeam={() => {}} onPressMonkey={() => {}}
-                tree={{ kind: "team", title: "Search", subtitle: "", detail: "", waiting: 0, branches: [], cost: { text: "≥ $5.00", spoken: "at least $5.00" } }} />
-            : path === "/sessions" ? <Inbox connection={connection} machines={[connection]} />
-            : path === "/feed" ? <FeedHomeScreen connection={connection} />
-            : path === "/understanding" ? <Index />
-            : path === "/understanding/work" ? <WorkBriefScreen connection={connection} workspaceId="library" workId="mission:sync" machine="studio" />
-            : <UnderstandingWorkspace connection={connection} workspaceId={path.split("/").pop()} />} />);`,
-      },
-      bundle: true, write: false, jsx: "automatic", define: { "process.env.NODE_ENV": '"production"' },
-      plugins: [{
-        name: "phone",
-        setup(builder) {
-          builder.onResolve({ filter: /^(react-native(-svg|-safe-area-context)?|expo-router|expo-crypto|expo-speech|expo-secure-store|.*\/store\/machines|.*\/dictation\/(DictationControls|useDictation))$/ },
-            () => ({ path: here("./fixtures/mobile-navigation-native.tsx") }));
-          builder.onResolve({ filter: /^@infinite\/remote$/ }, args =>
-            args.importer.endsWith("/api/client.ts") ? { path: here("./fixtures/mobile-queue-answer-native.tsx") } : undefined);
-        },
-      }],
-    });
-    script = result.outputFiles[0].text;
-    browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_PATH || chromium.executablePath() });
-  });
-  after(() => browser?.close());
-
-  async function open(path: string, me: Record<string, unknown> = { role: "owner" }, missing = "") {
-    const page = await browser.newPage();
-    page.setDefaultTimeout(5000);
-    await page.clock.install();
-    const responses = new Map<string, unknown>([
-      ["/api/missions", { id: "new" }], ["/api/me", me], ["/api/board", { items: [] }], ["/api/project-groups", { groups, suggestions: [] }],
-      ["/api/sessions", { sessions: [{
-        id: "request", title: "Choose a region", createdAt: observedAt, provider: "codex",
-        attention: { state: "needs-you", now: "Choose the storage region.", since: observedAt },
-      }] }],
-      ["/api/teams", { teams: [] }],
-      ["/api/goals", { goals: [{ id: "sync", title: "Sync notes", status: "needs-input", cycles: [], updatedAt: observedAt }] }],
-      ["/api/feed/timeline", { items: [], nextCursor: null, latestSeq: 0 }], ["/api/feed/status", { newPosts: { count: 0 } }],
-      ["/api/feed/profiles", { topAgents: [], swarmAgents: [] }],
-      ["/api/halt", { readable: true, projects: [] }], ["/api/decision-queue", { decisions: [] }],
-      ["/api/fuse", { authoritative: true, host: { state: "closed", hour: { launches: 0, limit: 10 } }, projects: [] }],
-      ["/api/project-groups/library/understanding", workspace],
-      ["/api/project-groups/library/understanding/catalog", catalog],
-      ["/api/project-groups/library/understanding/work/mission%3Async", work],
-      ["/api/project-groups/library/understanding/components", { components: [reader], coverage: [] }],
-      ["/api/project-groups/library/understanding/components/reader", { component: reader, relationships: [], coverage: [] }],
-      ["/api/project-groups/library/understanding/generated", { projects: [], plans: [], coverage: [], next: null }],
-    ]);
-    responses.delete(missing);
-    await page.route(`${origin}/**`, route => {
-      const key = new URL(route.request().url()).pathname;
-      if (key === "/phone.js") return route.fulfill({ contentType: "application/javascript", body: script });
-      if (key.startsWith("/api/")) return responses.has(key)
-        ? route.fulfill({ json: responses.get(key) })
-        : route.fulfill({ status: 404, json: { error: "Unknown request" } });
-      return route.fulfill({ contentType: "text/html", body: '<div id="root"></div><script src="/phone.js"></script>' });
-    });
-    await page.goto(origin + path);
-    return { page, button: (name: string) => page.getByRole("button", { name, exact: true }) };
-  }
+  const open = setupWorkspacePhone();
 
   test("repository search shows the matching name and opens its architecture in the selected workspace", async t => {
     const { page, button } = await open("/understanding");
@@ -224,6 +90,153 @@ describe("mobile workspace navigation", () => {
     assert.equal(await savedTitle.count(), 0);
   });
 
+  test("a workspace removed between membership and overview reads clears the work brief underneath", async t => {
+    const { page, button } = await open("/understanding/work");
+    t.after(() => page.close());
+    await page.getByText("Sync work brief", { exact: true }).waitFor();
+    let removed = false;
+    await page.route("**/api/project-groups", route => route.fulfill({ json: { groups: removed ? [] : groups } }));
+    await page.route("**/api/project-groups/library/understanding", route => {
+      removed = true;
+      return route.fulfill({ status: 404, json: { code: "understanding-catalog", error: "Workspace missing" } });
+    });
+    await button("Open component").click({ timeout: 15000 });
+    const missing = page.getByRole("heading", { name: "Workspace unavailable" });
+    await missing.waitFor();
+    assert.equal(await page.getByText("Sync work brief", { exact: true }).count(), 0);
+    await page.route("**/api/**", route => route.abort());
+    await page.goBack();
+    assert.equal(new URL(page.url()).pathname, "/understanding/work");
+    await missing.waitFor();
+  });
+
+  for (const screen of ["library", "work"]) {
+    const brief = screen === "work";
+    const endpoint = brief ? "**/understanding/work/*" : "**/api/project-groups/library/understanding";
+    const title = brief ? "Sync work brief" : "Reads books offline.";
+
+    test(`the ${screen} screen recognizes a legacy 404 while membership is confirmed`, async t => {
+      const { page } = await open(`/understanding/${screen}`);
+      t.after(() => page.close());
+      const detail = page.getByText(title, { exact: true });
+      await detail.waitFor();
+      await page.route(endpoint, route => route.fulfill({ status: 404, json: { error: "Endpoint not found" } }));
+      await page.clock.fastForward(5100);
+      await detail.waitFor({ state: "detached" });
+      assert.ok(await page.getByText("Update required").isVisible());
+    });
+
+    test(`the ${screen} screen retries a failed membership check after a 404`, async t => {
+      const { page } = await open(`/understanding/${screen}`);
+      t.after(() => page.close());
+      const detail = page.getByText(title, { exact: true });
+      await detail.waitFor();
+      const membership = "**/api/project-groups";
+      await page.route(endpoint, async route => {
+        await page.route(membership, probe => probe.fulfill({ status: 503, json: { error: "Unavailable" } }), { times: 1 });
+        await route.fulfill({ status: 404, json: { code: brief ? "understanding-work" : "understanding-catalog" } });
+      }, { times: 1 });
+      await page.clock.fastForward(5100);
+      await detail.waitFor({ state: "detached" });
+      assert.equal(await page.getByText(/Update required|This work is no longer available/).count(), 0);
+      if (!brief) await page.getByText(/Offline · cached overview/).waitFor();
+      await page.route(membership, route => route.fulfill({ json: { groups: [] } }));
+      if (brief) await page.route(endpoint, route => route.fulfill({ status: 404, json: { code: "understanding-work" } }));
+      await page.clock.fastForward(5100);
+      await page.getByRole("heading", { name: "Workspace unavailable" }).waitFor();
+      assert.equal(await detail.count(), 0);
+    });
+  }
+
+  test("work brief refresh rejects the same work ID from another workspace", async t => {
+    const { page } = await open("/understanding/work");
+    t.after(() => page.close());
+    const title = page.getByText("Sync work brief", { exact: true });
+    await title.waitFor();
+    await page.route("**/understanding/work/*", route => route.fulfill({ json: { ...work, workspaceId: "shelf", title: "Other scope" } }));
+    await page.clock.fastForward(5100);
+    await title.waitFor({ state: "detached" });
+    assert.equal(await page.getByText("Other scope").count(), 0);
+    await page.getByText("This work is not available in this workspace.").waitFor();
+  });
+
+  test("maintenance waits for review and keeps the latest policy fields when retrying a switch", async t => {
+    const { page, button } = await open("/understanding/library");
+    t.after(() => page.close());
+    let saved = { ...catalog, policy: { enabled: false, synthesis: true, delivery: true, intervalMinutes: 30, dailyJobLimit: 10 } };
+    await page.route("**/understanding/catalog", route => route.fulfill({ json: saved }));
+    const endpoint = "**/understanding/catalog/policy";
+    await page.route(endpoint, route => {
+      saved = { ...saved, revision: 2, policy: { ...saved.policy, synthesis: false } };
+      return route.fulfill({ status: 409, json: { error: "Catalog changed" } });
+    }, { times: 1 });
+    await button("Workspace sections").click();
+    await button("Maintenance").click();
+    const first = page.waitForRequest(endpoint);
+    await page.getByRole("switch", { name: "Automatic updates" }).click();
+    const original = (await first).postDataJSON();
+    await page.getByText("Current saved record (r2)").waitFor();
+    saved = { ...saved, revision: 3, policy: { ...saved.policy, intervalMinutes: 120, dailyJobLimit: 4 } };
+    await page.clock.fastForward(5100);
+    await button("Reload catalog").waitFor();
+    assert.ok(await button("Resubmit draft").isDisabled());
+    await button("Reload catalog").click();
+    await page.getByText("Every 120 min · daily limit 4").waitFor();
+    await page.route(endpoint, route => route.fulfill({ json: saved }));
+    const retry = page.waitForRequest(endpoint);
+    await button("Resubmit draft").click();
+    const submitted = (await retry).postDataJSON();
+    assert.notEqual(submitted.requestId, original.requestId);
+    assert.equal(submitted.revision, 3);
+    assert.deepEqual(submitted.value, { ...saved.policy, enabled: true });
+  });
+
+  test("a timed out check survives a component edit and its late retry leaves the selected behavior intact", async t => {
+    const { page, button } = await open("/understanding/library?view=components");
+    t.after(() => page.close());
+    const behaviors = ["open", "close"].map(id => ({
+      id, revision: 1, updatedAt: observedAt, freshness: "current", status: "unchecked", coverage: [], sources: [], runs: [],
+      definition: {
+        id, title: id, componentId: reader.id, sourceSnapshotId: "source", planRevisions: [], assumptions: [], exclusions: [],
+        current: { initial: "idle", states: [{ id: "idle", label: "Idle" }], variables: [], transitions: [], properties: [] }, planned: null,
+      },
+    }));
+    const run = { id: "recorded", startedAt: observedAt, finishedAt: null, state: "running", definitionRevision: 1, current: null, planned: null };
+    const component = { ...reader, current: { ...reader.current, snapshotId: "source" } };
+    await page.route("**/understanding/components/reader", route => route.fulfill({ json: { component, relationships: [], coverage: [], behaviors } }));
+    await page.route("**/understanding/behaviors/open", route => route.fulfill({ json: behaviors[0] }));
+    await page.route("**/understanding/behaviors/close", route => route.fulfill({ json: {
+      ...behaviors[1], status: "stale", runs: [{ ...run, id: "recent", state: "interrupted", finishedAt: "2026-01-01T00:01:00Z" }],
+    } }));
+    const endpoint = "**/understanding/behaviors/open/run";
+    const release = Promise.withResolvers<void>();
+    t.after(() => release.resolve());
+    await page.route(endpoint, async route => {
+      await release.promise;
+      await route.fulfill({ json: { ...behaviors[0], status: "running", runs: [run] } });
+    });
+    await button("Open Book reader").click();
+    const first = page.waitForRequest(endpoint);
+    await button("Run check").click();
+    const original = (await first).postDataJSON();
+    assert.ok(original.requestId);
+    await button("Edit component").click();
+    await page.clock.fastForward(12010);
+    await button("Cancel").click();
+    const retry = page.waitForRequest(endpoint);
+    await button("Retry same check request").click();
+    assert.deepEqual((await retry).postDataJSON(), original);
+    await page.getByRole("tab", { name: "close · r1" }).click();
+    const recent = button("Select run 1, interrupted");
+    await recent.waitFor();
+    const response = page.waitForResponse(endpoint);
+    release.resolve();
+    await (await response).finished();
+    await button("Source and plan revisions (0 files)").click();
+    await page.getByText("Current source · source").waitFor();
+    assert.ok(await recent.isVisible());
+  });
+
   test("a cached overview hides an unsaved project and preserves the original retry after a timeout", async t => {
     const { page, button } = await open("/understanding/library?view=catalog");
     t.after(() => page.close());
@@ -278,8 +291,25 @@ describe("mobile workspace navigation", () => {
     await button("Find a session").click();
     await page.getByLabel("Find a session").fill("unrelated");
     await page.getByText("No matches.").waitFor();
+    const release = Promise.withResolvers<void>();
+    t.after(() => release.resolve());
+    const actions = [["Release halt", "halt/release"], ["Close fuse", "fuse/close"]] as const;
+    for (const [label, path] of actions) {
+      const endpoint = `**/api/${path}`;
+      await page.route(endpoint, async route => {
+        await release.promise;
+        await route.fulfill({ status: 409, json: { error: `Refused ${path}` } });
+      });
+      const sent = page.waitForRequest(endpoint);
+      await button(label).click();
+      await page.evaluate(() => (window as unknown as { openAlert: { press(accept: boolean): void } }).openAlert.press(true));
+      await sent;
+    }
     await button("1 waiting in Goals").click();
     await page.getByRole("button", { name: /Open goal Sync notes/ }).waitFor();
+    for (const [label] of actions) assert.ok(await button(label).isDisabled());
+    release.resolve();
+    for (const [, path] of actions) await page.getByText(`Refused ${path}`).waitFor();
     await button("New goal").waitFor();
     await button("1 waiting in Sessions").click();
     await page.getByRole("button", { name: /Open Choose a region/ }).waitFor();
@@ -327,7 +357,7 @@ describe("mobile workspace navigation", () => {
     await page.getByText("No posts yet.", { exact: true }).waitFor();
   });
 
-  test("new missions use the Board project and keep it when the filter changes during a draft", async t => {
+  test("a mission keeps its Board project and retries the same request across machine switches", async t => {
     const { page, button } = await open("/board");
     t.after(() => page.close());
     await button("Filter board, All projects").click();
@@ -340,11 +370,86 @@ describe("mobile workspace navigation", () => {
     await button("Library").click();
     await button("New mission").click();
     assert.equal(await objective.inputValue(), "Sort the books");
-    const sent = page.waitForRequest(request => new URL(request.url()).pathname === "/api/missions");
+    const endpoint = "**/api/missions";
+    const unavailable = Promise.withResolvers<void>();
+    t.after(() => unavailable.resolve());
+    await page.route(endpoint, async route => {
+      await unavailable.promise;
+      await route.fulfill({ status: 503, json: { error: "Unavailable" } });
+    }, { times: 1 });
+    const sent = page.waitForRequest(endpoint);
     await button("Start mission").click();
     const body = (await sent).postDataJSON();
+    assert.ok(body.requestId);
     assert.equal(body.groupId, "reader");
     assert.equal(body.objective, "Sort the books");
+    await button("Close new mission").click();
+    await switchBoards(page);
+    await button("Mission request pending").click();
+    await button("Sending…").waitFor();
+    unavailable.resolve();
+    const warning = page.getByText(/Delivery is unconfirmed/);
+    await warning.waitFor();
+    assert.equal(await button("Retry").count(), 1);
+    assert.ok(await objective.isDisabled());
+    await button("Close new mission").click();
+    await switchBoards(page);
+    await button("Mission request pending").click();
+    const accepted = Promise.withResolvers<void>();
+    t.after(() => accepted.resolve());
+    await page.route(endpoint, async route => {
+      await accepted.promise;
+      await route.fulfill({ json: { id: "new" } });
+    });
+    const retry = page.waitForRequest(endpoint);
+    await button("Retry").click();
+    assert.deepEqual((await retry).postDataJSON(), body);
+    assert.equal(await warning.count(), 0);
+    await button("Close new mission").click();
+    await switchBoards(page);
+    await button("Mission request pending").click();
+    assert.ok(await objective.isDisabled());
+    assert.equal(await objective.inputValue(), "Sort the books");
+    accepted.resolve();
+    await objective.waitFor({ state: "detached" });
+    await button("New mission").click();
+    assert.equal(await objective.inputValue(), "");
+    assert.ok(await button("Start mission").isDisabled());
+  });
+
+  async function switchBoards(page: Page) {
+    for (const machine of ["Travel", "Studio"]) {
+      await page.getByRole("button", { name: /^Machine: / }).click();
+      await page.getByRole("dialog").getByText(machine, { exact: true }).click();
+      await page.getByRole("button", { name: `Machine: ${machine}. Switch or add machines` }).waitFor();
+      if (machine === "Travel") await page.getByRole("button", { name: "New mission", exact: true }).waitFor();
+    }
+  }
+
+  test("a refused mission stays editable in its original project after a machine switch", async t => {
+    const { page, button } = await open("/board");
+    t.after(() => page.close());
+    await button("Filter board, All projects").click();
+    await button("Reader").click();
+    await button("New mission").click();
+    const objective = page.getByLabel("Mission objective");
+    await objective.fill("Sort the books");
+    await page.route("**/api/missions", route => route.fulfill({ status: 422, json: { error: "Review the objective" } }));
+    await page.route("**/api/missions", route => route.fulfill({ status: 503, json: { error: "Unavailable" } }), { times: 1 });
+    await button("Start mission").click();
+    await button("Retry").click();
+    await page.getByText(/Review the objective/).waitFor();
+    await button("Close new mission").click();
+    await switchBoards(page);
+    await button("Review mission request").click();
+    assert.equal(await objective.inputValue(), "Sort the books");
+    assert.ok(await objective.isEditable());
+    await button("Choose project, Reader").waitFor();
+    await objective.fill("");
+    await button("Close new mission").click();
+    assert.equal(await button("Review mission request").count(), 0);
+    await button("New mission").click();
+    assert.equal(await page.getByText(/Review the objective/).count(), 0);
   });
 
   test("repository names leave the workspace list and its search once the host revokes access", async t => {
@@ -460,6 +565,8 @@ describe("mobile workspace navigation", () => {
     await button("Mission request pending").click();
     assert.equal(await objective.inputValue(), "Sort the books");
     delayed.resolve();
+    await objective.waitFor({ state: "detached" });
+    await button("New mission").click();
     await button("Start mission").waitFor();
     assert.equal(await objective.inputValue(), "");
     assert.ok(await button("Start mission").isDisabled());

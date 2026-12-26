@@ -56,7 +56,7 @@ function BriefContent({ connection, workspaceId, workId, machine }: BriefProps) 
     <TopBar backLabel="workspace" onBack={back} title="Work brief"
       right={<>
         <LiveStatus online={poll.online && brief !== null} loading={poll.loading} seen={poll.seen} stale={poll.stale} />
-        {sections.length > 1 ? <SectionMenu title="Jump to a section" selected={active} onSelect={jump}
+        {sections.length > 1 ? <SectionMenu compact title="Jump to a section" selected={active} onSelect={jump}
           options={sections.map(section => ({ value: section.id, label: sectionLabel(section) }))} /> : null}
       </>} />
     <ScrollView ref={body} scrollEventThrottle={100} onScroll={track} keyboardShouldPersistTaps="handled" contentContainerStyle={s.content}
@@ -182,18 +182,18 @@ function unavailableTitle(state: "missing" | "upgrade" | "denied"): string {
 
 const s = StyleSheet.create({
   fill: { flex: 1, backgroundColor: theme.colors.paper },
-  title: { fontSize: 22, lineHeight: 28, color: theme.colors.ink, fontWeight: "600" },
-  sourceRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 },
-  narrative: { gap: 4 },
-  narrativeRow: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 },
-  narrativeText: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
-  content: { paddingHorizontal: 16, paddingBottom: 36 },
-  stack: { paddingTop: 10, gap: 16 },
-  section: { gap: 10, paddingTop: 16, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
-  sectionTitle: { fontSize: 17, lineHeight: 24, fontWeight: "700", color: theme.colors.ink },
-  notice: { marginTop: 10, fontSize: 13, lineHeight: 19, color: theme.colors.warningInk, backgroundColor: theme.colors.warningSurface, padding: 9, borderRadius: theme.radius.card },
-  note: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk },
-  empty: { paddingVertical: 42, gap: 8, alignItems: "center" },
-  emptyTitle: { fontSize: 16, fontWeight: "700", color: theme.colors.ink },
-  loading: { marginTop: 54 },
+  title: { ...theme.type.title, color: theme.colors.ink, fontWeight: "600" },
+  sourceRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: theme.space.compact },
+  narrative: { gap: theme.space.tight },
+  narrativeRow: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: theme.space.compact },
+  narrativeText: { ...theme.type.label, color: theme.colors.mutedInk },
+  content: { paddingHorizontal: theme.space.inset, paddingBottom: theme.space.block },
+  stack: { paddingTop: theme.space.row, gap: theme.space.inset },
+  section: { gap: theme.space.compact, paddingTop: theme.space.inset, borderTopWidth: StyleSheet.hairlineWidth, borderColor: theme.colors.rule },
+  sectionTitle: { ...theme.type.body, fontWeight: "700", color: theme.colors.ink },
+  notice: { marginTop: theme.space.compact, ...theme.type.label, color: theme.colors.warningInk, backgroundColor: theme.colors.warningSurface, padding: theme.space.compact, borderRadius: theme.radius.panel },
+  note: { ...theme.type.label, color: theme.colors.mutedInk },
+  empty: { paddingVertical: theme.space.wide, gap: theme.space.compact, alignItems: "center" },
+  emptyTitle: { ...theme.type.body, fontWeight: "700", color: theme.colors.ink },
+  loading: { marginTop: theme.space.open },
 });

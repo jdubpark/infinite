@@ -1,3 +1,4 @@
+import { theme } from "../../theme";
 import { memo, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
@@ -123,11 +124,11 @@ function QuotedTweet({
       style={({ pressed }) => [s.quoteBox, pressed && s.rowPressed]}
     >
       <View style={s.quoteHeader}>
-        <FeedAvatar profile={quote.author} size={18} />
+        <FeedAvatar profile={quote.author} size={theme.size.badge} />
         <Text style={s.quoteName} numberOfLines={1}>
           {quote.author.displayName}
         </Text>
-        <BadgeIcon badge={quote.author.badge} size={13} />
+        <BadgeIcon badge={quote.author.badge} size={theme.icon.inline} />
         <Text style={s.quoteMeta} numberOfLines={1}>
           {profileByline(quote.author)}
           {stamp ? ` · ${stamp}` : ""}
@@ -222,7 +223,7 @@ export const TweetCard = memo(function TweetCard({
         onPress={onPressReply ? () => onPressReply(post) : undefined}
         style={({ pressed }) => [s.actionButton, pressed && canMutate && s.actionPressed, !canMutate && s.actionDim]}
       >
-        <ReplyIcon size={focal ? 20 : 17} color={feedTheme.colors.secondary} />
+        <ReplyIcon size={focal ? theme.icon.action : theme.icon.small} color={feedTheme.colors.secondary} />
         {!focal && post.metrics.replies > 0 ? (
           <Text style={s.actionCount}>{formatCompactCount(post.metrics.replies)}</Text>
         ) : null}
@@ -236,7 +237,7 @@ export const TweetCard = memo(function TweetCard({
         style={({ pressed }) => [s.actionButton, pressed && canMutate && s.actionPressed, !canMutate && s.actionDim]}
       >
         <RepostIcon
-          size={focal ? 20 : 18}
+          size={focal ? theme.icon.action : theme.icon.small}
           color={post.viewer.reposted ? feedTheme.colors.repost : feedTheme.colors.secondary}
         />
         {!focal && post.metrics.reposts + post.metrics.quotes > 0 ? (
@@ -254,7 +255,7 @@ export const TweetCard = memo(function TweetCard({
         style={({ pressed }) => [s.actionButton, pressed && canMutate && s.actionPressed, !canMutate && s.actionDim]}
       >
         <HeartIcon
-          size={focal ? 20 : 17}
+          size={focal ? theme.icon.action : theme.icon.small}
           filled={post.viewer.liked}
           color={post.viewer.liked ? feedTheme.colors.like : feedTheme.colors.secondary}
         />
@@ -273,7 +274,7 @@ export const TweetCard = memo(function TweetCard({
         style={({ pressed }) => [s.actionButton, pressed && canMutate && s.actionPressed, !canMutate && s.actionDim]}
       >
         <BookmarkIcon
-          size={focal ? 20 : 18}
+          size={focal ? theme.icon.action : theme.icon.small}
           filled={post.viewer.bookmarked}
           color={post.viewer.bookmarked ? feedTheme.colors.blue : feedTheme.colors.secondary}
         />
@@ -298,7 +299,7 @@ export const TweetCard = memo(function TweetCard({
       onPress={() => onPressLinkedEntity(linkedEntity)}
       style={({ pressed }) => [s.entityLink, pressed && s.actionPressed]}
     >
-      <ShareLinkIcon size={16} color={feedTheme.colors.blue} />
+      <ShareLinkIcon size={theme.icon.small} color={feedTheme.colors.blue} />
       <Text style={s.entityLabel}>{linkedEntityLabel(linkedEntity)}</Text>
     </Pressable>
   ) : null;
@@ -313,13 +314,13 @@ export const TweetCard = memo(function TweetCard({
             onPress={onPressProfile ? () => onPressProfile(post.author) : undefined}
             style={s.focalIdentity}
           >
-            <FeedAvatar profile={post.author} size={42} showStatus />
+            <FeedAvatar profile={post.author} size={theme.size.avatar} showStatus />
             <View style={s.focalNames}>
               <View style={s.nameRow}>
                 <Text style={s.name} numberOfLines={2}>
                   {post.author.displayName}
                 </Text>
-                <BadgeIcon badge={post.author.badge} size={15} />
+                <BadgeIcon badge={post.author.badge} size={theme.icon.small} />
               </View>
               <Text style={s.handle} numberOfLines={1}>
                 {profileByline(post.author)}
@@ -333,7 +334,7 @@ export const TweetCard = memo(function TweetCard({
               onPress={() => onPressMore(post)}
               style={s.moreButton}
             >
-              <MoreIcon size={18} color={feedTheme.colors.secondary} />
+              <MoreIcon size={theme.icon.action} color={feedTheme.colors.secondary} />
             </Pressable>
           ) : null}
         </View>
@@ -343,6 +344,7 @@ export const TweetCard = memo(function TweetCard({
             accessibilityRole="button"
             accessibilityLabel={`Replying to ${replyTo}`}
             onPress={onPressMention ? () => onPressMention(post.replyToHandle!) : undefined}
+            style={s.replyingToButton}
           >
             <Text style={s.replyingTo}>
               Replying to <Text style={s.tokenLink}>{replyTo}</Text>
@@ -401,9 +403,9 @@ export const TweetCard = memo(function TweetCard({
           <View style={s.contextGutter}>
             {connectAbove ? <View style={s.contextConnector} /> : null}
             {contextRepost ? (
-              <RepostIcon size={13} color={feedTheme.colors.secondary} />
+              <RepostIcon size={theme.icon.inline} color={feedTheme.colors.secondary} />
             ) : contextFight ? (
-              <FlameIcon size={13} color={feedTheme.colors.fight} />
+              <FlameIcon size={theme.icon.inline} color={feedTheme.colors.fight} />
             ) : null}
           </View>
           <Text style={[s.contextText, contextFight && s.fightText]} numberOfLines={1}>
@@ -427,7 +429,7 @@ export const TweetCard = memo(function TweetCard({
             style={s.avatarButton}
             onPress={onPressProfile ? () => onPressProfile(post.author) : undefined}
           >
-            <FeedAvatar profile={post.author} size={40} showStatus />
+            <FeedAvatar profile={post.author} size={theme.size.avatar} showStatus />
           </Pressable>
           {connectBelow ? <View style={s.connectorBottom} /> : null}
         </View>
@@ -444,7 +446,7 @@ export const TweetCard = memo(function TweetCard({
                 <Text style={s.name} numberOfLines={2}>
                   {post.author.displayName}
                 </Text>
-                <BadgeIcon badge={post.author.badge} size={14} />
+                <BadgeIcon badge={post.author.badge} size={theme.icon.small} />
               </View>
               <View style={s.bylineRow}>
                 <Text style={s.handle} numberOfLines={1}>{profileByline(post.author)}</Text>
@@ -458,7 +460,7 @@ export const TweetCard = memo(function TweetCard({
                 onPress={() => onPressMore(post)}
                 style={s.moreButton}
               >
-                <MoreIcon size={16} color={feedTheme.colors.secondary} />
+                <MoreIcon size={theme.icon.small} color={feedTheme.colors.secondary} />
               </Pressable>
             ) : null}
           </View>
@@ -468,6 +470,7 @@ export const TweetCard = memo(function TweetCard({
               accessibilityRole="button"
               accessibilityLabel={`Replying to ${replyTo}`}
               onPress={onPressMention ? () => onPressMention(post.replyToHandle!) : undefined}
+              style={s.replyingToButton}
             >
               <Text style={s.replyingTo}>
                 Replying to <Text style={s.tokenLink}>{replyTo}</Text>
@@ -517,9 +520,9 @@ function StatItem({ count, label }: { count: number; label: string }) {
 const styles = feedStyles((feedTheme) => StyleSheet.create({
   cell: {
     backgroundColor: feedTheme.colors.canvas,
-    paddingHorizontal: 16,
-    paddingTop: 10,
-    paddingBottom: 6,
+    paddingHorizontal: theme.space.inset,
+    paddingTop: theme.space.iconInset,
+    paddingBottom: theme.space.iconGap,
   },
   cellDivider: {
     borderBottomWidth: feedTheme.hairline,
@@ -531,26 +534,25 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   contextRow: {
     flexDirection: "row",
     alignItems: "center",
-    marginBottom: 4,
-    gap: 8,
+    marginBottom: theme.space.tight,
+    gap: theme.space.compact,
   },
   contextGutter: {
-    width: 48,
+    width: theme.size.target,
     alignItems: "flex-end",
-    paddingRight: 4,
+    paddingRight: theme.space.tight,
   },
   contextConnector: {
     position: "absolute",
-    left: 23,
-    top: -10,
-    bottom: -4,
-    width: 2,
+    left: (theme.size.target - theme.space.micro) / 2,
+    top: -theme.space.iconInset,
+    bottom: -theme.space.tight,
+    width: theme.space.micro,
     backgroundColor: feedTheme.colors.threadLine,
   },
   contextText: {
     flex: 1,
-    fontSize: 13,
-    lineHeight: 17,
+    ...theme.type.label,
     fontWeight: "600",
     color: feedTheme.colors.secondary,
   },
@@ -559,109 +561,106 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   mainRow: {
     flexDirection: "row",
-    gap: 8,
+    gap: theme.space.compact,
   },
   gutter: {
-    width: 48,
+    width: theme.size.target,
     alignItems: "center",
   },
   avatarButton: {
-    width: 48,
-    height: 48,
+    width: theme.size.target,
+    height: theme.size.target,
     alignItems: "center",
     justifyContent: "center",
   },
   connectorTop: {
     position: "absolute",
-    top: -10,
-    height: 10,
-    width: 2,
+    top: -theme.space.iconInset,
+    height: theme.space.iconInset,
+    width: theme.space.micro,
     backgroundColor: feedTheme.colors.threadLine,
   },
   connectorTopCompact: {
-    top: -4,
-    height: 4,
+    top: -theme.space.tight,
+    height: theme.space.tight,
   },
   connectorBottom: {
     flex: 1,
-    width: 2,
-    minHeight: 14,
-    marginTop: 4,
-    marginBottom: -6,
+    width: theme.space.micro,
+    minHeight: theme.space.inset,
+    marginTop: theme.space.tight,
+    marginBottom: -theme.space.iconGap,
     backgroundColor: feedTheme.colors.threadLine,
   },
   content: {
     flex: 1,
-    minWidth: 0,
-    gap: 4,
+    minWidth: theme.space.none,
+    gap: theme.space.tight,
   },
   contentConnected: {
-    paddingBottom: 8,
+    paddingBottom: theme.space.compact,
   },
   headerRow: {
     flexDirection: "row",
     alignItems: "flex-start",
     justifyContent: "space-between",
-    gap: 6,
+    gap: theme.space.iconGap,
   },
   identityRow: {
     flex: 1,
-    minWidth: 0,
-    minHeight: 48,
+    minWidth: theme.space.none,
+    minHeight: theme.size.target,
     justifyContent: "center",
   },
   nameRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 4,
+    gap: theme.space.tight,
   },
   name: {
     flexShrink: 1,
-    fontSize: 15,
-    lineHeight: 20,
+    ...theme.type.compact,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   handle: {
     flexShrink: 2,
-    fontSize: 13,
-    lineHeight: 18,
+    ...theme.type.label,
     color: feedTheme.colors.secondary,
   },
   stamp: {
     flexShrink: 0,
-    fontSize: 13,
-    lineHeight: 19,
+    ...theme.type.label,
     color: feedTheme.colors.secondary,
   },
   bylineRow: {
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
-    columnGap: 4,
+    columnGap: theme.space.tight,
   },
   moreButton: {
-    width: 48,
-    height: 48,
+    width: theme.size.target,
+    height: theme.size.target,
     alignItems: "center",
     justifyContent: "center",
   },
+  replyingToButton: {
+    minHeight: theme.size.target,
+    justifyContent: "center",
+  },
   replyingTo: {
-    fontSize: 13,
-    lineHeight: 18,
+    ...theme.type.label,
     color: feedTheme.colors.secondary,
   },
   body: {
-    ...feedTheme.type.body,
-    fontSize: 16,
-    lineHeight: 23,
+    ...theme.type.compact,
     color: feedTheme.colors.ink,
   },
   focalBody: {
-    ...feedTheme.type.focalBody,
-    fontSize: 16,
+    ...theme.type.body,
     color: feedTheme.colors.ink,
-    marginTop: 4,
+    marginTop: theme.space.tight,
   },
   tokenLink: {
     color: feedTheme.colors.blue,
@@ -669,13 +668,12 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   metadataRow: {
     flexDirection: "row",
     flexWrap: "wrap",
-    columnGap: 12,
-    rowGap: 2,
-    marginTop: 3,
+    columnGap: theme.space.row,
+    rowGap: theme.space.micro,
+    marginTop: theme.space.micro,
   },
   metadataText: {
-    fontSize: 13,
-    lineHeight: 18,
+    ...theme.type.label,
     fontWeight: "600",
     color: feedTheme.colors.secondary,
     flexShrink: 1,
@@ -683,50 +681,49 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   entityLink: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
-    minHeight: 48,
+    gap: theme.space.compact,
+    minHeight: theme.size.target,
   },
   entityLabel: {
     flexShrink: 1,
-    fontSize: 14,
+    ...theme.type.compact,
     fontWeight: "600",
     color: feedTheme.colors.blue,
   },
   quoteBox: {
-    marginTop: 6,
-    borderWidth: 1,
+    marginTop: theme.space.iconGap,
+    borderWidth: theme.stroke.thin,
     borderColor: feedTheme.colors.hairline,
-    borderRadius: feedTheme.radius.card,
-    padding: 12,
-    gap: 4,
+    borderRadius: theme.radius.panel,
+    padding: theme.space.row,
+    gap: theme.space.tight,
     backgroundColor: feedTheme.colors.canvas,
   },
   quoteHeader: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
-    minWidth: 0,
+    gap: theme.space.tight,
+    minWidth: theme.space.none,
   },
   quoteName: {
     flexShrink: 1,
-    fontSize: 14,
+    ...theme.type.compact,
     fontWeight: "700",
     color: feedTheme.colors.ink,
   },
   quoteMeta: {
     flexShrink: 2,
-    fontSize: 13,
+    ...theme.type.label,
     color: feedTheme.colors.secondary,
   },
   quoteAuthority: {
-    marginTop: 6,
-    fontSize: 12,
+    marginTop: theme.space.iconGap,
+    ...theme.type.caption,
     fontWeight: "600",
     color: feedTheme.colors.secondary,
   },
   quoteBody: {
-    fontSize: 15,
-    lineHeight: 21,
+    ...theme.type.compact,
     color: feedTheme.colors.ink,
   },
   actionBar: {
@@ -734,7 +731,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
-    minHeight: 48,
+    minHeight: theme.size.target,
   },
   focalActionBar: {
     borderTopWidth: feedTheme.hairline,
@@ -742,12 +739,12 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     justifyContent: "space-around",
   },
   actionButton: {
-    minHeight: 48,
-    minWidth: 48,
+    minHeight: theme.size.target,
+    minWidth: theme.size.target,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    gap: 4,
+    gap: theme.space.tight,
   },
   actionPressed: {
     opacity: 0.65,
@@ -756,8 +753,7 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     opacity: 0.55,
   },
   actionCount: {
-    fontSize: 13,
-    lineHeight: 18,
+    ...theme.type.label,
     color: feedTheme.colors.secondary,
     fontVariant: ["tabular-nums"],
   },
@@ -769,10 +765,10 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
   },
   focalCell: {
     backgroundColor: feedTheme.colors.canvas,
-    paddingHorizontal: 16,
-    paddingTop: 12,
-    paddingBottom: 6,
-    gap: 8,
+    paddingHorizontal: theme.space.inset,
+    paddingTop: theme.space.row,
+    paddingBottom: theme.space.iconGap,
+    gap: theme.space.compact,
     borderBottomWidth: feedTheme.hairline,
     borderBottomColor: feedTheme.colors.hairline,
   },
@@ -780,42 +776,41 @@ const styles = feedStyles((feedTheme) => StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 10,
+    gap: theme.space.iconInset,
   },
   focalIdentity: {
     flex: 1,
-    minHeight: 48,
+    minHeight: theme.size.target,
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
-    minWidth: 0,
+    gap: theme.space.iconInset,
+    minWidth: theme.space.none,
   },
   focalNames: {
     flex: 1,
-    minWidth: 0,
+    minWidth: theme.space.none,
   },
   focalMetaRow: {
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
-    paddingTop: 4,
-    paddingBottom: 10,
+    paddingTop: theme.space.tight,
+    paddingBottom: theme.space.iconInset,
     borderBottomWidth: feedTheme.hairline,
     borderBottomColor: feedTheme.colors.hairline,
   },
   focalTimestamp: {
-    fontSize: 14,
-    lineHeight: 19,
+    ...theme.type.compact,
     color: feedTheme.colors.secondary,
   },
   statsBar: {
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: 14,
-    paddingVertical: 8,
+    gap: theme.space.row,
+    paddingVertical: theme.space.compact,
   },
   statLabel: {
-    fontSize: 14,
+    ...theme.type.compact,
     color: feedTheme.colors.secondary,
   },
   statStrong: {

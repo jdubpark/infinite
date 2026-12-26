@@ -40,8 +40,8 @@ export function Button({
         unavailable && !busy && s.dim,
       ]}
     >
-      {busy || glyph ? <View style={s.busySlot}>
-        {busy ? <ActivityIndicator size="small" color={ink} /> : glyph ? <Glyph name={glyph} size={compact ? 16 : 18} color={ink} /> : null}
+      {busy !== undefined || glyph ? <View style={s.busySlot}>
+        {busy ? <ActivityIndicator size="small" color={ink} /> : glyph ? <Glyph name={glyph} size={compact ? theme.icon.small : theme.icon.action} color={ink} /> : null}
       </View> : null}
       <Text style={[s.text, compact && s.compactText, { color: ink }]}>{title}</Text>
     </Pressable>
@@ -50,25 +50,25 @@ export function Button({
 
 const s = StyleSheet.create({
   button: {
-    minHeight: 48,
-    minWidth: 48,
+    minHeight: theme.size.target,
+    minWidth: theme.size.target,
     maxWidth: "100%",
     flexDirection: "row",
-    gap: 7,
-    borderRadius: theme.radius.message,
-    paddingHorizontal: theme.space.controlX,
-    paddingVertical: 11,
+    gap: theme.space.compact,
+    borderRadius: theme.radius.control,
+    paddingHorizontal: theme.space.inset,
+    paddingVertical: theme.space.row,
     backgroundColor: theme.colors.forest,
     justifyContent: "center",
     alignItems: "center",
   },
-  compact: { paddingHorizontal: 12, paddingVertical: 6 },
-  text: { textAlign: "center", fontSize: 16, fontWeight: "600", flexShrink: 1 },
-  compactText: { fontSize: 14 },
+  compact: { paddingHorizontal: theme.space.row, paddingVertical: theme.space.iconGap },
+  text: { textAlign: "center", ...theme.type.body, fontWeight: "600", flexShrink: 1 },
+  compactText: { ...theme.type.compact },
   secondary: {
     backgroundColor: theme.colors.secondarySurface,
   },
   pressed: { opacity: 0.72 },
   dim: { opacity: 0.45 },
-  busySlot: { width: 20, height: 20, alignItems: "center", justifyContent: "center" },
+  busySlot: { width: theme.icon.action, height: theme.icon.action, alignItems: "center", justifyContent: "center" },
 });

@@ -58,7 +58,6 @@ export const View = comp("View");
 export const useRouter = () => ({ canGoBack: () => false, back: () => {}, replace: () => {}, push: () => {} });
 export const FloatingNotice = () => null;
 export const HaltBanner = () => null;
-export const useKeyboardPadding = () => 0;
 export const Button = () => null;
 export const Card = () => null;
 export const Chip = () => null;

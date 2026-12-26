@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Alert, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { Alert, StyleSheet, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
 import * as Crypto from "expo-crypto";
 import { PROVIDER_NAMES } from "@infinite/attention";
@@ -9,17 +9,14 @@ import { canRefresh, refreshErrorMessage, refreshLabel } from "./sourceRefresh";
 import { usePoll } from "../../api/usePoll";
 import { checkoutsOf, groupContaining, preferredCheckout, visibleGroups } from "../projects/model";
 import { Button } from "../../components/Button";
-import { useKeyboardPadding } from "../../components/keyboard";
 import { TopBar } from "../../components/Glass";
-import { FloatingNotice } from "../../components/FloatingNotice";
 import { theme } from "../../theme";
 import { ChoicePicker, Disclosure } from "../teams/parts";
-import { DictationNotice, MicButton } from "../../dictation/DictationControls";
+import { FormScrollView, MicButton } from "../../dictation/DictationControls";
 import { useDictation } from "../../dictation/useDictation";
 
 export function Create({ connection }: { connection: Connection }) {
   const router = useRouter();
-  const keyboardPadding = useKeyboardPadding();
   const machine = connectionKey(connection);
   const creation = creations.use(machine);
   const request = creation.pending;
@@ -96,18 +93,18 @@ export function Create({ connection }: { connection: Connection }) {
       creations.fail(machine, body.requestId, `${(error as Error).message}${rejected ? " Correct the session details and try again." : " The result may be uncertain. Check Sessions or retry the same request."}`, rejected);
     } finally { sending.current = false; if (mounted.current) setBusy(false); }
   }
-  return <View style={[s.fill, s.overlayRoot, { paddingBottom: keyboardPadding }]}>
+  return <View style={s.fill}>
     <TopBar backLabel="Sessions" onBack={() => router.canGoBack() ? router.back() : router.replace({ pathname: "/(tabs)/sessions", params: { machine } })} right={<Text style={s.note} numberOfLines={1}>{connection.label || "Selected machine"}</Text>} />
-    <FloatingNotice position="top" offset={58} message={stale ? me ? "Waiting for a fresh machine connection." : "Can't reach this machine." : null} actions={stale ? <Button compact title="Refresh" secondary onPress={refresh} /> : null} />
-    <DictationNotice dictation={dictation} position="top" offset={110} />
-    <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled">
+    <FormScrollView dictation={dictation} contentContainerStyle={s.body}
+      message={stale ? me ? "Waiting for a fresh machine connection." : "Can't reach this machine." : null}
+      onRefresh={stale ? refresh : undefined}>
       <Text style={s.title} accessibilityRole="header">New session</Text>
       <Text style={s.note}>Runs on {me?.machine?.label || connection.label || "this machine"}. The machine must stay online.</Text>
       {me && me.role !== "owner" ? <Text style={s.warning}>An owner key is required to create sessions on this machine.</Text> : null}
       {creation.result ? <View style={s.section}><Text style={s.note}>Session created.</Text><Button title="Open created session" onPress={() => router.replace({ pathname: "/session/[id]", params: { id: creation.result!.id, machine } })} /></View> : null}
       <Text style={s.label}>Session name</Text>
       <TextInput accessibilityLabel="Session name" value={title} onChangeText={setTitle} editable={!locked} style={s.input} placeholder="What are you working on?" placeholderTextColor={theme.colors.placeholder} maxLength={100} />
-      <View style={s.labelRow}><Text style={[s.label, s.labelText]}>First request (optional)</Text><MicButton dictation={dictation} size={48} disabled={locked} /></View>
+      <View style={s.labelRow}><Text style={[s.label, s.labelText]}>First request (optional)</Text><MicButton dictation={dictation} size={theme.size.target} disabled={locked} /></View>
       <TextInput accessibilityLabel="First request" value={prompt} onChangeText={setPrompt} editable={!locked} multiline style={[s.input, s.prompt]} placeholder="What should the agent do?" placeholderTextColor={theme.colors.placeholder} maxLength={24000} />
       {prompt ? <Text style={s.note}>Review dictated text before starting.</Text> : null}
       <ChoicePicker<"infinite" | "cmux"> title="Run in" values={me?.backends ?? ["infinite"]} selected={backend} disabled={locked} label={value => value === "cmux" ? "cmux" : "Infinite"} onSelect={value => { setBackend(value); setProvider(undefined); }} />
@@ -133,18 +130,17 @@ export function Create({ connection }: { connection: Connection }) {
       {me && !providers.length ? <Text style={s.warning}>No agents configured for this host.</Text> : null}
       {creation.message ? <Text accessibilityRole="alert" style={s.warning}>{creation.message}</Text> : null}
       <View style={s.section}><Button busy={busy} title={request && (!busy || retrying) ? "Retry same request" : "Start session"} onPress={() => void submit()} disabled={busy || !online || me?.role !== "owner" || !selectedProvider || !selectedProject || !title.trim()} /></View>
-    </ScrollView>
+    </FormScrollView>
   </View>;
 }
 const s = StyleSheet.create({
   fill: { flex: 1 },
-  overlayRoot: { position: "relative" },
-  body: { paddingHorizontal: 16, paddingTop: 6, paddingBottom: 32, gap: 8 }, title: { fontSize: 22, lineHeight: 27, color: theme.colors.ink, fontWeight: "600", letterSpacing: -0.4 },
-  label: { fontSize: 15, fontWeight: "600", color: theme.colors.ink, marginTop: 16 },
-  note: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk }, warning: { fontSize: 13, lineHeight: 20, color: theme.colors.warningInk },
-  section: { marginVertical: 16, gap: 12 },
-  input: { borderWidth: 1, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.control, padding: 14, minHeight: 50, color: theme.colors.ink, fontSize: 15, backgroundColor: theme.colors.white },
-  prompt: { minHeight: 112, textAlignVertical: "top" },
-  labelRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 16 },
+  body: { paddingHorizontal: theme.space.inset, paddingTop: theme.space.iconGap, paddingBottom: theme.space.block, gap: theme.space.compact }, title: { ...theme.type.title, color: theme.colors.ink, fontWeight: "600" },
+  label: { ...theme.type.compact, fontWeight: "600", color: theme.colors.ink, marginTop: theme.space.inset },
+  note: { ...theme.type.label, color: theme.colors.mutedInk }, warning: { ...theme.type.label, color: theme.colors.warningInk },
+  section: { marginVertical: theme.space.inset, gap: theme.space.row },
+  input: { borderWidth: theme.stroke.thin, borderColor: theme.colors.fieldRule, borderRadius: theme.radius.control, padding: theme.space.inset, minHeight: theme.size.field, color: theme.colors.ink, ...theme.type.compact, backgroundColor: theme.colors.white },
+  prompt: { minHeight: theme.size.editorMin, textAlignVertical: "top" },
+  labelRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: theme.space.compact, marginTop: theme.space.inset },
   labelText: { marginTop: 0, flex: 1 },
 });

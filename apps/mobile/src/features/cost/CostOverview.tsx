@@ -101,13 +101,13 @@ function MachineCost({ connection }: { connection: Connection }) {
 
 const s = StyleSheet.create({
   fill: { flex: 1 },
-  empty: { padding: 30, alignItems: "center" },
-  body: { paddingHorizontal: 16, paddingBottom: 28 },
-  title: { fontSize: 28, lineHeight: 34, fontWeight: "700", letterSpacing: -0.6, color: theme.colors.ink, marginTop: 4 },
-  sticky: { backgroundColor: theme.colors.paper, paddingVertical: 8 },
-  stack: { gap: 14, paddingTop: 6 },
-  chart: { gap: 8 },
-  actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 10 },
-  qualifier: { fontSize: 13, lineHeight: 19, color: theme.colors.mutedInk, marginTop: 6 },
-  spinner: { marginTop: 20 },
+  empty: { padding: theme.space.block, alignItems: "center" },
+  body: { paddingHorizontal: theme.space.inset, paddingBottom: theme.space.roomy },
+  title: { ...theme.type.screen, fontWeight: "700", color: theme.colors.ink, marginTop: theme.space.tight },
+  sticky: { backgroundColor: theme.colors.paper, paddingVertical: theme.space.compact },
+  stack: { gap: theme.space.inset, paddingTop: theme.space.iconGap },
+  chart: { gap: theme.space.compact },
+  actions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: theme.space.compact },
+  qualifier: { ...theme.type.label, color: theme.colors.mutedInk, marginTop: theme.space.iconGap },
+  spinner: { marginTop: theme.space.group },
 });

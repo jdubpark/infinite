@@ -168,7 +168,7 @@ test("Claude team launch exposes only its scoped report helper, allows that one 
     });
     const allowed = launch.args.indexOf("--allowedTools");
     assert.deepEqual(launch.args.slice(allowed, allowed + 3), ["--allowedTools", "mcp__infinite_team__report", "--settings"], "A member submits its own report without a permission prompt");
-    assert.ok(![...launch.args.slice(0, allowed), ...launch.args.slice(allowed + 2)].some(arg => /allowedtools|permission-mode|skip-permissions|dangerously|autoallow/i.test(arg)), "Attaching the report tool must not grant any other provider permission");
+    assert.ok(![...launch.args.slice(0, allowed), ...launch.args.slice(allowed + 2)].some(arg => /allowed-?tools|permission-mode|skip-permissions|dangerously|autoallow/i.test(arg)), "Attaching the report tool must not grant any other provider permission");
     assert.ok(!launch.args.some(arg => arg === "--add-dir" || arg.startsWith("--add-dir=")));
     assert.equal(launch.args.at(-1), "Implement this task");
     assert.deepEqual(profile.args, ["--model", "opus"]);
@@ -176,6 +176,12 @@ test("Claude team launch exposes only its scoped report helper, allows that one 
   const operator = buildLaunch("claude", { command: "claude", args: ["--allowedTools", "Read", "--disallowedTools", "Bash"] }, "task", hooks, relay, enabled, true, undefined, undefined, undefined, true).args;
   assert.deepEqual(headlessLaunch("claude", { command: "claude", args: operator }).allowlist, ["Read", "mcp__infinite_team__report"]);
   assert.deepEqual(operator.slice(0, 4), ["--allowedTools", "Read", "--disallowedTools", "Bash"]);
+  for (const denied of [["--disallowedTools", "mcp__infinite_team__entry_post"], ["--disallowedTools=mcp__infinite_team__entry_post"]]) {
+    const args = buildLaunch("claude", { command: "claude", args: denied }, "task", hooks, relay, enabled, true).args;
+    assert.deepEqual([args.slice(0, denied.length), headlessLaunch("claude", { command: "claude", args }).allowlist], [denied, ["mcp__infinite_team__report"]]);
+  }
+  const listed = buildLaunch("claude", { command: "claude", args: ["--allowedTools=Read,mcp__infinite_team__report"] }, "task", hooks, relay, enabled, true).args;
+  assert.equal(listed.filter(arg => arg.startsWith("--allowedTools")).length, 1);
   const mission = missionCoordinatorLaunch("claude", profile);
   assert.ok(!buildLaunch("claude", mission, "task", hooks, relay, enabled, true).args.includes("mcp__infinite_team__report"), "A mission coordinator keeps its own report tool");
   assert.throws(() => buildLaunch("claude", profile, "task", null, relay, enabled, true), /report|hook/i);

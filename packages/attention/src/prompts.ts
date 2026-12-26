@@ -134,9 +134,7 @@ export function detectPrompt(lines: string[], provider: Provider): DetectedPromp
     return {
       kind, title, detail, options, highlighted, acceptsText, multiSelect, pinned,
       ...(panel ? { commandPanel: "claude-bash" as const } : {}),
-      fingerprint: panel
-        ? [title, ...detailLines, ...options.map((o) => o.label)].join("\n")
-        : JSON.stringify([title, detailLines, options.map((o) => o.label)]),
+      fingerprint: JSON.stringify([title, detailLines, options.map((o) => o.label)]),
       blockStart: start, blockEnd: end,
     };
   }
@@ -326,7 +324,7 @@ function detectWorkspaceTrust(clean: string[]): DetectedPrompt | null {
     acceptsText: false,
     multiSelect: false,
     pinned: pinnedAfter(clean, end),
-    fingerprint: [title, ...normalisedLines(detail), ...options.map((option) => option.label)].join("\n"),
+    fingerprint: JSON.stringify([title, paths, options.map((option) => option.label)]),
     blockStart: start,
     blockEnd: end,
   };

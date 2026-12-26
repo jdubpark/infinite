@@ -322,3 +322,20 @@ test("a row that moves between the detail and the options changes the fingerprin
     assert.notEqual(option.fingerprint, detail.fingerprint, label);
   }
 });
+
+test("a folder name keeps its spaces in the trust dialog's identity, and a panel row cannot become an option", () => {
+  const trust = (path: string) => detectPrompt([
+    "Quick safety check: Is this a project you created or one you trust?", path, "", "❯ 1. No, exit", "  2. Yes, I trust this folder",
+  ], "claude")!.fingerprint;
+  assert.equal(trust("/srv/my  app"), trust("/srv/my  app"));
+  assert.notEqual(trust("/srv/my app"), trust("/srv/my  app"));
+  const rule = "╌".repeat(60);
+  const panel = (command: string[], labels: string[]) => detectPrompt([
+    "─".repeat(60), " Bash command", " Check state", rule, ...command.map(line => ` │ ${line}`), rule, "", " Do you want to proceed?",
+    ...labels.map((label, index) => ` ${index ? " " : "❯"} ${index + 1}. ${label}`), "", " Esc to cancel · Tab to amend",
+  ], "claude")!;
+  const one = panel(["git status", "Yes"], ["Yes", "No"]), two = panel(["git status"], ["Yes", "Yes", "No"]);
+  assert.equal(one.commandPanel, "claude-bash");
+  assert.equal(two.commandPanel, "claude-bash");
+  assert.notEqual(one.fingerprint, two.fingerprint);
+});

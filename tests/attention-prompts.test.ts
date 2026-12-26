@@ -333,8 +333,11 @@ test("the trust dialog's identity keeps the spaces in a folder name and survives
   assert.deepEqual([first.highlighted, moved.highlighted], [0, 1]);
   assert.equal(moved.fingerprint, first.fingerprint);
   assert.notEqual(trust("/srv/my app").fingerprint, first.fingerprint);
-  const numbered = trust("/srv/my  app", line => line === "❯ No, exit" ? "❯ 1. No, exit" : line === "  Yes, I trust this folder" ? "  2. Yes, I trust this folder" : line);
-  assert.notEqual(numbered.fingerprint, first.fingerprint);
+  const ask = (...choices: string[]) => detectPrompt(["Quick safety check: Is this a project you created or one you trust?", "/srv/project", "", ...choices], "claude")!;
+  const plain = ask("❯ No, exit", "  Yes, I trust this folder"), numbered = ask("❯ 1. No, exit", "  2. Yes, I trust this folder");
+  const shown = (prompt: typeof plain) => [prompt.title, prompt.detail, prompt.options.map(option => option.label)];
+  assert.deepEqual(shown(plain), shown(numbered));
+  assert.notEqual(plain.fingerprint, numbered.fingerprint);
 });
 
 test("a command row in the Claude Bash panel cannot stand in for an option", () => {

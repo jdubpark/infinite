@@ -238,6 +238,45 @@ test("an inline revision notice survives repaints and the next key can answer", 
   }
 });
 
+for (const [name, open, overlay, close, leave] of [
+  ["help", "?", "help", "?", ""],
+  ["a mention popup", "c@", "mention", "\x7f", escape],
+] as const) {
+  test(`a revision that changes behind ${name} shows the notice when the card returns`, async t => {
+    const revised = { ...a, revision: 2 };
+    for (const early of [false, true]) {
+      const ui = await openWorkbench(t, [a]);
+      assert.ok(ui.screen().includes(a.decision.question));
+      ui.send(open);
+      assert.equal(ui.state().overlays.at(-1)?.kind, overlay);
+      await ui.update(revised);
+      ui.paint();
+      assert.ok(!ui.screen().includes(DECISION_DRIFT_NOTICE));
+      ui.send(early ? close + leave + "1\r" : close);
+      assert.deepEqual(ui.state().overlays, []);
+      assert.ok(ui.screen().includes(a.decision.question));
+      assert.ok(ui.screen().includes(DECISION_DRIFT_NOTICE), "the first frame with the card shows the notice");
+      assert.deepEqual(ui.posts(), []);
+      if (early) continue;
+      ui.send(leave + "1\r");
+      assert.deepEqual(ui.answers(), [[a.answerPath, 2, "Yes"]]);
+    }
+  });
+}
+
+test("a request first drawn after an overlay closes shows no notice", async t => {
+  const ui = await openWorkbench(t, [b, a]);
+  assert.ok(ui.screen().includes(b.decision.question));
+  ui.send("?");
+  await ui.update({ ...a, revision: 2 });
+  ui.paint();
+  ui.send("?");
+  assert.ok(ui.screen().includes(a.decision.question));
+  assert.ok(!ui.screen().includes(DECISION_DRIFT_NOTICE));
+  ui.send("1\r");
+  assert.deepEqual(ui.answers(), [[a.answerPath, 2, "Yes"]]);
+});
+
 test("destructive confirmation can displace an option row", async t => {
   const request = makeDestructiveDecision();
   assert.ok(request.kind === "session");

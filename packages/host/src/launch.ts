@@ -484,6 +484,7 @@ export function buildLaunch(
         ...(withEntryTools ? { INFINITE_TEAM_ENTRY_TOOLS: "1" } : {}),
       },
     } } }));
+    if (!args.some(arg => arg.startsWith("mcp__infinite_team__"))) args.push("--allowedTools", "mcp__infinite_team__report");
   }
   if (team && provider === "codex") {
     if (!hooks) throw new Error("Codex team reporting requires its authenticated report channel");

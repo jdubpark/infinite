@@ -144,7 +144,7 @@ test("claude gets --settings with relay command hooks before the prompt", () => 
   assert.ok(!launch.args.includes("--mcp-config"), "Ordinary Claude sessions do not acquire a team tool");
 });
 
-test("Claude team launch exposes only its scoped report helper and preserves provider permission decisions", () => {
+test("Claude team launch exposes only its scoped report helper, allows that one tool and preserves every other provider permission decision", () => {
   const profile = { command: "claude", args: ["--model", "opus"] };
   for (const relayPath of [relay, "/repo/packages/host/src/hook-relay.ts"]) {
     const launch = buildLaunch("claude", profile, "Implement this task", hooks, relayPath, enabled, true);
@@ -166,11 +166,18 @@ test("Claude team launch exposes only its scoped report helper and preserves pro
       INFINITE_TEAM_ASSIGNMENT: "${INFINITE_TEAM_ASSIGNMENT}",
       INFINITE_MISSION_ASSIGNMENT: "${INFINITE_MISSION_ASSIGNMENT:-}",
     });
-    assert.ok(!launch.args.some(arg => /allowedtools|permission-mode|skip-permissions|dangerously|autoallow/i.test(arg)), "Attaching the report tool must not grant provider permissions");
+    const allowed = launch.args.indexOf("--allowedTools");
+    assert.deepEqual(launch.args.slice(allowed, allowed + 3), ["--allowedTools", "mcp__infinite_team__report", "--settings"], "A member submits its own report without a permission prompt");
+    assert.ok(![...launch.args.slice(0, allowed), ...launch.args.slice(allowed + 2)].some(arg => /allowedtools|permission-mode|skip-permissions|dangerously|autoallow/i.test(arg)), "Attaching the report tool must not grant any other provider permission");
     assert.ok(!launch.args.some(arg => arg === "--add-dir" || arg.startsWith("--add-dir=")));
     assert.equal(launch.args.at(-1), "Implement this task");
     assert.deepEqual(profile.args, ["--model", "opus"]);
   }
+  const operator = buildLaunch("claude", { command: "claude", args: ["--allowedTools", "Read", "--disallowedTools", "Bash"] }, "task", hooks, relay, enabled, true, undefined, undefined, undefined, true).args;
+  assert.deepEqual(headlessLaunch("claude", { command: "claude", args: operator }).allowlist, ["Read", "mcp__infinite_team__report"]);
+  assert.deepEqual(operator.slice(0, 4), ["--allowedTools", "Read", "--disallowedTools", "Bash"]);
+  const mission = missionCoordinatorLaunch("claude", profile);
+  assert.ok(!buildLaunch("claude", mission, "task", hooks, relay, enabled, true).args.includes("mcp__infinite_team__report"), "A mission coordinator keeps its own report tool");
   assert.throws(() => buildLaunch("claude", profile, "task", null, relay, enabled, true), /report|hook/i);
 });
 
@@ -685,7 +692,8 @@ test("entry tools join the team launch only when on", () => {
     INFINITE_MISSION_ASSIGNMENT: "${INFINITE_MISSION_ASSIGNMENT:-}",
     INFINITE_TEAM_ENTRY_TOOLS: "1",
   });
-  assert.ok(!on.args.some(arg => /allowedtools|permission-mode|skip-permissions|dangerously|autoallow/i.test(arg)), "Entry tools must not grant provider permissions");
+  assert.deepEqual(headlessLaunch("claude", { command: "claude", args: on.args }).allowlist, ["mcp__infinite_team__report"], "Entry tools must not grant provider permissions");
+  assert.ok(!on.args.some(arg => /permission-mode|skip-permissions|dangerously|autoallow/i.test(arg)), "Entry tools must not grant provider permissions");
   assert.deepEqual(on.args.filter(arg => !arg.startsWith("{")), plain.args.filter(arg => !arg.startsWith("{")));
 
   const codex = { command: "codex", args: [] };

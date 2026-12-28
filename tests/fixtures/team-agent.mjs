@@ -565,6 +565,11 @@ async function main() {
       writeFileSync(join(receiptDir, `${assignment.runId}.collapsed-ready`), "ready", { mode: 0o600 });
       for (;;) {
         const input = String(await new Promise(resolve => process.stdin.once("data", resolve)));
+        if (input.includes("\r")) {
+          writeFileSync(join(receiptDir, `${assignment.runId}.permission-answer`), "received", { mode: 0o600 });
+          process.stdout.write("\u001b[2J\u001b[HPermission request closed.\n");
+          return;
+        }
         if (!input.includes("\u0001")) continue;
         writeFileSync(join(receiptDir, `${assignment.runId}.expanded-key`), "Ctrl+A", { mode: 0o600 });
         if (scenario === "permissions-codex-collapsed-redraw") {

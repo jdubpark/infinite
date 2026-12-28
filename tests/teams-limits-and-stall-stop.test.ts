@@ -13,7 +13,7 @@ import { permissionFollowUpPromptSpec, teamPrompt } from "../packages/host/src/t
 import { permissionAuthorityHash, permissionEvidenceHash, permissionReuseKey } from "../packages/host/src/team-permissions.js";
 import { collectPermissionEvidence } from "../packages/host/src/team-permission-evidence.js";
 import { reportErrorMessage, submitTeamReport } from "../packages/host/src/team-report-client.js";
-import { limitLineup as fallbackLineup, mixedLineup, fixture } from "./team-fixture.js";
+import { limitLineup as fallbackLineup, mixedLineup, fixture, withClaudeImplementers } from "./team-fixture.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { Manager } from "../packages/host/src/manager.js";
 
@@ -377,7 +377,7 @@ test("permission coordinator prompt reviews complete command evidence within the
 test("diagnostic evidence requests produce fresh immutable snapshots, then queue bounded PM correction", { timeout: 120000 }, async () => {
   const lineup = { ...fallbackLineup, coordinator: { ...fallbackLineup.coordinator, provider: "claude" as const,
     model: "claude-opus-5-5", effort: "xhigh" as const, tier: "strong" as const } };
-  const f = await fixture("permissions-codex-diagnostic-evidence", lineup);
+  const f = await fixture("permissions-codex-diagnostic-evidence", withClaudeImplementers(lineup));
   try {
     const created = await f.host.fetchApi("/teams", "owner", f.create());
     assert.ok([200, 201].includes(created.status), JSON.stringify(created.body));

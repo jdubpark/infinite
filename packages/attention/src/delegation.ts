@@ -18,8 +18,12 @@ export function accountSettingPrompt(prompt: Pick<Prompt, "title">): boolean {
   return prompt.title.replace(/[^a-z0-9]/gi, "").toLowerCase() === "codemodeexperimental";
 }
 
+export function ownerOnlyPrompt(prompt: Pick<Prompt, "title" | "ownerOnly">): boolean {
+  return prompt.ownerOnly === true || accountSettingPrompt(prompt);
+}
+
 export function oneShotPermissionOption(prompt: Prompt): number | undefined {
-  if (accountSettingPrompt(prompt) || prompt.kind !== "permission" || !["screen", "hook"].includes(prompt.source) || !prompt.hash ||
+  if (ownerOnlyPrompt(prompt) || prompt.kind !== "permission" || !["screen", "hook"].includes(prompt.source) || !prompt.hash ||
       prompt.multiSelect || prompt.destructive || prompt.options.length < 2 || hasTruncatedEvidence(prompt.detail))
     return undefined;
   const toolEvidence = Boolean(prompt.tool?.name) && prompt.tool!.inputComplete === true && Object.keys(prompt.tool!.input).length > 0 && !hasTruncatedEvidence(prompt.tool!.input);

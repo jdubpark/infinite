@@ -25,6 +25,7 @@ export interface Prompt {
   revision?: string;
   pinned?: boolean;
   commandPanel?: "claude-bash";
+  ownerOnly?: true;
   delegable?: boolean;
 }
 

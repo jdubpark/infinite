@@ -110,7 +110,7 @@ export function buildKeymapContext(
   const hasNativeTerminalTarget =
     deep?.kind === "session"
     || (deep?.kind === "team" && Boolean(state.teamView.selectedMemberId))
-    || (inDecisionView && isTerminalOnlyDecision(activeDecision));
+    || (inDecisionView && activeDecision?.kind === "session");
 
   return {
     hasOverlay: state.overlays.length > 0,
@@ -307,7 +307,8 @@ function adaptHelpOverlay(event: InputEvent): AdaptedRuntimeEffect[] {
 }
 
 function adaptDecisionInlineOverlay(
-  state: WorkbenchState,
+  overlay: Extract<OverlayState, { kind: "decision-inline" }>,
+  decisions: WorkbenchState["decisions"]["decisions"],
   event: InputEvent,
   options: AdaptInputOptions,
 ): AdaptedRuntimeEffect[] {
@@ -326,9 +327,10 @@ function adaptDecisionInlineOverlay(
   if (isPlainKey(event) && !event.modifiers.shift && event.name === "o") {
     return [{ kind: "open-source" }];
   }
-  const active = activeQueueDecision(state.decisions);
-  if (isPlainKey(event) && !event.modifiers.shift && event.name === "t" && isTerminalOnlyDecision(active)) {
-    return [decisionKeyEffect(keyEventToDecisionKeyInput(event), options)];
+  if (isPlainKey(event) && !event.modifiers.shift && event.name === "t") {
+    if (overlay.targetKind !== "session") return [];
+    const reason = isTerminalOnlyDecision(decisions.find(item => item.key === overlay.decisionKey)) ? "terminal-only" : "attach";
+    return [{ kind: "handoff-pty", request: { sessionId: overlay.targetId, reason } }];
   }
   return [decisionKeyEffect(keyEventToDecisionKeyInput(event), options)];
 }
@@ -473,7 +475,7 @@ export function mapResolvedActionToEffects(
     case "terminal.handoff-pty": {
       if (inDecisions && event.type === "key" && event.name === "t") {
         const active = activeQueueDecision(state.decisions);
-        if (isTerminalOnlyDecision(active)) {
+        if (active?.kind === "session") {
           return [decisionKeyEffect(keyEventToDecisionKeyInput(event), options)];
         }
       }
@@ -688,7 +690,7 @@ export function adaptInputEvent(
           ];
         }
       } else {
-        return adaptDecisionInlineOverlay(state, event, options);
+        return adaptDecisionInlineOverlay(overlay, state.decisions.decisions, event, options);
       }
     }
     if (overlay.kind === "slash" || overlay.kind === "mention") {

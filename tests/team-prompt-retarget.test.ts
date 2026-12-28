@@ -655,6 +655,7 @@ test("sealed persisted members keep promptSections outside run.members for rollb
   };
   const targetMember = f.run.members[0]!;
   targetMember.role = "implementer";
+  targetMember.provider = "claude";
   targetMember.taskId = "t1";
   const screenPrompt = { id: "perm-b", hash: "hash-b", kind: "permission" as const, title: "Run check", summary: "Run check", options: [{ label: "Yes", key: "y" }] };
   f.state.attention = { ...f.state.attention, state: "needs-you", prompt: screenPrompt };

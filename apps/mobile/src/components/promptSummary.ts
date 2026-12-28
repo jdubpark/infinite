@@ -10,6 +10,7 @@ export function promptSummary(prompt: Pick<Prompt, "title" | "detail" | "command
   const raw = (prompt.detail ?? "").split("\n");
   const panel = prompt.commandPanel === "claude-bash" && raw[0] === "Bash command" && raw[2] === "" && raw[1].trim() !== "" &&
     raw.slice(3).some(line => line.trim() !== "");
+  const dropsBlank = !panel && /\S\s*\n[^\S\n]*\n\s*\S/.test(raw.join("\n"));
   const lines = panel ? raw.slice(3) : raw.filter(line => line.trim() !== "");
   const kept = (panel ? lines : lines.filter(line => !rule.test(line))).map(line => line.trimEnd());
   const head = kept.slice(0, SUMMARY_LINES).join("\n");
@@ -18,6 +19,6 @@ export function promptSummary(prompt: Pick<Prompt, "title" | "detail" | "command
   return {
     headline: panel ? raw[1].trim() : prompt.title,
     body: clipped ? `${first.slice(0, SUMMARY_CHARS).trimEnd()}…` : first,
-    long: clipped || kept.length > SUMMARY_LINES || kept.length < lines.length || lines.some(line => line !== line.trimEnd()),
+    long: clipped || dropsBlank || kept.length > SUMMARY_LINES || kept.length < lines.length || lines.some(line => line !== line.trimEnd()),
   };
 }

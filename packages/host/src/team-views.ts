@@ -123,6 +123,7 @@ export class TeamViews {
   promptAssignment(sessionId: string, prompt: Prompt): PromptAssignment {
     const user = (reviewReason: string): PromptAssignment => ({ owner: "user", ...(prompt.kind === "permission" ? { reviewReason } : {}) });
     if (accountSettingPrompt(prompt)) return user("Account settings require your own review.");
+    if (prompt.ownerOnly) return user("Codex requests are always yours to answer.");
     for (const stored of this.host.records.values()) {
       const run = stored.run;
       const member = run.members.find(item => item.sessionId === sessionId && item.revision === run.revision);

@@ -33,6 +33,7 @@ import {
   formatClockHHMM,
   formatCompactAge,
   isVisuallyStale,
+  requestDetailRows,
   sanitizeInlineText,
   sanitizeMultilineText,
   type DecisionCard,
@@ -627,6 +628,16 @@ export function layoutInlineDecision(
   const questionLines = addWrapped(question, mergeStyle(baseStyle, { attrs: baseStyle.attrs | Attr.Bold }), 3);
 
   const rec = recommendationAnswers(decision);
+  let fits = true;
+  if (decision.kind === "session" && decision.prompt.detail && questionLines.length) {
+    const below = Math.min(selectableOptions(decision).length, 9) + (rec.length ? 2 : 0) +
+      (isTerminalOnlyDecision(decision) || isDestructiveSessionDecision(decision) ? 2 : 0);
+    const room = maxY - y - below;
+    const shown = requestDetailRows(decision.prompt.detail, inner.width, state.decisions.destructiveConfirm && room > 0 ? Math.max(1, room - 1) : room);
+    fits = shown !== undefined;
+    if (shown?.rows.length) addWrapped(shown.rows.join("\n"), mutedStyle, shown.rows.length);
+    if (shown?.notice) addWrapped(shown.notice, warnStyle, 1);
+  }
   if (rec.length > 0 && y < maxY) {
     addWrapped(`★ Agent recommendation (not approval): ${rec.join(", ")}`, dimStyleIfStale(theme.styles.accent, theme, stale), 2);
   }
@@ -669,7 +680,7 @@ export function layoutInlineDecision(
     rows.push({ y: y++, text: truncateWidth(text, inner.width), style: rowStyle });
   }
 
-  const card = drawnCard(decision, questionLines, rows.slice(optionStart).map(row => row.text));
+  const card = drawnCard(decision, fits ? questionLines : [], rows.slice(optionStart).map(row => row.text));
   const footerHint = !card
     ? TERMINAL_TOO_SMALL
     : isTerminalOnlyDecision(decision)
@@ -755,7 +766,7 @@ function contextualHelpRows(state: WorkbenchState, context?: string): readonly [
       ["r", "Highlight agent recommendation (does not submit)"],
       ["Enter", "Submit highlighted choice with pinned requestId"],
       ["Shift+A", "Confirm destructive session prompt (type \"allow\")"],
-      ["t", "Attach live terminal for terminal-only prompts"],
+      ["t", "Attach the live terminal of the request"],
     ];
   }
   if (active === "swarm") {

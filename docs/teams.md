@@ -3929,7 +3929,7 @@ noninteractively with built-in tools disabled and only its assignment's report
 tool allowed. It can request up to eight specific source paths for bounded read-only
 collection; the host collects them and continues the same conversation with a
 fresh review turn. It escalates when the supplied evidence is insufficient. An
-incomplete or collapsed prompt gets a diagnostic turn that can never approve.
+incomplete prompt gets a diagnostic turn that can never approve.
 Worker provider modes, global trust settings and credentials remain unchanged. Other
 coordinator providers are not yet supported for this role.
 
@@ -3947,9 +3947,14 @@ session, including that owner authority, and delivered once. A recorded reviewer
 owner. Reuse does not extend the run's decision limit or apply to host-side
 escalations.
 
-Permission recovery runs before owner escalation. A recognized collapsed Codex
-command may receive a guarded display-only Ctrl+A; this never accepts the
-command. Other incomplete permission dialogs go to the strong coordinator for diagnosis,
+Every request from a Codex session is the owner's to answer. The host reads a
+Codex request from the terminal screen, and screen text cannot prove which
+command Codex will run. The host therefore marks each Codex request as owner
+only. The permission agent and the coordinators never review, expand or answer
+one, and a Codex member waits until the owner answers.
+
+Permission recovery runs before owner escalation for the other providers.
+Incomplete permission dialogs go to the strong coordinator for diagnosis,
 with approval disabled until the ordinary one-shot checks qualify. Recovery
 retains its request identity, attempts, decisions, receipts and observed
 consequences in the sealed run record. An uncertain expansion is not replayed.
@@ -3962,10 +3967,9 @@ inspection. A delivered answer or expanded dialog does not prove the requested
 command succeeded; execution remains unknown until separate execution evidence
 establishes it.
 
-A request qualifies when its evidence is complete: hook tool input that storage
-did not truncate, or a Codex "Would you like to run the following command?"
-dialog that shows its whole `$` command. Codex hooks are off by default, so
-Codex members reach the coordinator through the dialog. The review also gets the
+A request qualifies when its session is not a Codex session and its evidence is
+complete. Complete evidence is hook tool input that storage did not truncate, or a
+command dialog that shows its whole command. The review also gets the
 files the member changed against its base, accepted checks, and bounded complete
 command-source files with hashes and explicit collection gaps. The host
 rechecks this snapshot before answering. New members receive a host-assigned

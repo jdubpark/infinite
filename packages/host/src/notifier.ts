@@ -36,7 +36,7 @@ export function promptAssignment(
   const prompt = row.attention.prompt;
   if (row.attention.state !== "needs-you" || !prompt) return { owner: "user" };
   let holder: "agent" | "owner" | "undecided" = "owner";
-  if (permissions) try { holder = permissions.holder(row.id, prompt.id); } catch {}
+  if (permissions && !prompt.ownerOnly) try { holder = permissions.holder(row.id, prompt.id); } catch {}
   if (holder !== "owner") return { owner: holder === "agent" ? "coordinator" : "undecided" };
   try { return teams?.promptAssignment?.(row.id, prompt) ?? { owner: teams?.promptOwner?.(row.id, prompt) ?? "user" }; }
   catch { return { owner: "user" }; }

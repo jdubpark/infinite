@@ -442,6 +442,11 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     dispatchedAttempts.set(entry.targetKey, attemptSig);
     void options.api.json(entry.path, entry.payload, loopAbort.signal, undefined, entry.method).then((result) => {
       if (exited) return;
+      if (entry.path.startsWith("/sessions/")) {
+        const receipt = result as { state?: unknown; result?: unknown } | undefined;
+        if (receipt?.state === "uncertain") throw new Error("Delivery is uncertain. Check the terminal before you answer again.");
+        if (receipt?.result === "changed") throw Object.assign(new Error("The request changed before your answer landed. Nothing was selected."), { status: 409 });
+      }
       dispatchedAttempts.delete(entry.targetKey);
       if (composerRequestTargets.delete(entry.requestId)) composer.confirmDelivered(entry.requestId);
       dispatch({ type: "mutation-resolve", targetKey: entry.targetKey, requestId: entry.requestId, now: now(), result });

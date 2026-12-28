@@ -289,7 +289,7 @@ test("a screen-read command keeps the whitespace inside its rows in the fingerpr
   for (const [name, one, two] of pairs) assert.notEqual(commandPrint(...one), commandPrint(...two), name);
 });
 
-test("a screen-read command keeps its fingerprint through a reflow until its rows break differently", () => {
+test("a screen-read command keeps its fingerprint until a visible row above its options changes", () => {
   const boxed = (width: number, indent: string, rows: string[]) => {
     const row = (text: string) => `${indent}│ ${text.padEnd(width)} │`;
     return [
@@ -301,8 +301,9 @@ test("a screen-read command keeps its fingerprint through a reflow until its row
   const print = (lines: string[]) => detectPrompt(lines, "codex")!.fingerprint;
   const rows = ["Read the user's file", 'cat "report  1"'];
   const narrow = print(boxed(50, "", rows));
-  assert.equal(print(boxed(70, "    ", rows)), narrow);
-  assert.equal(print(["", "", ...boxed(50, "  ", rows)]), narrow);
+  assert.equal(print(["", "", ...boxed(50, "", rows)]), narrow);
+  assert.notEqual(print(boxed(70, "", rows)), narrow);
+  assert.notEqual(print(boxed(50, "  ", rows)), narrow);
   assert.notEqual(print(boxed(50, "", ["Read the user's file", 'cat "repo', 'rt  1"'])), narrow);
 });
 

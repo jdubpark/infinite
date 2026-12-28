@@ -35,6 +35,7 @@ import {
   formatClockHHMM,
   formatCompactAge,
   isVisuallyStale,
+  requestDetailRows,
   resolveActiveProjectName,
   sanitizeInlineText,
   sanitizeMultilineText,
@@ -274,13 +275,21 @@ function renderActiveDecisionCard(
 
   if (y < bodyLimitY) y += 1;
 
+  const rec = recommendationAnswers(active);
   const questionText = active.kind === "session" ? active.prompt.title : active.decision.question;
   const question = drawWrapped(questionText, mergeStyle(baseStyle, { attrs: baseStyle.attrs | (stale ? Attr.Dim : Attr.Bold) }), 4);
-  if (active.kind === "session" && active.prompt.detail && y < bodyLimitY) {
-    drawWrapped(active.prompt.detail, mutedStyle, 2);
+  let fits = true;
+  if (active.kind === "session" && active.prompt.detail && question.length) {
+    const below = Math.min(selectableOptions(active).length, 9) + 1 +
+      (rec.length ? 4 : 0) + (isTerminalOnlyDecision(active) ? 3 : 0) + (isDestructiveSessionDecision(active) ? 3 : 0);
+    const room = bodyLimitY - y - below;
+    const confirming = state.decisions.destructiveConfirm?.decisionKey === active.key;
+    const shown = requestDetailRows(active.prompt.detail, innerW, confirming && room > 0 ? Math.max(1, room - 4) : room);
+    fits = shown !== undefined;
+    if (shown?.rows.length) drawWrapped(shown.rows.join("\n"), mutedStyle, shown.rows.length);
+    if (shown?.notice) drawWrapped(shown.notice, warnStyle, 1);
   }
 
-  const rec = recommendationAnswers(active);
   if (rec.length > 0 && y < bodyLimitY) {
     if (y + 2 < bodyLimitY) y += 1;
     drawWrapped("★ Agent recommendation (not approval):", accentStyle, 1);
@@ -434,7 +443,7 @@ function renderActiveDecisionCard(
     }
   }
 
-  const card = drawnCard(active, question, optionRows);
+  const card = drawnCard(active, fits ? question : [], optionRows);
   if (rect.height >= 3) {
     let hintLine: string;
     if (card && mutation?.state === "uncertain") {

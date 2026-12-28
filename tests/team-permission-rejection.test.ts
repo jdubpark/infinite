@@ -15,8 +15,8 @@ import { fixture } from "./team-fixture.js";
 const cases = [
   { provider: "claude", feedback: false, silent: false, title: "Claude receives the fixed notice and Enter after plain No and starts another turn" },
   { provider: "claude", feedback: false, silent: false, second: true, title: "the notice is not typed into a second Claude dialog, and the rejection is still recorded" },
-  { provider: "codex", feedback: true, silent: false, title: "Codex still receives the fixed notice and Enter through its feedback option" },
-  { provider: "codex", feedback: false, silent: true, title: "plain No sends no text to Codex" },
+  { provider: "codex", feedback: true, silent: false, title: "the permission agent leaves a Codex request alone, and the owner's feedback reaches Codex" },
+  { provider: "codex", feedback: false, silent: true, title: "the permission agent leaves a Codex request without a feedback option alone, and the owner's No closes it" },
 ] as const;
 
 for (const { provider, feedback, silent, title, ...rest } of cases) {
@@ -66,13 +66,28 @@ for (const { provider, feedback, silent, title, ...rest } of cases) {
       }), { code: "text-not-accepted" });
     }
 
-    if (provider === "codex" && !feedback) {
+    if (provider === "codex") {
       const evidenceHash = permissionEvidenceHash(prompt);
       await assert.rejects(manager.answerAgentPermission(session, manager.meta(session).session.team!, {
         deliveryId: randomUUID(), requestId: randomUUID(), choice: "reject", option: option.index,
         notice, prompt, evidenceHash, targetCwd: realpathSync(member.cwd),
         expiresAt: new Date(Date.now() + 10_000).toISOString(), authorityHash: evidenceHash, current: () => true,
-      }), { code: "text-not-accepted" });
+      }), { message: "Only the owner can answer a Codex request", status: 403 });
+      agent.delegation.delegate("workspace-one", { requestId: randomUUID() }, { deviceId: "owner-device" });
+      teams.usePermissionAgent(agent);
+      for (let step = 0; step < 6; step += 1) {
+        const run = await tick();
+        assert.equal(run.permissionAgentDecisions?.length ?? 0, 0);
+        assert.notEqual(run.status, "blocked", run.reason);
+        await new Promise(resolve => setTimeout(resolve, 400));
+      }
+      assert.equal(existsSync(inputFile), false, "the session receives no key");
+      assert.deepEqual(teams.promptAssignment(session, prompt), { owner: "user", reviewReason: "Codex requests are always yours to answer." });
+      const text = feedback ? "Use the staging host" : undefined;
+      await workerCall(manager.socketTarget, session, { op: "answer", requestId: randomUUID(), promptId: prompt.id, option: option.index, ...(text ? { text } : {}) });
+      const typed = "\x1b[B".repeat(option.index) + "\r" + (text ? `${text}\r` : "");
+      assert.equal(await waitFor(async () => existsSync(inputFile) ? readFileSync(inputFile, "utf8") : "", bytes => bytes.length >= typed.length), typed);
+      return;
     }
 
     agent.delegation.delegate("workspace-one", { requestId: randomUUID() }, { deviceId: "owner-device" });
@@ -85,7 +100,7 @@ for (const { provider, feedback, silent, title, ...rest } of cases) {
     assert.equal(decision.code, "uncertain");
     assert.equal(decision.promptId, prompt.id);
     assert.equal(decision.sessionId, session);
-    const withText = (provider === "claude" || feedback) && !second;
+    const withText = !second;
     const expected = "\x1b[B".repeat(option.index) + "\r" + (withText ? notice + "\r" : "");
     const input = () => existsSync(inputFile) ? readFileSync(inputFile, "utf8") : "";
     await waitFor(async () => input(), bytes => bytes.length >= expected.length);

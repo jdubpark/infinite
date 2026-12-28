@@ -5,11 +5,11 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { waitFor } from "./helpers.js";
-import { fixture, limitLineup } from "./team-fixture.js";
+import { fixture, limitLineup, withClaudeImplementers } from "./team-fixture.js";
 import type { TeamLineup } from "../packages/host/src/team-types.js";
 import type { Config } from "../packages/host/src/types.js";
 
-const lineup: TeamLineup = { ...limitLineup, coordinator: { ...limitLineup.coordinator, provider: "claude", model: "claude-opus-5-5", effort: "xhigh", tier: "strong" } };
+const lineup: TeamLineup = withClaudeImplementers({ ...limitLineup, coordinator: { ...limitLineup.coordinator, provider: "claude", model: "claude-opus-5-5", effort: "xhigh", tier: "strong" } });
 
 const holdEvidenceRead = `
 const { spawnSync } = require("node:child_process");

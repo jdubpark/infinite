@@ -23,6 +23,10 @@ const BOX_TOP = /[╭┌]/;
 const PERMISSION = /do you want to (proceed|make this edit|create|run)|would you like to (run|make)|approve network access|needs your approval|permission/i;
 const HEADER_TITLE = /^would you like to (run|make) .*\?$/i;
 const HEADER_LIMIT = 12;
+const CODEX_HEADING = /^(?:would you like to (?:run|send|grant|make)|do you want to approve network access to|codex cannot display this form from)\b/i;
+const CODEX_CHOICE = /tell codex what to do differently|^yes, (?:proceed|just this once|grant these permissions)\b|^no, continue without (?:permissions|running it)\b|^(?:decline and continue|cancel this request)\b/i;
+const CODEX_FOLD = /\[(?:…|\.\.\.)\s*\d+ lines\]/;
+export const PARTIAL_REQUEST = "Part of this request is missing here. Open the terminal to read it.";
 const DETAIL_LIMIT = 2000;
 const QUESTION_OPTION = /^(chat about this|other|skip|type something|yes,\s*implement this plan|no,\s*stay in plan mode)/i;
 const MULTI = /a to select all|n to select none/i;
@@ -112,6 +116,37 @@ function claudeBashHeader(lines: string[], start: number, top: number) {
   return { title, detailLines: [heading.trim(), description.trim(), "", ...command, ...(warning ? ["", warning] : [])] };
 }
 
+function withoutBlankEnds(rows: string[]): string[] {
+  const first = rows.findIndex((row) => row.trim() !== "");
+  return first < 0 ? [] : rows.slice(first, findLastIndex(rows, (row) => row.trim() !== "") + 1);
+}
+
+function codexHeader(screen: string[], start: number, options: PromptOption[]) {
+  if (!options.some((option) => CODEX_CHOICE.test(option.label))) return;
+  const lines = screen.slice(0, start).map((row) => row.trimEnd().replace(/^◦(?= )/, "•"));
+  const clean = lines.map(cleanLine);
+  const headings = clean.flatMap((line, index) => CODEX_HEADING.test(line) ? [index] : []);
+  const heading = headings[0] ?? 0;
+  const edge = heading > 0 ? clean[heading - 1] : "";
+  const opened = headings.length > 0 && /^(?:[╭┌][─━]*[╮┐])?$/.test(edge) &&
+    !lines.slice(0, heading).some((row) => /^\s*[│┃]?\s*\$ /.test(row));
+  let last = heading;
+  while (last < start - 1 && !/[?.]$/.test(clean[last]) && clean[last + 1] !== "") last++;
+  const whole = last - heading < 3 && (last === heading || /[?.]$/.test(clean[last]));
+  if (!whole) last = heading;
+  const title = opened ? clean.slice(heading, last + 1).join(" ") : "Codex needs your approval";
+  const body = opened ? last + 1 : 0;
+  const drawn = lines.slice(body, start);
+  const boxed = drawn.length > 0 && drawn.every((row) => /^\s*[│┃].*[│┃]\s*$/.test(row));
+  const shown = withoutBlankEnds(drawn.map((row) => (boxed ? row.replace(/^\s*[│┃] ?/, "").replace(/[│┃]\s*$/, "") : row).trimEnd()));
+  const margin = Math.min(...shown.filter((row) => row !== "").map((row) => row.search(/\S/)));
+  const rows = shown.map((row) => row.slice(margin));
+  const command = rows.findIndex((row) => row.startsWith("$ "));
+  const detail = boundedDetail(rows.filter((row, index) => row !== "" || command >= 0 && index > command));
+  const partial = !opened || !whole || headings.length > 1 || rows.slice(-2).some((row) => CODEX_FOLD.test(row)) || rows.join("\n").length > DETAIL_LIMIT;
+  return { title, detailLines: withoutBlankEnds(lines), detail: partial ? [PARTIAL_REQUEST, detail].filter(Boolean).join("\n") : detail };
+}
+
 export function detectPrompt(lines: string[], provider: Provider): DetectedPrompt | null {
   const clean = lines.map(cleanLine);
   const codeMode = detectCodeModeConfirmation(clean);
@@ -123,18 +158,19 @@ export function detectPrompt(lines: string[], provider: Provider): DetectedPromp
     const top = provider === "claude" ? claudeDialogTop(lines, clean, start) : -1;
     const panel = pinned && options[0].label === "Yes" && options.at(-1)?.label === "No"
       ? claudeBashHeader(lines, start, top) : undefined;
-    const { title, detailLines } = panel ?? numberedHeader(clean, start, top);
-    const detail = boundedDetail(detailLines);
+    const codex = provider === "codex" ? codexHeader(lines, start, options) : undefined;
+    const { title, detailLines } = codex ?? panel ?? numberedHeader(clean, start, top);
+    const detail = codex ? codex.detail : boundedDetail(detailLines);
     const footer = clean.slice(end + 1, end + 3).join(" ");
     const multiSelect = MULTI.test(footer);
     let kind: PromptKind = "menu";
-    if (PERMISSION.test(title)) kind = "permission";
+    if (codex || PERMISSION.test(title)) kind = "permission";
     else if (options.some((o) => QUESTION_OPTION.test(o.label))) kind = "question";
     const acceptsText = options.some((o) => o.role === "reject-with-feedback");
     return {
       kind, title, detail, options, highlighted, acceptsText, multiSelect, pinned,
       ...(panel ? { commandPanel: "claude-bash" as const } : {}),
-      fingerprint: JSON.stringify([title, detailLines, options.map((o) => o.label)]),
+      fingerprint: JSON.stringify([codex ? "codex" : title, detailLines, options.map((o) => o.label)]),
       blockStart: start, blockEnd: end,
     };
   }

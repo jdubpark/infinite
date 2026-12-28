@@ -3,7 +3,7 @@ import test, { type TestContext } from "node:test";
 import { runWorkbenchLoop } from "../packages/tui/src/runtime/runner.js";
 import type { LocalDraftRecord } from "../packages/tui/src/state/composer.js";
 import { ANSWERED_RESTORE_READ, DECISION_DRIFT_NOTICE, decisionTargetKey } from "../packages/tui/src/state/decision-queue.js";
-import type { BoardSnapshot, QueueDecision, WorkbenchState, WorkspaceId } from "../packages/tui/src/state/types.js";
+import type { BoardSnapshot, PtyHandoffRequest, QueueDecision, WorkbenchState, WorkspaceId } from "../packages/tui/src/state/types.js";
 import { makeDestructiveDecision, makeMockApi, MockTtyInput, MockTtyOutput, waitForCondition } from "./fixtures/tui-runtime.js";
 
 const escape = "\x1b[27u";
@@ -39,6 +39,8 @@ async function openWorkbench(t: TestContext, initial: QueueDecision[], options: 
   workspace?: WorkspaceId;
   restored?: string;
   failFirstPost?: boolean;
+  reply?: Record<string, unknown>;
+  onPtyHandoff?: (request: PtyHandoffRequest) => Promise<void>;
 } = {}) {
   const stdin = new MockTtyInput();
   const stdout = new MockTtyOutput(120, 36);
@@ -65,7 +67,7 @@ async function openWorkbench(t: TestContext, initial: QueueDecision[], options: 
     },
     onPost: (_path, _body, attempt) => {
       if (options.failFirstPost && attempt === 1) throw new Error("Connection lost");
-      return { ok: true };
+      return options.reply ?? { ok: true };
     },
   });
   let latest: WorkbenchState | undefined;
@@ -76,6 +78,7 @@ async function openWorkbench(t: TestContext, initial: QueueDecision[], options: 
     now: () => Date.now() + elapsed,
     probeAppearance: false, installSignalHandlers: false, signal: abort.signal,
     onStateChange: next => { latest = next; },
+    onPtyHandoff: options.onPtyHandoff,
     draftStoreFactory: scope => ({
       restore: () => drafts.get(scope),
       save: next => { drafts.set(scope, next); return true; },
@@ -318,7 +321,7 @@ test("destructive confirmation can displace an option row", async t => {
   request.prompt.detail = "Remove the build output.\nKeep the source files.";
   request.prompt.options.push({ index: 2, label: "Always allow", role: "accept-always" });
   const ui = await openWorkbench(t, [request]);
-  ui.resize(80, 23);
+  ui.resize(80, 22);
   ui.send("A");
   assert.ok(ui.screen().includes("Confirm destructive") && !ui.screen().includes("Always allow"));
   ui.send("allow\r");
@@ -862,4 +865,103 @@ test("a System frame cannot bind a Decisions draft", async t => {
   hidden.send(decisionsKey);
   hidden.send("Aallow\r");
   assert.equal(hidden.posts().length, 1, "confirmation still works on the visible decision");
+});
+
+const requestRows = (count: number) => Array.from({ length: count }, (_, index) => `row-${index + 1};`);
+
+test("a request card shows every row of the request when the terminal has room", async t => {
+  const rows = requestRows(8);
+  const request = sessionPrompt("Would you like to run the following command?", "r1", rows.join("\n"));
+  for (const workspace of ["decisions", "board"] as const) {
+    const ui = await openWorkbench(t, [request], { workspace });
+    if (workspace === "board") ui.send("a");
+    ui.paint();
+    for (const row of rows) assert.ok(ui.screen().includes(row), `${workspace} shows ${row}`);
+    assert.ok(!ui.screen().includes("more lines"));
+  }
+});
+
+test("a request card counts the rows it leaves out and opens the terminal in one key", async t => {
+  const rows = requestRows(60);
+  const request = sessionPrompt("Would you like to run the following command?", "r1", rows.join("\n"));
+  for (const workspace of ["decisions", "board"] as const) {
+    const opened: string[] = [];
+    const ui = await openWorkbench(t, [request], { workspace, onPtyHandoff: async ({ sessionId }) => { opened.push(sessionId); } });
+    if (workspace === "board") ui.send("a");
+    ui.paint();
+    const shown = rows.filter(row => ui.screen().includes(row)).length;
+    assert.ok(ui.screen().includes(`▲ ${rows.length - shown} more lines · [t] Read all in the terminal`), workspace);
+    assert.ok(ui.screen().includes("[1] ○ Yes") && ui.screen().includes("[2] ○ No"), `${workspace} keeps both choices`);
+    ui.send("t");
+    await waitForCondition(() => opened.length === 1);
+    assert.deepEqual(opened, [request.origin.id]);
+  }
+});
+
+test("a request card that has no room for the choices takes no answer", async t => {
+  const request = sessionPrompt("Would you like to run the following command?", "r1", requestRows(60).join("\n"));
+  for (const workspace of ["decisions", "board"] as const) {
+    const taken: boolean[] = [];
+    for (let rows = 11; rows <= 35; rows += 1) {
+      const ui = await openWorkbench(t, [request], { workspace });
+      ui.resize(120, rows);
+      if (workspace === "board") ui.send("a");
+      ui.paint();
+      const complete = ["[1] ○ Yes", "[2] ○ No", "more lines · [t]"].every(text => ui.screen().includes(text));
+      ui.send("2");
+      const selected = ui.state().decisions.selectedAnswers.length > 0;
+      assert.equal(selected, complete, `${workspace} at ${rows} rows`);
+      taken.push(selected);
+    }
+    assert.deepEqual([taken[0], taken.at(-1)], [false, true], workspace);
+  }
+});
+
+test("the terminal key opens the session of the displayed request", async t => {
+  const first = sessionPrompt("First request?", "r1", "one");
+  const second: QueueDecision = { ...sessionPrompt("Second request?", "r2", "two"), key: "session:other:prompt:7", origin: { id: "other", title: "Other", projectId: "repo" }, answerPath: "/sessions/other/answer" } as QueueDecision;
+  const opened: string[] = [];
+  const ui = await openWorkbench(t, [first, second], { workspace: "board", onPtyHandoff: async ({ sessionId }) => { opened.push(sessionId); } });
+  ui.send("a");
+  ui.paint();
+  assert.ok(ui.screen().includes("First request?"));
+  ui.send("j");
+  ui.send("t");
+  await waitForCondition(() => opened.length === 1);
+  assert.deepEqual(opened, ["worker"]);
+  const mixed = await openWorkbench(t, [a, second], { workspace: "board", onPtyHandoff: async ({ sessionId }) => { opened.push(sessionId); } });
+  mixed.send("a");
+  mixed.paint();
+  mixed.send("j");
+  mixed.send("t");
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.deepEqual(opened, ["worker"], "a team or mission card opens no session");
+  const reasons: string[] = [];
+  const native = await openWorkbench(t, [{ ...first, terminalOnly: true } as QueueDecision], { workspace: "board", onPtyHandoff: async ({ sessionId, reason }) => { reasons.push(`${sessionId} ${reason}`); } });
+  native.send("a");
+  native.paint();
+  native.send("t");
+  await waitForCondition(() => reasons.length === 1);
+  assert.deepEqual(reasons, ["worker terminal-only"]);
+});
+
+test("a changed receipt keeps the owner's text and says nothing was selected", async t => {
+  const request = sessionPrompt("Would you like to run the following command?", "r1", "$ npm test");
+  const ui = await openWorkbench(t, [request], { reply: { state: "delivered", result: "changed", seq: 3 } });
+  ui.send("cUse the staging host\r");
+  await waitForCondition(() => ui.state().statusMessage?.includes("Nothing was selected") === true);
+  ui.paint();
+  assert.ok(ui.screen().includes("Use the staging host"));
+  assert.deepEqual(ui.state().decisions.decisions.map(item => item.key), [request.key]);
+  assert.deepEqual(ui.state().mutations.entries, {});
+});
+
+test("an uncertain receipt keeps the owner's text and does not claim delivery", async t => {
+  const request = sessionPrompt("Would you like to run the following command?", "r1", "$ npm test");
+  const ui = await openWorkbench(t, [request], { reply: { state: "uncertain", result: "closed", seq: 3 } });
+  ui.send("cUse the staging host\r");
+  await waitForCondition(() => ui.state().mutations.entries[decisionTargetKey(request.key)]?.state === "uncertain");
+  ui.paint();
+  assert.ok(ui.screen().includes("Use the staging host"));
+  assert.ok(!ui.screen().includes("Answer submitted."));
 });

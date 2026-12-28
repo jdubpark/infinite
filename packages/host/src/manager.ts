@@ -15,7 +15,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { unseal, unsealWith, writeSealed } from "./vault.js";
 import { readIndexedEvents } from "./signal-index.js";
 import { canonicalOrResolved, collectLivePermissionSockets, ensureSocketDir, existingWorkerSocket, readRecordedSocketPath, removeWorkerSockets, trustedWorkerSocket, workerCall, workerCallAt, type SocketTarget } from "./ipc.js";
-import { SealedFileCache, collectUnreadableActiveStates, listedSavedState, listedSession, parseStoredSession, publicAttention, savedState, unavailableState, withDefaultAttention, type ListedSession, type SavedStatus, type StoredSession } from "./session-listing.js";
+import { SealedFileCache, collectUnreadableActiveStates, listedSavedState, listedSession, parseStoredSession, publicAttention, savedState, unavailableState, withDefaultAttention, withPromptOwner, type ListedSession, type SavedStatus, type StoredSession } from "./session-listing.js";
 import { assertRunnerDeployment } from "./deployment.js";
 import { DEFAULT_HOOKS } from "./config.js";
 import { codeModeEnabled } from "./code-mode.js";
@@ -29,7 +29,7 @@ import { ContentError } from "./session-content.js";
 import { fuseReason, workLaunch } from "./fuse/rules.js";
 import type { FuseGate } from "./fuse/types.js";
 import { haltReason } from "./halt/rules.js";
-import { agentAcceptOption, isCollapsedPermissionPrompt, oneShotRejectOption, permissionEvidenceHash, oneShotPermissionOption } from "./team-permissions.js";
+import { agentAcceptOption, oneShotRejectOption, permissionEvidenceHash, oneShotPermissionOption } from "./team-permissions.js";
 import { lineupProfiles, nativeContinuationSchema, teamModelProfileSchema, type NativeContinuation, type TeamAssignment, type TeamModelProfile, type TeamPermissionDecision } from "./team-types.js";
 import { composeLaunchPrompt, hasHostLaunchFields, headlessLaunch, missionCoordinatorLaunch, parseMissionCoordinatorProvider, permissionCoordinatorLaunch, scoutCodeModeEnabled, scoutLaunch, sessionAgentProfile, sessionRequestFingerprint, stripHostLaunchFields, teamModelLaunch, withoutSharedContext } from "./launch.js";
 import { withNativeContinuation } from "./native-continuation.js";
@@ -114,6 +114,10 @@ const validAssignment = (value: unknown): value is TeamMemberAssignment => {
 const sameAssignment = (left: TeamAssignment | undefined, right: TeamAssignment) =>
   Boolean(left && left.runId === right.runId && left.memberId === right.memberId &&
     left.revision === right.revision && left.role === right.role && left.taskId === right.taskId);
+
+function assertDelegable(session: Pick<Session, "provider">) {
+  if (session.provider === "codex") throw new ContentError("Only the owner can answer a Codex request", 403);
+}
 
 export class Manager {
   private contexts?: ProjectContexts;
@@ -300,6 +304,13 @@ export class Manager {
     });
   }
   async state(id: string, screen = false): Promise<WorkerState> {
+    const state = await this.reportedState(id, screen);
+    return state.attention.state === "needs-you" && state.attention.prompt ? withPromptOwner(state, this.providerOf(id)) : state;
+  }
+  private providerOf(id: string): Session["provider"] {
+    try { return this.meta(id).session.provider; } catch { return "codex"; }
+  }
+  private async reportedState(id: string, screen: boolean): Promise<WorkerState> {
     try { return withDefaultAttention(await workerCall(this.socketTarget, id, { op: "state", screen })); }
     catch {
       const now = new Date().toISOString();
@@ -341,9 +352,9 @@ export class Manager {
         if (existsSync(this.deletedReceiptPath(id))) throw new Error("Session not found");
         const summary = this.listedMeta.read(id, join(this.config.stateDir, "sessions", id, "meta.sealed"), now);
         if (summary === undefined) throw new Error("Session not found");
-        const { screen: _screen, ...state } = await this.listedState(id, summary.createdAt, dirTrustCache, recovery).catch(
+        const { screen: _screen, ...state } = withPromptOwner(await this.listedState(id, summary.createdAt, dirTrustCache, recovery).catch(
           () => { void recovery?.detect(id); return unavailableState(summary.createdAt); },
-        );
+        ), summary.provider);
         return {
           ...summary,
           ...state,
@@ -535,8 +546,7 @@ export class Manager {
     team: TeamAssignment,
     expected: TeamPermissionExpansionExpectation,
   ): Promise<Receipt> {
-    const session = this.meta(sessionId).session;
-    const stored = session.team;
+    this.meta(sessionId);
     if (!validAssignment(team) || !/^[a-f0-9-]{36}$/i.test(requestId) || !expected ||
         !Number.isInteger(expected.promptId) || expected.promptId < 1 ||
         !/^[a-f0-9]{64}$/i.test(expected.promptHash) || !/^[a-f0-9]{64}$/i.test(expected.evidenceHash) ||
@@ -577,83 +587,14 @@ export class Manager {
         throw new ContentError("Request ID already belongs to different permission expansion arguments", 409);
       return { ...previous.receipt };
     }
-    const promptOwner = ledger.prompts[promptKey];
-    if (promptOwner) throw new ContentError("This collapsed prompt already has a permission expansion request", 409);
-    if (!stored || !sameAssignment(stored, team))
-      throw new ContentError("The permission expansion does not match the current team assignment", 403);
-
-    const assertEligible = (state: WorkerState, leaseId?: string) => {
-      if (Date.parse(expected.expiresAt) <= Date.now())
-        throw new ContentError("The permission expansion request expired");
-      if (session.provider !== "codex" || session.runtime?.transport !== "pty" || session.runtime.nativeUi ||
-          state.status !== "running" || state.runtime?.transport !== "pty" || state.runtime.nativeUi)
-        throw new ContentError("The assigned team member has no running managed Codex terminal");
-      if (state.control && (!leaseId || state.control.id !== leaseId))
-        throw new ContentError("A person currently controls this session", 409);
-      const prompt = state.attention.prompt;
-      if (state.attention.state !== "needs-you" || !prompt || prompt.id !== expected.promptId ||
-          prompt.hash !== expected.promptHash || permissionEvidenceHash(prompt) !== expected.evidenceHash ||
-          !isCollapsedPermissionPrompt(prompt))
-        throw new ContentError("The assigned Codex prompt is no longer the expected collapsed command", 409);
-    };
-
-    let canonicalCwd: string;
-    try { canonicalCwd = realpathSync(session.cwd); }
-    catch { throw new ContentError("The assigned team working directory is unavailable"); }
-    if (expected.targetCwd !== canonicalCwd)
-      throw new ContentError("The permission expansion targets a different working directory", 403);
-    assertEligible(await this.state(sessionId));
-
-    const actor = { id: `team-permission-expand:${requestId}`, label: "Team permission display expansion" };
-    let lease: ControlLease | undefined;
-    try {
-      lease = await workerCall<ControlLease>(this.socketTarget, sessionId, {
-        op: "control", action: "claim", actor,
-      });
-      const controlled = await this.state(sessionId);
-      if (!lease?.id || controlled.control?.id !== lease.id)
-        throw new ContentError("The team member control lease changed before display expansion", 409);
-      assertEligible(controlled, lease.id);
-
-      const receipt: Receipt = { requestId, state: "uncertain", seq: controlled.seq };
-      ledger.requests[requestId] = { digest, promptKey, receipt, at: new Date().toISOString() };
-      ledger.prompts[promptKey] = requestId;
-      writeSealed(file, this.key, scope, ledger);
-
-      try {
-        const result = await workerCall<Receipt>(this.socketTarget, sessionId, {
-          op: "team-permission-expand", requestId, targetSessionId: sessionId, assignment: stored,
-          expected: requestIdentity.expected, actor, leaseId: lease.id,
-        }, 12000);
-        if (result?.requestId === requestId && (result.state === "delivered" || result.state === "uncertain") &&
-            Number.isSafeInteger(result.seq) && result.seq >= 0) {
-          ledger.requests[requestId].receipt = { ...result };
-          writeSealed(file, this.key, scope, ledger);
-          return { ...result };
-        }
-        return { ...receipt };
-      } catch (error) {
-        const code = (error as { code?: unknown }).code;
-        if (typeof code === "string" && ["unsupported", "prompt-changed", "control-busy", "control-lost"].includes(code)) {
-          delete ledger.requests[requestId];
-          if (ledger.prompts[promptKey] === requestId) delete ledger.prompts[promptKey];
-          writeSealed(file, this.key, scope, ledger);
-          throw error;
-        }
-        return { ...receipt };
-      }
-    } finally {
-      if (lease) {
-        try { await workerCall(this.socketTarget, sessionId, { op: "control", action: "release", actor, leaseId: lease.id }); }
-        catch { }
-      }
-    }
+    throw new ContentError("Only the owner can answer or expand a Codex request", 403);
   }
   async answerTeamPermission(
     sessionId: string, requestId: string, team: TeamAssignment,
     decision: TeamPermissionDecision, current?: () => boolean, sourceCoordinatorMemberId?: string,
   ): Promise<Receipt & { result?: import("@infinite/attention").AnswerResult }> {
     const session = this.meta(sessionId).session;
+    assertDelegable(session);
     const stored = session.team;
     if (!validAssignment(team) || !validAssignment(stored) || !sameAssignment(stored, team) || decision.revision !== stored.revision ||
         decision.targetMemberId !== stored.memberId || decision.targetSessionId !== sessionId ||
@@ -718,6 +659,7 @@ export class Manager {
   }
   async answerSessionPermission(sessionId: string, input: SessionPermissionAnswer): Promise<Receipt & { result?: import("@infinite/attention").AnswerResult }> {
     const session = this.meta(sessionId).session;
+    assertDelegable(session);
     if (session.team || session.workspace || session.executionLocation === "laptop" || session.runtime?.transport !== "pty" || session.runtime.nativeUi)
       throw new ContentError("Only an interactive host session outside a team run takes a permission-agent answer", 403);
     if (!input || typeof input.decisionId !== "string" || !/^[A-Za-z0-9._:-]{1,100}$/.test(input.decisionId) ||
@@ -771,6 +713,7 @@ export class Manager {
     },
   ): Promise<import("./types.js").Receipt & { result?: import("@infinite/attention").AnswerResult }> {
     const session = this.meta(sessionId).session;
+    assertDelegable(session);
     const stored = session.team;
     const sameAssignment = Boolean(stored && stored.runId === team.runId && stored.memberId === team.memberId &&
       stored.revision === team.revision && stored.role === team.role && stored.taskId === team.taskId);

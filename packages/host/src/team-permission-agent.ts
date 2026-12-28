@@ -7,7 +7,7 @@ import { realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Session } from "./types.js";
 import type { Manager } from "./manager.js";
-import { accountSettingPrompt, type Prompt } from "@infinite/attention";
+import { ownerOnlyPrompt, type Prompt } from "@infinite/attention";
 import { assertMemberReadOnly, memberChangedPaths, TeamError } from "./team-workspace.js";
 import { agentAcceptOption, isCollapsedPermissionPrompt, permissionEvidenceHash } from "./team-permissions.js";
 import { collectPermissionEvidence, permissionEvidenceDigest } from "./team-permission-evidence.js";
@@ -36,8 +36,8 @@ const underReview = (run: TeamRun, sessionId: string, promptId?: number) => prom
   (run.permissionDecisions ?? []).some(decision => decision.targetSessionId === sessionId && decision.promptId === promptId &&
     ["pending", "reviewing", "approved", "answering"].includes(decision.status)) || promptId !== undefined &&
   (run.permissionRecovery?.requests ?? []).some(request => request.targetSessionId === sessionId && request.promptId === promptId && livePermissionRecoveryStatuses.has(request.status));
-const unreadPermissionPrompt = (prompt: Prompt) => !accountSettingPrompt(prompt) && !prompt.hash && prompt.kind === "permission";
-const agentPermissionPrompt = (prompt: Prompt) => !accountSettingPrompt(prompt) && Boolean(prompt.hash) && (prompt.kind === "permission" || isCollapsedPermissionPrompt(prompt));
+const unreadPermissionPrompt = (prompt: Prompt) => !ownerOnlyPrompt(prompt) && !prompt.hash && prompt.kind === "permission";
+const agentPermissionPrompt = (prompt: Prompt) => !ownerOnlyPrompt(prompt) && Boolean(prompt.hash) && (prompt.kind === "permission" || isCollapsedPermissionPrompt(prompt));
 const coordinatorReviewLive = (run: TeamRun) =>
   run.members.some(member => member.revision === run.revision && member.role === "permission-coordinator" && activeMember(member) &&
     !(member.status === "unavailable" && terminalPermissionCoordinator(run, member))) ||

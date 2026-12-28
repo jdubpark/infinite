@@ -260,9 +260,9 @@ import InfiniteCore
         var delivered = false
         do {
             let receipt = try await deps.sendRequest(client, "/sessions/\(session.id)/answer", .object(body), managed ? nil : lease["id"].string)
-            let result = receipt["result"].string
-            notice = result == "closed" ? "Answer delivered; the dialog closed." : result == "changed" ? "The dialog changed before the answer; check it again." : "Answer delivered; the dialog is still open. Check the screen."
-            delivered = result != "changed"
+            let result = receipt["result"].string, uncertain = receipt["state"].string == "uncertain"
+            notice = uncertain ? "Delivery is uncertain. Check the screen before you answer again." : result == "closed" ? "Answer delivered; the dialog closed." : result == "changed" ? "The dialog changed before the answer; check it again." : "Answer delivered; the dialog is still open. Check the screen."
+            delivered = !uncertain && result != "changed"
         } catch { notice = error.localizedDescription }
         answering = false
         return delivered

@@ -50,6 +50,12 @@ export const limitLineup: TeamLineup = {
   ],
 };
 
+export const withClaudeImplementers = (lineup: TeamLineup): TeamLineup => ({
+  ...lineup,
+  implementers: lineup.implementers.map(profile => profile.provider === "codex"
+    ? { id: profile.id, label: "Claude implementer", provider: "claude", model: "claude-haiku-5-5", effort: "medium", ...(profile.tier ? { tier: profile.tier } : {}) } : profile),
+});
+
 export const independentDeliveryLineup: TeamLineup = {
   ...structuredClone(limitLineup),
   reviewer: { id: "muse-reviewer", label: "Muse reviewer", provider: "opencode", model: "meta/muse-spark-1.3-contributor", variant: "high", tier: "strong" },

@@ -681,6 +681,7 @@ test("queued permission coordinator expires cleanly during a provider limit hold
   const claudeCoord: TeamModelProfile = { id: "claude-coord", label: "Claude Coord", provider: "claude", model: "claude-opus-5-5", effort: "xhigh", tier: "strong" };
   const target = f.run.members[0]!;
   target.role = "implementer";
+  target.provider = "claude";
   target.status = "running";
   target.startedAt = new Date(now).toISOString();
   const prompt = { id: 7, kind: "permission" as const, hash: "prompt-hash-7", text: "Run npm test?", options: ["Yes, once", "No"] };

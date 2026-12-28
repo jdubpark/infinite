@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { accountSettingPrompt, dialogCommand, hasTruncatedEvidence, oneShotPermissionOption, type Prompt } from "@infinite/attention";
+import { dialogCommand, hasTruncatedEvidence, oneShotPermissionOption, ownerOnlyPrompt, type Prompt } from "@infinite/attention";
 import type { WorkerError } from "./ipc.js";
 import type { PermissionRequestShape } from "./permission-agent-types.js";
 import { ContentError } from "./session-content.js";
@@ -13,7 +13,7 @@ export function agentAcceptOption(prompt: Prompt): number | undefined {
 }
 
 export function oneShotRejectOption(prompt: Prompt): number | undefined {
-  if (accountSettingPrompt(prompt) || prompt.kind !== "permission" || !["screen", "hook"].includes(prompt.source) || !prompt.hash || prompt.multiSelect ||
+  if (ownerOnlyPrompt(prompt) || prompt.kind !== "permission" || !["screen", "hook"].includes(prompt.source) || !prompt.hash || prompt.multiSelect ||
       prompt.options.length < 2) return undefined;
   const rejects = prompt.options.filter(option => (option.role === "reject" || option.role === "reject-with-feedback") &&
     !PERSISTENT_LABEL.test(option.label));
@@ -23,22 +23,22 @@ export function oneShotRejectOption(prompt: Prompt): number | undefined {
 const TRUST_TITLE = /\btrust\b.*\b(?:folder|files|workspace|project|directory)\b|\b(?:folder|files|workspace|project|directory)\b.*\btrust\b/i;
 
 export function permissionRequestShape(prompt: Prompt): PermissionRequestShape {
-  const accountSetting = accountSettingPrompt(prompt);
+  const ownerOnly = ownerOnlyPrompt(prompt);
   const accept = agentAcceptOption(prompt);
-  const oneShotAccept = !accountSetting && prompt.options.filter(option => option.role === "accept" && !PERSISTENT_LABEL.test(option.label)).length === 1;
+  const oneShotAccept = !ownerOnly && prompt.options.filter(option => option.role === "accept" && !PERSISTENT_LABEL.test(option.label)).length === 1;
   const persistent = prompt.options.some(option => option.role === "accept-always" || option.role === "accept" && PERSISTENT_LABEL.test(option.label));
   const trustPrompt = TRUST_TITLE.test(prompt.title) || prompt.options.some(option => /\btrust\b/i.test(option.label));
   return {
     completeEvidence: accept !== undefined || completeDialogEvidence(prompt),
-    oneShotAccept: !accountSetting && !trustPrompt && oneShotAccept,
-    oneShotReject: !accountSetting && oneShotRejectOption(prompt) !== undefined,
-    persistentOnly: accountSetting || !oneShotAccept && persistent,
+    oneShotAccept: !ownerOnly && !trustPrompt && oneShotAccept,
+    oneShotReject: !ownerOnly && oneShotRejectOption(prompt) !== undefined,
+    persistentOnly: ownerOnly || !oneShotAccept && persistent,
     trustPrompt,
   };
 }
 
 function completeDialogEvidence(prompt: Prompt): boolean {
-  if (prompt.kind !== "permission" || !prompt.hash || hasTruncatedEvidence(prompt.detail)) return false;
+  if (ownerOnlyPrompt(prompt) || prompt.kind !== "permission" || !prompt.hash || hasTruncatedEvidence(prompt.detail)) return false;
   if (prompt.tool) return Boolean(prompt.tool.name) && prompt.tool.inputComplete === true &&
     Object.keys(prompt.tool.input).length > 0 && !hasTruncatedEvidence(prompt.tool.input);
   return prompt.source === "screen" && prompt.pinned === true && dialogCommand(prompt) !== undefined;
@@ -57,7 +57,7 @@ const COLLAPSED_AND_VIEW_ALL = /^\[?\s*(?:…|\.\.\.)\s*\+?\d+\s+lines?\s*\]?(?:
 const TRUST_LANGUAGE = /always|trust|workspace|project|session|folder|remember|future/i;
 
 export function isCollapsedPermissionPrompt(prompt: Prompt): boolean {
-  if (!["permission", "menu"].includes(prompt.kind) || !["screen", "hook"].includes(prompt.source) ||
+  if (ownerOnlyPrompt(prompt) || !["permission", "menu"].includes(prompt.kind) || !["screen", "hook"].includes(prompt.source) ||
       !/^[a-f0-9]{64}$/i.test(prompt.hash ?? "") || prompt.pinned !== true || prompt.multiSelect || prompt.acceptsText !== true ||
       prompt.options.length !== 2 || prompt.options.some(option => TRUST_LANGUAGE.test(option.label)))
     return false;

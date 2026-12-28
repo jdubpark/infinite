@@ -4,9 +4,9 @@ import { createServer } from "node:net";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
-import type { Prompt } from "@infinite/attention";
+import { PARTIAL_REQUEST, type Prompt } from "@infinite/attention";
 import { claimControl, waitFor } from "./helpers.js";
-import { addInspectableCheckPackage, fixture, git, limitLineup } from "./team-fixture.js";
+import { addInspectableCheckPackage, fixture, git, limitLineup, withClaudeImplementers } from "./team-fixture.js";
 import { DEFAULT_PERMISSION_LIMIT, DEFAULT_PERMISSION_SCOPE, LEGACY_DEFAULT_PERMISSION_SCOPES, currentPermissions, type TeamLineup, type TeamPermissionDecision } from "../packages/host/src/team-types.js";
 import { isCollapsedPermissionPrompt, permissionEvidenceHash, refusedBeforeSend } from "../packages/host/src/team-permissions.js";
 import { permissionEvidenceDigest } from "../packages/host/src/team-permission-evidence.js";
@@ -20,6 +20,7 @@ const permissionLineup: TeamLineup = {
   ...limitLineup,
   coordinator: { ...limitLineup.coordinator, id: "claude-coordinator", label: "Claude coordinator", provider: "claude", model: "claude-opus-5-5", effort: "xhigh", tier: "strong" },
 };
+const screenReviewLineup = withClaudeImplementers(permissionLineup);
 
 test("a saved default policy follows the current default; an owner-written scope or lowered limit is kept", () => {
   for (const scope of LEGACY_DEFAULT_PERMISSION_SCOPES) {
@@ -79,7 +80,7 @@ test("collapsed permission expansion requires the pinned Codex one-shot command 
   ]) assert.equal(isCollapsedPermissionPrompt(candidate), false, JSON.stringify(candidate));
 });
 
-test("a lost expansion acknowledgement is sealed uncertain and a fresh Manager never dispatches it again", { timeout: 20_000 }, async () => {
+test("the host owns a folded Codex prompt that an older worker left unmarked, and refuses to expand it", { timeout: 20_000 }, async () => {
   mkdirSync(".local", { recursive: true, mode: 0o700 });
   const root = mkdtempSync(join(".local", "ie-"));
   const stateDir = join(root, "state"), runDir = join(root, "r"), sessionId = randomUUID();
@@ -111,8 +112,7 @@ test("a lost expansion acknowledgement is sealed uncertain and a fresh Manager n
   writeSealed(join(stateDir, "sessions", sessionId, "meta.sealed"), key, `${sessionId}:meta`, { session, fingerprint: "fixture" });
 
   let control: ControlLease | null = null;
-  let expansionDispatches = 0;
-  let intentWasDurable = false;
+  const requested: string[] = [];
   const server = createServer(socket => {
     let data = "";
     socket.on("data", chunk => {
@@ -120,6 +120,7 @@ test("a lost expansion acknowledgement is sealed uncertain and a fresh Manager n
       const end = data.indexOf("\n");
       if (end < 0) return;
       const request = JSON.parse(data.slice(0, end)) as WorkerRequest;
+      requested.push(request.op);
       if (request.op === "state") {
         socket.end(JSON.stringify({ result: { ...liveState, control } }) + "\n");
       } else if (request.op === "control" && request.action === "claim") {
@@ -128,12 +129,6 @@ test("a lost expansion acknowledgement is sealed uncertain and a fresh Manager n
       } else if (request.op === "control" && request.action === "release") {
         control = null;
         socket.end(JSON.stringify({ result: null }) + "\n");
-      } else if (request.op === "team-permission-expand") {
-        expansionDispatches++;
-        const ledger = unseal<{ requests: Record<string, { receipt: Receipt }> }>(key, `${sessionId}:team-permission-expansions`,
-          readFileSync(join(stateDir, "sessions", sessionId, "team-permission-expansions.sealed"), "utf8"));
-        intentWasDurable = ledger.requests[request.requestId]?.receipt.state === "uncertain";
-        socket.destroy();
       } else socket.end(JSON.stringify({ error: "unexpected request" }) + "\n");
     });
   });
@@ -148,18 +143,14 @@ test("a lost expansion acknowledgement is sealed uncertain and a fresh Manager n
       promptId: prompt.id, promptHash: prompt.hash!, evidenceHash: permissionEvidenceHash(prompt), targetCwd: cwd,
       expiresAt: new Date(Date.now() + 60_000).toISOString(),
     };
-    const uncertain = await manager.expandTeamPermission(sessionId, requestId, team, expected);
-    assert.equal(uncertain.state, "uncertain");
-    assert.equal(expansionDispatches, 1);
-    assert.equal(intentWasDurable, true, "the manager sealed its at-most-once intent before worker dispatch");
-
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    const restarted = new Manager(config, key);
-    assert.deepEqual(await restarted.expandTeamPermission(sessionId, requestId, team, expected), uncertain);
-    await assert.rejects(restarted.expandTeamPermission(sessionId, requestId, team, {
-      ...expected, expiresAt: new Date(Date.now() + 90_000).toISOString(),
-    }), /different permission expansion arguments/);
-    assert.equal(expansionDispatches, 1, "same-request replay after host restart never toggles twice");
+    await assert.rejects(manager.expandTeamPermission(sessionId, requestId, team, expected), { status: 403 });
+    assert.deepEqual(requested, [], "the session is not contacted");
+    assert.equal(isCollapsedPermissionPrompt(prompt), true);
+    const read = (await manager.state(sessionId)).attention.prompt!;
+    assert.equal(read.ownerOnly, true);
+    assert.equal(isCollapsedPermissionPrompt(read), false);
+    const [row] = await manager.list({ includeFullMessage: true });
+    assert.equal(row!.attention.prompt?.ownerOnly, true);
   } finally {
     if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
     rmSync(root, { recursive: true, force: true });
@@ -191,153 +182,102 @@ test("an explicit permission policy reviews and answers only the recorded one-sh
   } finally { await f.close(); }
 });
 
-test("collapsed Codex evidence is expanded before review and only the fresh pinned prompt is answered", { timeout: 120000 }, async () => {
-  const f = await fixture("permissions-codex-collapsed", permissionLineup);
+async function codexRequest(scenario: string) {
+  const f = await fixture(scenario, permissionLineup);
+  const created = await f.host.fetchApi("/teams", "owner", f.create());
+  assert.ok([200, 201].includes(created.status), JSON.stringify(created.body));
+  const runId = created.body.id as string;
+  const { target, prompt } = await waitFor(async () => {
+    const target = (await f.get(runId)).members.find(member => member.taskId === "a");
+    const session = target?.sessionId ? await f.host.fetchApi(`/sessions/${target.sessionId}`) : undefined;
+    return { target, prompt: session?.body.attention?.state === "needs-you" ? session.body.attention.prompt as Prompt | undefined : undefined };
+  }, value => Boolean(value.prompt?.hash), 60000);
+  const received = (name: string) => existsSync(join(f.receipts, `${runId}.${name}`));
+  const untouched = async () => {
+    await new Promise(resolve => setTimeout(resolve, 3000));
+    const run = await f.get(runId);
+    assert.deepEqual([run.permissionDecisions?.length ?? 0, run.permissionRecovery], [0, undefined], "no review or recovery starts");
+    assert.equal(run.members.some(member => member.role === "permission-coordinator"), false);
+    assert.deepEqual(["expanded-key", "permission-answer", "judge-ready"].filter(received), [], "the session receives no key");
+    const session = (await f.host.fetchApi(`/sessions/${target!.sessionId}`)).body;
+    assert.deepEqual([session.attention.state, session.attention.prompt.id, session.attention.prompt.hash], ["needs-you", prompt!.id, prompt!.hash]);
+  };
+  const answer = () => f.host.fetchApi(`/sessions/${target!.sessionId}/answer`, "owner", { requestId: randomUUID(), promptId: prompt!.id, option: 0 });
+  const closed = () => waitFor(() => f.host.fetchApi(`/sessions/${target!.sessionId}`), result => !result.body?.attention?.prompt, 15000);
+  return { f, runId, target: target!, prompt: prompt!, received, untouched, answer, closed };
+}
+
+test("a collapsed Codex request is neither expanded nor reviewed, and the owner's answer closes it", { timeout: 120000 }, async () => {
+  const { f, target, prompt, untouched, answer, closed } = await codexRequest("permissions-codex-collapsed-redraw");
   try {
-    const created = await f.host.fetchApi("/teams", "owner", f.create());
-    assert.ok([200, 201].includes(created.status), JSON.stringify(created.body));
-    const runId = created.body.id as string;
-    const collapsed = await waitFor(async () => {
-      const run = await f.get(runId);
-      const target = run.members.find(member => member.taskId === "a");
-      const session = target?.sessionId ? await f.host.fetchApi(`/sessions/${target.sessionId}`) : undefined;
-      return { run, target, session };
-    }, value => existsSync(join(f.receipts, `${runId}.collapsed-ready`)) && Boolean(value.target &&
-      value.session?.body.attention?.state === "needs-you" && value.session.body.attention.prompt), 60000);
-    const target = collapsed.target!;
-    const collapsedPrompt = collapsed.session!.body.attention.prompt as Prompt;
-    assert.ok(collapsedPrompt.id !== undefined && collapsedPrompt.hash);
-    assert.equal(collapsedPrompt.kind, "menu", "the collapsed Codex screen is a menu in the real host parser");
-    assert.equal(isCollapsedPermissionPrompt(collapsedPrompt), true, JSON.stringify(collapsedPrompt));
-    assert.equal(collapsed.run.permissionDecisions?.length ?? 0, 0, "collapsed evidence has not been assigned to a coordinator for approval");
-
-    const reviewed = await waitFor(async () => {
-      const run = await f.get(runId);
-      const session = await f.host.fetchApi(`/sessions/${target.sessionId}`);
-      return { run, session };
-    }, value => existsSync(join(f.receipts, `${runId}.expanded-key`)) && existsSync(join(f.receipts, `${runId}.expanded-ready`)) &&
-      existsSync(join(f.receipts, `${runId}.judge-ready`)) && value.session.body.attention?.state === "needs-you" &&
-      value.session.body.attention.prompt?.id !== collapsedPrompt.id &&
-      value.run.permissionDecisions?.[0]?.status === "reviewing" &&
-      value.run.permissionDecisions[0].promptId === value.session.body.attention.prompt.id, 60000);
-    const expandedPrompt = reviewed.session.body.attention.prompt as Prompt;
-    assert.notEqual(expandedPrompt.id, collapsedPrompt.id, "Ctrl+A redraws a new attention prompt identity");
-    assert.notEqual(expandedPrompt.hash, collapsedPrompt.hash);
-    assert.equal(expandedPrompt.source, "screen");
-    assert.equal(expandedPrompt.pinned, true);
-    assert.equal(isCollapsedPermissionPrompt(expandedPrompt), false);
-    assert.equal(reviewed.run.permissionDecisions?.length, 1);
-    const decision = reviewed.run.permissionDecisions![0]!;
-    assert.equal(decision.promptId, expandedPrompt.id, "the review is bound to the fresh screen identity");
-    assert.equal(decision.promptHash, expandedPrompt.hash);
-    assert.equal(decision.option, 0, "only the expanded one-shot option is eligible for a later answer");
-    assert.equal(reviewed.run.permissionDecisions?.some(item => item.promptId === collapsedPrompt.id), false,
-      "the collapsed display identity never receives a permission decision");
-    const feedback = JSON.parse(readFileSync(join(f.receipts, `${runId}.permission-feedback.json`), "utf8"));
-    assert.deepEqual(feedback.prompt, expandedPrompt, "the coordinator receives the actual expanded prompt evidence");
-    assert.notEqual(feedback.prompt.id, collapsedPrompt.id);
-    assert.equal(existsSync(join(f.receipts, `${runId}.permission-answer`)), false,
-      "the provider receives no answer while its fresh prompt is held for coordinator review");
-
-    writeFileSync(join(f.receipts, `${runId}.judge-release`), "release", { mode: 0o600 });
-    const answered = await waitFor(() => f.get(runId), run => run.permissionDecisions?.[0]?.status === "answered" &&
-      existsSync(join(f.receipts, `${runId}.permission-answer`)), 30000);
-    assert.equal(answered.permissionDecisions?.[0]?.receipt?.state, "delivered");
-    assert.equal(answered.permissionDecisions?.[0]?.receipt?.result, "closed");
-
-    const auditService = await f.openTeamService({ start: false });
-    const audited = auditService.understandingRecords().find(run => run.id === runId)!;
-    const recovery = audited.permissionRecovery!;
-    assert.equal(recovery.requests.length, 1);
-    assert.equal(recovery.requests[0]!.promptId, expandedPrompt.id, "the live recovery request advances to the fresh prompt identity");
-    assert.equal(recovery.requests[0]!.expansion?.status, "expanded");
-    assert.equal(recovery.requests[0]!.expansion?.promptId, collapsedPrompt.id, "the expansion record retains the original collapsed identity");
-    assert.equal(recovery.requests[0]!.expansion?.observedPromptId, expandedPrompt.id,
-      "the expansion record binds the new prompt identity");
-    assert.equal(recovery.requests[0]!.expansion?.observedPromptHash, expandedPrompt.hash);
-    assert.ok(recovery.steps.some(step => step.action === "expand-display" && step.decision === "display-expansion-delivered" &&
-      step.receipt?.state === "delivered" && step.execution === "unknown"), "the audit records key delivery without claiming command execution");
-    assert.ok(recovery.steps.some(step => step.action === "bind-expanded-prompt" && step.decision === "review-new-screen-identity"),
-      "the audit records review of the newly observed screen");
-    assert.equal(recovery.outcomes.length, 1);
-    assert.equal(recovery.outcomes[0]!.promptId, expandedPrompt.id);
-    assert.equal(recovery.outcomes[0]!.status, "complete");
-    assert.equal(recovery.outcomes[0]!.decision, "one-shot-answer-delivered");
-    assert.match(recovery.outcomes[0]!.consequence, /command's execution result remains unknown/i);
+    assert.equal(prompt.ownerOnly, true);
+    assert.equal(prompt.kind, "permission");
+    assert.ok(prompt.detail?.startsWith(PARTIAL_REQUEST), prompt.detail);
+    assert.equal(isCollapsedPermissionPrompt(prompt), false);
+    await untouched();
+    const answered = await answer();
+    assert.equal(answered.status, 200, JSON.stringify(answered.body));
+    await closed();
+    const service = await f.openTeamService({ start: false });
+    assert.deepEqual(service.promptAssignment(target.sessionId, prompt), { owner: "user", reviewReason: "Codex requests are always yours to answer." });
   } finally { await f.close(); }
 });
 
-test("a vanished expanded prompt advances through bounded recovery on later team ticks", { timeout: 120000 }, async () => {
-  const f = await fixture("permissions-codex-collapsed-redraw", permissionLineup);
+test("a complete Codex request waits for the owner although the run has a permission coordinator", { timeout: 120000 }, async () => {
+  const { f, runId, prompt, untouched, answer, closed } = await codexRequest("permissions-codex");
   try {
-    const created = await f.host.fetchApi("/teams", "owner", f.create());
-    const runId = created.body.id as string;
-    const collapsed = await waitFor(async () => {
-      const run = await f.get(runId);
-      const target = run.members.find(member => member.taskId === "a");
-      const session = target?.sessionId ? await f.host.fetchApi("/sessions/" + target.sessionId) : undefined;
-      return { run, target, session };
-    }, value => existsSync(join(f.receipts, runId + ".collapsed-ready")) && Boolean(value.target &&
-      value.session?.body.attention?.state === "needs-you" && value.session.body.attention.prompt), 60000);
-    const target = collapsed.target!;
-    writeFileSync(join(f.receipts, runId + ".redraw-release"), "release", { mode: 0o600 });
-    await waitFor(() => existsSync(join(f.receipts, runId + ".redraw-cleared")), Boolean, 10000);
-    await new Promise(resolve => setTimeout(resolve, 2500));
-    const recovered = await f.get(runId);
-    assert.ok(recovered.permissionRecovery?.outcomes?.some(outcome => outcome.status === "exhausted"),
-      "the real team tick loop must finish bounded recovery after the prompt vanishes");
-    assert.equal(recovered.recovery?.attempts, 1, JSON.stringify(recovered.recovery));
-    assert.equal(recovered.recovery?.source.code, "permission-recovery");
-    const auditService = await f.openTeamService({ start: false });
-    const audited = auditService.understandingRecords().find(run => run.id === runId)!;
-    const request = audited.permissionRecovery!.requests[0]!;
-    assert.equal(request.status, "exhausted");
-    assert.equal(request.expansion?.status, "expanded");
-    assert.equal(request.expansion?.rereads, 3, "later team ticks reach the bounded reread limit after the prompt vanishes");
-    assert.equal(existsSync(join(f.receipts, runId + ".expanded-key")), true, "recovery does not send another display expansion");
-    assert.equal(existsSync(join(f.receipts, runId + ".permission-answer")), false, "a vanished prompt never becomes consent");
-    assert.equal(target.role, "implementer", "the recovery remains bound to the original target assignment");
+    assert.equal(prompt.title, "Would you like to run the following command?");
+    assert.equal(prompt.ownerOnly, true);
+    await untouched();
+    const answered = await answer();
+    assert.equal(answered.status, 200, JSON.stringify(answered.body));
+    await closed();
+    assert.equal((await f.get(runId)).permissionDecisions?.length ?? 0, 0);
   } finally { await f.close(); }
 });
 
-test("a human-held prompt is left untouched when an expanded screen vanishes", { timeout: 120000 }, async () => {
-  const f = await fixture("permissions-codex-collapsed-redraw", permissionLineup);
+test("a Codex review recorded by an earlier host is retired when the run is restored", { timeout: 120000 }, async () => {
+  const { f, runId, target, prompt, received } = await codexRequest("permissions-codex");
+  try {
+    await f.host.stopApi();
+    const file = join(f.host.config.stateDir, "teams", `${runId}.sealed`), key = readFileSync(f.host.config.keyFile);
+    const stored = unseal<any>(key, `team:${runId}`, readFileSync(file, "utf8"));
+    const member = stored.run.members.find((item: any) => item.memberId === target.memberId);
+    assert.equal(member.provider, "codex");
+    const hash = "a".repeat(64);
+    const review = (status: string) => ({ id: randomUUID(), revision: stored.run.revision, policyHash: hash, targetMemberId: target.memberId,
+      targetSessionId: target.sessionId, targetCwd: realpathSync(f.source), promptId: prompt.id, promptHash: prompt.hash, evidenceHash: hash,
+      authorityHash: hash, prompt, option: 0, expiresAt: new Date(Date.now() + 300_000).toISOString(), answerRequestId: randomUUID(), status });
+    for (const inherited of [false, true]) {
+      if (inherited) { delete member.provider; stored.run.provider = "codex"; }
+      stored.run.permissionDecisions = [review("pending"), review("approved")];
+      writeSealed(file, key, `team:${runId}`, stored);
+      const service = await f.openTeamService({ start: false });
+      assert.deepEqual(service.get(runId).permissionDecisions?.map(decision => [decision.status, decision.reason]),
+        Array(2).fill(["stale", "Codex requests are always yours to answer."]), `inherited: ${inherited}`);
+      service.close();
+      await service.idle();
+    }
+    assert.equal(received("permission-answer"), false);
+  } finally { await f.close(); }
+});
+
+test("a Codex request held by a person stays untouched", { timeout: 120000 }, async () => {
+  const { f, target, untouched } = await codexRequest("permissions-codex-collapsed-redraw");
   let held: Awaited<ReturnType<typeof claimControl>> | undefined;
-  let targetSessionId: string | undefined;
   try {
-    const created = await f.host.fetchApi("/teams", "owner", f.create());
-    const runId = created.body.id as string;
-    const collapsed = await waitFor(async () => {
-      const run = await f.get(runId);
-      const target = run.members.find(member => member.taskId === "a");
-      const session = target?.sessionId ? await f.host.fetchApi("/sessions/" + target.sessionId) : undefined;
-      return { run, target, session };
-    }, value => existsSync(join(f.receipts, runId + ".collapsed-ready")) && Boolean(value.target &&
-      value.session?.body.attention?.state === "needs-you" && value.session.body.attention.prompt), 60000);
-    targetSessionId = collapsed.target!.sessionId;
-    await waitFor(() => existsSync(join(f.receipts, runId + ".expanded-key")), Boolean, 15000);
-    held = await claimControl(f.host, targetSessionId, "controller");
-    writeFileSync(join(f.receipts, runId + ".redraw-release"), "release", { mode: 0o600 });
-    await waitFor(() => existsSync(join(f.receipts, runId + ".redraw-cleared")), Boolean, 10000);
-    const interrupted = await waitFor(() => f.get(runId), run =>
-      run.permissionRecovery?.outcomes?.some(outcome => outcome.status === "interrupted" && outcome.decision === "owner-control-took-over") === true, 15000);
-    assert.equal(interrupted.recovery, undefined, "human control does not queue automatic member stopping");
-    const targetState = await f.host.fetchApi("/sessions/" + targetSessionId);
-    assert.equal(targetState.body.status, "running");
-    assert.equal(targetState.body.control?.id, held.lease.id);
-    assert.equal(existsSync(join(f.receipts, runId + ".permission-answer")), false);
-    const auditService = await f.openTeamService({ start: false });
-    const audited = auditService.understandingRecords().find(run => run.id === runId)!;
-    assert.equal(audited.permissionRecovery!.requests[0]!.status, "interrupted");
+    held = await claimControl(f.host, target.sessionId, "controller");
+    await untouched();
+    const session = await f.host.fetchApi(`/sessions/${target.sessionId}`);
+    assert.deepEqual([session.body.status, session.body.control?.id], ["running", held.lease.id]);
   } finally {
-    if (held && targetSessionId) await f.host.fetchApi("/sessions/" + targetSessionId + "/control", "controller",
-      { action: "release", leaseId: held.lease.id }, held.headers).catch(() => {});
+    if (held) await f.host.fetchApi(`/sessions/${target.sessionId}/control`, "controller", { action: "release", leaseId: held.lease.id }, held.headers).catch(() => {});
     await f.close();
   }
 });
 
-test("a Codex permission review preserves a large objective and complete request evidence", { timeout: 120000 }, async () => {
-  const f = await fixture("permissions-codex", permissionLineup);
+test("a screen-read permission review preserves a large objective and complete request evidence", { timeout: 120000 }, async () => {
+  const f = await fixture("permissions-codex", screenReviewLineup);
   try {
     const inspectable = addInspectableCheckPackage(f);
     const objective = `Create independent files. ${"Keep the assigned scope. ".repeat(800)}Verify their integrated contents.`;
@@ -388,7 +328,7 @@ test("a Codex permission review preserves a large objective and complete request
 });
 
 test("changed command source during a held review escalates without answering the prompt", { timeout: 120000 }, async () => {
-  const f = await fixture("permissions-codex-evidence-change", permissionLineup);
+  const f = await fixture("permissions-codex-evidence-change", screenReviewLineup);
   try {
     addInspectableCheckPackage(f);
     const created = await f.host.fetchApi("/teams", "owner", f.create());
@@ -475,7 +415,7 @@ test("a changed delivery workspace head during permission review cannot authoriz
 });
 
 test("permission evidence exceeding the full UTF-8 prompt budget escalates without launching a reviewer", { timeout: 120000 }, async () => {
-  const f = await fixture("permissions-codex", permissionLineup);
+  const f = await fixture("permissions-codex", screenReviewLineup);
   try {
     const project = await f.host.fetchApi("/projects/rehearsal/team", "owner");
     const configured = await f.host.fetchApi("/projects/rehearsal/team", "owner", {
@@ -495,8 +435,8 @@ test("permission evidence exceeding the full UTF-8 prompt budget escalates witho
   } finally { await f.close(); }
 });
 
-test("a Codex command redrawn with different spacing is a new request that the reviewed approval does not answer", { timeout: 120000 }, async () => {
-  const f = await fixture("permissions-codex-respace", permissionLineup);
+test("a screen-read command redrawn with different spacing is a new request that the reviewed approval does not answer", { timeout: 120000 }, async () => {
+  const f = await fixture("permissions-codex-respace", screenReviewLineup);
   try {
     const created = await f.host.fetchApi("/teams", "owner", f.create());
     assert.ok([200, 201].includes(created.status), JSON.stringify(created.body));
@@ -515,8 +455,8 @@ test("a Codex command redrawn with different spacing is a new request that the r
   } finally { await f.close(); }
 });
 
-test("a Codex command redrawn while the answer is in progress receives no Enter", { timeout: 120000 }, async () => {
-  const f = await fixture("permissions-codex-midway", permissionLineup);
+test("a screen-read command redrawn while the answer is in progress receives no Enter", { timeout: 120000 }, async () => {
+  const f = await fixture("permissions-codex-midway", screenReviewLineup);
   try {
     const created = await f.host.fetchApi("/teams", "owner", f.create());
     assert.ok([200, 201].includes(created.status), JSON.stringify(created.body));
@@ -545,7 +485,7 @@ test("an approved permission shown as a yes-no line stays with the user without 
 });
 
 test("a missing pinned coordinator provider records an escalation", { timeout: 120000 }, async () => {
-  const f = await fixture("permissions-codex-profile-missing", permissionLineup);
+  const f = await fixture("permissions-codex-profile-missing", screenReviewLineup);
   try {
     const created = await f.host.fetchApi("/teams", "owner", f.create());
     assert.ok([200, 201].includes(created.status), JSON.stringify(created.body));
@@ -566,7 +506,7 @@ test("a missing pinned coordinator provider records an escalation", { timeout: 1
 });
 
 test("an unresolved target workspace records an escalation", { timeout: 120000 }, async () => {
-  const f = await fixture("permissions-codex-realpath", permissionLineup);
+  const f = await fixture("permissions-codex-realpath", screenReviewLineup);
   try {
     const created = await f.host.fetchApi("/teams", "owner", f.create());
     assert.ok([200, 201].includes(created.status), JSON.stringify(created.body));
@@ -740,7 +680,7 @@ test("a changed target prompt makes a pending approval ineligible", { timeout: 9
 });
 
 test("an owner answer supersedes a late permission report when the obsolete reviewer cannot stop", { timeout: 120000 }, async () => {
-  const f = await fixture("permissions-codex", permissionLineup);
+  const f = await fixture("permissions-codex", screenReviewLineup);
   let reviewerControl: Awaited<ReturnType<typeof claimControl>> | undefined;
   let reviewerSessionId: string | undefined;
   try {
@@ -838,7 +778,7 @@ test("an owner answer supersedes a late permission report when the obsolete revi
 });
 
 test("an unavailable reviewer with a terminal decision does not fence a later permission review", { timeout: 120000 }, async () => {
-  const f = await fixture("permissions-codex", permissionLineup);
+  const f = await fixture("permissions-codex", screenReviewLineup);
   try {
     const created = await f.host.fetchApi("/teams", "owner", f.create());
     assert.ok([200, 201].includes(created.status), JSON.stringify(created.body));
@@ -940,7 +880,7 @@ test("answerTeamPermission delivers explicit sourceCoordinatorMemberId while obs
   const key = Buffer.alloc(32, 23);
   const team = { runId: randomUUID(), memberId: randomUUID(), revision: 1, role: "implementer" as const, taskId: "task-reuse" };
   const cwd = realpathSync(root), runtime = { id: randomUUID(), location: "cloud" as const, transport: "pty" as const };
-  const session = { id: sessionId, team, provider: "codex" as const, title: "Reuse", projectId: "fixture", cwd, createdAt: new Date().toISOString(), status: "running" as const, contextVersion: 0, context: "", initialPrompt: "", runtime } as Session;
+  const session = { id: sessionId, team, provider: "claude" as const, title: "Reuse", projectId: "fixture", cwd, createdAt: new Date().toISOString(), status: "running" as const, contextVersion: 0, context: "", initialPrompt: "", runtime } as Session;
   const config = { stateDir, runDir, enableDemo: true, agents: { codex: { command: process.execPath, args: [] } } } as Config;
   const prompt: Prompt = { id: 4, kind: "permission", source: "screen", hash: "b".repeat(64), pinned: true, acceptsText: false, title: "Would you like to run the following command?", detail: "Environment: local\n$ npm run check", options: [{ index: 0, label: "Yes, proceed (y)", role: "accept" }, { index: 1, label: "No (esc)", role: "reject" }] };
   const liveState = { status: "running", seq: 11, screen: "", runtime, control: null, attention: { state: "needs-you", prompt } } as WorkerState;

@@ -467,6 +467,14 @@ export class TeamRestore {
           "No permission answer was sent; execution is unknown.");
         this.host.save(stored);
       }
+      for (const decision of stored.run.permissionDecisions ?? []) if (["pending", "reviewing", "approved"].includes(decision.status) &&
+          (stored.run.members.find(member => member.memberId === decision.targetMemberId)?.provider ?? stored.run.provider) === "codex") {
+        decision.status = "stale";
+        decision.reason = "Codex requests are always yours to answer.";
+        this.host.finishLinkedPermissionRecovery(stored, decision, decision.reason, "restore-after-restart", "do-not-replay",
+          "No permission answer was sent; execution is unknown.");
+        this.host.save(stored);
+      }
       for (const request of stored.run.permissionRecovery?.requests ?? []) if (livePermissionRecoveryStatuses.has(request.status)) {
         const cause = "The host restarted during permission recovery; the retained operation will not be replayed.";
         this.host.recordPermissionRecoveryStep(stored, request, { cause, action: "restore-after-restart", decision: "do-not-replay", consequence: "The provider request remains unanswered and requires fresh owner review." });

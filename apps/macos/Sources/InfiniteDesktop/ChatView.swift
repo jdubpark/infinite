@@ -78,7 +78,9 @@ struct PromptCard: View {
     @ObservedObject var model: SessionModel
     let prompt: JSON
     @State private var reply = ""
+    @State private var showsAll = false
     private var options: [JSON] { prompt["options"].array }
+    private var longDetail: Bool { let text = prompt["detail"].string; return text.count > 320 || text.split(separator: "\n", omittingEmptySubsequences: false).count > 8 }
     private var screenOnly: Bool { prompt["multiSelect"].bool || prompt["hash"].string.isEmpty || options.isEmpty }
     private var acceptsText: Bool { prompt["acceptsText"].bool && prompt["kind"].string != "yes-no" }
     private var canAnswer: Bool { model.canAnswerPrompt }
@@ -92,7 +94,15 @@ struct PromptCard: View {
                 Button("Open screen") { model.showScreen() }.controlSize(.small)
             }
             if !prompt["detail"].string.isEmpty {
-                Text(prompt["detail"].string).font(.system(size: 11, design: .monospaced)).textSelection(.enabled).lineLimit(8).fixedSize(horizontal: false, vertical: true)
+                let detail = Text(prompt["detail"].string).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
+                if longDetail && showsAll {
+                    ScrollView { detail.frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 280)
+                } else {
+                    detail.lineLimit(longDetail ? 8 : nil).fixedSize(horizontal: false, vertical: true)
+                }
+                if longDetail {
+                    Button(showsAll ? "Show less" : "Shortened. Show the full request") { showsAll.toggle() }.controlSize(.small)
+                }
             }
             if prompt["destructive"] != .null {
                 Text("Destructive command: \(prompt["destructive"]["pattern"].string.replacingOccurrences(of: "-", with: " "))").font(.caption).foregroundStyle(Palette.error)

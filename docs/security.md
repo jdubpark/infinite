@@ -1033,10 +1033,10 @@ Limits that remain:
 - The replay set that ships with the host has twenty synthetic cases. A host
   becomes ready only after the owner runs a replay with at least `minCases`
   labelled cases (default 100).
-- These requests are not served and are handled as before: headless Codex and
-  OpenCode sessions, a session whose root-owned launcher adds `--print`
-  itself, and, for sessions outside team runs, yes-no dialogs and collapsed
-  Codex dialogs.
+- These requests are not served and are handled as before: headless OpenCode
+  sessions, a session whose root-owned launcher adds `--print` itself, and,
+  for sessions outside team runs, yes-no dialogs. No Codex session is served.
+  Its requests wait for the owner.
 - The permission journal's evidence module is at version 2. An older host
   binary that opens the same database treats the journal as unavailable, so a
   rollback across this release turns the permission agent off until the newer
@@ -1163,15 +1163,28 @@ Reused approvals still pass every live authorization and prompt check,
 including that owner authority, and use the same single-delivery path; reviewer escalations remain with the owner, and host-side escalations
 are never reused.
 
-A Codex command dialog ("Would you like to run the following command?") runs its
-command once outside the provider sandbox, with network access and local
-sockets. It qualifies for review only when the dialog is pinned to the bottom of
-the screen, with nothing but blank lines and key hints below its options. It
-must also show the complete command in a single `$` command block and offer a single
-one-shot option. Agent output scrolls above the provider's input area, so a
-printed copy of a dialog never qualifies. The screen hash ignores spacing inside
-a line, so the worker also requires the reviewed title and detail exactly, and
-the dialog still pinned, before every key it sends. A redraw stops delivery.
+Only the owner's side answers a Codex request. The host reads the request from
+the terminal screen, where the command's own text can look like part of the
+dialog, and a Codex session can also post to the hook route that other providers
+use. The worker marks every prompt of a Codex session `ownerOnly`, and the host
+adds the mark when a worker from an earlier release left it out. The
+permission agent, the run coordinators and the session permission path find no
+option on such a prompt. The host also refuses their answers by the session's
+provider, first in the manager and again in the worker, so the rule does not
+depend on how a dialog was read. A paired controller device keeps the rights it
+already had, because a person uses it. A Codex review that an earlier release
+recorded is retired when the host restores the run. An answer that an earlier
+worker is already typing during the upgrade cannot be recalled. A push that an
+earlier release held back for a coordinator is not sent after the upgrade, but the
+request appears in the decision queue. In the feed a permission request needs the
+owner role, and a folded Codex command now counts as one.
+
+If another request opens before the owner's feedback text is typed, the worker
+keeps the text back and returns an uncertain receipt. A client can stop showing
+that text once the new request replaces the card.
+
+For other providers the worker requires the reviewed title and detail exactly
+before every key it sends. A redraw stops delivery.
 Delegated answers go only to menus: on a yes-no line the typed key changes the
 line before its Enter, so that Enter could not be checked. A refusal before the
 first key escalates the request; a failure after it is recorded as uncertain and
@@ -1202,11 +1215,8 @@ authority or require an owner decision. Source collection maps emitted `.js`
 import specifiers to their TypeScript sources so the code a test runs under a
 TypeScript loader is in the evidence.
 
-Recovery is not approval. Display expansion is restricted to a recognized pinned
-Codex collapsed-command dialog with the current assignment, prompt evidence,
-canonical workspace and control lease. It can send only Ctrl+A, with durable
-intent and receipt tracking; loss of acknowledgement cannot cause a second
-toggle. Unrecognized permission dialogs can be diagnosed by the strong coordinator but
+Recovery is not approval. The host does not expand a collapsed Codex dialog,
+because that request belongs to the owner. Unrecognized permission dialogs can be diagnosed by the strong coordinator but
 cannot be answered until the existing complete one-shot contract qualifies.
 Evidence requests keep the collector's root, secret-path, symlink and size
 restrictions. Requests, decisions and consequences are retained as scoped
@@ -1214,12 +1224,22 @@ observations for PM correction and later reviews; historical success never
 authorizes another command. A display or answer receipt does not establish
 command execution success.
 
-The screen parser takes a Codex dialog's own title ("Would you like to run the
-following command?") as the prompt title even when the agent's reason below it
-is phrased as a question, and bounds the header at that title so transcript
-above it is not part of the dialog. Detail cut at the parser's length cap is
-marked "… [+N chars]", which delegation treats as incomplete evidence, so a
-dialog whose command runs past the cap never qualifies. Push notifications for a team member's
+The identity of a Codex approval is every visible row above its options, exactly
+as drawn. The parser's reading of those rows cannot change it, so an answer to
+one request cannot reach another request that differs in any of them. Only the
+blinking bullet of a running tool is ignored, and only in the first column,
+where Codex never draws a command. New output above an open request makes it a
+new request, and the owner answers it again.
+
+For display, the parser starts the request at the topmost Codex heading. A row
+that starts with `$ ` above that heading, or text directly above it, shows that
+the heading belongs to a command. The card then shows the whole screen. Blank
+rows inside the command are kept. The detail opens with "Part of this request is
+missing here. Open the terminal to read it." when no heading is visible, when
+more than one is visible, when Codex folded the command, or when the detail
+passes the parser's length cap. The terminal, phone and Mac cards show that line.
+The terminal card also counts the rows it leaves out and opens the live terminal
+with `t`. Push notifications for a team member's
 prompt are held while the run's coordinator can still decide it and sent once
 the request is the owner's.
 

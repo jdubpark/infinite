@@ -245,7 +245,7 @@ test("worker control fences input and resize, keeps retry receipts stable, and r
   } finally { await worker.stop(); }
 });
 
-test("team permission expansion is Codex-only, bound to the live collapsed prompt, and delivered once", { timeout: 30_000 }, async () => {
+test("team permission expansion sends no key to a Codex prompt or to another provider", { timeout: 30_000 }, async () => {
   const team: TeamAssignment = { runId: randomUUID(), memberId: randomUUID(), revision: 1, role: "implementer", taskId: "task-expand" };
   const worker = await fixture("codex", "", team);
   try {
@@ -263,13 +263,13 @@ test("team permission expansion is Codex-only, bound to the live collapsed promp
     const human = { id: "human-expansion-control", label: "Human" };
     const humanLease = await worker.call<ControlLease>({ op: "control", action: "claim", actor: human });
     const blocked = requestFor(randomUUID());
-    await assert.rejects(worker.call(blocked.request), { code: "control-lost" });
+    await assert.rejects(worker.call(blocked.request), { code: "unsupported" });
     assert.equal(expansionIntents().length, 0, "a human lease refuses before any durable intent or key");
     await worker.call({ op: "control", action: "release", actor: human, leaseId: humanLease.id });
 
     const stale = requestFor(randomUUID());
     const staleLease = await worker.call<ControlLease>({ op: "control", action: "claim", actor: stale.actor });
-    await assert.rejects(worker.call({ ...stale.request, leaseId: staleLease.id, expected: { ...stale.request.expected, promptHash: "0".repeat(64) } }), { code: "prompt-changed" });
+    await assert.rejects(worker.call({ ...stale.request, leaseId: staleLease.id, expected: { ...stale.request.expected, promptHash: "0".repeat(64) } }), { code: "unsupported" });
     await worker.call({ op: "control", action: "release", actor: stale.actor, leaseId: staleLease.id });
 
     const changedAssignment = requestFor(randomUUID());
@@ -281,24 +281,11 @@ test("team permission expansion is Codex-only, bound to the live collapsed promp
     const valid = requestFor(randomUUID());
     const hostLease = await worker.call<ControlLease>({ op: "control", action: "claim", actor: valid.actor });
     const request = { ...valid.request, leaseId: hostLease.id };
-    const delivered = await worker.call<Receipt>(request);
-    assert.equal(delivered.state, "delivered");
-    assert.equal(expansionIntents().length, 1);
-    await waitFor(async () => worker.output(), output => output.includes("EXPANDED ONCE 1"));
-    const expanded = await waitFor(() => worker.call({ op: "state" }), state =>
-      state.attention.state === "needs-you" && state.attention.prompt?.id !== prompt.id &&
-      state.attention.prompt?.hash !== prompt.hash && state.attention.prompt?.pinned === true);
-    assert.equal(expanded.attention.prompt?.source, "screen");
-    assert.equal(oneShotPermissionOption(expanded.attention.prompt!), 0,
-      "review uses the fresh expanded screen prompt, whose identity differs from the collapsed prompt");
-    const repeated = await worker.call<Receipt>(request);
-    assert.deepEqual(repeated, delivered, "a request replay returns its durable receipt without toggling again");
-    await assert.rejects(worker.call({ ...request, expected: { ...request.expected, expiresAt: new Date(Date.now() + 90_000).toISOString() } }), /different input/);
-    assert.equal(expansionIntents().length, 1);
-    assert.equal(worker.output().match(/EXPANDED ONCE/g)?.length, 1);
-    assert.doesNotMatch(worker.output(), /COLLAPSED ENTER RECEIVED/);
-    assert.doesNotMatch(worker.output(), /APPROVED/);
-    assert.equal(worker.events().some(event => event.type === "input-result" && event.data.requestId === request.requestId && event.data.op === "team-permission-expand"), true);
+    await assert.rejects(worker.call(request), { code: "unsupported" });
+    assert.equal(expansionIntents().length, 0, "a current request under the host's lease is refused too");
+    assert.doesNotMatch(worker.output(), /EXPANDED ONCE|COLLAPSED ENTER RECEIVED|APPROVED/);
+    const after = (await worker.call({ op: "state" })).attention.prompt;
+    assert.deepEqual([after?.id, after?.hash, after?.ownerOnly], [prompt.id, prompt.hash, true]);
     await worker.call({ op: "control", action: "release", actor: valid.actor, leaseId: hostLease.id });
   } finally { await worker.stop(); }
 

@@ -48,7 +48,7 @@ import { sessionCredentials } from "./evidence/secret-scan.js";
 import type { TeamAssignment } from "./team-types.js";
 import { createTeamReportRoute, recordMissionReport } from "./worker-team-report.js";
 import { workerReadReportGuard } from "./team-read-pool.js";
-import { agentAcceptOption, isCollapsedPermissionPrompt, oneShotRejectOption, permissionEvidenceHash, oneShotPermissionOption } from "./team-permissions.js";
+import { agentAcceptOption, oneShotRejectOption, permissionEvidenceHash, oneShotPermissionOption } from "./team-permissions.js";
 import { SESSION_PERMISSION_ACTOR_LABEL, isRequesterNotice, permissionChoices, rejectTakesText } from "./permission-session-requests.js";
 import type { TranscriptMessage } from "./transcript.js";
 import { TranscriptWatch, closesTurn } from "./transcript-watch.js";
@@ -211,7 +211,9 @@ async function snapshot(): Promise<TerminalSnapshot> {
   } catch { throw new Refusal("snapshot-unavailable"); }
 }
 function publish(next: Attention) {
-  attention = withPromptRevision({ ...next, now: describeNow(next, provider) });
+  const now = describeNow(next, provider);
+  attention = withPromptRevision(next.state === "needs-you" && next.prompt && provider === "codex"
+    ? { ...next, now, prompt: { ...next.prompt, ownerOnly: true } } : { ...next, now });
   state = { ...state, attention };
 }
 function recordingFailure() {
@@ -698,6 +700,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     return publicReceipt(previous);
   }
   if (teamRequest) {
+    if (provider === "codex") throw new Refusal("unsupported");
     if (invalidatedTeamPermissionDecisions.has(teamRequest.decisionId)) throw new Refusal("unsupported");
     const actual = session.team;
     const assigned = teamRequest.assignment;
@@ -829,7 +832,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
       if (reviewedScreen ? !unchanged() && !echoed : screenPrompt()) throw new Refusal("prompt-changed");
     }
     if (teamRequest && reviewedScreen && !showsReviewed(screenPrompt())) throw new Refusal("prompt-changed");
-    if (teamRequest && !reviewedScreen && screenPrompt()) throw new Refusal("prompt-changed");
+    if ((teamRequest || provider === "codex") && !reviewedScreen && screenPrompt()) throw new Refusal("prompt-changed");
   };
   answering = prompt.id;
   try {
@@ -888,7 +891,13 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
           write((terminal.modes.bracketedPasteMode ? `\x1b[200~${answerText}\x1b[201~` : answerText) + "\r", true);
           typed = true;
         } catch (error) {
-          if (!plainClaudeNotice || !(error instanceof Refusal)) throw error;
+          if (!(error instanceof Refusal) || !plainClaudeNotice && (teamRequest || delivery)) throw error;
+          if (!plainClaudeNotice) {
+            receipt.result = result;
+            record({ kind: "answer", promptId: prompt.id, requestId: request.requestId,
+              option: { index: chosen.index, label: chosen.label }, text: false, result }, "host");
+            return publicReceipt(receipt);
+          }
         }
       }
     }
@@ -951,70 +960,7 @@ function expandTeamPermission(request: TeamPermissionExpansionRequest): Receipt 
   }
   if (!validTeamPermissionExpansion(request)) throw new Error("Invalid collapsed permission expansion request");
 
-  const assigned = request.assignment;
-  const expected = request.expected;
-  const sameAssignment = (left: TeamAssignment | undefined) => Boolean(left &&
-    left.runId === assigned.runId && left.memberId === assigned.memberId && left.revision === assigned.revision &&
-    left.role === assigned.role && left.taskId === assigned.taskId);
-  const assertCurrent = (pty: typeof child) => {
-    if (state.status !== "running" || !pty || child !== pty || handoffReceipt ||
-        provider !== "codex" || session.runtime?.transport !== "pty" || session.runtime.nativeUi ||
-        !sameAssignment(session.team) || request.targetSessionId !== session.id)
-      throw new Refusal("unsupported");
-    let cwd: string;
-    try { cwd = realpathSync(session.cwd); }
-    catch { throw new Refusal("unsupported"); }
-    if (cwd !== expected.targetCwd) throw new Refusal("unsupported");
-    if (Date.parse(expected.expiresAt) <= Date.now()) throw new Refusal("prompt-changed");
-    if (request.actor.id !== `team-permission-expand:${request.requestId}` ||
-        request.actor.label !== "Team permission display expansion")
-      throw new Refusal("unsupported");
-    checkControl(request);
-
-    const prompt = attention.prompt;
-    if (attention.state !== "needs-you" || !prompt || prompt.id !== expected.promptId ||
-        prompt.hash !== expected.promptHash || permissionEvidenceHash(prompt) !== expected.evidenceHash)
-      throw new Refusal("prompt-changed");
-    const current = screenPrompt();
-    if (!current || hashOf(current.fingerprint) !== expected.promptHash || current.title !== prompt.title ||
-        current.detail !== prompt.detail ||
-        JSON.stringify(current.options) !== JSON.stringify(prompt.options) || current.pinned !== true ||
-        Boolean(current.multiSelect) !== Boolean(prompt.multiSelect))
-      throw new Refusal("prompt-changed");
-    const visible: Prompt = {
-      id: prompt.id, kind: current.kind, title: current.title, detail: current.detail,
-      options: current.options, acceptsText: current.acceptsText,
-      multiSelect: Boolean(prompt.multiSelect) || current.multiSelect, pinned: current.pinned,
-      source: "screen", hash: hashOf(current.fingerprint),
-    };
-    if (!isCollapsedPermissionPrompt(visible)) throw new Refusal("prompt-changed");
-  };
-
-  const pty = child;
-  assertCurrent(pty);
-  flush();
-  assertCurrent(pty);
-  const prompt = attention.prompt!;
-  const intent = append("input-intent", {
-    op: "team-permission-expand", requestId: request.requestId, promptId: prompt.id,
-    promptHash: expected.promptHash, evidenceHash: expected.evidenceHash,
-    targetSessionId: request.targetSessionId, assignment: request.assignment,
-    targetCwd: expected.targetCwd, expiresAt: expected.expiresAt,
-  });
-  const receipt: StoredReceipt = { requestId: request.requestId, state: "uncertain", seq: intent.seq, digest };
-  receipts.set(request.requestId, receipt);
-  try {
-    assertCurrent(pty);
-    pty!.write("\x01");
-    append("input-result", { requestId: request.requestId, state: "delivered", op: "team-permission-expand" });
-    receipt.state = "delivered";
-    receipt.seq = journal.seq;
-    refreshControl(request);
-    return publicReceipt(receipt);
-  } catch (error) {
-    if (error instanceof Refusal) return publicReceipt(receipt);
-    throw error;
-  }
+  throw new Refusal("unsupported");
 }
 
 function validSessionPermissionAnswer(request: SessionPermissionAnswerRequest) {
@@ -1040,7 +986,7 @@ async function answerSessionPermission(request: SessionPermissionAnswerRequest):
   }
   const pty = child;
   const assertTarget = () => {
-    if (session.team || request.targetSessionId !== session.id || handoffReceipt ||
+    if (provider === "codex" || session.team || request.targetSessionId !== session.id || handoffReceipt ||
         session.runtime?.nativeUi || session.runtime?.transport !== "pty")
       throw new Refusal("unsupported");
     if (invalidatedSessionPermissionDecisions.has(request.decisionId)) throw new Refusal("control-lost");

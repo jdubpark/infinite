@@ -10,6 +10,7 @@ import {
   truncateWidth,
   type Rect,
   type Style,
+  wrapWidth,
 } from "../render/cell.js";
 import type { XtermPane } from "../render/xterm-pane.js";
 import type { UncertainReceipt } from "../runtime/decision-frames.js";
@@ -158,6 +159,14 @@ export interface DecisionCard {
 }
 
 export const TERMINAL_TOO_SMALL = "The terminal is too small to show this request.";
+
+export function requestDetailRows(detail: string, width: number, room: number): { rows: string[]; notice?: string } | undefined {
+  if (room < 1) return;
+  const lines = wrapWidth(sanitizeMultilineText(detail), width);
+  if (lines.length <= room) return { rows: lines };
+  const rows = lines.slice(0, room - 1);
+  return { rows, notice: `▲ ${lines.length - rows.length} more lines · [t] Read all in the terminal` };
+}
 
 export function drawnCard(decision: QueueDecision, question: string[], optionRows: string[]): DecisionCard | undefined {
   if (!question.length) return;

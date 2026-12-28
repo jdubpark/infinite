@@ -5,6 +5,12 @@ import { TEAM_ROLE_VALUES } from "./team-role.js";
 import { teamCommandSchema, teamLineupSchema, teamModelProfileSchema, teamProjectSchema } from "./team-types.js";
 import { EXECUTION_IDENTITIES, SESSION_PURPOSES, sessionHeadlessSchema, sessionRuntimeSchema, type Session, type WorkerState } from "./types.js";
 
+export function withPromptOwner<T extends { attention: Attention }>(state: T, provider: Session["provider"]): T {
+  const { attention } = state;
+  if (provider !== "codex" || attention.state !== "needs-you" || !attention.prompt || attention.prompt.ownerOnly) return state;
+  return { ...state, attention: { ...attention, prompt: { ...attention.prompt, ownerOnly: true } } };
+}
+
 export function publicAttention(att: Attention): Attention {
   const lastMessage = att.lastMessage?.slice(0, 280);
   const limit = att.limit ? { ...att.limit, message: att.limit.message.slice(0, 300) } : undefined;

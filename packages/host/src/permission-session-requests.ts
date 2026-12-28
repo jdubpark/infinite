@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { dirname, relative, isAbsolute, resolve } from "node:path";
 import { createHash } from "node:crypto";
-import { accountSettingPrompt, dialogCommand, matchDestructive, oneShotPermissionOption, type AnswerResult, type Prompt, type PromptOption } from "@infinite/attention";
+import { dialogCommand, matchDestructive, oneShotPermissionOption, ownerOnlyPrompt, type AnswerResult, type Prompt, type PromptOption } from "@infinite/attention";
 import { handoffNativePrompt } from "./handoff-types.js";
 import { isLaunchModel, launchModel } from "./context-continuation.js";
 import { oneShotRejectOption, permissionEvidenceHash, permissionReuseKey, refusedBeforeSend } from "./team-permissions.js";
@@ -31,14 +31,14 @@ const COMPLETE_PROBE: Prompt = {
 const isReject = (option: PromptOption) => option.role === "reject" || option.role === "reject-with-feedback";
 
 export function permissionChoices(prompt: Prompt): { accept?: number; reject?: number; shape: PermissionRequestShape } {
-  const accountSetting = accountSettingPrompt(prompt);
+  const ownerOnly = ownerOnlyPrompt(prompt);
   const structural: Prompt = { ...prompt, destructive: undefined };
   const accept = oneShotPermissionOption(structural);
   const completeEvidence = oneShotPermissionOption({ ...structural, options: CANONICAL_CHOICES }) !== undefined;
-  const offeredAccept = accountSetting ? undefined : oneShotPermissionOption({ ...COMPLETE_PROBE, options: [...prompt.options.filter(option => !isReject(option)), { index: -1, label: "No", role: "reject" }] });
+  const offeredAccept = ownerOnly ? undefined : oneShotPermissionOption({ ...COMPLETE_PROBE, options: [...prompt.options.filter(option => !isReject(option)), { index: -1, label: "No", role: "reject" }] });
   const oneShotReject = prompt.options.find(option => option.index === oneShotRejectOption(prompt));
   const reject = oneShotReject && !PERSISTENT_LABEL.test(oneShotReject.label) ? oneShotReject.index : undefined;
-  const persistentOnly = accountSetting || offeredAccept === undefined &&
+  const persistentOnly = ownerOnly || offeredAccept === undefined &&
     prompt.options.some(option => option.role === "accept-always" || option.role === "accept" && PERSISTENT_LABEL.test(option.label));
   return {
     ...(accept !== undefined ? { accept } : {}),
@@ -78,7 +78,7 @@ export function outsideRun(session: Partial<Pick<Session, "team" | "workspace" |
 }
 
 export const answerableDialog = (prompt: Prompt | null | undefined): prompt is Prompt =>
-  Boolean(prompt && prompt.kind === "permission" && prompt.hash && (prompt.source === "screen" || prompt.source === "hook"));
+  Boolean(prompt && !ownerOnlyPrompt(prompt) && prompt.kind === "permission" && prompt.hash && (prompt.source === "screen" || prompt.source === "hook"));
 
 const personHolds = (control: WorkerState["control"]) => Boolean(control && control.label !== SESSION_PERMISSION_ACTOR_LABEL);
 

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { fixture, mixedLineup } from "./team-fixture.js";
+import { fixture, mixedLineup, withClaudeImplementers } from "./team-fixture.js";
 import { waitFor } from "./helpers.js";
 import { configurationModule, configurationProjector } from "../packages/host/src/configuration-store.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
@@ -238,7 +238,7 @@ test("an auto run routes its scouts and its escalation, and no member sees a rou
 });
 
 test("a permission review in a covered auto run reads neither hostProfiles nor the task's routing", { timeout: 240000 }, async () => {
-  const reviewing: TeamLineup = { ...mixedLineup, coordinator: { ...mixedLineup.coordinator, tier: "strong" } };
+  const reviewing: TeamLineup = withClaudeImplementers({ ...mixedLineup, coordinator: { ...mixedLineup.coordinator, tier: "strong" } });
   const { f, store, teams } = await autoRun(true, ["start", "escalation"], [SONNET_ESCALATION], "permissions-codex", reviewing);
   try {
     const created = await teams.create(f.create());

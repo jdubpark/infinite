@@ -479,11 +479,11 @@ export function applyTuiDecisionKey(
   if (!input.shiftKey && (input.key === "k" || input.key === "ArrowUp")) {
     return { state: moveTuiDecisionQueue(state, -1), handled: true };
   }
-  if (!input.shiftKey && input.key === "t" && active && active.kind === "session" && eligibility.terminalOnly) {
+  if (!input.shiftKey && input.key === "t" && active && active.kind === "session") {
     return {
       state,
       handled: true,
-      ptyHandoff: { sessionId: active.origin.id, reason: "terminal-only" },
+      ptyHandoff: { sessionId: active.origin.id, reason: eligibility.terminalOnly ? "terminal-only" : "attach" },
     };
   }
   const isShiftA = input.key === "A" || (input.key === "a" && Boolean(input.shiftKey));

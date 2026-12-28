@@ -11,7 +11,16 @@ let feedbackMarker = 0;
 let feedbackText;
 const drawFeedback = () => process.stdout.write("\x1b[2J\x1b[HBash command\r\nnpm run check\r\nDo you want to proceed?\r\n" +
   (feedbackMarker === 0 ? "❯" : " ") + " 1. Yes\r\n" + (feedbackMarker === 1 ? "❯" : " ") + " 2. No, and tell Claude what to do differently (esc)\r\n");
+let queued;
+let queueMarker = 0;
+const drawQueued = () => process.stdout.write("\x1b[2J\x1b[H" + queued[0].map(row => /^[› ] \d\. /.test(row) ? (row[2] === String(queueMarker + 1) ? "›" : " ") + row.slice(1) : row).join("\r\n") + "\r\n");
 process.stdin.on("data", data => {
+  if (queued) {
+    if (queued.length === 1) process.stdout.write("QUEUE GOT " + JSON.stringify(data) + "\r\n");
+    else if (data === "\x1b[B") { queueMarker = 1; drawQueued(); }
+    else if (data === "\r") { queued.shift(); queueMarker = 0; drawQueued(); }
+    return;
+  }
   if (feedbackText !== undefined) {
     feedbackText += data;
     const end = feedbackText.indexOf("\r");
@@ -56,6 +65,11 @@ process.stdin.on("data", data => {
     const command = pending.slice(0, end); pending = pending.slice(end + 1);
     if (command === "burst") {
       for (let i = 1; i <= 320; i++) process.stdout.write("\x1b[32mROW " + i + " café 界\x1b[0m\r\n");
+    } else if (command.startsWith("queue ")) {
+      queued = JSON.parse(command.slice(6));
+      drawQueued();
+    } else if (command.startsWith("show ")) {
+      process.stdout.write("\x1b[2J\x1b[H" + JSON.parse(command.slice(5)).join("\r\n") + "\r\n");
     } else if (command.split(" ")[0] === "permission") {
       permissionOpen = true;
       permissionHold = command.split(" ")[1];

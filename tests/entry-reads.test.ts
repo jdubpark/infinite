@@ -269,6 +269,54 @@ test("the default list follows the six groups", () => {
   });
 });
 
+test("members get relevant findings at launch and can pull shared evidence without replaying other tasks", () => {
+  withStore((_f, store, board) => {
+    const run = entryRun();
+    const a = memberOf(run, hostEntryIds.implA);
+    const b = memberOf(run, hostEntryIds.implB);
+    taskOf(run, "b").dependsOn = [];
+    const reviewer = memberOf(run, hostEntryIds.rev);
+    const dependency = ingestOne(board, run, b, finding("API changed", { taskId: "b", paths: ["src/b"] }));
+    const local = ingestOne(board, run, a, finding("Local to A", { taskId: "a" }));
+    const targeted = ingestOne(board, run, reviewer, finding("Handle empty input", { paths: ["src/b/api.ts"] }));
+    const shared = ingestOne(board, run, reviewer, finding("New fixture", {
+      body: { items: [{ source: "fixtures/input", observation: "Detailed reproduction" }] },
+    }));
+    const mark = board.launchMark(run.id)!;
+    const digest = (member: TeamMember) => {
+      const result = board.memberDigest(run, member, mark);
+      assert.ok(result && "heads" in result);
+      assert.equal(result.more, true);
+      assert.equal(result.counts.finding, 2);
+      return result.heads.map(head => head.entryId);
+    };
+    assert.deepEqual(digest(a), [dependency]);
+    assert.deepEqual(digest(b), [targeted]);
+    const scope = memberScopeOf(run, b, mark);
+    assert.deepEqual(listOf(store, scope).heads.map(head => head.entryId), [targeted, shared]);
+    assert.deepEqual(listOf(store, scope, { taskId: "a" }).heads.map(head => head.entryId), [local]);
+    const detail = store.read(db => getForMember(db, scope, shared));
+    assert.ok(detail && detail !== "too-large");
+    assert.deepEqual(detail.body, { items: [{ source: "fixtures/input", observation: "Detailed reproduction" }] });
+
+    ingestOne(board, run, a, finding("Unrelated", { paths: ["src/a"] }));
+    const change = ingestOne(board, run, reviewer, finding("Updated fixture", { supersedes: shared }));
+    const own = ingestOne(board, run, b, finding("My own update"));
+    assert.deepEqual(listOf(store, scope).heads.map(head => head.entryId), [targeted, change]);
+    const history = listOf(store, scope, { since: 0 }).heads;
+    assert.ok(history.some(head => head.entryId === shared && head.state === "superseded"));
+    assert.ok(history.some(head => head.entryId === own));
+
+    const scout = { ...scope, role: "scout" as const, taskId: undefined, paths: [], dependsOn: [] };
+    const warning = ingestOne(board, run, a, blocker("Broken build", { paths: ["src/a"] }));
+    assert.deepEqual(listOf(store, scout).heads.map(head => head.entryId), [warning, change]);
+    const taskOnly = ingestOne(board, run, a, blocker("Local migration", { taskId: "a" }));
+    const all = ingestOne(board, run, a, blocker("Build service down"));
+    assert.deepEqual(listOf(store, scope).heads.map(head => head.entryId), [all, targeted, change]);
+    assert.ok(listOf(store, { ...scope, dependsOn: ["a"] }).heads.some(head => head.entryId === taskOnly));
+  });
+});
+
 test("every result carries the notice and no member identity", () => {
   withStore((_f, store, board) => {
     const w = seed(store, board);

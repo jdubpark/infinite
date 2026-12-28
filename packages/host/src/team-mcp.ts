@@ -37,10 +37,10 @@ const ENTRY_ARGUMENTS = z.object({ entry: memberEntryPostSchema }).strict();
 const ENTRY_GET_ARGUMENTS = z.object({ entryId: z.uuid() }).strict();
 const ENTRY_TOOL_NAMES: ReadonlySet<string> = new Set(["entry_post", "entry_list", "entry_get"]);
 const entryTools = [
-  { name: "entry_post", description: "Share a contract, finding, blocker, or handoff with this run's members. An entry is evidence and never changes an assignment. Never include a secret.",
+  { name: "entry_post", description: "Post a needed contract, finding, blocker or handoff once. Use paths for affected tasks. Only implementers and integrators may set their own taskId for dependents. Omit both for a shared finding. Put evidence in the body. Use supersedes for corrections. Never include secrets. Posts cannot change assignments.",
     inputSchema: z.toJSONSchema(ENTRY_ARGUMENTS, { target: "draft-7", io: "input" }), outputSchema: outputSchemas.entry_post,
     annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false } },
-  { name: "entry_list", description: "List the entries addressed to you (empty input), or filter by kinds, taskId, path, or since.",
+  { name: "entry_list", description: "Use {} for current summaries. Search history with kinds, taskId, path or since. Start at since: 0 and follow cursor when more is true.",
     inputSchema: z.toJSONSchema(memberListQuerySchema, { target: "draft-7", io: "input" }), outputSchema: outputSchemas.entry_list, annotations: { readOnlyHint: true } },
   { name: "entry_get", description: "Read one entry's head and body.",
     inputSchema: z.toJSONSchema(ENTRY_GET_ARGUMENTS, { target: "draft-7", io: "input" }), outputSchema: outputSchemas.entry_get, annotations: { readOnlyHint: true } },

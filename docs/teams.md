@@ -447,6 +447,20 @@ Member entry tools are off by default. `config.teams.blackboard.tools` turns the
 
 The host adds `--allowedTools` for Claude scouts: the built-in read tools, `report`, and the three entry tools when they are on. For every other Claude member it adds `report` only, so the member can submit its final report without a permission prompt. Their entry tools follow the profile's permission mode. A Claude profile whose own arguments set an allow-list must name `mcp__infinite_team__entry_post`, `mcp__infinite_team__entry_list`, and `mcp__infinite_team__entry_get`. Without those names the profile's permission mode decides the three tools, by a prompt or by a refusal.
 
+Post once when another task needs a fact to proceed. Use a single line of at most 240 bytes for the impact and next action. Keep supporting observations and their sources in the body. Skip routine progress, transcripts and private reasoning. Use `supersedes` to correct a post.
+
+| Who needs the update | How to address it |
+| --- | --- |
+| The tasks that own affected files | Set `paths` to those files or directories. |
+| Your task and its direct dependents | Only implementers and integrators may set their own `taskId`. Add `paths` to reach other affected tasks too. A handoff stays with your task. |
+| The whole run | Omit both fields. Shared findings stay on the board. Shared contracts and blockers also appear at launch. |
+
+The launch digest carries up to eight summaries. It counts shared findings without copying their text. Scouts without a task scope still see contracts and blockers. The project manager and reviewers can see findings across tasks.
+
+Use `entry_list({})` for current summaries, with shared findings last. Refresh this list after integration because a winner's earlier posts can become visible then. Use `entry_get` for the evidence behind one summary. To page through visible history, start with `{"since":0}` and pass the returned `cursor` as `since` while `more` is true. Filter by `kinds`, `taskId` or `path` to narrow history. History includes your posts and superseded posts. Routing changes the default list and grants no additional access.
+
+When the host can read the board, it gives implementers and scouts a shorter context file if it saves space. The file keeps owner instructions, task contracts, checks and reports without a task. Implementers also get results for their task and direct dependencies, plus the scout evidence their task cites in `uses`. When present, `additionalReportsPath` points to the remaining reports and summaries their role can read. These stay available even if the board goes offline. The host records the size of the primary file at launch. Sprite launches and other roles keep the full file.
+
 ## Workspace retention
 
 Team workspaces are host-managed temporary copies. By default, merged and

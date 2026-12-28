@@ -410,8 +410,9 @@ test("entry reads and launch digests exclude both search contestants before inte
     const observer = memberOf(w.run, hostEntryIds.implB);
     const mark = w.board.launchMark(w.run.id)!;
     for (const member of [primary, challenger, observer]) assert.equal(w.board.recordLaunch(w.run, member, { ...SIZES, launchSeq: mark }), true);
-    const first = ingestPost(w.board, w.run, primary, finding(SEARCH_MARKERS.primary));
-    const second = ingestPost(w.board, w.run, challenger, finding(SEARCH_MARKERS.challenger));
+    const first = ingestPost(w.board, w.run, primary, { ...finding(SEARCH_MARKERS.primary), taskId: task.id });
+    const second = ingestPost(w.board, w.run, challenger, { ...finding(SEARCH_MARKERS.challenger), taskId: task.id });
+    const shared = ingestPost(w.board, w.run, challenger, finding("Shared search finding"));
     const primaryHandoff = ingestPost(w.board, w.run, primary, handoff(SEARCH_MARKERS.primary));
     const challengerHandoff = ingestPost(w.board, w.run, challenger, handoff(SEARCH_MARKERS.challenger));
     const ordinary = ingestPost(w.board, w.run, observer, finding("ordinary evidence"));
@@ -423,6 +424,8 @@ test("entry reads and launch digests exclude both search contestants before inte
     const page = () => h.handle(listRequest(observer, { kinds: ["finding"], since: mark, limit: 1 }));
     const hidden = (id: string) => assert.equal(refused(h, getRequest(observer, id)).status, 404);
     const expectPublic = (winner: boolean) => {
+      assert.equal(JSON.stringify(h.handle(listRequest(observer))).includes(shared), winner);
+      assert.equal(JSON.stringify(w.board.memberDigest(w.run, observer, mark)).includes(shared), false);
       for (const answer of [h.handle(listRequest(observer)), h.handle(listRequest(observer, { taskId: task.id })), w.board.memberDigest(w.run, observer, mark)]) {
         const body = JSON.stringify(answer);
         assert.equal(body.includes(SEARCH_MARKERS.primary), false);
@@ -430,7 +433,7 @@ test("entry reads and launch digests exclude both search contestants before inte
       }
     };
     expectPublic(false);
-    for (const id of [first, second, primaryHandoff, challengerHandoff]) hidden(id);
+    for (const id of [first, second, shared, primaryHandoff, challengerHandoff]) hidden(id);
     assert.match(JSON.stringify(page()), new RegExp(ordinary));
     assert.match(JSON.stringify(p.handle(getRequest(primary, first))), new RegExp(SEARCH_MARKERS.primary));
     assert.equal(refused(p, getRequest(primary, second)).status, 404);

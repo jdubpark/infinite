@@ -13,7 +13,7 @@ import { outputSchemas } from "../packages/host/src/team-mcp-results.js";
 import { schemaType, toolSignature } from "../packages/host/src/tool-signature.js";
 import { recordedTeamReportSchema, teamReportSchema, type TeamBrief, type TeamMember, type TeamModelProfile, type TeamRun, type TeamScout, type TeamTask } from "../packages/host/src/team-types.js";
 import type { TeamRunRouting, TeamRunRoutingAuto } from "../packages/host/src/routing-types.js";
-import { ENTRY_PROFILE, ENTRY_PROVIDERS, READ_POOL_INSTRUCTION_LEAD, beforeCredentialGuidance, beforeFamilySteering, smallRun, withoutReadPoolInstructions } from "./fixtures/team-prompt-run.js";
+import { ENTRY_PROFILE, ENTRY_PROVIDERS, READ_POOL_INSTRUCTION_LEAD, beforeCredentialGuidance, beforeFamilySteering, previousEntryParagraph, smallRun, withoutReadPoolInstructions } from "./fixtures/team-prompt-run.js";
 
 const { z } = createRequire(new URL("../packages/host/package.json", import.meta.url))("zod") as typeof import("zod");
 
@@ -611,6 +611,18 @@ test("retargeted signatures use assignment entry tools despite a quoted entry pa
   assert.equal(entryEnabled.split(codexMemberToolInstructions(true)).length - 1, 1, "the actual entry-enabled assignment gets four signatures");
 });
 
+test("legacy entry instructions upgrade without changing quoted evidence", () => {
+  for (const provider of ENTRY_PROVIDERS) {
+    const legacy = previousEntryParagraph(provider).replace("<entry-command>", "node old-helper.js");
+    const profile = { ...ENTRY_PROFILE, provider };
+    const prompt = teamPrompt(smallRun({ blackboard: { tools: true } }), "implementer", undefined, legacy, provider, profile);
+    const saved = prompt.replace(entryInstructions(provider), legacy);
+    const upgraded = retargetPrompt(saved, { provider: "claude", profile: ENTRY_PROFILE, role: "implementer", entryTools: true });
+    assert.ok(upgraded && upgraded.includes(entryInstructions("claude")));
+    assert.ok(upgraded.endsWith(legacy));
+  }
+});
+
 test("retargeting falls back to the reporting paragraph when context access is absent", () => {
   const prompt = teamPrompt(smallRun(), "implementer", undefined, undefined, "claude", ENTRY_PROFILE).replace(contextAccessInstructions(), "");
   const codexProfile = { ...ENTRY_PROFILE, provider: "codex" as const };
@@ -651,7 +663,7 @@ const PIN_LINEUP = { coordinator: ENTRY_PROFILE, integrator: ENTRY_PROFILE, revi
 const goalRun = (extra: Partial<TeamRun> = {}) => smallRun({ status: "discovering", goal: PIN_GOAL, lineup: PIN_LINEUP, ...extra });
 const sha256 = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const placeholdered = (text: string) => text.split(reportCommand()).join("<report-command>").split(entryCommand()).join("<entry-command>");
-function pinnedPrompts() {
+function pinnedPrompts(legacy = false) {
   const run = goalRun();
   const entryRun = { ...run, blackboard: { tools: true } } as TeamRun;
   return [run, entryRun].flatMap(item => PIN_ROLES.flatMap(role => ENTRY_PROVIDERS.map(provider => {
@@ -659,7 +671,8 @@ function pinnedPrompts() {
     const shouldRequestReaders = role === "project-manager";
     assert.equal(prompt.includes(READ_POOL_INSTRUCTION_LEAD), shouldRequestReaders, `${role} ${provider} read-pool`);
     const normalized = shouldRequestReaders ? withoutReadPoolInstructions(prompt) : prompt;
-    return placeholdered(beforeFamilySteering(beforeCredentialGuidance(normalized, role), role, provider, ENTRY_PROFILE));
+    const original = legacy ? normalized.replace(entryInstructions(provider), previousEntryParagraph(provider)) : normalized;
+    return placeholdered(beforeFamilySteering(beforeCredentialGuidance(original, role), role, provider, ENTRY_PROFILE));
   })));
 }
 function pinnedContexts() {
@@ -667,10 +680,12 @@ function pinnedContexts() {
   return PIN_ROLES.map(role => JSON.stringify(teamContext(run, "Owner feedback excerpt.", { checks: PIN_CHECKS }, role), null, 2));
 }
 const PIN_PROMPTS_SHA256 = "3686933351c62af2577448bf68a95620e0d78e732ea5b103cb2b257164631ef8";
+const CURRENT_PROMPTS_SHA256 = "deddf4606e32e95e71dfdddcd8db5610a9665d75539ff6687f6e3894534b329b";
 const PIN_CONTEXTS_SHA256 = "9ee8fe8ac898e2d70ddbb012ba398387d526294ea61739fb7aad4385b7a7412b";
 
 test("original prompt and context bytes survive family steering", () => {
-  assert.equal(sha256(pinnedPrompts()), PIN_PROMPTS_SHA256, "every role and provider, with and without entry tools");
+  assert.equal(sha256(pinnedPrompts(true)), PIN_PROMPTS_SHA256, "every role and provider, with and without entry tools");
+  assert.equal(sha256(pinnedPrompts()), CURRENT_PROMPTS_SHA256, "current entry instructions for every role and provider");
   assert.equal(sha256(pinnedContexts()), PIN_CONTEXTS_SHA256, "the full context file of every role");
 });
 

@@ -680,7 +680,7 @@ function pinnedContexts() {
   return PIN_ROLES.map(role => JSON.stringify(teamContext(run, "Owner feedback excerpt.", { checks: PIN_CHECKS }, role), null, 2));
 }
 const PIN_PROMPTS_SHA256 = "3686933351c62af2577448bf68a95620e0d78e732ea5b103cb2b257164631ef8";
-const CURRENT_PROMPTS_SHA256 = "deddf4606e32e95e71dfdddcd8db5610a9665d75539ff6687f6e3894534b329b";
+const CURRENT_PROMPTS_SHA256 = "91d1edf5019c4515e4a0b00415f0570b99da5a1b293bc835f3372aae3243a1c2";
 const PIN_CONTEXTS_SHA256 = "9ee8fe8ac898e2d70ddbb012ba398387d526294ea61739fb7aad4385b7a7412b";
 
 test("original prompt and context bytes survive family steering", () => {

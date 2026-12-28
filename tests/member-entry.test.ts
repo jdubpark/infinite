@@ -196,6 +196,7 @@ test("roles post only their kinds and their own task", () => {
   }
 
   const ownTask = memberEntryPostSchema.parse(contract({ taskId: "b" }));
+  assert.equal(postAllowed({ role: "integrator" }, ownTask), "entry-task-forbidden");
   assert.equal(postAllowed({ role: "implementer", taskId: "a" }, ownTask), "entry-task-forbidden");
   const integratorHandoff = memberEntryPostSchema.parse(handoff("a"));
   assert.equal(postAllowed({ role: "integrator" }, integratorHandoff), "entry-task-forbidden");

@@ -4,12 +4,32 @@ import type { TeamContextSnapshot } from "./team-prompts.js";
 import type { TeamCommand, TeamMember, TeamRun, TeamScout, TeamTask } from "./team-types.js";
 import { memberContextPath, writeTeamContext } from "./team-workspace.js";
 
+function scoutReports(run: TeamRun, member: TeamMember, snapshot: TeamContextSnapshot) {
+  const ids = new Set([member.memberId]);
+  if (member.role !== "scout" || !member.taskId) return ids;
+  for (const prior of snapshot.memberReports) {
+    if (prior.role === "scout" && prior.revision === member.revision && prior.taskId === member.taskId) ids.add(prior.memberId);
+  }
+  const requests = run.reads?.requests ?? [];
+  for (const request of requests) {
+    if (request.depth !== 2 || request.revision !== member.revision || !ids.has(request.requester.memberId)) continue;
+    for (const phase of request.phases) for (const step of phase.steps) {
+      const join = step.join;
+      const source = join ? requests.find(item => item.id === join.requestId)?.phases
+        .flatMap(item => item.steps).find(item => item.id === join.stepId) : step;
+      for (const id of source?.memberIds ?? []) ids.add(id);
+    }
+  }
+  return ids;
+}
+
 function workerEvidence(run: TeamRun, member: TeamMember, snapshot: TeamContextSnapshot) {
   const task = member.role === "implementer" ? snapshot.tasks.find(item => item.id === member.taskId) : undefined;
   if (member.role === "implementer" && !task) return;
   const tasks = new Set(task ? [task.id, ...task.dependsOn] : []);
   const findings = new Set(resolveTaskFindingRefs(run, task?.uses));
-  const usesScout = (id?: string) => id !== undefined && (id === member.memberId || findings.has(`${run.id}:${id}`));
+  const scouts = scoutReports(run, member, snapshot);
+  const usesScout = (id?: string) => id !== undefined && (scouts.has(id) || findings.has(`${run.id}:${id}`));
   const omitted = {
     memberReports: [] as TeamContextSnapshot["memberReports"],
     tasks: [] as Pick<TeamTask, "id" | "revision" | "summary">[],

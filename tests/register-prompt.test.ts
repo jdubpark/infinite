@@ -48,7 +48,7 @@ const withoutGoalPlanInstruction = (text: string) => text.split("\n\n").filter(p
 const withoutAutonomousQuestionInstruction = (text: string) => text.split("\n\n").filter(paragraph => !paragraph.startsWith(autonomousQuestionInstruction)).join("\n\n");
 
 const PIN_PROMPTS_SHA256 = "b17ea4ed8a3f97861036bd9b10e6547d825e06a7963a5a927cee7da8be339c35";
-const CURRENT_PROMPTS_SHA256 = "a91cee37154183d0fd3a4ed514332ccbf668cc80917febd21e20d92d390e1a80";
+const CURRENT_PROMPTS_SHA256 = "d2d09dd782b2973f1bfc2877da74770e73f603953e1e2e2ddd0f782fb71dbf63";
 
 test("without the register the goal section is byte for byte", () => {
   const prompts: string[] = [];

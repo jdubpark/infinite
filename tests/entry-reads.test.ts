@@ -269,6 +269,23 @@ test("the default list follows the six groups", () => {
   });
 });
 
+test("routing preserves path matches, owner directions, handoffs and integrations across task scopes", () => {
+  withStore((_f, store, board) => {
+    const w = seed(store, board);
+    const scope = scopeOf(store, w.implA);
+    const { D1, C1, C2, C3, K1, H, Ib, F1 } = w.ids;
+    for (const path of ["src", "src/a", "src/a/api.ts", "src/ab", "docs", "other"]) {
+      const overlaps = (target: string) => path === target || path.startsWith(target + "/") || target.startsWith(path + "/");
+      for (const taskId of ["a", "elsewhere"]) for (const dependsOn of [[], ["b"]]) {
+        const prior = [D1, C3, overlaps("docs") && C2, overlaps("src/a/api.ts") && C1, overlaps("src") && K1,
+          taskId === "a" && H, dependsOn.includes("b") && Ib, overlaps("src/a") && F1].filter(Boolean);
+        const current = listOf(store, { ...scope, paths: [path], taskId, dependsOn });
+        assert.deepEqual(current.heads.map(head => head.entryId), prior, JSON.stringify({ path, taskId, dependsOn }));
+      }
+    }
+  });
+});
+
 test("members get relevant findings at launch and can pull shared evidence without replaying other tasks", () => {
   withStore((_f, store, board) => {
     const run = entryRun();

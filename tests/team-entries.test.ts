@@ -680,7 +680,18 @@ test("shared scouts get separate views and retain the original evidence when the
     ...pm, prompt: contextAccessInstructions(), memberId: randomUUID(), role: "scout" as const, taskId: `read-${index}`, entryTools: true as const,
     report: { kind: "findings" as const, summary: `Scout ${index}`, evidence: [{ source: "README", observation: `Observation ${index}` }] },
   }));
-  f.run.members.push(...scouts);
+  const prior = { ...scouts[0]!, memberId: randomUUID(), report: { kind: "question" as const, question: "Which inputs?", options: [] } };
+  const children = ["alpha", "beta"].map(taskId => ({
+    ...scouts[0]!, memberId: randomUUID(), taskId,
+    report: { ...scouts[0]!.report, summary: `Reader ${taskId}` },
+  }));
+  f.run.members.push(prior, ...children, ...scouts);
+  f.run.reads = { v: 1, requests: [{
+    id: randomUUID(), depth: 2, revision: prior.revision, requester: { role: "scout-lead", memberId: prior.memberId },
+    digest: "a".repeat(64), status: "ended", phases: [{ id: "inspect", status: "settled", steps: children.map(child => ({
+      id: child.taskId, key: "b".repeat(64), status: "complete", memberIds: [child.memberId], output: child.memberId,
+    })) }],
+  }] };
   const snapshot = teamContext(f.run, undefined, undefined, "scout");
   const entries = { notice: ENTRY_NOTICE, cursor: 2, counts: {}, heads: [], more: false, unreadable: 0 };
   const results = await Promise.all(scouts.map(member =>
@@ -692,6 +703,7 @@ test("shared scouts get separate views and retain the original evidence when the
     const view = read(path);
     assert.equal(result, Buffer.byteLength(view));
     assert.match(view, /Check the common setup/);
+    for (const text of ["Which inputs?", "Reader alpha", "Reader beta"]) assert.equal(view.includes(text), index === 0, text);
     assert.ok(view.includes(`Observation ${index}`));
     assert.ok(!view.includes(`Observation ${1 - index}`));
     const reports = JSON.parse(view).additionalReportsPath;

@@ -17,7 +17,7 @@ export const goalStandingSchema = z.object({
   wakeOn: z.array(z.enum(signalKinds)).min(1).max(signalKinds.length).refine(kinds => new Set(kinds).size === kinds.length, "List each signal kind once").optional(),
 }).strict();
 export const createGoalSchema = z.object({
-  requestId: z.uuid().toLowerCase(),
+  requestId: z.uuid(),
   projectId: z.string().regex(/^[a-z0-9-]{1,80}$/),
   linearIssueId: z.union([z.uuid(), z.string().trim().max(100).regex(/^[A-Z][A-Z0-9]*-\d+$/i)]).optional(),
   title: z.string().trim().min(1).max(100),

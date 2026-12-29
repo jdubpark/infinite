@@ -1,4 +1,5 @@
 import { Pressable, StyleSheet, Text, View } from "react-native";
+import { MEMBER_LABELS } from "@infinite/attention";
 import { Button } from "../../components/Button";
 import { Card, Chip, ProgressBar } from "../../components/Glass";
 import { StatusIcon } from "../../components/Icon";
@@ -12,7 +13,7 @@ import {
   waitReasonLabel,
   waitReasonTone,
 } from "./inspector-model";
-import { MEMBER_LABELS, memberKind, ROLE_NAMES, shortDate, teamProgress, type TeamMember, type TeamView } from "./model";
+import { memberKind, ROLE_NAMES, shortDate, teamProgress, type TeamMember, type TeamView } from "./model";
 import { Clamp, Disclosure, Section, t } from "./parts";
 
 const ASSESSMENT_LABELS: Record<"met" | "not-met" | "inconclusive" | "pending-owner", string> = {

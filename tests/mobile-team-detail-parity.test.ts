@@ -370,17 +370,18 @@ test("the phone child resolution links only the recorded team and keeps its outc
 });
 
 const searchRecord = (over: Partial<SearchRecord> = {}): SearchRecord => searchStateSchema.parse({
-  id: "search-1", mode: "live", start: "after-fail", state: "wide", criterionId: "c1", command: "parser-test", decisionKey: "task-1", baseCommit: "b".repeat(40),
+  id: "search-1", mode: "live", start: "after-fail", state: "wide", criterionId: "c1", command: "parser-test", decisionKey: "task-1", revision: 1, baseCommit: "b".repeat(40),
   contestants: [{ memberId: "m1", profileId: "p-first" }, { memberId: "m2", profileId: "p-second" }], ...over,
 });
 const gate = (result: "pass" | "fail-scope" | "fail-empty" | "fail-check") => ({ result, ms: 10, at: "2026-01-01T00:00:00.000Z" });
 const searchedTeam = (...searches: SearchRecord[]) => ({
-  searches, tasks: [{ id: "task-1", title: "Parse dates" }],
-  members: [{ memberId: "m1", modelProfile: { label: "Claude" } }, { memberId: "m2" }],
+  revision: 1, searches, tasks: [{ id: "task-1", title: "Parse dates" }],
+  members: [{ memberId: "m1", revision: 1, status: "running", modelProfile: { id: "p-first", label: "Claude" } }, { memberId: "m2", revision: 1, status: "running" }],
 });
+const lastPart = (line: string) => line.split(" · ").at(-1);
 
 test("search attempts name both agents, what each did and which one won", () => {
-  assert.deepEqual(searchAttempts({}), []);
+  assert.deepEqual(searchAttempts({ revision: 1 }), []);
   const won = searchRecord({ state: "resolved", winner: "m2", contestants: [
     { memberId: "m1", profileId: "p-first", gate: gate("fail-check") }, { memberId: "m2", profileId: "p-second", gate: gate("pass") },
   ] });
@@ -396,11 +397,42 @@ test("an open search says who is still working, and a closed one never does", ()
   assert.equal(open!.state, "In progress");
   assert.deepEqual(open!.attempts.map(line => line.split(" · ").at(-1)), ["waiting for its check", "working"]);
   const [closed] = searchAttempts(searchedTeam(searchRecord({ state: "abandoned", endReason: "champion-question", contestants })));
-  assert.equal(closed!.state, "Ended early: the first attempt stopped (question)");
+  assert.equal(closed!.state, "Ended early: the first attempt left the search (question)");
   assert.deepEqual(closed!.attempts.map(line => line.split(" · ").at(-1)), ["not checked", "not checked"]);
   const [late] = searchAttempts(searchedTeam(searchRecord({ state: "exhausted", endReason: "wait", contestants: [
     { memberId: "m1", profileId: "p-first", gate: gate("fail-scope") }, { memberId: "m2", profileId: "p-second", left: "wait" },
   ] })));
   assert.equal(late!.state, "No attempt won: time ran out");
-  assert.deepEqual(late!.attempts.map(line => line.split(" · ").at(-1)), ["changed files outside its scope", "stopped: time ran out"]);
+  assert.deepEqual(late!.attempts.map(line => line.split(" · ").at(-1)), ["changed files outside its scope", "left the search: time ran out"]);
+});
+
+test("a search keeps the task it ran for after a new plan reuses the task ID", () => {
+  const { revision: _revision, ...unmarked } = searchRecord({ state: "resolved", winner: "m1" });
+  for (const search of [searchRecord({ state: "resolved", winner: "m1" }), unmarked]) {
+    const steered = { ...searchedTeam(search), revision: 2, tasks: [{ id: "task-1", title: "Update exporter" }] };
+    assert.equal(searchAttempts(steered)[0]!.title, "task-1 · revision 1");
+    const continued = { ...steered, continuations: [{ revision: 1, tasks: [{ id: "task-1", title: "Repair parser" }] }] };
+    assert.equal(searchAttempts(continued)[0]!.title, "Repair parser · revision 1");
+  }
+  const current = { ...searchedTeam(searchRecord({ revision: 2 })), revision: 2, tasks: [{ id: "task-1", title: "Update exporter" }] };
+  assert.equal(searchAttempts(current)[0]!.title, "Update exporter");
+  assert.equal(searchAttempts({ ...current, searches: [unmarked], members: [] })[0]!.title, "task-1", "an unknown revision never borrows a title");
+});
+
+test("an attempt keeps the profile it started with after its agent switches to a fallback", () => {
+  const team = searchedTeam(searchRecord({ state: "abandoned", endReason: "block" }));
+  team.members[0]!.modelProfile = { id: "backup", label: "Backup" };
+  assert.equal(searchAttempts(team)[0]!.attempts[0], "Attempt 1 · p-first · not checked");
+  const lineup = { implementers: [{ id: "p-first", label: "Claude" }], fallbacks: [{ id: "backup", label: "Backup" }] };
+  assert.equal(searchAttempts({ ...team, lineup })[0]!.attempts[0], "Attempt 1 · Claude · not checked");
+});
+
+test("an open attempt reports what its agent is doing, and a queued agent is not working", () => {
+  const states = { queued: "queued", running: "working", waiting: "waiting", unavailable: "unreachable" };
+  for (const [status, text] of Object.entries(states)) {
+    const team = searchedTeam(searchRecord());
+    team.members[1]!.status = status;
+    assert.deepEqual(searchAttempts(team)[0]!.attempts.map(lastPart), ["working", text]);
+  }
+  assert.deepEqual(searchAttempts({ ...searchedTeam(searchRecord()), members: [] })[0]!.attempts.map(lastPart), ["state unknown", "state unknown"]);
 });

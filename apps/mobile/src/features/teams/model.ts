@@ -275,7 +275,6 @@ export function memberPlace(member: Pick<TeamMember, "sprite" | "startedAt">): "
   return member.startedAt ? "Host" : undefined;
 }
 
-export const MEMBER_LABELS: Record<string, string> = { queued: "Queued", running: "Working", waiting: "Waiting", reported: "Reported", stopped: "Stopped", unavailable: "Unreachable" };
 export function memberKind(status: string): StatusKind {
   switch (status) {
     case "running": return "progress";

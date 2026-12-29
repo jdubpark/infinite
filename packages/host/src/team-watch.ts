@@ -213,7 +213,7 @@ export function teamSummaryText(team: any, rows: { sessionId: string; status: Te
   if (team?.reason) lines.push(`Reason: ${short(team.reason, 400)}`);
   waitReasonLines(lines, team);
   decisionLines(lines, team);
-  section(lines, "SEARCH ATTEMPTS", searchAttempts(team).map(search => [`${search.title}: ${search.state}`, ...search.attempts]));
+  section(lines, "SEARCHES", searchAttempts(team).map(search => [`${search.title}: ${search.state}`, ...search.attempts]));
   const coordinator = summaryMember(team);
   const chosen = chooseTeamBrief(rows, coordinator?.sessionId);
   const member = orderedTeamMembers(team).find(item => item?.sessionId === chosen?.sessionId) ?? coordinator;

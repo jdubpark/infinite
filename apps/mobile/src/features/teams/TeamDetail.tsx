@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { ActivityIndicator, Alert, Linking, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
-import { searchAttempts } from "@infinite/attention";
+import { MEMBER_LABELS, searchAttempts } from "@infinite/attention";
 import { api, connectionKey, listSessions, type Board as BoardData, type BoardItem, type Connection, type Me } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import { useLive } from "../../api/useLive";
@@ -18,7 +18,7 @@ import { useDockLayout } from "../../components/keyboard";
 import { FormScrollView } from "../../dictation/DictationControls";
 import { useDictation } from "../../dictation/useDictation";
 import {
-  directionSourceLabel, MEMBER_LABELS, memberKind, memberPlace, newer, openDecisions, pendingApprovals, ROLE_NAMES, shortDate, TEAM_LABELS, taskGroups, taskKind, canContinueBlockedTeam, teamControls, teamKind, teamPhases, teamProgress, workerStatus,
+  directionSourceLabel, memberKind, memberPlace, newer, openDecisions, pendingApprovals, ROLE_NAMES, shortDate, TEAM_LABELS, taskGroups, taskKind, canContinueBlockedTeam, teamControls, teamKind, teamPhases, teamProgress, workerStatus,
   type ModelProfile, type PhaseState, type TeamCheck, type TeamDecision, type TeamMember, type TeamTask, type TeamView,
 } from "./model";
 import { Clamp, Disclosure, LinearChip, LinearIssueDetail, LineupView, ProfileLine, providerName, RunDock, Section, SteerBox, t } from "./parts";

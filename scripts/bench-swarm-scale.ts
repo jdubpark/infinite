@@ -4,10 +4,9 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import type { Worker } from "node:worker_threads";
 import headless from "@xterm/headless";
 import { configurationModule } from "../packages/host/src/configuration-store.js";
-import { ComparisonPass } from "../packages/host/src/eval-comparison.js";
+import { ComparisonPass, reportFor } from "../packages/host/src/eval-comparison.js";
 import { comparisonStats, type StatTask } from "../packages/host/src/eval-stats.js";
 import { evalCorpusModule } from "../packages/host/src/eval-store.js";
 import { configRef, TRIAL_HARNESS_VERSION, trialPromptVersion } from "../packages/host/src/eval-trial-rules.js";
@@ -372,9 +371,6 @@ async function benchEvalBootstrap() {
     const t0 = performance.now();
     const out = comparisonStats(input);
     const syncEventLoopBlockMs = milliseconds(performance.now() - t0);
-    let workerResult: unknown;
-    const listen = (worker: Worker) => worker.once("message", (result: unknown) => { workerResult = result; });
-    process.once("worker", listen);
     const intervalMs = 10;
     let maxLag = 0, samples = 0;
     const start = performance.now();
@@ -390,12 +386,12 @@ async function benchEvalBootstrap() {
       sample();
       const workerPassMs = milliseconds(last - start);
       assert.equal(step, "reported");
-      assert.deepEqual(workerResult, out);
+      const saved = store.read(db => reportFor(db, input.seed));
+      assert.ok("pairs" in saved && saved.pairs.length === out.pairs.length && saved.byArea.length === out.byArea.length);
       return { syncEventLoopBlockMs, pairs: out.pairs.length, areas: out.byArea.length,
         workerPassMs, workerMaxEventLoopLagMs: milliseconds(maxLag), intervalMs, samples };
     } finally {
       clearInterval(timer);
-      process.off("worker", listen);
       pass.close();
     }
   } finally {

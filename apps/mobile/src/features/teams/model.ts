@@ -151,7 +151,7 @@ export type GoalStanding = { shape: "objective"; cadenceMinutes: number };
 export type ProductGoal = {
   id: string; projectId: string; title: string; objective: string; successCriteria: string;
   nonGoals: string[]; allowedPaths: string[]; evidence: string[];
-  maxRuns?: number; standing?: GoalStanding; maxMinutes: number; maxMembers: number; parallelism: number;
+  maxRuns?: number; standing?: GoalStanding; nextCycleAt?: string; maxMinutes: number; maxMembers: number; parallelism: number;
   revision: number; status: GoalStatus; reason?: string; createdAt: string; updatedAt: string; deadlineAt: string;
   ceilingAt?: string; stopReason?: "deadline" | "member-limit" | "provisional-met";
   usage?: unknown;
@@ -343,6 +343,25 @@ export function teamControls(team: TeamView, role: DeviceRole | undefined, fresh
     resume: owns && (team.status === "paused" || team.resumable === true) && !deliveryReported && !canContinueBlockedTeam(team, "owner"),
     cancel: owns || orphanBlocked,
   };
+}
+
+export function every(minutes: number): string {
+  if (minutes % 1440 === 0) return `every ${minutes / 1440} d`;
+  if (minutes % 60 === 0) return `every ${minutes / 60} h`;
+  return `every ${minutes} min`;
+}
+
+export function cycleCount(goal: Pick<ProductGoal, "maxRuns" | "cycles">): string {
+  return goal.maxRuns !== undefined ? `${goal.cycles.length}/${goal.maxRuns} cycles` : `${goal.cycles.at(-1)?.cycle ?? 0} cycles · standing`;
+}
+
+export function goalCounts(goal: ProductGoal): string {
+  return `${cycleCount(goal)} · ${goal.maxRuns !== undefined ? `${goal.memberCount}/${goal.maxMembers} agents` : `${goal.memberCount} agents in total`}`;
+}
+
+export function nextCycleText(goal: Pick<ProductGoal, "nextCycleAt">, now: number): string | undefined {
+  if (!goal.nextCycleAt) return undefined;
+  return Date.parse(goal.nextCycleAt) > now ? `Next cycle ${shortDate(goal.nextCycleAt)}` : "Next cycle is due";
 }
 
 export function goalStopped(goal: ProductGoal) {

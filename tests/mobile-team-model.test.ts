@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { approvalOwner, blockedTeamsFirst, canContinueBlockedTeam, canResumeBlockedTeam, goalControls, goalGroup, groupRuns, newer, openDecisions, pendingApprovals, taskKind, teamControls, teamGroup, teamKind, teamPhases, workerStatus, type PermissionDecision, type ProductGoal, type TeamMember, type TeamTask, type TeamView } from "../apps/mobile/src/features/teams/model.ts";
+import { approvalOwner, blockedTeamsFirst, canContinueBlockedTeam, canResumeBlockedTeam, goalControls, goalCounts, goalGroup, groupRuns, memberPlace, newer, nextCycleText, openDecisions, pendingApprovals, taskKind, teamControls, teamGroup, teamKind, teamPhases, workerStatus, type PermissionDecision, type ProductGoal, type TeamMember, type TeamTask, type TeamView } from "../apps/mobile/src/features/teams/model.ts";
+import { CADENCE, LIMITS, runFields, spendLimitLines, type LimitKey } from "../apps/mobile/src/features/teams/goal-limits.ts";
+import type { FuseScopeView, FuseView } from "../apps/mobile/src/features/halt/FuseBanner.tsx";
+import { parseGoalCreateBody } from "../packages/host/src/objective-input.ts";
 import { age, initials } from "../apps/mobile/src/status.ts";
 import { runRequests } from "../apps/mobile/src/store/requests.ts";
 
@@ -205,4 +208,65 @@ test("the coordinator card's phase track follows the recorded work, with deliver
   const delivery = { mode: "merge" as const, repository: "owner/app", baseBranch: "main" };
   assert.equal(states(team({ status: "delivering", review, delivery })), "Plan:done Build:done Integrate:done Check:done Review:done Deliver:current");
   assert.equal(states(team({ status: "merged", review, delivery })), "Plan:done Build:done Integrate:done Check:done Review:done Deliver:done");
+});
+
+const formLimits = Object.fromEntries(LIMITS.map(limit => [limit.key, String(limit.initial)])) as Record<LimitKey, string>;
+const createBody = (limits: Record<LimitKey, string>, cadence?: string) => {
+  const fields = runFields(limits, cadence);
+  assert.equal(fields.error, undefined);
+  return { requestId: "00000000-0000-4000-8000-000000000001", projectId: "rehearsal", title: "Goal", objective: "Improve it", successCriteria: "Measured", nonGoals: [], allowedPaths: ["."], evidence: [], ...fields.value };
+};
+
+test("the goal form sends a standing goal without a cycle limit only when Keep going is on, and the host accepts both bodies", () => {
+  const once = createBody(formLimits);
+  assert.deepEqual(runFields(formLimits, undefined).value, { maxRuns: 3, maxMinutes: 60, extendMinutes: 0, maxTotalMinutes: 60, maxMembers: 24 });
+  assert.equal("standing" in once, false);
+  assert.equal(parseGoalCreateBody(once).goal.maxRuns, 3);
+
+  const repeating = createBody(formLimits, "360");
+  assert.deepEqual(repeating.standing, { shape: "objective", cadenceMinutes: 360 });
+  assert.equal("maxRuns" in repeating, false);
+  const accepted = parseGoalCreateBody(repeating).goal;
+  assert.deepEqual(accepted.standing, { shape: "objective", cadenceMinutes: 360 });
+  assert.equal(accepted.maxRuns, undefined);
+  for (const cadence of [CADENCE.min, CADENCE.max]) assert.equal(parseGoalCreateBody(createBody(formLimits, String(cadence))).goal.standing?.cadenceMinutes, cadence);
+});
+
+test("the goal form refuses a cadence or a limit outside the host's range, and ignores the hidden cycle limit while Keep going is on", () => {
+  for (const cadence of ["", "29", "10081", "60.5"]) assert.equal(runFields(formLimits, cadence).error, "Minutes between cycle starts must be a whole number from 30 to 10080.", cadence);
+  assert.equal(runFields({ ...formLimits, maxRuns: "11" }, undefined).error, "Maximum cycles must be a whole number from 1 to 10.");
+  assert.equal(runFields({ ...formLimits, maxRuns: "11" }, "360").error, undefined);
+  for (const cadence of [undefined, "360"]) {
+    assert.equal(runFields({ ...formLimits, maxMembers: "3" }, cadence).error, "Maximum agent members must be a whole number from 4 to 200.");
+    assert.equal(runFields({ ...formLimits, maxMinutes: "90" }, cadence).error, "The total time ceiling cannot be shorter than the time limit.");
+  }
+});
+
+test("the spending line names each ceiling that applies to the chosen workspace and nothing else", () => {
+  const scope = (over: Partial<FuseScopeView> = {}): FuseScopeView => ({ state: "closed", hour: { launches: 0, limit: 60 }, ...over });
+  const reading = { tokens: 0, listUsd: 0, spentUsd: 0, unmeasuredSessions: 0, available: true };
+  const view = (host: FuseScopeView, ...projects: FuseView["projects"]): FuseView => ({ authoritative: true, host, projects });
+  assert.deepEqual(spendLimitLines(view(scope(), { ...scope(), projectId: "rehearsal" }), "rehearsal"), []);
+  const limited = view(scope({ week: { ...reading, tokensLimit: 5000000 } }),
+    { ...scope({ day: { ...reading, listUsdLimit: 25, spentUsdLimit: 0.5 } }), projectId: "rehearsal" },
+    { ...scope({ day: { ...reading, listUsdLimit: 99 } }), projectId: "other" });
+  assert.deepEqual(spendLimitLines(limited, "rehearsal"), ["This workspace: $25.00 at list price or $0.50 metered per day", "The whole host: 5,000,000 tokens per week"]);
+  assert.deepEqual(spendLimitLines(limited, undefined), ["The whole host: 5,000,000 tokens per week"]);
+});
+
+test("a standing goal shows when its next cycle starts and counts every cycle it has run", () => {
+  const now = Date.parse("2026-01-02T00:00:00.000Z");
+  assert.equal(nextCycleText({}, now), undefined);
+  assert.match(nextCycleText({ nextCycleAt: "2026-01-02T06:00:00.000Z" }, now)!, /^Next cycle .*\d/);
+  assert.equal(nextCycleText({ nextCycleAt: "2026-01-01T23:59:00.000Z" }, now), "Next cycle is due");
+  const cycle = { teamId: "t", cycle: 41, goalRevision: 1, status: "ready-for-review", startedAt: "2026-01-01T00:00:00.000Z", memberCount: 4 } as ProductGoal["cycles"][number];
+  assert.equal(goalCounts(goal({ maxRuns: undefined, standing: { shape: "objective", cadenceMinutes: 1440 }, cycles: [cycle], memberCount: 160 })), "41 cycles · standing · 160 agents in total");
+  assert.equal(goalCounts(goal({ cycles: [cycle], memberCount: 4 })), "1/3 cycles · 4/24 agents");
+});
+
+test("an agent row says Sprite or Host once the member has a place, and nothing while it waits", () => {
+  assert.equal(memberPlace({ sprite: {} }), "Sprite");
+  assert.equal(memberPlace({ sprite: {}, startedAt: "2026-01-01T00:00:00.000Z" }), "Sprite");
+  assert.equal(memberPlace({ startedAt: "2026-01-01T00:00:00.000Z" }), "Host");
+  assert.equal(memberPlace({}), undefined);
 });

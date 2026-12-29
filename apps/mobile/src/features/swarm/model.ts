@@ -6,7 +6,7 @@ import type { SessionRow } from "../../api/client";
 import { age } from "../../status";
 import { missionStatusLabel } from "../board/model";
 import { money } from "../cost/model";
-import { GOAL_LABELS, goalGroup, shortDate, TEAM_LABELS, type ProductGoal } from "../teams/model";
+import { every, GOAL_LABELS, goalGroup, shortDate, TEAM_LABELS, type ProductGoal } from "../teams/model";
 import type { SwarmView } from "./freshness";
 import { nameFits } from "./look";
 
@@ -286,12 +286,6 @@ export function quietRows(model: SwarmModel, now: number): SwarmRow[] {
     key: unit.id, kind: "team", title: unit.title, detail: [TEAM_LABELS[unit.status], age(unit.lastActivityAt, now)].filter(Boolean).join(" · "),
     tone: unit.hold ? "hot" : "calm", open: { kind: "team", id: unit.id },
   }));
-}
-
-function every(minutes: number): string {
-  if (minutes % 1440 === 0) return `every ${minutes / 1440} d`;
-  if (minutes % 60 === 0) return `every ${minutes / 60} h`;
-  return `every ${minutes} min`;
 }
 
 export function goalRows(goals: readonly ProductGoal[]): SwarmRow[] {

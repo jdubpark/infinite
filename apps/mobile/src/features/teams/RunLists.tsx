@@ -9,7 +9,7 @@ import { StatusIcon } from "../../components/Icon";
 import { age } from "../../status";
 import { theme } from "../../theme";
 import {
-  blockedTeamsFirst, canContinueBlockedTeam, canResumeBlockedTeam, GOAL_LABELS, goalGroup, goalKind, groupRuns, newer, openDecisions, pendingApprovals, shortDate, TEAM_LABELS, teamGroup, teamKind, teamProgress, teamReady,
+  blockedTeamsFirst, canContinueBlockedTeam, canResumeBlockedTeam, cycleCount, every, GOAL_LABELS, goalGroup, goalKind, groupRuns, newer, openDecisions, pendingApprovals, shortDate, TEAM_LABELS, teamGroup, teamKind, teamProgress, teamReady,
   type ProductGoal, type RunGroup, type TeamListItem, type TeamView,
 } from "./model";
 import { summarizeMobileListWaitReason } from "./inspector-model";
@@ -162,10 +162,10 @@ export function GoalList({ connection, me, goals, now }: { connection: Connectio
               <View style={s.metaLine}>
                 <Text style={[s.state, (kind === "attention" || kind === "paused") && s.attentionText, kind === "blocked" && s.errorText]} numberOfLines={1}>{GOAL_LABELS[goal.status]}</Text>
                 {goal.maxRuns !== undefined ? <ProgressBar done={goal.cycles.length} total={goal.maxRuns} width={theme.size.progressShort} /> : null}
-                <Text style={s.meta}>{goal.maxRuns !== undefined ? `${goal.cycles.length}/${goal.maxRuns} cycles` : `${goal.cycles.length} cycles · standing`}</Text>
+                <Text style={s.meta}>{cycleCount(goal)}</Text>
               </View>
               {alert ? <Text style={s.alert} numberOfLines={1}>{alert}</Text>
-                : <Text style={s.meta} numberOfLines={1}>{[project(goal.projectId), goal.linear?.issue?.identifier, goal.standing ? `every ${goal.standing.cadenceMinutes}m` : `due ${shortDate(goal.deadlineAt)}`].filter(Boolean).join(" · ")}</Text>}
+                : <Text style={s.meta} numberOfLines={1}>{[project(goal.projectId), goal.linear?.issue?.identifier, goal.standing ? every(goal.standing.cadenceMinutes) : `due ${shortDate(goal.deadlineAt)}`].filter(Boolean).join(" · ")}</Text>}
             </View>
           </Pressable>;
         })}

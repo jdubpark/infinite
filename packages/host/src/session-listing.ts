@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { applyLifecycle, initialAttention, oneShotPermissionOption, type Attention } from "@infinite/attention";
+import { applyLifecycle, initialAttention, oneShotPermissionOption, PROVIDER_NAMES, type Attention } from "@infinite/attention";
 import { TEAM_ROLE_VALUES } from "./team-role.js";
 import { teamCommandSchema, teamLineupSchema, teamModelProfileSchema, teamProjectSchema } from "./team-types.js";
 import { EXECUTION_IDENTITIES, SESSION_PURPOSES, sessionHeadlessSchema, sessionRuntimeSchema, type Session, type WorkerState } from "./types.js";
@@ -38,7 +38,7 @@ export interface StoredSession {
   fingerprint: string;
 }
 
-const PROVIDERS = new Set<string>(["claude", "codex", "grok", "opencode", "antigravity", "demo"]);
+const PROVIDERS = new Set(Object.keys(PROVIDER_NAMES));
 const STATUSES = new Set<string>(["starting", "running", "exited", "unavailable", "recording-error"]);
 const PURPOSES = new Set<string>(SESSION_PURPOSES);
 const IDENTITIES = new Set<string>(EXECUTION_IDENTITIES);

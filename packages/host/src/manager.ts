@@ -30,6 +30,7 @@ import { fuseReason, workLaunch } from "./fuse/rules.js";
 import type { FuseGate } from "./fuse/types.js";
 import { haltReason } from "./halt/rules.js";
 import { agentAcceptOption, oneShotRejectOption, permissionEvidenceHash, oneShotPermissionOption } from "./team-permissions.js";
+import { TEAM_ROLE_VALUES } from "./team-role.js";
 import { lineupProfiles, nativeContinuationSchema, teamModelProfileSchema, type NativeContinuation, type TeamAssignment, type TeamModelProfile, type TeamPermissionDecision } from "./team-types.js";
 import { composeLaunchPrompt, hasHostLaunchFields, headlessLaunch, missionCoordinatorLaunch, parseMissionCoordinatorProvider, permissionCoordinatorLaunch, scoutCodeModeEnabled, scoutLaunch, sessionAgentProfile, sessionRequestFingerprint, stripHostLaunchFields, teamModelLaunch, withoutSharedContext } from "./launch.js";
 import { withNativeContinuation } from "./native-continuation.js";
@@ -108,7 +109,7 @@ const validAssignment = (value: unknown): value is TeamMemberAssignment => {
   const candidate = value as Partial<TeamAssignment>;
   return typeof candidate.runId === "string" && typeof candidate.memberId === "string" &&
     Number.isInteger(candidate.revision) &&
-    ["permission-coordinator", "project-manager", "scout", "implementer", "integrator", "reviewer", "delivery", "intent-checker", "evaluator", "judge"].includes(candidate.role ?? "") &&
+    (TEAM_ROLE_VALUES as readonly string[]).includes(candidate.role ?? "") &&
     (candidate.taskId === undefined || typeof candidate.taskId === "string");
 };
 const sameAssignment = (left: TeamAssignment | undefined, right: TeamAssignment) =>

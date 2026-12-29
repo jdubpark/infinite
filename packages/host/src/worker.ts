@@ -45,6 +45,7 @@ import { evidenceDatabasePath } from "./evidence/store.js";
 import { BLACKBOARD_READ_VERSION } from "./evidence/blackboard.js";
 import { createEntryRoute, ENTRY_REFUSALS } from "./team-entry-route.js";
 import { sessionCredentials } from "./evidence/secret-scan.js";
+import { TEAM_ROLE_VALUES } from "./team-role.js";
 import type { TeamAssignment } from "./team-types.js";
 import { createTeamReportRoute, recordMissionReport } from "./worker-team-report.js";
 import { workerReadReportGuard } from "./team-read-pool.js";
@@ -942,7 +943,7 @@ function validTeamPermissionExpansion(request: TeamPermissionExpansionRequest) {
     request.targetSessionId === session.id &&
     /^[a-f0-9-]{36}$/i.test(assignment.runId) && /^[a-f0-9-]{36}$/i.test(assignment.memberId) &&
     Number.isInteger(assignment.revision) && assignment.revision > 0 &&
-    ["permission-coordinator", "project-manager", "scout", "implementer", "integrator", "reviewer", "delivery", "intent-checker", "evaluator", "judge"].includes(assignment.role) &&
+    (TEAM_ROLE_VALUES as readonly string[]).includes(assignment.role) &&
     (assignment.taskId === undefined || typeof assignment.taskId === "string") &&
     Number.isInteger(screen.promptId) && screen.promptId >= 1 &&
     /^[a-f0-9]{64}$/i.test(screen.promptHash) && /^[a-f0-9]{64}$/i.test(screen.evidenceHash) &&

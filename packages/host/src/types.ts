@@ -1,9 +1,9 @@
 import { isAbsolute } from "node:path";
-import type { Attention } from "@infinite/attention";
+import type { Attention, Provider } from "@infinite/attention";
 import { z } from "zod";
 import type { CodeModeLevel } from "./code-mode.js";
 export type Role = "owner" | "controller" | "viewer";
-export type Provider = "claude" | "codex" | "grok" | "opencode" | "antigravity" | "demo";
+export type { Provider } from "@infinite/attention";
 export type Status =
   | "starting"
   | "running"

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleClientCommand, parseClientArgs } from "../packages/host/src/client.js";
@@ -13,6 +13,7 @@ import type { FuseView } from "../packages/host/src/fuse/service.js";
 import { GOAL_USAGE, goalListLines, goalStatusLines, spendCeilingLines } from "../packages/host/src/goal-cli.js";
 import { goalMetricsRead } from "../packages/host/src/goal-metrics.js";
 import type { GoalCycle, ProductGoal } from "../packages/host/src/goal-types.js";
+import { GoalService } from "../packages/host/src/goals.js";
 import type { Mission } from "../packages/host/src/mission-types.js";
 import { handleGoalClientCommand } from "../packages/host/src/objective-cli.js";
 import { commandDigest } from "../packages/host/src/objective-input.js";
@@ -303,4 +304,16 @@ test("every goal and mission time command works on a real host, directly and thr
     assert.equal(Date.parse((await mission()).deadlineAt), Date.parse(before.deadlineAt) + 15 * 60000);
     await ok("mission", "cancel", missionId);
   }
+});
+
+test("a goal created with an upper-case request ID keeps one ID and is still there after a restart", async t => {
+  const host = await inProcessHost({ configure(config) {
+    config.projects[0]!.team = { checks: [{ command: process.execPath, args: ["-e", "0"] }] };
+    config.teams = { workspaceDir: join(config.stateDir, "..", "teams"), lineup, publishHeads: false };
+  } });
+  t.after(() => host.stop());
+  const requestId = randomUUID(), project = host.config.projects[0]!.id;
+  const created = await host.fetchApi("/goals", "owner", { requestId: requestId.toUpperCase(), projectId: project, title: "Guide", objective: "Guide", successCriteria: "Guide" });
+  assert.deepEqual([created.status, (created.body as ProductGoal).id], [200, requestId]);
+  assert.equal(new GoalService(host.config, readFileSync(host.config.keyFile), host.teams).get(requestId).title, "Guide");
 });

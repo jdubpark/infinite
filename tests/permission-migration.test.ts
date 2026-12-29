@@ -7,12 +7,12 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { Prompt } from "@infinite/attention";
 import express from "express";
-import { z } from "zod";
 import { beginRelay } from "../packages/host/src/goal-relay-launch.js";
 import { GoalService } from "../packages/host/src/goals.js";
 import { permissionAgentConfigSchema, permissionAgentSettings } from "../packages/host/src/permission-agent-config.js";
 import { registerPermissionAgentRoutes } from "../packages/host/src/permission-agent-routes.js";
 import { PermissionDelegationService } from "../packages/host/src/permission-delegation.js";
+import { permissionDelegationStoredStateSchema } from "../packages/host/src/permission-delegation-types.js";
 import {
   auditLegacyPermissionDelegations,
   migrateLegacyPermissionDelegations,
@@ -20,14 +20,18 @@ import {
 } from "../packages/host/src/permission-migration.js";
 import { INTERRUPT_CLASSES } from "../packages/host/src/permission-policy.js";
 import { ProjectGroupService } from "../packages/host/src/project-groups.js";
+import { ContentError } from "../packages/host/src/session-content.js";
 import { digest } from "../packages/host/src/team-kernel.js";
 import { permissionEvidenceHash } from "../packages/host/src/team-permissions.js";
 import type { TeamLineup, TeamPermissions } from "../packages/host/src/team-types.js";
 import { TeamError } from "../packages/host/src/team-workspace.js";
-import type { Config, Role } from "../packages/host/src/types.js";
+import type { Stored } from "../packages/host/src/teams.js";
+import type { Config, Project, Role } from "../packages/host/src/types.js";
+import { unseal, writeSealed } from "../packages/host/src/vault.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { waitFor } from "./helpers.js";
 import { relayFixture } from "./helpers/relay-fixture.js";
+import { rand } from "./outcome-sim-script.js";
 import { fixture, limitLineup } from "./team-fixture.js";
 
 const actor = { deviceId: "owner-device" };
@@ -35,25 +39,30 @@ const permission: TeamPermissions = { mode: "coordinator", scope: "Only read the
 const request = () => ({ requestId: randomUUID() });
 const retired = permissionAgentConfigSchema.parse({ retireLegacyCoordinator: true });
 
-function migrationFixture(t: TestContext, ids: string[]) {
+function migrationFixture(t: TestContext, ids: string[], groupOptions: ConstructorParameters<typeof ProjectGroupService>[3] = { git: () => undefined }) {
   const root = mkdtempSync(join(tmpdir(), "permission-migration-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = (id: string): Project => ({
+    id, name: id.toUpperCase(), path: join(root, "projects", id),
+    team: { checks: [], establishChecks: true, permissions: { ...permission } },
+  });
   const config: Config = {
     stateDir: join(root, "state"), runDir: join(root, "run"), keyFile: join(root, "key"),
     port: 0, origin: "http://127.0.0.1", tokens: [], agents: {}, environment: "cloud", enableDemo: false, maxSessions: 4,
-    projects: ids.map(id => ({
-      id, name: id.toUpperCase(), path: join(root, "projects", id),
-      team: { checks: [], establishChecks: true, permissions: { ...permission } },
-    })),
+    projects: ids.map(project),
   };
   const key = randomBytes(32);
-  const open = () => {
-    const groups = new ProjectGroupService(config, key, undefined, { git: () => undefined });
-    const delegation = new PermissionDelegationService(config, key, groups);
+  let writes = 0;
+  const open = (write: typeof writeSealed = writeSealed) => {
+    const groups = new ProjectGroupService(config, key, undefined, groupOptions);
+    const delegation = new PermissionDelegationService(config, key, groups, {
+      writeState(...args: Parameters<typeof writeSealed>) { writes++; write(...args); },
+    });
     return { config, groups, delegation, actor, permissionAgentReady: true };
   };
   const sealed = () => readFileSync(join(config.stateDir, "permission-delegations", "state.sealed"));
-  return { ...open(), open, sealed };
+  const snapshot = () => permissionDelegationStoredStateSchema.parse(unseal(key, "permission-delegations", sealed().toString("utf8")));
+  return { ...open(), open, sealed, snapshot, writes: () => writes, addProject(id: string) { config.projects.push(project(id)); } };
 }
 
 function failsWith(status: number, code: string) {
@@ -70,6 +79,7 @@ test("only an explicit boolean enables coordinator retirement", () => {
 
 test("the audit counts legacy projects by current workspace membership and agent readiness", t => {
   const f = migrationFixture(t, ["covered", "ready", "out", "plain"]);
+  f.config.projects[1]!.team!.permissions!.maxDecisions = 7;
   delete f.config.projects[3]!.team!.permissions;
   const group = f.groups.create({ ...request(), name: "Shared", repos: ["covered", "ready"] });
   f.delegation.coverProject("covered", request(), actor);
@@ -79,9 +89,12 @@ test("the audit counts legacy projects by current workspace membership and agent
     retired: false, permissionAgentReady: true, totalLegacyProjects: 3, migratedCount: 1, readyToMigrateCount: 1,
     optedOutCount: 1, blockedCount: 0, readyForCutover: false,
     projects: [
-      { projectId: "covered", projectName: "COVERED", workspaceId: group.id, workspaceName: "Shared", covered: true, optedOut: false, status: "migrated" },
-      { projectId: "ready", projectName: "READY", workspaceId: group.id, workspaceName: "Shared", covered: false, optedOut: false, status: "ready-to-migrate" },
-      { projectId: "out", projectName: "OUT", workspaceId: "out", workspaceName: "OUT", covered: false, optedOut: true, status: "opted-out" },
+      { projectId: "covered", projectName: "COVERED", workspaceId: group.id, workspaceName: "Shared", covered: true, optedOut: false,
+        status: "migrated", legacyMaxDecisions: 3, capRemovedOnMigration: true },
+      { projectId: "ready", projectName: "READY", workspaceId: group.id, workspaceName: "Shared", covered: false, optedOut: false,
+        status: "ready-to-migrate", legacyMaxDecisions: 7, capRemovedOnMigration: true },
+      { projectId: "out", projectName: "OUT", workspaceId: "out", workspaceName: "OUT", covered: false, optedOut: true,
+        status: "opted-out", legacyMaxDecisions: 3, capRemovedOnMigration: true },
     ],
   });
   f.config.permissionAgent = retired;
@@ -105,10 +118,17 @@ test("the audit counts legacy projects by current workspace membership and agent
 test("migration validates the request, readiness and the entire selection before granting authority", t => {
   const f = migrationFixture(t, ["first", "second"]);
   const input = { ...f, ...request() };
-  assert.throws(() => migrateLegacyPermissionDelegations({ ...input, requestId: "invalid" }), z.ZodError);
+  assert.throws(() => migrateLegacyPermissionDelegations({ ...input, requestId: "invalid" }), { name: "ZodError" });
   assert.throws(() => migrateLegacyPermissionDelegations({ ...input, permissionAgentReady: false }), failsWith(409, "permission-agent-not-ready"));
   assert.throws(() => migrateLegacyPermissionDelegations({ ...input, projectIds: ["first", "absent"] }), failsWith(404, "unknown-project"));
-  assert.deepEqual(migrateLegacyPermissionDelegations({ ...input, projectIds: [] }).migratedProjectIds, []);
+  const empty = migrateLegacyPermissionDelegations({ ...input, projectIds: [] });
+  assert.deepEqual(empty.migratedProjectIds, []);
+  const saved = f.sealed();
+  const restarted = { ...f.open(), requestId: input.requestId };
+  assert.deepEqual(migrateLegacyPermissionDelegations({ ...restarted, projectIds: [] }), empty);
+  assert.throws(() => migrateLegacyPermissionDelegations(restarted), failsWith(409, "request-conflict"));
+  assert.deepEqual(f.sealed(), saved);
+  assert.equal(f.writes(), 1);
   assert.equal(auditLegacyPermissionDelegations(f).migratedCount, 0);
   const selected = migrateLegacyPermissionDelegations({ ...f, ...request(), projectIds: ["second", "second"] });
   assert.deepEqual(selected.migratedProjectIds, ["second"]);
@@ -116,7 +136,7 @@ test("migration validates the request, readiness and the entire selection before
   assert.equal(f.delegation.coverage("first").covered, false);
 });
 
-test("migration seals one grant per workspace, preserves opt-outs and replays without a second write", t => {
+test("migration seals every grant and the batch receipt in one write and preserves opt-outs", t => {
   const f = migrationFixture(t, ["alpha", "beta", "gamma", "covered", "out", "plain"]);
   delete f.config.projects[5]!.team;
   const shared = f.groups.create({ ...request(), name: "Shared", repos: ["alpha", "beta"] });
@@ -124,7 +144,9 @@ test("migration seals one grant per workspace, preserves opt-outs and replays wi
   const original = f.delegation.coverage("covered");
   f.delegation.optOut("out", request(), actor);
   const input = { ...f, ...request() };
+  const writes = f.writes();
   const result = migrateLegacyPermissionDelegations(input);
+  assert.equal(f.writes(), writes + 1);
   assert.equal(result.requestId, input.requestId);
   assert.deepEqual(result.migratedWorkspaceIds, [shared.id, "gamma"]);
   assert.deepEqual(result.migratedProjectIds, ["alpha", "beta", "gamma"]);
@@ -145,8 +167,9 @@ test("migration seals one grant per workspace, preserves opt-outs and replays wi
 
   const restarted = f.open();
   assert.deepEqual(auditLegacyPermissionDelegations(restarted), result.audit);
-  assert.deepEqual(migrateLegacyPermissionDelegations({ ...restarted, requestId: input.requestId }).audit, result.audit);
+  assert.deepEqual(migrateLegacyPermissionDelegations({ ...restarted, requestId: input.requestId }), result);
   assert.deepEqual(f.sealed(), saved);
+  assert.equal(f.writes(), writes + 1);
   assert.equal(auditLegacyPermissionDelegations({ ...restarted, permissionAgentReady: false }).readyForCutover, false);
   for (const id of result.migratedProjectIds) {
     const grant = restarted.delegation.coverage(id);
@@ -163,17 +186,91 @@ test("migration seals one grant per workspace, preserves opt-outs and replays wi
   assert.equal(restarted.delegation.coverage("out").covered, true);
 });
 
-test("an old migration receipt cannot undo a later revocation or claim that coverage was restored", t => {
+test("a restart preserves the original migration receipt without granting new or revoked workspaces", t => {
   const f = migrationFixture(t, ["project"]);
   const body = request();
-  migrateLegacyPermissionDelegations({ ...f, ...body });
+  const first = migrateLegacyPermissionDelegations({ ...f, ...body });
+  assert.deepEqual(first.migratedProjectIds, ["project"]);
+  assert.deepEqual(first.migratedWorkspaceIds, ["project"]);
   f.delegation.revoke("project", request(), actor);
   const revoked = f.sealed();
-  const retry = migrateLegacyPermissionDelegations({ ...f.open(), ...body });
-  assert.deepEqual(retry.migratedProjectIds, []);
-  assert.deepEqual(retry.migratedWorkspaceIds, []);
+  const writes = f.writes();
+  const restarted = { ...f.open(), ...body };
+  f.addProject("new");
+  const retry = migrateLegacyPermissionDelegations(restarted);
+  assert.deepEqual(retry, { ...first, audit: auditLegacyPermissionDelegations(restarted) });
+  assert.equal(retry.audit.readyToMigrateCount, 2);
   assert.equal(retry.audit.readyForCutover, false);
+  assert.equal(restarted.delegation.coverage("project").covered, false);
+  assert.equal(restarted.delegation.coverage("new").covered, false);
+  assert.throws(() => migrateLegacyPermissionDelegations({ ...restarted, projectIds: ["project"] }), failsWith(409, "request-conflict"));
+  assert.throws(() => migrateLegacyPermissionDelegations({ ...restarted, replaceOptOuts: true }), failsWith(409, "request-conflict"));
+  assert.throws(() => migrateLegacyPermissionDelegations({ ...restarted, actor: { deviceId: "other-owner" } }), failsWith(409, "request-conflict"));
+  assert.equal(f.writes(), writes);
   assert.deepEqual(f.sealed(), revoked);
+});
+
+test("a batch validates all targets and replays its original views and replaced opt-outs", t => {
+  const f = migrationFixture(t, ["first", "second"]);
+  f.delegation.optOut("first", request(), actor);
+  const saved = f.sealed();
+  const input = { ...request(), fingerprint: "selected", metadata: { selected: ["first", "second"] } };
+  const first = { workspaceId: "first", direction: "Read only." };
+  const batch = (workspaceId: string) => f.delegation.delegateBatch({ ...input, workspaces: [first, { workspaceId }] }, actor);
+  assert.throws(() => batch("missing"), failsWith(404, "project-group-not-found"));
+  assert.throws(() => batch("first"), failsWith(409, "permission-workspace-ambiguous"));
+  assert.deepEqual(f.sealed(), saved);
+  const result = batch("second");
+  assert.equal(result.replayed, false);
+  assert.deepEqual(result.replacedOptOuts, ["first"]);
+  assert.deepEqual(result.views.map(view => view.workspaceId), ["first", "second"]);
+  assert.equal(result.views[0]?.direction, first.direction);
+  f.delegation.revoke("first", request(), actor);
+  const restarted = f.open().delegation;
+  const replay = restarted.delegateBatch({ ...input, workspaces: [{ workspaceId: "missing" }], metadata: { selected: [] } }, actor);
+  assert.deepEqual(replay, { ...result, replayed: true });
+  assert.equal(restarted.coverage("first").covered, false);
+});
+
+test("migration grants and receipts stay atomic across seeded write failures", t => {
+  const seed = 4271;
+  t.diagnostic(`Migration fault seed ${seed}`);
+  const random = rand(seed);
+  const faults = random.chance(0.5) ? ["before", "after"] : ["after", "before"];
+  for (const fault of faults) {
+    const ids = Array.from({ length: random.int(2, 5) }, (_, index) => `project-${index}`);
+    const f = migrationFixture(t, ids);
+    const optedOut = random.pick(ids);
+    f.delegation.optOut(optedOut, request(), actor);
+    const body = { ...request(), replaceOptOuts: true };
+    const assertAtomic = (state: ReturnType<typeof f.snapshot>, committed: boolean) => {
+      assert.deepEqual(Object.keys(state.entries).sort(), committed ? ids : [], "all grants must commit together");
+      assert.deepEqual(Object.keys(state.optOuts), committed ? [] : [optedOut], "the opt-out must change with its grant");
+      assert.equal(Object.hasOwn(state.receipts, body.requestId), committed, "the batch receipt must commit with its grants");
+    };
+    assertAtomic(f.snapshot(), false);
+    const interrupted = f.open((...args) => {
+      if (fault === "after") writeSealed(...args);
+      throw new Error("Interrupted migration write");
+    });
+    assert.throws(() => migrateLegacyPermissionDelegations({ ...interrupted, ...body }), /Interrupted migration write/);
+    assertAtomic(f.snapshot(), fault === "after");
+    assert.equal(interrupted.delegation.coverage(optedOut).covered, fault === "after");
+    const writes = f.writes();
+    const retried = migrateLegacyPermissionDelegations({ ...f.open(), ...body });
+    assert.deepEqual(retried.migratedProjectIds, ids);
+    assert.equal(f.writes(), writes + (fault === "before" ? 1 : 0));
+    assertAtomic(f.snapshot(), true);
+    const partial = f.snapshot();
+    delete partial.entries[optedOut];
+    assert.throws(() => assertAtomic(partial, true), /all grants/);
+    const stale = f.snapshot();
+    stale.optOuts[optedOut] = { projectId: optedOut, by: actor.deviceId, at: new Date().toISOString() };
+    assert.throws(() => assertAtomic(stale, true), /opt-out/);
+    const missing = f.snapshot();
+    delete missing.receipts[body.requestId];
+    assert.throws(() => assertAtomic(missing, true), /batch receipt/);
+  }
 });
 
 test("a retry cannot add a workspace that was already delegated or a project that moved", t => {
@@ -185,7 +282,9 @@ test("a retry cannot add a workspace that was already delegated or a project tha
   f.groups.create({ ...request(), name: "New group", repos: ["ready"] });
   const saved = f.sealed();
   const retry = migrateLegacyPermissionDelegations(input);
-  assert.deepEqual(retry.migratedProjectIds, []);
+  assert.deepEqual(retry.migratedProjectIds, ["ready"]);
+  assert.deepEqual(retry.migratedWorkspaceIds, ["ready"]);
+  assert.deepEqual(retry.alreadyCoveredIds, ["covered"]);
   assert.equal(retry.audit.readyToMigrateCount, 2);
   assert.deepEqual(f.sealed(), saved);
 });
@@ -196,12 +295,14 @@ test("a partial workspace keeps its existing grant and its unselected siblings u
   const subset = migrateLegacyPermissionDelegations({ ...f, ...request(), projectIds: ["first"] });
   assert.equal(subset.audit.migratedCount, 0);
   const original = f.delegation.coverProject("first", request(), { deviceId: "original-owner" });
-  const saved = f.sealed();
-  const result = migrateLegacyPermissionDelegations({ ...f, ...request() });
+  const input = { ...f, ...request() };
+  const result = migrateLegacyPermissionDelegations(input);
   assert.deepEqual(result.alreadyCoveredIds, ["first"]);
   assert.deepEqual(result.migratedProjectIds, []);
   assert.equal(result.audit.readyForCutover, false);
   assert.deepEqual(f.delegation.coverage("first"), original);
+  const saved = f.sealed();
+  assert.deepEqual(migrateLegacyPermissionDelegations(input), result);
   assert.deepEqual(f.sealed(), saved);
 });
 
@@ -226,18 +327,44 @@ test("workspace migration cannot override an unselected opt-out or grant an unre
   f.groups.create({ ...request(), name: "Pair", repos: ["first", "second"] });
   f.groups.create({ ...request(), name: "Mixed", repos: ["third", "plain"] });
   f.delegation.optOut("second", request(), actor);
-  const initial = f.sealed();
-  const skipped = migrateLegacyPermissionDelegations({ ...f, ...request() });
+  const body = request();
+  const skipped = migrateLegacyPermissionDelegations({ ...f, ...body });
   assert.deepEqual(skipped.skippedOptOutIds, ["second"]);
   assert.deepEqual(skipped.migratedProjectIds, []);
   assert.equal(skipped.audit.readyForCutover, false);
   const partial = migrateLegacyPermissionDelegations({ ...f, ...request(), projectIds: ["first"], replaceOptOuts: true });
   assert.deepEqual(partial.migratedWorkspaceIds, []);
-  assert.deepEqual(f.sealed(), initial);
+  assert.deepEqual(f.delegation.coverage("second"), { covered: false, projectId: "second", reason: "opt-out" });
+  assert.equal(f.delegation.coverage("first").covered, false);
   const full = migrateLegacyPermissionDelegations({ ...f, ...request(), replaceOptOuts: true });
   assert.deepEqual(full.migratedProjectIds, ["first", "second"]);
   assert.equal(full.audit.readyForCutover, false);
   assert.equal(f.delegation.coverage("plain").covered, false);
+  const saved = f.sealed();
+  const replay = migrateLegacyPermissionDelegations({ ...f.open(), ...body });
+  assert.deepEqual(replay, { ...skipped, audit: full.audit });
+  assert.deepEqual(f.sealed(), saved);
+});
+
+test("a checkout that joins a workspace during migration keeps its opt-out", t => {
+  let now = 0;
+  const f = migrationFixture(t, ["selected", "late"], {
+    now: () => now,
+    git: (cwd, args) => {
+      if (args[0] !== "rev-list") return undefined;
+      if (cwd.endsWith("late") && now === 0) {
+        now = 60_000;
+        return undefined;
+      }
+      return "a".repeat(40);
+    },
+  });
+  f.delegation.optOut("late", request(), actor);
+  const result = migrateLegacyPermissionDelegations({ ...f, ...request(), projectIds: ["selected"] });
+  assert.deepEqual(result.migratedProjectIds, ["selected"]);
+  assert.equal(result.audit.projects[1]?.workspaceId, result.migratedWorkspaceIds[0]);
+  assert.equal(result.audit.projects[1]?.status, "opted-out");
+  assert.deepEqual(f.delegation.coverage("late"), { covered: false, projectId: "late", reason: "opt-out" });
 });
 
 const lineup: TeamLineup = {
@@ -351,8 +478,8 @@ test("retirement during evidence collection stops the pending assignment before 
   assert.equal(f.permissionAnswers(), 0);
 });
 
-test("a coordinator already reviewing at retirement can return its decision", async t => {
-  const { f, teams, stored, target } = reviewFixture(t);
+async function activeReview(t: TestContext) {
+  const { f, teams, stored, target, prompt } = reviewFixture(t);
   assert.equal(await teams["permissions"].maybeStartPermissionReview(stored, target), true);
   teams.start();
   const active = await waitFor(async () => teams.get(f.run.id), run =>
@@ -360,17 +487,96 @@ test("a coordinator already reviewing at retirement can return its decision", as
     run.members.some(member => member.role === "permission-coordinator" && member.status === "running"));
   const member = active.members.find(item => item.role === "permission-coordinator")!;
   const decision = active.permissionDecisions![0]!;
-  f.config.permissionAgent = retired;
-  f.report(member.sessionId, {
+  assert.equal(decision.purpose, "answer");
+  const submit = (verdict: "approve-once" | "escalate") => f.report(member.sessionId, {
     ...request(), runId: active.id, memberId: member.memberId, revision: member.revision,
-    report: { kind: "permission-decision", decisionId: decision.id, verdict: "escalate", summary: "The owner must review this request." },
+    report: { kind: "permission-decision", decisionId: decision.id, verdict,
+      summary: verdict === "escalate" ? "The owner must review this request." : "The request is in scope." },
   });
-  const settled = await waitFor(async () => teams.get(f.run.id), run => run.permissionDecisions?.[0]?.status === "escalated");
-  assert.equal(settled.permissionDecisions?.[0]?.verdict, "escalate");
-  assert.equal(settled.permissionDecisions?.length, 1);
-  assert.equal(f.permissionAnswers(), 0);
+  return { f, teams, stored, target, prompt, member, submit };
+}
+
+for (const verdict of ["escalate", "approve-once"] as const) {
+  test(`a coordinator that reports ${verdict} after retirement leaves the request with the owner`, async t => {
+    const { f, teams, target, prompt, member, submit } = await activeReview(t);
+    f.config.permissionAgent = retired;
+    submit(verdict);
+    const settled = await waitFor(async () => teams.get(f.run.id), run => run.permissionDecisions?.[0]?.status === "escalated");
+    assert.equal(settled.permissionDecisions?.[0]?.verdict, verdict);
+    assert.equal(settled.permissionDecisions?.length, 1);
+    if (verdict === "approve-once") {
+      assert.match(settled.permissionDecisions?.[0]?.reason ?? "", /coordinator has retired/);
+      assert.equal(settled.members.find(item => item.memberId === member.memberId)?.status, "stopped");
+    }
+    assert.equal(teams.promptOwner(target.sessionId, prompt), "user");
+    assert.equal(f.permissionAnswers(), 0);
+    await teams.close();
+  });
+}
+
+for (const phase of ["approved", "answering"] as const) {
+  test(`retirement while the permission decision is ${phase} prevents delivery`, async t => {
+    const { f, teams, stored, target, prompt, submit } = await activeReview(t);
+    if (phase === "approved") {
+      const state = f.manager.state;
+      f.manager.state = async sessionId => {
+        const result = await state(sessionId);
+        if (sessionId === target.sessionId && stored.run.permissionDecisions?.[0]?.status === "approved")
+          f.config.permissionAgent = retired;
+        return result;
+      };
+    } else {
+      const manager = teams["manager"];
+      const send = manager.answerTeamPermission.bind(manager);
+      manager.answerTeamPermission = async (...args) => {
+        const [, , , decision, current] = args;
+        if (decision.status === "answering") f.config.permissionAgent = retired;
+        if (current && !current()) throw new ContentError("The decision changed before delivery.");
+        return send(...args);
+      };
+    }
+    submit("approve-once");
+    const settled = await waitFor(async () => teams.get(f.run.id), run => run.permissionDecisions?.[0]?.status === "escalated");
+    assert.match(settled.permissionDecisions?.[0]?.reason ?? "", /coordinator has retired/);
+    assert.equal(teams.promptOwner(target.sessionId, prompt), "user");
+    assert.equal(f.permissionAnswers(), 0);
+    await teams.close();
+  });
+}
+
+test("an explicit false retirement flag still permits an in-flight one-shot approval", async t => {
+  const { f, teams, member, submit } = await activeReview(t);
+  f.config.permissionAgent = permissionAgentConfigSchema.parse({ retireLegacyCoordinator: false });
+  submit("approve-once");
+  const settled = await waitFor(async () => teams.get(f.run.id), run => run.permissionDecisions?.[0]?.status === "answered");
+  assert.equal(settled.members.find(item => item.memberId === member.memberId)?.status, "waiting");
+  assert.equal(f.permissionAnswers(), 1);
   await teams.close();
 });
+
+for (const path of ["scheduler", "delivery"] as const) {
+  test(`the ${path} returns a saved approval to the owner after restart with retirement enabled`, async t => {
+    const { f, teams, target, prompt } = await activeReview(t);
+    await teams.close();
+    const saved = f.readRecord<Stored>("team", f.run.id);
+    const approval = saved.run.permissionDecisions![0]!;
+    approval.status = "approved";
+    approval.verdict = "approve-once";
+    f.writeRecord("team", f.run.id, saved);
+    f.config.permissionAgent = retired;
+    const restarted = f.openTeam();
+    const stored = restarted["record"](f.run.id);
+    const decision = stored.run.permissionDecisions![0]!;
+    assert.equal(decision.status, "approved");
+    if (path === "scheduler") await restarted["step"](stored);
+    else await restarted["permissions"]["deliverApprovedDecision"](stored, decision);
+    const settled = await waitFor(async () => restarted.get(f.run.id), run => run.permissionDecisions?.[0]?.status === "escalated");
+    assert.match(settled.permissionDecisions?.[0]?.reason ?? "", /coordinator has retired/);
+    assert.equal(restarted.promptOwner(target.sessionId, prompt), "user");
+    assert.equal(f.permissionAnswers(), 0);
+    await restarted.close();
+  });
+}
 
 async function migrationApi(t: TestContext, config: Config, delegation?: PermissionDelegationService) {
   const app = express();
@@ -386,7 +592,6 @@ async function migrationApi(t: TestContext, config: Config, delegation?: Permiss
   else registerPermissionMigrationRoutes(app, migration);
   app.use((error: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
     if (error instanceof TeamError) return res.status(error.status).json({ code: error.code });
-    if (error instanceof z.ZodError) return res.status(400).json({ error: "Invalid request." });
     next(error);
   });
   const server = app.listen(0, "127.0.0.1");
@@ -417,7 +622,11 @@ test("the optional migration routes enforce owner access, strict input and live 
   for (const invalid of [
     { requestId: "bad" }, { ...body, deviceId: "other" }, { ...body, projectIds: [""] },
     { ...body, projectIds: Array(129).fill("project") }, { ...body, replaceOptOuts: "true" },
-  ]) assert.equal((await api.call("owner", invalid)).status, 400);
+  ]) {
+    const response = await api.call("owner", invalid);
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "Invalid request" });
+  }
   api.setReady(false);
   assert.equal((await api.call("owner", body)).status, 409);
   assert.equal(f.delegation.coverage("project").covered, false);
@@ -444,5 +653,6 @@ test("without delegation the owner can audit unavailable projects but cannot POS
   const response = await api.call("owner");
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), auditLegacyPermissionDelegations({ ...f, delegation: undefined }));
+  assert.equal((await api.call("owner", { requestId: "invalid" })).status, 400);
   assert.equal((await api.call("owner", request())).status, 503);
 });

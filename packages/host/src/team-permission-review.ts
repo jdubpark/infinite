@@ -30,10 +30,14 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
   }
   async maybeStartPermissionReview(stored: Stored, target: TeamMember, observedState?: Awaited<ReturnType<Manager["state"]>>) {
     const run = stored.run;
-    if (this.legacyPermissionsRetired() &&
-        !run.members.some(member => member.revision === run.revision && member.role === "permission-coordinator" && activeMember(member)) &&
-        !run.permissionDecisions?.some(decision => ["pending", "reviewing", "approved", "answering"].includes(decision.status)) &&
-        !run.permissionRecovery?.requests.some(request => livePermissionRecoveryStatuses.has(request.status))) return false;
+    if (this.legacyPermissionsRetired()) {
+      const approved = run.permissionDecisions?.find(decision => decision.status === "approved" &&
+        decision.targetMemberId === target.memberId && decision.targetSessionId === target.sessionId);
+      if (approved && !stored.pending) this.escalatePermissionDecision(stored, approved, retirementReason, retirementReason);
+      if (!run.members.some(member => member.revision === run.revision && member.role === "permission-coordinator" && activeMember(member)) &&
+          !run.permissionDecisions?.some(decision => ["pending", "reviewing", "approved", "answering"].includes(decision.status)) &&
+          !run.permissionRecovery?.requests.some(request => livePermissionRecoveryStatuses.has(request.status))) return false;
+    }
     if (isSearchChallenger(run, target.memberId) || !run.permissions || run.permissionsRevokedAt || target.status !== "running" || stored.halt ||
         ["paused", "cancelled", "blocked"].includes(run.status) || target.revision !== run.revision || this.coordinatorExclusion(stored)) return false;
     if (run.members.some(member => {
@@ -590,6 +594,7 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
     }, member);
   }
   private async permissionAnswerInvalidReason(stored: Stored, decision: TeamPermissionDecision, coordinator?: TeamMember, signal?: AbortSignal) {
+    if (this.legacyPermissionsRetired()) return retirementReason;
     const run = stored.run;
     if (!run.permissions || run.permissionsRevokedAt || stored.halt || ["paused", "cancelled", "blocked"].includes(run.status)) return "The team is paused, stopped, blocked, or its permission policy was revoked.";
     const exclusion = this.coordinatorExclusion(stored);
@@ -669,20 +674,23 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
     if (acceptedReport) decision.verdict = verdict;
     const summary = acceptedReport?.summary ?? (report.kind === "blocked" ? report.summary : report.kind === "question" ? report.question
       : "The coordinator did not submit the assigned permission decision report.");
+    const retiredApproval = verdict === "approve-once" && this.legacyPermissionsRetired();
     const diagnosticApproval = verdict === "approve-once" && (decision.purpose === "diagnose" || decision.option < 0);
-    if (verdict === "approve-once" && !diagnosticApproval) {
+    if (verdict === "approve-once" && !retiredApproval && !diagnosticApproval) {
       void this.deliverApprovedDecision(stored, decision, member, summary);
       return;
     }
-    const reason = diagnosticApproval ? "A diagnostic permission assignment cannot approve a provider request." : summary;
+    const reason = retiredApproval ? retirementReason : diagnosticApproval ? "A diagnostic permission assignment cannot approve a provider request." : summary;
     this.host.operation(stored, "result", async signal => {
       await assertMemberReadOnly(member.cwd, member.baseCommit, this.host.config.teams?.commandPrefix, signal);
       return { status: "escalated" as const, reason };
     }, result => {
       if (["reviewing", "approved", "answering"].includes(decision.status)) { decision.status = result.status; decision.reason = result.reason ?? summary; }
       else decision.reason = "The decision changed while the answer was in flight. Inspect the target session before acting.";
-      member.status = "waiting";
-      this.recordPermissionReviewOutcome(stored, decision, result, summary, diagnosticApproval);
+      member.status = retiredApproval ? "stopped" : "waiting";
+      if (retiredApproval)
+        this.finishLinkedPermissionRecovery(stored, decision, retirementReason, "coordinator-review", "stop-review", "The request remains with the owner.");
+      else this.recordPermissionReviewOutcome(stored, decision, result, summary, diagnosticApproval);
       this.host.event(stored, "The permission request remains with the user.");
     }, member);
   }
@@ -714,12 +722,14 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
     this.host.operation(stored, "result", async signal => {
       if (coordinator) {
         await assertMemberReadOnly(coordinator.cwd, coordinator.baseCommit, this.host.config.teams?.commandPrefix, signal);
+        if (this.legacyPermissionsRetired()) return { status: "escalated" as const, reason: retirementReason };
         decision.status = "approved";
         decision.reason = summary;
         this.host.save(stored);
       }
       const reason = await this.permissionAnswerInvalidReason(stored, decision, coordinator, signal);
       if (reason) return { status: "escalated" as const, reason };
+      if (this.legacyPermissionsRetired()) return { status: "escalated" as const, reason: retirementReason };
       if (decision.authorityHash !== ownerAuthorityHash(run))
         return { status: "escalated" as const, reason: "The owner's steering or answers changed while the target session was being checked." };
       if (decision.status !== "approved" || !run.permissions || run.permissionsRevokedAt || stored.halt || this.coordinatorExclusion(stored) ||
@@ -742,14 +752,15 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
         if (!decision.coordinatorMemberId && !sourceCoordinatorMemberId)
           return { status: "escalated" as const, reason: "The recorded reviewer assignment for this reused approval is unavailable. The request remains with the user." };
         const receipt = await this.host.manager.answerTeamPermission(decision.targetSessionId, decision.answerRequestId,
-          assignment(target), decision, () => !this.coordinatorExclusion(stored), sourceCoordinatorMemberId);
+          assignment(target), decision, () => !this.legacyPermissionsRetired() && !this.coordinatorExclusion(stored), sourceCoordinatorMemberId);
         return receipt.state === "delivered" && receipt.result === "closed"
           ? { status: "answered" as const, receipt }
           : receipt.state === "uncertain" ? { status: "uncertain" as const, receipt, reason: "The host could not confirm whether the target prompt closed. Inspect the target session before acting." }
             : { status: "escalated" as const, receipt, reason: `The target prompt did not close (${receipt.result ?? receipt.state}). The request remains with the user.` };
       } catch (error) {
         if (refusedBeforeSend(error))
-          return { status: "escalated" as const, reason: "The target prompt changed or became unavailable before the answer, and nothing was sent. The request remains with the user." };
+          return { status: "escalated" as const, reason: this.legacyPermissionsRetired() ? retirementReason :
+            "The target prompt changed or became unavailable before the answer, and nothing was sent. The request remains with the user." };
         return { status: "uncertain" as const, reason: "The host could not confirm whether the target prompt was answered. Inspect the target session before acting." };
       }
     }, result => {
@@ -757,7 +768,7 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
       else decision.reason = "The decision changed while the answer was in flight. Inspect the target session before acting.";
       if ("receipt" in result) decision.receipt = result.receipt;
       if (result.status !== "uncertain") this.host.settleAnswerMark(stored, decision.id);
-      if (coordinator) coordinator.status = "waiting";
+      if (coordinator) coordinator.status = this.legacyPermissionsRetired() ? "stopped" : "waiting";
       this.recordPermissionReviewOutcome(stored, decision, result, summary ?? decision.reason ?? "", false);
       this.host.event(stored, result.status === "answered" ? "A one-shot permission option was delivered and the prompt closed; command execution remains unknown." : "The permission request remains with the user.");
     }, coordinator);

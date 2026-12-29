@@ -8,12 +8,16 @@ import type { Config, Project } from "./types.js";
 import { unseal, writeSealed } from "./vault.js";
 import {
   permissionDelegationActorSchema,
+  permissionDelegationBatchIdentitySchema,
+  permissionDelegationBatchTargetsSchema,
   permissionDelegationMutationRequestSchema,
   permissionDelegationRequestSchema,
   permissionDelegationStoredStateSchema,
   type CoverageResult,
   type PermissionCoverageEntry,
   type PermissionDelegationActor,
+  type PermissionDelegationBatch,
+  type PermissionDelegationBatchResult,
   type PermissionDelegationGroup,
   type PermissionOptOut,
   type WorkspaceDelegationProjectView,
@@ -39,6 +43,13 @@ const conflict = (message: string) => new TeamError(409, "request-conflict", mes
 const notFound = () => new TeamError(404, "project-group-not-found", "This project group does not exist.");
 const projectIds = (group: PermissionDelegationGroup): string[] =>
   [...new Set(group.repos.flatMap(repo => repo.checkouts.map(checkout => checkout.projectId)))];
+
+function uniqueWorkspace(found: PermissionDelegationGroup[]) {
+  if (found.length === 0) throw notFound();
+  if (found.length > 1)
+    throw new TeamError(409, "permission-workspace-ambiguous", "Two workspaces share this id. Regroup so that the id names one workspace, or delegate every workspace.");
+  return found[0]!;
+}
 
 export class PermissionDelegationService {
   private readonly file: string;
@@ -144,8 +155,7 @@ export class PermissionDelegationService {
     return digest({ action, target, request, actor });
   }
 
-  private target(id: string, state: Stored): { found: PermissionDelegationGroup[]; absent: string[] } {
-    const listed = this.groups.list().groups as PermissionDelegationGroup[];
+  private target(id: string, state: Stored, listed: PermissionDelegationGroup[] = this.groups.list().groups) {
     const away = Object.keys(state.entries).filter(projectId => !this.enrolled(projectId));
     const namesake = away.filter(projectId => projectId === id && this.groups.storedHolder(projectId) === undefined);
     let found = listed.filter(group => group.id === id);
@@ -261,16 +271,53 @@ export class PermissionDelegationService {
 
     const candidate = structuredClone(this.state);
     const { found, absent } = this.target(workspaceId, candidate);
-    if (found.length === 0) throw notFound();
-    if (found.length > 1)
-      throw new TeamError(409, "permission-workspace-ambiguous", "Two workspaces share this id. Regroup so that the id names one workspace, or delegate every workspace.");
-    const group = found[0]!;
+    const group = uniqueWorkspace(found);
     const replacedOptOuts = this.applyDelegate(candidate, group, request.direction, actor, this.timestamp());
     this.endEntries(candidate, absent);
     return this.record(candidate, request.requestId, fingerprint, {
       view: this.view(group, candidate),
       replacedOptOuts: replacedOptOuts.sort(),
     });
+  }
+
+  delegateBatch<M>(
+    input: { requestId: string; fingerprint: string } & (
+      PermissionDelegationBatch<M> | { prepare: (workspaces: WorkspaceDelegationView[]) => PermissionDelegationBatch<M> }
+    ),
+    actorInput: { deviceId: string },
+  ): PermissionDelegationBatchResult<M> & { replayed: boolean } {
+    this.settle();
+    const request = permissionDelegationBatchIdentitySchema.parse({ requestId: input.requestId, fingerprint: input.fingerprint });
+    const actor = permissionDelegationActorSchema.parse(actorInput);
+    const fingerprint = this.fingerprint("delegateBatch", undefined, request, actor);
+    const replay = this.replay<PermissionDelegationBatchResult<M>>(request.requestId, fingerprint);
+    if (replay) return { ...replay, replayed: true };
+
+    const listed = this.groups.list().groups;
+    const batch = "prepare" in input ? input.prepare(listed.map(group => this.view(group, this.state))) : input;
+    const targets = permissionDelegationBatchTargetsSchema.parse(batch.workspaces);
+    const seen = new Set<string>();
+    const resolved = targets.map(({ workspaceId, direction }) => {
+      const { found, absent } = this.target(workspaceId, this.state, listed);
+      const group = uniqueWorkspace(found);
+      if (group.id !== workspaceId) throw notFound();
+      if (seen.has(workspaceId)) throw new TeamError(409, "permission-workspace-ambiguous", "List each workspace only once.");
+      seen.add(workspaceId);
+      return { group, direction, absent };
+    });
+    const candidate = structuredClone(this.state);
+    const at = this.timestamp();
+    const replacedOptOuts: string[] = [];
+    for (const { group, direction, absent } of resolved) {
+      replacedOptOuts.push(...this.applyDelegate(candidate, group, direction, actor, at));
+      this.endEntries(candidate, absent);
+    }
+    const result = this.record(candidate, request.requestId, fingerprint, {
+      views: resolved.map(({ group }) => this.view(group, candidate)),
+      replacedOptOuts: replacedOptOuts.sort(),
+      metadata: batch.metadata,
+    });
+    return { ...result, replayed: false };
   }
 
   delegateAll(

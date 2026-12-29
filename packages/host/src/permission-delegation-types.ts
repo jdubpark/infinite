@@ -20,6 +20,26 @@ export const permissionDelegationMutationRequestSchema = z.object({
   requestId: z.uuid(),
 }).strict();
 
+export const permissionDelegationBatchIdentitySchema = permissionDelegationMutationRequestSchema.extend({
+  fingerprint: z.string(),
+});
+
+export const permissionDelegationBatchTargetsSchema = z.array(z.strictObject({
+  workspaceId: permissionProjectIdSchema,
+  direction: permissionDelegationRequestSchema.shape.direction,
+}));
+
+export type PermissionDelegationBatch<M> = {
+  workspaces: z.input<typeof permissionDelegationBatchTargetsSchema>;
+  metadata: M;
+};
+
+export type PermissionDelegationBatchResult<M> = {
+  views: WorkspaceDelegationView[];
+  replacedOptOuts: string[];
+  metadata: M;
+};
+
 export interface PermissionCoverageEntry {
   projectId: string;
   act: "delegate" | "onboarding";

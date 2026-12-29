@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ActivityIndicator, Alert, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
+import { cycleMembers } from "@infinite/attention";
 import { api, connectionKey, type Connection, type GoalAssessment, type GoalMetricsView, type Me } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import { Button } from "../../components/Button";
@@ -26,7 +27,7 @@ import { TeamUsageCard } from "./TeamUsage";
 import { ASSESSMENT_LABEL, awaitsProvisionalAnswer, countsText, newestVerdictId, outcomeParts, ownerOutcomeLabel, resultText, type AssessedGoal } from "./goal-verdicts";
 import { CycleCriteria, GoalCriteriaPanel } from "./GoalCriteriaPanel";
 import { missionExtendChoices } from "../board/model";
-import { cycleMembers, READERS_NOTE } from "./goal-limits";
+import { READERS_NOTE } from "./goal-limits";
 
 export function GoalDetail({ connection, id }: { connection: Connection; id: string }) {
   const router = useRouter();

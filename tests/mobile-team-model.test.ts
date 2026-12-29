@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { approvalOwner, blockedTeamsFirst, canContinueBlockedTeam, canResumeBlockedTeam, goalControls, goalCounts, goalGroup, groupRuns, memberPlace, newer, nextCycleText, openDecisions, pendingApprovals, taskKind, teamControls, teamGroup, teamKind, teamPhases, workerStatus, type PermissionDecision, type ProductGoal, type TeamMember, type TeamTask, type TeamView } from "../apps/mobile/src/features/teams/model.ts";
-import { CADENCE, cycleMembers, LIMITS, runFields, spendLimitLines, type LimitKey } from "../apps/mobile/src/features/teams/goal-limits.ts";
+import { CADENCE, LIMITS, runFields, spendLimitLines, type LimitKey } from "../apps/mobile/src/features/teams/goal-limits.ts";
 import type { FuseScopeView, FuseView } from "../apps/mobile/src/features/halt/FuseBanner.tsx";
 import { parseGoalCreateBody } from "../packages/host/src/objective-input.ts";
 import { age, initials } from "../apps/mobile/src/status.ts";
@@ -264,7 +264,6 @@ test("a standing goal shows its scheduled time, says when new input can start it
   const cycle = { teamId: "t", cycle: 41, goalRevision: 1, status: "ready-for-review", startedAt: "2026-01-01T00:00:00.000Z", memberCount: 4 } as ProductGoal["cycles"][number];
   assert.equal(goalCounts(goal({ maxRuns: undefined, standing: { shape: "objective", cadenceMinutes: 1440 }, cycles: [cycle], memberCount: 160 })), "41 cycles · standing · 160 agent attempts, readers not counted");
   assert.equal(goalCounts(goal({ cycles: [cycle], memberCount: 4 })), "1/3 cycles · 4/24 agents");
-  assert.deepEqual([4, 60, 200].map(cycleMembers), [4, 60, 60], "the host never grants a standing cycle more than 60 ordinary attempts");
 });
 
 test("an agent row says Sprite or Host once the member has a place, and nothing while it waits", () => {

@@ -11,8 +11,6 @@ export const LIMITS = [
   { key: "maxMembers", label: "Maximum agent members", min: 4, max: 200, initial: 24 },
 ] as const;
 export const CADENCE = { label: "Minutes between cycle starts", min: 30, max: 10080, initial: 1440 };
-export const CYCLE_MEMBERS = 60;
-export const cycleMembers = (maxMembers: number | string) => Number(maxMembers) > CYCLE_MEMBERS ? CYCLE_MEMBERS : maxMembers;
 export const READERS_NOTE = "Readers are read-only agents with a separate allowance. They are not counted here, and their usage still counts as spending.";
 export type LimitKey = (typeof LIMITS)[number]["key"];
 

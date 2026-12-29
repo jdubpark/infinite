@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { StyleSheet, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
 import * as Crypto from "expo-crypto";
-import { creationCriteria, draftNeedsPromotion, draftOfInput, objectiveRefusal } from "@infinite/attention";
+import { creationCriteria, CYCLE_MEMBERS, cycleMembers, draftNeedsPromotion, draftOfInput, objectiveRefusal } from "@infinite/attention";
 import { api, ApiError, connectionKey, type Connection, type Me, type ProjectGroupList } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import { checkoutsOf, groupContaining, preferredCheckout, visibleGroups } from "../projects/model";
@@ -18,7 +18,7 @@ import { ChoicePicker, Disclosure, EvaluatorOverlapNotice, LineupView, t } from 
 import { CheckRow, CreateCriteria } from "./GoalCriterionFields";
 import type { GoalCreationWithCriteria } from "./goal-criteria-requests";
 import { criterionNumberError, draftForCheckout, polledCheckout, type CheckoutDraft } from "./goal-criteria-view";
-import { CADENCE, CYCLE_MEMBERS, cycleMembers, inRange, LIMITS, limitNumber, raiseCeiling, READERS_NOTE, runFields, spendLimitLines, type LimitKey } from "./goal-limits";
+import { CADENCE, inRange, LIMITS, limitNumber, raiseCeiling, READERS_NOTE, runFields, spendLimitLines, type LimitKey } from "./goal-limits";
 
 const inFlight = new Set<string>();
 
@@ -140,6 +140,7 @@ export function GoalCreate({ connection }: { connection: Connection }) {
       editable={!locked} keyboardType="number-pad" style={[t.input, s.number]} />
   </View>;
   const cadenceMinutes = limitNumber(cadence);
+  const memberLimit = limitNumber(limits.maxMembers);
   return <View style={s.fill}>
     <TopBar backLabel="Goals" onBack={() => router.canGoBack() ? router.back() : router.replace({ pathname: "/(tabs)/sessions", params: { machine, view: "goals" } })} right={<Text style={t.note} numberOfLines={1}>{connection.label || "Selected machine"}</Text>} />
     <FormScrollView dictation={dictation} contentContainerStyle={s.body}
@@ -188,7 +189,7 @@ export function GoalCreate({ connection }: { connection: Connection }) {
         <CreateCriteria drafts={criteria} checks={selectedProject?.team?.checks ?? []} promote={promote} pending={pending} disabled={locked || !projectId}
           change={value => updateCheckout({ criteria: value })} changePromote={value => updateCheckout({ promote: value })} />
       </Disclosure>
-      <Disclosure title={`Work limits · ${keepGoing ? "each cycle" : `${limits.maxRuns} cycles`} · ${limits.maxMinutes} min · ${keepGoing ? cycleMembers(limits.maxMembers) : limits.maxMembers} agents`}>
+      <Disclosure title={`Work limits · ${keepGoing ? "each cycle" : `${limits.maxRuns} cycles`} · ${limits.maxMinutes} min · ${keepGoing && memberLimit ? cycleMembers(memberLimit) : limits.maxMembers} agents`}>
         {LIMITS.filter(limit => !keepGoing || limit.key !== "maxRuns").map(limit => limitRow(limit, limits[limit.key], value => setLimits(previous => raiseCeiling(previous, limit.key, value))))}
         <Text style={t.note}>{keepGoing ? `Limits apply to each cycle, and a cycle never gets more than ${CYCLE_MEMBERS} agents. The goal has no cycle limit and no deadline.` : "Limits cover the whole goal. The deadline starts when the host accepts it; pausing does not extend it."} An extension applies only while an agent is active, and the total ceiling caps every extension. Use 0 to disable extensions.</Text>
         <Text style={t.note}>{READERS_NOTE}</Text>

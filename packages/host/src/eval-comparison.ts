@@ -1,4 +1,5 @@
 import { Worker } from "node:worker_threads";
+import { replyDeadline } from "./deadline.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import type { EvidenceDb, EvidenceTx } from "./evidence/types.js";
 import { areaNames, priorCells, writePriors, type PriorTask } from "./eval-priors.js";
@@ -24,6 +25,7 @@ const HOLDOUT_SQL = "SELECT t.task_id" + TASK_GROUPS_SQL + " AND r.holdout = 1";
 const DAY_MS = 86_400_000;
 const TASKS_MAX = 200;
 const TRIALS_PER_TASK_DEFAULT = 3;
+const WORKER_TIMEOUT_MS = 60_000;
 const OTHER_AREA = "other";
 const UNREADABLE_LOG = "Eval report unreadable.";
 
@@ -86,28 +88,10 @@ type Stats = ComparisonStats | "unreadable";
 type Draft = { input: StatInput; details: Omit<ComparisonReport, keyof ComparisonStats> };
 type Priors = { jobId: string; projectId: string; cells: ReturnType<typeof priorCells> };
 type Prepared = { report?: Draft | "unreadable"; unreadable: boolean; priors?: Priors };
-type Pending = { input: StatInput; finish: (stats: Stats) => Step };
+type Pending = { jobId: string; input: StatInput; finish: (stats: Stats) => Step };
 
 function runStats(input: StatInput): Stats {
   try { return comparisonStats(input); } catch { return "unreadable"; }
-}
-
-function workerStats(input: StatInput): Promise<Stats> {
-  const source = import.meta.url.endsWith(".ts");
-  return new Promise<Stats>((resolve, reject) => {
-    const worker = new Worker(new URL(source ? "./eval-stats-worker.ts" : "./eval-stats-worker.js", import.meta.url), {
-      workerData: input,
-      execArgv: source ? ["--import", import.meta.resolve("tsx")] : [],
-    });
-    let result: Stats | undefined;
-    worker.once("message", (stats: Stats) => { result = stats; });
-    worker.once("messageerror", reject);
-    worker.once("error", reject);
-    worker.once("exit", code => {
-      if (code === 0 && result !== undefined) resolve(result);
-      else reject(new Error("Eval worker exited without statistics"));
-    });
-  });
 }
 
 function buildReport(db: EvidenceDb, due: DueRow, payload: TrialJobPayload, project: Project | undefined, at: string): Draft | "unreadable" {
@@ -196,6 +180,8 @@ export class ComparisonPass {
   private readonly store: EvidenceStore;
   private readonly config: Pick<Config, "projects">;
   private readonly now: () => string;
+  private readonly failedOnce = new Set<string>();
+  private worker?: Worker;
   private closed = false;
 
   constructor(options: { store: EvidenceStore; config: Pick<Config, "projects">; now?: () => string }) {
@@ -205,7 +191,39 @@ export class ComparisonPass {
   }
 
   close(): void {
+    if (this.closed) return;
     this.closed = true;
+    void this.worker?.terminate();
+    this.failedOnce.clear();
+  }
+
+  private async workerStats(input: StatInput): Promise<Stats> {
+    const source = import.meta.url.endsWith(".ts");
+    const worker = new Worker(new URL(source ? "./eval-stats-worker.ts" : "./eval-stats-worker.js", import.meta.url), {
+      workerData: input,
+      execArgv: source ? ["--import", import.meta.resolve("tsx")] : [],
+    });
+    this.worker = worker;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await new Promise<Stats>((resolve, reject) => {
+        timer = replyDeadline(WORKER_TIMEOUT_MS, () => reject(new Error("Eval statistics timed out")));
+        let result: Stats | undefined;
+        worker.once("message", (stats: Stats) => { result = stats; });
+        worker.once("messageerror", reject);
+        worker.once("error", reject);
+        worker.once("exit", code => {
+          if (code === 0 && result !== undefined) resolve(result);
+          else reject(new Error("Eval worker exited without statistics"));
+        });
+      });
+    } catch (error) {
+      if (!this.closed) void worker.terminate();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      this.worker = undefined;
+    }
   }
 
   step(): Step {
@@ -218,20 +236,25 @@ export class ComparisonPass {
   }
 
   async stepAsync(): Promise<Step> {
+    if (this.closed) return "idle";
+    if (this.worker) return "waiting";
     try {
       const pending = this.next();
       if (typeof pending === "string") return pending;
       let stats: Stats;
       try {
-        stats = await workerStats(pending.input);
+        stats = await this.workerStats(pending.input);
+        this.failedOnce.delete(pending.jobId);
       } catch {
         if (this.closed) return "idle";
-        const source = import.meta.url.endsWith(".ts");
         if (!workerFailureLogged) {
           workerFailureLogged = true;
-          console.warn(source ? "Eval worker unavailable. Computing statistics synchronously." : "Eval worker unavailable. The host will retry.");
+          console.warn("Eval worker unavailable. The host computes statistics synchronously after two failures for a job.");
         }
-        if (!source) return "waiting";
+        if (!this.failedOnce.delete(pending.jobId)) {
+          this.failedOnce.add(pending.jobId);
+          return "waiting";
+        }
         stats = runStats(pending.input);
       }
       return pending.finish(stats);
@@ -259,6 +282,7 @@ export class ComparisonPass {
     const draft = prepared.report;
     if (!draft || draft === "unreadable") return this.report(due, at, prepared, draft);
     return {
+      jobId: due.job_id,
       input: draft.input,
       finish: stats => stats === "unreadable"
         ? this.report(due, at, { unreadable: true }, "unreadable")

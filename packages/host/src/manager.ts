@@ -8,7 +8,7 @@ import { prepareAntigravityMissionMcp } from "./antigravity-launch.js";
 import { assertFreshAntigravityProfile, assertFreshNativeContext, launchModel, nativeResumeArgs } from "./context-continuation.js";
 import { handoffNativePrompt, handoffPathsOverlap } from "./handoff-types.js";
 import { spawn } from "node:child_process";
-import { readFileSync, mkdirSync, readdirSync, existsSync, rmSync, realpathSync, statSync } from "node:fs";
+import { readFileSync, mkdirSync, readdirSync, existsSync, rmdirSync, rmSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
@@ -351,6 +351,7 @@ export class Manager {
   }
   createTeamSession(request: CreateSession, team: TeamAssignment, cwd: string, modelProfile?: TeamModelProfile, workspaceRoot?: string, workspaceTrusted = false,
     header: TeamLaunchScope & { purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity; configId?: string } = {}, github?: GithubGrantScope): Promise<Session & WorkerState> {
+    if (header.sprite) try { this.fuse?.started(request.requestId); } catch {}
     if (!this.config.teams || request.nativeArgs !== undefined || request.localUi || request.workspace || request.resumedFrom)
       throw new ContentError("Team sessions require a configured team workspace and managed launch", 400);
     if (hasHostLaunchFields(request))
@@ -894,6 +895,7 @@ export class Manager {
           throw new TeamError(409, "halted", haltReason(admission.halted));
         }
         if (!admission.ok) throw new TeamError(409, "fuse-open", fuseReason("open" in admission ? admission.open : "write-failed"));
+        if (sprite && !admission.repeat) try { this.fuse.started(id); } catch {}
       }
       if (!request.team && [...this.handoffProjects.values()].some(path => handoffPathsOverlap(path, realpathSync(project.path)))) throw new ContentError("This project is capturing an accepted team handoff");
       if (sprite && (!request.team || !plan || !this.sprites || plan.provider !== request.provider || executionIdentity !== "production"))
@@ -973,8 +975,7 @@ export class Manager {
       if (request.team?.role === "mission-coordinator" && request.provider === "antigravity") prepareAntigravityMissionMcp(session.cwd, scope?.missionReadPaths);
       if (openCode?.major === 2 && openCodeLaunch)
         openCodeMemberEnv = await prepareOpenCodeMemberIsolation(openCodeLaunch, cwd, dir);
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      this.index.changed(id, "created");
+      if (remote || !request.team) mkdirSync(dir, { recursive: true, mode: 0o700 });
       const githubScope = remote ? undefined : sessionGithubScopeFor({ team: Boolean(request.team), origin: github, repository: projectGithubRepository(project), executionIdentity });
       const githubGrant = remote ? undefined : sessionGithubGrant(this.config, githubScope, { sessionId: id, projectId: request.projectId }), codexTraceRoot = remote ? undefined : prepareMemberTrace(this.config, id, request.provider, request.team, launchProfile);
       const input = {
@@ -985,10 +986,18 @@ export class Manager {
         ...(headless?.bootstrap ? { permissionChannel: { socket: this.headlessChannel?.primarySocketPath?.() ?? headless.bootstrap.socket } } : {}),
         ...(githubGrant ? { github: githubGrant } : {}), ...(codexTraceRoot ? { codexTraceRoot } : {}),
       };
-      const start = () => {
-        writeSealed(join(dir, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint });
-        if (request.team) try { this.fuse?.started(id); } catch {}
-        return this.startWorker(input);
+      const start = async () => {
+        const publish = () => {
+          this.index.changed(id, "created");
+          writeSealed(join(dir, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint });
+        };
+        if (request.team && !sprite) {
+          await this.startWorker(input, publish);
+          try { this.fuse?.started(id); } catch {}
+        } else {
+          publish();
+          await this.startWorker(input);
+        }
       };
       if (remote) await new SpriteWorkerStarts(dir, this.key, id).launch(input, start);
       else await start();
@@ -1003,9 +1012,13 @@ export class Manager {
       this.index.changed(id);
       if (!sprite) this.pendingCreates.delete(id.toLowerCase());
       removeOpenCodeMemberConfig(openCodeMemberEnv);
+      if (openCodeMemberEnv && request.team && !sprite && !existingId) {
+        try { rmdirSync(dir); this.index.changed(id, "removed"); } catch {}
+      }
     }
   }
-  private async startWorker({ hooks, ...input }: Omit<OpenCodeMemberBootstrap, "stateDir" | "runDir" | "socketDir" | "key" | "codeMode" | "attention"> & { hooks: OpenCodeMemberBootstrap["attention"]["hooks"] }) {
+  private async startWorker({ hooks, ...input }: Omit<OpenCodeMemberBootstrap, "stateDir" | "runDir" | "socketDir" | "key" | "codeMode" | "attention"> & { hooks: OpenCodeMemberBootstrap["attention"]["hooks"] },
+    beforeBootstrap?: () => void) {
     this.index.changed(input.session.id);
     const { stateDir, runDir, attention } = this.config;
     const bootstrap: OpenCodeMemberBootstrap = {
@@ -1021,16 +1034,18 @@ export class Manager {
       cwd: fileURLToPath(new URL("../../../", import.meta.url)),
     });
     child.on("error", () => {});
+    if (!child.pid) throw new Error(input.sprite ? "The Sprite worker did not start" : "The worker did not start");
     child.stdin.on("error", () => {});
     child.unref();
     if (input.openCodeMemberEnv) child.once("close", removeOpenCodeMemberConfig.bind(null, input.openCodeMemberEnv));
     try {
       if (input.sprite) {
-        if (!child.pid) throw new Error("The Sprite worker did not start");
         const id = input.session.id;
         await new SpriteWorkerStarts(join(stateDir, "sessions", id), this.key, id).starting(child.pid, bootstrap);
       }
-      child.stdin.end(JSON.stringify(bootstrap));
+      const body = JSON.stringify(bootstrap);
+      beforeBootstrap?.();
+      child.stdin.end(body);
     } catch (error) { child.stdin.destroy(); throw error; }
   }
   handoffRequest(id: string) {

@@ -50,7 +50,7 @@ type IdentifiedRow = Row & { id: string };
 
 export function sessionSlotCount(
   listed: readonly IdentifiedRow[], unreadable: readonly IdentifiedRow[], pending: ReadonlyMap<string, LaunchOwner | undefined>,
-  sprites?: { ledger: Pick<SpriteLedger, "get" | "records"> }, attaching?: LaunchOwner,
+  sprites?: { ledger: Pick<SpriteLedger, "get" | "activeRecords"> }, attaching?: LaunchOwner,
 ) {
   const active = new Set(pending.keys());
   for (const row of [...admissionSessions(listed, sprites, false), ...admissionSessions(unreadable, sprites)])
@@ -61,7 +61,7 @@ export function sessionSlotCount(
     if (runtime?.transport === "sprite") attached.set(runtime.sprite.name, team);
   const reserved = [...pending.values(), attaching];
   let recovered = 0;
-  for (const { name, state, owner } of sprites.ledger.records()) {
+  for (const { name, state, owner } of sprites.ledger.activeRecords()) {
     if (owner.kind !== "team-member" || (state !== "creating" && state !== "live")) continue;
     const team = attached.get(name);
     if (attached.has(name) && (!team || team.runId === owner.runId && team.memberId === owner.memberId)) continue;

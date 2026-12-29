@@ -107,6 +107,7 @@ export class UsageService {
   private ticking = false;
   private imported = false;
   private tickFailed = false;
+  private usageRevision = 0;
   private lastReconciledAt?: number;
   private backlogOffset = 0;
   private readonly clock: () => number;
@@ -151,13 +152,14 @@ export class UsageService {
   onUpdated(listener: () => void) { this.onWritten = listener; }
 
   available(): boolean { return this.storeReady() && !this.tickFailed; }
+  get revision(): number { return this.usageRevision; }
   markReconciliationFailed(): void { this.tickFailed = true; }
   readable(): boolean {
     if (!this.available()) return false;
     try { this.store.read(db => importState(db)); return true; } catch { return false; }
   }
   private write<T>(fn: (tx: EvidenceTx) => T): T {
-    try { return this.store.write(fn); } finally { this.queries.invalidate(); }
+    try { return this.store.write(fn); } finally { this.queries.invalidate(); this.usageRevision++; }
   }
   private writeUsagePage(fn: (tx: EvidenceTx) => "changed" | "unchanged" | "refused") {
     try { return this.write(fn); } catch (error) {
@@ -862,7 +864,7 @@ export class UsageService {
 
   spendWindow(input: { scope: "host" | "project"; projectId?: string; sinceMs: number; now: number }): FuseSpendSample {
     const { scope, projectId, sinceMs, now } = input;
-    if (!this.available() || (this.lastReconciledAt !== undefined && now - this.lastReconciledAt > this.reconcileStaleMs)) {
+    if (!this.available() || this.lastReconciledAt === undefined || now - this.lastReconciledAt > this.reconcileStaleMs) {
       return { tokens: 0, listUsd: 0, spentUsd: 0, unmeasuredSessions: 0, available: false };
     }
     let data: Snapshot;
@@ -895,10 +897,8 @@ export class UsageService {
       const records = data.bySession.get(s.sessionId);
       if (!sessionOverlaps(s, sinceMs, now + 1)) continue;
       const sessionUnmeasured = !measured(s) || partial(s) || this.ingestionGaps.has(s.sessionId);
-      if (sessionUnmeasured) {
-        recordedSessionIds.add(s.sessionId);
-        unmeasuredSessions++;
-      }
+      if (s.exited || sessionUnmeasured) recordedSessionIds.add(s.sessionId);
+      if (sessionUnmeasured) unmeasuredSessions++;
       if (!measured(s) || !records) continue;
       let unpricedList = false, unpricedSpent = false;
       for (const record of records) {

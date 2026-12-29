@@ -4,7 +4,9 @@ import test, { type TestContext } from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
 import { Blackboard } from "../packages/host/src/evidence/blackboard.js";
 import { persistedDigest, teamSaveSnapshot, TeamSaveTracker, type TeamSaveSnapshot } from "../packages/host/src/team-activity.js";
+import { teamExecutionIdentityRequiredReason } from "../packages/host/src/team-creator.js";
 import { ENTRY_INGEST_MS } from "../packages/host/src/team-entry-ingest.js";
+import { teamSnapshotVersion } from "../packages/host/src/team-list.js";
 import { TeamScheduler } from "../packages/host/src/team-scheduler.js";
 import type { TeamMember, TeamRun } from "../packages/host/src/team-types.js";
 import type { Stored } from "../packages/host/src/teams.js";
@@ -158,7 +160,7 @@ test("TeamService keeps polling entries, usage and limits while a launch holds i
   const limits = t.mock.method(teams["limits"], "reconcile");
   const objectives = teams["objectiveTests"];
   const drains = t.mock.method(objectives, "drain");
-  const launch = gate(), listing = gate(), shutdown = gate(), objectiveRead = gate();
+  const launch = gate(), listing = gate(), shutdown = gate(), objectiveRead = gate(), limitRead = gate();
   let reading = false;
   const readBlobs = objectives["readBlobs"].bind(objectives);
   objectives["readBlobs"] = async (plan, signal) => {
@@ -200,6 +202,9 @@ test("TeamService keeps polling entries, usage and limits while a launch holds i
       if (i === 16) {
         limits.mock.mockImplementationOnce(async () => { throw new Error("Limit write failed"); });
       }
+      if (i === 20) limits.mock.mockImplementationOnce(() => limitRead.wait);
+      if (i === 55) limitRead.release();
+      if (i === 60) ticks.mock.mockImplementationOnce(async () => { throw new Error("Usage read failed"); });
       if (i === 600) {
         const holder = teams["records"].get("fast")!;
         holder.register = { pass: { state: "pending", kind: "check", revision: 1, markedAt: new Date().toISOString() } };
@@ -217,9 +222,14 @@ test("TeamService keeps polling entries, usage and limits while a launch holds i
       const pending = (i >= 8 && i < 14) || i === 600;
       const successes = expectedLists - Number(i >= 4) - Number(pending);
       assert.equal(lists, expectedLists, "the slow list must not overlap another list");
-      assert.equal(failed.mock.callCount(), Number(i >= 4) + Number(i >= 16));
+      assert.equal(failed.mock.callCount(), Number(i >= 4) + Number(i >= 60));
       assert.equal(ticks.mock.callCount(), successes);
-      assert.equal(limits.mock.callCount(), successes);
+      const skippedLimits = Math.max(0, Math.floor(Math.min(i, 55) / 4) - 5);
+      assert.equal(limits.mock.callCount(), successes - skippedLimits, "only one limits pass runs at a time");
+      if ([4, 16, 54, 60, 64].includes(i)) {
+        const sample = usage.spendWindow({ scope: "host", sinceMs: start, now: Date.now() });
+        assert.equal(sample.available, i !== 4 && i !== 60, `spend availability at tick ${i}`);
+      }
     }
     assert.equal(reading, true);
     let idle = false, closed = false;
@@ -247,11 +257,73 @@ test("TeamService keeps polling entries, usage and limits while a launch holds i
     listing.release();
     shutdown.release();
     objectiveRead.release();
+    limitRead.release();
     await teams.close();
     usage.close();
     store.close();
     f.close();
     t.mock.timers.reset();
+  }
+});
+
+test("full and compact snapshots agree on execution identity, isolate edits and refresh after a save or usage write", async t => {
+  const f = schedulerFixture();
+  f.run.status = "blocked";
+  f.run.reason = teamExecutionIdentityRequiredReason;
+  f.run.blockCode = "team-execution-identity-required";
+  f.run.members[0]!.status = "stopped";
+  f.writeTeam();
+  const teams = f.openTeam();
+  const store = openStore(f, f.key);
+  const usage = new UsageService(f.config, f.key, teams["manager"], store);
+  teams.useUsage(usage);
+  const reads = t.mock.method(usage, "member");
+  const snapshots = () => [teams.list(), teams.listItems()] as const;
+  const versions = () => snapshots().map(items => teamSnapshotVersion("teams", { teams: items }));
+  try {
+    for (const items of snapshots()) assert.equal(items[0]!.resumable, true);
+    const initial = versions();
+    f.config.teams!.splitIdentity = true;
+    const blocked = versions();
+    assert.ok(blocked.every(version => version !== undefined));
+    assert.notDeepEqual(blocked, initial);
+    for (const items of snapshots()) {
+      assert.deepEqual([items[0]!.resumable, items[0]!.continuable], [false, false]);
+      items[0]!.members[0]!.title = "Local edit";
+      assert.equal(teamSnapshotVersion("teams", { teams: items }), undefined);
+    }
+    assert.deepEqual(versions(), blocked);
+    for (const items of snapshots()) assert.equal(items[0]!.members[0]!.title, f.run.members[0]!.title);
+    assert.equal(reads.mock.callCount(), 2, "each version reads member usage once across both lists");
+    const stored = teams["records"].get(f.run.id)!;
+    const member = stored.run.members[0]!;
+    member.title = "Saved edit";
+    stored.run.blockCode = "agent-blocked";
+    stored.run.reason = "The agent needs new instructions.";
+    teams["save"](stored);
+    assert.equal(teams.listItems()[0]!.members[0]!.title, member.title);
+    member.title = "Unsaved edit";
+    assert.equal(teams.get(f.run.id).members[0]!.title, "Saved edit");
+    member.title = "Saved edit";
+    assert.notDeepEqual(versions(), blocked);
+    for (const items of snapshots()) assert.equal(items[0]!.continuable, false);
+    f.config.teams!.splitIdentity = false;
+    for (const items of snapshots()) assert.equal(items[0]!.continuable, true);
+    f.journal.append("usage", {
+      provider: "opencode", providerId: "test", modelId: "model", modelSource: "reported", messageId: "message", partId: "part",
+      completedAt: new Date().toISOString(), reportedCost: 0.01, tokens: { input: 7, output: 1, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    });
+    await usage.tick([{
+      ...f.state, id: member.sessionId, provider: "opencode", projectId: f.run.projectId, createdAt: f.run.createdAt,
+      title: member.title, contextVersion: 1, cwd: member.cwd, team: member,
+      teamModelProfile: { provider: "opencode", id: "test", label: "Test", model: "test/model" },
+    }]);
+    for (const items of snapshots()) assert.equal(items[0]!.usage.total.tokens.input, 7);
+  } finally {
+    await teams.close();
+    usage.close();
+    store.close();
+    f.close();
   }
 });
 

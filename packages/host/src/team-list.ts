@@ -8,10 +8,10 @@ type ViewTask = TeamView["tasks"][number];
 type ViewPermissionDecision = NonNullable<TeamView["permissionDecisions"]>[number];
 
 type ViewVersion = {
-  snapshot: TeamView;
+  snapshot: TeamView | TeamListItem;
   version: number;
-  keys: (keyof TeamView)[];
-  getters: Map<keyof TeamView, () => unknown>;
+  keys: string[];
+  getters: Map<string, () => unknown>;
 };
 
 const viewVersions = new WeakMap<object, ViewVersion>();
@@ -26,7 +26,7 @@ function untouched(view: object): ViewVersion | undefined {
     if (key !== keys[index]) return false;
     const property = Object.getOwnPropertyDescriptor(view, key);
     if (!property) return false;
-    if ("value" in property) return Object.is(property.value, entry.snapshot[key]);
+    if ("value" in property) return Object.is(property.value, Reflect.get(entry.snapshot, key));
     const get = entry.getters.get(key);
     return get !== undefined && property.get === get;
   });
@@ -44,10 +44,10 @@ export function teamSnapshotVersion(topic: string, data: unknown): string | unde
   return versions.join(",");
 }
 
-export function copyTeamView(snapshot: TeamView, version: number): TeamView {
+export function copyTeamView<T extends TeamView | TeamListItem>(snapshot: T, version: number): T {
   const view = { ...snapshot };
-  const keys = Object.keys(view) as (keyof TeamView)[];
-  const getters = new Map<keyof TeamView, () => unknown>();
+  const keys = Object.keys(view) as (keyof T & string)[];
+  const getters = new Map<string, () => unknown>();
   for (const key of keys) {
     const value = snapshot[key];
     if (value === null || typeof value !== "object") continue;
@@ -129,13 +129,13 @@ function listWaitReasons(waitReasons: TeamView["waitReasons"]): TeamView["waitRe
 
 export function teamListItem(view: Pick<TeamView, keyof TeamListItem>): TeamListItem {
   const cached = untouched(view);
-  if (!cached) return projectItem(view);
+  if (!cached || !("objective" in cached.snapshot)) return projectItem(view);
   let row = compactViews.get(cached.snapshot);
   if (!row) {
     row = projectItem(cached.snapshot);
     compactViews.set(cached.snapshot, row);
   }
-  return structuredClone(row);
+  return copyTeamView(row, -cached.version);
 }
 
 function projectItem(view: Pick<TeamView, keyof TeamListItem>): TeamListItem {

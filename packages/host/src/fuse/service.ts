@@ -6,7 +6,7 @@ import type { EvidenceModule, EvidenceTx } from "../evidence/types.js";
 import type { Config } from "../types.js";
 import { BASELINE_FILE, type FuseBaseline, mergeBaselines, pruneBaseline, readBaseline, writeBaseline } from "./baseline.js";
 import { DEFAULT_LAUNCHES_PER_HOUR, EXEMPT_ROLES, HOUR_MS, projectLimit, rollingCount, scopeState, utcDay } from "./rules.js";
-import { checkSpendScope, evaluateSpendScope, hasSpendCeilings, readSpendWindow, spendLimitsOf, spendWindowStart, WEEK_MS } from "./spend.js";
+import { checkSpendScope, evaluateSpendScope, hasSpendCeilings, readSpendWindow, spendLimitsOf, type SpendOperation, spendWindowStart, WEEK_MS } from "./spend.js";
 import type {
   FuseAdmission,
   FuseCause,
@@ -193,9 +193,13 @@ export class FuseService implements FuseGate {
     if (!this.load()) this.holdUnmeasurable();
   }
 
+  private operation(): SpendOperation {
+    return { now: this.now(), reader: this.spend, samples: new Map() };
+  }
+
   check(input: { projectId?: string; role?: LaunchRole }): FuseCheck {
     if (input.role !== undefined && EXEMPT_ROLES.has(input.role)) return { state: "closed", exempt: true };
-    return this.checkAll([...this.launches.values()], [...this.trips.values()], input.projectId, this.now());
+    return this.checkAll([...this.launches.values()], [...this.trips.values()], input.projectId, this.operation());
   }
 
   admit(launch: FuseLaunch): FuseAdmission {
@@ -204,10 +208,11 @@ export class FuseService implements FuseGate {
     const prior = this.launches.get(launchId);
     if (prior !== undefined && (prior.state === "admitted" || prior.state === "started")) return { ok: true, launchId, repeat: true };
 
-    const now = this.now();
+    const operation = this.operation();
+    const { now } = operation;
     const launches = [...this.launches.values()];
     const trips = [...this.trips.values()];
-    const check = this.checkAll(launches, trips, projectId, now);
+    const check = this.checkAll(launches, trips, projectId, operation);
     if (check.state === "open") {
       if (!this.authoritative || check.tripId !== undefined || check.cause === "unmeasurable") return { ok: false, launchId, open: check };
       if (check.cause !== "launch-rate" && !check.ownerClose) {
@@ -227,7 +232,7 @@ export class FuseService implements FuseGate {
       const trip: FuseTripRecord = check.scope === "host"
         ? { ...tripBase, scope: "host" }
         : { ...tripBase, scope: "project", projectId: check.projectId! };
-      if (!this.persist(seq, [], [trip])) return { ok: false, launchId, failure: "write-failed" };
+      if (!this.persist(seq, [], [trip], operation)) return { ok: false, launchId, failure: "write-failed" };
       return { ok: false, launchId, open: { ...check, tripId: trip.tripId } };
     }
 
@@ -245,7 +250,7 @@ export class FuseService implements FuseGate {
     };
     const counted = [...launches.filter(item => item.launchId !== launchId), record];
     const changed = this.settle(launches, counted, trips, projectId, now, seq);
-    if (!this.persist(seq, [record], changed)) return { ok: false, launchId, failure: "write-failed" };
+    if (!this.persist(seq, [record], changed, operation)) return { ok: false, launchId, failure: "write-failed" };
     const known = new Set(trips.map(trip => trip.tripId));
     this.admissions.delete(launchId);
     this.admissions.set(launchId, { ...(prior === undefined ? {} : { prior }), opened: changed.filter(trip => !known.has(trip.tripId)).map(trip => trip.tripId) });
@@ -275,7 +280,7 @@ export class FuseService implements FuseGate {
       const trip = trips.get(tripId);
       return trip !== undefined && trip.closedAt === undefined && trip.announcedAt === undefined && trips.delete(tripId);
     });
-    const next = this.pruneForSpend({ version: 1, seq, launches: [...launches.values()], trips: [...trips.values()] }, this.now());
+    const next = this.pruneForSpend({ version: 1, seq, launches: [...launches.values()], trips: [...trips.values()] }, this.operation());
     if (!writeBaseline(this.file, this.key, next)) {
       this.writeFailedAt = this.now();
       return;
@@ -302,7 +307,8 @@ export class FuseService implements FuseGate {
     if (!this.authoritative) return "unmeasurable";
     const scope: FuseScope = input.scope;
     const projectId = input.scope === "project" ? input.projectId : undefined;
-    const now = this.now();
+    const operation = this.operation();
+    const { now } = operation;
     const seq = this.seq + 1;
     const closing: FuseTripRecord[] = [...this.trips.values()]
       .filter(trip => trip.closedAt === undefined && CLOSABLE_CAUSES.has(trip.cause) && trip.scope === scope && (scope === "host" || trip.projectId === projectId))
@@ -333,7 +339,7 @@ export class FuseService implements FuseGate {
     const spendLimits = this.scopeSpendLimits(scope, projectId);
     if (hasSpendCeilings(spendLimits)) {
       for (let pass = 0; pass < 2; pass++) {
-        const spendState = checkSpendScope(launches, workingTrips, scope, projectId, spendLimits, this.spend, now);
+        const spendState = checkSpendScope(launches, workingTrips, scope, projectId, spendLimits, operation);
         if (spendState.state !== "open" || spendState.cause === "unmeasurable") break;
         const closedBase = {
           tripId: randomUUID(),
@@ -356,20 +362,20 @@ export class FuseService implements FuseGate {
     const moved = [...this.launches.values()]
       .filter(launch => launch.admittedAt > now && (scope === "host" || launch.projectId === projectId))
       .map((launch): FuseLaunchRecord => ({ ...launch, admittedAt: now, seq }));
-    return this.persist(seq, moved, closing) ? "closed" : "write-failed";
+    return this.persist(seq, moved, closing, operation) ? "closed" : "write-failed";
   }
 
   view(): FuseView {
-    const now = this.now();
+    const operation = this.operation();
     const launches = [...this.launches.values()];
     const trips = [...this.trips.values()];
     return {
       authoritative: this.authoritative,
       ...(this.writeFailedAt === undefined ? {} : { writeFailedAt: new Date(this.writeFailedAt).toISOString() }),
-      host: this.scopeView(launches, trips, "host", undefined, this.limits.host, now),
+      host: this.scopeView(launches, trips, "host", undefined, this.limits.host, operation),
       projects: this.config.projects.map(project => ({
         projectId: project.id,
-        ...this.scopeView(launches, trips, "project", project.id, projectLimit(this.limits, project.id), now),
+        ...this.scopeView(launches, trips, "project", project.id, projectLimit(this.limits, project.id), operation),
       })),
     };
   }
@@ -379,7 +385,8 @@ export class FuseService implements FuseGate {
   }
 
   interrupts(): FuseInterrupt[] {
-    const now = this.now();
+    const operation = this.operation();
+    const { now } = operation;
     const today = utcDay(now);
     const trips = [...this.trips.values()];
     const announced = new Set(trips.filter(trip => trip.announcedAt !== undefined && utcDay(trip.announcedAt) === today).map(subjectOf));
@@ -407,11 +414,9 @@ export class FuseService implements FuseGate {
           trip => trip.closedAt === undefined && trip.scope === entry.scope && (entry.scope === "host" || trip.projectId === entry.projectId),
         );
         if (hasOpen) continue;
-        if (entry.cause !== "unmeasurable") {
-          const limits = this.scopeSpendLimits(entry.scope, entry.projectId);
-          const current = checkSpendScope([...this.launches.values()], trips, entry.scope, entry.projectId, limits, this.spend, now);
-          if (current.state !== "open" || current.ownerClose || current.cause !== entry.cause || current.window !== entry.window) continue;
-        }
+        const limits = this.scopeSpendLimits(entry.scope, entry.projectId);
+        const current = checkSpendScope([...this.launches.values()], trips, entry.scope, entry.projectId, limits, operation);
+        if (current.state !== "open" || current.ownerClose || current.cause !== entry.cause || current.window !== entry.window) continue;
         due.push({
           tripId,
           scope: entry.scope,
@@ -448,9 +453,10 @@ export class FuseService implements FuseGate {
   }
 
   tick(): boolean {
-    if (!this.authoritative) this.load();
-    else if (this.writeFailedAt !== undefined) this.persist(this.seq + 1, [], []);
-    if (this.authoritative) this.evaluateSpend();
+    const operation = this.operation();
+    if (!this.authoritative) this.load(operation);
+    else if (this.writeFailedAt !== undefined) this.persist(this.seq + 1, [], [], operation);
+    if (this.authoritative) this.evaluateSpend(operation);
     this.prune();
     return this.authoritative;
   }
@@ -515,12 +521,12 @@ export class FuseService implements FuseGate {
     return [...changed.values()];
   }
 
-  private persist(seq: number, launches: FuseLaunchRecord[], trips: FuseTripRecord[]): boolean {
+  private persist(seq: number, launches: FuseLaunchRecord[], trips: FuseTripRecord[], operation = this.operation()): boolean {
     const launchMap = new Map(this.launches);
     for (const launch of launches) launchMap.set(launch.launchId, launch);
     const tripMap = new Map(this.trips);
     for (const trip of trips) tripMap.set(trip.tripId, trip);
-    const next = this.pruneForSpend({ version: 1, seq, launches: [...launchMap.values()], trips: [...tripMap.values()] }, this.now());
+    const next = this.pruneForSpend({ version: 1, seq, launches: [...launchMap.values()], trips: [...tripMap.values()] }, operation);
     if (!writeBaseline(this.file, this.key, next)) {
       this.writeFailedAt = this.now();
       return false;
@@ -537,7 +543,8 @@ export class FuseService implements FuseGate {
     this.trips = new Map(baseline.trips.map(trip => [trip.tripId, trip]));
   }
 
-  private pruneForSpend(baseline: FuseBaseline, now: number): FuseBaseline {
+  private pruneForSpend(baseline: FuseBaseline, operation: SpendOperation): FuseBaseline {
+    const { now } = operation;
     const next = pruneBaseline(baseline, now);
     if (next.launches.length === baseline.launches.length) return next;
     const windows = new Map<string, ReturnType<typeof readSpendWindow>[]>();
@@ -548,7 +555,7 @@ export class FuseService implements FuseGate {
         const limits = this.scopeSpendLimits(scope, projectId);
         periods = [];
         for (const window of ["day", "week"] as const) {
-          if (limits[window]) periods.push(readSpendWindow(this.spend, next.trips, scope, projectId, window, now));
+          if (limits[window]) periods.push(readSpendWindow(operation, next.trips, scope, projectId, window));
         }
         windows.set(key, periods);
       }
@@ -561,8 +568,8 @@ export class FuseService implements FuseGate {
     return next;
   }
 
-  private load(): boolean {
-    const now = this.now();
+  private load(operation = this.operation()): boolean {
+    const { now } = operation;
     const file = readBaseline(this.file, this.key);
     const merged = mergeBaselines(file, this.readStore(), now - WEEK_MS);
     if (merged === undefined) return false;
@@ -581,7 +588,7 @@ export class FuseService implements FuseGate {
       seq: changed ? seq : merged.seq,
       launches,
       trips: [...merged.trips, ...closedHeld],
-    }, now);
+    }, operation);
     if ((changed || file === undefined) && !writeBaseline(this.file, this.key, next)) this.writeFailedAt = now;
     this.authoritative = true;
     this.unmeasurableId = undefined;
@@ -721,24 +728,24 @@ export class FuseService implements FuseGate {
     scope: FuseScope,
     projectId: string | undefined,
     limit: number,
-    now: number,
+    operation: SpendOperation,
   ): FuseOpen | { state: "closed" } {
-    const rateState = scopeState(launches, trips, scope, projectId, limit, now);
+    const rateState = scopeState(launches, trips, scope, projectId, limit, operation.now);
     if (rateState.state === "open") return rateState;
     const spendLimits = this.scopeSpendLimits(scope, projectId);
     if (!hasSpendCeilings(spendLimits)) return rateState;
-    return checkSpendScope(launches, trips, scope, projectId, spendLimits, this.spend, now);
+    return checkSpendScope(launches, trips, scope, projectId, spendLimits, operation);
   }
 
   private checkAll(
     launches: readonly FuseLaunchRecord[],
     trips: readonly FuseTripRecord[],
     projectId: string | undefined,
-    now: number,
+    operation: SpendOperation,
   ): FuseOpen | { state: "closed" } {
-    const host = this.checkScopeState(launches, trips, "host", undefined, this.limits.host, now);
+    const host = this.checkScopeState(launches, trips, "host", undefined, this.limits.host, operation);
     if (host.state === "open" || projectId === undefined) return host;
-    return this.checkScopeState(launches, trips, "project", projectId, projectLimit(this.limits, projectId), now);
+    return this.checkScopeState(launches, trips, "project", projectId, projectLimit(this.limits, projectId), operation);
   }
 
   private holdSpend(open: FuseOpen, now: number): void {
@@ -747,9 +754,9 @@ export class FuseService implements FuseGate {
     if (prior?.cause !== open.cause || prior.window !== open.window) this.spendHolds.set(key, { ...open, openedAt: now });
   }
 
-  private evaluateSpend(): void {
+  private evaluateSpend(operation: SpendOperation): void {
     if (!this.authoritative) return;
-    const now = this.now();
+    const { now } = operation;
     const scopes: [FuseScope, string | undefined][] = [
       ["host", undefined],
       ...this.config.projects.map((project): [FuseScope, string] => ["project", project.id]),
@@ -765,7 +772,7 @@ export class FuseService implements FuseGate {
         this.spendHolds.delete(key);
         continue;
       }
-      const state = checkSpendScope(launches, working, scope, projectId, limits, this.spend, now);
+      const state = checkSpendScope(launches, working, scope, projectId, limits, operation);
       if (state.state === "closed") {
         this.spendHolds.delete(key);
         continue;
@@ -805,15 +812,16 @@ export class FuseService implements FuseGate {
         opened.push(trip);
       }
     }
-    if (opened.length > 0) this.persist(seq, [], opened);
+    if (opened.length > 0) this.persist(seq, [], opened, operation);
   }
 
-  private scopeView(launches: FuseLaunchRecord[], trips: FuseTripRecord[], scope: FuseScope, projectId: string | undefined, limit: number, now: number): FuseScopeView {
+  private scopeView(launches: FuseLaunchRecord[], trips: FuseTripRecord[], scope: FuseScope, projectId: string | undefined, limit: number, operation: SpendOperation): FuseScopeView {
+    const { now } = operation;
     const hour = { launches: rollingCount(launches, trips, scope, projectId, now), limit };
     const rateState = scopeState(launches, trips, scope, projectId, limit, now);
     const spendLimits = this.scopeSpendLimits(scope, projectId);
     const spend = hasSpendCeilings(spendLimits)
-      ? evaluateSpendScope(launches, trips, scope, projectId, spendLimits, this.spend, now)
+      ? evaluateSpendScope(launches, trips, scope, projectId, spendLimits, operation)
       : undefined;
     const state = rateState.state === "open" ? rateState : (spend?.state ?? rateState);
     const periods = spend?.readings ?? {};

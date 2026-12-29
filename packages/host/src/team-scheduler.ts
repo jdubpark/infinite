@@ -10,11 +10,13 @@ const RECONCILE_MS = 2_000;
 const STEP_MS = 500;
 const DRAIN_MS = 500;
 
+type ScheduleLimits = (work: () => Promise<void>) => void;
+
 type SchedulerHost = {
   activeTicks: Set<Promise<unknown>>;
   runIds(): Iterable<string>;
   step(id: string): Promise<void>;
-  reconcile(): Promise<void>;
+  reconcile(scheduleLimits: ScheduleLimits): Promise<void>;
   drain(ingest: boolean): void | Promise<void>;
   warn(scope: string, error: unknown): void;
 };
@@ -35,7 +37,7 @@ export class TeamSessionReconciliation {
     return Math.max(0, max - active);
   }
 
-  async reconcile(manager: Manager, usage: UsageService | undefined, limits: ProviderLimits, now: () => Date): Promise<void> {
+  async reconcile(manager: Manager, usage: UsageService | undefined, limits: ProviderLimits, now: () => Date, scheduleLimits: ScheduleLimits): Promise<void> {
     let rows: Awaited<ReturnType<Manager["list"]>>;
     try {
       rows = await manager.list();
@@ -49,12 +51,7 @@ export class TeamSessionReconciliation {
     } catch {
       usage?.markReconciliationFailed();
     }
-    try {
-      await limits.reconcile(manager, rows.filter(row => !isEvalSession(row)), now());
-    } catch (error) {
-      usage?.markReconciliationFailed();
-      throw error;
-    }
+    scheduleLimits(() => limits.reconcile(manager, rows.filter(row => !isEvalSession(row)), now()));
   }
 }
 
@@ -87,6 +84,7 @@ export class TeamScheduler {
   private pending = this.waiting.values();
   private closed = false;
   private reconciling = false;
+  private reconcilingLimits = false;
   private draining = false;
   private checkingObjectives = false;
   private lastIngestAt?: number;
@@ -133,8 +131,16 @@ export class TeamScheduler {
   private reconcile(): void {
     if (this.closed || this.reconciling) return;
     this.reconciling = true;
-    this.track("reconcile", () => this.host.reconcile(), () => {
+    this.track("reconcile", () => this.host.reconcile(work => this.reconcileLimits(work)), () => {
       this.reconciling = false;
+    });
+  }
+
+  private reconcileLimits(work: () => Promise<void>): void {
+    if (this.closed || this.reconcilingLimits) return;
+    this.reconcilingLimits = true;
+    this.track("provider-limits", work, () => {
+      this.reconcilingLimits = false;
     });
   }
 

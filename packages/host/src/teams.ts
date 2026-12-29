@@ -286,15 +286,16 @@ export class TeamService {
       get usage() { return service.usage; },
       get limits() { return service.limits; },
       get publisher() { return service.publisher; },
+      saveVersion: id => service.activity.version(id),
       currentDate: () => service.currentDate(),
       visible: id => service.visible(id),
       agentEligible: stored => service.agentEligible(stored), agentServes: stored => service.agentServes(stored),
     };
   }
-  private canResume(stored: Stored, linearStatus?: NonNullable<TeamRun["linear"]>["status"], allowRemovedWorkspace?: boolean) { return !missingRunExecutionIdentity(this.config, stored.run) && this.views.canResume(stored, linearStatus, allowRemovedWorkspace); }
-  private canContinue(stored: Stored, linearStatus?: NonNullable<TeamRun["linear"]>["status"], allowRemovedWorkspace?: boolean) { return !missingRunExecutionIdentity(this.config, stored.run) && this.views.canContinue(stored, linearStatus, allowRemovedWorkspace); }
+  private canResume(...args: Parameters<TeamViews["canResume"]>) { return this.views.canResume(...args); }
+  private canContinue(...args: Parameters<TeamViews["canContinue"]>) { return this.views.canContinue(...args); }
   private permissionRecoveryHistory(...args: Parameters<TeamViews["permissionRecoveryHistory"]>) { return this.views.permissionRecoveryHistory(...args); }
-  private view(stored: Stored) { const view = this.views.view(stored); return missingRunExecutionIdentity(this.config, stored.run) ? { ...view, resumable: false, continuable: false } : view; }
+  private view(stored: Stored) { return this.views.view(stored); }
   private save(stored: Stored) {
     const retention = this.retentionState(stored);
     if (this.options?.events) this.emitStatusEvents(stored, retention.statusAt);
@@ -664,7 +665,7 @@ export class TeamService {
       const stored = this.records.get(id);
       if (stored && !this.closed) await this.step(stored);
     }),
-    reconcile: () => this.sessions.reconcile(this.manager, this.usage, this.limits, () => this.currentDate()),
+    reconcile: scheduleLimits => this.sessions.reconcile(this.manager, this.usage, this.limits, () => this.currentDate(), scheduleLimits),
     drain: ingest => {
       this.drainEntries();
       this.scheduler.drainObjectives(this.objectiveTests);

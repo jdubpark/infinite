@@ -171,6 +171,10 @@ export class SpriteLedger {
     return record && structuredClone(record);
   }
 
+  activeRecords(): SpriteRecord[] {
+    return structuredClone([...this.entries.values()]);
+  }
+
   records(): SpriteRecord[] {
     return structuredClone(this.history.reservationOrder(this.entries));
   }

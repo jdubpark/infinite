@@ -9,6 +9,7 @@ const directoryName = "sprites-history";
 const scope = (id: string) => `${directoryName}:${id}`;
 const deletedAt = (record: SpriteRecord) => Date.parse(record.deletedAt!);
 type Segment = { id: string; records: SpriteRecord[]; order: string[]; oldest: number };
+type SegmentNames = { stamp: string; names: Set<string> };
 type ReadRecords = (file: string, key: Buffer, scope: string) => { records: SpriteRecord[]; order?: string[] };
 
 function directoryExists(directory: string): boolean {
@@ -44,6 +45,7 @@ function readSegment(directory: string, id: string, key: Buffer, read: ReadRecor
 }
 
 export class SpriteHistory {
+  private static readonly lookupNames = new WeakMap<Buffer, Map<string, SegmentNames>>();
   private readonly directory: string;
   private readonly index = new Map<string, { record: SpriteRecord; segment: Segment }>();
   private readonly order = new Set<string>();
@@ -70,8 +72,18 @@ export class SpriteHistory {
 
   static lookup(stateDir: string, key: Buffer, name: string, read: ReadRecords): SpriteRecord | undefined {
     const directory = join(stateDir, directoryName);
-    for (const id of segmentIds(directory).reverse()) {
-      const match = readSegment(directory, id, key, read).records.find(row => row.name === name);
+    const files = new Map(segmentIds(directory).reverse().map(id => [join(directory, id + ".sealed"), id]));
+    const index = this.lookupNames.get(key) ?? new Map<string, SegmentNames>();
+    this.lookupNames.set(key, index);
+    for (const file of index.keys()) if (!files.has(file)) index.delete(file);
+    for (const [file, id] of files) {
+      const info = lstatSync(file, { bigint: true });
+      const stamp = [info.dev, info.ino, info.mode, info.size, info.mtimeNs, info.ctimeNs].join(":");
+      const known = index.get(file);
+      if (known?.stamp === stamp && !known.names.has(name)) continue;
+      const { records } = readSegment(directory, id, key, read);
+      index.set(file, { stamp, names: new Set(records.map(row => row.name)) });
+      const match = records.find(row => row.name === name);
       if (match) return match;
     }
     return undefined;

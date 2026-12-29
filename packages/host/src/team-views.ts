@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from "node:util";
 import { accountSettingPrompt, type Prompt } from "@infinite/attention";
 import type { LinearService } from "./linear.js";
 import type { PromptAssignment } from "./notifier.js";
@@ -6,6 +5,7 @@ import type { ProviderLimits } from "./provider-limits.js";
 import { teamLastActivityAt } from "./team-activity.js";
 import { stopFenceLifted } from "./team-command-fence.js";
 import { repairLimitReason } from "./team-consumer.js";
+import { missingRunExecutionIdentity } from "./team-creator.js";
 import { activeMember, boundedRecoveryText, coordinatorPermissionPrompt, livePermissionRecoveryStatuses, permissionRequestCount, type TeamKernel } from "./team-kernel.js";
 import { holdsWorkerSlot } from "./team-launcher.js";
 import { leftoverView } from "./team-leftover.js";
@@ -42,15 +42,25 @@ export type ViewsHost = Pick<TeamKernel, "records" | "commands" | "config" | "as
   readonly usage: UsageService | undefined;
   readonly limits: Pick<ProviderLimits, "active">;
   readonly publisher: Pick<TeamPublisher, "isPublicationPending">;
+  saveVersion?(runId: string): number;
   currentDate(): Date;
   visible(id: string): Stored;
   agentEligible(stored: Stored): boolean;
   agentServes?(stored: Stored): boolean;
 };
 
+type ViewEntry = {
+  key: string;
+  saved?: number;
+  missingIdentity: boolean;
+  version: number;
+  snapshot: ReturnType<TeamViews["snapshot"]>;
+  detail?: TeamView;
+  item?: TeamListItem;
+};
+
 export class TeamViews {
-  private readonly views = new WeakMap<Stored, { input: TeamView; snapshot: TeamView; version: number }>();
-  private readonly rows = new WeakMap<Stored, TeamListItem>();
+  private readonly views = new WeakMap<Stored, ViewEntry>();
 
   constructor(private readonly host: ViewsHost) {}
   canResume(stored: Stored, linearStatus = stored.run.linear?.status, allowRemovedWorkspace = false) {
@@ -67,7 +77,7 @@ export class TeamViews {
       stopReason: run.stopReason,
       linearStatus,
       verificationRecovery,
-    });
+    }) && !missingRunExecutionIdentity(this.host.config, run);
   }
   canContinue(stored: Stored, linearStatus = stored.run.linear?.status, allowRemovedWorkspace = false) {
     const run = stored.run;
@@ -76,7 +86,7 @@ export class TeamViews {
           member.status !== "stopped" && !(member.role === "permission-coordinator" && member.status === "waiting")) ||
         (run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering", "uncertain"].includes(decision.status))) return false;
     if ((run.linearTracking || run.linear) && (!this.host.linear || linearStatus !== "synced")) return false;
-    return true;
+    return !missingRunExecutionIdentity(this.host.config, run);
   }
   permissionRecoveryHistory(run: TeamRun): TeamPermissionRecoveryView[] {
     return selectPermissionRecoveryHistory(run, this.host.records.values(), boundedRecoveryText);
@@ -87,11 +97,31 @@ export class TeamViews {
       || ["paused", "ready-for-review", "merged", "no-change", "blocked", "cancelled"].includes(run.status)) return false;
     return tracking.status === "error" || Boolean(tracking.retryAt) || Date.now() - Date.parse(tracking.checkedAt ?? run.createdAt) > 60000;
   }
-  private viewState(stored: Stored) {
+  private entry(stored: Stored): ViewEntry {
     const run = stored.run;
-    const tracking = this.host.linear?.updateTeam(run, run.linearTracking === true, this.canResume(stored));
+    const prior = this.views.get(stored);
+    const saved = this.host.saveVersion?.(run.id);
+    const missingIdentity = missingRunExecutionIdentity(this.host.config, run);
+    const tracking = !prior || prior.saved !== saved || prior.missingIdentity !== missingIdentity
+      ? this.host.linear?.updateTeam(run, run.linearTracking === true, this.canResume(stored)) : undefined;
     const linear = this.host.linear?.getTeam(run.id) ?? tracking ?? run.linear;
-    const trackingReason = linear && this.trackingHold(stored, linear)
+    const held = this.trackingHold(stored, linear);
+    const now = this.host.currentDate();
+    const providerLimits = this.host.limits.active(now);
+    const publishing = this.host.publisher.isPublicationPending(stored);
+    const usage = this.host.usage;
+    const key = JSON.stringify([saved, linear?.status, linear?.checkedAt, linear?.retryAt, linear?.reason, linear?.issue?.updatedAt, held,
+      usage?.revision, usage?.available(), providerLimits, this.host.commands.has(run.id), publishing, missingIdentity]);
+    if (saved !== undefined && prior?.key === key) return prior;
+    const snapshot = this.snapshot(stored, linear, held, providerLimits, now.getTime(), publishing);
+    const entry = { key, saved, missingIdentity, version: ++nextViewVersion, snapshot };
+    if (saved !== undefined && !snapshot.usage.unavailable) this.views.set(stored, entry);
+    else this.views.delete(stored);
+    return entry;
+  }
+  private viewState(stored: Stored, linear: TeamRun["linear"], held: boolean, providerLimits: TeamView["providerLimits"], now: number) {
+    const run = stored.run;
+    const trackingReason = linear && held
       ? { reason: `New work waits for Linear tracking: ${linear.reason ?? "Linear has not confirmed current requirements."}` }
       : {};
     const resumable = this.canResume(stored, linear?.status);
@@ -100,22 +130,17 @@ export class TeamViews {
     const ready = run.tasks.filter(task => task.status === "pending" && task.dependsOn.every(id => run.tasks.find(item => item.id === id)?.status === "integrated")).length +
       (run.discovery && run.discovery.revision === run.revision && !run.discovery.completedAt ? run.discovery.tasks.filter(task => task.status === "pending").length : 0);
     const workers = { limit: run.parallelism, max: capacityCeiling(run), running: run.members.filter(member => holdsWorkerSlot(member, run.revision)).length, ready };
-    const providerLimits = this.host.limits.active(this.host.currentDate());
-    const waitReasons = describeTeamWaitReasons({ ...run, linear, ...trackingReason }, providerLimits, this.host.currentDate().getTime());
+    const waitReasons = describeTeamWaitReasons({ ...run, linear, ...trackingReason }, providerLimits, now);
     return { linear, ...trackingReason, lastActivityAt: teamLastActivityAt(run), resumable, continuable, withUsage, providerLimits, workers, waitReasons };
   }
   listItem(stored: Stored): TeamListItem {
-    const { withUsage, ...state } = this.viewState(stored);
-    const row = teamListItem({ ...stored.run, ...state, members: withUsage.members, usage: withUsage.rollup });
-    const prior = this.rows.get(stored);
-    if (prior && isDeepStrictEqual(prior, row)) return structuredClone(prior);
-    const snapshot = structuredClone(row);
-    this.rows.set(stored, snapshot);
-    return structuredClone(snapshot);
+    const entry = this.entry(stored);
+    entry.item ??= teamListItem(entry.snapshot);
+    return copyTeamView(entry.item, -entry.version);
   }
-  view(stored: Stored): TeamView {
+  private snapshot(stored: Stored, linear: TeamRun["linear"], held: boolean, providerLimits: TeamView["providerLimits"], now: number, publishing: boolean) {
     const { members: _members, permissionRecovery, permissionDecisions, replay: _replay, ...run } = stored.run;
-    const { withUsage, ...state } = this.viewState(stored);
+    const { withUsage, ...state } = this.viewState(stored, linear, held, providerLimits, now);
     const members = withUsage.members.map(({ prompt: _prompt, contextFeedback: _feedback, nativeSessionId: _nativeSessionId, goalCriteriaPlan: _goalCriteriaPlan,
       continuation: _continuation, turns: _turns, pendingFeedback: _pendingFeedback, ...member }) => member);
     const pending = stored.pending;
@@ -130,15 +155,18 @@ export class TeamViews {
         ...outcome, cause: boundedRecoveryText(outcome.cause), action: boundedRecoveryText(outcome.action),
         decision: boundedRecoveryText(outcome.decision), consequence: boundedRecoveryText(outcome.consequence),
       })) } } : {}),
-      ...(this.host.publisher.isPublicationPending(stored) ? { publishing: true } : {}),
+      ...(publishing ? { publishing: true } : {}),
       ...(pending ? { pendingOperation: buildTeamPendingOperation({ id: pending.id, kind: pending.kind, revision: pending.revision, failure: pending.failure,
         source: pending.search ? undefined : pending.source, census: stored.census?.pendingId === pending.id ? stored.census : undefined }) } : {}),
       ...(stored.leftover ? { leftoverProcesses: leftoverView(stored.leftover) } : {}),
       members, usage: withUsage.rollup, providerLimits: state.providerLimits, workers: state.workers, waitReasons: state.waitReasons,
     } satisfies TeamView;
-    const prior = this.views.get(stored);
-    if (prior && isDeepStrictEqual(prior.input, input)) return copyTeamView(prior.snapshot, prior.version);
-    const detached = structuredClone(input);
+    return structuredClone(input);
+  }
+  view(stored: Stored): TeamView {
+    const entry = this.entry(stored);
+    if (entry.detail) return copyTeamView(entry.detail, entry.version);
+    const detached = entry.snapshot;
     const snapshot: TeamView = {
       ...detached,
       tasks: detached.tasks.map(task => {
@@ -149,9 +177,8 @@ export class TeamViews {
         return { ...task, revision, limitations: taskLimitations(task), ...(usage.length ? { usage: { usd: Math.round(usage.reduce((n, row) => n + row.cost, 0) * 1_000_000) / 1_000_000, unpriced: usage.reduce((n, row) => n + row.pricing.unknown, 0), tokens: usage.reduce((n, row) => n + Object.values(row.tokens).reduce((a, b) => a + b, 0), 0), attempts: attempts.length, profiles: [...new Set(attempts.map(member => member.modelProfile?.id).filter((id): id is string => Boolean(id)))].sort(), coverage: coverage.coverage as "partial" | "complete", ...(coverage.reason ? { coverageReason: coverage.reason } : {}) } } : {}) };
       }),
     };
-    const version = ++nextViewVersion;
-    this.views.set(stored, { input: detached, snapshot, version });
-    return copyTeamView(snapshot, version);
+    entry.detail = snapshot;
+    return copyTeamView(snapshot, entry.version);
   }
   decisionQueueCandidates() { return [...this.host.records.values()].flatMap(stored => {
     const run = stored.run, held = heldWaiting(stored), decisions = run.decisions.filter(item => item.revision === run.revision && !item.answer);

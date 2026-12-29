@@ -81,6 +81,9 @@ function simulate(t: TestContext, seed: number, mutation?: Mutation) {
   const expected = new Map([live, ...old].map(record => [record.name, record]));
   const checkActive = (active: SpriteRecord[]) => {
     assert.deepEqual(read(file, "sprites"), active, "active-only");
+    const snapshot = ledger.activeRecords();
+    assert.deepEqual(snapshot, active, "active-only");
+    if (snapshot[0]?.owner.kind === "golden") snapshot[0].owner.key = "changed";
     for (const record of active) assert.deepEqual(ledger.get(record.name), record, "active-only");
   };
   const reload = () => {
@@ -119,6 +122,17 @@ function simulate(t: TestContext, seed: number, mutation?: Mutation) {
   if (mutation === "lookup") fs.unlinkSync(join(history, first));
   assert.deepEqual(lookup(old[0].name), old[0], "lookup");
   assert.deepEqual(lookup(live.name), live, "lookup");
+  const reads = t.mock.method(fs, "readFileSync");
+  syncBuiltinESMExports();
+  try {
+    assert.equal(lookup(expired.name), undefined, "lookup");
+    assert.deepEqual(lookup(old[0].name), old[0], "lookup");
+    const paths = reads.mock.calls.map(call => call.arguments[0]).filter(path => typeof path === "string" && path.startsWith(history));
+    assert.ok(paths.length <= 1 && paths.every(path => path === join(history, first)), "lookup");
+  } finally {
+    reads.mock.restore();
+    syncBuiltinESMExports();
+  }
   now++;
   ledger.markDeleted(old[0].name);
   expected.delete(old[0].name);
@@ -169,6 +183,7 @@ function simulate(t: TestContext, seed: number, mutation?: Mutation) {
     expected.set(name, deleted);
     checkActive([live]);
     assert.deepEqual(ledger.get(name), deleted, "cold-reload");
+    if (i < 2) assert.deepEqual(lookup(name), deleted, "lookup");
     if (i === 128) {
       const path = join(history, files()[0]);
       frozen = { path, sealed: fs.readFileSync(path) };
@@ -311,9 +326,11 @@ test("the active cap and private authenticated history fail closed", t => {
   const history = join(root, "sprites-history");
   const file = join(history, fs.readdirSync(history)[0]);
   const sealed = fs.readFileSync(file);
+  assert.equal(SpriteLedger.lookup(root, KEY, "missing"), undefined);
   for (const [path, mode] of [[history, 0o700], [file, 0o600]] as const) {
     fs.chmodSync(path, mode | 0o040);
     assert.throws(open, /Sprite ledger is unreadable/);
+    assert.throws(() => SpriteLedger.lookup(root, KEY, "missing"), /Sprite ledger is unreadable/);
     assert.throws(() => SpriteLedger.lookup(root, KEY, name), /Sprite ledger is unreadable/);
     fs.chmodSync(path, mode);
   }
@@ -399,14 +416,16 @@ function comparison(t: TestContext, kind: "compare" | "confirm" = "compare") {
 
 function workerResults(t: TestContext) {
   const messages: unknown[] = [];
+  const exits: Promise<void>[] = [];
   const listen = (worker: Worker) => {
+    exits.push(new Promise(resolve => worker.once("exit", () => resolve())));
     worker.once("message", (result: unknown) => {
       if (result && typeof result === "object" && "pairs" in result) messages.push(result);
     });
   };
   process.on("worker", listen);
   t.after(() => { process.off("worker", listen); });
-  return messages;
+  return { messages, exits };
 }
 
 test("the comparison worker yields to the host and writes byte-identical report data and priors", async t => {
@@ -416,7 +435,7 @@ test("the comparison worker yields to the host and writes byte-identical report 
   const expected = sync.saved();
   assert.ok("pairs" in expected.report && expected.report.pairs[0]?.interval);
   assert.equal(expected.priors.length, 2);
-  const messages = workerResults(t);
+  const { messages } = workerResults(t);
   const pending = background.pass.stepAsync();
   await nextTurn();
   assert.equal(background.saved().stamp, null);
@@ -449,8 +468,28 @@ test("a confirm retries when a task leaves holdout during the bootstrap", async 
   assert.deepEqual(priors.map(row => [row.set_kind, row.tasks]), [["holdout", 47], ["holdout", 47]]);
 });
 
-test("host ticks share one comparison, idle drains it and close discards late results", async t => {
-  const messages = workerResults(t);
+test("two worker timeouts release the job for a synchronous report", async t => {
+  const { pass, saved } = comparison(t);
+  const { messages, exits } = workerResults(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const first = pass.stepAsync();
+  t.mock.timers.tick(60_000);
+  assert.equal(await first, "waiting");
+  assert.equal(saved().stamp, null);
+  const retry = pass.stepAsync();
+  t.mock.timers.tick(60_000);
+  assert.equal(await retry, "reported");
+  await Promise.all(exits);
+  assert.equal(exits.length, 2);
+  assert.equal(messages.length, 0);
+  const { report, stamp, priors } = saved();
+  assert.equal(stamp, NOW);
+  assert.ok("pairs" in report && report.pairs[0]?.interval);
+  assert.equal(priors.length, 2);
+});
+
+test("host ticks share one comparison, idle drains it and close terminates the next worker", async t => {
+  const { messages, exits } = workerResults(t);
   const first = comparison(t);
   first.host.tick();
   first.host.tick();
@@ -461,7 +500,9 @@ test("host ticks share one comparison, idle drains it and close discards late re
   stopped.host.tick();
   stopped.host.close();
   await stopped.host.idle();
-  assert.equal(messages.length, 2);
+  await Promise.all(exits);
+  assert.equal(exits.length, 2);
+  assert.equal(messages.length, 1);
   assert.equal(stopped.saved().stamp, null);
   assert.deepEqual(stopped.saved().priors, []);
   assert.deepEqual(stopped.saved().report, { status: 409, code: "report-not-ready" });

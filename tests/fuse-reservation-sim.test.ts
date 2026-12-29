@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, unlinkSync } from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
-import { BASELINE_FILE } from "../packages/host/src/fuse/baseline.js";
+import { BASELINE_FILE, readBaseline } from "../packages/host/src/fuse/baseline.js";
 import { FuseService } from "../packages/host/src/fuse/service.js";
 import type { FuseLaunch, FusePeriodCeilings, FuseSpendReader } from "../packages/host/src/fuse/types.js";
 import { createFuseSpendReader } from "../packages/host/src/fuse/usage-reader.js";
-import type { Manager } from "../packages/host/src/manager.js";
+import { Manager } from "../packages/host/src/manager.js";
 import type { Config } from "../packages/host/src/types.js";
 import { UsageService, type UsageSessionRow } from "../packages/host/src/usage-service.js";
 import { rand } from "./outcome-sim-script.js";
@@ -19,6 +19,9 @@ const START = Date.parse("2026-11-13T10:00:00.000Z");
 const STALE_MS = 1000;
 const CAUSE = { tokens: "tokens", listUsd: "list-usd", spentUsd: "spent-usd" } as const;
 const mutations = {
+  "never-reconciled": "the reader reports available before the first successful tick",
+  "failed-start": "a failed worker start consumes a reservation",
+  "empty-exit": "the ledger misses a fully covered exit with no usage records",
   burst: "an ordinary launch bypasses a full scope",
   retry: "a duplicate request uses a new launch ID",
   ledger: "a usage reader drops the IDs of recorded sessions",
@@ -64,12 +67,17 @@ async function simulate(seed: number, mutation?: Invariant) {
   const charges = new Map<string, Charge>();
   const sessions = new Set<string>();
   const journal = new Map<string, { tokens: number; at: number }>();
+  const emptyExits = new Set<string>();
   let now = START, step = 0, serial = 0;
-  let available = true;
+  let available = false;
   const clock = () => now;
   const where = (name: Invariant) => `${name}: FUSE_SIM_SEED=${seed} step ${step} ${target} ${window} ${metric}`;
   const manager = {
     events(id: string, after: number) {
+      if (after === 0 && emptyExits.has(id)) {
+        const data = { coverage: "complete", finalDrain: "complete" };
+        return { events: [{ seq: 1, type: "usage-coverage", at: new Date(now).toISOString(), data }], cursor: 1, more: false };
+      }
       const record = journal.get(id);
       if (!record || after > 0) return { events: [], cursor: after, more: false };
       const at = new Date(record.at).toISOString();
@@ -88,7 +96,12 @@ async function simulate(seed: number, mutation?: Invariant) {
       now: clock, reconcileStaleMs: mutation === "stale" ? Infinity : STALE_MS,
     });
     const read = createFuseSpendReader(usage);
-    const spend: FuseSpendReader = mutation === "ledger" ? input => ({ ...read(input), recordedSessionIds: undefined }) : read;
+    const spend: FuseSpendReader = input => {
+      const sample = read(input);
+      if (mutation === "never-reconciled") return { ...sample, available: true };
+      if (mutation === "ledger") return { ...sample, recordedSessionIds: undefined };
+      return sample;
+    };
     const fuse = new FuseService({
       config, key, store, spend, now: clock,
       sessionExists: id => mutation !== "restart" && sessions.has(id),
@@ -193,7 +206,7 @@ async function simulate(seed: number, mutation?: Invariant) {
     available = true;
     check("ledger");
   }
-  function restart(source: "both" | "file" | "store" = "both") {
+  async function restart(source: "both" | "file" | "store" = "both") {
     live.usage.close();
     if (source === "file") live.store.write(tx => { tx.run("DELETE FROM fuse_launches"); });
     live.store.close();
@@ -204,13 +217,14 @@ async function simulate(seed: number, mutation?: Invariant) {
       if (sessions.has(id)) charge.phase = "started";
       else charges.delete(id);
     }
-    available = true;
-    check("restart");
+    available = false;
+    check("never-reconciled");
+    await reconcile("restart");
   }
-  async function reconcile() {
+  async function reconcile(name: Invariant = "ledger") {
     await live.usage.tick([]);
     available = true;
-    check("ledger");
+    check(name);
   }
   async function fail(name: "failure" | "stale") {
     if (name === "stale") {
@@ -227,8 +241,50 @@ async function simulate(seed: number, mutation?: Invariant) {
   const pickProject = (): Project => target === "host" ? r.pick(["p", "q"] as const) : "p";
   const ids = (phase: Charge["phase"]) => [...charges].filter(([, charge]) => charge.phase === phase).map(([id]) => id);
 
+  async function failedStart() {
+    const id = admit("p", randomUUID());
+    const cwd = join(stateDir, "p");
+    mkdirSync(cwd, { recursive: true });
+    const launcher = new Manager({
+      ...config, enableDemo: true, agents: { demo: { command: process.execPath, args: [] } }, teams: { workspaceDir: stateDir },
+    }, key);
+    launcher.useFuse(live.fuse);
+    launcher["startWorker"] = async () => {
+      if (mutation === "failed-start") live.fuse.started(id);
+      throw new Error("worker spawn failed");
+    };
+    await assert.rejects(launcher.createTeamSession(
+      { requestId: id, projectId: "p", provider: "demo", title: "Test", prompt: "Test" },
+      { runId: randomUUID(), memberId: randomUUID(), role: "implementer", revision: 1 }, cwd,
+    ), /worker spawn failed/);
+    assert.equal(existsSync(join(stateDir, "sessions", id)), false, where("failed-start"));
+    const listed = await launcher.list();
+    assert.ok(!listed.some(row => row.id === id), where("failed-start"));
+    await live.usage.tick(listed);
+    charges.delete(id);
+    check("failed-start");
+    return id;
+  }
+
+  async function emptyExit() {
+    const id = admit("p");
+    start(id);
+    const row = {
+      id, projectId: "p", provider: "opencode", runtime: { nativeUi: "opencode" }, createdAt: new Date(now).toISOString(), status: "running",
+    } as unknown as UsageSessionRow;
+    await live.usage.tick([row]);
+    check("empty-exit");
+    emptyExits.add(id);
+    await live.usage.tick([{ ...row, status: mutation === "empty-exit" ? "running" : "exited" }]);
+    charges.delete(id);
+    check("empty-exit");
+    return id;
+  }
+
   try {
-    check("ledger");
+    check("never-reconciled");
+    admit("p", undefined, "never-reconciled");
+    await reconcile();
     await fail("failure");
     charges.set("prior", { project: "p", at: now, phase: "started" });
     await ingest("prior", 4);
@@ -250,7 +306,7 @@ async function simulate(seed: number, mutation?: Invariant) {
     cancel(second, "refund");
     await ingest(first, unit(target));
     sessions.add(third);
-    restart();
+    await restart();
     await fail("stale");
     await fail("failure");
     const other = admit("q");
@@ -265,25 +321,25 @@ async function simulate(seed: number, mutation?: Invariant) {
       else if (action === 3 && waiting.length) start(r.pick(waiting));
       else if (action === 4 && waiting.length) cancel(r.pick(waiting), r.pick(["release", "refund"] as const));
       else if (action === 5 && started.length) await ingest(r.pick(started), unit(target));
-      else if (action === 6) restart();
+      else if (action === 6) await restart();
       else if (action === 7) await fail(r.pick(["failure", "stale"] as const));
       else if (action === 8 && waiting.length) {
         const id = r.pick(waiting);
         admit(charges.get(id)!.project, id);
       } else check("burst");
     }
-    restart();
+    await restart();
     now = START + 2 * 3_600_000;
     await reconcile();
-    restart();
+    await restart();
     now = START + 49 * 3_600_000;
     await reconcile();
     assert.ok(live.fuse.tick(), where("restart"));
     check("restart");
-    restart(seed & 4 ? "file" : "store");
+    await restart(seed & 4 ? "file" : "store");
     now = START + 7 * DAY;
     await reconcile();
-    restart();
+    await restart();
     now++;
     await reconcile();
     const retry = admit("p");
@@ -296,6 +352,16 @@ async function simulate(seed: number, mutation?: Invariant) {
     assert.equal(live.fuse.view().host.hour.launches, 0, where("retry"));
     start(retry);
     await ingest(retry, 1);
+    const failed = await failedStart();
+    const exited = await emptyExit();
+    await restart();
+    now += 3_600_001;
+    await reconcile();
+    admit("p");
+    const baseline = readBaseline(join(stateDir, BASELINE_FILE), key);
+    assert.ok(baseline, where("restart"));
+    assert.ok(!baseline.launches.some(row => row.launchId === failed), where("failed-start"));
+    assert.ok(!baseline.launches.some(row => row.launchId === exited), where("empty-exit"));
   } finally {
     live.usage.close();
     live.store.close();

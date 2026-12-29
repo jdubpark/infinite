@@ -17,6 +17,12 @@ export const DEFAULT_UNMEASURED_USD_ESTIMATE = 0.50;
 const DAY_MS = 86_400_000;
 export const WEEK_MS = 7 * DAY_MS;
 
+export type SpendOperation = {
+  now: number;
+  reader: FuseSpendReader | undefined;
+  samples: Map<string, FuseSpendSample>;
+};
+
 const SPEND_CAUSES = new Set(["tokens", "list-usd", "spent-usd"]);
 
 const roundUsd = (value: number): number => Math.round(value * 1_000_000) / 1_000_000;
@@ -103,22 +109,23 @@ export function spendWindowStart(
 }
 
 export function readSpendWindow(
-  reader: FuseSpendReader | undefined,
+  { reader, samples, now }: SpendOperation,
   trips: readonly FuseTripRecord[],
   scope: FuseScope,
   projectId: string | undefined,
   window: "day" | "week",
-  now: number,
 ) {
   const { sinceMs, closedAt, closedSeq } = spendBoundary(trips, scope, projectId, window, now);
-  let sample: FuseSpendSample | undefined;
-  try {
-    sample = reader?.({ scope, ...(projectId === undefined ? {} : { projectId }), window, sinceMs, now });
-  } catch {
-    sample = undefined;
-  }
-  if (!sample?.available || sinceMs > now) {
-    sample = { tokens: 0, listUsd: 0, spentUsd: 0, unmeasuredSessions: 0, available: sample?.available === true };
+  const key = `${scope}:${projectId ?? ""}:${window}:${sinceMs}`;
+  let sample = samples.get(key);
+  if (!sample) {
+    try {
+      sample = reader?.({ scope, ...(projectId === undefined ? {} : { projectId }), window, sinceMs, now });
+    } catch {}
+    if (!sample?.available || sinceMs > now) {
+      sample = { tokens: 0, listUsd: 0, spentUsd: 0, unmeasuredSessions: 0, available: sample?.available === true };
+    }
+    samples.set(key, sample);
   }
   const recorded = sample.recordedSessionIds;
   const reserves = (launch: FuseLaunchRecord) => {
@@ -149,17 +156,16 @@ function ceilingCause(ceilings: FusePeriodCeilings, totals: ReturnType<typeof es
 }
 
 function readPeriodSample(
-  reader: FuseSpendReader | undefined,
+  operation: SpendOperation,
   launches: readonly FuseLaunchRecord[],
   trips: readonly FuseTripRecord[],
   scope: FuseScope,
   projectId: string | undefined,
   window: "day" | "week",
   limits: FuseSpendLimits,
-  now: number,
 ): { reading: FusePeriodReading; open?: FuseOpen } {
   const ceilings = limits[window]!;
-  const { sample, reserves } = readSpendWindow(reader, trips, scope, projectId, window, now);
+  const { sample, reserves } = readSpendWindow(operation, trips, scope, projectId, window);
   const { available } = sample;
   let reservations = 0;
   if (available) for (const launch of launches) if (reserves(launch)) reservations++;
@@ -201,14 +207,13 @@ export function evaluateSpendScope(
   scope: FuseScope,
   projectId: string | undefined,
   limits: FuseSpendLimits,
-  reader: FuseSpendReader | undefined,
-  now: number,
+  operation: SpendOperation,
 ): { state: FuseOpen | { state: "closed" }; readings: { day?: FusePeriodReading; week?: FusePeriodReading } } {
   const readings: { day?: FusePeriodReading; week?: FusePeriodReading } = {};
   let openState: FuseOpen | undefined;
   for (const window of ["day", "week"] as const) {
     if (!hasPeriodCeiling(limits[window])) continue;
-    const { reading, open } = readPeriodSample(reader, launches, trips, scope, projectId, window, limits, now);
+    const { reading, open } = readPeriodSample(operation, launches, trips, scope, projectId, window, limits);
     if (!openState || (open?.ownerClose && !openState.ownerClose && openState.cause !== "unmeasurable")) openState = open;
     readings[window] = reading;
   }

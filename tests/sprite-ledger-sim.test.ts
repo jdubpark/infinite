@@ -468,7 +468,7 @@ test("a confirm retries when a task leaves holdout during the bootstrap", async 
   assert.deepEqual(priors.map(row => [row.set_kind, row.tasks]), [["holdout", 47], ["holdout", 47]]);
 });
 
-test("two worker timeouts record an unreadable report without blocking the host thread", async t => {
+test("two worker timeouts release the job for a synchronous report", async t => {
   const { pass, saved } = comparison(t);
   const { messages, exits } = workerResults(t);
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -478,14 +478,14 @@ test("two worker timeouts record an unreadable report without blocking the host 
   assert.equal(saved().stamp, null);
   const retry = pass.stepAsync();
   t.mock.timers.tick(60_000);
-  assert.equal(await retry, "unreadable");
+  assert.equal(await retry, "reported");
   await Promise.all(exits);
   assert.equal(exits.length, 2);
   assert.equal(messages.length, 0);
   const { report, stamp, priors } = saved();
   assert.equal(stamp, NOW);
-  assert.deepEqual(report, { unreadable: true });
-  assert.equal(priors.length, 0);
+  assert.ok("pairs" in report && report.pairs[0]?.interval);
+  assert.equal(priors.length, 2);
 });
 
 test("host ticks share one comparison, idle drains it and close terminates the next worker", async t => {

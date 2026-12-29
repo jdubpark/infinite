@@ -1348,7 +1348,12 @@ async function exitWorker(code: number) {
   process.exit(code);
 }
 
-function fatalExit() {
+function fatalExit(reason?: unknown) {
+  try {
+    const message = (reason instanceof Error ? reason.message : typeof reason === "string" ? reason : "The worker terminated unexpectedly").slice(0, 4000);
+    record({ kind: "error", where: "host", message }, "protocol");
+    persist();
+  } catch {}
   if (!stream) process.exit(1);
   streamStopped = true;
   void stream.stop(0).then(() => process.exit(1));
@@ -1558,7 +1563,7 @@ server.listen(workerSocket, async () => {
       resumeProvider = id => run(localLaunch(headlessResumeProfile(profile, id), ""));
       endSession = () => exited(0, true);
       for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const)
-        process.on(signal, () => { stopStream(0); if (permissionChannel?.waiting()) permissionChannel.retire("stopped"); });
+        process.on(signal, () => { stopStream(); if (permissionChannel?.waiting()) permissionChannel.retire("stopped"); });
       process.on("uncaughtException", fatalExit);
       process.on("unhandledRejection", fatalExit);
       run(launch);

@@ -205,8 +205,12 @@ function consistent(s: SwarmTopologyState): boolean {
   if (receipts.size !== s.receipts.length || new Set(s.receipts.map(r => r.manifestId)).size !== receipts.size
     || new Set(s.receipts.map(r => r.receiptId)).size !== receipts.size) return false;
   let best: ArtifactManifest | undefined;
+  const prefix = `${s.runId.length}:${s.runId}:`;
   for (const m of promoted) {
-    const lane = lanes.find(l => m.assignmentId === assignment(s, l, m.legIndex));
+    const suffix = `:${m.legIndex}`;
+    const laneId = m.assignmentId.startsWith(prefix) && m.assignmentId.endsWith(suffix)
+      ? m.assignmentId.slice(prefix.length, -suffix.length) : undefined;
+    const lane = laneId !== undefined ? byId.get(laneId) : undefined;
     const record = receipts.get(m.assignmentId);
     if (!lane || m.runId !== s.runId || m.legIndex > lane.legIndex || artifacts.has(m.manifestId)
       || !record || record.manifestId !== m.manifestId || record.receiptId !== m.verification.receiptId || record.digest !== m.digest

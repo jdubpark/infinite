@@ -166,31 +166,6 @@ test("a report is written once", () => {
   }
 });
 
-test("two worker timeouts mark a valid comparison unreadable without a synchronous report", async t => {
-  const f = ready();
-  const comparison = pass(f);
-  try {
-    fixtureP(f, "job-timeout", "compare");
-    t.mock.timers.enable({ apis: ["setTimeout", "setImmediate"] });
-    const expire = () => {
-      const pending = comparison.stepAsync();
-      t.mock.timers.tick(60_000);
-      t.mock.timers.tick(1);
-      return pending;
-    };
-    assert.equal(await expire(), "waiting");
-    assert.equal(refusal(read(f, "job-timeout")).code, "report-not-ready");
-    assert.equal(await expire(), "reported");
-    assert.deepEqual(read(f, "job-timeout"), { status: 409, code: "report-unreadable" });
-    assert.equal(count(f, "SELECT count(*) AS n FROM eval_priors"), 0);
-    assert.equal(await comparison.stepAsync(), "idle");
-  } finally {
-    t.mock.timers.reset();
-    comparison.close();
-    f.close();
-  }
-});
-
 test("a report waits for the trial sessions, at most a day", () => {
   const f = ready();
   try {

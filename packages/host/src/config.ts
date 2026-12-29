@@ -38,6 +38,7 @@ export const machineLabelSchema = z.string().trim().min(1).max(80);
 
 export const DEFAULT_FEED_TURNS_PER_HOUR = 60;
 export const feedConfigSchema = z.object({
+  surface: z.enum(["off", "on"]).optional(),
   enabled: z.boolean().optional(),
   speed: z.enum(FEED_SPEEDS).optional(),
   model: z.string().trim().min(1).max(100).optional(),

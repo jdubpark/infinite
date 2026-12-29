@@ -60,7 +60,9 @@ import { usagePlanSchema } from "./usage-api.js";
 import { registerInterruptedTaskMetricsRoute, registerRepairMetricsRoute } from "./repair-metrics-routes.js";
 import { registerTeamMemberRoutes } from "./team-member-routes.js";
 import { TeamService, TeamError } from "./teams.js";
-import { FeedStore, feedGoalKey, withFeedSpend } from "./feed-store.js";
+import { deliverSessionAnswer, externalSession } from "./decision-answer.js";
+import { withFeedSpend } from "./feed-spend.js";
+import { FeedStore, feedGoalKey } from "./feed-store.js";
 import { createFeedSubsystem } from "./feed-routes.js";
 import { readDecisionQueue } from "./decision-queue-read.js";
 import { objectiveRoutes } from "./objective-routes.js";
@@ -181,23 +183,6 @@ const ANSWER_REFUSALS = new Set([
   "invalid-option",
   "text-not-accepted",
 ]);
-const answerSchema = z
-  .object({
-    requestId: id,
-    promptId: z.number().int().min(1),
-    revision: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-    option: z.number().int().min(0).max(50).optional(),
-    text: z
-      .string()
-      .min(1)
-      .max(32000)
-      .regex(/^[^\x00-\x08\x0b-\x1f\x7f]*$/)
-      .optional(),
-  })
-  .strict()
-  .refine((b) => b.option !== undefined || b.text !== undefined, {
-    message: "option or text is required",
-  });
 const inputSchema = z
   .object({
     requestId: id,
@@ -281,7 +266,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   });
   outbox.registerProjector(outcomeProjector(evidence, { prices: config.usage?.prices }));
   const evalHost: EvalHost = new EvalHost({ config, store: evidence, source: projectSource, hostLoad: manager.hostLoad, halt: () => halt, runs: () => teams.understandingRecords(), teams: () => teams, sessions: manager, cost: sessionId => sessionCostOf(usage.session(sessionId)), usage: () => usage, fuse: () => gate });
-  const feedStore = new FeedStore(evidence, manager);
+  const feedStore = config.feed?.surface === "off" ? undefined : new FeedStore(evidence, manager);
   const fuse = new FuseService({ config, key, store: evidence, spend: withFeedSpend(evidence, createFuseSpendReader(() => usage)), sessionExists: id => {
     try { manager.meta(id); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
   } });
@@ -396,8 +381,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   ownerServices.missions = missions;
   const sweepEvidence = () => {
     lateReceipts();
-    const goalIds = new Set(goals.statuses().map(goal => feedGoalKey(goal.id)));
-    evidence.sweep(id => teams.hasRecordFile(id) || missions.hasRecordFile(id) || goalIds.has(id));
+    const goalIds = feedStore && new Set(goals.statuses().map(goal => feedGoalKey(goal.id)));
+    evidence.sweep(id => teams.hasRecordFile(id) || missions.hasRecordFile(id) || Boolean(goalIds?.has(id)));
     sweepExpiredOutcomes(evidence, new Date().toISOString(), undefined, config.teams?.outcomes?.retentionDays);
     sweepExpiredVerdicts(evidence, new Date().toISOString());
     sweepExpiredDecisions(evidence, new Date().toISOString());
@@ -740,7 +725,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
         ...(repositoryBriefings ? { repositoryBriefings: { model: repositoryBriefings.model, automatic: config.repositoryBriefings!.automatic } } : {}),
         ...(config.remote?.enabled ? { remoteTerminal: 1 } : {}),
         desktop: { resources: 1, files: 1, fileTransfer: 1, chunkBytes: DESKTOP_LIMITS.chunkBytes, maxFileBytes: DESKTOP_LIMITS.maxFileBytes },
-        swarmContext: 1, feed: 1,
+        swarmContext: 1, ...(feedStore ? { feed: 1 } : {}),
       },
     }),
   );
@@ -1139,8 +1124,11 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     return res.json(missionBoard(missions.list(), teams.list(), goals.list(), config.projects, id => memberships.get(id)));
   });
   app.get("/api/decision-queue", async (_req, res) => res.json(await readDecisionQueue({ manager, cmux, permissions: sessionPermissions, teams, goals, missions })));
-  const feedSubsystem = createFeedSubsystem({ app, config, manager, cmux, permissions: sessionPermissions, teams, goals, missions, blackboard,
-    store: feedStore, halt, fuse, requireRole, startInProject, assertNoHandoff, inputAuthority, missionManagedSession });
+  const answers = { manager, inputAuthority, missionManagedSession };
+  const feedSubsystem = feedStore && createFeedSubsystem({ ...answers, app, config, cmux, permissions: sessionPermissions,
+    teams, goals, missions, blackboard, store: feedStore, halt, fuse, requireRole, startInProject, assertNoHandoff });
+  if (!feedSubsystem) app.use("/api/feed", (_req, res) =>
+    res.status(503).json({ error: "Feed is disabled on this host.", code: "feed-disabled" }));
   registerDigestRoute(app, { teams, goals, missions, fuse, halt });
   app.get("/api/teams/:id", (req, res) => res.json(teams.get(id.parse(req.params.id))));
   const contextTouches = new ContextTouches({
@@ -1484,7 +1472,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   app.use("/api/sessions/:id", async (req, res, next) => {
     if (!cmux) return next();
     const sessionId = id.parse(req.params.id);
-    if (existsSync(join(config.stateDir, "sessions", sessionId, "meta.sealed"))) return next();
+    if (!externalSession(config, cmux, sessionId)) return next();
     const action = req.path;
     if ((req.method === "POST" && action === "/archive") || req.method === "DELETE") {
       if (res.locals.role !== "owner") return void res.status(403).json({ error: "This device is not allowed to perform that action" });
@@ -1524,7 +1512,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
         return void (normalized.ok ? res.json({ control: await cmux.call(sessionId, normalized.request) }) : (cmux.requireStored(sessionId), res.status(409).json({ code: normalized.code, error: "Control changed or expired. This input was not sent. Refresh and take control again." })));
       }
       if (action === "/input") return void res.json(await cmux.call(sessionId, { op: "input", ...inputSchema.parse(req.body), ...authority }));
-      if (action === "/answer") return void res.json(await cmux.call(sessionId, { op: "answer", ...answerSchema.parse(req.body), ...authority }));
+      if (action === "/answer") return void res.json(await deliverSessionAnswer(answers, cmux, res, sessionId, req.body, "receipt"));
       if (action === "/key") {
         const body = z.object({ requestId: id, key: z.enum(["interrupt", "enter", "escape", "up", "down", "tab"]) }).strict().parse(req.body);
         return void res.json(await cmux.call(sessionId, { op: "key", ...body, ...authority }));
@@ -1760,17 +1748,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     async (req, res) => {
       const sessionId = id.parse(req.params.id);
       manager.meta(sessionId);
-      const body = answerSchema.parse(req.body);
-      const authority = missionManagedSession(sessionId) ? { missionManaged: true as const } : await inputAuthority(sessionId, res);
       try {
-        res.json(
-          await workerCall(
-            manager.socketTarget,
-            sessionId,
-            { op: "answer", ...body, ...authority },
-            12000,
-          ),
-        );
+        res.json(await deliverSessionAnswer(answers, undefined, res, sessionId, req.body, "receipt"));
       } catch (error) {
         const code = (error as WorkerError).code;
         if (code && ANSWER_REFUSALS.has(code))
@@ -2024,7 +2003,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   );
   const server = createServer(app);
   server.once("listening", () => {
-    feedSubsystem.start();
+    feedSubsystem?.start();
     linear.start();
     teams.start();
     goals.start();
@@ -2049,7 +2028,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     void mainCheck?.start().catch(() => {});
   });
   let evidenceClosed: Promise<void> | undefined;
-  const stopFeed = () => evidenceClosed ??= feedSubsystem.stop().finally(closeEvidence);
+  const stopFeed = () => evidenceClosed ??= (feedSubsystem?.stop() ?? Promise.resolve()).finally(closeEvidence);
   server.once("close", () => {
     void stopFeed();
     headlessChannel.close();
@@ -2077,7 +2056,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const closeNative = connectNativeFrontends(server, manager, authenticate, missionManagedSession);
   const closeRemote = connectRemoteAccess(server, config);
   const closeConnections = () => { const feedClosed = stopFeed(); const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); live.close(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); halt.stop(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([feedClosed, teamsClosed, mainCheckClosed, sprites?.close(), projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
-  return { app, manager, projectSync, feed: feedSubsystem.feed, teams, goals, routines, missions, readings, sessions: { list: listSessions }, pushStore, server, mcpServer: mcp?.server, closeConnections, fuse, halt, mainCheck, sprites,
+  return { app, manager, projectSync, feed: feedSubsystem?.feed, teams, goals, routines, missions, readings, sessions: { list: listSessions }, pushStore, server, mcpServer: mcp?.server, closeConnections, fuse, halt, mainCheck, sprites,
     permissions: { holder: (sessionId: string, promptId: number) => sessionPermissions.holder(sessionId, promptId),
       ownerClass: (sessionId: string, promptId: number) => permissionDelivery.ownerClass(sessionId, promptId) }, permissionAgent };
 }

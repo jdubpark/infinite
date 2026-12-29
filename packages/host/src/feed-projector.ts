@@ -20,12 +20,13 @@ import type { Manager } from "./manager.js";
 import type { Mission } from "./mission-types.js";
 import type { MissionService } from "./missions.js";
 import { ownerSteering, type TeamView } from "./team-types.js";
+import { TeamError } from "./team-workspace.js";
 import type { TeamService } from "./teams.js";
 import { TURN_INTERRUPTED_MESSAGE, isEvalSession } from "./types.js";
 
 export type FeedHost = Parameters<typeof readDecisionQueue>[0] & {
   manager: Pick<Manager, "meta" | "metaRevision">;
-  teams: Pick<TeamService, "list">;
+  teams: Pick<TeamService, "listItems" | "get"> | Pick<TeamService, "list">;
   missions: Pick<MissionService, "list">;
   goals: Pick<GoalService, "list">;
   blackboard: Pick<Blackboard, "list" | "get"> & Partial<Pick<Blackboard, "activeEntryIds">>;
@@ -129,6 +130,20 @@ function recent<T extends { status: string }>(rows: T[], time: (row: T) => strin
     .filter(row => !completed.has(row.status) || finished++ < 12).reverse();
 }
 
+function projectionTeams(service: FeedHost["teams"]) {
+  if ("listItems" in service) {
+    const all = service.listItems();
+    const selected = recent(all, row => row.updatedAt).map(row => service.get(row.id));
+    return { all, selected, keys: new Map(selected.map(team => [team.id, teamStatusKey(team)])) };
+  }
+  const all = service.list();
+  return { all, selected: recent(all, row => row.updatedAt), keys: new Map(all.map(team => [team.id, teamStatusKey(team)])) };
+}
+
+function teamStatusKey(team: TeamView) {
+  return digest("team", team.id, team.revision, team.status, team.round);
+}
+
 const liveStatuses = new Set(["planning", "discovering", "implementing", "integrating", "verifying", "reviewing",
   "delivering", "needs-input", "working", "running"]);
 
@@ -180,7 +195,7 @@ export class FeedProjector {
   private cursors = new Map<string, number>();
   private models = new Map<string, { revision: string; model?: string }>();
   private seeded = false;
-  private readonly currentSources = new Map<string, { projectId: string; revision?: number; label: string; statusKey: string; claimKey?: string }>();
+  private readonly currentSources = new Map<string, { projectId: string; revision?: number; label: string; statusKey?: string; claimKey?: string }>();
 
   hasLaunch(kind: "team" | "goal", requestId: string) {
     return this.currentSources.has(`${kind}:${requestId}`);
@@ -202,6 +217,16 @@ export class FeedProjector {
     const current = this.currentSources.get(`${link.kind}:${link.id}`);
     if (!current || current.projectId !== link.projectId || current.label !== link.label) return false;
     if (link.kind !== "session" && current.revision !== link.revision) return false;
+    if (link.kind === "team" && !current.statusKey && "get" in this.deps.teams) {
+      let team: TeamView;
+      try { team = this.deps.teams.get(link.id); }
+      catch (error) {
+        if (error instanceof TeamError && error.code === "team-not-found") return false;
+        throw error;
+      }
+      if (team.revision !== link.revision || team.projectId !== link.projectId || displayText(team.title, 100) !== link.label) return false;
+      current.statusKey = teamStatusKey(team);
+    }
     if (current.statusKey === post.sourceKey || current.claimKey === post.sourceKey) return true;
     if (link.kind !== "team" || current.revision === undefined) return false;
     if (!entries.has(link.id)) entries.set(link.id, this.activeEntries(link.id, current.revision));
@@ -245,8 +270,7 @@ export class FeedProjector {
     if (signal?.aborted) return;
     const { decisions } = await readDecisionQueue({ ...this.deps, manager: { list: async () => sessions } });
     if (signal?.aborted || !this.store.available() || revision !== this.store.retentionRevision) return;
-    const allTeams = this.deps.teams.list();
-    const teams = recent(allTeams, row => row.updatedAt);
+    const { all: allTeams, selected: teams, keys: teamKeys } = projectionTeams(this.deps.teams);
     const goals = this.deps.goals.list();
     const missions = this.deps.missions.list();
     const controls = new Map<string, ProfileControl>();
@@ -310,13 +334,14 @@ export class FeedProjector {
     for (const [teamId, seq] of held) cursors.set(teamId, Math.min(cursors.get(teamId) ?? 0, seq - 1));
     this.cursors = cursors;
     this.currentSources.clear();
-    for (const [kind, plans] of [["team", allTeams], ["goal", goals]] as const) {
-      for (const plan of plans) this.currentSources.set(`${kind}:${plan.id}`, {
-        projectId: plan.projectId, revision: plan.revision, label: displayText(plan.title, 100),
-        statusKey: "round" in plan ? digest("team", plan.id, plan.revision, plan.status, plan.round)
-          : digest("goal", plan.id, plan.revision, plan.status),
-      });
-    }
+    for (const team of allTeams) this.currentSources.set(`team:${team.id}`, {
+      projectId: team.projectId, revision: team.revision, label: displayText(team.title, 100),
+      statusKey: teamKeys.get(team.id),
+    });
+    for (const goal of goals) this.currentSources.set(`goal:${goal.id}`, {
+      projectId: goal.projectId, revision: goal.revision, label: displayText(goal.title, 100),
+      statusKey: digest("goal", goal.id, goal.revision, goal.status),
+    });
     for (const session of independent) {
       if (!session.projectId) continue;
       const post = sessionPost(session, decisions.some(item => item.kind === "session" && item.origin.id === session.id));
@@ -441,7 +466,7 @@ class HostProjection {
       model: team.lineup?.coordinator.model, status: statusOf(team.status, this.pending.has(`team:${team.id}`)),
       joinedAt: team.createdAt, lastActiveAt: team.lastActivityAt,
     });
-    this.post(lead, entity, digest("team", team.id, team.revision, team.status, team.round), team.updatedAt,
+    this.post(lead, entity, teamStatusKey(team), team.updatedAt,
       { kind: "team", status: team.status, round: team.round });
     const members = new Map<string, string>();
     for (const member of team.members) {

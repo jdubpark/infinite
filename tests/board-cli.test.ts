@@ -165,6 +165,12 @@ test("start sends a chosen time limit, and mission extend adds minutes at the cu
   assert.match(requestId, uuid);
   assert.deepEqual([calls.at(-1)!.path, extension], ["/missions/m1/extend", { revision: 4, minutes: 45 }]);
 
+  const waiting = { json: async () => ({ id: "m1", revision: 4, deadlineAt: "2026-10-19T05:00:00.000Z", clockStoppedAt: "2026-10-19T03:29:30.000Z" }) };
+  const said: string[] = [], log = console.log;
+  console.log = (line: string) => { said.push(line); };
+  try { await handleBoardClientCommand("mission", ["extend", "m1", "45"], {}, config, waiting as never, "/unused"); } finally { console.log = log; }
+  assert.deepEqual(said, ["Mission m1 has 90 minutes left. Its clock is stopped while it waits."]);
+
   const sent = calls.length;
   for (const minutes of ["4", "1441", "7.5", "soon"]) {
     await assert.rejects(command("start", ["ship it"], { "--project": "product", "--minutes": minutes }), /whole number from 5 to 1440/);

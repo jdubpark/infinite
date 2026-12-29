@@ -1,7 +1,7 @@
-import { randomUUID } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
+import { closeSync, openSync, readSync } from "node:fs";
 import { z } from "zod";
 import type { ClientApi } from "./client-api.js";
+import { requestIdFrom, revisionFrom, sendOnce } from "./client-request.js";
 import type { FuseView } from "./fuse/service.js";
 import type { FusePeriodReading } from "./fuse/types.js";
 import type { GoalMetricsView } from "./goal-metrics.js";
@@ -18,18 +18,24 @@ type Bound = { atLeast?: number; atMost?: number; unit?: string };
 export type BoundProject = (directory: string) => string | undefined;
 
 const USAGE = {
-  start: 'infinite goal start "SENTENCE" [--project ID] [--success TEXT] [--every MINUTES] [--wake KIND,...] [--file FILE] [--json]',
+  start: 'infinite goal start "SENTENCE" [--project ID] [--success TEXT] [--every MINUTES] [--wake KIND,...] [--file FILE] [--request-id UUID] [--json]',
   list: "infinite goal list [--json]",
   status: "infinite goal status ID [--json]",
-  steer: 'infinite goal steer ID "TEXT" [--json]',
-  pause: "infinite goal pause ID [--json]",
-  resume: "infinite goal resume ID [--json]",
-  cancel: "infinite goal cancel ID [--json]",
-  extend: "infinite goal extend ID MINUTES [--json]",
-  outcome: 'infinite goal outcome ID achieved|not-achieved|inconclusive "SUMMARY" "EVIDENCE" [--json]',
+  steer: 'infinite goal steer ID "TEXT" [--request-id UUID --revision N] [--json]',
+  pause: "infinite goal pause ID [--request-id UUID --revision N] [--json]",
+  resume: "infinite goal resume ID [--request-id UUID --revision N] [--json]",
+  cancel: "infinite goal cancel ID [--request-id UUID --revision N] [--json]",
+  extend: "infinite goal extend ID MINUTES [--request-id UUID --revision N] [--json]",
+  outcome: 'infinite goal outcome ID achieved|not-achieved|inconclusive "SUMMARY" "EVIDENCE" [--request-id UUID --revision N] [--json]',
 };
 type Verb = keyof typeof USAGE;
 export const GOAL_USAGE = `Usage: ${[...Object.values(USAGE), "infinite goal record|verdicts|relay ID"].join("\n       ")}`;
+export const GOAL_HELP = `${USAGE.start}
+                                          --every makes a standing goal that starts cycles until you stop it
+infinite goal list [--json] | status ID [--json] | steer ID TEXT | pause|resume|cancel ID | extend ID MINUTES
+infinite goal outcome ID achieved|not-achieved|inconclusive "SUMMARY" "EVIDENCE"
+infinite goal relay ID [--json]             Inspect recorded optimization relay decisions (owner, direct connection)
+infinite goal relay ID --evaluator PATH [--json]  Inspect observed calibration evidence`;
 
 const commandOf: Record<string, string> = { "--success": "goal start", "--every": "goal start", "--wake": "goal start", "--minutes": "start" };
 export const START_OPTIONS = Object.keys(commandOf);
@@ -44,8 +50,14 @@ export const clean = (value: unknown) => String(value ?? "").replace(/[\x00-\x1f
 
 export function readJsonFile(path: string, what: string): unknown {
   let text: string | undefined;
-  try { if (statSync(path).size <= FILE_BYTES) text = readFileSync(path, "utf8"); }
-  catch { throw new Error(`The ${what} file cannot be read. Nothing was sent.`); }
+  try {
+    const file = openSync(path, "r"), bytes = Buffer.alloc(FILE_BYTES + 1);
+    try {
+      let length = 0;
+      for (let read = -1; read !== 0 && length < bytes.length; length += read) read = readSync(file, bytes, length, bytes.length - length, null);
+      if (length <= FILE_BYTES) text = bytes.toString("utf8", 0, length);
+    } finally { closeSync(file); }
+  } catch { throw new Error(`The ${what} file cannot be read. Nothing was sent.`); }
   if (text === undefined) throw new Error(`The ${what} file is over 64 KiB. Nothing was sent.`);
   try { return JSON.parse(text); } catch { throw new Error(`The ${what} file is not JSON. Nothing was sent.`); }
 }
@@ -63,16 +75,6 @@ function checked<T>(parse: () => T): T {
   }
 }
 
-async function send(api: GoalApi, path: string, body: unknown, id: string): Promise<ProductGoal> {
-  try { return await api.json<ProductGoal>(path, body); }
-  catch (error) {
-    const { status, code } = error as { status?: unknown; code?: unknown };
-    const uncertain = status === 408 || code === "response-too-large" || (status === 409 && code === undefined);
-    if (typeof status === "number" && status < 500 && !uncertain) throw error;
-    throw new Error(`The host did not confirm this request, and it may have applied it. ${(error as Error).message} Run infinite goal status ${id} before you send it again.`);
-  }
-}
-
 function cycleText(goal: ProductGoal): string {
   const count = goal.cycles.length + foldedCycles(goal);
   return goal.standing ? `${count} ${count === 1 ? "cycle" : "cycles"}, one every ${goal.standing.cadenceMinutes} minutes` : `${count} of ${goal.maxRuns} cycles`;
@@ -85,22 +87,28 @@ export function goalListLines(goals: ProductGoal[]): string[] {
 
 function metricLines(view: GoalMetricsView | undefined): string[] {
   if (!view) return ["The metric values could not be read."];
-  if (view.series.length === 0) return ["No reviewed cycle reported a metric."];
+  const missing = [
+    ...(view.omittedSeries ? [`  ${view.omittedSeries} more ${view.omittedSeries === 1 ? "metric is" : "metrics are"} not shown.`] : []),
+    ...(view.omittedValues ? [`  ${view.omittedValues} more ${view.omittedValues === 1 ? "value was" : "values were"} not kept.`] : []),
+    ...(view.dropped ? [`  The values of ${view.dropped} earlier ${view.dropped === 1 ? "cycle" : "cycles"} were discarded.`] : []),
+  ];
+  if (view.series.length === 0) return missing.length ? ["No metric values are kept.", ...missing] : ["No reviewed cycle reported a metric."];
   const lines = view.series.map(series => {
     const latest = series.points.at(-1)!;
     const bounds = (latest.bounds ?? []).map(bound => `bound ${boundText(bound)}`);
     return `  ${series.name} (${series.label ?? `command ${series.command.slice(0, 12)}`}): ${latest.value} in cycle ${latest.cycle} · ${bounds.join(" · ") || "no bound"}`;
   });
-  return ["Latest metric values the project's checks reported:", ...lines, ...(view.omittedSeries ? [`  ${view.omittedSeries} more metrics are not shown.`] : [])];
+  return ["Latest metric values the project's checks reported:", ...lines, ...missing];
 }
 
-export function goalStatusLines(goal: ProductGoal, metrics: GoalMetricsView | undefined): string[] {
+function goalStatusLines(goal: ProductGoal, metrics: GoalMetricsView | undefined): string[] {
   const folded = foldedCycles(goal);
-  const outcome = goal.outcomes.at(-1);
+  const outcome = goal.outcomes.at(-1), direction = goal.steering.at(-1);
   return [
     `${goal.title}  ${goal.id}`,
-    `Project ${goal.projectId} · ${goal.status} · ${cycleText(goal)}${goal.standing?.wakeOn ? ` · wakes on ${goal.standing.wakeOn.join(", ")}` : ""}`,
+    `Project ${goal.projectId} · ${goal.status} · revision ${goal.revision} · ${cycleText(goal)}${goal.standing?.wakeOn ? ` · wakes on ${goal.standing.wakeOn.join(", ")}` : ""}`,
     `Objective: ${goal.objective}`,
+    ...(direction ? [`Latest of ${goal.steering.length} ${goal.steering.length === 1 ? "direction" : "directions"}: ${direction.text}`] : []),
     ...(goal.reason ? [`Reason: ${goal.reason}`] : []),
     ...(goal.nextCycleAt ? [`Next cycle due ${goal.nextCycleAt}`] : []),
     ...(goal.activeTeamId || !goal.standing ? [`Time limit ${goal.deadlineAt}`] : []),
@@ -131,36 +139,38 @@ function goalProject(groups: ProjectGroupList, projectId: string | undefined, bo
   throw new Error(`A goal works in one repository. Choose one of ${clean(group.name)} with --project: ${group.repos.map(repo => repo.projectId).join(", ")}`);
 }
 
+const outsideFile: Record<string, string> = { standing: "Use --every and --wake.", requestId: "Use --request-id.", parallelism: "The host sets it." };
+
 async function startGoal(words: string[], options: Options, api: GoalApi, bound: BoundProject): Promise<void> {
   const file = options["--file"] === undefined ? {} : readJsonFile(String(options["--file"]), "goal");
   if (typeof file !== "object" || file === null || Array.isArray(file)) throw new Error("The goal file needs a JSON object. Nothing was sent.");
   const fields = file as Record<string, unknown>;
-  const objective = words.join(" ").trim() || fields.objective;
-  if (typeof objective !== "string") throw new Error(`Usage: ${USAGE.start}`);
+  const outside = Object.keys(outsideFile).find(name => Object.hasOwn(fields, name));
+  if (outside) throw new Error(`The goal file cannot set ${outside}. ${outsideFile[outside]} Nothing was sent.`);
+  const objective = words.length ? words.join(" ").trim() : fields.objective;
+  if (typeof objective !== "string" || !objective) throw new Error(`Usage: ${USAGE.start}`);
   const every = options["--every"], wake = options["--wake"];
-  const standing = every === undefined ? fields.standing : { shape: "objective", ...fields.standing as object, cadenceMinutes: Number(every) };
-  if (wake !== undefined && standing === undefined) throw new Error("--wake applies to a standing goal. Add --every MINUTES.");
-  const wanted = options["--project"] ?? fields.projectId;
-  const projectId = goalProject(await api.json<ProjectGroupList>("/project-groups"), wanted === undefined ? undefined : String(wanted), bound);
-  const id = String(fields.requestId ?? randomUUID());
+  if (wake !== undefined && every === undefined) throw new Error("--wake applies to a standing goal. Add --every MINUTES.");
+  const id = requestIdFrom(options), wanted = { ...fields, ...(options["--project"] === undefined ? {} : { projectId: options["--project"] }) };
+  const projectId = goalProject(await api.json<ProjectGroupList>("/project-groups"), "projectId" in wanted ? String(wanted.projectId) : undefined, bound);
   const body = {
     title: objective.trim().split("\n")[0]!.slice(0, 100),
     successCriteria: objective,
     ...fields,
     requestId: id, projectId, objective,
     ...(options["--success"] === undefined ? {} : { successCriteria: options["--success"] }),
-    ...(standing === undefined ? {} : { standing: wake === undefined ? standing : { ...standing as object, wakeOn: String(wake).split(",") } }),
+    ...(every === undefined ? {} : { standing: { shape: "objective", cadenceMinutes: Number(every), ...(wake === undefined ? {} : { wakeOn: String(wake).split(",") }) } }),
   };
   checked(() => parseGoalCreateBody(body));
-  const goal = await send(api, "/goals", body, id);
+  const goal = await sendOnce<ProductGoal>(api, "/goals", body, { words: ["goal", "start", ...words], options, inspect: ["goal", "status", id] });
   const ceilings = spendCeilingLines(await api.json<FuseView>("/fuse").catch(() => undefined), projectId);
   if (options["--json"]) {
     console.log(JSON.stringify(goal, null, 2));
     for (const line of ceilings) console.error(line);
     return;
   }
-  console.log(clean(`Started goal ${goal.id} in ${projectId}. ${goal.standing
-    ? `A cycle starts now and then every ${goal.standing.cadenceMinutes} minutes until you pause or cancel the goal.`
+  console.log(clean(`Goal ${goal.id} in ${projectId} is ${goal.status}. ${goal.status !== "running" ? "This request had already created it, so nothing new started."
+    : goal.standing ? `It runs a cycle every ${goal.standing.cadenceMinutes} minutes until you pause or cancel it.`
     : `It runs at most ${goal.maxRuns} cycles and stops at ${goal.deadlineAt}.`}`));
   for (const line of ceilings) console.log(line);
   console.log(`Follow it with infinite goal status ${goal.id}`);
@@ -175,11 +185,18 @@ function actionFields(verb: keyof typeof actionSchemas, args: string[]): object 
   return args.length === 3 && ["achieved", "not-achieved", "inconclusive"].includes(result!) ? { result, summary, evidence } : undefined;
 }
 
+function answeredAssessment(goal: ProductGoal, revision: number): { verdictId?: string } {
+  const recorded = goal.outcomes.find(outcome => outcome.revision === revision + 1);
+  const newest = goal.stopReason === "provisional-met" ? goal.cycles.filter(cycle => cycle.assessment).at(-1)?.assessment : undefined;
+  const verdictId = recorded ? recorded.verdictId : newest?.verdictId;
+  return verdictId ? { verdictId } : {};
+}
+
 export async function handleGoalControlCommand(positional: string[], options: Options, api: GoalApi, bound: BoundProject): Promise<boolean> {
   const [name, ...args] = positional;
   if (name === undefined || !Object.hasOwn(USAGE, name)) throw new Error(GOAL_USAGE);
   const verb = name as Verb, usage = `Usage: ${USAGE[verb]}`;
-  const accepted = ["--json", "--client-config", ...(verb === "start" ? ["--project", "--success", "--every", "--wake", "--file"] : [])];
+  const accepted = ["--json", "--client-config", ...(verb === "start" ? ["--project", "--success", "--every", "--wake", "--file", "--request-id"] : verb in actionSchemas ? ["--request-id", "--revision"] : [])];
   if (Object.keys(options).some(option => !accepted.includes(option))) throw new Error(usage);
   const print = (value: unknown, lines: () => string[]) => {
     if (options["--json"]) console.log(JSON.stringify(value, null, 2));
@@ -204,9 +221,8 @@ export async function handleGoalControlCommand(positional: string[], options: Op
   }
   const fields = actionFields(verb, args);
   if (fields === undefined) throw new Error(usage);
-  const current = await api.json<ProductGoal>(path);
-  const verdictId = verb === "outcome" && current.stopReason === "provisional-met" ? current.cycles.filter(cycle => cycle.assessment).at(-1)?.assessment?.verdictId : undefined;
-  const body = checked(() => actionSchemas[verb].parse({ requestId: randomUUID(), revision: current.revision, ...fields, ...(verdictId ? { verdictId } : {}) }));
-  const goal = await send(api, `${path}/${verb}`, body, id);
+  const current = await api.json<ProductGoal>(path), revision = revisionFrom(options, current.revision);
+  const body = checked(() => actionSchemas[verb].parse({ requestId: requestIdFrom(options), revision, ...fields, ...(verb === "outcome" ? answeredAssessment(current, revision) : {}) }));
+  const goal = await sendOnce<ProductGoal>(api, `${path}/${verb}`, body, { words: ["goal", verb, id, ...args], options, inspect: ["goal", "status", id] });
   return print(goal, () => [clean(`Goal ${id} ${verb} accepted · ${goal.status}${verb === "extend" ? ` · time limit ${goal.deadlineAt}` : ""}${goal.reason ? ` · ${goal.reason}` : ""}`)]);
 }

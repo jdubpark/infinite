@@ -301,6 +301,7 @@ test("a waiting call is retired at the retention limit and the session ends", as
   assert.equal(w.ended, 1);
   assert.deepEqual([w.records.at(-1)?.event, w.records.at(-1)?.reason], ["retired", "expired"]);
   assert.equal(w.channel.waiting(), false);
+  await w.channel.drained();
   const sent = w.requests.at(-1) as Record<string, unknown>;
   assert.deepEqual([sent.op, sent.kind, sent.detail], ["delivery", "refusal", "Headless: the deferred call was retired unanswered (expired)."]);
 });
@@ -568,6 +569,7 @@ test("a call retired at the resume is recorded as answered by the owner, and a n
   early.channel.exited(0);
   early.channel.answer({ requestId: "a1", promptId: early.prompts[0]!, option: 0 });
   assert.equal(early.channel.exited(0), false);
+  await early.channel.drained();
   assert.deepEqual([early.records.at(-1)?.reason, ...lastDelivery(early)], ["resume-ended", "refusal", text]);
 
   const confirm = held();
@@ -581,6 +583,7 @@ test("a call retired at the resume is recorded as answered by the owner, and a n
   assert.equal(late.channel.exited(0), true);
   confirm.release({ result: "ok" });
   assert.deepEqual(await returning, { decision: "deny", reason: requesterNotice("unavailable") });
+  await late.channel.drained();
   assert.deepEqual([late.records.at(-1)?.callId, late.records.at(-1)?.reason, ...lastDelivery(late)], ["toolu_1", "resume-ended", "refusal", text]);
   assert.equal(late.channel.waiting(), true);
   assert.deepEqual(late.closed.map(([id]) => id), [late.prompts[0]]);

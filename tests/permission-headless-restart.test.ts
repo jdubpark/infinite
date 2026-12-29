@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -7,10 +8,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { PermissionMeasurements } from "../packages/host/src/evidence/permission-measurements.js";
+import { startHookServer } from "../packages/host/src/hooks.js";
 import { permissionChannelPath } from "../packages/host/src/ipc.js";
 import { permissionAgentConfigSchema } from "../packages/host/src/permission-agent-config.js";
 import { PermissionDelegationService } from "../packages/host/src/permission-delegation.js";
-import { CLASS_CHECK_MS, DECIDE_MS, channelCall, channelToken, type ChannelRequest } from "../packages/host/src/permission-headless.js";
+import { CLASS_CHECK_MS, DECIDE_MS, channelCall, channelToken, type ChannelReply, type ChannelRequest } from "../packages/host/src/permission-headless.js";
 import { requesterNotice } from "../packages/host/src/permission-policy.js";
 import { pilotDigest } from "../packages/host/src/permission-replay.js";
 import { ProjectGroupService } from "../packages/host/src/project-groups.js";
@@ -23,6 +25,9 @@ import { workerRig, decides, raise, hostRig } from "./headless-channel-rig.js";
 
 const unavailable = { decision: "deny", reason: requesterNotice("unavailable") };
 const refused = (code = "ECONNREFUSED") => Object.assign(new Error("not connected"), { code, syscall: "connect" });
+const issued = { decisionId: randomUUID(), deliveryKey: "d".repeat(64) };
+const owner: ChannelReply = { result: "owner", interruptClass: "production-or-staging", rule: "production-deploy", sessionRoot: "/workspace", ...issued };
+const allowed: ChannelReply = { result: "allow", acknowledge: true, ...issued };
 
 test("a decision requested while the channel is down reaches the restarted host once", async () => {
   const fake = fakePipeline(), h = hostRig(fake.pipeline);
@@ -61,14 +66,27 @@ test("a call that never connects is retried inside its own deadline and then den
   }
 });
 
-test("a worker that sleeps past the deadline sends nothing afterwards", async () => {
-  let elapsed = 0, attempts = 0;
-  const w = workerRig([], {
-    now: () => elapsed, sleep: async () => { elapsed = CLASS_CHECK_MS; },
-    call: async () => { attempts++; throw refused("ENOENT"); },
-  });
-  assert.deepEqual(await w.pre("make safe-build", "toolu_1"), unavailable);
-  assert.equal(attempts, 1);
+test("a worker that wakes after its retry window sends nothing, though the call's own deadline is still ahead", async () => {
+  for (const { ask, wakes } of [
+    { ask: (w: ReturnType<typeof workerRig>) => raise(w, "make safe-build"), wakes: 6_000 },
+    { ask: (w: ReturnType<typeof workerRig>) => w.pre("make safe-build", "toolu_1"), wakes: 9_000 },
+  ]) {
+    let elapsed = 0, attempts = 0;
+    const w = workerRig([], {
+      now: () => elapsed, sleep: async () => { elapsed = wakes; },
+      call: async () => { attempts++; throw refused("ENOENT"); },
+    });
+    assert.deepEqual(await ask(w), unavailable);
+    assert.equal(attempts, 1);
+  }
+});
+
+test("a connection that fails for a lasting reason is tried once", async () => {
+  for (const code of ["EACCES", "ENOTDIR", "EINVAL"]) {
+    const w = workerRig([refused(code)], { sleep: async () => {} });
+    assert.deepEqual(await raise(w, "make safe-build"), unavailable);
+    assert.equal(decides(w).length, 1, code);
+  }
 });
 
 test("a provider that exits while its call waits for the host cancels the call", async () => {
@@ -98,6 +116,93 @@ test("a request that may have reached the host is never sent twice", async () =>
     assert.deepEqual(await raise(w, "make safe-build"), unavailable);
     assert.equal(received, 2);
   } finally { server.close(); h.done(); }
+});
+
+const sent = (w: ReturnType<typeof workerRig>) => (w.requests as Array<{ op: string; kind?: string }>)
+  .filter(request => request.op === "delivery").map(request => request.kind);
+async function answered(w: ReturnType<typeof workerRig>, option: number) {
+  assert.equal((await w.pre("deploy production", "toolu_1")).decision, "defer");
+  assert.equal(w.channel.exited(0), true);
+  w.channel.answer({ requestId: "a1", promptId: w.prompts[0]!, option });
+}
+const production = { session_id: "native-1", tool_name: "Bash", tool_input: { command: "deploy production" }, tool_use_id: "toolu_1" };
+const verdicts = [
+  { name: "a class call that would wait for the owner", route: "check", replies: [owner], kinds: ["refusal"], last: undefined },
+  { name: "an allow", route: "request", replies: [allowed], kinds: ["refusal"], last: undefined },
+  { name: "the owner's allow", route: "check", option: 0, replies: [owner], kinds: ["intent", "intent", "refusal"], last: ["retired", "hook-left"] },
+  { name: "the owner's refusal", route: "check", option: 1, replies: [owner], kinds: ["intent", "intent", "refusal"], last: ["retired", "hook-left"] },
+] as const;
+
+test("a verdict for a hook that left while the worker was stalled is recorded as never returned", async () => {
+  const leave = `const { request } = require("node:http");
+    request(process.argv[1], { method: "POST", headers: { Authorization: "Bearer hook" } }).on("error", () => {})
+      .end(process.argv[2], () => setTimeout(() => process.exit(0), 50));`;
+  for (const { name, route, replies, kinds, last, ...rest } of verdicts) {
+    const w = workerRig([...replies]);
+    if ("option" in rest) await answered(w, rest.option);
+    let took!: (answer: Promise<unknown>) => void;
+    const answer = new Promise<unknown>(resolve => { took = resolve; });
+    const hooks = await startHookServer({ token: "hook", onError() {}, onPayload: (path, body, run) => {
+      const reply = path === "permission-check" ? w.channel.check(body, run) : w.channel.request(body, run);
+      took(reply);
+      return reply;
+    } });
+    try {
+      execFileSync(process.execPath, ["-e", leave, `${hooks.url}/permission-${route}/${w.channel.run}`, JSON.stringify(production)]);
+      assert.deepEqual(await answer, unavailable, name);
+      await w.channel.drained();
+      assert.deepEqual(sent(w), kinds, name);
+      const record = w.records.at(-1);
+      assert.deepEqual(record && [record.event, record.reason], last, name);
+      assert.equal(w.channel.exited(0), false, `${name} leaves nothing for the owner to answer`);
+    } finally { hooks.close(); }
+  }
+});
+
+test("a verdict read after a stall is used while its hook still waits and is recorded as never returned once the hook has given up", async () => {
+  for (const { route, waits, left } of [{ route: "check", waits: 12_000, left: 13_000 }, { route: "request", waits: 342_000, left: 343_000 }] as const) {
+    for (const stall of [waits, left]) {
+      for (const { name, replies, last, ...rest } of verdicts.filter(verdict => verdict.route === route)) {
+        if ("option" in rest && rest.option === 1) continue;
+        let elapsed = 0, armed = false;
+        const queue: ChannelReply[] = [...replies], kinds: string[] = [];
+        const w = workerRig([], { now: () => elapsed, call: async (_socket, request) => {
+          if (request.op === "delivery") { kinds.push(request.kind); return { result: "recorded" }; }
+          if (armed) elapsed += stall;
+          return request.op === "resume" ? { result: "ok" } : queue.shift()!;
+        } });
+        if ("option" in rest) await answered(w, rest.option);
+        armed = true;
+        const answer = await (route === "check" ? w.check(production) : w.request(production));
+        await w.channel.drained();
+        if (stall === left) {
+          assert.deepEqual([answer, kinds.at(-1)], [unavailable, "refusal"], name);
+          assert.deepEqual(w.records.at(-1)?.reason, last?.[1], name);
+        } else {
+          assert.equal(answer.decision, "option" in rest || route === "request" ? "allow" : "defer", name);
+          assert.equal(kinds.at(-1), "option" in rest || route === "request" ? "receipt" : "intent", name);
+        }
+      }
+    }
+  }
+});
+
+test("the deliveries of one decision reach a restarted host in the order they happened", async () => {
+  let up = false, wake!: () => void;
+  const woken = new Promise<void>(resolve => { wake = resolve; }), arrived: string[] = [];
+  const w = workerRig([], { sleep: () => woken, call: async (_socket, request) => {
+    if (request.op === "class") return owner;
+    if (request.op === "resume") return { result: "ok" };
+    if (!up) throw refused();
+    if (request.op === "delivery") arrived.push(request.kind);
+    return { result: "recorded" };
+  } });
+  await answered(w, 0);
+  up = true;
+  assert.deepEqual(await w.pre("deploy production", "toolu_1"), { decision: "allow" });
+  wake();
+  await w.channel.drained();
+  assert.deepEqual(arrived, ["intent", "intent", "receipt"]);
 });
 
 test("a call made while the host restarts waits for the reviewer check and reaches its restored run before any team step", { timeout: 60_000 }, async t => {

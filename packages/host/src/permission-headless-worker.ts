@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import type { Prompt, Signal } from "@infinite/attention";
 import { channelCall, CLASS_CHECK_MS, DECIDE_MS, type ChannelCall, type ChannelReply, type ChannelRequest, type IssuedDecision } from "./permission-headless.js";
 import { requesterNotice, type RejectCode } from "./permission-policy.js";
-import type { ChannelAnswer } from "./permission-hook.js";
+import { RELAY_DEADLINE_MS, type ChannelAnswer, type ChannelRoute } from "./permission-hook.js";
+import { hookLeft } from "./hooks.js";
 import type { PermissionDelivery } from "./evidence/permission-journal.js";
 import type { PermissionChannelView } from "./types.js";
 
@@ -57,6 +58,13 @@ const callKey = (call: ChannelCall, inputHash: string) => `${call.agentId ?? ""}
 export const OPEN_CALL_KEYS = 4096;
 const DECIDE_RETRY_MS = 4_000;
 const RETRY_MS = 8_000;
+const RETRY_SLACK_MS = 250;
+const HOOK_MARGIN_MS = 2_000;
+
+function neverConnected(error: unknown): boolean {
+  const { code, syscall } = error as NodeJS.ErrnoException;
+  return syscall === "connect" && (code === "ENOENT" || code === "ECONNREFUSED");
+}
 
 function readCall(body: unknown): (ChannelCall & { nativeSessionId?: string }) | undefined {
   if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
@@ -88,6 +96,7 @@ export class HeadlessChannelWorker {
   private continueOwed = false;
   private consumed = new Set<string>();
   private answers = new Map<string, StoredAnswer>();
+  private deliveries = new Map<string, Promise<unknown>>();
   private notice?: PermissionChannelView["notice"];
   private requests = 0;
   private requestPrefix = "r";
@@ -103,34 +112,52 @@ export class HeadlessChannelWorker {
 
   private now() { return (this.host.now ?? Date.now)(); }
 
+  private clock() { return this.host.now ? this.host.now() : performance.now(); }
+
   get run(): number { return this.runs; }
 
   private stale(run: string | undefined) { return !this.running || run !== String(this.runs); }
 
+  private async waits(route: ChannelRoute, body: unknown, run: string | undefined, since: number): Promise<boolean> {
+    await nextTurn();
+    await nextTurn();
+    return !this.stale(run) && !hookLeft(body) && this.clock() - since < RELAY_DEADLINE_MS[route] - HOOK_MARGIN_MS;
+  }
+
   private async ask(request: ChannelRequest extends infer R ? R extends ChannelRequest ? Omit<R, "v" | "sessionId" | "token"> : never : never, timeoutMs: number): Promise<ChannelReply> {
     const message = { v: 1, sessionId: this.host.sessionId, token: this.host.token, ...request } as ChannelRequest;
-    const now = this.host.now ?? (() => performance.now());
-    const start = now(), run = String(this.runs), retryMs = message.op === "decide" ? DECIDE_RETRY_MS : RETRY_MS;
+    const start = this.clock(), run = String(this.runs), retryMs = message.op === "decide" ? DECIDE_RETRY_MS : RETRY_MS;
     for (let backoff = 100; ; backoff = Math.min(1_000, backoff * 2)) {
-      try { return await (this.host.call ?? channelCall)(this.host.socket, message, timeoutMs - (now() - start)); }
+      try { return await (this.host.call ?? channelCall)(this.host.socket, message, timeoutMs - (this.clock() - start)); }
       catch (error) {
-        const left = retryMs - (now() - start);
-        if ((error as NodeJS.ErrnoException).syscall !== "connect" || left <= 0) throw error;
+        const left = retryMs - (this.clock() - start);
+        if (!neverConnected(error) || left <= 0) throw error;
         await (this.host.sleep ?? delay)(Math.min(backoff, left));
-        if (now() - start >= timeoutMs || (message.op !== "delivery" && this.stale(run))) throw error;
+        if (this.clock() - start > retryMs + RETRY_SLACK_MS || (message.op !== "delivery" && this.stale(run))) throw error;
       }
     }
   }
 
   private delivery(issued: Partial<IssuedDecision> | undefined, kind: PermissionDelivery["kind"], detail: string) {
-    if (!issued?.decisionId || !issued.deliveryKey) return;
-    void this.ask({ op: "delivery", decisionId: issued.decisionId, deliveryKey: issued.deliveryKey, kind, detail }, CLASS_CHECK_MS).catch(() => {});
+    const { decisionId, deliveryKey } = issued ?? {};
+    if (!decisionId || !deliveryKey) return;
+    const send = () => this.ask({ op: "delivery", decisionId, deliveryKey, kind, detail }, CLASS_CHECK_MS);
+    const earlier = this.deliveries.get(decisionId);
+    const sent = (earlier ? earlier.then(send) : send()).catch(() => {}).finally(() => {
+      if (this.deliveries.get(decisionId) === sent) this.deliveries.delete(decisionId);
+    });
+    this.deliveries.set(decisionId, sent);
+  }
+
+  async drained(): Promise<void> {
+    await Promise.race([Promise.all(this.deliveries.values()), delay(CLASS_CHECK_MS, undefined, { ref: false })]);
   }
 
   private deny(code: RejectCode): ChannelAnswer { return { decision: "deny", reason: requesterNotice(code) }; }
 
-  private late(reply: ChannelReply): ChannelAnswer {
-    this.delivery("decisionId" in reply ? reply : undefined, "refusal", "Headless: the provider run that made the call ended while the call was decided; the verdict never reached the call, which was denied as unavailable.");
+  private late(reply: ChannelReply, run: string | undefined): ChannelAnswer {
+    const cause = this.stale(run) ? "the provider run that made the call ended" : "the hook that made the call stopped waiting";
+    this.delivery("decisionId" in reply ? reply : undefined, "refusal", `Headless: ${cause} while the call was decided; the verdict never reached the call, which was denied as unavailable.`);
     return this.deny("unavailable");
   }
 
@@ -171,6 +198,7 @@ export class HeadlessChannelWorker {
   }
 
   async check(body: unknown, run: string | undefined): Promise<ChannelAnswer> {
+    const arrived = this.clock();
     if (this.stale(run)) return this.deny("unavailable");
     const call = readCall(body);
     if (!call) return this.deny("unavailable");
@@ -189,18 +217,18 @@ export class HeadlessChannelWorker {
         this.host.publish(this.view());
         return answer;
       };
-      if (changed) return settle("changed", "stale", "Headless: the resumed call differs from the call the owner answered; it was denied.", this.deny("needs-owner"));
-      if (deferred.answer.decision === "deny")
-        return settle("deny", "receipt", "Headless: the owner's refusal was returned to the resumed call.", { decision: "deny", reason: deferred.answer.reason ?? OWNER_DENIED });
       let reply: ChannelReply | undefined;
-      if (deferred.sessionRoot) {
+      if (!changed && deferred.answer.decision === "allow" && deferred.sessionRoot) {
         try { reply = await this.ask({ op: "resume", sessionRoot: deferred.sessionRoot, ...(deferred.issued ?? {}), call }, CLASS_CHECK_MS); }
         catch { reply = undefined; }
       }
-      if (this.stale(run)) {
-        this.retireCall("resume-ended", deferred);
+      if (!await this.waits("check", body, run, arrived)) {
+        this.retireCall(this.stale(run) ? "resume-ended" : "hook-left", deferred);
         return this.deny("unavailable");
       }
+      if (changed) return settle("changed", "stale", "Headless: the resumed call differs from the call the owner answered; it was denied.", this.deny("needs-owner"));
+      if (deferred.answer.decision === "deny")
+        return settle("deny", "receipt", "Headless: the owner's refusal was returned to the resumed call.", { decision: "deny", reason: deferred.answer.reason ?? OWNER_DENIED });
       if (reply?.result !== "ok") {
         const reason = reply?.result === "withheld" ? reply.reason : "unavailable";
         return settle("withheld", "stale", `Headless: the owner's allow was withheld at the resume (${reason}); the call was denied as unavailable.`, this.deny("unavailable"));
@@ -211,7 +239,7 @@ export class HeadlessChannelWorker {
     let reply: ChannelReply;
     try { reply = await this.ask({ op: "class", call }, CLASS_CHECK_MS); }
     catch { return this.deny("unavailable"); }
-    if (this.stale(run)) return this.late(reply);
+    if (!await this.waits("check", body, run, arrived)) return this.late(reply, run);
     if (reply.result === "not-served" || reply.result === "none") {
       this.leftOpen(callKey(call, inputHash), call.toolUseId);
       return { decision: "none" };
@@ -246,6 +274,7 @@ export class HeadlessChannelWorker {
   }
 
   async request(body: unknown, run: string | undefined): Promise<ChannelAnswer> {
+    const arrived = this.clock();
     if (this.stale(run)) return this.deny("unavailable");
     const call = readCall(body);
     if (!call) return this.deny("unavailable");
@@ -258,7 +287,7 @@ export class HeadlessChannelWorker {
     let reply: ChannelReply;
     try { reply = await this.ask({ op: "decide", call: forwarded, requestId }, DECIDE_MS); }
     catch { return this.deny("unavailable"); }
-    if (this.stale(run)) return this.late(reply);
+    if (!await this.waits("request", body, run, arrived)) return this.late(reply, run);
     if (reply.result === "not-served") return { decision: "none" };
     if (reply.result === "allow") {
       if (reply.acknowledge) this.delivery(reply, "receipt", "The worker received the allow for the current hook.");

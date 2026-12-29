@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
 import { timingSafeEqual } from "node:crypto";
+import type { Socket } from "node:net";
 import type { SecondaryRequest } from "./transcript-secondary.js";
 
 export type HookRoute = "antigravity" | "claude" | "codex" | "codex-notify" | "team-report" | "mission-report" | "team-handoff" | "transcript" | "drain" | "team-entry" |
@@ -20,6 +21,13 @@ export interface HookReply {
 }
 
 export type HookAnswer = import("./permission-hook.js").ChannelAnswer;
+
+const callers = new WeakMap<object, Socket>();
+
+export function hookLeft(body: unknown): boolean {
+  const socket = body && typeof body === "object" ? callers.get(body) : undefined;
+  return socket !== undefined && (socket.destroyed || socket.readableEnded);
+}
 
 export function startHookServer(opts: {
   token: string;
@@ -74,6 +82,7 @@ export function startHookServer(opts: {
         res.writeHead(400).end();
         return;
       }
+      if (marked) callers.set(parsed, req.socket);
       let reply: HookReply | HookAnswer | void = undefined;
       try {
         reply = await opts.onPayload(route as HookRoute, parsed, marked?.[2]);

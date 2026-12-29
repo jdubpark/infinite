@@ -9,13 +9,12 @@ import type { SpriteWorkerRecovery } from "./sprites/worker-resume.js";
 import type { WorkerState } from "./types.js";
 import { unseal, unsealWith } from "./vault.js";
 
-const RECONCILE_MS = 5_000;
 const POLL_MS = 150;
 const sessionName = /^[a-f0-9-]{36}$/i;
 
 type Target = Exclude<SocketTarget, string> & { hostKey: string };
 type Options = { includeFullMessage?: boolean; admission?: true };
-type Directory = { stamp: string; at: number; names: Set<string>; aliases: Map<string, string> };
+type Directory = { list: string[]; names: Set<string>; aliases: Map<string, string> };
 type RecordFiles = { id: string; meta: string; status: string; socket: string };
 export type Row = ListedSession & Omit<WorkerState, "screen">;
 type Terminal = { meta: ListedSession; saved: SavedStatus; state: WorkerState; full?: Row; summary?: Row };
@@ -27,19 +26,25 @@ type Admission = {
   sockets: SocketEntries;
 };
 
-function directory(path: string, suffix: string, now: number, previous?: Directory): Directory {
-  const info = statSync(path, { bigint: true });
-  const stamp = `${info.dev}:${info.ino}:${info.mtimeNs}:${info.ctimeNs}:${info.size}:${info.nlink}`;
-  if (previous?.stamp === stamp && now >= previous.at && now - previous.at < RECONCILE_MS) return previous;
+function directory(path: string, suffix: string, previous?: Directory): Directory {
+  const list: string[] = [];
   const names = new Set<string>(), aliases = new Map<string, string>();
   for (const name of readdirSync(path)) {
     if (!name.endsWith(suffix)) continue;
     const id = name.slice(0, name.length - suffix.length);
     const key = id.toLowerCase();
     if (!aliases.has(key)) aliases.set(key, id);
-    if (sessionName.test(id)) names.add(id);
+    if (sessionName.test(id)) {
+      list.push(id);
+      names.add(id);
+    }
   }
-  return { stamp, at: now, names, aliases };
+  if (previous && previous.list.length === list.length && previous.aliases.size === aliases.size
+      && list.every((id, index) => previous.list[index] === id)
+      && [...aliases].every(([key, id]) => previous.aliases.get(key) === id)) {
+    return previous;
+  }
+  return { list, names, aliases };
 }
 
 class SocketEntries {
@@ -125,8 +130,8 @@ export class SessionIndex {
   }
 
   private refresh(now: number) {
-    const sessions = directory(this.sessionsDir, "", now, this.sessions);
-    const deleted = directory(this.deletedDir, ".sealed", now, this.deleted);
+    const sessions = directory(this.sessionsDir, "", this.sessions);
+    const deleted = directory(this.deletedDir, ".sealed", this.deleted);
     const rollback = now < this.lastNow;
     if (rollback) {
       this.terminal.clear();

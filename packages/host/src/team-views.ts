@@ -110,8 +110,14 @@ export class TeamViews {
     const providerLimits = this.host.limits.active(now);
     const publishing = this.host.publisher.isPublicationPending(stored);
     const usage = this.host.usage;
-    const key = JSON.stringify([saved, linear?.status, linear?.checkedAt, linear?.retryAt, linear?.reason, linear?.issue?.updatedAt, held,
-      usage?.revision, usage?.available(), providerLimits, this.host.commands.has(run.id), publishing, missingIdentity]);
+    const key = JSON.stringify([
+      saved, run.status, run.revision, run.updatedAt, run.lastActivityAt, run.workspace, run.workspaceRemovedAt,
+      run.reason, run.stopReason, run.parallelism, run.headCommit, run.goal?.id ?? Boolean(run.goal), run.missionId,
+      run.members.length, run.tasks.length, run.decisions.length,
+      stored.pending?.id, stored.pending?.failure, stored.census?.pendingId, Boolean(stored.leftover), stored.halt?.haltId,
+      linear?.status, linear?.checkedAt, linear?.retryAt, linear?.reason, linear?.issue?.updatedAt, held,
+      usage?.revision, usage?.available(), providerLimits, this.host.commands.has(run.id), publishing, missingIdentity,
+    ]);
     if (saved !== undefined && prior?.key === key) return prior;
     const snapshot = this.snapshot(stored, linear, held, providerLimits, now.getTime(), publishing);
     const entry = { key, saved, missingIdentity, version: ++nextViewVersion, snapshot };

@@ -7,7 +7,11 @@ function requestOf(input: unknown): EntryCall {
   if (input === null || typeof input !== "object" || Array.isArray(input)) throw new EntryError("Invalid entry request: submit one JSON object with an op.");
   const request = input as Record<string, unknown>;
   if (request.op === "post") return { op: "post", entry: request.entry };
-  if (request.op === "list") return { op: "list", query: request.query };
+  if (request.op === "list") {
+    if (Object.keys(request).some(key => key !== "op" && key !== "query"))
+      throw new EntryError("Invalid entry request. Put list filters inside query.");
+    return { op: "list", query: request.query };
+  }
   if (request.op === "get") return { op: "get", entryId: request.entryId };
   throw new EntryError("Invalid entry request: op must be post, list, or get.");
 }

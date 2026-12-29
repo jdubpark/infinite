@@ -6,13 +6,14 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Blackboard } from "../packages/host/src/evidence/blackboard.js";
 import { canonicalJson } from "../packages/host/src/evidence/crypto.js";
-import { ENTRY_NOTICE } from "../packages/host/src/evidence/entry-reads.js";
+import { ENTRY_NOTICE, getForMember, listForMember, readMemberScope } from "../packages/host/src/evidence/entry-reads.js";
 import { memberEntryId, type MemberEntryPost } from "../packages/host/src/evidence/member-entry.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
 import { ENTRY_DROP_TEXT, ENTRY_INGEST_MEMBERS } from "../packages/host/src/team-entry-ingest.js";
 import type { TeamRun } from "../packages/host/src/team-types.js";
 import type { TeamService } from "../packages/host/src/teams.js";
-import { entryInstructions } from "../packages/host/src/team-prompts.js";
+import { writeLaunchContext } from "../packages/host/src/team-launch-context.js";
+import { contextAccessInstructions, entryInstructions, teamContext } from "../packages/host/src/team-prompts.js";
 import { prepareMemberWorkspace } from "../packages/host/src/team-workspace.js";
 import { writeSealed } from "../packages/host/src/vault.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
@@ -589,7 +590,7 @@ test("a run pins the tools only when the switch is on and the store is ready", a
   } finally { bad.close(); unready.close(); }
 });
 
-test("with the tools on, a launch carries the digest, the flag, and the paragraph", async () => {
+test("with the tools on, a launch carries the digest, the flag, and the paragraph", async t => {
   const f = schedulerFixture(), store = openStore(f, f.key);
   try {
     f.run.blackboard = { tools: true };
@@ -599,31 +600,126 @@ test("with the tools on, a launch carries the digest, the flag, and the paragrap
     const scheduler = internal(teams);
     const stored = scheduler.record(f.run.id) as { run: TeamRun };
     stored.run.status = "implementing";
-    const implementer = scheduler.newMember(stored.run, "implementer", "", stored.run.baseCommit, "a") as { memberId: string; cwd: string; sessionId: string; entryTools?: true; prompt: string };
+    const implementer = scheduler.newMember(stored.run, "implementer", "", stored.run.baseCommit, "a") as TeamRun["members"][number];
     implementer.cwd = await memberClone(f, implementer.memberId);
     assert.equal(implementer.entryTools, true);
-    stored.run.tasks = [{ id: "a", title: "Write a", instructions: "Write a.txt", paths: ["a.txt"], dependsOn: [], status: "running", memberId: implementer.memberId }];
-    stored.run.members = [implementer as TeamRun["members"][number]];
+    const finished = ["api", "docs"].map(taskId => ({
+      ...stored.run.members[0]!, role: "implementer" as const, taskId, memberId: randomUUID(), sessionId: randomUUID(),
+      status: "stopped" as const, report: { kind: "result" as const, summary: `Evidence for ${taskId}` },
+    }));
+    const scouts = ["read-api", "read-docs"].map(taskId => ({
+      ...stored.run.members[0]!, role: "scout" as const, taskId, memberId: randomUUID(), sessionId: randomUUID(),
+      status: "stopped" as const, report: { kind: "findings" as const, summary: `Scout ${taskId}`, evidence: [{ source: taskId, observation: `Inspected ${taskId}` }] },
+    }));
+    stored.run.discovery = { revision: stored.run.revision, summary: "Read the project", tasks: scouts.map(scout => ({
+      id: scout.taskId, title: scout.taskId, instructions: "Inspect the file", memberId: scout.memberId,
+      status: "complete", summary: scout.report.summary, evidence: scout.report.evidence,
+    })) };
+    stored.run.tasks = [
+      ...finished.map(member => ({
+        id: member.taskId, title: member.taskId, instructions: "Update the file", paths: [member.taskId], dependsOn: [],
+        revision: stored.run.revision, status: "integrated" as const, memberId: member.memberId, summary: member.report.summary,
+      })),
+      { id: "a", title: "Write a", instructions: "Write a.txt", paths: ["a.txt"], dependsOn: ["api"], uses: ["read-api"], revision: stored.run.revision, status: "running", memberId: implementer.memberId },
+    ];
+    stored.run.members = [...finished, ...scouts, implementer];
     scheduler.save(stored);
     const mark = entries.launchMark(f.run.id);
     await scheduler.step(stored);
     await teams.idle();
     assert.ok(f.launches.some(launch => launch.requestId === implementer.sessionId), "the implementer launched");
 
-    const context = JSON.parse(readFileSync(join(implementer.cwd, ".git", "infinite-team-context.json"), "utf8")) as Record<string, unknown>;
+    const prompt = f.launches.find(launch => launch.requestId === implementer.sessionId)!.prompt;
+    assert.equal(prompt, implementer.prompt, "the launch request stays reproducible from the saved member");
+    assert.ok(prompt.includes(contextAccessInstructions()));
+    const view = readFileSync(join(implementer.cwd, ".git/infinite-team-context.json"), "utf8");
+    const context = JSON.parse(view) as Record<string, unknown>;
     const digest = context.entries as { notice: string; cursor: number };
     assert.equal(digest.notice, ENTRY_NOTICE);
     assert.equal(digest.cursor, mark);
     assert.equal((context.assignment as { entryTools?: boolean }).entryTools, true);
+    assert.match(JSON.stringify(context.memberReports), /Evidence for api/);
+    assert.match(JSON.stringify(context.discovery), /Inspected read-api/);
+    assert.doesNotMatch(view, /Evidence for docs|Scout read-docs|Inspected read-docs/);
+    assert.equal(context.additionalReportsPath, ".git/infinite-team-context-reports.json");
+    const reports = readFileSync(join(implementer.cwd, context.additionalReportsPath), "utf8");
+    assert.match(reports, /Evidence for docs/);
+    assert.match(reports, /Inspected read-docs/);
+    assert.doesNotMatch(reports, /Evidence for api|Inspected read-api|ownerSteering|authority/);
+    const snapshot = teamContext(stored.run, undefined, undefined, "implementer");
+    assert.deepEqual(context.ownerSteering, snapshot.ownerSteering);
+    assert.deepEqual(context.authority, JSON.parse(JSON.stringify(snapshot.authority)));
+    const { additionalReportsPath: _path, ...base } = context;
+    const full = JSON.stringify({ ...base, tasks: snapshot.tasks, memberReports: snapshot.memberReports, discovery: snapshot.discovery }, null, 2) + "\n";
+    assert.ok(Buffer.byteLength(view) < Buffer.byteLength(full));
+    t.diagnostic(`Worker evidence: ${Buffer.byteLength(full)} full bytes, ${Buffer.byteLength(view)} default bytes, ${Buffer.byteLength(reports)} on demand`);
+    store.read(db => {
+      const scope = readMemberScope(db, implementer.memberId)!;
+      const { heads } = listForMember(db, scope, { kinds: ["report"], taskId: "docs" });
+      const detail = getForMember(db, scope, heads[0]!.entryId);
+      assert.ok(detail && detail !== "too-large");
+      assert.match(JSON.stringify(detail.body), /Evidence for docs/);
+    });
     const usage = entries.contextUsage(f.run.id).find(row => row.memberId === implementer.memberId)!;
+    assert.equal(usage.contextBytes, Buffer.byteLength(view));
     assert.equal(usage.digestBytes, Buffer.byteLength(canonicalJson(context.entries), "utf8"));
-    const prompt = f.launches.find(launch => launch.requestId === implementer.sessionId)!.prompt;
     assert.ok(prompt.includes(entryInstructions("demo")), "the launch prompt carries the entry paragraph");
+
+    for (const uses of [undefined, ["read-ap"], ["read-api", "read-dcos"], ["read-api", scouts[0]!.memberId]]) {
+      const uncited = { ...snapshot, tasks: snapshot.tasks.map(task => ({ ...task, uses })) };
+      await writeLaunchContext(stored, implementer, { ...uncited, entries: entries.memberDigest(stored.run, implementer, mark) }, uncited, undefined, false);
+      const retry = JSON.parse(readFileSync(join(implementer.cwd, ".git/infinite-team-context.json"), "utf8"));
+      const duplicate = uses?.[1] === scouts[0]!.memberId;
+      const expected = duplicate ? context.discovery : JSON.parse(JSON.stringify(uncited.discovery));
+      assert.deepEqual(retry.discovery.tasks, expected.tasks, JSON.stringify(uses));
+    }
 
     f.post(implementer.sessionId, "team-entry", postEnvelope(f, implementer.memberId, contract("after the launch")));
     scheduler.ingestEntries();
     assert.equal(entries.list(f.run.id, { kinds: ["contract"] }).entries.length, 1, "a member launched in this process is read without a restart");
   } finally { store.close(); f.close(); }
+});
+
+test("shared scouts get separate views and retain the original evidence when the board is unavailable", async t => {
+  const f = schedulerFixture();
+  t.after(f.close);
+  const pm = f.run.members[0]!;
+  pm.report = { kind: "blocked", summary: "Check the common setup" };
+  const scouts = [0, 1].map(index => ({
+    ...pm, prompt: contextAccessInstructions(), memberId: randomUUID(), role: "scout" as const, taskId: `read-${index}`, entryTools: true as const,
+    report: { kind: "findings" as const, summary: `Scout ${index}`, evidence: [{ source: "README", observation: `Observation ${index}. ${"Checked the API. ".repeat(24)}` }] },
+  }));
+  const prior = { ...scouts[0]!, memberId: randomUUID(), report: { kind: "question" as const, question: "Which inputs?", options: [] } };
+  f.run.members.push(prior, ...scouts);
+  const snapshot = teamContext(f.run, undefined, undefined, "scout");
+  const entries = { notice: ENTRY_NOTICE, cursor: 2, counts: {}, heads: [], more: false, unreadable: 0 };
+  const small = teamContext({ ...f.run, members: [pm, { ...scouts[1]!, report: undefined }] }, undefined, undefined, "scout");
+  await writeLaunchContext({ run: f.run }, scouts[0]!, { ...small, entries }, small, undefined, true);
+  const primary = join(scouts[0]!.cwd, `.git/infinite-team-context-${scouts[0]!.memberId}.json`);
+  const complete = JSON.parse(readFileSync(primary, "utf8"));
+  assert.equal(complete.additionalReportsPath, undefined);
+  assert.equal(complete.memberReports[1].memberId, scouts[1]!.memberId);
+  const results = await Promise.all(scouts.map(member =>
+    writeLaunchContext({ run: f.run }, member, { ...snapshot, entries }, snapshot, undefined, true)));
+  for (const [index, result] of results.entries()) {
+    const member = scouts[index]!;
+    const read = (path: string) => readFileSync(join(member.cwd, path), "utf8");
+    const path = `.git/infinite-team-context-${member.memberId}.json`;
+    const view = read(path);
+    assert.equal(result, Buffer.byteLength(view));
+    assert.match(view, /Check the common setup/);
+    assert.equal(view.includes("Which inputs?"), index === 0);
+    assert.ok(view.includes(`Observation ${index}`));
+    assert.ok(!view.includes(`Observation ${1 - index}`));
+    const reports = JSON.parse(view).additionalReportsPath;
+    assert.equal(reports, `.git/infinite-team-context-reports-${member.memberId}.json`);
+    assert.ok(read(reports).includes(`Observation ${1 - index}`));
+    assert.doesNotMatch(read(reports), /Check the common setup|ownerSteering|authority/);
+    const fallback = await writeLaunchContext({ run: f.run }, member, { ...snapshot, entries: { notice: ENTRY_NOTICE, state: "unavailable" } }, snapshot, undefined, true);
+    assert.equal(fallback, Buffer.byteLength(read(path)));
+    assert.equal(JSON.parse(read(path)).additionalReportsPath, undefined);
+    assert.deepEqual(JSON.parse(read(path)).memberReports, JSON.parse(JSON.stringify(snapshot.memberReports)));
+  }
 });
 
 test("member posts reach the board on the next pass and once", async () => {

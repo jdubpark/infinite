@@ -20,7 +20,8 @@ export type EntryDigest =
 
 const COLUMNS = "seq, entry_id, at, kind, author, authority, author_member_id, state, body_bytes, supersedes, encrypted_head";
 const VISIBLE = "run_id=? AND scope='run' AND state!='withdrawn'";
-const activeScan = (filter = "") => `SELECT ${COLUMNS} FROM entries WHERE run_id=? AND scope='run' AND state='active' AND kind IN (${ADDRESSED_KIND_SQL})${filter} ORDER BY seq DESC LIMIT ?`;
+const ACTIVE = `scope='run' AND state='active' AND kind IN (${ADDRESSED_KIND_SQL})`;
+const activeScan = (filter = "") => `SELECT ${COLUMNS} FROM entries WHERE run_id=? AND ${ACTIVE}${filter} ORDER BY seq DESC LIMIT ?`;
 const runScan = (filter = "") => `SELECT ${COLUMNS}, scope FROM entries WHERE run_id=? AND seq > ?${filter} ORDER BY seq LIMIT ?`;
 const taskScan = (filter = "") => `SELECT ${COLUMNS}, scope FROM entries WHERE run_id=? AND task_key=? AND seq > ?${filter} ORDER BY seq LIMIT ?`;
 export const ACTIVE_SCAN_SQL = activeScan();
@@ -108,6 +109,30 @@ export function pathsOverlap(a: readonly string[], b: readonly string[]): boolea
   return a.some(x => b.some(y => x === y || y.startsWith(`${x}/`) || x.startsWith(`${y}/`)));
 }
 
+function sharedFinding(head: MemberHead): boolean {
+  return head.kind === "finding" && head.taskId === undefined && head.paths.length === 0;
+}
+
+function addressedTo(scope: MemberScope, head: MemberHead): boolean {
+  switch (head.kind) {
+    case "direction": return head.seq > scope.launchSeq;
+    case "handoff": return head.taskId !== undefined && head.taskId === scope.taskId;
+    case "integration": return head.taskId !== undefined && scope.dependsOn.includes(head.taskId);
+    case "contract":
+    case "blocker":
+    case "finding":
+      if (head.paths.length === 0 && head.taskId === undefined) return true;
+      if (scope.role === "scout") {
+        if (!head.paths.length) return false;
+        return scope.paths.length ? pathsOverlap(scope.paths, head.paths) : head.kind !== "finding";
+      }
+      if (scope.taskId === undefined) return true;
+      if (head.taskId !== undefined && (head.taskId === scope.taskId || scope.dependsOn.includes(head.taskId))) return true;
+      return head.paths.length > 0 && pathsOverlap(scope.paths, head.paths);
+    default: return false;
+  }
+}
+
 export function addressedHeads(db: EvidenceDb, scope: MemberScope, authors: readonly SearchAuthor[] = []): { heads: MemberHead[]; unreadable: number; capped: boolean } {
   const filter = privateEntryFilter(authors, scope.memberId);
   const rows = db.all<EntryRow>(activeScan(filter.sql), scope.runId, ...filter.params, MEMBER_SCAN_ROWS);
@@ -117,22 +142,16 @@ export function addressedHeads(db: EvidenceDb, scope: MemberScope, authors: read
     if (row.author_member_id === scope.memberId || !ADDRESSED_KINDS.has(row.kind)) continue;
     const head = openHead(db, row);
     if (head === undefined) unreadable += 1;
-    else opened.push(head);
+    else if (addressedTo(scope, head)) opened.push(head);
   }
-  const overlaps = (head: MemberHead) => pathsOverlap(scope.paths, head.paths);
-  const handoff = scope.taskId === undefined
-    ? []
-    : opened.filter(head => head.kind === "handoff" && head.taskId === scope.taskId).slice(0, 1);
-  const integrations = scope.dependsOn.length === 0
-    ? []
-    : opened.filter(head => head.kind === "integration" && head.taskId !== undefined && scope.dependsOn.includes(head.taskId));
   const heads = [
-    ...opened.filter(head => head.kind === "direction" && head.seq > scope.launchSeq),
-    ...opened.filter(head => head.kind === "contract" && overlaps(head)),
-    ...opened.filter(head => head.kind === "blocker" && overlaps(head)),
-    ...handoff,
-    ...integrations,
-    ...opened.filter(head => head.kind === "finding" && overlaps(head)),
+    ...opened.filter(head => head.kind === "direction"),
+    ...opened.filter(head => head.kind === "contract"),
+    ...opened.filter(head => head.kind === "blocker"),
+    ...opened.filter(head => head.kind === "handoff").slice(0, 1),
+    ...opened.filter(head => head.kind === "integration"),
+    ...opened.filter(head => head.kind === "finding" && !sharedFinding(head)),
+    ...opened.filter(sharedFinding),
   ];
   return { heads, unreadable, capped: rows.length === MEMBER_SCAN_ROWS };
 }
@@ -178,12 +197,13 @@ export function listForMember(
   const since = query.since ?? 0;
   const filter = privateEntryFilter(authors, scope.memberId);
   const fetched = query.taskId === undefined
-    ? db.all<ScannedRow>(runScan(filter.sql), scope.runId, since, ...filter.params, scanRows + 1)
+    ? db.all<ScannedRow>(runScan(query.shared ? ` AND ${ACTIVE}${filter.sql}` : filter.sql), scope.runId, since, ...filter.params, scanRows + 1)
     : db.all<ScannedRow>(taskScan(filter.sql), scope.runId, db.index("task", query.taskId), since, ...filter.params, scanRows + 1);
   const capped = fetched.length > scanRows;
   const scanned = capped ? fetched.slice(0, scanRows) : fetched;
   const scannedSeq = scanned.length > 0 ? scanned[scanned.length - 1].seq : since;
   const rows = scanned.filter(row => row.scope === "run"
+    && (!query.shared || (row.kind === "finding" && row.author_member_id !== scope.memberId))
     && (row.state === "active" || row.state === "superseded")
     && (query.kinds === undefined || query.kinds.includes(row.kind as EntryKind)));
   let unreadable = 0;
@@ -194,6 +214,7 @@ export function listForMember(
       unreadable += 1;
       continue;
     }
+    if (query.shared && !sharedFinding(head)) continue;
     if (query.path !== undefined && !(head.paths.length > 0 && pathsOverlap([query.path], head.paths))) continue;
     if (Buffer.byteLength(JSON.stringify(head), "utf8") > MEMBER_LIST_BYTES) {
       unreadable += 1;
@@ -263,12 +284,13 @@ export function entryDigest(addressed: { heads: MemberHead[]; unreadable: number
   const usable = withoutOversized(addressed.heads, DIGEST_BYTES, head => canonicalJson(head));
   const counts: Partial<Record<EntryKind, number>> = {};
   for (const head of usable.heads) counts[head.kind] = (counts[head.kind] ?? 0) + 1;
-  return fitHeads<EntryDigest>(usable.heads, DIGEST_HEADS, DIGEST_BYTES, value => canonicalJson(value), (taken, more) => ({
+  const launch = usable.heads.filter(head => !sharedFinding(head));
+  return fitHeads<EntryDigest>(launch, DIGEST_HEADS, DIGEST_BYTES, value => canonicalJson(value), (taken, more) => ({
     notice: ENTRY_NOTICE,
     cursor,
     counts,
     heads: taken,
-    more: more || addressed.capped,
+    more: more || addressed.capped || launch.length < usable.heads.length,
     unreadable: addressed.unreadable + usable.skipped,
   }));
 }

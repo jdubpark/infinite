@@ -2,9 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { ASK_SENTENCE, PROPOSE_SENTENCE, REGISTER_LEAD, registerText, scopeSentence } from "../packages/host/src/register-prompt.js";
-import { entryCommand, reportCommand, teamPrompt } from "../packages/host/src/team-prompts.js";
+import { entryCommand, entryInstructions, reportCommand, teamPrompt } from "../packages/host/src/team-prompts.js";
 import type { RegisterDigest, TeamMember, TeamModelProfile, TeamRun } from "../packages/host/src/team-types.js";
-import { READ_POOL_INSTRUCTION_LEAD, beforeCredentialGuidance, beforeFamilySteering, withoutReadPoolInstructions } from "./fixtures/team-prompt-run.js";
+import { READ_POOL_INSTRUCTION_LEAD, beforeCredentialGuidance, beforeFamilySteering, previousEntryParagraph, withoutReadPoolInstructions } from "./fixtures/team-prompt-run.js";
 
 const PROFILE: TeamModelProfile = { id: "fixture-profile", label: "Fixture profile", provider: "claude", model: "fixture-model", effort: "high" };
 const CHECKS = [{ command: "npm", args: ["test"] }];
@@ -48,9 +48,11 @@ const withoutGoalPlanInstruction = (text: string) => text.split("\n\n").filter(p
 const withoutAutonomousQuestionInstruction = (text: string) => text.split("\n\n").filter(paragraph => !paragraph.startsWith(autonomousQuestionInstruction)).join("\n\n");
 
 const PIN_PROMPTS_SHA256 = "b17ea4ed8a3f97861036bd9b10e6547d825e06a7963a5a927cee7da8be339c35";
+const CURRENT_PROMPTS_SHA256 = "c7339e15699fe751a2aaaaba660057c85e277c2ddadebf69582bb17842b71422";
 
 test("without the register the goal section is byte for byte", () => {
   const prompts: string[] = [];
+  const previous: string[] = [];
   for (const record of [undefined, RECORD]) {
     for (const autonomy of ["supervised", "autonomous"] as const) {
       for (const entry of [false, true]) {
@@ -67,13 +69,16 @@ test("without the register the goal section is byte for byte", () => {
             let normalized = shouldMapCriteria ? withoutGoalPlanInstruction(prompt) : prompt;
             if (shouldAutonomousQuestion) normalized = withoutAutonomousQuestionInstruction(normalized);
             if (shouldRequestReaders) normalized = withoutReadPoolInstructions(normalized);
-            prompts.push(placeholdered(beforeFamilySteering(beforeCredentialGuidance(normalized, role), role, provider, PROFILE)));
+            const text = beforeFamilySteering(beforeCredentialGuidance(normalized, role), role, provider, PROFILE);
+            prompts.push(placeholdered(text));
+            previous.push(placeholdered(text.replace(entryInstructions(provider), previousEntryParagraph(provider)).replace("path?, shared?, since?", "path?, since?")));
           }
         }
       }
     }
   }
-  assert.equal(sha256(prompts), PIN_PROMPTS_SHA256, "every role, provider, mode, entry-tool setting, and record shape without a register");
+  assert.equal(sha256(previous), PIN_PROMPTS_SHA256, "the original matrix with the previous entry instructions");
+  assert.equal(sha256(prompts), CURRENT_PROMPTS_SHA256, "every role, provider, mode, entry-tool setting, and record shape without a register");
 });
 
 test("the register reaches the goal section with its lead line", () => {

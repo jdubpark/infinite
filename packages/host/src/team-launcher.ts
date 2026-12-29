@@ -34,7 +34,8 @@ import { switchesMember, type LimitObservation, type ProviderLimits } from "./pr
 import type { LinearService } from "./linear.js";
 import { projectGithubRepository, sessionGithubScope } from "./github-grants.js";
 import type { RepositoryGraphResult } from "./repository-graphs.js";
-import { CommandStopUnconfirmed, TeamError, assertMemberReadOnly, assertMemberScope, memberContextPath, prepareMemberScratch, prepareMemberWorkspace, removeMemberWorkspace, teamOperationCommand, writeTeamContext, type CommandResult } from "./team-workspace.js";
+import { CommandStopUnconfirmed, TeamError, assertMemberReadOnly, assertMemberScope, memberContextPath, prepareMemberScratch, prepareMemberWorkspace, removeMemberWorkspace, teamOperationCommand, type CommandResult } from "./team-workspace.js";
+import { writeLaunchContext } from "./team-launch-context.js";
 import { hostProcesses, type ProcessIdentity, type ProcessWitness } from "./process-census.js";
 import { isReadOnlyPinnedScoutProvider, isSharedReadWorkspace, prepareSharedReadWorkspace, sharedReadStagingPath } from "./scout-workspace.js";
 import { LaunchHeldError } from "./host-load.js";
@@ -877,16 +878,18 @@ export class TeamLauncher {
       const configuredProject = stored.run.handoff?.project ?? this.host.config.projects.find(project => project.id === stored.run.projectId)?.team;
       const intentContext = member.role === "intent-checker" ? this.host.intentChecks.context(stored, member) : member.role === "evaluator" ? this.host.verdicts.context(stored, member) : member.role === "judge" ? this.host.replays.judgeContext(stored, member) : undefined; if (intentContext === null) { if (undoSwitch()) this.host.save(stored); return; }
       const launchSeq = this.host.options?.entries?.launchMark(stored.run.id);
-      const digest = intentContext || run.relayApplied ? undefined : this.host.options?.entries?.memberDigest(stored.run, member, launchSeq);
+      const readStep = !run.replay && member.role === "scout" ? this.host.readPool.assignedStep(stored, member.memberId) : undefined;
+      const digest = intentContext || run.relayApplied ? undefined : this.host.options?.entries?.memberDigest(stored.run, member, launchSeq, readStep?.paths);
       const readContext = !run.replay && (member.role === "project-manager" || member.role === "scout")
-        ? { readGrant: this.host.readPool.grantFor(stored, member.memberId), readOutput: this.host.readPool.expectedOutput(stored, member.memberId) }
+        ? { readGrant: this.host.readPool.grantFor(stored, member.memberId), readOutput: readStep?.output }
         : undefined;
       const original = !member.scratchDirectory && !run.replay ? builtPromptForMember(stored, member) : undefined;
       if (original) {
         try { attachMemberScratchPrompt(stored, member, () => prepareMemberScratch(run.workspace, member.memberId)); }
         catch (error) { if (undoSwitch()) this.host.save(stored); throw error; }
       }
-      const context = { ...(intentContext ?? teamContext(stored.run, member.contextFeedback, configuredProject, member.role, this.permissionHistory(stored.run), this.roleMemory(run, member.role))), ...readContext, ...(digest ? { entries: digest } : {}), ...(member.role === "judge" ? {} : { assignment: assignment(member, true) }), memberBaseCommit: member.baseCommit, scratchDirectory: member.scratchDirectory };
+      const snapshot = intentContext ? undefined : teamContext(stored.run, member.contextFeedback, configuredProject, member.role, this.permissionHistory(stored.run), this.roleMemory(run, member.role));
+      const context = { ...(intentContext ?? snapshot), ...readContext, ...(digest ? { entries: digest } : {}), ...(member.role === "judge" ? {} : { assignment: assignment(member, true) }), memberBaseCommit: member.baseCommit, scratchDirectory: member.scratchDirectory };
       const previous = member.sprite;
       let launch: SpritePlan | undefined;
       try {
@@ -907,9 +910,9 @@ export class TeamLauncher {
         prepared = { launch, image: ready };
       }
       if (member.sprite) contextPath = undefined;
-      const contextBytes = member.sprite ? Buffer.byteLength(JSON.stringify(context)) : await writeTeamContext(member.cwd, context, this.host.prefixFor(run), undefined, sharedRead ? member.memberId : undefined);
+      const contextBytes = await writeLaunchContext(stored, member, context, snapshot, this.host.prefixFor(run), sharedRead);
       if (this.host.searchRuntime.refuseChallengerLaunch(stored, member)) return;
-      this.host.options?.entries?.recordLaunch(stored.run, member, { launchSeq, promptBytes: Buffer.byteLength(promptForLaunch(), "utf8"), contextBytes, digestBytes: digest ? Buffer.byteLength(canonicalJson(digest), "utf8") : 0 });
+      this.host.options?.entries?.recordLaunch(stored.run, member, { launchSeq, promptBytes: Buffer.byteLength(promptForLaunch(), "utf8"), contextBytes, digestBytes: digest ? Buffer.byteLength(canonicalJson(digest), "utf8") : 0 }, readStep?.paths);
     } else if (run.relayApplied && !member.sprite) throw new TeamError(409, "relay-isolation-required", "The previous session has no isolated placement.");
     const launchPrompt = promptForLaunch();
     if (contextPath) assertPromptWithinLimit(launchPrompt);

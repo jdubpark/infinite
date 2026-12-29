@@ -12,6 +12,7 @@ import {
 } from "./read-request.js";
 import { autoPinned, coversPoint, plannerReadsClosed, READ_CORRECTIONS, scoutPool, type TeamAssignment, type TeamEvidence, type TeamMember, type TeamReport, type TeamRun, type TeamScout } from "./team-types.js";
 import { memberEntryEnvelopeSchema, memberEntryId, postAllowed } from "./evidence/member-entry.js";
+import { pathsOverlap } from "./evidence/entry-reads.js";
 import { unseal } from "./vault.js";
 import { credentialReason, readCredentialRefusal, readStepRefusal, refusedReadStop, type CredentialRefusal, type ReadStopReport } from "./team-plan-credentials.js";
 
@@ -147,6 +148,20 @@ export function recordReadEvidence(member: TeamMember, data: unknown) {
 
 function specOf(stored: ReadHolder, request: ReadRequestState, step: ReadStepState) {
   return stored.readSpecs?.[request.id]?.[baseReadStepId(step.id)];
+}
+
+export function matchingReadMembers(stored: ReadHolder, paths: readonly string[]): string[] {
+  const ids: string[] = [];
+  for (const request of stored.run.reads?.requests ?? []) {
+    if (request.revision !== stored.run.revision) continue;
+    for (const step of stepsOf(request)) {
+      if (step.status !== "complete" && step.status !== "partial") continue;
+      const memberId = step.memberIds.at(-1);
+      const assigned = specOf(stored, request, step)?.paths;
+      if (memberId && assigned?.length && pathsOverlap(assigned, paths)) ids.push(memberId);
+    }
+  }
+  return ids;
 }
 
 function childrenOf(run: TeamRun, request: ReadRequestState, step: ReadStepState) {
@@ -422,9 +437,13 @@ export class TeamReadPool {
     return transition;
   }
 
-  expectedOutput(stored: ReadHolder, memberId: string): ReadOutput | undefined {
+  assignedStep(stored: ReadHolder, memberId: string) {
     const match = this.findMemberStep(stored.run, memberId);
-    return match && specOf(stored, match.request, match.step)?.output;
+    return match && specOf(stored, match.request, match.step);
+  }
+
+  expectedOutput(stored: ReadHolder, memberId: string): ReadOutput | undefined {
+    return this.assignedStep(stored, memberId)?.output;
   }
 
   memberCaps(stored: ReadHolder, memberId: string) {

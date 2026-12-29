@@ -207,7 +207,7 @@ export class Blackboard {
     }
   }
 
-  recordLaunch(run: TeamRun, member: TeamMember, sizes: LaunchSizes): boolean {
+  recordLaunch(run: TeamRun, member: TeamMember, sizes: LaunchSizes, scoutPaths?: string[]): boolean {
     try {
       const launchSeq = sizes.launchSeq;
       if (!this.ready() || !isRunShape(run) || launchSeq === undefined) return false;
@@ -217,7 +217,7 @@ export class Blackboard {
       }
       const time = this.now();
       if (this.recent(this.failedAt.get(run.id), time)) return false;
-      const planned = memberScopeOf(run, member, launchSeq);
+      const planned = memberScopeOf(run, member, launchSeq, scoutPaths);
       const scope = {
         ...(planned.taskId === undefined ? {} : { taskId: planned.taskId }),
         paths: planned.paths,
@@ -423,11 +423,11 @@ export class Blackboard {
     })));
   }
 
-  memberDigest(run: TeamRun, member: TeamMember, launchSeq: number | undefined): EntryDigest | undefined {
+  memberDigest(run: TeamRun, member: TeamMember, launchSeq: number | undefined, scoutPaths?: string[]): EntryDigest | undefined {
     try {
       if (member.entryTools !== true) return undefined;
       if (launchSeq === undefined || !this.ready()) return { notice: ENTRY_NOTICE, state: "unavailable" };
-      const scope = memberScopeOf(run, member, launchSeq);
+      const scope = memberScopeOf(run, member, launchSeq, scoutPaths);
       return this.store.read(db => entryDigest(addressedHeads(db, scope, privateSearchAuthors(run)), launchSeq));
     } catch {
       return { notice: ENTRY_NOTICE, state: "unavailable" };

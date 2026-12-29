@@ -82,8 +82,10 @@ export const memberListQuerySchema = z.object({
   taskId: taskIdSchema.optional(),
   path: ownedPathSchema.optional(),
   since: z.number().int().min(0).optional(),
+  shared: z.literal(true).optional(),
   limit: z.number().int().min(1).max(20).optional(),
-}).strict();
+}).strict().refine(query => !query.shared || (query.taskId === undefined && query.path === undefined
+  && !query.kinds?.some(kind => kind !== "finding")), "Shared findings have no task or path and cannot include other kinds");
 export type MemberListQuery = z.infer<typeof memberListQuerySchema>;
 
 const binding = { runId: idString, memberId: idString, revision: z.number().int().min(0) };
@@ -131,7 +133,8 @@ export type MemberScope = {
   dependsOn: string[];
 };
 
-export function memberScopeOf(run: TeamRun, member: TeamMember, launchSeq: number): MemberScope {
+export function memberScopeOf(run: TeamRun, member: TeamMember, launchSeq: number, scoutPaths: string[] = []): MemberScope {
+  if (member.role === "scout") return { runId: run.id, memberId: member.memberId, role: member.role, launchSeq, paths: scoutPaths, dependsOn: [] };
   const task: TeamTask | undefined = member.taskId ? run.tasks.find(candidate => candidate.id === member.taskId) : undefined;
   return {
     runId: run.id,
@@ -149,7 +152,7 @@ const FIELD_NAMES: ReadonlySet<string> = new Set([
   "interface", "change", "sources", "cause", "status", "detail", "issueRefs", "sourceRefs", "attemptedFixes",
   "fix", "outcome", "proposedRecovery", "prevention", "validationEvidence", "sourceRef", "done", "remaining",
   "notes", "commands", "op", "runId", "memberId", "revision", "requestId", "query", "kinds", "path", "since",
-  "limit", "entryId", "assumption", "propose", "id", "stance", "statement", "refutedBy", "test", "criticality",
+  "limit", "shared", "entryId", "assumption", "propose", "id", "stance", "statement", "refutedBy", "test", "criticality",
 ]);
 
 export function refusalPath(path: readonly PropertyKey[]): string {

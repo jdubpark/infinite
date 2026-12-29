@@ -64,14 +64,14 @@ export function teamLastActivityAt(run: TeamRun): string {
   return run.lastActivityAt ?? deriveTeamLastActivityAt(run);
 }
 
-function normalizeMember(member: TeamMember, includeSpinner = true) {
+function normalizeMember(member: TeamMember, includeSpinner: boolean, raw?: RawFields[]) {
   const { cursor: _cursor, entryCursor: _entryCursor, pendingLimit, pendingCapacity, spinnerOnlySince, ...rest } = member;
-  return {
-    ...rest,
-    ...(includeSpinner && spinnerOnlySince ? { spinnerOnlySince } : {}),
-    ...(pendingLimit ? { pendingLimit: true } : {}),
-    ...(pendingCapacity ? { pendingCapacity: true } : {}),
-  };
+  raw?.push(remainingFields(member, rest));
+  const normalized: Partial<TeamMember> = rest;
+  if (includeSpinner && spinnerOnlySince) normalized.spinnerOnlySince = spinnerOnlySince;
+  if (pendingLimit) normalized.pendingLimit = true;
+  if (pendingCapacity) normalized.pendingCapacity = true;
+  return normalized;
 }
 
 function normalizeLinear(linear: TeamRun["linear"], status: TeamRun["status"]) {
@@ -94,10 +94,8 @@ export function persistedDigest(stored: Stored): string {
   return digest({ ...stored, run: runWithoutTimes });
 }
 
-function stateDigests(stored: Stored): { runState: string; activity: string } {
+function saveSections(stored: Stored) {
   const { updatedAt: _updatedAt, lastActivityAt: _lastActivityAt, linear, members, ...runRest } = stored.run;
-  const normalizedMembers = members.map(member => normalizeMember(member, true));
-  const activityMembers = members.map(member => normalizeMember(member, false));
   const {
     run: _run,
     census,
@@ -114,30 +112,83 @@ function stateDigests(stored: Stored): { runState: string; activity: string } {
     checkObservations: _checkObservations,
     ...storedRest
   } = stored;
+  return { runRest, storedRest, members, linear, census };
+}
+
+export function teamSaveSnapshot(stored: Stored): TeamSaveSnapshot {
+  const persisted = persistedDigest(stored);
+  const { runRest, storedRest, members, linear, census } = saveSections(stored);
   const runState = digest({
     ...storedRest,
     ...(census ? { census: normalizeCensus(census) } : {}),
     run: {
       ...runRest,
-      members: normalizedMembers,
+      members: members.map(member => normalizeMember(member, true)),
       ...(linear ? { linear: normalizeLinear(linear, stored.run.status) } : {}),
     },
   });
-  const activity = digest({ ...runRest, members: activityMembers });
-  return { runState, activity };
+  const activity = digest({ ...runRest, members: members.map(member => normalizeMember(member, false)) });
+  return { status: stored.run.status, persisted, runState, activity };
 }
 
-export function teamSaveSnapshot(stored: Stored): TeamSaveSnapshot {
-  return { status: stored.run.status, persisted: persistedDigest(stored), ...stateDigests(stored) };
+type RawFields = [position: number, key: string, value: unknown][];
+
+function remainingFields<T extends object>(source: T, shared: Partial<T>, replacements?: Partial<Record<keyof T, unknown>>) {
+  const fields: RawFields = [];
+  let position = 0;
+  for (const key in source) {
+    if (!Object.hasOwn(source, key)) continue;
+    const common = Object.hasOwn(shared, key);
+    const replaced = replacements && Object.hasOwn(replacements, key);
+    const value = common ? shared[key] : replaced ? replacements[key] : source[key];
+    if (value === undefined || typeof value === "function" || typeof value === "symbol") continue;
+    if (!common) fields.push([position, key, value]);
+    position++;
+  }
+  return fields;
+}
+
+function trackerSnapshot(stored: Stored) {
+  const { runRest, storedRest, members, linear, census } = saveSections(stored);
+  const status = stored.run.status;
+  const rawMembers: RawFields[] = [];
+  const spinners: (string | null)[] = [];
+  const activityMembers = members.map(member => {
+    spinners.push(member.spinnerOnlySince || null);
+    return normalizeMember(member, false, rawMembers);
+  });
+  const activity = digest({ ...runRest, members: activityMembers });
+  const censusState = normalizeCensus(census);
+  const runState = digest({
+    ...storedRest,
+    census: censusState,
+    run: { activity, spinners, linear: normalizeLinear(linear, status) },
+  });
+  const run = remainingFields(stored.run, runRest, {
+    updatedAt: undefined,
+    lastActivityAt: undefined,
+    members: rawMembers,
+    linear: linear && { ...linear, issue: linear.issue && true },
+  });
+  const remainder = remainingFields(stored, storedRest, {
+    run,
+    census: census && censusState ? remainingFields(census, censusState) : census,
+  });
+  return { status, persisted: digest([runState, remainder]), runState, activity };
 }
 
 export class TeamSaveTracker {
-  private readonly snapshots = new Map<string, TeamSaveSnapshot>();
+  private readonly snapshots = new Map<string, TeamSaveSnapshot & { version: number }>();
 
   constructor(private readonly checkpoint?: (stored: Stored) => string) {}
 
   seed(stored: Stored): void {
-    this.snapshots.set(stored.run.id, teamSaveSnapshot(stored));
+    const id = stored.run.id;
+    this.snapshots.set(id, { ...trackerSnapshot(stored), version: this.version(id) });
+  }
+
+  version(runId: string): number {
+    return this.snapshots.get(runId)?.version ?? 0;
   }
 
   commit(stored: Stored, write: () => void, now: () => string, records?: ReadonlyMap<string, Stored>): boolean {
@@ -151,9 +202,8 @@ export class TeamSaveTracker {
       run.events = previousEvents.slice();
       appendRunEvent(run, text);
     }
-    const persisted = persistedDigest(stored);
+    const { persisted, runState, activity } = trackerSnapshot(stored);
     if (prior?.persisted !== undefined && persisted === prior.persisted) return false;
-    const { runState, activity } = stateDigests(stored);
     const runStateChanged = prior === undefined || runState !== prior.runState;
     const activityChanged = prior === undefined || activity !== prior.activity;
     const previousUpdatedAt = stored.run.updatedAt;
@@ -178,7 +228,7 @@ export class TeamSaveTracker {
       }
       throw error;
     }
-    this.snapshots.set(id, { status: run.status, persisted, runState, activity });
+    this.snapshots.set(id, { status: run.status, persisted, runState, activity, version: this.version(id) + 1 });
     if (records && this.snapshots.size > records.size + 64) {
       for (const key of this.snapshots.keys()) if (!records.has(key)) this.snapshots.delete(key);
     }

@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { memberLimit, recordedTeamReportEnvelopeSchema, type TeamMember, type TeamReport } from "../packages/host/src/team-types.js";
 import { assignment } from "../packages/host/src/team-kernel.js";
 import { workerReadReportGuard } from "../packages/host/src/team-read-pool.js";
+import { resolveTaskFindingRefs } from "../packages/host/src/outcome-findings.js";
 import { createTeamReportRoute } from "../packages/host/src/worker-team-report.js";
 import { createEntryRoute } from "../packages/host/src/team-entry-route.js";
 import { ingestRunEntries, type IngestDeps } from "../packages/host/src/team-entry-ingest.js";
@@ -200,7 +201,9 @@ test("a returning lead sees its readers and only the findings that overlap its r
   const lead = await next("scout");
   await submit(lead, rejectedRead);
   const retry = await next("scout");
-  await submit(retry, readModules(["lead", "beta"], 1));
+  const nested = readModules(["lead", "peer"], 1);
+  nested.phases[0]!.steps[1]!.instructions = "Read the internal module for the lead.";
+  await submit(retry, nested);
   const children = [];
   for (const path of ["src/api/index.ts", "src/unrelated.ts"]) {
     const reader = await next("scout");
@@ -231,22 +234,27 @@ test("a returning lead sees its readers and only the findings that overlap its r
   for (const id of children) assert.ok(!peerView.memberReports.some((report: TeamMember) => report.memberId === id));
   await submit(peer, findings);
   const planner = await next("project-manager");
-  assert.match(planner.prompt, /"uses".*memberId from memberReports/);
   const planView = JSON.parse(readFileSync(join(planner.cwd, ".git/infinite-team-context.json"), "utf8"));
-  for (const id of [children[0], returning.memberId]) {
-    assert.ok(planView.memberReports.some((report: TeamMember) => report.memberId === id && report.report));
-  }
+  const reportFor = (id: string) => planView.memberReports.find((report: TeamMember) => report.memberId === id && report.report);
+  const child = reportFor(children[0]!);
+  assert.equal(reportFor(returning.memberId).taskId, lead.taskId);
   await submit(planner, {
     kind: "plan", summary: "Update the API",
     brief: { title: "Fix API", problem: "Incomplete API", evidence: findings.evidence, dataShape: "Module",
       acceptance: ["The API loads"], expectedOutcome: "The API loads", uiChanges: false },
-    tasks: [{ id: "api", title: "Fix API", instructions: "Update the API", paths: ["src/api/index.ts"], dependsOn: [], uses: ["lead"] }],
+    tasks: [{ id: "api", title: "Fix API", instructions: "Update the API", paths: ["src/api/index.ts"], dependsOn: [], uses: ["peer", "missing", child.taskId] }],
   });
   const worker = await next("implementer");
   const context = JSON.parse(readFileSync(join(worker.cwd, ".git/infinite-team-context.json"), "utf8"));
   const reports = context.memberReports.map((report: TeamMember) => report.memberId);
-  assert.ok(reports.includes(returning.memberId), "the step ID is ambiguous but the lead covers the worker's path");
+  assert.ok(reports.includes(peer.memberId), "the planner's pathless read takes precedence over a nested step with the same name");
+  assert.ok(reports.includes(returning.memberId), "a missing reference keeps path evidence alongside the citations");
+  assert.ok(reports.includes(child.memberId), "the stable task ID selects a nested step");
+  assert.ok(!reports.includes(children[1]));
   assert.ok(!reports.includes(other.memberId));
+  assert.deepEqual(resolveTaskFindingRefs(run, ["lead", lead.taskId, "peer", child.taskId]),
+    [returning.memberId, peer.memberId, child.memberId].map(id => `${run.id}:${id}`));
+  assert.match(planner.prompt, /"uses".*taskId from memberReports/);
 });
 
 test("a refused partial result or legacy finding spends the scout retry and fails only the exhausted step", async t => {

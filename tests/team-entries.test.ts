@@ -665,11 +665,12 @@ test("with the tools on, a launch carries the digest, the flag, and the paragrap
     assert.equal(usage.digestBytes, Buffer.byteLength(canonicalJson(context.entries), "utf8"));
     assert.ok(prompt.includes(entryInstructions("demo")), "the launch prompt carries the entry paragraph");
 
-    for (const uses of [undefined, ["read-ap"]]) {
+    for (const uses of [undefined, ["read-ap"], ["read-api", "read-dcos"], ["read-api", scouts[0]!.memberId]]) {
       const uncited = { ...snapshot, tasks: snapshot.tasks.map(task => ({ ...task, uses })) };
       await writeLaunchContext(stored, implementer, { ...uncited, entries: entries.memberDigest(stored.run, implementer, mark) }, uncited, undefined, false);
       const retry = JSON.parse(readFileSync(join(implementer.cwd, ".git/infinite-team-context.json"), "utf8"));
-      assert.deepEqual(retry.discovery, JSON.parse(JSON.stringify(uncited.discovery)));
+      const duplicate = uses?.[1] === scouts[0]!.memberId;
+      assert.deepEqual(retry.discovery, duplicate ? context.discovery : JSON.parse(JSON.stringify(uncited.discovery)), JSON.stringify(uses));
     }
 
     f.post(implementer.sessionId, "team-entry", postEnvelope(f, implementer.memberId, contract("after the launch")));

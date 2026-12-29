@@ -29,7 +29,7 @@ import type { Blackboard } from "./evidence/blackboard.js";
 import type { RoutingRecorder } from "./routing-recorder.js";
 import { ScheduledEntryQueue, TeamScheduler, TeamSessionReconciliation } from "./team-scheduler.js";
 import { appendRunEvent as runEvent, type ReplacementCause } from "./run-events.js";
-import { teamListItem, type TeamListItem } from "./team-list.js";
+import type { TeamListItem } from "./team-list.js";
 import { projectCheckpoint } from "./team-project-hooks.js";
 import { TeamSaveTracker } from "./team-activity.js";
 import { ProviderLimits } from "./provider-limits.js";
@@ -338,7 +338,7 @@ export class TeamService {
   private event(stored: Stored, text: string) { runEvent(stored.run, text); }
   private noteLeftover(...args: Parameters<TeamOutbox["noteLeftover"]>) { return this.outbox.noteLeftover(...args); }
   list(): TeamView[] { return [...this.records.values()].filter(stored => !stored.run.replay).map(record => this.view(record)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)); }
-  listItems(): TeamListItem[] { return this.list().map(teamListItem); }
+  listItems(): TeamListItem[] { return [...this.records.values()].filter(stored => !stored.run.replay).map(record => this.views.listItem(record)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)); }
   understandingRecords() { return [...this.records.values()].filter(stored => !stored.run.replay).map(stored => structuredClone(stored.run)); }
   outcomeBackfillContext(runId: string) { const s = this.records.get(runId); return s && !s.run.replay ? { readFindings: structuredClone(s.readFindings), ratings: structuredClone(s.ratings) } : undefined; }
   repairMetricsRuns(filter?: RepairRunFilter): RepairMetricsRun[] { return [...this.records.values()].flatMap(stored => runMayOverlapWindow(stored.run, filter) ? [snapshotRepairRun(stored.run)] : []); }

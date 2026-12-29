@@ -6,10 +6,12 @@ export type LiveUpdate = { topic: LiveTopic | "refetch"; data: unknown };
 export interface LiveSource {
   sessions(): Promise<unknown>;
   teams(): unknown;
+  version?(topic: "sessions" | "teams", data: unknown): string | number | undefined;
   session(id: string): Promise<unknown>;
   events(id: string, after: number): Promise<{ events: unknown[]; cursor: number; more: boolean }>;
 }
 type EncodedUpdate = { update: LiveUpdate; json: string; bytes: number; digest: string };
+type Encoding = Omit<EncodedUpdate, "update"> & { version?: string | number };
 type RefetchUpdate = { update: LiveUpdate; json: string };
 type Listener = { topics: Set<LiveTopic>; cursors: Map<string, number>; digests: Map<LiveTopic, string>; sentAt: Map<LiveTopic, number>; refetch: Map<LiveTopic, number>; emit(update: LiveUpdate, json: string): void };
 type EventPage = { events: unknown[]; cursor: number; more: boolean };
@@ -20,10 +22,11 @@ const MAX_EVENT_READ_CONCURRENCY = 4;
 const UNCHANGED_SESSIONS_RESEND_MS = 60_000;
 const refetchCache = new Map<LiveTopic, RefetchUpdate>();
 
-function encodeUpdate(topic: LiveTopic, data: unknown): EncodedUpdate | undefined {
+function encodeUpdate(topic: LiveTopic, data: unknown, previous?: Encoding): EncodedUpdate | undefined {
   if (data === undefined) return undefined;
   const update: LiveUpdate = { topic, data }, json = JSON.stringify(update), bytes = Buffer.byteLength(json);
-  return { update, json, bytes, digest: createHash("sha256").update(json).digest("base64") };
+  const digest = previous?.json === json ? previous.digest : createHash("sha256").update(json).digest("base64");
+  return { update, json, bytes, digest };
 }
 
 function encodeRefetch(topic: LiveTopic): RefetchUpdate {
@@ -42,6 +45,7 @@ export class LiveFeed {
   private timer?: ReturnType<typeof setInterval>;
   private ticking = false;
   private eventReadOffset = 0;
+  private readonly encodings = new Map<LiveTopic, Encoding>();
 
   constructor(private readonly source: LiveSource, private readonly intervalMs = 750) {
     if (!Number.isFinite(intervalMs) || intervalMs < 100 || intervalMs > 5000) throw new Error("Invalid live feed interval");
@@ -55,7 +59,7 @@ export class LiveFeed {
     void this.tick();
     return () => {
       this.listeners.delete(listener);
-      if (!this.listeners.size && this.timer) { clearInterval(this.timer); this.timer = undefined; }
+      if (!this.listeners.size && this.timer) { clearInterval(this.timer); this.timer = undefined; this.encodings.clear(); }
     };
   }
 
@@ -66,6 +70,22 @@ export class LiveFeed {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
     this.listeners.clear();
+    this.encodings.clear();
+  }
+
+  private encodeSnapshot(topic: LiveTopic, data: unknown): EncodedUpdate | undefined {
+    if (data === undefined || topic !== "sessions" && topic !== "teams") return undefined;
+    const previous = this.encodings.get(topic);
+    const version = this.source.version?.(topic, data);
+    if (version !== undefined && previous?.version === version) {
+      return { ...previous, update: { topic, data } };
+    }
+    const encoded = encodeUpdate(topic, data, previous);
+    if (encoded) {
+      const { bytes, digest, json } = encoded;
+      this.encodings.set(topic, { version, bytes, digest, json: bytes > MAX_EVENTS_EVENT_BYTES ? "" : json });
+    }
+    return encoded;
   }
 
   private async tick() {
@@ -118,7 +138,7 @@ export class LiveFeed {
           if (encoded && !encodedPages.has(key)) encodedPages.set(key, encoded);
           listener.cursors.set(topic, Math.max(after, page.cursor));
         } else {
-          encoded = encodedTopics.get(topic) ?? encodeUpdate(topic, snapshots.get(topic));
+          encoded = encodedTopics.get(topic) ?? this.encodeSnapshot(topic, snapshots.get(topic));
           if (encoded && !encodedTopics.has(topic)) encodedTopics.set(topic, encoded);
         }
         if (!encoded) continue;

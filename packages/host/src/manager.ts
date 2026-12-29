@@ -14,8 +14,9 @@ import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { unseal, unsealWith, writeSealed } from "./vault.js";
 import { readIndexedEvents } from "./signal-index.js";
-import { canonicalOrResolved, collectLivePermissionSockets, ensureSocketDir, existingWorkerSocket, readRecordedSocketPath, removeWorkerSockets, trustedWorkerSocket, workerCall, workerCallAt, type SocketTarget } from "./ipc.js";
-import { SealedFileCache, collectUnreadableActiveStates, listedSavedState, listedSession, parseStoredSession, publicAttention, savedState, unavailableState, withDefaultAttention, withPromptOwner, type ListedSession, type SavedStatus, type StoredSession } from "./session-listing.js";
+import { canonicalOrResolved, collectLivePermissionSockets, ensureSocketDir, readRecordedSocketPath, removeWorkerSockets, workerCall, type SocketTarget } from "./ipc.js";
+import { SessionIndex } from "./session-index.js";
+import { parseStoredSession, publicAttention, savedState, unavailableState, withDefaultAttention, withPromptOwner, type StoredSession } from "./session-listing.js";
 import { assertRunnerDeployment } from "./deployment.js";
 import { DEFAULT_HOOKS } from "./config.js";
 import { codeModeEnabled } from "./code-mode.js";
@@ -135,11 +136,9 @@ export class Manager {
       this.startWorker({ ...input, prompt: "", executionIdentity: "production" }));
   }
   readonly socketDir: string; readonly socketTarget: Exclude<SocketTarget, string>;
-  private readonly staticSocketTarget: Exclude<SocketTarget, string>;
+  private readonly index: SessionIndex;
   private readonly handoffProjects = new Map<string, string>();
   private fuse?: FuseGate;
-  private readonly listedMeta = new SealedFileCache<ListedSession>((id, raw) => listedSession(unsealWith(this.key, `${id}:meta`, raw, parseStoredSession(id)).session));
-  private readonly savedStatus = new SealedFileCache<SavedStatus>((id, raw, mtimeMs) => { const state = unseal<WorkerState>(this.key, `${id}:status`, raw); return { state, savedAt: new Date(mtimeMs).toISOString(), ...(state.socketPath ? { socketPath: state.socketPath } : {}), ...(state.permissionSocketPath ? { permissionSocketPath: state.permissionSocketPath } : {}) }; });
   useFuse(fuse: FuseGate) { this.fuse = fuse; }
   headlessChannel?: Pick<HeadlessPermissionChannel, "admit"> & Partial<Pick<HeadlessPermissionChannel, "primarySocketPath">>;
   useHeadlessChannel(channel: Pick<HeadlessPermissionChannel, "admit">) { this.headlessChannel = channel; }
@@ -171,6 +170,7 @@ export class Manager {
     }
     if (state.status !== "running") throw new ContentError("The source runtime has not confirmed a controllable state");
     await workerCall(this.socketTarget, sessionId, { op: "handoff-stop", requestId }, 10000);
+    this.index.changed(sessionId);
     return this.state(sessionId);
   }
   constructor(
@@ -184,8 +184,9 @@ export class Manager {
     const configuredSocketDir = options?.socketDir ?? config.socketDir;
     this.socketDir = ensureSocketDir(configuredSocketDir ?? config.runDir, configuredSocketDir !== undefined ? "socketDir" : "runDir");
     const hostKey = canonicalOrResolved(config.runDir);
-    this.staticSocketTarget = { runDir: config.runDir, socketDir: this.socketDir, hostKey };
-    this.socketTarget = { ...this.staticSocketTarget, recordedSocket: id => readRecordedSocketPath(this.config.stateDir, this.key, id) };
+    const target = { runDir: config.runDir, socketDir: this.socketDir, hostKey };
+    this.index = new SessionIndex(config.stateDir, key, target);
+    this.socketTarget = { ...target, recordedSocket: id => readRecordedSocketPath(this.config.stateDir, this.key, id) };
     this.hostLoad = new HostLoadGate(config.hostLoad, hostProbe);
     mkdirSync(join(config.stateDir, "sessions"), { recursive: true, mode: 0o700 });
     removeAbandonedOpenCodePreflights(join(config.stateDir, "sessions"));
@@ -211,15 +212,6 @@ export class Manager {
     this.onDeletion = observer;
     observer(this.recoveredDeletions);
     this.recoveredDeletions.clear();
-  }
-  private sessionDirEntry(id: string): string | undefined {
-    const lower = id.toLowerCase();
-    return readdirSync(join(this.config.stateDir, "sessions")).find(name => name.toLowerCase() === lower);
-  }
-  private deletedReceiptEntry(id: string): string | undefined {
-    const lower = id.toLowerCase();
-    const entry = readdirSync(join(this.config.stateDir, "deleted-sessions")).find(name => name.endsWith(".sealed") && name.slice(0, -7).toLowerCase() === lower);
-    return entry ? entry.slice(0, -7) : undefined;
   }
   private resumptionReceiptEntry(requestId: string): string | undefined {
     const dir = join(this.config.stateDir, "resumptions");
@@ -247,11 +239,17 @@ export class Manager {
     const key = id.toLowerCase();
     const operation = this.createAdmission.then(async () => {
       const pendingBeforeList = new Map(this.pendingCreates);
-      const listed = await this.list({ admission: true }), unreadable = await this.unreadableActiveStates();
-      const active = sessionSlotCount(listed, unreadable.map(({ id, state }) => ({ id, ...state })), pendingBeforeList, this.sprites, owner);
-      if (this.pendingCreates.has(key) || active >= (permissionCoordinator && this.config.maxSessions > 0 ? this.config.maxSessions + 1 : this.config.maxSessions))
-        throw new Error("The configured session limit has been reached");
-      this.pendingCreates.set(key, owner);
+      const limit = permissionCoordinator && this.config.maxSessions > 0 ? this.config.maxSessions + 1 : this.config.maxSessions;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const rows = await this.list({ admission: true }), unreadable = await this.unreadableActiveStates();
+        const listed = this.index.admission(rows, unreadable, pendingBeforeList);
+        if (!listed) continue;
+        const active = sessionSlotCount(listed, unreadable.map(({ id, state }) => ({ id, ...state })), pendingBeforeList, this.sprites, owner);
+        if (this.pendingCreates.has(key) || active >= limit) throw new Error("The configured session limit has been reached");
+        this.pendingCreates.set(key, owner);
+        return;
+      }
+      throw new Error("Session membership changed before the host could confirm the configured session limit");
     });
     this.createAdmission = operation.catch(() => {});
     return operation;
@@ -276,6 +274,7 @@ export class Manager {
         ? { ...stored.session, archivedAt: stored.session.archivedAt ?? new Date().toISOString() }
         : unarchived;
       writeSealed(join(this.config.stateDir, "sessions", id, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint: stored.fingerprint });
+      this.index.changed(id);
       return session;
     });
   }
@@ -299,6 +298,7 @@ export class Manager {
         throw new ContentError("Only an exited session with unavailable worker state can be removed", 409);
 
       writeSealed(this.deletedReceiptPath(id), this.key, `deleted:${id}`, { id, fingerprint: stored.fingerprint } satisfies DeletedSessionReceipt);
+      this.index.changed(id, "removed");
       this.onDeletion?.(new Set([id]));
       rmSync(join(this.config.stateDir, "sessions", id), { recursive: true });
       removeWorkerSockets(this.socketTarget, id, saved.socketPath);
@@ -329,43 +329,9 @@ export class Manager {
       return state;
     }
   }
-  private async listedState(id: string, createdAt: string, dirTrustCache: Map<string, boolean>, recovery?: SpriteWorkerRecovery): Promise<WorkerState> {
-    const direct = existingWorkerSocket(this.staticSocketTarget, id, undefined, dirTrustCache);
-    if (direct) try { return withDefaultAttention(await workerCallAt(direct, { op: "state", screen: false })); } catch {}
-    const saved = this.savedStatus.read(id, join(this.config.stateDir, "sessions", id, "status.sealed"), Date.now());
-    const recorded = saved?.socketPath ? trustedWorkerSocket(saved.socketPath, dirTrustCache) : undefined;
-    if (recorded) try { return withDefaultAttention(await workerCallAt(recorded, { op: "state", screen: false })); } catch {}
-    const state = saved === undefined ? unavailableState(createdAt) : listedSavedState(saved);
-    void recovery?.detect(id, state);
-    return state;
-  }
-  unreadableActiveStates() { return collectUnreadableActiveStates(join(this.config.stateDir, "sessions"), id => existsSync(this.deletedReceiptPath(id)), (id, file, now) => this.listedMeta.read(id, file, now), (id, cache) => this.listedState(id, "", cache)); }
+  unreadableActiveStates() { return this.index.unreadableActiveStates(); }
   async list(options: { includeFullMessage?: boolean; admission?: true } = {}) {
-    const recovery = options.admission ? undefined : this.spriteWorkers;
-    const now = Date.now(), dirTrustCache = new Map<string, boolean>();
-    const ids = readdirSync(join(this.config.stateDir, "sessions")).filter(
-      (n) => /^[a-f0-9-]{36}$/i.test(n) && !existsSync(this.deletedReceiptPath(n)),
-    );
-    this.listedMeta.retain(new Set(ids), now);
-    this.savedStatus.retain(new Set(ids), now);
-    const rows = await Promise.allSettled(
-      ids.map(async (id) => {
-        if (existsSync(this.deletedReceiptPath(id))) throw new Error("Session not found");
-        const summary = this.listedMeta.read(id, join(this.config.stateDir, "sessions", id, "meta.sealed"), now);
-        if (summary === undefined) throw new Error("Session not found");
-        const { screen: _screen, ...state } = withPromptOwner(await this.listedState(id, summary.createdAt, dirTrustCache, recovery).catch(
-          () => { void recovery?.detect(id); return unavailableState(summary.createdAt); },
-        ), summary.provider);
-        return {
-          ...summary,
-          ...state,
-          attention: options.includeFullMessage ? state.attention : publicAttention(state.attention),
-        };
-      }),
-    );
-    const listed = rows.flatMap((row) =>
-      row.status === "fulfilled" ? [row.value] : [],
-    );
+    const listed = await this.index.list(options, this.spriteWorkers);
     for (const observer of this.listingObservers) try { observer(listed); } catch { }
     return listed;
   }
@@ -375,7 +341,7 @@ export class Manager {
     return () => { this.listingObservers.delete(observer); };
   }
 
-  metaRevision(id: string): string | undefined { return this.listedMeta.revision(id); }
+  metaRevision(id: string): string | undefined { return this.index.metaRevision(id); }
   create(request: CreateSession, startedBy?: "owner"): Promise<Session & WorkerState> {
     if (request.continuation !== undefined)
       throw new ContentError("Native continuation is only available for managed coordinator team sessions", 400);
@@ -445,14 +411,14 @@ export class Manager {
       ...(state.attention?.since ? { since: state.attention.since } : {}), agentUid, processes: tree, identity };
   }
   retireTeamRuntime(sessionId: string, requestId: string, team: TeamAssignment, identity: string): Promise<TeamRuntimeRetirement> {
-    return this.serializeSession(sessionId, () => this.retireTeamRuntimeOnce(sessionId, requestId, team, identity));
+    return this.serializeSession(sessionId, () => this.retireTeamRuntimeOnce(sessionId, requestId, team, identity).finally(() => this.index.changed(sessionId)));
   }
   controlSession(sessionId: string, request: Extract<WorkerRequest, { op: "control" }>): Promise<ControlLease | null> {
     return this.serializeSession(sessionId, async () => {
       this.meta(sessionId);
       if (request.action !== "release" && existsSync(join(this.config.stateDir, "sessions", sessionId, "retirement.sealed")))
         throw new TeamError(409, "runtime-retiring", "This runtime is being retired; its retained journal remains available read-only.");
-      return workerCall<ControlLease | null>(this.socketTarget, sessionId, request);
+      return workerCall<ControlLease | null>(this.socketTarget, sessionId, request).finally(() => this.index.changed(sessionId));
     });
   }
   private async retireTeamRuntimeOnce(sessionId: string, requestId: string, team: TeamAssignment, identity: string): Promise<TeamRuntimeRetirement> {
@@ -517,7 +483,9 @@ export class Manager {
     const stored = session.team;
     if (!stored || stored.runId !== team.runId || stored.memberId !== team.memberId || stored.revision !== team.revision) return undefined;
     const current = state ?? await this.state(sessionId);
-    return confirmDeadTeamRuntime({ stateDir: this.config.stateDir, key: this.key, socketTarget: this.socketTarget, sessionId, session, sprites: this.sprites, state: current });
+    const confirmed = await confirmDeadTeamRuntime({ stateDir: this.config.stateDir, key: this.key, socketTarget: this.socketTarget, sessionId, session, sprites: this.sprites, state: current });
+    if (confirmed) this.index.changed(sessionId);
+    return confirmed;
   }
   async stopTeamSession(sessionId: string, requestId: string, team: TeamAssignment): Promise<WorkerState> {
     const stored = this.meta(sessionId).session.team;
@@ -531,6 +499,7 @@ export class Manager {
     }
     if (state.status !== "running") throw new TeamStopRefused("The team member has not confirmed a controllable runtime");
     await workerCall(this.socketTarget, sessionId, { op: "stop", requestId });
+    this.index.changed(sessionId);
     return this.state(sessionId);
   }
   expandTeamPermission(
@@ -539,7 +508,7 @@ export class Manager {
     team: TeamAssignment,
     expected: TeamPermissionExpansionExpectation,
   ): Promise<Receipt> {
-    return this.serializeSession(sessionId, () => this.expandTeamPermissionOnce(sessionId, requestId, team, expected));
+    return this.serializeSession(sessionId, () => this.expandTeamPermissionOnce(sessionId, requestId, team, expected).finally(() => this.index.changed(sessionId)));
   }
   private async expandTeamPermissionOnce(
     sessionId: string,
@@ -656,6 +625,7 @@ export class Manager {
         try { await workerCall(this.socketTarget, sessionId, { op: "control", action: "release", actor, leaseId: lease.id }); }
         catch { }
       }
+      this.index.changed(sessionId);
     }
   }
   async answerSessionPermission(sessionId: string, input: SessionPermissionAnswer): Promise<Receipt & { result?: import("@infinite/attention").AnswerResult }> {
@@ -702,6 +672,7 @@ export class Manager {
         try { await workerCall(this.socketTarget, sessionId, { op: "control", action: "release", actor, leaseId: lease.id }); }
         catch { }
       }
+      this.index.changed(sessionId);
     }
   }
   async answerAgentPermission(
@@ -764,12 +735,14 @@ export class Manager {
         try { await workerCall(this.socketTarget, sessionId, { op: "control", action: "release", actor, leaseId: lease.id }); }
         catch { }
       }
+      this.index.changed(sessionId);
     }
   }
   async invalidateSessionPermission(sessionId: string, decisionId: string): Promise<"invalidated" | "uncertain"> {
     try {
       if (this.meta(sessionId).session.team || !/^[A-Za-z0-9._:-]{1,100}$/.test(decisionId)) return "uncertain";
       const result = await workerCall<{ invalidated: boolean }>(this.socketTarget, sessionId, { op: "session-permission-invalidate", decisionId }, 4000);
+      this.index.changed(sessionId);
       return result.invalidated === true ? "invalidated" : "uncertain";
     } catch { return "uncertain"; }
   }
@@ -777,6 +750,7 @@ export class Manager {
     if (!this.meta(sessionId).session.team || !/^[a-f0-9-]{36}$/i.test(decisionId)) return "uncertain";
     try {
       const result = await workerCall<{ invalidated: boolean }>(this.socketTarget, sessionId, { op: "team-answer-invalidate", decisionId }, 4000);
+      this.index.changed(sessionId);
       return result.invalidated === true ? "invalidated" : "uncertain";
     } catch { return "uncertain"; }
   }
@@ -784,7 +758,7 @@ export class Manager {
     if (requestId.toLowerCase() === sessionId.toLowerCase()) throw new ContentError("Resumption needs a new request identity", 400);
     const [first, second] = sessionId.toLowerCase() < requestId.toLowerCase() ? [sessionId, requestId] : [requestId, sessionId];
     return this.serializeSession(first, () => this.serializeSession(second, () =>
-      this.resumeOnce(sessionId, requestId, startedBy),
+      this.resumeOnce(sessionId, requestId, startedBy).finally(() => this.index.changed(sessionId)),
     )).then(outcome => "aliasedTargetId" in outcome ? this.serializeSession(outcome.aliasedTargetId, async () => {
       const target = this.meta(outcome.aliasedTargetId).session;
       if (target.projectId !== outcome.projectId || (target.projectRoot ?? target.cwd) !== outcome.projectPath)
@@ -839,7 +813,7 @@ export class Manager {
       if (cwd) request.cwd = cwd;
     }
     return this.serializeConversation(`${session.provider}:${native.id}`, async () => {
-      const existingTarget = this.sessionDirEntry(requestId);
+      const existingTarget = this.index.lookup(requestId).existing;
       if (existingTarget && existsSync(join(this.config.stateDir, "sessions", existingTarget, "meta.sealed")))
         return remember(await this.createOnce(request, false, github));
       const ids = readdirSync(join(this.config.stateDir, "sessions")).filter(id => /^[a-f0-9-]{36}$/i.test(id) && id.toLowerCase() !== sessionId.toLowerCase());
@@ -887,14 +861,13 @@ export class Manager {
     const id = request.requestId;
     const fingerprint = sessionRequestFingerprint(request, id);
     const dir = join(this.config.stateDir, "sessions", id);
-    const deletedId = this.deletedReceiptEntry(id);
+    const { existing: existingId, deleted: deletedId } = this.index.lookup(id);
     if (deletedId !== undefined) {
       const deleted = unseal<DeletedSessionReceipt>(this.key, `deleted:${deletedId}`, readFileSync(this.deletedReceiptPath(deletedId), "utf8"));
       if (deleted.id !== deletedId) throw new Error("Invalid deleted session receipt");
       if (deleted.fingerprint !== sessionRequestFingerprint(request, deletedId)) throw new Error("Request ID already belongs to a different session");
       throw new ContentError("This session was deleted and cannot be started again", 410);
     }
-    const existingId = this.sessionDirEntry(id);
     if (existingId !== undefined && existsSync(join(this.config.stateDir, "sessions", existingId, "meta.sealed"))) {
       const stored = this.meta(existingId);
       const savedSprite = stored.session.runtime?.transport === "sprite" ? stored.session.runtime.sprite.name : undefined;
@@ -1001,6 +974,7 @@ export class Manager {
       if (openCode?.major === 2 && openCodeLaunch)
         openCodeMemberEnv = await prepareOpenCodeMemberIsolation(openCodeLaunch, cwd, dir);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
+      this.index.changed(id, "created");
       const githubScope = remote ? undefined : sessionGithubScopeFor({ team: Boolean(request.team), origin: github, repository: projectGithubRepository(project), executionIdentity });
       const githubGrant = remote ? undefined : sessionGithubGrant(this.config, githubScope, { sessionId: id, projectId: request.projectId }), codexTraceRoot = remote ? undefined : prepareMemberTrace(this.config, id, request.provider, request.team, launchProfile);
       const input = {
@@ -1026,11 +1000,13 @@ export class Manager {
       }
       return { ...session, ...(await this.state(id)) };
     } finally {
+      this.index.changed(id);
       if (!sprite) this.pendingCreates.delete(id.toLowerCase());
       removeOpenCodeMemberConfig(openCodeMemberEnv);
     }
   }
   private async startWorker({ hooks, ...input }: Omit<OpenCodeMemberBootstrap, "stateDir" | "runDir" | "socketDir" | "key" | "codeMode" | "attention"> & { hooks: OpenCodeMemberBootstrap["attention"]["hooks"] }) {
+    this.index.changed(input.session.id);
     const { stateDir, runDir, attention } = this.config;
     const bootstrap: OpenCodeMemberBootstrap = {
       ...input, stateDir, runDir, ...(this.socketDir !== runDir ? { socketDir: this.socketDir } : {}),

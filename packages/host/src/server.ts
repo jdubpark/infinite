@@ -133,6 +133,7 @@ import { BehaviorError, UnderstandingBehaviorService } from "./understanding-beh
 import { BalanceService } from "./balances.js";
 import { SpritesService } from "./sprites/service.js";
 import { LiveFeed, type LiveTopic } from "./live.js";
+import { teamSnapshotVersion } from "./team-list.js";
 import { MAX_EVENTS_BUFFERED_BYTES, MAX_EVENTS_STREAMS } from "@infinite/remote/protocol";
 import { Readings } from "./readings.js";
 import { EGRESS_PROJECT, egressView } from "./egress.js";
@@ -486,6 +487,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const live = new LiveFeed({
     sessions: async () => ({ sessions: await listSessions() }),
     teams: () => ({ teams: teams.list() }),
+    version: teamSnapshotVersion,
     session: sessionDetail,
     events: (sessionId, after) => sessionEvents(sessionId, after),
   });

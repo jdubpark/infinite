@@ -49,6 +49,11 @@ export type SessionRuntime =
       nativeUi?: never;
     })
   | (SessionRuntimeBase & {
+      transport: "headless";
+      nativeUi?: never;
+      protocol: "jsonl" | "text";
+    })
+  | (SessionRuntimeBase & {
       location: "cloud";
       transport: "sprite";
       nativeUi?: never;
@@ -70,6 +75,12 @@ export const sessionRuntimeSchema: z.ZodType<SessionRuntime> = z.discriminatedUn
     id: z.string().min(1),
     location: z.enum(["local", "cloud"]),
     transport: z.literal("cmux"),
+  }).strict(),
+  z.object({
+    id: z.string().min(1),
+    location: z.enum(["local", "cloud"]),
+    transport: z.literal("headless"),
+    protocol: z.enum(["jsonl", "text"]),
   }).strict(),
   z.object({
     id: z.string().min(1),
@@ -506,7 +517,7 @@ export interface WorkerState {
   seq: number;
   screen: string;
   attention: Attention;
-  capabilities?: { terminalSnapshot?: 1; inputControl?: 1; nativeUi?: "codex" | "opencode"; transcript?: 1 };
+  capabilities?: { terminalSnapshot?: 1; inputControl?: 1; headlessStream?: 1; nativeUi?: "codex" | "opencode"; transcript?: 1 };
   control?: ControlLease | null;
   runtime?: SessionRuntime;
   terminalSize?: TerminalSize;
@@ -695,6 +706,7 @@ export const workerWorkspaceExportRequestSchema: z.ZodType<WorkerWorkspaceExport
 ]);
 export type WorkerRequest =
   | { op: "state"; screen?: boolean }
+  | { op: "events"; after?: number; limit?: number; types?: Event["type"][] }
   | { op: "native-info" }
   | { op: "executor-connect"; token: string }
   | WorkerWorkspaceExportRequestState

@@ -14,6 +14,7 @@ import { parseCitation, quotePresent, type OutsideCitation, type RepositoryCitat
 import { COMMIT_ID } from "./outcome-hold.js";
 import type { Level } from "./outcome-rules.js";
 import { readOutcome, readSummary, runOutcomes, type OutcomeRow, type RunSummaryRow } from "./outcome-store.js";
+import type { ReadStepState } from "./read-phases.js";
 import type { ReadResult } from "./read-request.js";
 import { readStepTaskId } from "./team-read-pool.js";
 import { FINDING_REF_RE, MAX_TASK_FINDING_USES, type TeamCommand, type TeamRun } from "./team-types.js";
@@ -431,44 +432,36 @@ function completedLocalScoutMembers(run: TeamRun): Set<string> {
 
 function resolveReadStepMember(run: TeamRun, ref: string): string | undefined {
   const requests = run.reads?.requests ?? [];
-  const groups = [
-    requests.filter(request => request.revision === run.revision),
-    requests.filter(request => request.revision !== run.revision),
-  ];
-  const targetMemberOf = (step: { join?: { requestId: string; stepId: string }; status: string; memberIds: string[] }) => {
-    const target = step.join
-      ? requests.find(candidate => candidate.id === step.join!.requestId)?.phases.flatMap(item => item.steps).find(item => item.id === step.join!.stepId)
+  const targetMemberOf = (step: ReadStepState) => {
+    const join = step.join;
+    const target = join
+      ? requests.find(candidate => candidate.id === join.requestId)?.phases.flatMap(item => item.steps).find(item => item.id === join.stepId)
       : step;
     if (!target || (target.status !== "complete" && target.status !== "partial")) return undefined;
     return target.memberIds.at(-1);
   };
-  for (const group of groups) {
-    for (const request of group) {
-      for (const phase of request.phases) {
-        for (const step of phase.steps) {
-          if (readStepTaskId(request.id, step.id) === ref || `${request.id}:${step.id}` === ref) {
-            const memberId = targetMemberOf(step);
-            if (memberId !== undefined) return memberId;
-          }
+  const matches: { revision: number; depth: number; step: ReadStepState }[] = [];
+  for (const request of requests) {
+    for (const phase of request.phases) {
+      for (const step of phase.steps) {
+        if (`${request.id}:${step.id}` === ref || (ref.startsWith("read-") && readStepTaskId(request.id, step.id) === ref)) {
+          return targetMemberOf(step);
         }
+        if (step.id === ref) matches.push({ revision: request.revision, depth: request.depth, step });
       }
     }
-    const direct = new Set<string>();
-    const nested = new Set<string>();
-    for (const request of group) {
-      for (const phase of request.phases) {
-        for (const step of phase.steps) {
-          if (step.id !== ref) continue;
-          const memberId = targetMemberOf(step);
-          if (memberId !== undefined) (request.depth === 1 ? direct : nested).add(memberId);
-        }
-      }
-    }
-    const bareMatches = direct.size ? direct : nested;
-    if (bareMatches.size === 1) return bareMatches.values().next().value;
-    if (bareMatches.size > 1) return undefined;
   }
-  return undefined;
+  const current = matches.filter(match => match.revision === run.revision);
+  const scope = current.length ? current : matches;
+  if (new Set(scope.map(match => match.revision)).size !== 1) return undefined;
+  const depth = scope.some(match => match.depth === 1) ? 1 : 2;
+  const members = new Set<string>();
+  for (const match of scope) {
+    if (match.depth !== depth) continue;
+    const memberId = targetMemberOf(match.step);
+    if (memberId !== undefined) members.add(memberId);
+  }
+  return members.size === 1 ? members.values().next().value : undefined;
 }
 
 export function resolveTaskFindingRefs(run: TeamRun, uses: readonly string[] | undefined): string[] {

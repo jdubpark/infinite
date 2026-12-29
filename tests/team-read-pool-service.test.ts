@@ -6,8 +6,9 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { memberLimit, recordedTeamReportEnvelopeSchema, type TeamMember, type TeamReport } from "../packages/host/src/team-types.js";
 import { assignment } from "../packages/host/src/team-kernel.js";
-import { workerReadReportGuard } from "../packages/host/src/team-read-pool.js";
-import { resolveTaskFindingRefs } from "../packages/host/src/outcome-findings.js";
+import { readStepTaskId, workerReadReportGuard } from "../packages/host/src/team-read-pool.js";
+import { resolveTaskFindingRefs, resolveTaskFindings } from "../packages/host/src/outcome-findings.js";
+import { readsStateSchema, type ReadStepState } from "../packages/host/src/read-phases.js";
 import { createTeamReportRoute } from "../packages/host/src/worker-team-report.js";
 import { createEntryRoute } from "../packages/host/src/team-entry-route.js";
 import { ingestRunEntries, type IngestDeps } from "../packages/host/src/team-entry-ingest.js";
@@ -255,6 +256,43 @@ test("a returning lead sees its readers and only the findings that overlap its r
   assert.deepEqual(resolveTaskFindingRefs(run, ["lead", lead.taskId, "peer", child.taskId]),
     [returning.memberId, peer.memberId, child.memberId].map(id => `${run.id}:${id}`));
   assert.match(planner.prompt, /"uses".*taskId from memberReports/);
+});
+
+test("a read citation selects its request and revision before it looks for a report", t => {
+  const f = schedulerFixture();
+  t.after(f.close);
+  const run = f.run;
+  run.revision = 3;
+  const completed = (id: string, key: string): ReadStepState => ({
+    id, key: key.repeat(64), status: "complete", memberIds: [randomUUID()], output: randomUUID(),
+  });
+  const request = (revision: number, depth: number, id: string, ...phases: ReadStepState[][]) => ({
+    id, revision, depth, requester: { role: depth === 1 ? "project-manager" : "scout-lead", memberId: id },
+    digest: "a".repeat(64), status: "ended", phases: phases.map((steps, i) => ({ id: "p" + i, status: "settled", steps })),
+  });
+  const prior = randomUUID(), planner = randomUUID(), lead = completed("lead", "a"), earlierLead = completed("prior", "3");
+  const older = completed("shared", "b"), child = completed("failed", "c"), item = completed("audit.0", "d");
+  const stable = readStepTaskId(prior, older.id);
+  const nested = request(3, 2, lead.memberIds[0]!, [child, completed("audit", "e"), completed(stable, "f")]);
+  run.reads = readsStateSchema.parse({ v: 1, requests: [
+    request(1, 1, prior, [older, completed("stale", "a")]),
+    request(2, 1, randomUUID(), [earlierLead]),
+    request(2, 2, earlierLead.memberIds[0]!, [completed("shared", "4")]),
+    request(3, 1, planner, [lead, { ...completed("list", "b"), list: true, items: 1 }], [
+      { id: "failed", key: "1".repeat(64), status: "failed", memberIds: [randomUUID()] },
+      { id: "stale", key: "2".repeat(64), status: "failed", memberIds: [randomUUID()] },
+    ], [
+      { id: "audit", key: item.key, status: "expanded", memberIds: [], forEach: { source: "list", maxItems: 1, truncated: 0 } },
+      { ...item, item: 0 },
+    ]),
+    nested,
+  ] });
+  for (const id of ["failed", "stale", "audit", "shared"]) {
+    assert.deepEqual(resolveTaskFindings(run, [id]), { refs: [], unresolved: true }, id);
+  }
+  const ref = (step: ReadStepState) => run.id + ":" + step.memberIds[0];
+  assert.deepEqual(resolveTaskFindings(run, ["failed", "audit.0", stable, readStepTaskId(nested.id, child.id)]),
+    { refs: [ref(item), ref(older), ref(child)], unresolved: true });
 });
 
 test("a refused partial result or legacy finding spends the scout retry and fails only the exhausted step", async t => {

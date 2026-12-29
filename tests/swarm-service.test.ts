@@ -5,7 +5,6 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { ZodError } from "zod";
 import { hashToken } from "../packages/host/src/config.js";
 import { BASELINE_FILE, readBaseline } from "../packages/host/src/fuse/baseline.js";
 import { ProviderRegistry } from "../packages/host/src/provider-registry.js";
@@ -259,7 +258,7 @@ async function simulate(t: TestContext, mutant?: keyof typeof mutants) {
       const good = evidence(id, job);
       const { verification, provenance } = good.manifest;
       if (kind === "tamper") {
-        await assert.rejects(service.step(id, { requestId: uuid(), event: { ...good, manifest: { ...good.manifest, legIndex: 100 } } }), ZodError);
+        await assert.rejects(service.step(id, { requestId: uuid(), event: { ...good, manifest: { ...good.manifest, legIndex: 100 } } }), { name: "ZodError" });
       } else if (kind === "bad") {
         const event = evidence(id, job, { provenance: { ...provenance, reviewerFamilies: [" GPT "] } });
         await assert.rejects(service.step(id, { requestId: uuid(), event }), problem("same-family-review"));

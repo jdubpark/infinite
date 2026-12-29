@@ -59,6 +59,8 @@ export interface CreateSession {
   prompt: string;
   nativeArgs?: string[];
   localUi?: boolean;
+  transport?: "pty" | "headless";
+  protocol?: "jsonl" | "text";
   cwd?: string;
   workspace?: LaptopWorkspace & { token: string };
   resumedFrom?: string;
@@ -235,24 +237,30 @@ export class Manager {
   }
   private serializeSession<T>(id: string, fn: () => Promise<T>): Promise<T> { return this.serializeKeyed(this.sessionQueues, id.toLowerCase(), fn); }
   private serializeConversation<T>(key: string, task: () => Promise<T>): Promise<T> { return this.serializeKeyed(this.conversationQueues, key, task); }
-  private reserveCreateSlot(id: string, permissionCoordinator = false, owner?: LaunchOwner): Promise<void> {
-    const key = id.toLowerCase();
+  private withSessionSlotCount<T>(use: (active: number) => T, owner?: LaunchOwner): Promise<T> {
     const operation = this.createAdmission.then(async () => {
       const pendingBeforeList = new Map(this.pendingCreates);
-      const limit = permissionCoordinator && this.config.maxSessions > 0 ? this.config.maxSessions + 1 : this.config.maxSessions;
       for (let attempt = 0; attempt < 3; attempt++) {
         const rows = await this.list({ admission: true }), unreadable = await this.unreadableActiveStates();
         const listed = this.index.admission(rows, unreadable, pendingBeforeList);
         if (!listed) continue;
-        const active = sessionSlotCount(listed, unreadable.map(({ id, state }) => ({ id, ...state })), pendingBeforeList, this.sprites, owner);
-        if (this.pendingCreates.has(key) || active >= limit) throw new Error("The configured session limit has been reached");
-        this.pendingCreates.set(key, owner);
-        return;
+        return use(sessionSlotCount(listed, unreadable.map(({ id, state }) => ({ id, ...state })), pendingBeforeList, this.sprites, owner));
       }
       throw new Error("Session membership changed before the host could confirm the configured session limit");
     });
     this.createAdmission = operation.catch(() => {});
     return operation;
+  }
+  freeSessionSlots() {
+    return this.withSessionSlotCount(active => Math.max(0, this.config.maxSessions - active));
+  }
+  private reserveCreateSlot(id: string, permissionCoordinator = false, owner?: LaunchOwner): Promise<void> {
+    const key = id.toLowerCase();
+    return this.withSessionSlotCount(active => {
+      const limit = permissionCoordinator && this.config.maxSessions > 0 ? this.config.maxSessions + 1 : this.config.maxSessions;
+      if (this.pendingCreates.has(key) || active >= limit) throw new Error("The configured session limit has been reached");
+      this.pendingCreates.set(key, owner);
+    }, owner);
   }
   async withSpriteSlot<T>(id: string, launch: () => Promise<T>, owner?: LaunchOwner): Promise<T> {
     await this.reserveCreateSlot(id, false, owner);
@@ -802,6 +810,8 @@ export class Manager {
     if (session.headless?.channel && deferredCallOpen((after, limit) => this.events(sessionId, after, limit, new Set(["lifecycle"]))))
       throw new ContentError("This session ended while a call waited for the owner's answer. Start a new session instead of resuming it.", 409);
     if (state.status === "running" || state.status === "starting") return remember({ ...session, ...state });
+    if (session.runtime?.transport === "headless")
+      throw new ContentError("Headless sessions cannot be resumed interactively", 409);
     const native = state.nativeSession ?? (session.provider === "antigravity" ? undefined : session.resumeNativeSession);
     if (state.status !== "exited") throw new ContentError("The previous process has not confirmed exit. Reconnect before resuming.");
     const args = native && nativeResumeArgs(session.provider, native.id);
@@ -846,6 +856,11 @@ export class Manager {
     }
   }
   private async createRecorded(request: ManagedCreateSession & { team?: TeamAssignment; teamCwd?: string; teamModelProfile?: TeamModelProfile; purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity; configId?: string }, workspaceTrusted = false, github?: SessionGithubOrigin, scope?: TeamLaunchScope) {
+    const sprite = scope?.sprite, plan = scope?.spritePlan;
+    if (request.protocol !== undefined && request.transport !== "headless")
+      throw new ContentError("Headless protocol requires headless transport", 400);
+    if (request.transport === "headless" && (request.localUi || request.workspace || request.resumedFrom !== undefined || sprite))
+      throw new ContentError("Headless transport requires a new direct host process", 400);
     const resolvedIdentity = resolveLaunchExecutionIdentity(request);
     if (!resolvedIdentity.ok) throw new ContentError(resolvedIdentity.message, 400);
     const executionIdentity = resolvedIdentity.identity;
@@ -858,7 +873,6 @@ export class Manager {
       if (request.provider === "codex") validateNativeCodexArgs(request.nativeArgs ?? [], request.nativeArgs === undefined ? request.prompt : "", Boolean(request.workspace));
       else nativeOpenCode = validateNativeOpenCodeArgs(request.nativeArgs ?? [], request.nativeArgs === undefined ? request.prompt : "");
     }
-    const sprite = scope?.sprite, plan = scope?.spritePlan;
     const id = request.requestId;
     const fingerprint = sessionRequestFingerprint(request, id);
     const dir = join(this.config.stateDir, "sessions", id);
@@ -896,6 +910,10 @@ export class Manager {
         }
         if (!admission.ok) throw new TeamError(409, "fuse-open", fuseReason("open" in admission ? admission.open : "write-failed"));
         if (sprite && !admission.repeat) try { this.fuse.started(id); } catch {}
+      } else if (request.transport === "headless" && this.fuse) {
+        const gate = this.fuse.check({ projectId: request.projectId });
+        if (gate.state === "halted") throw new TeamError(409, "halted", haltReason(gate));
+        if (gate.state === "open") throw new TeamError(409, "fuse-open", fuseReason(gate));
       }
       if (!request.team && [...this.handoffProjects.values()].some(path => handoffPathsOverlap(path, realpathSync(project.path)))) throw new ContentError("This project is capturing an accepted team handoff");
       if (sprite && (!request.team || !plan || !this.sprites || plan.provider !== request.provider || executionIdentity !== "production"))
@@ -943,6 +961,7 @@ export class Manager {
         context: context.text,
         initialPrompt: request.prompt,
         runtime: sprite ? { id: randomUUID(), location: "cloud", transport: "sprite", sprite: { name: sprite.name, cwd: sprite.cwd, scratch: sprite.scratch } }
+          : request.transport === "headless" ? { id: randomUUID(), location: this.config.environment, transport: "headless", protocol: request.protocol ?? "jsonl" }
           : { id: randomUUID(), location: this.config.environment, transport: "pty", ...(request.localUi ? { nativeUi: request.provider as "codex" | "opencode" } : {}) },
         ...(request.nativeArgs !== undefined ? { nativeArgs: request.nativeArgs } : {}),
         ...(request.workspace ? { workspace: { cwd: request.workspace.cwd, roots: request.workspace.roots } } : {}),
@@ -952,7 +971,7 @@ export class Manager {
         let reason = "This project has not enabled automatic team handoff.";
         if (project.team?.handoff === "auto") {
           reason = "Handoff requires a new Claude or Codex PTY session at the project root, a supported prompt up to 12000 characters, and only supported model flags.";
-          if (!request.localUi && !request.workspace && !request.resumedFrom && ["claude", "codex"].includes(request.provider) && userRequest !== undefined && userRequest.length <= 12000 && session.cwd === realpathSync(project.path)) {
+          if (session.runtime?.transport === "pty" && !request.localUi && !request.workspace && !request.resumedFrom && ["claude", "codex"].includes(request.provider) && userRequest !== undefined && userRequest.length <= 12000 && session.cwd === realpathSync(project.path)) {
             reason = "Handoff requires configured checks or authorization to establish them, and a reviewed model lineup.";
             if (this.config.teams?.lineup && (project.team.checks.length || project.team.establishChecks)) {
               if (missingTeamExecutionIdentity(this.config, [request.provider, ...lineupProfiles(this.config.teams.lineup).map(item => item.provider)])) reason = "Configure a team command prefix using the provider's execution identity before enabling handoff.";

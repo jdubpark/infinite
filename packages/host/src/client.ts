@@ -510,12 +510,11 @@ export function parseClientArgs(argv: string[]): ParsedClientArgs {
   const includes: string[] = [];
   const option = () => {
     const name = args.shift()!;
-    if (CLIENT_BOOLEAN_OPTIONS.has(name)) { options[name] = true; return; }
-    if ((name !== "--include" && !CLIENT_STRING_OPTIONS.has(name)) || !args.length) throw new Error(`Unknown or incomplete Infinite option: ${name.split("=")[0]}`);
-    const value = args.shift()!;
-    if (/^--[a-z][a-z-]*$/.test(value)) throw new Error(`Missing option value before ${value}`);
-    if (name === "--include") includes.push(value);
-    else options[name] = value;
+    if ((name === "--include" || CLIENT_STRING_OPTIONS.has(name)) && /^--[a-z][\w-]*(?:=|$)/i.test(args[0] ?? "")) throw new Error(`Missing option value before ${args[0].split("=")[0]}`);
+    if (name === "--include" && args.length) includes.push(args.shift()!);
+    else if (CLIENT_BOOLEAN_OPTIONS.has(name)) options[name] = true;
+    else if (CLIENT_STRING_OPTIONS.has(name) && args.length) options[name] = args.shift()!;
+    else throw new Error(`Unknown or incomplete Infinite option: ${name.split("=")[0]}`);
   };
   while (args[0]?.startsWith("--")) option();
   const command = args.shift() ?? "";

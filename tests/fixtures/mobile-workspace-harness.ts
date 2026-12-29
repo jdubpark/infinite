@@ -1,7 +1,7 @@
 import { after, before } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { chromium, type Browser, type Locator } from "playwright";
+import { chromium, type Browser, type Locator, type Page } from "playwright";
 
 const here = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 export const origin = "http://127.0.0.1";
@@ -62,6 +62,9 @@ export function setupWorkspacePhone() {
           import { Board } from "../apps/mobile/src/features/board/Board";
           import { UnderstandingWorkspace } from "../apps/mobile/src/features/understanding/UnderstandingWorkspace";
           import { Create } from "../apps/mobile/src/features/create/Create";
+          import { GoalCreate } from "../apps/mobile/src/features/teams/GoalCreate";
+          import { GoalDetail } from "../apps/mobile/src/features/teams/GoalDetail";
+          import { TeamDetail } from "../apps/mobile/src/features/teams/TeamDetail";
           import { TreeCard } from "../apps/mobile/src/features/swarm/TreeCard";
           import { WorkBriefScreen } from "../apps/mobile/src/features/understanding/WorkBriefScreen";
           import Index from "../apps/mobile/src/app/(tabs)/understanding";
@@ -87,6 +90,9 @@ export function setupWorkspacePhone() {
             ? <MachineBoard />
             : path === "/projects" ? <Projects />
             : path === "/new" ? <Create connection={connection} />
+            : path === "/goals/new" ? <GoalCreate connection={connection} />
+            : path.startsWith("/goal/") ? <GoalDetail connection={connection} id={path.split("/").pop()} />
+            : path.startsWith("/team/") ? <TeamDetail connection={connection} id={path.split("/").pop()} />
             : path === "/tree" ? <TreeCard width={320} onOpenTeam={() => {}} onPressMonkey={() => {}}
                 tree={{ kind: "team", title: "Search", subtitle: "", detail: "", waiting: 0, branches: [], cost: { text: "≥ $5.00", spoken: "at least $5.00" } }} />
             : path === "/sessions" ? <Inbox connection={connection} machines={[connection]} />
@@ -111,7 +117,7 @@ export function setupWorkspacePhone() {
   });
   after(() => browser?.close());
 
-  async function open(path: string, me: Record<string, unknown> = { role: "owner" }, missing = "") {
+  async function open(path: string, me: Record<string, unknown> = { role: "owner" }, missing = "", prepare?: (page: Page) => Promise<void>) {
     const page = await browser.newPage();
     page.setDefaultTimeout(5000);
     await page.clock.install();
@@ -144,6 +150,7 @@ export function setupWorkspacePhone() {
         : route.fulfill({ status: 404, json: { error: "Unknown request" } });
       return route.fulfill({ contentType: "text/html", body: '<div id="root"></div><script src="/phone.js"></script>' });
     });
+    await prepare?.(page);
     await page.goto(origin + path);
     return { page, button: (name: string) => page.getByRole("button", { name, exact: true }) };
   }

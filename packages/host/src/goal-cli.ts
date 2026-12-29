@@ -31,7 +31,7 @@ const USAGE = {
 type Verb = keyof typeof USAGE;
 export const GOAL_USAGE = `Usage: ${[...Object.values(USAGE), "infinite goal record|verdicts|relay ID"].join("\n       ")}`;
 
-const commandOf: Record<string, string> = { "--success": "goal start", "--every": "goal start", "--wake": "goal start" };
+const commandOf: Record<string, string> = { "--success": "goal start", "--every": "goal start", "--wake": "goal start", "--minutes": "start" };
 export const START_OPTIONS = Object.keys(commandOf);
 export function assertStartOptionScope(command: string, subcommand: string | undefined, options: Options): void {
   const used = command === "goal" ? `goal ${subcommand}` : command;

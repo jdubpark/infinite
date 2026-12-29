@@ -13,6 +13,7 @@ import type { FuseView } from "../packages/host/src/fuse/service.js";
 import { GOAL_USAGE, goalListLines, goalStatusLines, spendCeilingLines } from "../packages/host/src/goal-cli.js";
 import { goalMetricsRead } from "../packages/host/src/goal-metrics.js";
 import type { GoalCycle, ProductGoal } from "../packages/host/src/goal-types.js";
+import type { Mission } from "../packages/host/src/mission-types.js";
 import { handleGoalClientCommand } from "../packages/host/src/objective-cli.js";
 import { commandDigest } from "../packages/host/src/objective-input.js";
 import type { ProjectGroup, ProjectGroupList } from "../packages/host/src/project-group-types.js";
@@ -184,6 +185,7 @@ test("a start says for each period whether a spend ceiling is set", () => {
 test("goal options and forms are refused outside their command", async () => {
   assert.deepEqual(parseClientArgs(["goal", "start", "Keep it", "--every", "60", "--wake", "owner"]).options, { "--every": "60", "--wake": "owner" });
   assert.throws(() => parseClientArgs(["--every", "60", "codex"]), /--every applies to infinite goal start\./);
+  assert.throws(() => parseClientArgs(["goal", "start", "Keep it", "--minutes", "30"]), /--minutes applies to infinite start\./);
   for (const positional of [[], ["create", "x"]]) {
     const host = fakeHost();
     await assert.rejects(handleGoalClientCommand(positional, {}, host.api), { message: GOAL_USAGE });
@@ -208,7 +210,7 @@ const lineup: TeamLineup = {
   evaluators: [{ id: "evaluator", label: "Evaluator", provider: "codex", model: "gpt-6-astra", effort: "xhigh", tier: "strong" }],
 };
 
-test("every goal command works on a real host, directly and through the relay", { timeout: 240000 }, async t => {
+test("every goal and mission time command works on a real host, directly and through the relay", { timeout: 240000 }, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "goal-cli-host-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "ignore" });
@@ -292,5 +294,13 @@ test("every goal command works on a real host, directly and through the relay", 
     assert.match(await ok("goal", "status", id), /Recorded outcome: inconclusive · The trial ended/);
     assert.match(await ok("goal", "list"), new RegExp(`${id}  cancelled  Keep the docs correct`));
     assert.match((await run("goal", "pause", randomUUID())).err, /This goal does not exist\./);
+
+    const missionId = /Started mission (\S+) in /.exec(await ok("start", "--project", "docs", "--minutes", "30", "Write the guide"))![1]!;
+    const mission = async () => (await host.fetchApi(`/missions/${missionId}`)).body as Mission;
+    const before = await mission();
+    assert.equal(before.maxMinutes, 30);
+    await ok("mission", "extend", missionId, "15");
+    assert.equal(Date.parse((await mission()).deadlineAt), Date.parse(before.deadlineAt) + 15 * 60000);
+    await ok("mission", "cancel", missionId);
   }
 });

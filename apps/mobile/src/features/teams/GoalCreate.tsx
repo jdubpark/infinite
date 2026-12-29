@@ -34,7 +34,6 @@ export function GoalCreate({ connection }: { connection: Connection }) {
   const creation = goalCreations.use(machine);
   const pending = creation.pending as GoalCreationWithCriteria | undefined;
   const { data: me, online, stale, refresh } = usePoll(() => api<Me>(connection, "/me"), 5000, [connection]);
-  const spending = usePoll(() => api<FuseView>(connection, "/fuse"), 10000, [connection]);
   const projects = me?.projects ?? [];
   const { data: groupList } = usePoll(() => api<ProjectGroupList>(connection, "/project-groups"), 5000, [connection]);
   const groups = groupList ? visibleGroups(groupList.groups) : null;
@@ -46,6 +45,8 @@ export function GoalCreate({ connection }: { connection: Connection }) {
   const [evidence, setEvidence] = useState(pending?.evidence.join("\n") ?? "");
   const [limits, setLimits] = useState<Record<LimitKey, string>>(() => Object.fromEntries(LIMITS.map(limit => [limit.key, String(pending?.[limit.key] ?? (limit.key === "maxTotalMinutes" ? pending?.maxMinutes : undefined) ?? limit.initial)])) as Record<LimitKey, string>);
   const [keepGoing, setKeepGoing] = useState(Boolean(pending?.standing));
+  const readsSpending = keepGoing && me?.role === "owner";
+  const spending = usePoll(() => readsSpending ? api<FuseView>(connection, "/fuse") : Promise.resolve(null), 10000, [connection, readsSpending]);
   const [cadence, setCadence] = useState(String(pending?.standing?.cadenceMinutes ?? CADENCE.initial));
   const [checkout, setCheckout] = useState<CheckoutDraft>(() => ({
     projectId: pending?.projectId, fixed: Boolean(pending), linearIssueId: pending?.linearIssueId ?? "",
@@ -176,7 +177,7 @@ export function GoalCreate({ connection }: { connection: Connection }) {
         {keepGoing ? <>
           <Text style={t.note}>A new cycle starts {inRange(cadenceMinutes, CADENCE) ? every(cadenceMinutes) : "on this schedule"} until you pause or cancel the goal. The workspace must be autonomous.</Text>
           {limitRow(CADENCE, cadence, setCadence)}
-          <SpendingLimit limits={spendLimits} unavailable={spending.stale} />
+          {readsSpending ? <SpendingLimit limits={spendLimits} unavailable={spending.stale} /> : null}
         </> : <Text style={t.note}>The goal stops at its cycle limit. Turn this on to repeat cycles on a schedule.</Text>}
       </View>
       <Disclosure title={[selectedProject?.linear?.enabled ? "Name, Linear issue and context" : "Name and context", title].filter(Boolean).join(" · ")}>

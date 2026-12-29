@@ -255,11 +255,11 @@ test("the spending line names each ceiling that applies to the chosen workspace 
   assert.deepEqual(spendLimitLines(view(scope({ day: { ...reading, spentUsdLimit: 0.004 } }), { ...scope(), projectId: "rehearsal" }), "rehearsal"), ["The whole host: $0.0040 metered per day"]);
 });
 
-test("a standing goal shows its scheduled time, says when new input can start it sooner, and counts every cycle it has run", () => {
+test("a standing goal shows its scheduled time, says when new input is waiting, and counts every cycle it has run", () => {
   const now = Date.parse("2026-01-02T00:00:00.000Z");
   assert.equal(nextCycleText({}, now), undefined);
   assert.match(nextCycleText({ nextCycleAt: "2026-01-02T06:00:00.000Z" }, now)!, /^Next cycle scheduled .*\d( [AP]M)?$/);
-  assert.match(nextCycleText({ nextCycleAt: "2026-01-02T06:00:00.000Z", pendingWake: {} }, now)!, / · New input can start it sooner$/);
+  assert.match(nextCycleText({ nextCycleAt: "2026-01-02T06:00:00.000Z", pendingWake: {} }, now)!, / · New input pending$/);
   assert.equal(nextCycleText({ nextCycleAt: "2026-01-01T23:59:00.000Z", pendingWake: {} }, now), "Next cycle is due");
   const cycle = { teamId: "t", cycle: 41, goalRevision: 1, status: "ready-for-review", startedAt: "2026-01-01T00:00:00.000Z", memberCount: 4 } as ProductGoal["cycles"][number];
   assert.equal(goalCounts(goal({ maxRuns: undefined, standing: { shape: "objective", cadenceMinutes: 1440 }, cycles: [cycle], memberCount: 160 })), "41 cycles · standing · 160 agent attempts, readers not counted");

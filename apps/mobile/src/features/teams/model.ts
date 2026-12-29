@@ -366,7 +366,7 @@ export function goalCounts(goal: ProductGoal): string {
 export function nextCycleText(goal: Pick<ProductGoal, "nextCycleAt" | "pendingWake">, now: number): string | undefined {
   if (!goal.nextCycleAt) return undefined;
   if (Date.parse(goal.nextCycleAt) <= now) return "Next cycle is due";
-  return `Next cycle scheduled ${shortDate(goal.nextCycleAt)}${goal.pendingWake ? " · New input can start it sooner" : ""}`;
+  return `Next cycle scheduled ${shortDate(goal.nextCycleAt)}${goal.pendingWake ? " · New input pending" : ""}`;
 }
 
 export function goalStopped(goal: ProductGoal) {

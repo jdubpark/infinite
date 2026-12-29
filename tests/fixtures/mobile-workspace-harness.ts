@@ -62,7 +62,7 @@ export function setupWorkspacePhone() {
           import { Board } from "../apps/mobile/src/features/board/Board";
           import { UnderstandingWorkspace } from "../apps/mobile/src/features/understanding/UnderstandingWorkspace";
           import { Create } from "../apps/mobile/src/features/create/Create";
-          import { GoalCreate } from "../apps/mobile/src/features/teams/GoalCreate";
+          import NewGoal from "../apps/mobile/src/app/goal/new";
           import { GoalDetail } from "../apps/mobile/src/features/teams/GoalDetail";
           import { TeamDetail } from "../apps/mobile/src/features/teams/TeamDetail";
           import { TreeCard } from "../apps/mobile/src/features/swarm/TreeCard";
@@ -72,7 +72,6 @@ export function setupWorkspacePhone() {
           import { MachineAccess } from "../apps/mobile/src/components/MachineAccess";
           import { saveConnection } from "../apps/mobile/src/store/connection";
           import { Stack, connection } from "./fixtures/mobile-navigation-native";
-          void saveConnection({ ...connection, id: "den", label: "Den" }).then(() => saveConnection(connection));
           function Reopened({ children }) {
             const [visit, setVisit] = useState(0);
             useEffect(() => { window.reopen = () => setVisit(value => value + 1); }, []);
@@ -86,11 +85,12 @@ export function setupWorkspacePhone() {
               <Reopened><Board key={active} connection={current} machines={machines} onSelectMachine={select} /></Reopened>
             </MachineAccess>;
           }
-          createRoot(document.querySelector("#root")).render(<Stack render={path => path === "/board"
+          void saveConnection({ ...connection, id: "den", label: "Den" }).then(() => saveConnection(connection)).then(() =>
+            createRoot(document.querySelector("#root")).render(<Stack render={path => path === "/board"
             ? <MachineBoard />
             : path === "/projects" ? <Projects />
             : path === "/new" ? <Create connection={connection} />
-            : path === "/goals/new" ? <GoalCreate connection={connection} />
+            : path === "/goal/new" ? <NewGoal />
             : path.startsWith("/goal/") ? <GoalDetail connection={connection} id={path.split("/").pop()} />
             : path.startsWith("/team/") ? <TeamDetail connection={connection} id={path.split("/").pop()} />
             : path === "/tree" ? <TreeCard width={320} onOpenTeam={() => {}} onPressMonkey={() => {}}
@@ -99,7 +99,7 @@ export function setupWorkspacePhone() {
             : path === "/feed" ? <FeedHomeScreen connection={connection} />
             : path === "/understanding" ? <Index />
             : path === "/understanding/work" ? <WorkBriefScreen connection={connection} workspaceId="library" workId="mission:sync" machine="studio" />
-            : <UnderstandingWorkspace connection={connection} workspaceId={path.split("/").pop()} />} />);`,
+            : <UnderstandingWorkspace connection={connection} workspaceId={path.split("/").pop()} />} />));`,
       },
       bundle: true, write: false, jsx: "automatic", define: { "process.env.NODE_ENV": '"production"' },
       plugins: [{

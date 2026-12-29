@@ -36,16 +36,17 @@ describe("standing goals on the phone", () => {
     t.mock.timers.reset();
     return host;
   }
-  async function phone(t: TestContext, path: string, host: ReturnType<typeof stubFixture>, fuse: () => unknown = spending) {
+  async function phone(t: TestContext, path: string, host: ReturnType<typeof stubFixture>, fuse: () => unknown = spending, role = "owner") {
     const network = { fuse, losesReply: false };
     const sent: CreateGoal[] = [];
-    const view = await open(path, me, "/api/project-groups", async page => {
+    const view = await open(path, { ...me, role }, "/api/project-groups", async page => {
       await page.route(`${origin}/api/fuse`, async route => {
         const reply = await network.fuse();
         await route.fulfill(reply ? { json: reply } : { status: 503, json: { error: "Unavailable" } });
       });
       await page.route(`${origin}/api/goals/*`, route => route.fulfill({ json: host.goals.get(new URL(route.request().url()).pathname.split("/").pop()!) }));
       await page.route(`${origin}/api/goals`, async route => {
+        if (route.request().method() === "GET") return route.fulfill({ json: { goals: host.goals.list() } });
         const body = route.request().postDataJSON();
         sent.push(body);
         try {
@@ -73,7 +74,7 @@ describe("standing goals on the phone", () => {
 
   test("a finite goal sends its cycle limit and starts without the spending limits", async t => {
     const host = hostAtCurrentTime(t);
-    const { page, start, sent } = await phone(t, "/goals/new", host, () => null);
+    const { page, start, sent } = await phone(t, "/goal/new", host, () => null);
     await describeGoal(page);
     await start.click();
     await page.getByRole("heading", { name: objective }).waitFor();
@@ -81,10 +82,13 @@ describe("standing goals on the phone", () => {
     assert.equal(host.goals.list()[0]!.maxRuns, 3);
   });
 
-  test("a standing goal cannot start until the spending limits are on screen, then sends its schedule and no cycle limit", async t => {
+  test("a standing goal started from the Goals list cannot start until the spending limits are on screen, then sends its schedule and no cycle limit", async t => {
     const host = hostAtCurrentTime(t);
     const answer = Promise.withResolvers<FuseView>();
-    const { page, start, sent } = await phone(t, "/goals/new", host, () => answer.promise);
+    const { page, button, start, sent } = await phone(t, "/sessions", host, () => answer.promise);
+    await button("Session views, Sessions").click();
+    await button("Goals").click();
+    await button("New goal").click();
     await describeGoal(page);
     await repeatEverySixHours(page);
     await page.getByText("Reading the spending limits…").waitFor();
@@ -99,7 +103,7 @@ describe("standing goals on the phone", () => {
   });
 
   test("no limit, a limit and an unreadable limit are told apart, and an old limit is never shown as current", async t => {
-    const { page, network, start, keepGoing } = await phone(t, "/goals/new", hostAtCurrentTime(t), () => null);
+    const { page, network, start, keepGoing } = await phone(t, "/goal/new", hostAtCurrentTime(t), () => null);
     const limit = page.getByText("This workspace: $25.00 at list price per day");
     const none = page.getByText("No daily or weekly spending limit is set for this workspace or the host.");
     await describeGoal(page);
@@ -118,9 +122,69 @@ describe("standing goals on the phone", () => {
     assert.equal(await start.isEnabled(), true);
   });
 
+  test("only an owner's goal that keeps going reads the spending limits, and turning it on again reads them afresh", async t => {
+    let reads = 0;
+    const count = () => { reads += 1; return spending({ listUsdLimit: 25 }); };
+    const twoPolls = async (view: Page) => {
+      for (let poll = 0; poll < 2; poll++) {
+        const next = view.waitForResponse(`${origin}/api/me`);
+        await view.clock.fastForward(11_000);
+        await next;
+      }
+    };
+    const { page, network, start, keepGoing } = await phone(t, "/goal/new", hostAtCurrentTime(t), count);
+    const limit = page.getByText("This workspace: $25.00 at list price per day");
+    await describeGoal(page);
+    await twoPolls(page);
+    assert.equal(reads, 0, "a finite goal does not need the limits");
+    await keepGoing.click();
+    await limit.waitFor();
+    assert.equal(await start.isEnabled(), true);
+    await keepGoing.click();
+    const before = reads;
+    await twoPolls(page);
+    assert.equal(reads, before);
+    const answer = Promise.withResolvers<FuseView>();
+    network.fuse = () => answer.promise;
+    await keepGoing.click();
+    await page.getByText("Reading the spending limits…").waitFor();
+    assert.equal(await limit.count(), 0, "the earlier reading is not shown as current");
+    assert.equal(await start.isDisabled(), true);
+    answer.resolve(spending({ listUsdLimit: 30 }));
+    await page.getByText("This workspace: $30.00 at list price per day").waitFor();
+
+    reads = 0;
+    const viewer = await phone(t, "/goal/new", hostAtCurrentTime(t), count, "viewer");
+    await viewer.page.getByText("An owner key is required to start a goal.").waitFor();
+    await twoPolls(viewer.page);
+    assert.equal(await viewer.keepGoing.isDisabled(), true);
+    assert.equal(reads, 0);
+  });
+
+  for (const [asked, capped] of [[40, false], [200, true]] as const)
+    test(`the form and the goal promise the number of agents that the host grants a cycle when the owner asks for ${asked}`, async t => {
+      const host = hostAtCurrentTime(t);
+      const { page, button, start, keepGoing } = await phone(t, "/goal/new", host, () => spending({ listUsdLimit: 25 }));
+      const limits = page.getByRole("button", { name: /^Work limits · each cycle/ });
+      await describeGoal(page);
+      await keepGoing.click();
+      await limits.click();
+      await page.getByLabel("Maximum agent members").fill(String(asked));
+      const promised = await limits.innerText();
+      await page.getByText("This workspace: $25.00 at list price per day").waitFor();
+      await start.click();
+      await page.getByRole("heading", { name: objective }).waitFor();
+      host.goals.start();
+      const { context } = await until(() => host.teams.launches[0]!, Boolean, "the first cycle");
+      assert.equal(context.maxMembers < asked, capped);
+      assert.match(promised, new RegExp(` · ${context.maxMembers} agents$`));
+      await button("Work limits").click();
+      await page.getByText(`Each cycle gets 60 minutes and at most ${context.maxMembers} agents. The goal has no cycle limit.`).waitFor();
+    });
+
   test("a supervised workspace refuses a standing goal with a readable reason and still takes the finite one", async t => {
     const host = hostAtCurrentTime(t, "supervised");
-    const { page, start, sent, keepGoing } = await phone(t, "/goals/new", host);
+    const { page, start, sent, keepGoing } = await phone(t, "/goal/new", host);
     await describeGoal(page);
     await repeatEverySixHours(page);
     await start.click();
@@ -134,7 +198,7 @@ describe("standing goals on the phone", () => {
 
   test("retrying an unconfirmed standing goal resends the same request, even when the spending limits cannot be read", async t => {
     const host = hostAtCurrentTime(t);
-    const { page, button, network, start, sent } = await phone(t, "/goals/new", host);
+    const { page, button, network, start, sent } = await phone(t, "/goal/new", host);
     await describeGoal(page);
     await repeatEverySixHours(page);
     network.losesReply = true;
@@ -150,9 +214,9 @@ describe("standing goals on the phone", () => {
     assert.equal(host.goals.list().length, 1);
   });
 
-  test("a standing goal shows its schedule, an early start after new direction, and the limits the host applies", async t => {
+  test("a standing goal shows its schedule, the direction waiting for its next cycle, and its limits", async t => {
     const host = hostAtCurrentTime(t);
-    const goal = await host.goals.create({ ...standing(360), maxMembers: 200 });
+    const goal = await host.goals.create(standing(360));
     host.goals.start();
     const { request } = await until(() => host.teams.launches[0]!, Boolean, "the first cycle");
     host.teams.settle(request.requestId, "ready-for-review", {}, 4);
@@ -161,12 +225,12 @@ describe("standing goals on the phone", () => {
     await page.getByText("1 cycle · standing · 4 agent attempts, readers not counted").first().waitFor();
     const schedule = page.getByText(/^Repeats every 6 h · Next cycle scheduled /);
     await schedule.waitFor();
-    assert.doesNotMatch(await schedule.innerText(), /sooner/);
+    assert.doesNotMatch(await schedule.innerText(), /input/);
     await button("Work limits").click();
-    await page.getByText("Each cycle gets 5 minutes and at most 60 agents. The goal has no cycle limit.").waitFor();
+    await page.getByText("Each cycle gets 5 minutes and at most 6 agents. The goal has no cycle limit.").waitFor();
     await page.getByText(/^Readers are read-only agents with a separate allowance\./).waitFor();
     await host.goals.steer(goal.id, { requestId: crypto.randomUUID(), revision: goal.revision, text: "Look at the flaky check first" });
-    await pollUntil(page.getByText(/^Repeats every 6 h · Next cycle scheduled .* · New input can start it sooner$/));
+    await pollUntil(page.getByText(/^Repeats every 6 h · Next cycle scheduled .* · New input pending$/));
   });
 
   test("a run shows each search with its own plan's task, what every attempt is doing, and where each agent runs", async t => {
@@ -183,7 +247,9 @@ describe("standing goals on the phone", () => {
       createdAt: observedAt, updatedAt: observedAt, workspace: "/work/run", branch: "infinite/run", baseCommit: "b".repeat(40), lineup,
       tasks: [task("Update exporter")], continuations: [{ revision: 1, tasks: [task("Repair parser")] }], decisions: [], checks: [], steering: [], events: [],
       members: [member("first", 1, "stopped", { modelProfile: { ...light, id: "backup", label: "Backup worker" } }), member("second", 1, "stopped", { modelProfile: strong }),
-        member("third", 2, "running", { sprite: {} }), member("fourth", 2, "queued", { startedAt: undefined, modelProfile: strong }), member("fifth", 2, "running")],
+        member("third", 2, "running", { taskId: undefined, title: "implementer: Write the exporter", sprite: {} }),
+        member("fourth", 2, "queued", { taskId: undefined, title: "implementer: Write the docs", startedAt: undefined, modelProfile: strong }),
+        member("fifth", 2, "running", { taskId: undefined, title: "implementer: Write the tests" })],
       searches: [
         search({ revision: 1, state: "resolved", winner: "second", contestants: [{ memberId: "first", profileId: "light", gate: gate("fail-check") }, { memberId: "second", profileId: "strong", gate: gate("pass") }] }),
         search({ id: "second-search", revision: 2, contestants: [{ memberId: "third", profileId: "light" }, { memberId: "fourth", profileId: "strong" }] }),
@@ -204,8 +270,14 @@ describe("standing goals on the phone", () => {
       assert.deepEqual(await last.locator("..").locator("span").allInnerTexts(), lines);
     }
     await page.getByRole("tab", { name: /^Agents/ }).click();
-    await page.getByRole("button", { name: /Working\. Runs in a Sprite\./ }).waitFor();
-    await page.getByRole("button", { name: /Working\. Runs on the host\./ }).waitFor();
-    assert.doesNotMatch(await page.getByRole("button", { name: /Queued\./ }).getAttribute("aria-label") ?? "", /Runs /);
+    for (const [work, spoken, shown] of [
+      ["Write the exporter", "Working. Runs in a Sprite. Show log", ["Sprite"]],
+      ["Write the tests", "Working. Runs on the host. Show log", ["Host"]],
+      ["Write the docs", "Queued. Show log", []],
+    ] as const) {
+      const row = button(`Implementer, ${work}. ${spoken}`);
+      await row.waitFor();
+      assert.deepEqual(await row.getByText(/^(Sprite|Host)$/).allInnerTexts(), shown, work);
+    }
   });
 });

@@ -859,8 +859,10 @@ export class UsageService {
   }
 
   spendWindow(input: { scope: "host" | "project"; projectId?: string; sinceMs: number; now: number }): FuseSpendSample {
-    if (!this.available()) return { tokens: 0, listUsd: 0, spentUsd: 0, unmeasuredSessions: 0, available: false };
     const { scope, projectId, sinceMs, now } = input;
+    if (!this.available() || (this.lastReconciledAt !== undefined && now - this.lastReconciledAt > this.reconcileStaleMs)) {
+      return { tokens: 0, listUsd: 0, spentUsd: 0, unmeasuredSessions: 0, available: false };
+    }
     let data: Snapshot;
     try {
       const selection = scope === "host" ? {} : projectId === undefined ? { sessionIds: [] } : { projectId };
@@ -885,17 +887,22 @@ export class UsageService {
       };
     };
     const seen = new Set<string>();
+    const recordedSessionIds = new Set<string>();
     for (const s of sessions) {
       seen.add(s.sessionId);
       const records = data.bySession.get(s.sessionId);
       if (!sessionOverlaps(s, sinceMs, now + 1)) continue;
       const sessionUnmeasured = !measured(s) || partial(s) || this.ingestionGaps.has(s.sessionId);
-      if (sessionUnmeasured) unmeasuredSessions++;
+      if (sessionUnmeasured) {
+        recordedSessionIds.add(s.sessionId);
+        unmeasuredSessions++;
+      }
       if (!measured(s) || !records) continue;
       let unpricedList = false, unpricedSpent = false;
       for (const record of records) {
         const res = add(record);
         if (!res) continue;
+        recordedSessionIds.add(s.sessionId);
         if (res.listUnknown) unpricedList = true;
         if (res.spentUnknown) unpricedSpent = true;
       }
@@ -905,7 +912,10 @@ export class UsageService {
       }
     }
     for (const [sessionId, gap] of this.ingestionGaps) {
-      if ((scope === "host" || gap.projectId === projectId) && !seen.has(sessionId)) unmeasuredSessions++;
+      if ((scope === "host" || gap.projectId === projectId) && !seen.has(sessionId)) {
+        recordedSessionIds.add(sessionId);
+        unmeasuredSessions++;
+      }
     }
     for (const briefing of briefings) {
       const at = Date.parse(briefing.at);
@@ -924,6 +934,7 @@ export class UsageService {
       listUsd: roundUsd(listUsd),
       spentUsd: roundUsd(spentUsd),
       unmeasuredSessions,
+      recordedSessionIds,
       ...(unmeasuredListSessions > 0 ? { unmeasuredListSessions } : {}),
       ...(unmeasuredSpentSessions > 0 ? { unmeasuredSpentSessions } : {}),
       available: true,

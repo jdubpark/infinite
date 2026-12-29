@@ -395,6 +395,7 @@ test("UsageService.spendWindow marks partial sessions, ingestion gaps, and unpri
 
     const sample = usage.spendWindow({ scope: "project", projectId: "p", sinceMs: START - DAY, now: START });
     assert.equal(sample.available, true);
+    assert.deepEqual(sample.recordedSessionIds, new Set(["s-partial", "s-drain", "s-claude-known", "s-claude-unknown", "s-oc-unknown"]));
     assert.equal(sample.unmeasuredSessions, 2);
     assert.equal(sample.unmeasuredListSessions, 2);
     assert.equal(sample.unmeasuredSpentSessions, 1);
@@ -410,6 +411,7 @@ test("UsageService.spendWindow marks partial sessions, ingestion gaps, and unpri
     } as unknown as UsageSessionRow]);
     const withGap = usage.spendWindow({ scope: "project", projectId: "p", sinceMs: START - DAY, now: START });
     assert.equal(withGap.unmeasuredSessions, 3);
+    assert.ok(withGap.recordedSessionIds?.has("s-gap"));
     usage.close();
   } finally { r.close(); }
 });
@@ -417,7 +419,7 @@ test("UsageService.spendWindow marks partial sessions, ingestion gaps, and unpri
 test("closing a spend fuse preserves active launch-rate count and ignores future-skewed timestamps", () => {
   const futureRecords = [{ at: START + 30_000, tokens: 2_000, listUsd: 5, spentUsd: 5 }];
   const r = setupRig({
-    project: { launchesPerHour: 10, day: { tokens: 1_000 } },
+    project: { launchesPerHour: 10, day: { tokens: 1_000 }, unmeasuredTokenEstimate: 100 },
   }, ({ sinceMs, now }) => {
     let tokens = 0, listUsd = 0, spentUsd = 0;
     for (const rec of futureRecords) {
@@ -432,6 +434,7 @@ test("closing a spend fuse preserves active launch-rate count and ignores future
   try {
     for (let i = 0; i < 4; i++) assert.equal(r.service.admit(launch(`L${i}`, "p")).ok, true);
     assert.equal(r.service.view().projects[0]!.hour.launches, 4);
+    assert.equal(r.service.view().projects[0]!.day?.tokens, 400);
 
     futureRecords.push({ at: START, tokens: 1_500, listUsd: 1, spentUsd: 1 });
     assert.equal(r.service.tick(), true);
@@ -443,5 +446,30 @@ test("closing a spend fuse preserves active launch-rate count and ignores future
     assert.equal(r.service.view().projects[0]!.day?.tokens, 0);
     assert.equal(r.service.admit(launch("after-spend-close", "p")).ok, true);
     assert.equal(r.service.view().projects[0]!.hour.launches, 5);
+    assert.equal(r.service.view().projects[0]!.day?.tokens, 100);
+    r.clock.now++;
+    assert.equal(r.service.view().projects[0]!.day?.tokens, 100);
+  } finally { r.close(); }
+});
+
+test("a provisional daily hold cannot hide a weekly trip that needs the owner", () => {
+  let weekly = 0;
+  const r = setupRig({
+    host: { day: { tokens: 100 }, week: { tokens: 500 }, unmeasuredTokenEstimate: 100 },
+  }, ({ window }) => ({
+    available: true, tokens: window === "week" ? weekly : 0, listUsd: 0, spentUsd: 0, unmeasuredSessions: 0,
+  }));
+  try {
+    assert.ok(r.service.admit(launch("pending")).ok);
+    assert.equal(r.service.view().host.trip?.ownerClose, false);
+    weekly = 500;
+    assert.equal(r.service.view().host.trip?.window, "week");
+    assert.ok(r.service.tick());
+    r.service.refund("pending");
+    weekly = 0;
+    r.clock.now += 8 * DAY;
+    assert.equal(r.service.view().host.trip?.ownerClose, true);
+    assert.equal(r.service.close({ scope: "host" }), "closed");
+    assert.equal(r.service.check({}).state, "closed");
   } finally { r.close(); }
 });

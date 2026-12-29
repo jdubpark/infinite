@@ -1,11 +1,13 @@
+import { Worker } from "node:worker_threads";
 import type { EvidenceStore } from "./evidence/store.js";
 import type { EvidenceDb, EvidenceTx } from "./evidence/types.js";
 import { areaNames, priorCells, writePriors, type PriorTask } from "./eval-priors.js";
-import { comparisonStats, type StatTask, type StatTrial } from "./eval-stats.js";
+import { comparisonStats, type StatInput, type StatTask, type StatTrial } from "./eval-stats.js";
 import { EVAL_TRIALS_MODULE, jobRows, REPORT_KEEP_DAYS, type JobTrialRow } from "./eval-trial-store.js";
 import {
   EVAL_MODULE,
-  type CapturedPayload, type ComparisonPin, type ComparisonReport, type EvalJobReason, type EvalRefusal, type PromptOrigin, type TrialJobPayload,
+  type CapturedPayload, type ComparisonPin, type ComparisonReport, type ComparisonStats, type EvalJobReason, type EvalRefusal,
+  type PromptOrigin, type TrialJobPayload,
 } from "./eval-types.js";
 import { capabilityTrackSchema, type CapabilityTrack } from "./task-features.js";
 import type { Config } from "./types.js";
@@ -14,8 +16,10 @@ export const REPORT_SESSION_WAIT_MS = 86_400_000;
 export const REPORT_DUE_SQL = "SELECT job_id, project_ref, kind, status, reason, finished_at, payload FROM eval_jobs WHERE reported_at IS NULL "
   + "AND kind != 'validate' AND finished_at IS NOT NULL ORDER BY finished_at, job_id LIMIT 20";
 export const SESSIONS_HELD_SQL = "SELECT 1 AS held FROM eval_trials WHERE job_id = ? AND session_id IS NOT NULL LIMIT 1";
-export const REPORT_TASKS_SQL = "SELECT t.task_id, t.area_ref, t.prompt_origin, t.kind, t.payload, COALESCE(r.holdout, 0) AS holdout FROM eval_tasks t "
-  + "LEFT JOIN eval_groups g ON g.group_id = t.group_id LEFT JOIN eval_groups r ON r.group_id = g.root_id WHERE t.task_id IN (…)";
+const TASK_GROUPS_SQL = " FROM eval_tasks t LEFT JOIN eval_groups g ON g.group_id = t.group_id "
+  + "LEFT JOIN eval_groups r ON r.group_id = g.root_id WHERE t.task_id IN (…)";
+export const REPORT_TASKS_SQL = "SELECT t.task_id, t.area_ref, t.prompt_origin, t.kind, t.payload, COALESCE(r.holdout, 0) AS holdout" + TASK_GROUPS_SQL;
+const HOLDOUT_SQL = "SELECT t.task_id" + TASK_GROUPS_SQL + " AND r.holdout = 1";
 
 const DAY_MS = 86_400_000;
 const TASKS_MAX = 200;
@@ -29,6 +33,7 @@ type DueRow = { job_id: string; project_ref: string; kind: "baseline" | "compare
 type TaskSqlRow = { task_id: string; area_ref: string | null; prompt_origin: PromptOrigin | null; kind: string | null; payload: string; holdout: number };
 
 let unreadableLogged = false;
+let workerFailureLogged = false;
 
 function logUnreadable(): void {
   if (unreadableLogged) return;
@@ -36,13 +41,20 @@ function logUnreadable(): void {
   console.warn(UNREADABLE_LOG);
 }
 
-const tasksSql = (count: number): string => REPORT_TASKS_SQL.replace("(…)", `(${Array.from({ length: count }, () => "?").join(", ")})`);
+const tasksSql = (sql: string, count: number): string => sql.replace("(…)", `(${Array.from({ length: count }, () => "?").join(", ")})`);
 
 function taskRows(db: EvidenceDb, ids: readonly string[]): Map<string, TaskSqlRow> {
   const rows = new Map<string, TaskSqlRow>();
   if (ids.length === 0) return rows;
-  for (const row of db.all<TaskSqlRow>(tasksSql(ids.length), ...ids)) rows.set(row.task_id, row);
+  for (const row of db.all<TaskSqlRow>(tasksSql(REPORT_TASKS_SQL, ids.length), ...ids)) rows.set(row.task_id, row);
   return rows;
+}
+
+function holdoutChanged(db: EvidenceDb, tasks: StatTask[]): boolean {
+  if (!tasks.length) return false;
+  const ids = tasks.map(task => task.key);
+  const current = new Set(db.all<{ task_id: string }>(tasksSql(HOLDOUT_SQL, ids.length), ...ids).map(row => row.task_id));
+  return tasks.some(task => current.has(task.key) !== !task.leftHoldout);
 }
 
 function minutesOf(row: JobTrialRow): number | null {
@@ -69,10 +81,36 @@ function statTrial(row: JobTrialRow, pin: ComparisonPin, configuration: number):
   };
 }
 
-type Built = { report: ComparisonReport } | "unreadable";
-type Prepared = { report?: Built; unreadable: boolean; priors?: { jobId: string; projectId: string; cells: ReturnType<typeof priorCells> } };
+type Step = "reported" | "waiting" | "idle";
+type Stats = ComparisonStats | "unreadable";
+type Draft = { input: StatInput; details: Omit<ComparisonReport, keyof ComparisonStats> };
+type Priors = { jobId: string; projectId: string; cells: ReturnType<typeof priorCells> };
+type Prepared = { report?: Draft | "unreadable"; unreadable: boolean; priors?: Priors };
+type Pending = { input: StatInput; finish: (stats: Stats) => Step };
 
-function buildReport(db: EvidenceDb, due: DueRow, payload: TrialJobPayload, project: Project | undefined, at: string): Built {
+function runStats(input: StatInput): Stats {
+  try { return comparisonStats(input); } catch { return "unreadable"; }
+}
+
+function workerStats(input: StatInput): Promise<Stats> {
+  const source = import.meta.url.endsWith(".ts");
+  return new Promise<Stats>((resolve, reject) => {
+    const worker = new Worker(new URL(source ? "./eval-stats-worker.ts" : "./eval-stats-worker.js", import.meta.url), {
+      workerData: input,
+      execArgv: source ? ["--import", import.meta.resolve("tsx")] : [],
+    });
+    let result: Stats | undefined;
+    worker.once("message", (stats: Stats) => { result = stats; });
+    worker.once("messageerror", reject);
+    worker.once("error", reject);
+    worker.once("exit", code => {
+      if (code === 0 && result !== undefined) resolve(result);
+      else reject(new Error("Eval worker exited without statistics"));
+    });
+  });
+}
+
+function buildReport(db: EvidenceDb, due: DueRow, payload: TrialJobPayload, project: Project | undefined, at: string): Draft | "unreadable" {
   const confirm = due.kind === "confirm";
   const ids = payload.tasks;
   const pins = payload.pins;
@@ -100,16 +138,15 @@ function buildReport(db: EvidenceDb, due: DueRow, payload: TrialJobPayload, proj
       trials: byTask.get(id) ?? [],
     };
   });
-  const stats = comparisonStats({
-    seed: due.job_id,
-    configurations: configurations.length,
-    trialsPerTask: payload.request.trialsPerTask ?? TRIALS_PER_TASK_DEFAULT,
-    plannedTasks: ids.length,
-    tasks,
-  });
   return {
-    report: {
-      ...stats,
+    input: {
+      seed: due.job_id,
+      configurations: configurations.length,
+      trialsPerTask: payload.request.trialsPerTask ?? TRIALS_PER_TASK_DEFAULT,
+      plannedTasks: ids.length,
+      tasks,
+    },
+    details: {
       jobId: due.job_id,
       projectId: payload.projectId,
       kind: confirm ? "confirm" : "compare",
@@ -159,6 +196,7 @@ export class ComparisonPass {
   private readonly store: EvidenceStore;
   private readonly config: Pick<Config, "projects">;
   private readonly now: () => string;
+  private closed = false;
 
   constructor(options: { store: EvidenceStore; config: Pick<Config, "projects">; now?: () => string }) {
     this.store = options.store;
@@ -166,35 +204,78 @@ export class ComparisonPass {
     this.now = options.now ?? (() => new Date().toISOString());
   }
 
-  step(): "reported" | "waiting" | "idle" {
+  close(): void {
+    this.closed = true;
+  }
+
+  step(): Step {
     try {
-      const modules = this.store.status().modules;
-      if (modules[EVAL_MODULE] !== "ready" || modules[EVAL_TRIALS_MODULE] !== "ready") return "idle";
-      const at = this.now();
-      const due = this.store.read(db => {
-        const candidates = db.all<DueRow>(REPORT_DUE_SQL);
-        for (const candidate of candidates) {
-          const waited = Date.parse(at) - Date.parse(candidate.finished_at) >= REPORT_SESSION_WAIT_MS;
-          if (waited || db.get(SESSIONS_HELD_SQL, candidate.job_id) === undefined) return candidate;
-        }
-        return candidates.length === 0 ? undefined : "waiting" as const;
-      });
-      if (due === undefined) return "idle";
-      if (due === "waiting") return "waiting";
-      return this.report(due, at) ? "reported" : "idle";
+      const pending = this.next();
+      return typeof pending === "string" ? pending : pending.finish(runStats(pending.input));
     } catch {
       return "waiting";
     }
   }
 
-  private report(due: DueRow, at: string): boolean {
-    const prepared = this.store.read(db => this.prepare(db, due, at));
+  async stepAsync(): Promise<Step> {
+    try {
+      const pending = this.next();
+      if (typeof pending === "string") return pending;
+      let stats: Stats;
+      try {
+        stats = await workerStats(pending.input);
+      } catch {
+        if (this.closed) return "idle";
+        const source = import.meta.url.endsWith(".ts");
+        if (!workerFailureLogged) {
+          workerFailureLogged = true;
+          console.warn(source ? "Eval worker unavailable. Computing statistics synchronously." : "Eval worker unavailable. The host will retry.");
+        }
+        if (!source) return "waiting";
+        stats = runStats(pending.input);
+      }
+      return pending.finish(stats);
+    } catch {
+      return "waiting";
+    }
+  }
+
+  private next(): Pending | Step {
+    if (this.closed) return "idle";
+    const modules = this.store.status().modules;
+    if (modules[EVAL_MODULE] !== "ready" || modules[EVAL_TRIALS_MODULE] !== "ready") return "idle";
+    const at = this.now();
+    const next = this.store.read(db => {
+      const candidates = db.all<DueRow>(REPORT_DUE_SQL);
+      for (const due of candidates) {
+        const waited = Date.parse(at) - Date.parse(due.finished_at) >= REPORT_SESSION_WAIT_MS;
+        if (!waited && db.get(SESSIONS_HELD_SQL, due.job_id) !== undefined) continue;
+        return { due, prepared: this.prepare(db, due, at) };
+      }
+      return candidates.length === 0 ? "idle" as const : "waiting" as const;
+    });
+    if (typeof next === "string") return next;
+    const { due, prepared } = next;
+    const draft = prepared.report;
+    if (!draft || draft === "unreadable") return this.report(due, at, prepared, draft);
+    return {
+      input: draft.input,
+      finish: stats => stats === "unreadable"
+        ? this.report(due, at, { unreadable: true }, "unreadable")
+        : this.report(due, at, prepared, { ...stats, ...draft.details }),
+    };
+  }
+
+  private report(due: DueRow, at: string, prepared: Prepared, report: ComparisonReport | "unreadable" | undefined): Step {
+    if (this.closed) return "idle";
     return this.store.write(tx => {
-      if (tx.run("UPDATE eval_jobs SET reported_at = ? WHERE job_id = ? AND reported_at IS NULL", at, due.job_id).changes === 0) return false;
-      if (prepared.report !== undefined) writeReport(tx, due, prepared.report === "unreadable" ? undefined : prepared.report.report, at);
+      const draft = prepared.report;
+      if (due.kind === "confirm" && draft && draft !== "unreadable" && holdoutChanged(tx, draft.input.tasks)) return "waiting";
+      if (tx.run("UPDATE eval_jobs SET reported_at = ? WHERE job_id = ? AND reported_at IS NULL", at, due.job_id).changes === 0) return "idle";
+      if (report !== undefined) writeReport(tx, due, report === "unreadable" ? undefined : report, at);
       if (prepared.unreadable) logUnreadable();
       if (prepared.priors !== undefined) writePriors(tx, { ...prepared.priors, at }, due.kind === "confirm" ? "holdout" : "dev");
-      return true;
+      return "reported";
     });
   }
 
@@ -208,7 +289,7 @@ export class ComparisonPass {
     const comparison = due.kind !== "baseline";
     if (payload === undefined) return comparison ? { report: "unreadable", unreadable: true } : { unreadable: false };
     const project = this.config.projects.find(item => item.id === payload.projectId);
-    let report: Built | undefined;
+    let report: Draft | "unreadable" | undefined;
     if (comparison) {
       try {
         report = buildReport(db, due, payload, project, at);

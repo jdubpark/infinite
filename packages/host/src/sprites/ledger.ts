@@ -4,12 +4,12 @@ import { join } from "node:path";
 import { z } from "zod";
 import { SealedDirectorySyncError, unsealWith, writeSealed } from "../vault.js";
 import { spriteUserSchema } from "./launch-spec.js";
+import { SpriteHistory } from "./ledger-history.js";
 import type { GoldenIdentity, SpriteOwner, SpriteRecord } from "./types.js";
 
 const SCOPE = "sprites";
 const MAX_PAYLOAD_BYTES = 2 * 1024 * 1024;
 const MAX_FILE_BYTES = 4 * Math.ceil(MAX_PAYLOAD_BYTES / 3) + 1024;
-const DELETED_RETENTION_MS = 40 * 24 * 60 * 60 * 1000;
 const TRANSITION_BYTES = 64;
 const kindShort = { "team-member": "m", check: "c", golden: "g" } satisfies Record<SpriteOwner["kind"], string>;
 const generatedSuffix = /^[mcg]-[0-9a-f]{32}$/;
@@ -32,14 +32,15 @@ const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const goldenIdentity = z.strictObject({
   projectId: z.string().min(1), setupHash: digest, runtimeDigest: digest, recipeVersion: z.int().positive(),
 });
+const spriteName = z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/);
 const recordSchema: z.ZodType<SpriteRecord> = z.strictObject({
-  name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/),
+  name: spriteName,
   owner: ownerSchema,
   state: z.enum(["creating", "live", "retiring", "deleted"]),
   createdAt: time,
   updatedAt: time,
   retireAfter: time.optional(),
-  deletedAt: time.optional(),
+  deletedAt: time.refine(value => Number.isFinite(Date.parse(value))).optional(),
   golden: z.strictObject({
     commit: z.string(), checkpoint: z.string(), user: spriteUserSchema, identity: goldenIdentity.optional(), superseded: z.boolean().optional(),
   }).optional(),
@@ -47,13 +48,30 @@ const recordSchema: z.ZodType<SpriteRecord> = z.strictObject({
 }).refine(record => (record.deletedAt !== undefined) === (record.state === "deleted") && (
   record.state === "retiring" ? record.retireAfter !== undefined : record.state === "deleted" || record.retireAfter === undefined
 ));
-const ledgerSchema = z.strictObject({ version: z.literal(1), records: z.array(recordSchema) }).refine(
-  ledger => new Set(ledger.records.map(record => record.name)).size === ledger.records.length,
+const recordsSchema = z.array(recordSchema).refine(
+  records => new Set(records.map(record => record.name)).size === records.length,
 );
+const ledgerSchema = z.strictObject({ version: z.literal(1), records: recordsSchema });
+const historySchema = ledgerSchema.extend({ order: z.array(spriteName) });
+
+function readRecords(file: string, key: Buffer, scope: string): { records: SpriteRecord[]; order?: string[] } {
+  const info = lstatSync(file, { throwIfNoEntry: false });
+  const active = scope === SCOPE;
+  if (!info && active) return { records: [] };
+  if (!info?.isFile() || info.size > (active ? MAX_FILE_BYTES : 2 * MAX_FILE_BYTES) ||
+      (active ? (info.mode & 0o077) !== 0 : (info.mode & 0o7777) !== 0o600))
+    throw new Error("Sprite ledger failed file safety checks");
+  const schema = active ? ledgerSchema : historySchema;
+  const ledger = unsealWith(key, scope, readFileSync(file, "utf8"), value => schema.parse(value));
+  if (Buffer.byteLength(JSON.stringify({ version: 1, records: ledger.records })) > MAX_PAYLOAD_BYTES)
+    throw new Error("Sprite ledger exceeds its size limit");
+  return ledger;
+}
 
 export class SpriteLedger {
   private readonly file: string;
-  private entries: Map<string, SpriteRecord>;
+  private readonly history: SpriteHistory;
+  private entries = new Map<string, SpriteRecord>();
   private pendingSync = false;
 
   constructor(
@@ -63,14 +81,28 @@ export class SpriteLedger {
     private readonly now: () => number = Date.now,
   ) {
     this.file = join(stateDir, "sprites.sealed");
-    this.entries = SpriteLedger.load(this.file, key);
+    let records: SpriteRecord[];
+    try {
+      records = readRecords(this.file, key, SCOPE).records;
+      for (const record of records) if (record.state !== "deleted") this.entries.set(record.name, record);
+      this.history = new SpriteHistory(stateDir, key, MAX_PAYLOAD_BYTES, readRecords);
+    } catch (error) {
+      throw new Error("Sprite ledger is unreadable", { cause: error });
+    }
+    const at = this.now();
+    this.history.prune(at);
+    if (this.entries.size !== records.length) {
+      this.history.migrate(records, at);
+      this.pendingSync = true;
+      this.commit(at);
+    }
   }
 
   begin(owner: SpriteOwner): SpriteRecord {
     let name: string;
     do {
       name = `${this.namePrefix}${kindShort[owner.kind]}-${randomBytes(16).toString("hex")}`;
-    } while (this.entries.has(name));
+    } while (this.entries.has(name) || this.history.get(name));
     const now = this.now();
     const at = new Date(now).toISOString();
     const record: SpriteRecord = { name, owner: ownerSchema.parse(owner), state: "creating", createdAt: at, updatedAt: at };
@@ -131,58 +163,39 @@ export class SpriteLedger {
     const record = this.entries.get(name);
     const now = this.now();
     const at = new Date(now).toISOString();
-    this.commit(now, record && record.state !== "deleted" ? { ...record, state: "deleted", updatedAt: at, deletedAt: at } : undefined);
+    this.commit(now, record && { ...record, state: "deleted", updatedAt: at, deletedAt: at });
   }
 
   get(name: string): SpriteRecord | undefined {
-    const record = this.entries.get(name);
+    const record = this.entries.get(name) ?? this.history.get(name);
     return record && structuredClone(record);
   }
 
   records(): SpriteRecord[] {
-    return structuredClone([...this.entries.values()]);
+    return structuredClone(this.history.reservationOrder(this.entries));
   }
 
   static lookup(stateDir: string, key: Buffer, name: string): SpriteRecord | undefined {
-    return SpriteLedger.load(join(stateDir, "sprites.sealed"), key).get(name);
-  }
-
-  private static load(file: string, key: Buffer): Map<string, SpriteRecord> {
-    let info;
     try {
-      info = lstatSync(file);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Map();
-      throw new Error("Sprite ledger is unreadable", { cause: error });
-    }
-    try {
-      if (!info.isFile() || info.size > MAX_FILE_BYTES || (info.mode & 0o077) !== 0) {
-        throw new Error("Sprite ledger failed file safety checks");
-      }
-      const raw = readFileSync(file, "utf8");
-      const ledger = unsealWith(key, SCOPE, raw, value => ledgerSchema.parse(value));
-      return new Map(ledger.records.map(record => [record.name, record]));
+      const { records } = readRecords(join(stateDir, "sprites.sealed"), key, SCOPE);
+      return records.find(row => row.name === name) ?? SpriteHistory.lookup(stateDir, key, name, readRecords);
     } catch (error) {
       throw new Error("Sprite ledger is unreadable", { cause: error });
     }
   }
 
   private commit(now: number, record?: SpriteRecord, ...others: SpriteRecord[]): void {
-    const cutoff = now - DELETED_RETENTION_MS;
+    this.history.prune(now);
+    if (!record && !this.pendingSync) return;
     const entries = new Map(this.entries);
-    if (record) entries.set(record.name, record);
+    if (record?.state === "deleted") entries.delete(record.name);
+    else if (record) entries.set(record.name, record);
     for (const entry of others) entries.set(entry.name, entry);
-    for (const [name, entry] of entries) {
-      if (entry.deletedAt !== undefined && Date.parse(entry.deletedAt) < cutoff) entries.delete(name);
-    }
-    if (!record && !this.pendingSync && entries.size === this.entries.size) return;
 
     const ledger = { version: 1, records: [...entries.values()] };
-    const reserve = ledger.records.reduce((bytes, entry) => {
-      if (entry.state === "deleted") return bytes;
-      return bytes + TRANSITION_BYTES * (entry.state === "retiring" ? 1 : 2);
-    }, 0);
+    const reserve = ledger.records.reduce((bytes, entry) => bytes + TRANSITION_BYTES * (entry.state === "retiring" ? 1 : 2), 0);
     if (Buffer.byteLength(JSON.stringify(ledger)) + reserve > MAX_PAYLOAD_BYTES) throw new Error("Sprite ledger exceeds its size limit");
+    if (record?.state === "deleted") this.history.add(record, this.entries.keys());
     try {
       writeSealed(this.file, this.key, SCOPE, ledger);
     } catch (error) {

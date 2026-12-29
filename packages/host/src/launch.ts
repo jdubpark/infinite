@@ -14,6 +14,7 @@ import { CLAUDE_CODE_MODE_ENV, codeModeEnabled, memberLaunchPrompt, type CodeMod
 import { openCodeModelArg, type OpenCodeMajor } from "./opencode-version.js";
 import { addClaudeCodeModeToLaunchEnv, addProjectIdToLaunchEnv } from "./worker-env.js";
 import { openCodeSecondArgs, type OpenCodeMemberBootstrap } from "./opencode-isolation.js";
+import { defaultProviderRegistry } from "./provider-registry.js";
 
 const HOST_LAUNCH_FIELDS = ["executionIdentity", "purpose", "configId", "team", "teamCwd", "teamModelProfile", "recordedCodeMode"] as const;
 
@@ -377,14 +378,13 @@ export function headlessLaunch(provider: Provider, profile: AgentProfile, team =
     if (!shape.ok) return { headless: false, allowlist: [] };
     args = shape.providerArgs;
   }
-  if (provider === "opencode" || provider === "codex") {
-    const headless = provider === "opencode" ? args.includes("run") : args.includes("exec");
-    return headless ? { headless, allowlist: [], unservable: `${provider === "opencode" ? "OpenCode" : "Codex"} has no verified headless permission channel.` } : { headless: false, allowlist: [] };
+  if (!defaultProviderRegistry.canDelegatePermissions(provider)) {
+    const headless = provider === "opencode" && args.includes("run") || provider === "codex" && args.includes("exec")
+      || provider === "antigravity" && (team || args.some((arg, index) => /^-{1,2}(?:p|print|prompt)(?:=|$)/.test(arg) ||
+        /^-{1,2}input-format=stream-json$/.test(arg) || (/^-{1,2}input-format$/.test(arg) && args[index + 1] === "stream-json")));
+    if (!headless) return { headless, allowlist: [] };
+    return { headless, allowlist: [], unservable: `${defaultProviderRegistry.require(provider).label} has no verified headless permission channel.` };
   }
-  if (provider === "antigravity" && (team || args.some((arg, index) => /^-{1,2}(?:p|print|prompt)(?:=|$)/.test(arg) ||
-    /^-{1,2}input-format=stream-json$/.test(arg) || (/^-{1,2}input-format$/.test(arg) && args[index + 1] === "stream-json"))))
-    return { headless: true, allowlist: [], unservable: "Antigravity has no verified headless permission channel." };
-  if (provider !== "claude") return { headless: false, allowlist: [] };
   const allowlist: string[] = [];
   let headless = false, mode: string | undefined, conflict: string | undefined;
   const conflicts = new Set(["--settings", "--setting-sources", "--permission-prompt-tool", "--dangerously-skip-permissions",
@@ -521,7 +521,8 @@ export function buildLaunch(
   } else if (codeModeRequest && nativeArgCount <= profile.args.length && !profile.args.some(arg => arg === "--settings" || arg.startsWith("--settings="))) {
     args.splice(profile.args.length - nativeArgCount, 0, "--settings", JSON.stringify(codeModeRequest));
   }
-  if (hooks && provider === "claude" && channel !== false) args.push(...headlessChannelArgs(relayPath, channel, enabled.claude, codeMode, node));
+  if (hooks && channel !== false && defaultProviderRegistry.canDelegatePermissions(provider))
+    args.push(...headlessChannelArgs(relayPath, channel, enabled.claude, codeMode, node));
   if (team && provider === "claude" && channel === false) {
     if (profile.args.some(arg => arg === "--setting-sources" || arg.startsWith("--setting-sources=")))
       throw new Error("A Claude team launch chooses its own setting sources; remove --setting-sources from the profile.");

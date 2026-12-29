@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config, Provider, SessionPurpose } from "./types.js";
 import type { Manager } from "./manager.js";
+import { defaultProviderRegistry } from "./provider-registry.js";
 import { writeSealed, unseal } from "./vault.js";
 import {
   accountOf, listPriceUsage, periodEnd, periodStart, priceUsage, sumUsage,
@@ -36,8 +37,9 @@ export const USAGE_RECONCILE_STALE_MS = 15_000;
 type Row = Pick<LedgerState, "exited" | "cursor" | "seen" | "refused" | "journaled"> & { lastActiveAt?: string };
 type UsageServiceOptions = { now?: () => number; reconcileStaleMs?: number };
 
-const PROVIDERS: Provider[] = ["claude", "codex", "grok", "opencode", "antigravity", "demo"];
-const COVERED: ReadonlySet<Provider> = new Set<Provider>(["claude", "codex", "antigravity", "demo"]);
+const PROVIDERS = defaultProviderRegistry.sessionProviders;
+const COVERED: ReadonlySet<Provider> = new Set(PROVIDERS.filter(id => defaultProviderRegistry.isUsageCovered(id)));
+const METERED: ReadonlySet<Provider> = new Set(PROVIDERS.filter(id => defaultProviderRegistry.isMetered(id)));
 const PAGE = 200;
 const MAX_PAGES = 20;
 const EXIT_GRACE_MS = 60_000;
@@ -430,7 +432,7 @@ export class UsageService {
   }
 
   private price(record: UsageRecord): { cost: number; pricing: Pricing } {
-    return record.provider === "opencode" ? priceUsage(record, this.config.usage?.prices) : { cost: 0, pricing: "unknown" };
+    return METERED.has(record.provider) ? priceUsage(record, this.config.usage?.prices) : { cost: 0, pricing: "unknown" };
   }
   private listMoney(records: UsageRecord[]): Money {
     return this.money(records.map(record => listPriceUsage(record, this.config.usage?.prices)));
@@ -668,7 +670,7 @@ export class UsageService {
     const startMs = start.getTime();
     const endMs = end.getTime();
     const nowMs = now.getTime();
-    const observed = provider === "opencode";
+    const observed = METERED.has(provider);
     const baseSessions = projectId === undefined ? data.sessions : (data.byProject.get(projectId) ?? []);
     const briefings = provider === "opencode"
       ? (projectId === undefined ? data.briefings : (data.briefingsByProject.get(projectId) ?? []))
@@ -883,7 +885,7 @@ export class UsageService {
       spentUsd += spent.cost;
       return {
         listUnknown: listed.pricing === "unknown",
-        spentUnknown: record.provider === "opencode" && spent.pricing === "unknown",
+        spentUnknown: METERED.has(record.provider) && spent.pricing === "unknown",
       };
     };
     const seen = new Set<string>();

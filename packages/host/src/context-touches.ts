@@ -1,24 +1,20 @@
 import { posix } from "node:path";
 import { setImmediate as yieldMacrotask } from "node:timers/promises";
+import { defaultProviderRegistry } from "./provider-registry.js";
 import type { Provider } from "./types.js";
 
 export type ProviderToolInputCapability = { observesToolInputs: boolean };
-export const PROVIDER_TOOL_INPUT_OBSERVABILITY: Readonly<Record<Provider, boolean>> = {
-  claude: true,
-  codex: true,
-  grok: false,
-  opencode: false,
-  antigravity: false,
-  demo: false,
-};
+export const PROVIDER_TOOL_INPUT_OBSERVABILITY = Object.freeze(Object.fromEntries(
+  defaultProviderRegistry.sessionProviders.map(id => [id, defaultProviderRegistry.capabilitiesFor(id).observesToolInputs]),
+) as Record<Provider, boolean>);
 export function providerObservesToolInputs(provider: string): boolean {
   return Object.hasOwn(PROVIDER_TOOL_INPUT_OBSERVABILITY, provider)
     && PROVIDER_TOOL_INPUT_OBSERVABILITY[provider as Provider];
 }
 export function hostProviderCapabilities(includeDemo = false): Record<string, ProviderToolInputCapability> {
-  const entries = (Object.keys(PROVIDER_TOOL_INPUT_OBSERVABILITY) as Provider[])
+  const entries = defaultProviderRegistry.sessionProviders
     .filter(provider => provider !== "demo" || includeDemo)
-    .map(provider => [provider, { observesToolInputs: PROVIDER_TOOL_INPUT_OBSERVABILITY[provider] }] as const);
+    .map(provider => [provider, defaultProviderRegistry.capabilitiesFor(provider)] as const);
   return Object.fromEntries(entries);
 }
 

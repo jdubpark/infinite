@@ -14,6 +14,7 @@ import { intakeConfigSchema } from "./intake-types.js";
 import { missionLineupSchema } from "./mission-types.js";
 import { evalHostSchema } from "./eval-config.js";
 import { permissionAgentConfigSchema } from "./permission-agent-config.js";
+import { customDriversSchema, defaultProviderRegistry, ProviderRegistry } from "./provider-registry.js";
 import { validateDecisionDirectory } from "./permission-decision-keys.js";
 import { mcpConfigSchema } from "./mcp-types.js";
 import { egressConfigSchema } from "./egress.js";
@@ -26,10 +27,11 @@ export const DEFAULT_HOOKS = { claude: true, codex: false } as const;
 export const DEFAULT_REPORT_NAME = "Infinite";
 export const reportName = (config: Config): string => config.linear?.reportName ?? DEFAULT_REPORT_NAME;
 const nonNegative = z.number().min(0).finite();
+const sessionProvider = z.enum(defaultProviderRegistry.sessionProviders);
 export const usageConfigSchema = z.object({
   prices: z.record(z.string().min(1), z.object({ input: nonNegative, output: nonNegative, cacheRead: nonNegative.optional(), cacheWrite: nonNegative.optional() }).strict()).default({}),
   accounts: z.record(z.string().min(1), z.object({ kind: z.enum(["metered", "subscription"]), match: z.array(z.string().min(1)).default([]), planUsd: nonNegative.optional(), balance: z.object({ source: z.literal("deepseek"), apiKeyFile: z.string().refine(isAbsolute, "Balance key file must be absolute") }).strict().optional() }).strict()).default({}),
-  budgets: z.partialRecord(z.enum(["claude", "codex", "grok", "opencode", "antigravity", "demo"]), z.object({ usd: nonNegative, period: z.enum(["day", "week", "month"]).default("month") }).strict()).default({}),
+  budgets: z.partialRecord(sessionProvider, z.object({ usd: nonNegative, period: z.enum(["day", "week", "month"]).default("month") }).strict()).default({}),
 }).strict();
 export type UsageConfig = z.infer<typeof usageConfigSchema>;
 export const machineLabelSchema = z.string().trim().min(1).max(80);
@@ -187,12 +189,8 @@ const configSchema = z
         }),
       )
       .min(1),
-    agents: z
-      .partialRecord(
-        z.enum(["claude", "codex", "grok", "opencode", "antigravity", "demo"]),
-        agentProfileSchema,
-      )
-      .default({}),
+    agents: z.partialRecord(sessionProvider, agentProfileSchema).default({}),
+    customDrivers: customDriversSchema.optional(),
     attention: z
       .object({
         idleAfterMs: z.number().int().min(1000).max(600000).default(20000),
@@ -237,6 +235,7 @@ const configSchema = z
       repositoryGraphs: config.repositoryGraphs,
     };
     for (const [name, profile] of Object.entries(config.agents)) launches[`agents.${name}`] = profile;
+    for (const [name, profile] of Object.entries(config.customDrivers ?? {})) launches[`customDrivers.${name}`] = profile;
     for (const [name, profile] of Object.entries(config.eval?.member?.agents ?? {})) launches[`eval.member.agents.${name}`] = profile;
     for (const [id, setup] of Object.entries(config.sprites?.members?.setup ?? {})) launches[`sprites.members.setup.${id}`] = setup;
     for (const [index, { team }] of config.projects.entries()) {
@@ -410,12 +409,13 @@ export function validateMcpConfig(config: Config): void {
 export function configuredClaudeCodeMode(value: unknown) {
   return configSchema.parse(value).codeMode?.claude ?? "off";
 }
-export function readConfig(file: string): { config: Config; key: Buffer } {
+type LoadedConfig = Config & { customDrivers?: z.infer<typeof customDriversSchema> };
+export function readConfig(file: string): { config: LoadedConfig; key: Buffer; providerRegistry?: ProviderRegistry } {
   const parsed = configSchema.parse(JSON.parse(readFileSync(file, "utf8")));
   for (const id of Object.keys(parsed.autonomy?.fuse?.projects ?? {})) {
     if (!parsed.projects.some(project => project.id === id)) throw new Error("Fuse limits name a project that is not configured");
   }
-  const config = parsed as Config;
+  const config = parsed as LoadedConfig;
   config.deployment = parseDeployment(config.deployment);
   validateReviewerDirectory(config);
   validateLinearConfig(config);
@@ -424,7 +424,7 @@ export function readConfig(file: string): { config: Config; key: Buffer } {
   validateIntakeConfig(config);
   if (config.feed?.apiKeyFile)
     assertPrivateCredentialFile(config, config.feed.apiKeyFile, "Feed key file must be private (0600) and outside runtime state and project workspaces");
-  assertRunnerDeployment(config);
+  assertRunnerDeployment({ ...config, agents: { ...config.agents, ...config.customDrivers } });
   for (const path of [
     config.stateDir,
     config.runDir,
@@ -501,5 +501,5 @@ export function readConfig(file: string): { config: Config; key: Buffer } {
     if (runtimeSecurity(effective.deployment).tenancy === "single-tenant") new MirroredProjects(effective, key);
     validateMcpConfig(effective);
   }
-  return { config, key };
+  return { config, key, ...(config.customDrivers && { providerRegistry: new ProviderRegistry(config.customDrivers) }) };
 }

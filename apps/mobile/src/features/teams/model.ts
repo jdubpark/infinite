@@ -1,3 +1,4 @@
+import type { SearchRecord } from "@infinite/attention";
 import type { StatusKind } from "../../status";
 import type { OwnerRating, Rubric, TaskUsage } from "../cost/model";
 
@@ -56,6 +57,7 @@ export type TeamMember = {
   startedAt?: string; reportedAt?: string; lastActivityAt?: string; spinnerOnlySince?: string; pendingLimit?: boolean; stalledAt?: string;
   replacesMemberId?: string;
   replaces?: { memberId: string; cause?: string };
+  sprite?: object;
 };
 export type TeamWaitReasonKind =
   | "worker-slot"
@@ -104,6 +106,7 @@ export type TeamView = {
   permissions?: { mode: "coordinator"; scope: string; maxDecisions: number };
   permissionsRevokedAt?: string;
   permissionDecisions?: PermissionDecision[];
+  searches?: SearchRecord[];
 };
 export type TeamListItem = Pick<TeamView, "id" | "projectId" | "provider" | "title" | "parallelism" | "workers" | "waitReasons" | "revision" | "status" | "createdAt" | "updatedAt"
   | "workspace" | "branch" | "baseCommit" | "headCommit" | "decisions" | "events" | "reason" | "linear" | "goal" | "missionId" | "resumable" | "continuable" | "permissionsRevokedAt"> & {
@@ -265,6 +268,11 @@ export function taskKind(task: TeamTask, tasks: TeamTask[]): StatusKind {
 
 export function taskGroups(tasks: TeamTask[]) {
   return TASK_ORDER.map(status => ({ status, title: TASK_LABELS[status], tasks: tasks.filter(task => task.status === status) })).filter(group => group.tasks.length);
+}
+
+export function memberPlace(member: Pick<TeamMember, "sprite" | "startedAt">): "Sprite" | "Host" | undefined {
+  if (member.sprite) return "Sprite";
+  return member.startedAt ? "Host" : undefined;
 }
 
 export const MEMBER_LABELS: Record<string, string> = { queued: "Queued", running: "Working", waiting: "Waiting", reported: "Reported", stopped: "Stopped", unavailable: "Unreachable" };

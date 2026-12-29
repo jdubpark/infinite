@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { ActivityIndicator, Alert, Linking, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
+import { searchAttempts } from "@infinite/attention";
 import { api, connectionKey, listSessions, type Board as BoardData, type BoardItem, type Connection, type Me } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import { useLive } from "../../api/useLive";
@@ -17,7 +18,7 @@ import { useDockLayout } from "../../components/keyboard";
 import { FormScrollView } from "../../dictation/DictationControls";
 import { useDictation } from "../../dictation/useDictation";
 import {
-  directionSourceLabel, MEMBER_LABELS, memberKind, newer, openDecisions, pendingApprovals, ROLE_NAMES, shortDate, TEAM_LABELS, taskGroups, taskKind, canContinueBlockedTeam, teamControls, teamKind, teamPhases, teamProgress, workerStatus,
+  directionSourceLabel, MEMBER_LABELS, memberKind, memberPlace, newer, openDecisions, pendingApprovals, ROLE_NAMES, shortDate, TEAM_LABELS, taskGroups, taskKind, canContinueBlockedTeam, teamControls, teamKind, teamPhases, teamProgress, workerStatus,
   type ModelProfile, type PhaseState, type TeamCheck, type TeamDecision, type TeamMember, type TeamTask, type TeamView,
 } from "./model";
 import { Clamp, Disclosure, LinearChip, LinearIssueDetail, LineupView, ProfileLine, providerName, RunDock, Section, SteerBox, t } from "./parts";
@@ -151,6 +152,7 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
   };
   const answered = team.decisions.filter(decision => decision.answer != null);
   const lead = team.lineup?.coordinator;
+  const searches = searchAttempts(team);
 
   const agentRow = (member: TeamMember) => {
     const open = agentId === member.memberId;
@@ -158,9 +160,11 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
     const approval = approvals.find(item => item.member.memberId === member.memberId);
     const workTitle = work(member);
     const notices = memberScreenNotices(member);
+    const place = memberPlace(member);
     const accessibilityParts = [
       `${ROLE_NAMES[member.role]}${workTitle ? `, ${workTitle}` : ""}`,
       MEMBER_LABELS[member.status] ?? member.status,
+      place === "Sprite" ? "Runs in a Sprite" : place ? "Runs on the host" : undefined,
       ...notices.map(notice => notice.text),
       member.stoppedReason ? `Stopped: ${member.stoppedReason}` : undefined,
       `${open ? "Hide" : "Show"} log`,
@@ -174,6 +178,7 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
             <Text style={s.rowTitle} numberOfLines={1}>{ROLE_NAMES[member.role]}</Text>
             <StatusIcon kind={memberKind(member.status)} size={theme.icon.inline} />
             <Text style={s.state}>{MEMBER_LABELS[member.status] ?? member.status}</Text>
+            {place ? <Text style={t.note}>{place}</Text> : null}
             {member.revision !== team.revision ? <Text style={t.note}>rev {member.revision}</Text> : null}
           </View>
           <Text style={t.note} numberOfLines={1}>{[workTitle, agentLabel(member)].filter(Boolean).join(" · ")}</Text>
@@ -370,6 +375,13 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
             </View>;
           })}
         </View>) : <Text style={[t.note, s.gapTop]}>No plan yet.</Text>}
+        {searches.length ? <Disclosure title={`Search attempts (${searches.reduce((sum, search) => sum + search.attempts.length, 0)})`}>
+          {searches.map(search => <View key={search.id} style={s.record}>
+            <Text style={t.strong}>{search.title}</Text>
+            <Text style={t.note}>{search.state}</Text>
+            {search.attempts.map(attempt => <Text key={attempt} style={t.body}>{attempt}</Text>)}
+          </View>)}
+        </Disclosure> : null}
       </View> : null}
 
       {tab === "agents" ? <View>

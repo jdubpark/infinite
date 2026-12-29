@@ -202,7 +202,7 @@ infinite projects rename PROJECT_ID NAME
 infinite projects hide PROJECT_ID
 infinite projects show PROJECT_ID
 infinite projects primary PROJECT_ID CHECKOUT_ID
-infinite start [--project PROJECT_ID] [--minutes N] [--request-id UUID] "task"
+infinite start [--project PROJECT_ID] [--minutes N] "task"
 infinite mission status MISSION_ID [--json]
 infinite mission progress MISSION_ID [--after CURSOR] [--json]
 infinite mission watch MISSION_ID [--json]
@@ -210,7 +210,6 @@ infinite mission answer MISSION_ID DECISION_ID "text"
 infinite mission steer MISSION_ID "text"
 infinite mission pause|resume|cancel MISSION_ID
 infinite mission extend MISSION_ID MINUTES
-infinite mission answer|steer|pause|resume|cancel|extend ... [--request-id UUID --revision N]
 infinite board [--project PROJECT_ID]
 ```
 
@@ -233,7 +232,8 @@ minutes to a running or paused mission, or to one its time limit stopped, and
 prints the new stop time. When the mission's clock is stopped, it prints the
 minutes that are left instead. Mission controls read the
 current revision before submitting an action. If the host does not confirm a
-start or a control, see [Unconfirmed requests](#unconfirmed-requests).
+start or a control, it may still have applied it. The command does not send it
+again, and prints the `mission status` command that shows the current state.
 `board` refreshes every two
 seconds in a terminal (retaining the last received board with a notice on
 transient read failures instead of exiting): use Up/Down to select a row, Tab to
@@ -254,14 +254,13 @@ commands work over the relay and on a direct connection. Starting a goal and
 every control except `steer` and `outcome` need an owner device key.
 
 ```sh
-infinite goal start "Keep the setup guide correct" [--project ID] [--success TEXT] [--every MINUTES] [--wake KIND,...] [--file FILE] [--request-id UUID]
+infinite goal start "Keep the setup guide correct" [--project ID] [--success TEXT] [--every MINUTES] [--wake KIND,...] [--file FILE]
 infinite goal list [--json]
 infinite goal status GOAL_ID [--json]
 infinite goal steer GOAL_ID "text"
 infinite goal pause|resume|cancel GOAL_ID
 infinite goal extend GOAL_ID MINUTES
 infinite goal outcome GOAL_ID achieved|not-achieved|inconclusive "summary" "evidence"
-infinite goal steer|pause|resume|cancel|extend|outcome ... [--request-id UUID --revision N]
 ```
 
 `goal start` uses the repository bound to the current directory, or `--project`
@@ -285,11 +284,7 @@ host's defaults allow 3 cycles in 60 minutes.
 fields in the file. The file cannot set `standing`, `requestId`, or
 `parallelism`: only `--every` starts work without a cycle limit.
 
-After a start the command prints the state the host returned. When you repeat a
-start with its `--request-id`, the host returns the goal it already created, even
-if that goal has since stopped, and starts nothing new.
-
-The command then prints the daily and the weekly spend ceiling for the
+After a start the command prints the daily and the weekly spend ceiling for the
 project and the host, or says that none is set. Set ceilings before you start a
 standing goal, because cycles continue without you. `infinite fuse` shows the
 spend against each ceiling.
@@ -300,23 +295,15 @@ latest value of each metric with the bound you set. It says when older values
 were discarded. The values are what the project's checks reported. They are not
 an evaluation of the goal.
 
+Each start and control sends one request. If the host does not confirm it, it may
+still have applied it, so the command prints the `goal status` command to run
+before you send it again.
+
 `goal outcome` records your own judgement after the goal stops. When an agent's
 provisional assessment stopped the goal, your outcome answers that assessment.
 `goal record`, `goal verdicts`, and `goal relay` are described in
 [Goals and agent teams](teams.md) and
 [Search and goal relays](#search-and-goal-relays).
-
-## Unconfirmed requests
-
-`infinite start`, the mission controls, `infinite goal start`, and the goal
-controls each send one request. If the host does not confirm it, for example
-because the connection dropped, the request may still have been applied. The
-command does not send it again. It prints two commands: one that shows the
-current state, and one that sends the same request again with its
-`--request-id` and, for a control, its `--revision`. The host applies one request
-ID once at most, so the second command is safe to run in either case. Run it from
-the same directory. The original command without those options sends a new
-request, which can add the same minutes or the same direction twice.
 
 ## Swarm
 

@@ -2035,7 +2035,12 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     void repositoryBriefings?.start().catch(() => {});
     understandingRuntime.start();
     balances.start(); sprites?.start();
-    void headlessChannel.listen().then(() => teams.relayDelivery.open()).catch(() => console.warn("[Infinite] The headless permission channel could not start."));
+    void permissionCore.prepareReviewers().then(async () => {
+      if (!server.listening) return;
+      void teams.permissionAuthorityChanged().catch(() => {});
+      await headlessChannel.listen();
+      await teams.relayDelivery.open();
+    }).catch(() => console.warn("[Infinite] The headless permission channel could not start."));
     sweepEvidence();
     evidenceSweep = setInterval(sweepEvidence, 60 * 60 * 1000).unref();
     advanceOutbox();

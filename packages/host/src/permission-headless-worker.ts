@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Prompt, Signal } from "@infinite/attention";
 import { channelCall, CLASS_CHECK_MS, DECIDE_MS, type ChannelCall, type ChannelReply, type ChannelRequest, type IssuedDecision } from "./permission-headless.js";
 import { requesterNotice, type RejectCode } from "./permission-policy.js";
@@ -29,6 +30,7 @@ export interface ChannelWorkerHost {
   refusal(code: ChannelRefusalCode): Error;
   call?: typeof channelCall;
   now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 interface Deferred {
@@ -53,6 +55,8 @@ const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(valu
 const clean = (text: string, limit: number) => text.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, " ").trim().slice(0, limit);
 const callKey = (call: ChannelCall, inputHash: string) => `${call.agentId ?? ""}\n${call.toolName}\n${inputHash}`;
 export const OPEN_CALL_KEYS = 4096;
+const DECIDE_RETRY_MS = 4_000;
+const RETRY_MS = 8_000;
 
 function readCall(body: unknown): (ChannelCall & { nativeSessionId?: string }) | undefined {
   if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
@@ -103,8 +107,19 @@ export class HeadlessChannelWorker {
 
   private stale(run: string | undefined) { return !this.running || run !== String(this.runs); }
 
-  private ask(request: ChannelRequest extends infer R ? R extends ChannelRequest ? Omit<R, "v" | "sessionId" | "token"> : never : never, timeoutMs: number): Promise<ChannelReply> {
-    return (this.host.call ?? channelCall)(this.host.socket, { v: 1, sessionId: this.host.sessionId, token: this.host.token, ...request } as ChannelRequest, timeoutMs);
+  private async ask(request: ChannelRequest extends infer R ? R extends ChannelRequest ? Omit<R, "v" | "sessionId" | "token"> : never : never, timeoutMs: number): Promise<ChannelReply> {
+    const message = { v: 1, sessionId: this.host.sessionId, token: this.host.token, ...request } as ChannelRequest;
+    const now = this.host.now ?? (() => performance.now());
+    const start = now(), run = String(this.runs), retryMs = message.op === "decide" ? DECIDE_RETRY_MS : RETRY_MS;
+    for (let backoff = 100; ; backoff = Math.min(1_000, backoff * 2)) {
+      try { return await (this.host.call ?? channelCall)(this.host.socket, message, timeoutMs - (now() - start)); }
+      catch (error) {
+        const left = retryMs - (now() - start);
+        if ((error as NodeJS.ErrnoException).syscall !== "connect" || left <= 0) throw error;
+        await (this.host.sleep ?? delay)(Math.min(backoff, left));
+        if (now() - start >= timeoutMs || (message.op !== "delivery" && this.stale(run))) throw error;
+      }
+    }
   }
 
   private delivery(issued: Partial<IssuedDecision> | undefined, kind: PermissionDelivery["kind"], detail: string) {

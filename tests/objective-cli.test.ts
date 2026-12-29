@@ -4,8 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FILE_BYTES } from "../packages/host/src/goal-cli.js";
-import { GOAL_RECORD_USAGE, handleGoalClientCommand, objectiveRecordLines, readCorrectionFile } from "../packages/host/src/objective-cli.js";
+import { CORRECTION_FILE_BYTES, GOAL_RECORD_USAGE, handleGoalClientCommand, objectiveRecordLines, readCorrectionFile } from "../packages/host/src/objective-cli.js";
 import { clientCommandCandidate, handleClientCommand, parseClientArgs } from "../packages/host/src/client.js";
 import type { ObjectiveRecordView } from "../packages/host/src/objective-record.js";
 
@@ -181,7 +180,7 @@ test("the command reads a version and maps each error", async () => {
   const unknown = fakeApi({ status: 500 });
   await assert.rejects(handleGoalClientCommand(["record", G], {}, unknown.api), { status: 500 });
 
-  for (const positional of [["record"], ["record", G, "x"]]) {
+  for (const positional of [["record"], ["list", G], ["record", G, "x"]]) {
     const { api, paths } = fakeApi();
     await assert.rejects(handleGoalClientCommand(positional, {}, api), { message: GOAL_RECORD_USAGE });
     assert.deepEqual(paths, []);
@@ -228,7 +227,7 @@ test("a correction reads the version, then posts once", () => withTempDir(async 
 
 test("a correction file is checked before anything is sent", () => withTempDir(async dir => {
   const large = join(dir, "large.json");
-  writeFileSync(large, " ".repeat(FILE_BYTES + 1));
+  writeFileSync(large, " ".repeat(CORRECTION_FILE_BYTES + 1));
   const notJson = join(dir, "not-json.json");
   writeFileSync(notJson, "{ ops: ");
   const unknownKey = join(dir, "unknown-key.json");
@@ -521,7 +520,7 @@ test("goal relay inspection issues only owner GET requests and keeps private evi
 
 test("goal relay rejects invalid paths, flags and arguments before calling the host", async () => {
   const { api, calls } = fakeApi();
-  const invalidPaths = ["", ".", "../evaluator", "/evaluator", "a/../b", "a//b", "a/.git/b", "a\\b", "a/*", "a?b", "a:b", "a\nb", "a\0b", "a".repeat(301)];
+  const invalidPaths = ["", ".", "../evaluator", "/evaluator", "a/../b", "a//b", "a/.git/b", "a\\b", "a/*", "a?b", "a:b", "a\nb", "a\0b", "a".repeat(301), "--json"];
   for (const evaluator of invalidPaths) {
     const parsed = parseClientArgs(["goal", "relay", G, "--evaluator", evaluator]);
     await assert.rejects(handleGoalClientCommand(parsed.args, parsed.options, api), /repository-relative path/);
@@ -534,7 +533,6 @@ test("goal relay rejects invalid paths, flags and arguments before calling the h
     await assert.rejects(handleGoalClientCommand(args, {}, api), /Usage: infinite goal relay/);
   }
   assert.throws(() => parseClientArgs(["goal", "relay", G, "--evaluator"]), /incomplete Infinite option/);
-  assert.throws(() => parseClientArgs(["goal", "relay", G, "--evaluator", "--json"]), /Missing option value before --json/);
   assert.throws(() => parseClientArgs(["goal", "record", G, "--evaluator", "check.mjs"]), /applies to infinite goal relay/);
   assert.deepEqual(calls, []);
 });

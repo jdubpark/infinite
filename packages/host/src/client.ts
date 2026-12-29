@@ -23,7 +23,7 @@ import { localProjectPath } from "./mirrored-projects.js";
 import type { ProjectSourceStatus } from "./project-source.js";
 import { boundTeamProject, forgetBoundTeamProject, handleTeamClientCommand } from "./team-cli.js";
 import { handleProjectClientCommand } from "./project-cli.js";
-import { handleBoardClientCommand, projectsLines } from "./board-cli.js";
+import { handleBoardClientCommand, projectsLines, resolveMissionProject } from "./board-cli.js";
 import { handleSwarmClientCommand } from "./swarm-cli.js";
 import { handleUnderstandingCommand } from "./understanding-cli.js";
 import { handleRoutineClientCommand } from "./routine-cli.js";
@@ -33,7 +33,7 @@ import { assertPilotOptionScope, handleSearchClientCommand, PILOT_OPTIONS } from
 import { handleSignalClientCommand } from "./signal-cli.js";
 import { handleHaltClientCommand } from "./halt-cli.js";
 import { handleEgressClientCommand } from "./egress.js";
-import { assertStartOptionScope, START_OPTIONS } from "./goal-cli.js";
+import { assertStartOptionScope, handleGoalControlCommand, START_OPTIONS } from "./goal-cli.js";
 import { handleGoalClientCommand } from "./objective-cli.js";
 import { handlePermissionsClientCommand } from "./permissions-cli.js";
 import { handleDuelClientCommand, handleEvalClientCommand } from "./eval-cli.js";
@@ -812,7 +812,8 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
     if (command === "signal") return await handleSignalClientCommand(positional, options, api);
     if (command === "halt") return await handleHaltClientCommand(positional, options, api);
     if (command === "egress") return await handleEgressClientCommand(positional, options, api);
-    if (command === "goal") return await handleGoalClientCommand(positional, options, api, directory => boundTeamProject(config, path, directory));
+    if (command === "goal" && ["record", "verdicts", "relay"].includes(positional[0]!)) return await handleGoalClientCommand(positional, options, api);
+    if (command === "goal") return await handleGoalControlCommand(positional, options, api, (groups, id) => resolveMissionProject(groups, id, process.cwd(), directory => boundTeamProject(config, path, directory)));
     if (command === "permissions") return await handlePermissionsClientCommand(positional, options, api);
     if (command === "eval") return await handleEvalClientCommand(positional, options, api);
     if (command === "duels") return await handleDuelClientCommand(positional, options, api);

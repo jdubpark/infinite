@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { closeSync, openSync, readSync } from "node:fs";
 import { z } from "zod";
-import { boundText, clean, handleGoalControlCommand, readJsonFile, type BoundProject } from "./goal-cli.js";
 import { correctionSchema } from "./objective-input.js";
 import type { Correction, CorrectionOp } from "./objective-input.js";
 import { OBJECTIVE_ERRORS } from "./objective-record.js";
@@ -24,11 +24,13 @@ export const GOAL_RECORD_USAGE = [
   "       infinite goal record ID rate SUBJECT SCORE [--version N] [--request-id ID] [--json]",
   "       infinite goal record ID apply --file PATH [--version N] [--request-id ID] [--json]",
 ].join("\n");
+export const CORRECTION_FILE_BYTES = 64 * 1024;
 const VERSION = /^[1-9][0-9]{0,5}$/;
 const SCORE = /^[1-5](?:\.[05])?$/;
 const SCORE_USAGE = "Give SCORE as a number from 1 to 5 in halves, such as 3 or 3.5.";
 const UUID = z.uuid();
 const PLACEHOLDER_REQUEST_ID = "00000000-0000-4000-8000-000000000000";
+export const clean = (value: unknown) => String(value ?? "").replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, " ");
 
 function faultOf(error: unknown): { status?: unknown; code?: unknown } {
   return typeof error === "object" && error !== null ? error as { status?: unknown; code?: unknown } : {};
@@ -144,6 +146,23 @@ export function objectiveRecordLines(view: ObjectiveRecordView, goalId: string):
   return lines.map(clean);
 }
 
+export function boundText({ atLeast, atMost, unit }: { atLeast?: number; atMost?: number; unit?: string }): string {
+  const range = atLeast !== undefined && atMost !== undefined ? `${atLeast} to ${atMost}` : atLeast !== undefined ? `at least ${atLeast}` : `at most ${atMost}`;
+  return unit === undefined ? range : `${range} ${unit}`;
+}
+
+export function readJsonFile(path: string, what: string): unknown {
+  const bytes = Buffer.alloc(CORRECTION_FILE_BYTES + 1);
+  let length = 0;
+  try {
+    const file = openSync(path, "r");
+    try { for (let read = -1; read !== 0 && length < bytes.length; length += read) read = readSync(file, bytes, length, bytes.length - length, null); }
+    finally { closeSync(file); }
+  } catch { throw new Error(`The ${what} file cannot be read. Nothing was sent.`); }
+  if (length > CORRECTION_FILE_BYTES) throw new Error(`The ${what} file is over 64 KiB. Nothing was sent.`);
+  try { return JSON.parse(bytes.toString("utf8", 0, length)); } catch { throw new Error(`The ${what} file is not JSON. Nothing was sent.`); }
+}
+
 export function readCorrectionFile(path: string): CorrectionOp[] {
   const parsed = readJsonFile(path, "correction");
   const ops = typeof parsed === "object" && parsed !== null && Array.isArray((parsed as { ops?: unknown }).ops) ? (parsed as { ops: unknown[] }).ops : undefined;
@@ -163,8 +182,8 @@ type Form =
   | { kind: "apply" };
 
 function formOf(positional: string[]): Form {
-  const [, goalId, form, target, value, ...rest] = positional;
-  if (!goalId || rest.length > 0) throw new Error(GOAL_RECORD_USAGE);
+  const [verb, goalId, form, target, value, ...rest] = positional;
+  if (verb !== "record" || !goalId || rest.length > 0) throw new Error(GOAL_RECORD_USAGE);
   if (positional.length === 2) return { kind: "read" };
   if (positional.length === 3 && form === "apply") return { kind: "apply" };
   if (positional.length === 4 && (form === "retire" || form === "confirm") && target !== undefined) return { kind: "op", verb: form, id: target };
@@ -335,10 +354,9 @@ async function handleRelay(positional: string[], options: Options, api: GoalApi)
   return true;
 }
 
-export async function handleGoalClientCommand(positional: string[], options: Options, api: GoalApi, bound: BoundProject = () => undefined): Promise<boolean> {
+export async function handleGoalClientCommand(positional: string[], options: Options, api: GoalApi): Promise<boolean> {
   if (positional[0] === "relay") return handleRelay(positional, options, api);
   if (positional[0] === "verdicts") return handleVerdicts(positional, options, api);
-  if (positional[0] !== "record") return handleGoalControlCommand(positional, options, api, bound);
   const form = formOf(positional);
   const goalId = positional[1];
   const requested = options["--version"];

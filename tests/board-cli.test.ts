@@ -3,9 +3,8 @@ import test from "node:test";
 import {
   appendBoardComposer, answerPinnedMissionDecision, boardItemIdentity, boardLines, handleBoardClientCommand,
   createBoardInputParser, MissionSubmitter, orderedBoardItems, pinOpenMissionDecision,
-  projectsLines, reconcileBoardCursor, runBoard,
+  projectsLines, reconcileBoardCursor, resolveMissionProject, runBoard,
 } from "../packages/host/src/board-cli.js";
-import { resolveMissionProject } from "../packages/host/src/mission-project.js";
 import type { Board, Mission } from "../packages/host/src/mission-types.js";
 import type { ProjectGroup, ProjectGroupCheckout, ProjectGroupList, ProjectGroupRepo } from "../packages/host/src/project-group-types.js";
 
@@ -150,34 +149,25 @@ test("start posts the group alone for a group id and the checkout for a checkout
   }
 });
 
-test("start sends a chosen time limit, and mission extend adds minutes at the current revision", async () => {
-  const calls: { path: string; body?: unknown }[] = [];
-  const api = { json: async (path: string, body?: unknown) => {
-    calls.push({ path, body });
-    return path === "/project-groups" ? projects : { id: "m1", revision: 4, deadlineAt: "2026-10-19T05:00:00.000Z" };
-  } };
+test("a mission's time limit takes whole minutes, and an extension prints the time that is left", async () => {
+  const posted: unknown[] = [], said: string[] = [], log = console.log;
+  const mission = { id: "m1", revision: 4, deadlineAt: "2026-10-19T05:00:00.000Z", clockStoppedAt: undefined as string | undefined };
+  const api = { json: async (_path: string, body?: unknown) => { if (body !== undefined) posted.push(body); return mission; } };
   const command = (name: "start" | "mission", positional: string[], options: Record<string, string> = {}) =>
     handleBoardClientCommand(name, positional, options, config, api as never, "/unused/config.json");
-  await quietly(() => command("start", ["ship", "it"], { "--project": "product", "--minutes": "30" }));
-  assert.equal((calls.at(-1)!.body as { maxMinutes: number }).maxMinutes, 30);
-  await quietly(() => command("mission", ["extend", "m1", "45"]));
-  const { requestId, ...extension } = calls.at(-1)!.body as { requestId: string };
-  assert.match(requestId, uuid);
-  assert.deepEqual([calls.at(-1)!.path, extension], ["/missions/m1/extend", { revision: 4, minutes: 45 }]);
-
-  const waiting = { json: async () => ({ id: "m1", revision: 4, deadlineAt: "2026-10-19T05:00:00.000Z", clockStoppedAt: "2026-10-19T03:29:30.000Z" }) };
-  const said: string[] = [], log = console.log;
   console.log = (line: string) => { said.push(line); };
-  try { await handleBoardClientCommand("mission", ["extend", "m1", "45"], {}, config, waiting as never, "/unused"); } finally { console.log = log; }
-  assert.deepEqual(said, ["Mission m1 has 90 minutes left. Its clock is stopped while it waits."]);
-
-  const sent = calls.length;
+  try {
+    await command("mission", ["extend", "m1", "45"]);
+    mission.clockStoppedAt = "2026-10-19T03:29:30.000Z";
+    await command("mission", ["extend", "m1", "45"]);
+  } finally { console.log = log; }
+  assert.deepEqual(said, ["Mission m1 now stops at 2026-10-19T05:00:00.000Z.", "Mission m1 has 90 minutes left. Its clock is stopped while it waits."]);
   for (const minutes of ["4", "1441", "7.5", "soon"]) {
     await assert.rejects(command("start", ["ship it"], { "--project": "product", "--minutes": minutes }), /whole number from 5 to 1440/);
     await assert.rejects(command("mission", ["extend", "m1", minutes]), /whole number from 5 to 1440/);
   }
   await assert.rejects(command("mission", ["extend", "m1"]), /Usage: infinite mission extend ID MINUTES/);
-  assert.ok(calls.slice(sent).every(call => call.body === undefined), "an invalid number of minutes changes nothing");
+  assert.equal(posted.length, 2, "an invalid number of minutes changes nothing");
 });
 
 test("projects lists checkouts, primary marks, sync summaries, hidden groups, and suggestions", () => {

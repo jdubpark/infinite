@@ -7,8 +7,7 @@ import type { TeamRun } from "./team-types.js";
 import { recommendationLine } from "./question-recommendation.js";
 import type { ClientApi as Api } from "./client-api.js";
 import { boundTeamProject } from "./team-cli.js";
-import { groupHoldsCheckout, resolveMissionProject } from "./mission-project.js";
-import { requestIdFrom, revisionFrom, sendOnce, shellQuote } from "./client-request.js";
+import { confirmed } from "./goal-cli.js";
 import { teamWatchFrame } from "./team-watch.js";
 import { runMissionWatch } from "./mission-watch.js";
 import { tryLaunchBoardTui } from "./tui-bridge.js";
@@ -151,6 +150,35 @@ export function createBoardInputParser() {
 export function appendBoardComposer(composer: string, text: string): string {
   return composer + text;
 }
+
+function groupHoldsCheckout(group: ProjectGroup, projectId: string): boolean {
+  return group.repos.some(repo => repo.projectId === projectId || repo.checkouts.some(checkout => checkout.projectId === projectId));
+}
+
+export type MissionProjectTarget = { group: ProjectGroup; checkout?: string };
+
+export function resolveMissionProject(
+  groups: ProjectGroupList,
+  explicitId: string | undefined,
+  currentDirectory: string,
+  binding: (directory: string) => string | undefined,
+): MissionProjectTarget {
+  if (explicitId !== undefined) {
+    if (!explicitId.trim()) throw new Error("The project ID is empty. Give an ID, or leave it out to use the project of this directory.");
+    const group = groups.groups.find(item => item.id === explicitId);
+    if (group) return { group };
+    const holder = groups.groups.find(item => groupHoldsCheckout(item, explicitId));
+    if (!holder) throw new Error(`Unknown project ID: ${explicitId}`);
+    return { group: holder, checkout: explicitId };
+  }
+  const projectId = binding(currentDirectory);
+  if (!projectId) throw new Error("No repository project is bound to this directory. Run infinite repo init or use --project ID.");
+  const holder = groups.groups.find(item => item.id === projectId || groupHoldsCheckout(item, projectId));
+  if (!holder) throw new Error("The current repository is not in an available project. Run infinite projects and select a project with --project ID.");
+  return groupHoldsCheckout(holder, projectId) ? { group: holder, checkout: projectId } : { group: holder };
+}
+
+const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
 export function projectsLines(list: ProjectGroupList, syncOf: (projectId: string) => string | undefined = () => undefined): string[] {
   const lines: string[] = [];
@@ -358,14 +386,14 @@ export async function handleBoardClientCommand(
   if (command === "start") {
     const projectFlag = options["--project"] === undefined ? undefined : String(options["--project"]);
     const objective = positional.join(" ").trim();
-    if (!objective) throw new Error('Usage: infinite start [--project ID] [--minutes N] [--request-id UUID] "task"');
+    if (!objective) throw new Error('Usage: infinite start [--project ID] [--minutes N] "task"');
     const minutes = options["--minutes"] === undefined ? undefined : createMissionSchema.shape.maxMinutes.safeParse(Number(options["--minutes"]));
     if (minutes?.success === false) throw new Error("Give --minutes as a whole number from 5 to 1440.");
     const groups = await api.json<ProjectGroupList>("/project-groups");
     const target = resolveMissionProject(groups, projectFlag, process.cwd(), directory => boundTeamProject(config, configPath, directory));
-    const body = { requestId: requestIdFrom(options), groupId: target.group.id, objective, ...(minutes ? { maxMinutes: minutes.data } : {}), ...(target.checkout ? { checkouts: [target.checkout] } : {}) };
-    const mission = await sendOnce<Mission>(api, "/missions", body, { words: ["start", ...positional], options, inspect: ["mission", "status", body.requestId] });
-    console.log(`Mission ${mission.id} in ${target.group.name} is ${mission.status}.${mission.status === "planning" ? "" : " This request had already created it, so nothing new started."}\nFollow it with infinite board.`);
+    const body = { requestId: randomUUID(), groupId: target.group.id, objective, ...(minutes ? { maxMinutes: minutes.data } : {}), ...(target.checkout ? { checkouts: [target.checkout] } : {}) };
+    const mission = await confirmed(api.json<Mission>("/missions", body), `infinite mission status ${body.requestId} --json`);
+    console.log(`Started mission ${mission.id} in ${target.group.name}.\nFollow it with infinite board.`);
     return true;
   }
   if (command === "mission") {
@@ -392,9 +420,8 @@ export async function handleBoardClientCommand(
       return true;
     }
     const current = await api.json<Mission>(`/missions/${id}`);
-    const identity = { requestId: requestIdFrom(options), revision: revisionFrom(options, current.revision) };
     const send = (path: string, fields: object = {}) =>
-      sendOnce<Mission>(api, `/missions/${id}/${path}`, { ...identity, ...fields }, { words: ["mission", ...positional], options, inspect: ["mission", "status", id] });
+      confirmed(api.json<Mission>(`/missions/${id}/${path}`, { requestId: randomUUID(), revision: current.revision, ...fields }), `infinite mission status ${id} --json`);
     if (action === "answer") {
       if (!argument || !rest.length) throw new Error("Usage: infinite mission answer ID DECISION_ID TEXT");
       await send(`answer/${argument}`, { text: rest.join(" ") });

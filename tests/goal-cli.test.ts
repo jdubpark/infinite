@@ -6,16 +6,15 @@ import { once } from "node:events";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { handleBoardClientCommand } from "../packages/host/src/board-cli.js";
+import { handleBoardClientCommand, resolveMissionProject } from "../packages/host/src/board-cli.js";
 import { handleClientCommand, parseClientArgs } from "../packages/host/src/client.js";
 import { HttpError } from "../packages/host/src/client-api.js";
 import { hashToken } from "../packages/host/src/config.js";
 import type { FuseView } from "../packages/host/src/fuse/service.js";
-import { GOAL_USAGE, goalListLines, spendCeilingLines } from "../packages/host/src/goal-cli.js";
+import { GOAL_USAGE, goalListLines, handleGoalControlCommand, spendCeilingLines } from "../packages/host/src/goal-cli.js";
 import { goalMetricsRead } from "../packages/host/src/goal-metrics.js";
 import type { GoalCycle, ProductGoal } from "../packages/host/src/goal-types.js";
 import type { Mission } from "../packages/host/src/mission-types.js";
-import { handleGoalClientCommand } from "../packages/host/src/objective-cli.js";
 import { commandDigest } from "../packages/host/src/objective-input.js";
 import type { ProjectGroup, ProjectGroupList } from "../packages/host/src/project-group-types.js";
 import { createRelayServer } from "../packages/host/src/relay.js";
@@ -25,7 +24,9 @@ import { listen } from "./remote-fixture.js";
 
 const G = "5f0c2a6e-1b7d-4c3a-9e8f-2d4b6a8c0e12";
 const AT = "2026-12-30T00:00:00.000Z";
-type Options = Parameters<typeof handleGoalClientCommand>[1];
+type Options = Parameters<typeof handleGoalControlCommand>[1];
+const goalCommand = (positional: string[], options: Options, api: Parameters<typeof handleGoalControlCommand>[2], bound?: string) =>
+  handleGoalControlCommand(positional, options, api, (list, id) => resolveMissionProject(list, id, "/checkout", () => bound));
 
 const group = (id: string, repos: { primary: string; other?: string }[]): ProjectGroup => ({
   id, name: id, kind: "owner", hidden: false, implicit: false, revision: 1, createdAt: AT, updatedAt: AT,
@@ -85,16 +86,12 @@ test("goal start turns a sentence into one creation request", async () => {
     ];
     for (const { words, options, bound, expected } of cases) {
       const host = fakeHost();
-      await captured(() => handleGoalClientCommand(["start", ...words], options, host.api, () => bound));
+      await captured(() => goalCommand(["start", ...words], options, host.api, bound));
       const [{ path, body }, ...rest] = host.posted();
       const { requestId, ...fields } = body as { requestId: string };
       assert.match(requestId, /^[0-9a-f-]{36}$/);
       assert.deepEqual([path, fields, rest], ["/goals", expected, []]);
     }
-
-    const repeated = fakeHost();
-    await captured(() => handleGoalClientCommand(["start", ...sentence], { "--project": "web", "--request-id": G.toUpperCase() }, repeated.api));
-    assert.equal((repeated.posted()[0]!.body as { requestId: string }).requestId, G, "the goal's ID is sent in lower case, as every other command reads it");
 
     const refusals: [string[], Options, RegExp, string?][] = [
       [[], {}, /Usage: infinite goal start/],
@@ -111,61 +108,47 @@ test("goal start turns a sentence into one creation request", async () => {
       [sentence, { "--project": "web", "--file": holding("standing", { standing: { shape: "objective" } }) }, /cannot set standing\. Use --every and --wake\./],
       [sentence, { "--project": "web", "--every": "60", "--file": holding("both", { standing: { shape: "objective", wakeOn: ["owner"] } }) }, /cannot set standing/],
       [sentence, { "--project": "web", "--file": holding("parallel", { parallelism: 1 }) }, /cannot set parallelism/],
-      [sentence, { "--project": "web", "--file": holding("identity", { requestId: G }) }, /cannot set requestId\. Use --request-id\./],
-      [sentence, { "--project": "web", "--request-id": "5f0c2a6e" }, /Give --request-id as a UUID/],
+      [sentence, { "--project": "web", "--file": holding("identity", { requestId: G.toUpperCase() }) }, /cannot set requestId\. The command chooses it\./],
+      [sentence, { "--project": "web", "--request-id": G }, /Usage: infinite goal start/],
       [sentence, { "--project": "" }, /project ID is empty/, "web"],
       [sentence, { "--file": holding("empty-project", { projectId: "" }) }, /project ID is empty/, "web"],
-      [sentence, { "--file": holding("null-project", { projectId: null }) }, /Unknown project ID/, "web"],
+      [sentence, { "--file": holding("null-project", { projectId: null }) }, /needs projectId as text/, "web"],
+      [sentence, { "--file": holding("listed-project", { projectId: ["web"] }) }, /needs projectId as text/, "web"],
       [[""], { "--file": file }, /Usage: infinite goal start/, "web"],
     ];
     for (const [words, options, message, bound] of refusals) {
       const host = fakeHost();
-      await assert.rejects(handleGoalClientCommand(["start", ...words], options, host.api, () => bound), message, JSON.stringify(options));
+      await assert.rejects(goalCommand(["start", ...words], options, host.api, bound), message, JSON.stringify(options));
       assert.deepEqual(host.posted(), []);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-const typed = (command: string) => JSON.parse(execFileSync("sh", ["-c",
-  command.replace("infinite", () => `"${process.execPath}" -e 'process.stdout.write(JSON.stringify(process.argv.slice(1)))' --`)], { encoding: "utf8" })) as string[];
-
-test("an unanswered request is sent once, and the printed command sends the same request again", async () => {
-  const verdictId = randomUUID(), clientConfig = ["--client-config", "/tmp/reader's laptop.json"];
-  const answered = goal({ stopReason: "provisional-met", status: "ready-for-review", cycles: [{ assessment: { verdictId } }] as unknown as GoalCycle[] });
-  const applied = goal({ revision: 4, status: "achieved", cycles: answered.cycles, outcomes: [{ result: "achieved", summary: "Done", evidence: "Read", at: AT, revision: 4, verdictId }] });
-  const cases: { args: string[]; check: string; before?: ProductGoal; after?: ProductGoal }[] = [
-    { args: ["goal", "start", "Keep the reader's\nguide correct", "--project", "web", "--every", "60", "--success", "Links & $PATH work", "--json", ...clientConfig], check: "goal status" },
-    { args: ["goal", "steer", G, "Check", "the reader's links", "first", ...clientConfig], check: `goal status ${G}` },
-    ...["pause", "resume", "cancel"].map(verb => ({ args: ["goal", verb, G], check: `goal status ${G}` })),
-    { args: ["goal", "extend", G, "15"], check: `goal status ${G}` },
-    { args: ["goal", "outcome", G, "achieved", "Done", "Read"], check: `goal status ${G}`, before: answered, after: applied },
-    { args: ["start", "Write", "the guide", "--project", "web", "--minutes", "30"], check: "mission status" },
-    { args: ["mission", "answer", "m1", "d1", "Use", "the first"], check: "mission status m1" },
-    { args: ["mission", "steer", "m1", "Check the links"], check: "mission status m1" },
-    ...["pause", "resume", "cancel"].map(verb => ({ args: ["mission", verb, "m1"], check: "mission status m1" })),
-    { args: ["mission", "extend", "m1", "15"], check: "mission status m1" },
+test("an unconfirmed request is sent once and names the command that shows whether it was applied", async () => {
+  type Case = [argv: string[], path: string, fields: object, check: string];
+  const wanted = { title: "Keep it", objective: "Keep it", successCriteria: "Keep it", projectId: "web" };
+  const cases: Case[] = [
+    [["goal", "start", "Keep", "it", "--project", "web"], "/goals", wanted, "goal status ID"],
+    [["goal", "steer", G, "Check", "the links"], `/goals/${G}/steer`, { revision: 3, text: "Check the links" }, `goal status ${G}`],
+    ...["pause", "resume", "cancel"].map((verb): Case => [["goal", verb, G], `/goals/${G}/${verb}`, { revision: 3 }, `goal status ${G}`]),
+    [["goal", "extend", G, "15"], `/goals/${G}/extend`, { revision: 3, minutes: 15 }, `goal status ${G}`],
+    [["goal", "outcome", G, "achieved", "Done", "Read"], `/goals/${G}/outcome`, { revision: 3, result: "achieved", summary: "Done", evidence: "Read" }, `goal status ${G}`],
+    [["start", "Write", "the guide", "--project", "web", "--minutes", "30"], "/missions", { groupId: "pair", objective: "Write the guide", maxMinutes: 30, checkouts: ["web"] }, "mission status ID --json"],
+    [["mission", "answer", "m1", "d1", "Use", "the first"], "/missions/m1/answer/d1", { revision: 3, text: "Use the first" }, "mission status m1 --json"],
+    [["mission", "steer", "m1", "Check the links"], "/missions/m1/steer", { revision: 3, text: "Check the links" }, "mission status m1 --json"],
+    ...["pause", "resume", "cancel"].map((verb): Case => [["mission", verb, "m1"], `/missions/m1/${verb}`, { revision: 3 }, "mission status m1 --json"]),
+    [["mission", "extend", "m1", "15"], "/missions/m1/extend", { revision: 3, minutes: 15 }, "mission status m1 --json"],
   ];
-  for (const { args, check, before = goal(), after = goal({ revision: 4 }) } of cases) {
-    let lost = true;
-    const host = fakeHost(body => {
-      if (body === undefined) return lost ? before : after;
-      if (lost) { lost = false; throw new Error("fetch failed"); }
-      return after;
-    });
-    const run = (argv: string[]) => {
-      const { command, args: positional, options } = parseClientArgs(argv);
-      return captured(() => command === "goal" ? handleGoalClientCommand(positional, options, host.api)
-        : handleBoardClientCommand(command, positional, options, { origin: "https://host.example.test", token: "test-token" }, host.api as never, "/unused"));
-    };
-    let text = "";
-    await assert.rejects(run(args), (error: Error) => { text = error.message; return /did not confirm[^]*fetch failed/.test(text); });
-    const [first, ...others] = host.posted();
-    assert.deepEqual(others, [], `${args.join(" ")} is not sent again on its own`);
-    const [inspect, retry] = text.split("\n  ").slice(1).map(line => typed(line.slice(line.indexOf("infinite "))));
-    const created = args.includes("start") ? [(first!.body as { requestId: string }).requestId] : [];
-    assert.deepEqual(inspect, [...check.split(" "), ...created, ...(args.includes("--client-config") ? clientConfig : [])]);
-    await run(retry!);
-    assert.deepEqual(host.posted(), [first, first], `${args.join(" ")} repeats its request unchanged`);
+  for (const [argv, path, fields, check] of cases) {
+    const host = fakeHost(body => { if (body !== undefined) throw new Error("fetch failed"); return goal(); });
+    const { command, args, options } = parseClientArgs(argv);
+    let said = "";
+    await (command === "goal" ? goalCommand(args, options, host.api)
+      : handleBoardClientCommand(command, args, options, { origin: "https://host.example.test", token: "test-token" }, host.api as never, "/unused")).catch((error: Error) => { said = error.message; });
+    const [first, ...others] = host.posted(), { requestId, ...sent } = first!.body as { requestId: string };
+    assert.match(requestId, /^[0-9a-f-]{36}$/);
+    assert.deepEqual([first!.path, sent, others], [path, fields, []], argv.join(" "));
+    assert.equal(said, `The host did not confirm this request, and it may have applied it. fetch failed\nRun infinite ${check.replace("ID", requestId)} on the same host before you send it again.`);
   }
 });
 
@@ -178,7 +161,7 @@ test("an unclear answer counts as unconfirmed, and a refusal keeps the host's wo
   ];
   for (const [failure, message] of answers) for (const positional of [["start", "Keep", "it"], ["pause", G]]) {
     const host = fakeHost(body => { if (body !== undefined) throw failure; return goal(); });
-    await assert.rejects(handleGoalClientCommand(positional, positional[0] === "start" ? { "--project": "web" } : {}, host.api), (error: Error) => message.test(error.message));
+    await assert.rejects(goalCommand(positional, positional[0] === "start" ? { "--project": "web" } : {}, host.api), (error: Error) => message.test(error.message));
     assert.equal(host.posted().length, 1);
   }
 });
@@ -188,7 +171,7 @@ test("an outcome answers the assessment that stopped the goal, and no other", as
   const cycles = [{ assessment: { verdictId: older } }, { assessment: { verdictId: newest } }, {}] as unknown as GoalCycle[];
   for (const [stopReason, expected] of [["provisional-met", { verdictId: newest }], ["deadline", {}]] as const) {
     const host = fakeHost(() => goal({ stopReason, cycles, status: "ready-for-review" }));
-    await captured(() => handleGoalClientCommand(["outcome", G, "achieved", "Readers finish it", "Five readers"], {}, host.api));
+    await captured(() => goalCommand(["outcome", G, "achieved", "Readers finish it", "Five readers"], {}, host.api));
     const { requestId: _requestId, ...fields } = host.posted()[0]!.body as { requestId: string };
     assert.deepEqual(fields, { revision: 3, result: "achieved", summary: "Readers finish it", evidence: "Five readers", ...expected });
   }
@@ -208,7 +191,7 @@ test("goal status prints cycles, the next cycle, the reason and each metric's la
     steering: [{ text: "Start with setup", revision: 1, at: AT }, { text: "Check the\nlinks", revision: 2, at: AT }] });
   const status = async (value: ProductGoal, read: () => unknown, options: Options = {}) => {
     const host = fakeHost((_body, path) => path.endsWith("/metrics") ? read() : value);
-    const { out } = await captured(() => handleGoalClientCommand(["status", G.toUpperCase()], options, host.api));
+    const { out } = await captured(() => goalCommand(["status", G], options, host.api));
     assert.deepEqual(host.calls.map(call => [call.path, call.body]), [[`/goals/${G}`, undefined], [`/goals/${G}/metrics`, undefined]]);
     return out;
   };
@@ -258,19 +241,18 @@ test("goal options and forms are refused outside their command", async () => {
     assert.throws(() => parseClientArgs(["goal", "start", "Keep it", "--success", next, "docs"]), new RegExp(`Missing option value before ${next.split("=")[0]}$`));
   for (const positional of [[], ["create", "x"]]) {
     const host = fakeHost();
-    await assert.rejects(handleGoalClientCommand(positional, {}, host.api), { message: GOAL_USAGE });
+    await assert.rejects(goalCommand(positional, {}, host.api), { message: GOAL_USAGE });
     assert.deepEqual(host.calls, []);
   }
   for (const positional of [["list", G], ["status"], ["status", G, "x"], ["steer", G], ["pause", G, "x"], ["extend", G], ["outcome", G, "done", "a", "b"], ["outcome", G, "achieved", "a"]]) {
     const host = fakeHost();
-    await assert.rejects(handleGoalClientCommand(positional, {}, host.api), new RegExp(`^Error: Usage: infinite goal ${positional[0]}`));
+    await assert.rejects(goalCommand(positional, {}, host.api), new RegExp(`^Error: Usage: infinite goal ${positional[0]}`));
     assert.deepEqual(host.calls, []);
   }
   const host = fakeHost();
-  await assert.rejects(handleGoalClientCommand(["pause", "5f0c2a6e"], {}, host.api), /whole goal ID/);
-  await assert.rejects(handleGoalClientCommand(["extend", G, "2"], {}, host.api), /nothing was sent\. minutes: /);
-  await assert.rejects(handleGoalClientCommand(["pause", G], { "--revision": "0" }, host.api), /Give --revision as a whole number/);
-  await assert.rejects(handleGoalClientCommand(["status", G], { "--revision": "3" }, host.api), /Usage: infinite goal status/);
+  await assert.rejects(goalCommand(["pause", "5f0c2a6e"], {}, host.api), /whole goal ID/);
+  await assert.rejects(goalCommand(["extend", G, "2"], {}, host.api), /nothing was sent\. minutes: /);
+  await assert.rejects(goalCommand(["pause", G], { "--revision": "3" }, host.api), /Usage: infinite goal pause/);
   assert.deepEqual(host.posted(), []);
 });
 
@@ -319,6 +301,7 @@ test("every goal and mission time command works on a real host, directly and thr
   await registered;
 
   const read = async (id: string) => (await host.fetchApi(`/goals/${id}`)).body as ProductGoal;
+  const goals = async () => ((await host.fetchApi("/goals")).body as { goals: ProductGoal[] }).goals;
   const settled = (id: string, accept: (value: ProductGoal) => boolean) => waitFor(() => read(id), accept, 30000);
   for (const [kind, connection] of [["direct", { origin: host.origin }], ["relay", { origin: relayOrigin, relay: { machineId } }]] as const) {
     const configFile = join(root, `${kind}.json`);
@@ -337,13 +320,17 @@ test("every goal and mission time command works on a real host, directly and thr
       return reply.out;
     };
 
+    const existing = (await goals()).length;
     const refused = await run("goal", "start", "Keep the docs correct", "--project", "watched", "--every", "60");
     assert.deepEqual([refused.code, refused.out], [1, ""]);
     assert.match(refused.err, /A standing goal needs an autonomous project\. Start a finite goal, or make the project autonomous first\./);
 
-    const id = randomUUID(), start = ["goal", "start", "Keep the docs correct", "--project", "app", "--every", "60", "--wake", "owner", "--request-id", id.toUpperCase()];
-    const started = await ok(...start);
-    assert.match(started, new RegExp(`Goal ${id} in app is running\\. It runs a cycle every 60 minutes until you pause or cancel it\\.`));
+    const swallowed = await run("goal", "start", "Keep the docs correct", "--project", "app", "--success", "--project=docs");
+    assert.match(swallowed.err, /Missing option value before --project/);
+    assert.deepEqual([swallowed.code, (await goals()).length], [1, existing]);
+
+    const started = await ok("goal", "start", "Keep the docs correct", "--project", "app", "--every", "60", "--wake", "owner");
+    const id = /Started goal (\S+) in app\. It runs a cycle every 60 minutes until you pause or cancel it\./.exec(started)?.[1] ?? "";
     assert.match(started, /Daily spend ceiling: \$900\.00 at list price for this project\nWeekly spend ceiling: 900000000 tokens for the host/);
     const created = await settled(id, value => value.activeTeamId !== undefined);
     assert.deepEqual([created.standing, created.maxRuns], [{ shape: "objective", cadenceMinutes: 60, wakeOn: ["owner"] }, undefined]);
@@ -351,10 +338,7 @@ test("every goal and mission time command works on a real host, directly and thr
 
     await ok("goal", "steer", id, "Check", "the", "links", "first");
     assert.deepEqual((await read(id)).steering.map(item => item.text), ["Check the links first"]);
-    const sameRequest = (revision: number) => ["--request-id", randomUUID(), "--revision", String(revision)];
-    const goalExtension = ["goal", "extend", id, "30", ...sameRequest((await read(id)).revision)];
-    await ok(...goalExtension);
-    const extended = await ok(...goalExtension);
+    const extended = await ok("goal", "extend", id, "30");
     const { deadlineAt } = await read(id);
     assert.equal(Date.parse(deadlineAt), Date.parse(created.deadlineAt) + 30 * 60000);
     assert.ok(extended.includes(`time limit ${deadlineAt}`));
@@ -363,9 +347,6 @@ test("every goal and mission time command works on a real host, directly and thr
       assert.equal((await read(id)).status, status);
     }
     await settled(id, value => value.activeTeamId === undefined);
-    const again = await ok(...start);
-    assert.match(again, new RegExp(`Goal ${id} in app is cancelled\\. This request had already created it, so nothing new started\\.`));
-    assert.doesNotMatch(again, /runs a cycle/);
     await ok("goal", "outcome", id, "inconclusive", "The trial ended", "No reader was asked");
     const recorded = (await read(id)).outcomes.map(({ result, summary, evidence }) => ({ result, summary, evidence }));
     assert.deepEqual(recorded, [{ result: "inconclusive", summary: "The trial ended", evidence: "No reader was asked" }]);
@@ -373,16 +354,13 @@ test("every goal and mission time command works on a real host, directly and thr
     assert.match(await ok("goal", "list"), new RegExp(`${id}  cancelled  Keep the docs correct`));
     assert.match((await run("goal", "pause", randomUUID())).err, /This goal does not exist\./);
 
-    const missionId = randomUUID(), startMission = ["start", "--project", "docs", "--minutes", "30", "Write the guide", "--request-id", missionId];
-    assert.match(await ok(...startMission), new RegExp(`Mission ${missionId} in docs is planning\\.`));
+    const missionId = /Started mission (\S+) in docs/.exec(await ok("start", "--project", "docs", "--minutes", "30", "Write the guide"))?.[1] ?? "";
     const mission = async () => (await host.fetchApi(`/missions/${missionId}`)).body as Mission;
     const before = await mission();
     assert.equal(before.maxMinutes, 30);
-    const missionExtension = ["mission", "extend", missionId, "15", ...sameRequest((await mission()).revision)];
-    await ok(...missionExtension);
-    await ok(...missionExtension);
+    await ok("mission", "extend", missionId, "15");
     assert.equal(Date.parse((await mission()).deadlineAt), Date.parse(before.deadlineAt) + 15 * 60000);
     await ok("mission", "cancel", missionId);
-    assert.match(await ok(...startMission), new RegExp(`Mission ${missionId} in docs is cancelled\\. This request had already created it, so nothing new started\\.`));
+    assert.equal((await mission()).status, "cancelled");
   }
 });

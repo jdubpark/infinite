@@ -26,6 +26,7 @@ import { TeamUsageCard } from "./TeamUsage";
 import { ASSESSMENT_LABEL, awaitsProvisionalAnswer, countsText, newestVerdictId, outcomeParts, ownerOutcomeLabel, resultText, type AssessedGoal } from "./goal-verdicts";
 import { CycleCriteria, GoalCriteriaPanel } from "./GoalCriteriaPanel";
 import { missionExtendChoices } from "../board/model";
+import { cycleMembers, READERS_NOTE } from "./goal-limits";
 
 export function GoalDetail({ connection, id }: { connection: Connection; id: string }) {
   const router = useRouter();
@@ -157,7 +158,8 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
 
       <Disclosure title="Work limits">
         <Text style={t.body}>{goalCounts(goal)} · Workers {goal.activeTeamId ? workerStatus(activeTeam ?? { parallelism: goal.parallelism }) : "Agent-managed"}</Text>
-        <Text style={t.note}>{goal.standing ? `Each cycle gets ${goal.maxMinutes} minutes and at most ${goal.maxMembers} agents. The goal has no cycle limit.` : `Deadline ${shortDate(goal.deadlineAt)}: ${goal.maxMinutes} minutes from creation${goal.ceilingAt ? ` · ceiling ${shortDate(goal.ceilingAt)}` : ""}. Pausing does not extend it.`}</Text>
+        <Text style={t.note}>{goal.standing ? `Each cycle gets ${goal.maxMinutes} minutes and at most ${cycleMembers(goal.maxMembers)} agents. The goal has no cycle limit.` : `Deadline ${shortDate(goal.deadlineAt)}: ${goal.maxMinutes} minutes from creation${goal.ceilingAt ? ` · ceiling ${shortDate(goal.ceilingAt)}` : ""}. Pausing does not extend it.`}</Text>
+        <Text style={t.note}>{READERS_NOTE}</Text>
       </Disclosure>
 
       <Disclosure title="Reported numbers">

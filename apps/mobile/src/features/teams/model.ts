@@ -151,7 +151,7 @@ export type GoalStanding = { shape: "objective"; cadenceMinutes: number };
 export type ProductGoal = {
   id: string; projectId: string; title: string; objective: string; successCriteria: string;
   nonGoals: string[]; allowedPaths: string[]; evidence: string[];
-  maxRuns?: number; standing?: GoalStanding; nextCycleAt?: string; maxMinutes: number; maxMembers: number; parallelism: number;
+  maxRuns?: number; standing?: GoalStanding; nextCycleAt?: string; pendingWake?: object; maxMinutes: number; maxMembers: number; parallelism: number;
   revision: number; status: GoalStatus; reason?: string; createdAt: string; updatedAt: string; deadlineAt: string;
   ceilingAt?: string; stopReason?: "deadline" | "member-limit" | "provisional-met";
   usage?: unknown;
@@ -350,17 +350,23 @@ export function every(minutes: number): string {
   return `every ${minutes} min`;
 }
 
-export function cycleCount(goal: Pick<ProductGoal, "maxRuns" | "cycles">): string {
-  return goal.maxRuns !== undefined ? `${goal.cycles.length}/${goal.maxRuns} cycles` : `${goal.cycles.at(-1)?.cycle ?? 0} cycles · standing`;
+export function cyclesRun(goal: Pick<ProductGoal, "standing" | "cycles">): number {
+  return goal.standing ? goal.cycles.at(-1)?.cycle ?? 0 : goal.cycles.length;
+}
+
+export function cycleCount(goal: Pick<ProductGoal, "maxRuns" | "standing" | "cycles">): string {
+  const count = cyclesRun(goal);
+  return goal.maxRuns !== undefined ? `${count}/${goal.maxRuns} cycles` : `${count} cycle${count === 1 ? "" : "s"} · standing`;
 }
 
 export function goalCounts(goal: ProductGoal): string {
-  return `${cycleCount(goal)} · ${goal.maxRuns !== undefined ? `${goal.memberCount}/${goal.maxMembers} agents` : `${goal.memberCount} agents in total`}`;
+  return `${cycleCount(goal)} · ${goal.maxRuns !== undefined ? `${goal.memberCount}/${goal.maxMembers} agents` : `${goal.memberCount} agent attempts, readers not counted`}`;
 }
 
-export function nextCycleText(goal: Pick<ProductGoal, "nextCycleAt">, now: number): string | undefined {
+export function nextCycleText(goal: Pick<ProductGoal, "nextCycleAt" | "pendingWake">, now: number): string | undefined {
   if (!goal.nextCycleAt) return undefined;
-  return Date.parse(goal.nextCycleAt) > now ? `Next cycle ${shortDate(goal.nextCycleAt)}` : "Next cycle is due";
+  if (Date.parse(goal.nextCycleAt) <= now) return "Next cycle is due";
+  return `Next cycle scheduled ${shortDate(goal.nextCycleAt)}${goal.pendingWake ? " · New input can start it sooner" : ""}`;
 }
 
 export function goalStopped(goal: ProductGoal) {

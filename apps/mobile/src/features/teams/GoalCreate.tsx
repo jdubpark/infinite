@@ -18,14 +18,12 @@ import { ChoicePicker, Disclosure, EvaluatorOverlapNotice, LineupView, t } from 
 import { CheckRow, CreateCriteria } from "./GoalCriterionFields";
 import type { GoalCreationWithCriteria } from "./goal-criteria-requests";
 import { criterionNumberError, draftForCheckout, polledCheckout, type CheckoutDraft } from "./goal-criteria-view";
-import { CADENCE, inRange, LIMITS, limitNumber, raiseCeiling, runFields, spendLimitLines, type LimitKey } from "./goal-limits";
+import { CADENCE, CYCLE_MEMBERS, cycleMembers, inRange, LIMITS, limitNumber, raiseCeiling, READERS_NOTE, runFields, spendLimitLines, type LimitKey } from "./goal-limits";
 
 const inFlight = new Set<string>();
 
-function SpendingLimit({ connection, projectId }: { connection: Connection; projectId: string | undefined }) {
-  const { data, loading } = usePoll(() => api<FuseView>(connection, "/fuse"), 10000, [connection]);
-  if (!data) return <Text style={loading ? t.note : t.warning}>{loading ? "Reading the spending limits…" : "The host did not report its spending limits."}</Text>;
-  const limits = spendLimitLines(data, projectId);
+function SpendingLimit({ limits, unavailable }: { limits: string[] | undefined; unavailable: boolean }) {
+  if (!limits) return <Text style={unavailable ? t.warning : t.note}>{unavailable ? "The host did not report its current spending limits. A new goal that keeps going can start once it does." : "Reading the spending limits…"}</Text>;
   if (!limits.length) return <Text style={t.warning}>No daily or weekly spending limit is set for this workspace or the host.</Text>;
   return <Text style={t.note}>{`Spending limits\n${limits.join("\n")}`}</Text>;
 }
@@ -36,6 +34,7 @@ export function GoalCreate({ connection }: { connection: Connection }) {
   const creation = goalCreations.use(machine);
   const pending = creation.pending as GoalCreationWithCriteria | undefined;
   const { data: me, online, stale, refresh } = usePoll(() => api<Me>(connection, "/me"), 5000, [connection]);
+  const spending = usePoll(() => api<FuseView>(connection, "/fuse"), 10000, [connection]);
   const projects = me?.projects ?? [];
   const { data: groupList } = usePoll(() => api<ProjectGroupList>(connection, "/project-groups"), 5000, [connection]);
   const groups = groupList ? visibleGroups(groupList.groups) : null;
@@ -80,12 +79,13 @@ export function GoalCreate({ connection }: { connection: Connection }) {
     if (!current.fixed) updateCheckout({});
   }
   const selectedProject = projects.find(value => value.id === projectId);
+  const spendLimits = spending.online && spending.data ? spendLimitLines(spending.data, projectId) : undefined;
   const workspaceGroup = groups ? groupContaining(groups, projectId ?? "") : undefined;
   const checkouts = workspaceGroup ? checkoutsOf(workspaceGroup) : [];
   const locked = busy || Boolean(pending) || me?.role !== "owner";
   const ready = Boolean(me?.goals?.enabled && me.teams?.lineup && teamReady(selectedProject));
   const complete = Boolean(objective.trim() && successCriteria.trim() && allowedPaths.trim());
-  const allowed = online && me?.role === "owner" && (Boolean(pending) || (Boolean(projectId) && ready && complete));
+  const allowed = online && me?.role === "owner" && (Boolean(pending) || (Boolean(projectId) && ready && complete && (!keepGoing || spendLimits)));
   const dictation = useDictation({ connection, value: objective, onChange: value => { markEdited(); setObjective(value); }, maxLength: 12000, disabled: locked });
   async function submit() {
     if (busy || !allowed) return;
@@ -175,7 +175,7 @@ export function GoalCreate({ connection }: { connection: Connection }) {
         {keepGoing ? <>
           <Text style={t.note}>A new cycle starts {inRange(cadenceMinutes, CADENCE) ? every(cadenceMinutes) : "on this schedule"} until you pause or cancel the goal. The workspace must be autonomous.</Text>
           {limitRow(CADENCE, cadence, setCadence)}
-          <SpendingLimit connection={connection} projectId={projectId} />
+          <SpendingLimit limits={spendLimits} unavailable={spending.stale} />
         </> : <Text style={t.note}>The goal stops at its cycle limit. Turn this on to repeat cycles on a schedule.</Text>}
       </View>
       <Disclosure title={[selectedProject?.linear?.enabled ? "Name, Linear issue and context" : "Name and context", title].filter(Boolean).join(" · ")}>
@@ -188,9 +188,10 @@ export function GoalCreate({ connection }: { connection: Connection }) {
         <CreateCriteria drafts={criteria} checks={selectedProject?.team?.checks ?? []} promote={promote} pending={pending} disabled={locked || !projectId}
           change={value => updateCheckout({ criteria: value })} changePromote={value => updateCheckout({ promote: value })} />
       </Disclosure>
-      <Disclosure title={`Work limits · ${keepGoing ? "each cycle" : `${limits.maxRuns} cycles`} · ${limits.maxMinutes} min · ${limits.maxMembers} agents`}>
+      <Disclosure title={`Work limits · ${keepGoing ? "each cycle" : `${limits.maxRuns} cycles`} · ${limits.maxMinutes} min · ${keepGoing ? cycleMembers(limits.maxMembers) : limits.maxMembers} agents`}>
         {LIMITS.filter(limit => !keepGoing || limit.key !== "maxRuns").map(limit => limitRow(limit, limits[limit.key], value => setLimits(previous => raiseCeiling(previous, limit.key, value))))}
-        <Text style={t.note}>{keepGoing ? "Limits apply to each cycle, and a cycle never gets more than 60 agents. The goal has no cycle limit and no deadline." : "Limits cover the whole goal. The deadline starts when the host accepts it; pausing does not extend it."} An extension applies only while an agent is active, and the total ceiling caps every extension. Use 0 to disable extensions.</Text>
+        <Text style={t.note}>{keepGoing ? `Limits apply to each cycle, and a cycle never gets more than ${CYCLE_MEMBERS} agents. The goal has no cycle limit and no deadline.` : "Limits cover the whole goal. The deadline starts when the host accepts it; pausing does not extend it."} An extension applies only while an agent is active, and the total ceiling caps every extension. Use 0 to disable extensions.</Text>
+        <Text style={t.note}>{READERS_NOTE}</Text>
       </Disclosure>
       {me?.teams?.lineup ? <EvaluatorOverlapNotice ids={me.teams.evaluatorOverlaps} /> : null}
       {me?.teams?.lineup ? <Disclosure title="Configured agents and data use">

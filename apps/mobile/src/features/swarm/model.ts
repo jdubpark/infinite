@@ -6,7 +6,7 @@ import type { SessionRow } from "../../api/client";
 import { age } from "../../status";
 import { missionStatusLabel } from "../board/model";
 import { money } from "../cost/model";
-import { every, GOAL_LABELS, goalGroup, shortDate, TEAM_LABELS, type ProductGoal } from "../teams/model";
+import { cyclesRun, every, GOAL_LABELS, goalGroup, shortDate, TEAM_LABELS, type ProductGoal } from "../teams/model";
 import type { SwarmView } from "./freshness";
 import { nameFits } from "./look";
 
@@ -294,7 +294,7 @@ export function goalRows(goals: readonly ProductGoal[]): SwarmRow[] {
     .sort((a, b) => Number(b.group === "attention") - Number(a.group === "attention") || b.goal.updatedAt.localeCompare(a.goal.updatedAt))
     .map(({ goal, group }): SwarmRow => ({
       key: goal.id, kind: "goal", title: goal.title,
-      detail: [goal.standing ? `Standing · ${every(goal.standing.cadenceMinutes)}` : "", GOAL_LABELS[goal.status], goal.cycles.length ? plural(goal.cycles.length, "cycle") : ""].filter(Boolean).join(" · "),
+      detail: [goal.standing ? `Standing · ${every(goal.standing.cadenceMinutes)}` : "", GOAL_LABELS[goal.status], goal.cycles.length ? plural(cyclesRun(goal), "cycle") : ""].filter(Boolean).join(" · "),
       tone: group === "attention" ? "hot" : group === "active" ? "live" : "calm",
       open: { kind: "goal", id: goal.id },
     }));

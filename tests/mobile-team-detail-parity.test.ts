@@ -10,6 +10,7 @@ import type { MissionProgressMember, MissionProgressSnapshot, MissionSubtask } f
 import type { LinearTracking } from "../apps/mobile/src/features/teams/model.ts";
 import { searchAttempts, type SearchRecord } from "@infinite/attention";
 import { searchStateSchema } from "../packages/host/src/search-engine.js";
+import { teamLineupSchema } from "../packages/host/src/team-types.js";
 import { MissionProgressService, projectMissionChild } from "../packages/host/src/mission-progress.js";
 import type { TeamRun } from "../packages/host/src/team-types.js";
 
@@ -425,6 +426,18 @@ test("an attempt keeps the profile it started with after its agent switches to a
   assert.equal(searchAttempts(team)[0]!.attempts[0], "Attempt 1 · p-first · not checked");
   const lineup = { implementers: [{ id: "p-first", label: "Claude" }], fallbacks: [{ id: "backup", label: "Backup" }] };
   assert.equal(searchAttempts({ ...team, lineup })[0]!.attempts[0], "Attempt 1 · Claude · not checked");
+});
+
+test("an attempt is credited to its own worker when the coordinator shares the profile ID under another label", () => {
+  const shared = (label: string) => ({ id: "p-first", label, provider: "claude", model: "claude-opus-5-5", effort: "xhigh", tier: "strong" });
+  const lineup = teamLineupSchema.parse({ coordinator: shared("Coordinator"), integrator: shared("Integrator"), reviewer: shared("Reviewer"), implementers: [shared("Worker")] });
+  const { members, ...team } = searchedTeam(searchRecord());
+  const lead = { memberId: "lead", revision: 1, status: "running", modelProfile: lineup.coordinator };
+  const first = (modelProfile: { id: string; label: string }, known: object = { lineup }) =>
+    searchAttempts({ ...team, ...known, members: [lead, { ...members[0]!, modelProfile }, members[1]!] })[0]!.attempts[0];
+  assert.equal(first(lineup.implementers[0]!, {}), "Attempt 1 · Worker · working");
+  assert.equal(first({ id: "backup", label: "Backup" }), "Attempt 1 · Worker · working");
+  assert.equal(first({ id: "backup", label: "Backup" }, {}), "Attempt 1 · p-first · working", "another role's label is never borrowed");
 });
 
 test("an open attempt reports what its agent is doing, and a queued agent is not working", () => {

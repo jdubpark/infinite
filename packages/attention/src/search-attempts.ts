@@ -71,14 +71,14 @@ function taskTitle(run: SearchedRun, search: SearchRecord): string {
 
 export function searchAttempts(run: SearchedRun): SearchAttempts[] {
   const { members = [], lineup } = run;
-  const profiles = [...members.flatMap(member => member.modelProfile ?? []), ...(lineup?.implementers ?? []), ...(lineup?.escalations ?? []), ...(lineup?.fallbacks ?? [])];
+  const workers = [...(lineup?.implementers ?? []), ...(lineup?.escalations ?? []), ...(lineup?.fallbacks ?? [])];
   return (run.searches ?? []).map(search => ({
     id: search.id,
     title: taskTitle(run, search),
     state: stateText(search),
     attempts: search.contestants.map((attempt, index) => {
-      const profile = profiles.find(item => item.id === attempt.profileId)?.label ?? attempt.profileId;
       const member = members.find(item => item.memberId === attempt.memberId);
+      const profile = [member?.modelProfile, ...workers].find(item => item?.id === attempt.profileId)?.label ?? attempt.profileId;
       return `Attempt ${index + 1} · ${profile} · ${attemptText(search, attempt, member)}`;
     }),
   }));

@@ -20,6 +20,7 @@ export interface HeadlessProcessOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   protocol: "jsonl" | "text";
+  allowPromptSignals?: boolean;
   provider?: Provider;
   model?: string;
   maxLineBytes?: number;
@@ -39,18 +40,20 @@ function object(value: unknown): Row | undefined {
 const text = (...items: unknown[]) => items.find((value): value is string => typeof value === "string" && value.length > 0);
 const count = (...items: unknown[]) => items.find((n): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0);
 const message = z.string().max(64 * 1024);
+const capMessage = (value: string) => value.slice(0, 4000).replace(/[\uD800-\uDBFF]$/, "");
+const statusMessage = z.string().transform(capMessage);
 const label = z.string().min(1).max(512);
 const tool = { tool: label, toolUseId: label.optional() };
 const signalSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("turn-start"), prompt: message.optional() }),
-  z.object({ kind: z.literal("turn-end"), message: message.optional(), failed: z.boolean().optional(),
+  z.object({ kind: z.literal("turn-end"), message: statusMessage.optional(), failed: z.boolean().optional(),
     backgroundTasks: z.number().int().nonnegative().optional(), stopHookActive: z.boolean().optional() }),
-  z.object({ kind: z.literal("notice"), type: label, message: message.optional(), title: message.optional(), detail: message.optional() }),
-  z.object({ kind: z.literal("error"), message, where: z.literal("provider").default("provider") }),
+  z.object({ kind: z.literal("notice"), type: label, message: statusMessage.optional(), title: statusMessage.optional(), detail: statusMessage.optional() }),
+  z.object({ kind: z.literal("error"), message: statusMessage, where: z.literal("provider").default("provider") }),
   z.object({ kind: z.literal("tool-start"), ...tool, input: z.record(z.string(), z.unknown()).default({}), quiet: z.boolean().default(false) }),
   z.object({ kind: z.literal("tool-end"), ...tool, ok: z.boolean(), durationMs: z.number().nonnegative().optional(),
     summary: message.optional(), error: message.optional(), files: z.array(label).optional() }),
-  z.object({ kind: z.literal("provider-limit"), limit: z.enum(["usage", "credits"]), message,
+  z.object({ kind: z.literal("provider-limit"), limit: z.enum(["usage", "credits"]), message: statusMessage,
     confidence: z.literal("single-source").default("single-source"), resetsAt: label.optional() }),
   z.object({ kind: z.literal("prompt-open"), prompt: z.object({
     id: z.literal(0).default(0), source: z.literal("protocol").default("protocol"), ownerOnly: z.literal(true).default(true),
@@ -121,6 +124,7 @@ class StructuredEvents {
       case "signal": {
         const parsed = signalSchema.safeParse(row.signal ?? row);
         if (!parsed.success) return diagnostic();
+        if (this.options.allowPromptSignals !== true && (parsed.data.kind === "prompt-open" || parsed.data.kind === "prompt-closed")) return;
         onSignal?.(parsed.data);
         return;
       }
@@ -187,7 +191,8 @@ class StructuredEvents {
       case "run.failed": {
         const failed = event.type === "run.failed" || row.is_error === true || row.failed === true || row.success === false ||
           Boolean(row.error) || (typeof row.subtype === "string" && row.subtype.startsWith("error_"));
-        const value = text(row.result, row.message, row.text, row.error, object(row.error)?.message, object(row.result)?.text);
+        const result = text(row.result, row.message, row.text, row.error, object(row.error)?.message, object(row.result)?.text);
+        const value = result && capMessage(result);
         const usage = object(row.usage);
         if (usage && !(event.type === "result" && this.assistantUsage))
           this.usage(event, row, usage, event.type === "result" ? "claude" : "codex");
@@ -201,7 +206,7 @@ class StructuredEvents {
       case "error": {
         const error = object(row.error);
         const value = text(row.error, row.message, row.text, error?.message, object(error?.data)?.message, error?.name);
-        onSignal?.({ kind: "error", where: "provider", message: value ?? line });
+        onSignal?.({ kind: "error", where: "provider", message: capMessage(value ?? line) });
         return;
       }
       default: return diagnostic();
@@ -262,7 +267,7 @@ export class HeadlessProcessRuntime {
     }
     this.child.once("error", error => this.consume(() => {
       this.incomplete = true;
-      options.onSignal?.({ kind: "error", message: error.message, where: "host" });
+      options.onSignal?.({ kind: "error", message: capMessage(error.message), where: "host" });
     }));
     this.child.once("exit", () => {
       this.drain = setTimeout(() => {

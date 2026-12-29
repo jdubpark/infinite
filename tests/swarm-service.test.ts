@@ -7,6 +7,8 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { ZodError } from "zod";
 import { hashToken } from "../packages/host/src/config.js";
+import { BASELINE_FILE, readBaseline } from "../packages/host/src/fuse/baseline.js";
+import { ProviderRegistry } from "../packages/host/src/provider-registry.js";
 import { createApp } from "../packages/host/src/server.js";
 import { createArtifactManifest, type ArtifactManifestInput } from "../packages/host/src/swarm-manifest.js";
 import {
@@ -51,7 +53,7 @@ function result(job: Dispatch) {
   };
 }
 
-function evidence(runId: string, job: Dispatch, changes: Partial<ArtifactManifestInput> = {}) {
+function evidence(runId: string, job: Dispatch, changes: Partial<ArtifactManifestInput> = {}, authorProvider = "codex") {
   const { resultCommit, resultTree } = result(job);
   const manifest = createArtifactManifest({
     version: 1, runId, manifestId: randomUUID(), assignmentId: job.assignmentId, createdAt: at,
@@ -62,7 +64,7 @@ function evidence(runId: string, job: Dispatch, changes: Partial<ArtifactManifes
     oracle: { command: expected.oracleCommand, pinnedFiles: expected.expectedPins, environmentDigest: expected.expectedEnvironmentDigest },
     verification: { receiptId: randomUUID(), status: "passed", exitCode: 0, verifiedAt: at, durationMs: 50,
       metrics: { score: job.legIndex + 1 } },
-    provenance: { authorProvider: "codex", authorModel: "gpt", authorFamily: "gpt", reviewerFamilies: ["claude"], reviewedHead: resultCommit },
+    provenance: { authorProvider, authorModel: "gpt", authorFamily: "gpt", reviewerFamilies: ["claude"], reviewedHead: resultCommit },
     ...changes,
   });
   return { kind: "verified" as const, assignmentId: job.assignmentId, manifest };
@@ -127,7 +129,7 @@ async function simulate(t: TestContext, mutant?: keyof typeof mutants) {
     assert.equal(view.authorityDigest, expected.authorityDigest, "events cannot change the authority");
     assert.equal(view.topology.noChat, true, "agents cannot chat");
     if (view.operatorPaused) assert.equal(view.topology.status, "paused", "the operator pause survives ticks");
-    assert.deepEqual(new Set(view.topology.promoted.map(m => m.digest)), verified, "only independently verified results advance");
+    assert.deepEqual(new Set(view.topology.promoted.map(m => m.digest)), verified, "only schema-valid owner-attested manifests advance");
     assert.equal(service.list().find(item => item.id === id)?.status, view.topology.status, "the list reports durable status");
   }
 
@@ -135,7 +137,7 @@ async function simulate(t: TestContext, mutant?: keyof typeof mutants) {
     const dispatch = output.actions.find((a): a is Dispatch => a.kind === "dispatch");
     if (dispatch) job = dispatch;
     if (host.halted || host.open || output.view.operatorPaused)
-      assert.equal(output.actions.some(a => a.kind === "dispatch" || a.kind === "promote"), false, "holds block new work");
+      assert.equal(output.actions.some(a => a.kind === "dispatch" || a.kind === "join"), false, "holds block new work");
     current = output.view;
     invariants();
   }
@@ -172,15 +174,16 @@ async function simulate(t: TestContext, mutant?: keyof typeof mutants) {
   }
   restart();
   accept(paused);
-  assert.deepEqual(await service.step(id, input), original, mutants["drop-receipt"]);
+  const sealed = bytes(id);
+  assert.deepEqual(await service.step(id, input), { view: paused.view, actions: original.actions }, mutants["drop-receipt"]);
+  assert.equal(bytes(id), sealed, "replaying a receipt does not rewrite the run");
   invariants();
   assert.deepEqual(await service.pause(id, pauseId), paused, "a duplicate pause has its original receipt");
   invariants();
   await assert.rejects(service.resume(id, pauseId), problem("request-conflict"));
   invariants();
-  await assert.rejects(service.step(id, { event: result(job) }), problem("swarm-paused"));
-  invariants();
   assert.deepEqual((await step({ event: tick })).actions, [{ kind: "pause", reason: "operator-paused" }]);
+  assert.equal(bytes(id), sealed, "an operator pause survives a tick without a new receipt or timestamp");
   host.open = true;
   await assert.rejects(service.resume(id, uuid()), problem("fuse-open"));
   invariants();
@@ -218,7 +221,8 @@ async function simulate(t: TestContext, mutant?: keyof typeof mutants) {
     else if (kind === "fuse") host.open = !host.open;
     else if (kind === "restart") restart();
     else if (kind === "retry" && lastStep) {
-      assert.deepEqual(await service.step(id, lastStep.input), lastStep.output, "retries return the saved result");
+      assert.deepEqual(await service.step(id, lastStep.input), { view: before, actions: lastStep.output.actions },
+        "retries return the current view and the original actions");
     } else if (kind === "conflict" && lastStep) {
       await assert.rejects(service.step(id, { ...lastStep.input, signals: { freeSlots: 0 } }), problem("request-conflict"));
     } else if (kind === "create" || ended) {
@@ -244,7 +248,7 @@ async function simulate(t: TestContext, mutant?: keyof typeof mutants) {
       else accept(await service.resume(id, uuid()));
     } else if (before.operatorPaused || host.halted || host.open || kind === "tick") {
       const output = await step({ requestId: uuid(), event: tick });
-      const status = before.operatorPaused ? "paused" : host.halted ? "stopped" : host.open ? "paused" : "active";
+      const status = before.operatorPaused || host.halted || host.open ? "paused" : "active";
       assert.equal(output.view.topology.status, status, "the host controls admission");
     } else if (kind === "failed") {
       await step({ requestId: uuid(), event: { kind: "failed", assignmentId: job.assignmentId } });
@@ -255,10 +259,10 @@ async function simulate(t: TestContext, mutant?: keyof typeof mutants) {
       const good = evidence(id, job);
       const { verification, provenance } = good.manifest;
       if (kind === "tamper") {
-        await assert.rejects(service.step(id, { event: { ...good, manifest: { ...good.manifest, legIndex: 100 } } }), ZodError);
+        await assert.rejects(service.step(id, { requestId: uuid(), event: { ...good, manifest: { ...good.manifest, legIndex: 100 } } }), ZodError);
       } else if (kind === "bad") {
         const event = evidence(id, job, { provenance: { ...provenance, reviewerFamilies: [" GPT "] } });
-        await assert.rejects(service.step(id, { event }), problem("same-family-review"));
+        await assert.rejects(service.step(id, { requestId: uuid(), event }), problem("same-family-review"));
       } else if (kind === "unverified") {
         const event = evidence(id, job, {
           verification: { ...verification, status: "failed", exitCode: 1 },
@@ -304,19 +308,22 @@ test("the host bounds dynamic lanes, verification pressure and restart dispatch"
   host.open = true;
   const held = await tickWith();
   assert.deepEqual(held.actions, [{ kind: "pause", reason: "spend-fuse" }]);
-  await assert.rejects(service.step(id, { event: result(job), signals }), problem("fuse-open"));
+  const running = [job, ...extra.actions.filter((a): a is Dispatch => a.kind === "dispatch")].map(a => a.assignmentId);
+  const recorded = await service.reconcileRestart(id, { requestId: randomUUID(), running, verifying: [] });
+  assert.deepEqual(recorded.actions, []);
+  assert.deepEqual(recorded.view.topology, held.view.topology);
   host.open = false;
   host.slots = 256;
   const wide = await tickWith();
   assert.equal(wide.actions.length, 252);
   assert.equal(wide.view.topology.lanes.length, 256);
   assert.equal(wide.view.recentActions.length, 64);
-  const waiting = await service.step(id, { event: result(job), signals: { maxVerifierQueue: 0 } });
+  const waiting = await service.step(id, { requestId: randomUUID(), event: result(job), signals: { maxVerifierQueue: 0 } });
   assert.equal(waiting.view.topology.lanes[0].phase, "queued");
   const verifying = await service.step(id, { event: tick });
   assert.equal(verifying.actions[0]?.kind, "verify");
   const restored = open();
-  const restart = await restored.reconcileRestart(id, { running: [], verifying: [] });
+  const restart = await restored.reconcileRestart(id, { requestId: randomUUID(), running: [], verifying: [] });
   assert.deepEqual(restart.actions.filter(a => a.kind === "verify"), verifying.actions);
   assert.equal(restart.view.topology.lanes.filter(l => l.phase === "reserved").length, 255);
   const redispatched = await restored.step(id, { event: tick, signals });
@@ -326,13 +333,13 @@ test("the host bounds dynamic lanes, verification pressure and restart dispatch"
   await restored.close();
 });
 
-test("a pending result cannot advance after a project rebind or a halt during admission", async t => {
+test("a project rebind rejects a result and a halt during admission preserves it without dispatch", async t => {
   const { open, options, host } = fixture(t);
   const service = open();
   const body = request();
   const id = body.requestId;
   const job = launch((await service.create(body)).actions);
-  const pending = await service.step(id, { event: result(job) });
+  const pending = await service.step(id, { requestId: randomUUID(), event: result(job) });
   const input = { requestId: randomUUID(), event: evidence(id, job) };
   const project = options.config.projects[0];
   const original = project.path;
@@ -341,13 +348,83 @@ test("a pending result cannot advance after a project rebind or a halt during ad
   await assert.rejects(recovered.step(id, input), problem("authority-drift"));
   assert.deepEqual(recovered.get(id), pending.view);
   project.path = original;
+  const available = options.manager.freeSessionSlots;
   options.manager.freeSessionSlots = async () => {
     host.halted = true;
     return 20;
   };
-  const stopped = await recovered.step(id, input);
-  assert.deepEqual(stopped.actions, [{ kind: "stop", reason: "halted" }]);
-  assert.deepEqual(open().get(id).topology.promoted, []);
+  const held = await recovered.step(id, input);
+  assert.deepEqual(held.actions, [
+    { kind: "promote", reason: "owner-attested", laneId: job.laneId, manifestId: input.event.manifest.manifestId },
+    { kind: "pause", reason: "halted" },
+  ]);
+  assert.deepEqual(open().get(id).topology.promoted, [input.event.manifest]);
+  host.halted = false;
+  options.manager.freeSessionSlots = available;
+  assert.equal(launch((await recovered.step(id, { event: tick })).actions).parentManifestId, input.event.manifest.manifestId);
+});
+
+test("holds accept outcomes without a capacity scan and terminal ticks leave the sealed run unchanged", async t => {
+  const { open, options, host, bytes } = fixture(t);
+  const service = open();
+  const { view: { id }, actions } = await service.create(request());
+  const job = launch(actions);
+  options.manager.freeSessionSlots = async () => assert.fail("No new lane can start");
+  const initial = bytes(id);
+  await assert.rejects(service.step(id, { event: result(job) }), /Non-tick swarm events require a requestId/);
+  await service.step(id, { event: tick });
+  assert.equal(bytes(id), initial);
+  host.open = true;
+  await assert.rejects(service.create(request()), problem("fuse-open"));
+  const held = await service.reconcileRestart(id, { requestId: randomUUID(), running: [], verifying: [] });
+  assert.deepEqual(held.actions, [{ kind: "pause", reason: "spend-fuse" }]);
+  assert.equal(held.view.topology.lanes[0].phase, "reserved");
+  const queued = await service.step(id, { requestId: randomUUID(), event: result(job) });
+  assert.equal(queued.view.topology.lanes[0].phase, "queued");
+  assert.deepEqual(queued.actions, []);
+  host.open = false;
+  const checking = await service.step(id, { event: tick });
+  assert.equal(checking.actions[0]?.kind, "verify");
+  await service.pause(id, randomUUID());
+  await service.reconcileRestart(id, { requestId: randomUUID(), running: [], verifying: [] });
+  const event = evidence(id, job);
+  const invalid = evidence(id, job, { provenance: { ...event.manifest.provenance, authorProvider: "missing" } });
+  await assert.rejects(service.step(id, { requestId: randomUUID(), event: invalid }), problem("unknown-driver"));
+  const recorded = await service.step(id, { requestId: randomUUID(), event });
+  assert.equal(recorded.view.operatorPaused, true);
+  assert.deepEqual(recorded.actions.map(a => a.kind), ["promote"]);
+  assert.deepEqual(open().get(id).topology.promoted, [event.manifest]);
+  host.halted = true;
+  await assert.rejects(service.resume(id, randomUUID()), problem("halted"));
+  await assert.rejects(service.create(request()), problem("halted"));
+  const stopped = await service.stop(id, randomUUID());
+  const sealed = bytes(id);
+  assert.deepEqual(await service.step(id, { requestId: randomUUID(), event: tick }), { view: stopped.view, actions: [] });
+  assert.equal(bytes(id), sealed);
+});
+
+test("replay reads legacy swarm receipts and the next mutation compacts them", async t => {
+  const { open, file, bytes, read, key } = fixture(t);
+  const service = open();
+  const { view: { id }, actions } = await service.create(request());
+  const job = launch(actions);
+  await service.step(id, { requestId: randomUUID(), event: result(job) });
+  const input = { requestId: randomUUID(), event: evidence(id, job) };
+  const promoted = await service.step(id, input);
+  const record = read(id);
+  const compact = record.receipts[input.requestId];
+  assert.ok(compact && typeof compact === "object" && "fingerprint" in compact);
+  const legacy = (action: SwarmKernelAction) => action.kind === "promote" ? { ...action, reason: "verified" } : action;
+  const view = { ...record.view, attestation: undefined, recentActions: record.view.recentActions.map(legacy) };
+  const receipt = { action: "step", fingerprint: compact.fingerprint, result: { view, actions: promoted.actions.map(legacy) } };
+  writeSealed(file(id), key, `swarm:${id}`, { ...record, view, receipts: { [input.requestId]: receipt } });
+  const sealed = bytes(id);
+  const restored = open();
+  assert.deepEqual(await restored.step(id, input), promoted);
+  assert.equal(bytes(id), sealed);
+  const paused = await restored.pause(id, randomUUID());
+  assert.deepEqual(read(id).receipts[input.requestId], { action: "step", fingerprint: compact.fingerprint, actions: promoted.actions });
+  assert.deepEqual(await open().step(id, input), { view: paused.view, actions: promoted.actions });
 });
 
 test("a failed sync leaves only published effects and receipts visible", async t => {
@@ -397,10 +474,17 @@ test("the service drains concurrent actions, prunes receipts in order and keeps 
   await assert.rejects(service.stop(id, randomUUID()), problem("swarm-closed", 503));
   const results = await Promise.all(steps);
   await closing;
-  assert.deepEqual(Object.keys(read(id).receipts), ids.slice(1));
+  const { receipts } = read(id);
+  assert.deepEqual(Object.keys(receipts), ids.slice(1));
+  for (const receipt of Object.values(receipts)) {
+    assert.ok(receipt && typeof receipt === "object");
+    assert.deepEqual(Object.keys(receipt).sort(), ["action", "actions", "fingerprint"]);
+  }
   const restored = open();
   await assert.rejects(restored.create({ ...body, title: "New task" }), problem("request-conflict"));
-  assert.deepEqual(await restored.step(id, { event: tick, requestId: ids[1] }), results[1]);
+  assert.deepEqual(await restored.step(id, { event: tick, requestId: ids[1] }), {
+    view: results.at(-1)!.view, actions: results[1].actions,
+  });
   created.view.topology.status = "stopped";
   assert.equal(restored.get(id).topology.status, "active");
   const invalid = read(id);
@@ -410,6 +494,39 @@ test("the service drains concurrent actions, prunes receipts in order and keeps 
   await assert.rejects(restored.stop(id, randomUUID()), problem("swarm-unreadable"));
   assert.deepEqual(open().unreadable(), [id]);
   assert.equal(bytes(id), damaged);
+});
+
+test("direct headless launches count once and release provisional spend on failure", { timeout: 60_000 }, async t => {
+  const host = await inProcessHost({ configure(config) {
+    config.agents = { grok: { command: process.execPath, args: ["-e", "process.exit(0)"] } };
+    config.autonomy = { fuse: { host: { week: { tokens: 100 }, unmeasuredTokenEstimate: 100 } } };
+  } });
+  t.after(() => host.stop());
+  const file = join(host.config.stateDir, BASELINE_FILE);
+  const key = readFileSync(host.config.keyFile);
+  const entry = (id: string) => readBaseline(file, key)?.launches.find(launch => launch.launchId === id);
+  const request = { projectId, title: "Direct", prompt: "", transport: "headless", provider: "grok", requestId: randomUUID() } as const;
+  await waitFor(async () => host.fuse.view().host.week, week => week?.available === true, 10_000);
+  const sharedId = randomUUID();
+  assert.ok(host.fuse.admit({ launchId: sharedId, projectId, purpose: "work", role: "implementer", profileId: "team" }).ok);
+  await assert.rejects(host.manager.create({ ...request, requestId: sharedId, localUi: true }), /requires a new direct host process/);
+  assert.equal(entry(sharedId)?.state, "admitted");
+  await assert.rejects(host.manager.create({ ...request, requestId: sharedId }), problem("request-conflict"));
+  assert.equal(entry(sharedId)?.state, "admitted");
+  host.fuse.refund(sharedId);
+  const failedId = randomUUID();
+  await assert.rejects(host.manager.create({ ...request, requestId: failedId, provider: "claude" }), /Provider is not configured/);
+  assert.equal(entry(failedId)?.state, "released");
+  assert.equal(host.fuse.view().host.hour.launches, 1);
+  assert.equal(host.fuse.view().host.week?.tokens, 0);
+  assert.equal(await host.manager.freeSessionSlots(), host.config.maxSessions);
+  const session = await host.manager.create(request);
+  assert.equal(entry(session.id)?.state, "started");
+  assert.equal(entry(session.id)?.profileId, request.provider);
+  assert.equal(host.fuse.view().host.week?.tokens, 100);
+  assert.equal((await host.manager.create(request)).id, session.id);
+  await assert.rejects(host.manager.create({ ...request, requestId: randomUUID() }), problem("fuse-open"));
+  assert.equal(host.fuse.view().host.hour.launches, 2);
 });
 
 test("provider discovery keeps custom commands private and headless sessions use a direct process", { timeout: 60000 }, async t => {
@@ -426,17 +543,19 @@ test("provider discovery keeps custom commands private and headless sessions use
   const me = await api("/me", "viewer");
   assert.equal(me.status, 200);
   assert.equal(me.body.capabilities.headlessTransport, 1);
-  assert.deepEqual(me.body.capabilities.swarms, { enabled: true, maxLanes: 256 });
+  assert.equal(me.body.capabilities.swarms, undefined);
   for (const role of ["owner", "controller", "viewer"] as const) {
     const directory = await api("/providers", role);
     assert.equal(directory.status, 200);
-    const drivers = directory.body.providers as { id: string; builtIn: boolean; configured: boolean; supportsStructuredStream: boolean;
+    const drivers = directory.body.providers as { id: string; builtIn: boolean; configured: boolean; launchable: boolean; supportsStructuredStream: boolean;
       ownerOnlyPrompts: boolean; trust: { supportsAutoMergeReview: boolean; usageCovered: boolean; defaultFamily?: string } }[];
-    assert.ok(drivers.some(d => d.id === "grok" && d.builtIn && d.configured));
-    assert.ok(drivers.some(d => d.id === "claude" && !d.configured));
+    assert.ok(drivers.some(d => d.id === "grok" && d.builtIn && d.configured && d.launchable));
+    assert.ok(drivers.some(d => d.id === "claude" && !d.configured && d.launchable === false));
+    assert.equal(drivers.find(d => d.id === "nanocode")?.launchable, false);
     assert.ok(!drivers.some(d => d.id === "demo"));
     const custom = drivers.find(d => d.id === "external");
     assert.ok(custom && custom.configured && !custom.builtIn && custom.supportsStructuredStream);
+    assert.equal(custom.launchable, false);
     assert.equal(custom.ownerOnlyPrompts, true);
     assert.equal(custom.trust.supportsAutoMergeReview, false);
     assert.equal(custom.trust.usageCovered, false);
@@ -508,8 +627,8 @@ function httpFixture(t: TestContext) {
     projects: [{ id: projectId, name: "Example", path: workspace }], environment: "local", agents: {}, enableDemo: false, maxSessions: 16,
   };
   writeFileSync(config.keyFile, key, { mode: 0o600 });
-  return async () => {
-    const host = createApp(config, key);
+  return async (providers?: ProviderRegistry) => {
+    const host = createApp(config, key, { providers });
     await new Promise<void>(resolve => host.server.listen(0, "127.0.0.1", resolve));
     const address = host.server.address();
     assert.ok(address && typeof address !== "string");
@@ -538,18 +657,22 @@ test("owner swarm actions survive an HTTP restart and read roles cannot change e
   ] });
   const dagPath = `/swarms/${dag.requestId}`;
   const control = { requestId: randomUUID() };
-  const first = await start();
+  const registry = new ProviderRegistry({}, () => ({ defaultFamily: "gpt" }));
+  const first = await start(registry);
   let saved: Reply;
   let reviewed: SwarmStepInput;
   let promotion: Reply;
   try {
     const { api } = first;
+    registry.registerCustomDriver({ id: "external", executionClass: "structured-headless", command: "fixture-driver" });
+    assert.ok((await api("/providers")).body.providers.some((d: { id: string }) => d.id === "external"));
     assert.equal((await api("/swarms", null)).status, 401);
     assert.equal((await api(`/swarms/${randomUUID()}`)).status, 404);
     const created = await api("/swarms", "owner", body);
     assert.equal(created.status, 201);
     const relayStart: Reply = created.body;
     assert.equal(relayStart.swarm.id, id);
+    assert.equal(relayStart.swarm.attestation, "owner-attested");
     assert.equal(relayStart.swarm.maxVerifierQueue, 16);
     const job = launch(relayStart.actions);
     assert.equal(job.role, "relay-leg");
@@ -564,9 +687,10 @@ test("owner swarm actions survive an HTTP restart and read roles cannot change e
       assert.deepEqual(list.body.unreadable, []);
       assert.deepEqual(list.body.swarms.map((s: { id: string }) => s.id).sort(), [id, dag.requestId].sort());
       assert.equal("topology" in list.body.swarms[0], false);
+      assert.equal(list.body.swarms[0].attestation, "owner-attested");
       assert.deepEqual((await api(path, role)).body, relayStart.swarm);
       assert.equal((await api("/swarms", role, request())).status, 403);
-      assert.equal((await api(events, role, { event: result(job) })).status, 403);
+      assert.equal((await api(events, role, { requestId: randomUUID(), event: result(job) })).status, 403);
       for (const operation of ["pause", "resume", "stop"]) {
         assert.equal((await api(`${path}/${operation}`, role, control)).status, 403);
       }
@@ -579,7 +703,7 @@ test("owner swarm actions survive an HTTP restart and read roles cannot change e
     assert.equal(pending.body.actions[0].kind, "verify");
     assert.equal(pending.body.actions[0].oracleCommand, expected.oracleCommand);
     assert.deepEqual(pending.body.swarm.topology.promoted, []);
-    const valid = evidence(id, job);
+    const valid = evidence(id, job, {}, "external");
     const { provenance } = valid.manifest;
     const rejected = [
       [evidence(id, job, { provenance: { ...provenance, reviewerFamilies: ["gpt"] } }), "same-family-review"],
@@ -589,12 +713,12 @@ test("owner swarm actions survive an HTTP restart and read roles cannot change e
       [evidence(id, job, { resultTree: "f".repeat(40) }), "manifest-rejected"],
     ] as const;
     for (const [event, code] of rejected) {
-      const response = await api(events, "owner", { event });
+      const response = await api(events, "owner", { requestId: randomUUID(), event });
       assert.equal(response.status, 409);
       assert.equal(response.body.code, code);
     }
     const changed = { ...valid, manifest: { ...valid.manifest, changedPaths: ["checks/verify"] } };
-    assert.equal((await api(events, "owner", { event: changed })).status, 400);
+    assert.equal((await api(events, "owner", { requestId: randomUUID(), event: changed })).status, 400);
     assert.equal((await api(events, "owner", { event: tick, signals: { halted: false } })).status, 400);
     assert.deepEqual((await api(path)).body, pending.body.swarm);
     reviewed = { requestId: randomUUID(), event: valid };
@@ -602,22 +726,24 @@ test("owner swarm actions survive an HTTP restart and read roles cannot change e
     assert.equal(approved.status, 200);
     promotion = approved.body;
     assert.deepEqual(promotion.swarm.topology.promoted, [valid.manifest]);
-    assert.equal(promotion.actions[0].kind, "promote");
+    assert.deepEqual(promotion.actions[0], { kind: "promote", reason: "owner-attested", laneId: job.laneId, manifestId: valid.manifest.manifestId });
     assert.equal(launch(promotion.actions).baseCommit, valid.manifest.resultCommit);
-    assert.deepEqual((await api(events, "owner", captured)).body, pending.body);
+    assert.deepEqual((await api(events, "owner", captured)).body, { swarm: promotion.swarm, actions: pending.body.actions });
     const conflict = await api(events, "owner", { ...captured, event: tick });
     assert.equal(conflict.status, 409);
     assert.equal(conflict.body.code, "request-conflict");
     assert.deepEqual((await api("/swarms", "owner", body)).body.swarm, promotion.swarm);
-    const readResult = await api(dagPath + "/events", "owner", { event: result(reader) });
+    const dagEvent = (event: SwarmStepInput["event"]) => api(dagPath + "/events", "owner", { requestId: randomUUID(), event });
+    const readResult = await dagEvent(result(reader));
     assert.equal(readResult.body.actions[0].kind, "verify");
-    const readEvidence = await api(dagPath + "/events", "owner", { event: evidence(dag.requestId, reader) });
+    const readEvidence = await dagEvent(evidence(dag.requestId, reader));
     assert.deepEqual(readEvidence.body.actions, [{ kind: "join", mode: "all", laneIds: ["inspect"] }]);
-    const joined = await api(dagPath + "/events", "owner", { event: { kind: "joined", laneIds: ["inspect"], baseCommit: dag.baseCommit } });
+    const joined = await dagEvent({ kind: "joined", laneIds: ["inspect"], baseCommit: dag.baseCommit });
     const writer = launch(joined.body.actions);
     assert.equal(writer.role, "writer");
-    await api(dagPath + "/events", "owner", { event: result(writer) });
-    const complete = await api(dagPath + "/events", "owner", { event: evidence(dag.requestId, writer) });
+    await dagEvent(result(writer));
+    const complete = await dagEvent(evidence(dag.requestId, writer));
+    assert.equal(complete.body.actions[0].reason, "owner-attested-task");
     assert.equal(complete.body.swarm.topology.status, "complete");
     assert.equal((await api(dagPath + "/pause", "owner", control)).status, 409);
     const paused = await api(path + "/pause", "owner", control);
@@ -634,16 +760,23 @@ test("owner swarm actions survive an HTTP restart and read roles cannot change e
     const { api } = second;
     assert.deepEqual((await api(path, "viewer")).body, saved.swarm);
     assert.equal((await api(dagPath)).body.topology.status, "complete");
-    assert.deepEqual((await api(events, "owner", reviewed)).body, promotion);
+    assert.deepEqual((await api(events, "owner", reviewed)).body, { swarm: saved.swarm, actions: promotion.actions });
     assert.deepEqual((await api(path + "/pause", "owner", control)).body, saved);
     assert.deepEqual((await api(events, "owner", { event: tick })).body.actions, [{ kind: "pause", reason: "operator-paused" }]);
-    const blocked = await api(events, "owner", { event: result(launch(promotion.actions)) });
-    assert.equal(blocked.status, 409);
-    assert.equal(blocked.body.code, "swarm-paused");
+    const successor = launch(promotion.actions);
+    const queued = await api(events, "owner", { requestId: randomUUID(), event: result(successor) });
+    assert.equal(queued.status, 200);
+    assert.equal(queued.body.swarm.topology.lanes[0].phase, "queued");
+    assert.deepEqual(queued.body.actions, []);
     const resumed = await api(path + "/resume", "owner", { requestId: randomUUID() });
     assert.equal(resumed.status, 200);
     assert.equal(resumed.body.swarm.topology.status, "active");
     assert.ok(!resumed.body.swarm.operatorPaused);
+    assert.equal(resumed.body.actions[0].kind, "verify");
+    const removed = evidence(id, successor, {}, "external");
+    const denied = await api(events, "owner", { requestId: randomUUID(), event: removed });
+    assert.equal(denied.status, 409);
+    assert.equal(denied.body.code, "unknown-driver");
     const stop = { requestId: randomUUID() };
     const stopped = await api(path + "/stop", "owner", stop);
     assert.equal(stopped.status, 200);

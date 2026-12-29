@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { canonicalJson } from "./evidence/crypto.js";
 import { fuseReason } from "./fuse/rules.js";
@@ -13,7 +14,7 @@ import type { Manager } from "./manager.js";
 import { defaultProviderRegistry, type ProviderRegistry } from "./provider-registry.js";
 import { sha256Schema, type ArtifactManifest } from "./swarm-manifest.js";
 import {
-  createTopology, stepTopology, swarmEnvironmentSchema, swarmKernelActionSchema, swarmTopologyConfigSchema,
+  createTopology, promotionReason, stepTopology, swarmEnvironmentSchema, swarmKernelActionSchema, swarmTopologyConfigSchema,
   swarmTopologyEventSchema, swarmTopologyStateSchema, type SwarmEnvironment, type SwarmKernelAction,
   type SwarmTopologyEvent, type SwarmTopologyState, type TopologyStep,
 } from "./swarm-topology.js";
@@ -32,9 +33,11 @@ export const createSwarmSchema = swarmTopologyConfigSchema.omit({ runId: true })
   requestId: uuid, projectId: project, title, maxVerifierQueue: queueLimit.default(16),
 });
 const signalsSchema = swarmEnvironmentSchema.omit({ authorityDigest: true, halted: true }).partial();
-const stepSchema = z.strictObject({ requestId: uuid.optional(), event: swarmTopologyEventSchema, signals: signalsSchema.optional() });
+const stepSchema = z.strictObject({ requestId: uuid.optional(), event: swarmTopologyEventSchema, signals: signalsSchema.optional() })
+  .refine(value => value.event.kind === "tick" || value.requestId !== undefined, "Non-tick swarm events require a requestId");
 const viewSchema = z.strictObject({
   id: z.uuid(), projectId: project, title, authorityDigest: sha256Schema, maxVerifierQueue: queueLimit,
+  attestation: z.literal("owner-attested").default("owner-attested"),
   createdAt: z.iso.datetime(), updatedAt: z.iso.datetime(), operatorPaused: z.boolean().optional(),
   topology: swarmTopologyStateSchema, recentActions: z.array(swarmKernelActionSchema).max(maxActions),
 }).refine(view => view.topology.runId === view.id && view.authorityDigest === view.topology.expected.authorityDigest
@@ -42,21 +45,22 @@ const viewSchema = z.strictObject({
 
 const resultSchema = z.strictObject({ view: viewSchema, actions: z.array(swarmKernelActionSchema) });
 const receiptSchema = z.strictObject({
-  fingerprint: sha256Schema, action: z.enum(["step", "pause", "resume", "stop"]), result: resultSchema,
+  fingerprint: sha256Schema, action: z.enum(["step", "pause", "resume", "stop"]), actions: resultSchema.shape.actions,
 });
+const legacyReceiptSchema = receiptSchema.omit({ actions: true }).extend({ result: resultSchema });
 const recordSchema = z.strictObject({
   version: z.literal(1), fingerprint: sha256Schema, binding: sha256Schema, view: viewSchema,
-  receipts: z.record(z.uuid(), receiptSchema).refine(entries => Object.keys(entries).length <= maxReceipts),
+  receipts: z.record(z.uuid(), receiptSchema.or(legacyReceiptSchema)).refine(entries => Object.keys(entries).length <= maxReceipts),
 });
 
 export type CreateSwarm = Omit<z.infer<typeof createSwarmSchema>, "maxVerifierQueue"> & { maxVerifierQueue?: number };
 export type SwarmStepInput = z.infer<typeof stepSchema>;
 export type SwarmRunView = z.infer<typeof viewSchema>;
 export type SwarmResult = z.infer<typeof resultSchema>;
-type StoredRun = z.infer<typeof recordSchema>;
+type StoredRun = Omit<z.infer<typeof recordSchema>, "receipts"> & { receipts: Record<string, z.infer<typeof receiptSchema>> };
 type Action = z.infer<typeof receiptSchema>["action"];
 type Signals = z.infer<typeof signalsSchema>;
-export type SwarmListItem = Pick<SwarmRunView, "id" | "projectId" | "title" | "createdAt" | "updatedAt"> & {
+export type SwarmListItem = Pick<SwarmRunView, "id" | "projectId" | "title" | "attestation" | "createdAt" | "updatedAt"> & {
   kind: SwarmTopologyState["plan"]["kind"];
   status: SwarmTopologyState["status"];
   laneCount: number;
@@ -135,19 +139,31 @@ export class SwarmRunService {
     if (!independent) throw new TeamError(409, "same-family-review", "A different model family must review this result.");
   }
 
-  private validateSaved(record: StoredRun, id: string) {
-    const check = (view: SwarmRunView, actions: SwarmKernelAction[]) => {
-      if (view.id !== id || creationDigest(view) !== record.fingerprint) throw unreadable();
-      for (const m of view.topology.promoted) this.checkProvenance(m, view.topology.expected.requireCrossFamilyReview ?? true);
-      for (const action of [...view.recentActions, ...actions]) {
-        if (action.kind === "promote" && !view.topology.promoted.some(m => m.manifestId === action.manifestId)) throw unreadable();
+  private validateSaved(record: z.infer<typeof recordSchema>, id: string): StoredRun {
+    const checkActions = (actions: SwarmKernelAction[], promoted: Set<string>) => {
+      for (const action of actions) {
+        if (action.kind !== "promote") continue;
+        if (!promoted.has(action.manifestId)) throw unreadable();
+        action.reason = promotionReason(record.view.topology.plan);
       }
     };
-    check(record.view, []);
+    const checkView = (view: SwarmRunView) => {
+      if (view.id !== id || creationDigest(view) !== record.fingerprint) throw unreadable();
+      const promoted = new Set(view.topology.promoted.map(m => m.manifestId));
+      checkActions(view.recentActions, promoted);
+      return promoted;
+    };
+    const promoted = checkView(record.view);
+    const receipts: StoredRun["receipts"] = {};
     for (const [key, receipt] of Object.entries(record.receipts)) {
       if (key === id || key !== key.toLowerCase()) throw unreadable();
-      check(receipt.result.view, receipt.result.actions);
+      const { action, fingerprint } = receipt;
+      const actions = "result" in receipt ? receipt.result.actions : receipt.actions;
+      if ("result" in receipt) checkActions(actions, checkView(receipt.result.view));
+      checkActions(actions, promoted);
+      receipts[key] = { action, fingerprint, actions };
     }
+    return { ...record, receipts };
   }
 
   recover() {
@@ -169,8 +185,8 @@ export class SwarmRunService {
         const file = this.file(id);
         const stamp = revision(file);
         if (!stamp) throw unreadable();
-        const record = recordSchema.parse(unseal<unknown>(this.options.key, `swarm:${id}`, readFileSync(file, "utf8")));
-        this.validateSaved(record, id);
+        const data = unseal<unknown>(this.options.key, `swarm:${id}`, readFileSync(file, "utf8"));
+        const record = this.validateSaved(recordSchema.parse(data), id);
         this.records.set(id, { record, revision: stamp });
         this.unreadableIds.delete(id);
       } catch {
@@ -213,8 +229,8 @@ export class SwarmRunService {
     const items: SwarmListItem[] = [];
     for (const id of this.records.keys()) {
       try {
-        const { projectId, title, topology, createdAt, updatedAt, operatorPaused } = this.require(id).view;
-        items.push({ id, projectId, title, createdAt, updatedAt, operatorPaused: !!operatorPaused,
+        const { projectId, title, attestation, topology, createdAt, updatedAt, operatorPaused } = this.require(id).view;
+        items.push({ id, projectId, title, attestation, createdAt, updatedAt, operatorPaused: !!operatorPaused,
           kind: topology.plan.kind, status: topology.status, laneCount: topology.lanes.length, promotedCount: topology.promoted.length });
       } catch (error) {
         if (!this.unreadableIds.has(id)) throw error;
@@ -257,8 +273,11 @@ export class SwarmRunService {
     const hold = halt.check({ projectId });
     const gate = hold.state === "halted" ? hold : fuse.check({ projectId });
     if (gate.state === "halted" && starting) throw new TeamError(409, "halted", haltReason(gate));
-    if (gate.state === "open" && (starting || event.kind !== "tick"))
-      throw new TeamError(409, "fuse-open", fuseReason(gate));
+    if (gate.state === "open" && starting) throw new TeamError(409, "fuse-open", fuseReason(gate));
+    if (gate.state !== "closed" || view.operatorPaused || signals.budgetHeadroom === 0) return {
+      ...signals, authorityDigest, halted: gate.state === "halted", budgetHeadroom: 0, freeSlots: 0,
+      pendingVerifications: signals.pendingVerifications ?? 0, maxVerifierQueue: 0,
+    };
 
     let running = 0, externalVerifications = 0;
     for (const { record } of this.records.values()) {
@@ -276,25 +295,24 @@ export class SwarmRunService {
     const capacity = Math.min(config.maxSessions, available) - running;
     const limit = Math.min(view.maxVerifierQueue, signals.maxVerifierQueue ?? view.maxVerifierQueue);
     return {
-      ...signals, authorityDigest, halted: gate.state === "halted",
-      budgetHeadroom: gate.state === "closed" ? signals.budgetHeadroom ?? 1 : 0,
+      ...signals, authorityDigest, halted: false, budgetHeadroom: signals.budgetHeadroom ?? 1,
       freeSlots: Math.max(0, Math.min(capacity, signals.freeSlots ?? capacity)),
       pendingVerifications: Math.max(0, (signals.pendingVerifications ?? 0) - externalVerifications),
-      maxVerifierQueue: gate.state === "open" ? 0 : Math.max(0, limit - externalVerifications),
+      maxVerifierQueue: Math.max(0, limit - externalVerifications),
     };
   }
 
-  private advance(view: SwarmRunView, binding: string, input: SwarmStepInput, available: number, starting: boolean): TopologyStep {
+  private advance(view: SwarmRunView, binding: string, input: SwarmStepInput, starting: boolean, available = this.options.config.maxSessions): TopologyStep {
     if (this.binding(view.projectId) !== binding)
       throw new TeamError(409, "authority-drift", "The swarm's project binding changed.");
     const { event, signals } = input;
     const env = this.environment(view, event, available, signals ?? {}, starting);
     const state = view.topology;
-    if (!env.halted && !terminal(state) && event.kind === "verified") {
+    if (event.kind === "verified") {
       this.checkProvenance(event.manifest, state.expected.requireCrossFamilyReview ?? true);
     }
     const next = stepTopology(state, event, env);
-    if (!env.halted && !terminal(state) && event.kind === "verified" && next.state.receipts.length === state.receipts.length)
+    if (event.kind === "verified" && next.state.receipts.length === state.receipts.length)
       throw new TeamError(409, "manifest-rejected", "The manifest does not match a pending verification and its pinned evidence.");
     return next;
   }
@@ -314,9 +332,12 @@ export class SwarmRunService {
       const at = new Date().toISOString();
       const view: SwarmRunView = {
         id, projectId, title, authorityDigest: config.expected.authorityDigest, maxVerifierQueue,
-        createdAt: at, updatedAt: at, topology, recentActions: [],
+        attestation: "owner-attested", createdAt: at, updatedAt: at, topology, recentActions: [],
       };
-      const { state, actions } = this.advance(view, binding, { event: tick }, await this.options.manager.freeSessionSlots(), true);
+      const initialStep = (slots?: number) => this.advance(view, binding, { event: tick }, true, slots);
+      const proposed = initialStep();
+      const { state, actions } = proposed.actions.some(a => a.kind === "dispatch")
+        ? initialStep(await this.options.manager.freeSessionSlots()) : proposed;
       const initial = viewSchema.parse({ ...view, topology: state, recentActions: actions.slice(-maxActions) });
       this.save({ version: 1, fingerprint, binding, view: initial, receipts: {} });
       return structuredClone({ view: initial, actions });
@@ -328,8 +349,8 @@ export class SwarmRunService {
     return this.mutate(uuid.parse(id), "step", parsed);
   }
 
-  reconcileRestart(id: string, { running, verifying }: { running: string[]; verifying: string[] }) {
-    return this.step(id, { event: { kind: "resume", running, verifying } });
+  reconcileRestart(id: string, { requestId, running, verifying }: { requestId: string; running: string[]; verifying: string[] }) {
+    return this.step(id, { requestId, event: { kind: "resume", running, verifying } });
   }
 
   async pause(id: string, requestId: string) {
@@ -353,7 +374,7 @@ export class SwarmRunService {
       const prior = requestId && record.receipts[requestId];
       if (prior) {
         if (prior.action !== action || prior.fingerprint !== fingerprint) throw conflict();
-        return structuredClone(prior.result);
+        return { view: structuredClone(record.view), actions: structuredClone(prior.actions) };
       }
 
       const view = structuredClone(record.view);
@@ -362,13 +383,12 @@ export class SwarmRunService {
       if (terminal(state)) {
         if (action !== "step" && !(action === "stop" && state.status === "stopped"))
           throw new TeamError(409, "swarm-finished", "This swarm has already finished.");
-        actions = [];
+        return { view, actions: [] };
       } else if (action === "stop") {
         delete view.operatorPaused;
         state.status = "stopped";
         actions = [{ kind: "stop", reason: "operator-stopped" }];
-      } else if (action === "pause" || (action === "step" && view.operatorPaused)) {
-        if (input.event.kind !== "tick") throw new TeamError(409, "swarm-paused", "Resume this swarm before sending events.");
+      } else if (action === "pause" || (action === "step" && view.operatorPaused && input.event.kind === "tick")) {
         view.operatorPaused = true;
         state.status = "paused";
         actions = [{ kind: "pause", reason: "operator-paused" }];
@@ -377,18 +397,21 @@ export class SwarmRunService {
           delete view.operatorPaused;
           state.status = "active";
         }
-        const available = await this.options.manager.freeSessionSlots();
-        const next = this.advance(view, record.binding, input, available, action === "resume");
+        const advance = (slots?: number) => this.advance(view, record.binding, input, action === "resume", slots);
+        const proposed = advance();
+        const next = proposed.actions.some(a => a.kind === "dispatch")
+          ? advance(await this.options.manager.freeSessionSlots()) : proposed;
         view.topology = next.state;
         actions = next.actions;
       }
 
+      if (!requestId && isDeepStrictEqual(view.topology, record.view.topology)) return { view, actions };
       view.updatedAt = new Date(Math.max(Date.now(), Date.parse(view.updatedAt) + 1)).toISOString();
       view.recentActions = [...view.recentActions, ...actions].slice(-maxActions);
       const result = resultSchema.parse({ view, actions });
       const receipts = { ...record.receipts };
       if (requestId) {
-        receipts[requestId] = { action, fingerprint, result };
+        receipts[requestId] = { action, fingerprint, actions: result.actions };
         const keys = Object.keys(receipts);
         if (keys.length > maxReceipts) delete receipts[keys[0]];
       }

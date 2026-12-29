@@ -4,6 +4,7 @@ import { handoffEnvelopeSchema, handoffObjective } from "./handoff-types.js";
 import { cleanTeamCheckpoint } from "./team-workspace.js";
 import { createServer } from "node:net";
 import { chmodSync, realpathSync, unlinkSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -79,14 +80,18 @@ const journal = new Journal(join(dir, "events"), key, session.id, { onAppend: (e
 const sizeIndex = new TerminalSizeIndex(join(dir, TERMINAL_SIZE_INDEX_FILE), key, session.id);
 const structured = session.runtime?.transport === "headless" ? session.runtime : undefined;
 async function ensureTerminal() {
-  if (structured) return;
-  const [{ default: headless }, { TerminalSnapshots }, { spawn }] = await Promise.all([
-    import("@xterm/headless"), import("./terminal-snapshot.js"), import("node-pty"),
-  ]);
-  const terminal = new headless.Terminal({ ...DEFAULT_TERMINAL_SIZE, scrollback: 5000, allowProposedApi: true });
+  type CommonJS<T> = Partial<T> & { default?: T };
+  const require = createRequire(import.meta.url);
+  const xtermMod: CommonJS<typeof import("@xterm/headless")> = require("@xterm/headless");
+  const ptyMod: CommonJS<typeof import("node-pty")> = require("node-pty");
+  const Terminal = xtermMod.Terminal ?? xtermMod.default?.Terminal;
+  const spawn = ptyMod.spawn ?? ptyMod.default?.spawn;
+  if (typeof Terminal !== "function" || typeof spawn !== "function") throw new Error("Missing terminal or PTY implementation");
+  const { TerminalSnapshots } = await import("./terminal-snapshot.js");
+  const terminal = new Terminal({ ...DEFAULT_TERMINAL_SIZE, scrollback: 5000, allowProposedApi: true });
   return { terminal, snapshots: new TerminalSnapshots(terminal), spawn };
 }
-const display = await ensureTerminal();
+const display = structured ? undefined : await ensureTerminal();
 const terminal = display?.terminal;
 if (!display && (journal.seq || config.sprite || session.workspace || !sessionRuntimeSchema.safeParse(structured).success))
   throw new Error("A headless session requires a new journal and a direct process");
@@ -417,6 +422,7 @@ async function onHook(route: HookRoute, body: unknown, run?: string): Promise<Ho
   let reply: HookReply | void = started ? { transcript: started } : undefined;
   telemetry.ready(event, linkOnly);
   for (const signal of linkOnly ? [] : signals) {
+    if (structured && (signal.kind === "prompt-open" || signal.kind === "prompt-closed")) continue;
     if (signal.kind === "prompt-closed") {
       const open = attention.prompt;
       if (!open || answering === open.id || blockShown(open)) continue;
@@ -601,10 +607,10 @@ async function serializeInput(enqueue: () => InputReply | Promise<InputReply>) {
   return typeof reply === "function" ? reply() : reply;
 }
 
-function stopStream() {
+function stopStream(graceMs?: number) {
   streamStopped = true;
   transcriptWatch.stopRequested();
-  void stream?.stop();
+  void stream?.stop(graceMs);
 }
 
 function deliver(request: DeliveryRequest, generation?: number): InputReply {
@@ -1342,7 +1348,12 @@ async function exitWorker(code: number) {
   process.exit(code);
 }
 
-server.on("error", () => process.exit(1));
+function fatalExit() {
+  if (!stream) process.exit(1);
+  streamStopped = true;
+  void stream.stop(0).then(() => process.exit(1));
+}
+server.on("error", fatalExit);
 server.listen(workerSocket, async () => {
   chmodSync(workerSocket, 0o600);
   try {
@@ -1533,6 +1544,7 @@ server.listen(workerSocket, async () => {
         stream = new HeadlessProcessRuntime({
           command: command.command, args: command.args, cwd: session.cwd, env, protocol: structured.protocol,
           provider, model: session.teamModelProfile?.model ?? session.model, onOutput: output,
+          allowPromptSignals: false,
           onSignal: signal => { flush(); record(signal, "protocol"); persist(); },
           onMessage: message => { flush(); recordMessages([message]); },
           onUsage: usage => { flush(); append("usage", { ...usage }); },
@@ -1546,7 +1558,9 @@ server.listen(workerSocket, async () => {
       resumeProvider = id => run(localLaunch(headlessResumeProfile(profile, id), ""));
       endSession = () => exited(0, true);
       for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const)
-        process.on(signal, () => { stopStream(); if (permissionChannel?.waiting()) permissionChannel.retire("stopped"); });
+        process.on(signal, () => { stopStream(0); if (permissionChannel?.waiting()) permissionChannel.retire("stopped"); });
+      process.on("uncaughtException", fatalExit);
+      process.on("unhandledRejection", fatalExit);
       run(launch);
       return;
     }

@@ -2,10 +2,9 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
   artifactManifestSchema, compareManifests, gitObjectIdSchema as commit, manifestExpectationSchema, nextRelayTarget, objectiveSchema,
-  pathCovered, sha256Schema, verifyArtifactManifest, type ArtifactManifest,
+  pathCovered, sha256Schema, swarmTextSchema as id, verifyArtifactManifest, type ArtifactManifest,
 } from "./swarm-manifest.js";
 
-const id = z.string().regex(/\S/);
 const count = z.int().nonnegative();
 const width = z.int().min(1).max(256);
 const fraction = z.number().min(0).max(1);
@@ -71,8 +70,8 @@ function validDag(tasks: Task[]): boolean {
 }
 
 const relay = {
-  maxLegs: z.int().positive(),
-  maxStalledLegs: z.int().positive(),
+  maxLegs: z.int().positive().max(1024),
+  maxStalledLegs: z.int().positive().max(1024),
   stepFraction: fraction.positive(),
 };
 const planSchema = z.discriminatedUnion("kind", [
@@ -127,7 +126,7 @@ const dispatchSchema = z.strictObject({
 export const swarmKernelActionSchema = z.discriminatedUnion("kind", [
   dispatchSchema,
   z.strictObject({ kind: z.literal("join"), laneIds: ids.readonly(), mode: z.enum(["all", "quorum", "first-valid"]) }),
-  z.strictObject({ kind: z.literal("verify"), assignmentId: id, ...result, oracleCommand: id }),
+  z.strictObject({ kind: z.literal("verify"), assignmentId: id, ...result, oracleCommand: manifestExpectationSchema.shape.oracleCommand }),
   z.strictObject({ kind: z.literal("promote"), manifestId: z.uuid(), laneId: id, reason: id }),
   z.strictObject({ kind: z.literal("stop"), reason: id }),
   z.strictObject({ kind: z.literal("pause"), reason: id }),
@@ -141,7 +140,7 @@ const laneSchema = z.strictObject({
   stalledLegs: count,
   joinedBase: commit.optional(),
   parentManifestId: z.uuid().optional(),
-  phase: z.enum(["idle", "joining", "reserved", "running", "queued", "verifying", "done", "failed", "retired"]),
+  phase: z.enum(["idle", "joining", "rejoining", "reserved", "running", "queued", "verifying", "done", "failed", "retired"]),
   result: z.strictObject(result).optional(),
 });
 type Lane = z.infer<typeof laneSchema>;
@@ -163,6 +162,8 @@ const isRelay = (plan: Plan): plan is Extract<Plan, { kind: "relay" | "swarm-of-
   plan.kind === "relay" || plan.kind === "swarm-of-relays";
 const finished = (l: Lane) => l.phase === "done" || l.phase === "failed" || l.phase === "retired";
 const busy = (l: Lane) => l.phase === "running" || l.phase === "queued" || l.phase === "verifying";
+const awaitingJoin = (lane: Lane) => lane.phase === "joining" || lane.phase === "rejoining";
+export const promotionReason = (plan: Plan) => plan.kind === "parallel-dag" ? "owner-attested-task" : "owner-attested";
 const branch = (task: Task) => task.integrationBranch ?? task.laneId;
 const assignment = (s: SwarmTopologyConfig, lane: Lane, leg = lane.legIndex) =>
   `${s.runId.length}:${s.runId}:${lane.laneId}:${leg}`;
@@ -192,7 +193,11 @@ function reachedLimit(s: SwarmTopologyState): boolean {
 function consistent(s: SwarmTopologyState): boolean {
   const { plan, lanes, promoted } = s;
   const n = initialWidth(plan);
-  if (lanes.length < n || lanes.length > (plan.kind === "swarm-of-relays" ? plan.maxK : n)) return false;
+  const maxWidth = plan.kind === "swarm-of-relays" ? plan.maxK : n;
+  if (lanes.length < n || lanes.length > maxWidth) return false;
+  const lastLeg = isRelay(plan) ? plan.maxLegs - 1 : 0;
+  const candidates = plan.kind === "parallel-dag" ? lanes : [newLane(laneName(maxWidth - 1))];
+  if (candidates.some(lane => !id.safeParse(assignment(s, lane, lastLeg)).success)) return false;
   const byId = new Map(lanes.map(l => [l.laneId, l]));
   const writers = new Set<string>();
   const artifacts = new Map<string, ArtifactManifest>();
@@ -225,11 +230,12 @@ function consistent(s: SwarmTopologyState): boolean {
     if (lane.parentManifestId && (!isRelay(plan) || !artifacts.has(lane.parentManifestId))) return false;
     if (!isRelay(plan) && (lane.legIndex !== 0 || lane.stalledLegs !== 0)) return false;
     if (isRelay(plan) && lane.legIndex >= plan.maxLegs) return false;
-    if (!task?.dependsOn.length && (lane.joinedBase || lane.phase === "joining")) return false;
+    if (!task?.dependsOn.length && (lane.joinedBase || awaitingJoin(lane))) return false;
+    if (awaitingJoin(lane) && lane.joinedBase) return false;
     if (task) {
       if (!task.allowedPaths.every(p => pathCovered(p, s.expected.allowedPaths))) return false;
       if ((lane.phase !== "idle" || lane.joinedBase) && !task.dependsOn.every(dep => byId.get(dep)?.phase === "done")) return false;
-      if (task.dependsOn.length && lane.phase !== "idle" && lane.phase !== "joining" && !lane.joinedBase) return false;
+      if (task.dependsOn.length && lane.phase !== "idle" && !awaitingJoin(lane) && !lane.joinedBase) return false;
       if (task.role === "writer" && busy(lane)) {
         if (writers.has(branch(task))) return false;
         writers.add(branch(task));
@@ -266,8 +272,7 @@ function settleLeg(s: SwarmTopologyState, lane: Lane, actions: SwarmKernelAction
     improved = !best || m.verification.metrics[objective.metric] !== best.verification.metrics[objective.metric];
     promoted.push(m);
     if (taskFor(s, lane)?.role !== "reader") {
-      actions.push({ kind: "promote", manifestId: m.manifestId, laneId: lane.laneId,
-        reason: plan.kind === "parallel-dag" ? "verified-task" : "best-verified" });
+      actions.push({ kind: "promote", manifestId: m.manifestId, laneId: lane.laneId, reason: promotionReason(plan) });
     }
   }
   delete lane.result;
@@ -305,27 +310,27 @@ function onEvent(s: SwarmTopologyState, e: SwarmTopologyEvent, actions: SwarmKer
       const key = assignment(s, lane);
       if (lane.phase === "running" || lane.phase === "reserved") lane.phase = e.running.includes(key) ? "running" : "reserved";
       if (lane.phase === "verifying" || lane.phase === "queued") lane.phase = e.verifying.includes(key) ? "verifying" : "queued";
-      if (lane.phase === "joining") lane.phase = "idle";
+      if (lane.phase === "joining") lane.phase = "rejoining";
     }
     return;
   }
   if (e.kind === "joined") {
     for (const lane of s.lanes) {
       const deps = taskFor(s, lane)?.dependsOn;
-      if (lane.phase !== "joining" || !deps || deps.length !== e.laneIds.length || !deps.every(d => e.laneIds.includes(d))) continue;
+      if (!awaitingJoin(lane) || !deps || deps.length !== e.laneIds.length || !deps.every(d => e.laneIds.includes(d))) continue;
       lane.joinedBase = e.baseCommit;
       lane.phase = "idle";
     }
     return;
   }
   const lane = s.lanes.find(l => assignment(s, l) === e.assignmentId);
-  if (!lane || !busy(lane)) return;
+  if (!lane || (!busy(lane) && lane.phase !== "reserved")) return;
   if (e.kind === "failed") return settleLeg(s, lane, actions);
-  if (e.kind === "result" && lane.phase === "running") {
+  if (e.kind === "result" && (lane.phase === "running" || lane.phase === "reserved")) {
     lane.result = { resultCommit: e.resultCommit, resultTree: e.resultTree };
     lane.phase = "queued";
   }
-  if (e.kind === "verified" && lane.phase === "verifying") applyReceipt(s, lane, e.manifest, actions);
+  if (e.kind === "verified" && lane.result) applyReceipt(s, lane, e.manifest, actions);
 }
 
 function requestJoins(s: SwarmTopologyState, actions: SwarmKernelAction[]) {
@@ -334,7 +339,7 @@ function requestJoins(s: SwarmTopologyState, actions: SwarmKernelAction[]) {
   const requested = new Set<string>();
   for (const [i, lane] of s.lanes.entries()) {
     const { dependsOn } = s.plan.tasks[i];
-    if (lane.phase !== "idle" || lane.joinedBase || !dependsOn.length || !dependsOn.every(d => completed.has(d))) continue;
+    if ((lane.phase !== "idle" && lane.phase !== "rejoining") || lane.joinedBase || !dependsOn.length || !dependsOn.every(d => completed.has(d))) continue;
     lane.phase = "joining";
     const laneIds = [...dependsOn].sort();
     const key = JSON.stringify(laneIds);
@@ -425,29 +430,27 @@ export function stepTopology(state: SwarmTopologyState, event: SwarmTopologyEven
   const actions: SwarmKernelAction[] = [];
   if (s.status === "stopped" || s.status === "complete") return { state: s, actions };
   if (host.authorityDigest !== s.expected.authorityDigest) return stop(s, "authority-drift");
-  if (host.halted) return stop(s, "halted");
   const parsed = swarmTopologyEventSchema.safeParse(event);
   if (!parsed.success) return { state: s, actions };
   onEvent(s, parsed.data, actions);
   if (reachedLimit(s)) {
     for (const lane of s.lanes) if (lane.phase === "idle" || lane.phase === "reserved") lane.phase = "retired";
   }
-  if (s.plan.kind === "parallel-dag" && s.lanes.some(l => l.phase === "failed")) return stop(s, "dependency-failed");
-  if (s.lanes.every(finished)) {
+  if (host.halted || host.budgetHeadroom <= 0) {
+    if (s.status !== "paused") actions.push({ kind: "pause", reason: host.halted ? "halted" : "spend-fuse" });
+    s.status = "paused";
+  } else if (s.plan.kind === "parallel-dag" && s.lanes.some(l => l.phase === "failed")) {
+    return stop(s, "dependency-failed");
+  } else if (s.lanes.every(finished)) {
     const best = s.promoted.at(-1);
     if (!best) return stop(s, "no-verified-result");
     s.status = "complete";
     actions.push({ kind: "complete", ...(s.plan.kind !== "parallel-dag" && { manifestId: best.manifestId }) });
   } else {
     const external = requestVerification(s, host, actions);
-    if (host.budgetHeadroom <= 0) {
-      if (s.status !== "paused") actions.push({ kind: "pause", reason: "spend-fuse" });
-      s.status = "paused";
-    } else {
-      s.status = "active";
-      requestJoins(s, actions);
-      if (!reachedLimit(s)) schedule(s, host, external, actions);
-    }
+    s.status = "active";
+    requestJoins(s, actions);
+    if (!reachedLimit(s)) schedule(s, host, external, actions);
   }
   return { state: s, actions: actions.map(a => swarmKernelActionSchema.parse(a)) };
 }

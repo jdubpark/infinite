@@ -120,7 +120,7 @@ import { goalActionSchema, goalExtendSchema, goalSteerSchema, goalOutcomeSchema 
 import { createProjectGroupSchema, projectGroupIdSchema, updateProjectGroupSchema } from "./project-group-types.js";
 import { DesktopError, DesktopFiles, DesktopResources, DESKTOP_LIMITS } from "./desktop.js";
 import { type Role, type Receipt, type Session, httpControlRequestSchema, isEvalSession, normalizeControlRequest } from "./types.js";
-import type { HostDriverVerifier } from "./provider-registry.js";
+import { ProviderRegistry, type HostDriverVerifier } from "./provider-registry.js";
 import { registerProviderRoutes, registerSwarmRoutes, type ProviderConfig } from "./swarm-routes.js";
 import { SwarmRunService } from "./swarm-service.js";
 import { Summarizer, SummaryError } from "./summary.js";
@@ -200,7 +200,9 @@ const inputSchema = z
     force: z.boolean().optional(),
   })
   .strict();
-export function createApp(config: ProviderConfig, key: Buffer, options: { configFile?: string; processCensus?: HostProcesses; hostVerifier?: HostDriverVerifier } = {}) {
+export function createApp(config: ProviderConfig, key: Buffer, options: {
+  configFile?: string; processCensus?: HostProcesses; hostVerifier?: HostDriverVerifier; providers?: ProviderRegistry;
+} = {}) {
   config.machine = machineIdentity(config, key);
   if ((config.cmux?.enabled || config.remote?.enabled) && runtimeSecurity(config.deployment).tenancy !== "single-tenant")
     throw new Error("Machine access and cmux require a single-tenant host");
@@ -698,7 +700,8 @@ export function createApp(config: ProviderConfig, key: Buffer, options: { config
   };
   const refuseManagedClaim: express.RequestHandler = (req, res, next) =>
     req.body?.action === "claim" || req.body?.action === "renew" ? refuseManagedOutsideProviderPrompt(req, res, next) : next();
-  const providers = registerProviderRoutes(app, { config, requireRole, hostVerifier: options.hostVerifier });
+  const providers = options.providers ?? new ProviderRegistry(config.customDrivers, options.hostVerifier);
+  registerProviderRoutes(app, { config, requireRole, providers });
   const swarms = new SwarmRunService({ config, key, halt, fuse, manager, providers });
   registerSwarmRoutes(app, { swarms, requireRole });
   app.get("/api/me", (_req, res) =>
@@ -724,7 +727,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: { config
       providerLimits: teams.providerLimits(),
       projects: config.projects.map(({ id, name, path, team, linear }) => ({ id, name, path, ...(team ? { team } : {}), ...(linear ? { linear: { enabled: true } } : {}) })),
       capabilities: {
-        headlessTransport: 1, swarms: { enabled: true, maxLanes: 256 },
+        headlessTransport: 1,
         ...(mirroredProjects ? { workspaceMirror: 1, mirrorForget: 1, projectSetup: 1 } : {}),
         signals: true,
         answer: ["owner", "controller"].includes(res.locals.role),

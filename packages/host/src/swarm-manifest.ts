@@ -3,11 +3,14 @@ import { z } from "zod";
 import { canonicalJson } from "./evidence/crypto.js";
 import { isOwnedPath, isScopedPath } from "./schema-primitives.js";
 
-const text = z.string().regex(/\S/).refine(value => !value.includes("\0"));
+const boundedText = (limit: number) => z.string().max(limit).regex(/\S/).refine(value => !value.includes("\0"));
+export const swarmTextSchema = boundedText(256);
+const command = boundedText(1024);
+const metric = boundedText(64);
 export const gitObjectIdSchema = z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/i);
 export const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/i);
-const instant = z.iso.datetime({ offset: true });
-const safePath = text.refine(value => !value.split("/").some(part => part.toLowerCase() === ".git"));
+const instant = z.iso.datetime({ offset: true }).refine(value => value.length <= 256);
+const safePath = boundedText(1024).refine(value => !value.split("/").some(part => part.toLowerCase() === ".git"));
 const file = safePath.refine(isOwnedPath);
 const unique = (values: readonly string[]) => new Set(values).size === values.length;
 const paths = z.array(safePath.refine(isScopedPath)).refine(unique).readonly();
@@ -21,8 +24,8 @@ const pins = z.array(pin).min(1).refine(files => unique(files.map(f => f.path)))
 const payloadSchema = z.strictObject({
   version: z.literal(1),
   manifestId: z.uuid(),
-  runId: text,
-  assignmentId: text,
+  runId: swarmTextSchema,
+  assignmentId: swarmTextSchema,
   createdAt: instant,
   sourceCommit: gitObjectIdSchema,
   resultCommit: gitObjectIdSchema,
@@ -32,23 +35,23 @@ const payloadSchema = z.strictObject({
   allowedPaths: paths,
   changedPaths: z.array(file).refine(unique).readonly(),
   oracle: z.strictObject({
-    command: text,
+    command,
     pinnedFiles: pins,
     environmentDigest: sha256Schema,
   }).readonly(),
   verification: z.strictObject({
-    receiptId: text,
+    receiptId: swarmTextSchema,
     status: z.enum(["passed", "failed"]),
     exitCode: z.int(),
     durationMs: z.number().nonnegative(),
-    metrics: z.record(text, z.number()).readonly(),
+    metrics: z.record(metric, z.number()).readonly(),
     verifiedAt: instant,
   }).readonly(),
   provenance: z.strictObject({
-    authorProvider: text,
-    authorModel: text,
-    authorFamily: text.optional(),
-    reviewerFamilies: z.array(text).readonly(),
+    authorProvider: swarmTextSchema,
+    authorModel: swarmTextSchema,
+    authorFamily: swarmTextSchema.optional(),
+    reviewerFamilies: z.array(swarmTextSchema).readonly(),
     reviewedHead: gitObjectIdSchema.optional(),
   }).readonly(),
   authorityDigest: sha256Schema,
@@ -56,14 +59,14 @@ const payloadSchema = z.strictObject({
 
 export const manifestExpectationSchema = z.strictObject({
   authorityDigest: sha256Schema,
-  oracleCommand: text,
+  oracleCommand: command,
   expectedPins: pins,
   expectedEnvironmentDigest: sha256Schema,
   allowedPaths: paths,
   requireCrossFamilyReview: z.boolean().optional(),
 });
 export type ManifestExpectation = z.infer<typeof manifestExpectationSchema>;
-export const objectiveSchema = z.strictObject({ metric: text, direction: z.enum(["minimize", "maximize"]) });
+export const objectiveSchema = z.strictObject({ metric, direction: z.enum(["minimize", "maximize"]) });
 export type SwarmObjective = z.infer<typeof objectiveSchema>;
 export type ArtifactManifestInput = z.infer<typeof payloadSchema>;
 
@@ -107,7 +110,7 @@ export function verifyArtifactManifest(input: unknown, expected: ManifestExpecta
     return { ok: false, code: "authority-drift", message: "The authority has changed." };
   }
   if (m.oracle.command !== expected.oracleCommand) {
-    return { ok: false, code: "oracle-mismatch", message: "The host command differs." };
+    return { ok: false, code: "oracle-mismatch", message: "The manifest names a different oracle command." };
   }
   const actual = m.oracle.pinnedFiles;
   const matches = actual.length === expected.expectedPins.length && actual.every(pin =>
@@ -120,7 +123,7 @@ export function verifyArtifactManifest(input: unknown, expected: ManifestExpecta
     || !scopeIntact(m)) {
     return { ok: false, code: "scope-violation", message: "The assignment scope differs or a change crosses it." };
   }
-  if (!passed(m)) return { ok: false, code: "unverified", message: "The host has no passing result." };
+  if (!passed(m)) return { ok: false, code: "unverified", message: "The manifest reports no passing result." };
   if (expected.requireCrossFamilyReview) {
     const { authorFamily, reviewerFamilies, reviewedHead } = m.provenance;
     const author = authorFamily?.trim().toLowerCase();

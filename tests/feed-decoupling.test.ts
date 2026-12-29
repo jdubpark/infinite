@@ -22,8 +22,8 @@ test("A host without Feed answers a queued prompt and verifies the exact journal
   } });
   t.after(() => host.stop());
   assert.equal(host.feed, undefined);
-  assert.equal(host.fuse.view().host.week?.available, true);
-  assert.equal(host.fuse.view().host.week?.unmeasuredSessions, 0);
+  const week = await waitFor(async () => host.fuse.view().host.week, week => week?.available === true, 10_000);
+  assert.equal(week?.unmeasuredSessions, 0);
   assert.equal((await host.fetchApi("/me")).body.capabilities.feed, undefined);
   assert.equal((await host.fetchApi("/feed/status", null)).status, 401);
   for (const [path, body] of [
@@ -91,6 +91,7 @@ async function reopenWithTurns(t: TestContext, newerSchema = false) {
 
 test("Fuse counts sealed Feed turns by scope after a restart with the surface off", async t => {
   const host = await reopenWithTurns(t);
+  await waitFor(async () => host.fuse.view().host.week, week => week?.available === true, 10_000);
   const response = await host.fetchApi("/fuse");
   assert.equal(response.status, 200);
   const { host: total, projects } = response.body;

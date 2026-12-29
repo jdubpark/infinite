@@ -68,6 +68,10 @@ export interface CreateSession {
   continuation?: NativeContinuation;
 }
 type ManagedCreateSession = CreateSession & { recordedCodeMode?: true };
+type LaunchRequest = ManagedCreateSession & {
+  team?: TeamAssignment; teamCwd?: string; teamModelProfile?: TeamModelProfile;
+  purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity; configId?: string;
+};
 interface StoredTeamRetirement {
   state: "stopping" | "retired";
   requestId: string;
@@ -848,14 +852,15 @@ export class Manager {
       return remember(await this.createOnce(request, false, github));
     });
   }
-  private async createOnce(request: ManagedCreateSession & { team?: TeamAssignment; teamCwd?: string; teamModelProfile?: TeamModelProfile; purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity; configId?: string }, workspaceTrusted = false, github?: SessionGithubOrigin, scope?: TeamLaunchScope) {
-    try { return await this.createRecorded(request, workspaceTrusted, github, scope); }
+  private async createOnce(request: LaunchRequest, workspaceTrusted = false, github?: SessionGithubOrigin, scope?: TeamLaunchScope) {
+    const reservation = { owned: Boolean(request.team) };
+    try { return await this.createRecorded(request, reservation, workspaceTrusted, github, scope); }
     catch (error) {
-      if (request.team) try { this.fuse?.release(request.requestId); } catch { }
+      if (reservation.owned) try { this.fuse?.release(request.requestId); } catch { }
       throw error;
     }
   }
-  private async createRecorded(request: ManagedCreateSession & { team?: TeamAssignment; teamCwd?: string; teamModelProfile?: TeamModelProfile; purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity; configId?: string }, workspaceTrusted = false, github?: SessionGithubOrigin, scope?: TeamLaunchScope) {
+  private async createRecorded(request: LaunchRequest, reservation: { owned: boolean }, workspaceTrusted: boolean, github?: SessionGithubOrigin, scope?: TeamLaunchScope) {
     const sprite = scope?.sprite, plan = scope?.spritePlan;
     if (request.protocol !== undefined && request.transport !== "headless")
       throw new ContentError("Headless protocol requires headless transport", 400);
@@ -900,20 +905,20 @@ export class Manager {
     let openCodeMemberEnv: OpenCodeMemberBootstrap["openCodeMemberEnv"];
     try {
       assertHostLoad();
-      if (request.team && this.fuse) {
+      if ((request.team || request.transport === "headless") && this.fuse) {
         const spanning = scope?.haltScope?.length ? this.fuse.held?.(scope.haltScope) : undefined;
         const admission = spanning ? { ok: false as const, launchId: id, halted: spanning }
-          : this.fuse.admit(workLaunch({ launchId: id, projectId: request.projectId, provider: request.provider, team: request.team, profile: request.teamModelProfile, purpose: request.purpose }));
+          : this.fuse.admit(request.team
+            ? workLaunch({ launchId: id, projectId: request.projectId, provider: request.provider, team: request.team, profile: request.teamModelProfile, purpose: request.purpose })
+            : { launchId: id, projectId: request.projectId, purpose: "work", role: "implementer", profileId: request.provider });
         if (!admission.ok && "halted" in admission) {
           this.fuse.refund?.(id);
           throw new TeamError(409, "halted", haltReason(admission.halted));
         }
         if (!admission.ok) throw new TeamError(409, "fuse-open", fuseReason("open" in admission ? admission.open : "write-failed"));
+        if (!request.team && admission.repeat) throw new TeamError(409, "request-conflict", "This request ID already belongs to another launch.");
+        reservation.owned = true;
         if (sprite && !admission.repeat) try { this.fuse.started(id); } catch {}
-      } else if (request.transport === "headless" && this.fuse) {
-        const gate = this.fuse.check({ projectId: request.projectId });
-        if (gate.state === "halted") throw new TeamError(409, "halted", haltReason(gate));
-        if (gate.state === "open") throw new TeamError(409, "fuse-open", fuseReason(gate));
       }
       if (!request.team && [...this.handoffProjects.values()].some(path => handoffPathsOverlap(path, realpathSync(project.path)))) throw new ContentError("This project is capturing an accepted team handoff");
       if (sprite && (!request.team || !plan || !this.sprites || plan.provider !== request.provider || executionIdentity !== "production"))
@@ -1010,7 +1015,7 @@ export class Manager {
           this.index.changed(id, "created");
           writeSealed(join(dir, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint });
         };
-        if (request.team && !sprite) {
+        if ((request.team || request.transport === "headless") && !sprite) {
           await this.startWorker(input, publish);
           try { this.fuse?.started(id); } catch {}
         } else {

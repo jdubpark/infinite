@@ -180,6 +180,42 @@ test("provider JSONL normalizes messages, usage, explicit turn results and diagn
   for (const value of ["delta ", "open", "diagnostic\n", '"result":"stderr"']) assert.ok(output.includes(value));
 });
 
+test("headless JSONL drops prompt signals unless a channel accepts them", { timeout }, async t => {
+  for (const options of [{}, { allowPromptSignals: false }, { allowPromptSignals: true }]) {
+    const signals: string[] = [];
+    const runtime = child(t, `
+      for (const signal of [
+        { kind: "prompt-open", prompt: { kind: "permission", title: "Allow?" } },
+        { kind: "prompt-closed", promptId: 1, reason: "resolved" },
+        { kind: "turn-end" }
+      ]) console.log(JSON.stringify({ type: "signal", signal }));
+    `, { ...options, protocol: "jsonl", onSignal: signal => signals.push(signal.kind) });
+    assert.equal((await runtime.exited).exitCode, 0);
+    assert.deepEqual(signals, options.allowPromptSignals ? ["prompt-open", "prompt-closed", "turn-end"] : ["turn-end"]);
+  }
+});
+
+test("headless JSONL limits provider results and explicit signal text to 4000 characters", { timeout }, async t => {
+  const signals: unknown[] = [];
+  const runtime = child(t, `
+    const message = "x".repeat(70000);
+    for (const row of [
+      { type: "run.failed", message },
+      { type: "error", message },
+      { type: "signal", signal: { kind: "turn-end", message } },
+      { type: "signal", signal: { kind: "error", message } },
+      { type: "signal", signal: { kind: "notice", type: "info", title: message, detail: message, message } }
+    ]) console.log(JSON.stringify(row));
+  `, { protocol: "jsonl", onSignal: signal => signals.push(signal) });
+  assert.equal((await runtime.exited).exitCode, 0);
+  const message = "x".repeat(4000);
+  const error = { kind: "error", where: "provider", message };
+  assert.deepEqual(signals, [
+    error, { kind: "turn-end", failed: true, message }, error, { kind: "turn-end", message }, error,
+    { kind: "notice", type: "info", title: message, detail: message, message },
+  ]);
+});
+
 test("Claude block expansion cannot multiply an oversized ID or timestamp", { timeout }, async t => {
   const ids: string[] = [];
   let diagnostics = "";
@@ -277,11 +313,19 @@ test("a clean leader exit also stops descendants without inherited pipes", { tim
 });
 
 const guard = String.raw`
-  import { register, syncBuiltinESMExports } from "node:module";
+  import { createRequire, register, syncBuiltinESMExports } from "node:module";
   import { isMainThread } from "node:worker_threads";
   import fs, { appendFileSync } from "node:fs";
+  const terminalModules = ["@xterm/headless", "@xterm/addon-serialize", "node-pty"];
   if (isMainThread) {
     register(import.meta.url);
+    process.once("SIGUSR2", () => { throw new Error("Injected worker failure"); });
+    process.once("exit", () => {
+      for (const file of Object.keys(createRequire(import.meta.url).cache)) {
+        if (terminalModules.some(name => file.includes("/node_modules/" + name + "/")))
+          appendFileSync(new URL("./loads", import.meta.url), "terminal dependency loaded\n");
+      }
+    });
     const rename = fs.renameSync;
     const fault = new URL("./fail-status", import.meta.url);
     fs.renameSync = (from, to) => {
@@ -295,7 +339,7 @@ const guard = String.raw`
     appendFileSync(new URL("./loads", import.meta.url), "armed\n");
   }
   export function resolve(name, context, next) {
-    if (["@xterm/headless", "@xterm/addon-serialize", "node-pty"].includes(name)) {
+    if (terminalModules.includes(name)) {
       appendFileSync(new URL("./loads", import.meta.url), name + "\n");
       throw new Error("Unexpected terminal dependency " + name);
     }
@@ -328,8 +372,14 @@ const deferringAgent = String.raw`
   fetch(process.env.INFINITE_HOOK_URL + "/permission-check/1", {
     method: "POST", headers: { authorization: "Bearer " + process.env.INFINITE_HOOK_TOKEN },
     body: JSON.stringify({ session_id: "fixture", tool_use_id: "call", tool_name: "Write", tool_input: { file_path: "sample" } }),
-  }).then(response => response.json()).then(reply => {
+  }).then(response => response.json()).then(async reply => {
     if (reply.decision !== "defer") process.exit(1);
+    const hook = await fetch(process.env.INFINITE_HOOK_URL + "/claude", {
+      method: "POST", headers: { authorization: "Bearer " + process.env.INFINITE_HOOK_TOKEN },
+      body: JSON.stringify({ hook_event_name: "PermissionRequest", tool_name: "Write", tool_input: {} }),
+    });
+    if (!hook.ok) process.exit(1);
+    console.log(JSON.stringify({ type: "signal", signal: { kind: "prompt-open", prompt: { kind: "permission", title: "Allow?" } } }));
     console.log(JSON.stringify({ type: "signal", signal: { kind: "turn-start", prompt: "ready" } }));
   });
 `;
@@ -393,7 +443,7 @@ async function startWorker(t: TestContext, mode: "normal" | "journal-fault" | "d
   const state = await call({ op: "state", screen: true });
   assert.equal(state.status, "running");
   assert.ok(state.pid);
-  return { call, saved, history, loads, exited, pid: state.pid, state, directory, root };
+  return { call, saved, history, loads, exited, pid: state.pid, state, directory, root, worker };
 }
 
 test("the headless worker records one encrypted delivery under the current lease with no terminal", { timeout }, async t => {
@@ -450,6 +500,14 @@ test("the headless worker records one encrypted delivery under the current lease
   assert.equal(loads(), "armed\n");
 });
 
+test("a fatal worker exception stops a detached provider that ignores SIGTERM", { timeout }, async t => {
+  const { worker, pid, exited } = await startWorker(t);
+  t.after(() => { if (alive(pid)) process.kill(-pid, "SIGKILL"); });
+  assert.ok(worker.kill("SIGUSR2"));
+  assert.equal(await exited, 1);
+  assert.equal(alive(pid), false);
+});
+
 test("journal sync failure latches recording-error and stops the headless process", { timeout }, async t => {
   const { call, saved, exited, pid, history } = await startWorker(t, "journal-fault");
   const receipt = await call<Receipt>({ op: "input", requestId: randomUUID(), text: "fault", submit: true });
@@ -477,6 +535,7 @@ test("a transient status save failure cannot become a successful exit", { timeou
 
 test("stop retires a deferred call even if the group leader exits successfully", { timeout }, async t => {
   const { call, saved, history, exited } = await startWorker(t, "defer");
+  assert.ok(history().every(event => event.data.kind !== "prompt-open"));
   const stop = await call<Receipt>({ op: "stop", requestId: randomUUID() });
   assert.equal(stop.state, "delivered");
   await waitFor(async () => saved(), state => state.status === "exited" || Boolean(state.permissionChannel?.waiting));

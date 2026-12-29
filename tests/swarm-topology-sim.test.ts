@@ -79,11 +79,16 @@ function advance(before: SwarmTopologyState, event: SwarmTopologyEvent, env = ho
   const jobs = launches(out);
   const closed = before.status === "complete" || before.status === "stopped";
   if (closed) assert.deepEqual(out, { state: before, actions: [] }, "terminal");
-  else if (env.authorityDigest !== before.expected.authorityDigest || env.halted) {
+  else if (env.authorityDigest !== before.expected.authorityDigest) {
     assert.ok(out.state.status === "stopped" && out.actions.length === 1 && out.actions[0].kind === "stop", "authority");
     assert.deepEqual(out.state.promoted, before.promoted, "authority");
+  } else if (env.halted || env.budgetHeadroom === 0) {
+    const invariant = env.halted ? "halt" : "spend";
+    const reason = env.halted ? "halted" : "spend-fuse";
+    assert.equal(out.state.status, "paused", invariant);
+    assert.ok(!out.actions.some(a => a.kind === "dispatch" || a.kind === "join" || a.kind === "verify"), invariant);
+    if (before.status !== "paused") assert.ok(out.actions.some(a => a.kind === "pause" && a.reason === reason), invariant);
   }
-  if (env.budgetHeadroom === 0) assert.equal(jobs.length, 0, "spend");
   if (env.pendingVerifications >= env.maxVerifierQueue) {
     assert.ok(!out.actions.some(a => a.kind === "dispatch" || a.kind === "verify"), "backpressure");
   }
@@ -120,13 +125,14 @@ function advance(before: SwarmTopologyState, event: SwarmTopologyEvent, env = ho
     }
   }
   for (const action of out.actions) {
-    if (action.kind === "verify") assert.equal(action.oracleCommand, expected.oracleCommand, "oracle");
+    if (action.kind === "verify") assert.equal(action.oracleCommand, before.expected.oracleCommand, "oracle");
     if (action.kind === "promote") {
       assert.ok(event.kind === "verified" && event.manifest.manifestId === action.manifestId, "evidence");
       const m = event.manifest;
       assert.ok(artifactManifestSchema.safeParse(m).success, "digest");
       assert.ok(m.provenance.reviewerFamilies.includes("two") && m.provenance.reviewedHead === m.resultCommit, "review");
       assert.ok(m.verification.status === "passed" && m.verification.exitCode === 0, "pass");
+      assert.equal(action.reason, plan.kind === "parallel-dag" ? "owner-attested-task" : "owner-attested", "attestation");
       assert.ok(out.state.promoted.some(p => p.digest === m.digest), "evidence");
     }
     swarmKernelActionSchema.parse(action);
@@ -218,7 +224,7 @@ function simulate(plan: Plan, startSeed: number, expectedJobs: number) {
   return peak;
 }
 
-test(`seed ${seed}: all five topologies recover lost work and select verified results`, () => {
+test(`seed ${seed}: all five topologies recover lost work and only schema-valid owner-attested manifests advance`, () => {
   assert.equal(simulate({ kind: "solo" }, seed, 1), 1);
   assert.equal(simulate(dag(128), seed + 1, 128), 4);
   assert.equal(simulate({ kind: "fleet", k: 128 }, seed + 2, 128), 128);
@@ -246,7 +252,9 @@ function guards(engine: Engine) {
   assert.deepEqual(resumed.actions, checking.actions, "replay");
   const waiting = checking.state;
   send(waiting, verified(good), { authorityDigest: "0".repeat(64) });
-  send(waiting, verified(good), { halted: true });
+  const held = send(waiting, verified(good), { halted: true });
+  assert.equal(held.state.promoted[0]?.digest, good.digest, "held outcome");
+  assert.equal(launches(send(held.state, tick))[0]?.parentManifestId, good.manifestId, "held outcome");
   const invalid = [
     { ...good, digest: "0".repeat(64) },
     createArtifactManifest({ ...p, provenance: { ...p.provenance, reviewerFamilies: ["one"] } }),
@@ -292,7 +300,9 @@ const mutations: [string, Engine][] = [
   ["spend", (s, e, env) => stepTopology(s, e, { ...env, budgetHeadroom: 1 })],
   ["slots", (s, e, env) => stepTopology(s, e, { ...env, freeSlots: 256 })],
   ["authority", (s, e, env) => stepTopology(s, e, { ...env, authorityDigest: s.expected.authorityDigest })],
-  ["authority", (s, e, env) => stepTopology(s, e, { ...env, halted: false })],
+  ["halt", (s, e, env) => stepTopology(s, e, { ...env, halted: false })],
+  ["held outcome", (s, e, env) => stepTopology(s, env.halted ? tick : e, env)],
+  ["attestation", changeActions(a => a.kind === "promote" ? { ...a, reason: "unconfirmed" } : a)],
   ["clean", changeActions(a => a.kind === "dispatch" && a.role === "relay-leg" ? { ...a, cleanWorkspace: false } : a)],
   ["oracle", changeActions(a => a.kind === "verify" ? { ...a, oracleCommand: "other-check" } : a)],
   ["lineage", changeActions(a => a.kind === "dispatch" && a.parentManifestId ? { ...a, baseCommit } : a)],
@@ -366,9 +376,11 @@ test("host capacity bounds both the target width and new dispatches at 256 lanes
   assert.equal(launches(more).length, 2);
   assert.throws(() => initial({ ...swarm, maxK: 257 }));
   assert.throws(() => initial({ ...swarm, minK: 10, maxK: 1 }));
+  assert.throws(() => initial({ ...swarm, maxLegs: 1025 }));
+  assert.throws(() => initial({ ...swarm, maxStalledLegs: 1025 }));
 });
 
-test("a verified relay stalls on ties and failures, and diversity can use a verified ancestor", () => {
+test("a relay stalls on ties and failures, and diversity can use an owner-attested ancestor", () => {
   for (const diversity of [false, true]) {
     const plan: Plan = diversity
       ? { ...swarm, maxLegs: 8, minK: 1, maxK: 1, diversityProbability: 1 }
@@ -416,6 +428,59 @@ test("the DAG isolates four writers, admits readers, and refuses unsafe plans", 
   const single = initial({ ...p, tasks: p.tasks.map(t => ({ ...t, integrationBranch: "shared" })) });
   assert.equal(launches(advance(single, tick)).length, 1);
   assert.ok(!swarmTopologyStateSchema.safeParse({ ...single, noChat: false }).success);
+});
+
+test("the DAG retains results and joined bases across a halt or budget pause", () => {
+  for (const hold of [{ ...host, halted: true }, { ...host, budgetHeadroom: 0 }]) {
+    const start = advance(initial(dag(3)), tick);
+    let state = start.state;
+    for (const [i, job] of launches(start).entries()) {
+      const queued = advance(state, capture(job, i), hold);
+      assert.equal(queued.state.lanes[i].phase, "queued");
+      const checking = advance(queued.state, tick);
+      assert.equal(checking.actions[0]?.kind, "verify");
+      state = advance(checking.state, verified(createArtifactManifest(payload(job, i, 1))), hold).state;
+      assert.equal(state.lanes[i].phase, "done");
+    }
+    const joining = advance(state, tick);
+    assert.deepEqual(joining.actions, [{ kind: "join", laneIds: ["task-0", "task-1"], mode: "all" }]);
+    const recovering = advance(joining.state, crash, hold);
+    assert.deepEqual(advance(recovering.state, tick).actions, joining.actions);
+    const joined = advance(recovering.state, { kind: "joined", laneIds: ["task-0", "task-1"], baseCommit: hex(50) }, hold);
+    const resumed = advance(joined.state, tick);
+    const [job] = launches(resumed);
+    assert.equal(job.baseCommit, hex(50));
+    const missing = advance(resumed.state, crash, hold);
+    assert.equal(missing.state.lanes[2].phase, "reserved");
+    const retry = advance(missing.state, tick);
+    assert.deepEqual(launches(retry), [job]);
+    const failed = advance(missing.state, { kind: "failed", assignmentId: job.assignmentId }, hold);
+    assert.equal(failed.state.lanes[2].phase, "failed");
+    assert.deepEqual(advance(failed.state, tick).actions, [{ kind: "stop", reason: "dependency-failed" }]);
+  }
+});
+
+test("swarm limits cover generated assignment IDs, commands, paths and metric names", () => {
+  const plan = dag(3);
+  plan.tasks[2].laneId = "x".repeat(256);
+  assert.throws(() => initial(plan));
+  const oracleCommand = "x".repeat(1024);
+  const start = advance(createTopology({ runId, baseCommit, objective, plan: { kind: "solo" },
+    expected: { ...expected, oracleCommand } }), tick);
+  const job = launches(start)[0];
+  const checking = advance(start.state, capture(job, 1));
+  assert.equal(checking.actions[0].kind, "verify");
+  const p = payload(job, 1, 10);
+  const path = "src/" + "x".repeat(1020);
+  const valid = {
+    ...p, changedPaths: [path], oracle: { ...p.oracle, command: oracleCommand },
+    verification: { ...p.verification, metrics: { throughput: 10, ["m".repeat(64)]: 1 } },
+  };
+  assert.equal(advance(checking.state, verified(createArtifactManifest(valid))).state.status, "complete");
+  assert.throws(() => createArtifactManifest({ ...valid, changedPaths: [path + "x"] }));
+  assert.throws(() => createArtifactManifest({ ...valid, oracle: { ...p.oracle, command: oracleCommand + "x" } }));
+  assert.throws(() => createArtifactManifest({ ...valid, verification: { ...p.verification, metrics: { ["m".repeat(65)]: 1 } } }));
+  assert.throws(() => createArtifactManifest({ ...valid, provenance: { ...p.provenance, authorModel: "x".repeat(257) } }));
 });
 
 test("canonical manifests freeze evidence, bind review to the exact head and reject drift", () => {

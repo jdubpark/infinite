@@ -29,6 +29,8 @@ const WORKER_TIMEOUT_MS = 60_000;
 const OTHER_AREA = "other";
 const UNREADABLE_LOG = "Eval report unreadable.";
 
+class WorkerTimeoutError extends Error {}
+
 type Project = Config["projects"][number];
 type DueRow = { job_id: string; project_ref: string; kind: "baseline" | "compare" | "confirm"; status: ComparisonReport["status"];
   reason: EvalJobReason | null; finished_at: string; payload: string };
@@ -180,7 +182,7 @@ export class ComparisonPass {
   private readonly store: EvidenceStore;
   private readonly config: Pick<Config, "projects">;
   private readonly now: () => string;
-  private readonly failedOnce = new Set<string>();
+  private readonly failedOnce = new Map<string, "timeout" | "unavailable">();
   private worker?: Worker;
   private closed = false;
 
@@ -207,7 +209,7 @@ export class ComparisonPass {
     let timer: NodeJS.Timeout | undefined;
     try {
       return await new Promise<Stats>((resolve, reject) => {
-        timer = replyDeadline(WORKER_TIMEOUT_MS, () => reject(new Error("Eval statistics timed out")));
+        timer = replyDeadline(WORKER_TIMEOUT_MS, () => reject(new WorkerTimeoutError("Eval statistics timed out")));
         let result: Stats | undefined;
         worker.once("message", (stats: Stats) => { result = stats; });
         worker.once("messageerror", reject);
@@ -245,15 +247,19 @@ export class ComparisonPass {
       try {
         stats = await this.workerStats(pending.input);
         this.failedOnce.delete(pending.jobId);
-      } catch {
+      } catch (error) {
         if (this.closed) return "idle";
+        const prior = this.failedOnce.get(pending.jobId);
+        const failure = error instanceof WorkerTimeoutError ? "timeout" : "unavailable";
+        if (!prior || (failure === "timeout" && prior !== "timeout")) {
+          this.failedOnce.set(pending.jobId, failure);
+          return "waiting";
+        }
+        this.failedOnce.delete(pending.jobId);
+        if (prior === "timeout") return pending.finish("unreadable");
         if (!workerFailureLogged) {
           workerFailureLogged = true;
-          console.warn("Eval worker unavailable. The host computes statistics synchronously after two failures for a job.");
-        }
-        if (!this.failedOnce.delete(pending.jobId)) {
-          this.failedOnce.add(pending.jobId);
-          return "waiting";
+          console.warn("The eval worker failed twice. The host will compute these statistics synchronously.");
         }
         stats = runStats(pending.input);
       }

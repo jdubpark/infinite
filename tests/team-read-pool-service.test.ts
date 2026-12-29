@@ -13,6 +13,9 @@ import { ingestRunEntries, type IngestDeps } from "../packages/host/src/team-ent
 import { checkCredentials } from "../packages/host/src/sprites/guest-credentials.js";
 import type { Stored, TeamServiceOptions } from "../packages/host/src/teams.js";
 import type { ReadRequest } from "../packages/host/src/read-request.js";
+import { Blackboard } from "../packages/host/src/evidence/blackboard.js";
+import { listForMember, readMemberScope } from "../packages/host/src/evidence/entry-reads.js";
+import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
 import { memberEntryId, memberEntryPostSchema } from "../packages/host/src/evidence/member-entry.js";
 import { TeamStopRefused } from "../packages/host/src/manager.js";
 import { STOP_REFUSED_REASON, STOP_REFUSAL_BACKOFF_MS } from "../packages/host/src/stall-recovery.js";
@@ -20,8 +23,7 @@ import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { waitFor } from "./helpers.js";
 import { limitLineup } from "./team-fixture.js";
 
-function openPool(otherReaders: readonly number[] = [], options?: TeamServiceOptions) {
-  const f = schedulerFixture();
+function openPool(otherReaders: readonly number[] = [], options?: TeamServiceOptions, f = schedulerFixture()) {
   f.config.projects[0]!.team = { checks: [] };
   f.config.teams!.stallMinutes = 60;
   f.run.parallelismCeiling = 1;
@@ -88,8 +90,8 @@ const rejectedRead = { ...smallRead, phases: [{ id: "discarded-phase", steps: [
   { ...smallRead.phases[0]!.steps[0]!, id: "discarded-step", instructions: `Inspect ${sprite}` },
 ] }] };
 
-function reportingPool() {
-  const h = openPool(), { f } = h;
+function reportingPool(h = openPool()) {
+  const { f } = h;
   h.stored.run.goal!.maxMembers = 5;
   const saved = () => f.readRecord<Stored>("team", f.run.id);
   const clean = (journal?: unknown) => {
@@ -173,6 +175,52 @@ test("a scout lead can correct a refused child request within its funded attempt
   assert.equal(returning.taskId, lead.taskId);
   await submit(returning, findings);
   assert.equal(saved().run.reads?.requests[0]?.status, "ended");
+});
+
+test("a returning lead sees its readers and only the findings that overlap its read paths", async t => {
+  const f = schedulerFixture();
+  const store = new EvidenceStore({ databasePath: evidenceDatabasePath(f.config.stateDir), vaultKey: f.key });
+  const entries = new Blackboard(store);
+  const { h, next, submit } = reportingPool(openPool([], { entries }, f));
+  t.after(async () => { await h.close(); store.close(); });
+  const run = h.stored.run;
+  run.blackboard = { tools: true };
+  run.goal!.maxMembers = 20;
+  const request = readModules(["other", "lead"], 1);
+  const step = request.phases[0]!.steps[1]!;
+  step.lead = { maxAttempts: 6 };
+  step.paths = ["src/api"];
+  await submit(run.members[0]!, request);
+  const other = await next("scout");
+  await submit(other, { ...findings, summary: "Separate module", evidence: [{ source: "docs", observation: "Other evidence. ".repeat(35) }] });
+  const lead = await next("scout");
+  await submit(lead, rejectedRead);
+  const retry = await next("scout");
+  await submit(retry, readModules(["alpha", "beta"], 1));
+  const children = [];
+  for (const path of ["src/api/index.ts", "src/unrelated.ts"]) {
+    const reader = await next("scout");
+    children.push(reader.memberId);
+    const entry = memberEntryPostSchema.parse({ kind: "finding", paths: [path], summary: path, body: { items: findings.evidence } });
+    const envelope = { op: "post" as const, runId: run.id, memberId: reader.memberId, revision: reader.revision,
+      requestId: memberEntryId(reader, entry), entry };
+    assert.equal(entries.ingest(run, reader, [{ seq: 1, at: run.createdAt, envelope }], []).stored, 1);
+    await submit(reader, findings);
+  }
+  const returning = await next("scout");
+  assert.equal(returning.taskId, lead.taskId);
+  const read = (path: string) => JSON.parse(readFileSync(join(returning.cwd, path), "utf8"));
+  const view = read(".git/infinite-team-context.json");
+  const ids = view.memberReports.map((report: TeamMember) => report.memberId);
+  for (const id of [lead.memberId, retry.memberId, ...children]) assert.ok(ids.includes(id));
+  assert.ok(!ids.includes(other.memberId));
+  assert.ok(read(view.additionalReportsPath).memberReports.some((report: TeamMember) => report.memberId === other.memberId));
+  assert.deepEqual(view.entries.heads.map((head: { summary: string }) => head.summary), ["src/api/index.ts"]);
+  store.read(db => {
+    const scope = readMemberScope(db, returning.memberId)!;
+    assert.deepEqual(listForMember(db, scope, {}).heads.map(head => head.summary), ["src/api/index.ts"]);
+  });
+  await submit(returning, findings);
 });
 
 test("a refused partial result or legacy finding spends the scout retry and fails only the exhausted step", async t => {

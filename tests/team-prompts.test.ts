@@ -341,6 +341,10 @@ test("the entry paragraph is the only change and only with tools on", () => {
   for (const provider of ENTRY_PROVIDERS) {
     const paragraph = entryInstructions(provider);
     assert.ok(Buffer.byteLength(entryInstructions(provider, "\0"), "utf8") <= ENTRY_PARAGRAPH_LIMIT_BYTES, provider);
+    if (provider === "opencode") {
+      assert.match(paragraph, /"op":"list","query":\{"since":0\}/);
+      for (const key of ["kinds", "taskId", "path", "since"]) assert.match(paragraph, new RegExp(`\\b${key}\\b`));
+    }
     if (provider === "codex") assert.ok(!paragraph.includes(entryCommand()));
     for (const role of ENTRY_ROLES_UNDER_TEST) {
       const off = teamPrompt(smallRun(), role, undefined, undefined, provider, ENTRY_PROFILE);
@@ -358,6 +362,19 @@ test("the entry paragraph is the only change and only with tools on", () => {
         `${role} ${provider}`,
       );
     }
+  }
+});
+
+test("planners can cite completed scout findings for workers when the board is enabled", () => {
+  const run = smallRun({ blackboard: { tools: true }, discovery: { revision: 1, summary: "API discovery", tasks: [{
+    id: "inspect", title: "Inspect", instructions: "Read the API", status: "complete", memberId: "reader",
+    summary: "API found", evidence: [{ source: "api.ts", observation: "Requires an ID" }],
+  }] } });
+  for (const provider of ENTRY_PROVIDERS) {
+    const prompt = teamPrompt(run, "project-manager", undefined, undefined, provider);
+    assert.match(prompt, /"uses".*4.*(?:scout|discovery)/);
+    assert.doesNotMatch(teamPrompt({ ...run, blackboard: undefined }, "project-manager", undefined, undefined, provider), /"uses"/);
+    assert.doesNotMatch(teamPrompt(run, "scout", undefined, undefined, provider), /"uses"/);
   }
 });
 

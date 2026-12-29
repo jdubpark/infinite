@@ -678,7 +678,7 @@ test("shared scouts get separate views and retain the original evidence when the
   pm.report = { kind: "blocked", summary: "Check the common setup" };
   const scouts = [0, 1].map(index => ({
     ...pm, prompt: contextAccessInstructions(), memberId: randomUUID(), role: "scout" as const, taskId: `read-${index}`, entryTools: true as const,
-    report: { kind: "findings" as const, summary: `Scout ${index}`, evidence: [{ source: "README", observation: `Observation ${index}` }] },
+    report: { kind: "findings" as const, summary: `Scout ${index}`, evidence: [{ source: "README", observation: `Observation ${index}. ${"Checked the API. ".repeat(24)}` }] },
   }));
   const prior = { ...scouts[0]!, memberId: randomUUID(), report: { kind: "question" as const, question: "Which inputs?", options: [] } };
   const children = ["alpha", "beta"].map(taskId => ({
@@ -694,6 +694,12 @@ test("shared scouts get separate views and retain the original evidence when the
   }] };
   const snapshot = teamContext(f.run, undefined, undefined, "scout");
   const entries = { notice: ENTRY_NOTICE, cursor: 2, counts: {}, heads: [], more: false, unreadable: 0 };
+  const small = teamContext({ ...f.run, members: [pm, { ...scouts[1]!, report: undefined }] }, undefined, undefined, "scout");
+  await writeLaunchContext(f.run, scouts[0]!, { ...small, entries }, small, undefined, true);
+  const primary = join(scouts[0]!.cwd, `.git/infinite-team-context-${scouts[0]!.memberId}.json`);
+  const complete = JSON.parse(readFileSync(primary, "utf8"));
+  assert.equal(complete.additionalReportsPath, undefined);
+  assert.equal(complete.memberReports[1].memberId, scouts[1]!.memberId);
   const results = await Promise.all(scouts.map(member =>
     writeLaunchContext(f.run, member, { ...snapshot, entries }, snapshot, undefined, true)));
   for (const [index, result] of results.entries()) {

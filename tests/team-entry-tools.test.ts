@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -65,6 +65,14 @@ async function runningMember(f: Awaited<ReturnType<typeof fixture>>) {
   const capability = JSON.parse(readFileSync(join(f.receipts, "mcp-capability.json"), "utf8")) as { url: string; token: string; assignment: Record<string, unknown> };
   return { id: created.body.id as string, member, capability };
 }
+
+test("the entry command refuses filters outside the list query", () => {
+  const response = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), resolve("packages/host/src/team-entry.ts")], {
+    input: JSON.stringify({ op: "list", since: 0 }), encoding: "utf8",
+  });
+  assert.equal(response.status, 1);
+  assert.match(response.stderr, /filters.*query/i);
+});
 
 test("a member posts, lists, and reads through the MCP tools", { timeout: 60000 }, async () => {
   const f = await fixture("mcp", undefined, { teams: { blackboard: { tools: true } } } as never);

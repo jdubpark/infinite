@@ -331,6 +331,33 @@ test("members get relevant findings at launch and can pull shared evidence witho
     const all = ingestOne(board, run, a, blocker("Build service down"));
     assert.deepEqual(listOf(store, scope).heads.map(head => head.entryId), [all, targeted, change]);
     assert.ok(listOf(store, { ...scope, dependsOn: ["a"] }).heads.some(head => head.entryId === taskOnly));
+    assert.deepEqual(listOf(store, scout).heads.map(head => head.entryId), [all, warning, change]);
+    assert.deepEqual(listOf(store, { ...scout, paths: ["src/b"] }).heads.map(head => head.entryId), [all, targeted, change]);
+  });
+});
+
+test("members can page through current shared findings when contracts fill the default list", () => {
+  withStore((_f, store, board) => {
+    const run = entryRun();
+    const a = memberOf(run, hostEntryIds.implA);
+    const b = memberOf(run, hostEntryIds.implB);
+    const reviewer = memberOf(run, hostEntryIds.rev);
+    const old = ingestOne(board, run, reviewer, finding("Old detail"));
+    const first = ingestOne(board, run, reviewer, finding("Correction", { supersedes: old }));
+    ingestOne(board, run, b, finding("My own note"));
+    ingestOne(board, run, a, finding("Local issue", { paths: ["src/b"] }));
+    const second = ingestOne(board, run, reviewer, finding("Shared fixture"));
+    for (let i = 0; i < 16; i++) ingestOne(board, run, a, contract(`Rule ${i} ${"x".repeat(185)}`));
+    const scope = memberScopeOf(run, b, 0);
+    const page = listOf(store, scope);
+    assert.equal(page.more, true);
+    assert.ok(!page.heads.some(head => head.entryId === first));
+    const current = listOf(store, scope, { shared: true, limit: 1 });
+    assert.deepEqual(current.heads.map(head => head.entryId), [first]);
+    assert.equal(current.more, true);
+    const next = listOf(store, scope, { shared: true, since: current.cursor });
+    assert.deepEqual(next.heads.map(head => head.entryId), [second]);
+    assert.equal(next.more, false);
   });
 });
 

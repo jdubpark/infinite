@@ -2,11 +2,13 @@ import { z } from "zod";
 import type { Criterion } from "./objective-types.js";
 import { SHARE_EPSILON } from "./routing-guards.js";
 
+const MAX_SEARCH_ATTEMPTS = 32;
+
 export const teamSearchSchema = z.object({
   mode: z.enum(["off", "measure", "live"]).optional(),
   start: z.enum(["after-fail", "together"]).optional(),
   share: z.number().min(0).max(0.25).optional(),
-  attempts: z.number().int().min(2).max(4).optional(),
+  attempts: z.number().int().min(2).max(MAX_SEARCH_ATTEMPTS).optional(),
   gateMinutes: z.number().int().min(1).max(60).optional(),
   waitMinutes: z.number().int().min(5).max(120).optional(),
 }).strict();
@@ -62,10 +64,10 @@ export const searchStateSchema = z.object({
   revision: z.int().positive().optional(),
   baseCommit: z.string().min(1),
   base: gateRunSchema.optional(),
-  contestants: z.array(contestantSchema).min(1).max(4),
+  contestants: z.array(contestantSchema).min(1).max(MAX_SEARCH_ATTEMPTS),
   armedAt: isoTime.optional(),
   launches: z.number().int().min(1).optional(),
-  pending: z.array(z.string().min(1)).min(1).max(3).optional(),
+  pending: z.array(z.string().min(1)).min(1).max(MAX_SEARCH_ATTEMPTS - 1).optional(),
   widened: z.literal(true).optional(),
   holdUntil: isoTime.optional(),
   waitUntil: isoTime.optional(),

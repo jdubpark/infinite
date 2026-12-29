@@ -114,7 +114,7 @@ export class TeamViews {
       saved, run.status, run.revision, run.updatedAt, run.lastActivityAt, run.workspace, run.workspaceRemovedAt,
       run.reason, run.stopReason, run.parallelism, run.headCommit, run.goal?.id ?? Boolean(run.goal), run.missionId,
       run.members.length, run.tasks.length, run.decisions.length,
-      stored.pending?.id, stored.pending?.failure, stored.census?.pendingId, Boolean(stored.leftover), stored.halt?.haltId,
+      stored.pending?.id, stored.pending?.failure, stored.census?.pendingId, Boolean(stored.leftover), stored.halt,
       linear?.status, linear?.checkedAt, linear?.retryAt, linear?.reason, linear?.issue?.updatedAt, held,
       usage?.revision, usage?.available(), providerLimits, this.host.commands.has(run.id), publishing, missingIdentity,
     ]);

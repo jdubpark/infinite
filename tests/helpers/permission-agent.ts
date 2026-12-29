@@ -8,7 +8,7 @@ import { PermissionJournal, permissionJournalModule } from "../../packages/host/
 import { PermissionDelegationService } from "../../packages/host/src/permission-delegation.js";
 import { createPermissionAgentCore } from "../../packages/host/src/permission-core.js";
 import { HostPermissionPipeline, openPermissionPipelineState } from "../../packages/host/src/permission-pipeline.js";
-import { EvidenceDeliveryLedger, InteractivePermissionDelivery, permissionDeliveryModule } from "../../packages/host/src/permission-delivery.js";
+import { EvidenceDeliveryStore, InteractivePermissionDelivery, permissionDeliveryModule } from "../../packages/host/src/permission-delivery.js";
 import type { PermissionTurn, PermissionTurnLauncher } from "../../packages/host/src/permission-reviewer.js";
 import type { ProjectGroup, ProjectGroupList } from "../../packages/host/src/project-group-types.js";
 import type { TeamModelProfile } from "../../packages/host/src/team-types.js";
@@ -55,7 +55,7 @@ export function permissionAgentFixture(project: Project) {
     results: { latest: binding => ({ id: "replay-1", binding, finishedAt: "2026-11-14T09:00:00.000Z", cases: 120, missRate: { count: 0, relevant: 90, rate: 0, lower: 0, upper: 0.04 } }) },
   });
   const pipeline = new HostPermissionPipeline({ core, journal, delegation, state, halted: () => false, haltEpoch: () => "never" });
-  const delivery = new InteractivePermissionDelivery({ pipeline: () => pipeline, ledger: new EvidenceDeliveryLedger(store) });
+  const delivery = new InteractivePermissionDelivery({ pipeline: () => pipeline, store: new EvidenceDeliveryStore({ store, journal }) });
 
   return { core, pipeline, delivery, journal, delegation, turns, reports, close: () => { store.close(); rmSync(root, { recursive: true, force: true }); } };
 }

@@ -17,7 +17,7 @@ import { DecisionMonitor } from "../packages/host/src/permission-decision-monito
 import { decisionProfile, type DecisionComparison, type DecisionRuntime } from "../packages/host/src/permission-decision-review.js";
 import type { DecisionScores, DecisionTransport } from "../packages/host/src/permission-decision-transport.js";
 import { PermissionDelegationService } from "../packages/host/src/permission-delegation.js";
-import { EvidenceDeliveryLedger, InteractivePermissionDelivery, permissionDeliveryModule } from "../packages/host/src/permission-delivery.js";
+import { EvidenceDeliveryStore, InteractivePermissionDelivery, permissionDeliveryModule } from "../packages/host/src/permission-delivery.js";
 import { permissionPilotSet } from "../packages/host/src/permission-pilot-set.js";
 import { HostPermissionPipeline, openPermissionPipelineState } from "../packages/host/src/permission-pipeline.js";
 import { INTERRUPT_CLASSES, PERMISSION_POLICY_TEXT } from "../packages/host/src/permission-policy.js";
@@ -279,7 +279,7 @@ test("a delegated live inspection can finish before Jev and loses authority when
   const core = createPermissionAgentCore(options);
   const monitor = new DecisionMonitor();
   const pipeline = new HostPermissionPipeline({ core, monitor, journal, state, delegation });
-  const delivery = new InteractivePermissionDelivery({ pipeline: () => pipeline, ledger: new EvidenceDeliveryLedger(store) });
+  const delivery = new InteractivePermissionDelivery({ pipeline: () => pipeline, store: new EvidenceDeliveryStore({ store, journal }) });
   const status = () => permissionAgentStatus(core, measurements, undefined, monitor);
   assert.equal(core.binding(), passed.binding);
   assert.deepEqual(status().readiness, { ready: true, reasons: [] });

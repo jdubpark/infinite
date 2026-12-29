@@ -68,9 +68,10 @@ const AGENT_RESULT_TEXT: Record<TeamPermissionAgentDecision["result"], string> =
   undeliverable: "The permission agent could not answer a provider request; it remains with the owner",
   stale: "A provider request changed or closed before it was answered; nothing was sent",
 };
-const agentResultEvent = (decision: TeamPermissionAgentDecision) => `${AGENT_RESULT_TEXT[decision.result]} (member ${decision.memberId}, ${decision.role}` +
-  `${decision.code ? `, code ${decision.code}` : ""}${decision.interruptClass ? `, class ${decision.interruptClass}` : ""}` +
-  `${decision.delivery === "uncertain" ? ", delivery unconfirmed and not repeated" : ""}).`;
+const UNCONFIRMED_TEXT = "The permission agent could not confirm whether its answer to a provider request was sent; it will not be repeated";
+const agentResultEvent = (decision: TeamPermissionAgentDecision) =>
+  `${decision.delivery === "uncertain" ? UNCONFIRMED_TEXT : AGENT_RESULT_TEXT[decision.result]} (member ${decision.memberId}, ${decision.role}` +
+  `${decision.code ? `, code ${decision.code}` : ""}${decision.interruptClass ? `, class ${decision.interruptClass}` : ""}).`;
 
 export class TeamPermissionAgent {
   readonly agentSwitched = new Set<string>();

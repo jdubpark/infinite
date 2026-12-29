@@ -100,7 +100,7 @@ import { ProjectGroupService } from "./project-groups.js";
 import { PermissionDelegationService } from "./permission-delegation.js";
 import type { PermissionAgentServices } from "./permission-agent-types.js";
 import { SessionPermissionRequests } from "./permission-session-requests.js";
-import { EvidenceDeliveryLedger, InteractivePermissionDelivery, permissionDeliveryModule } from "./permission-delivery.js";
+import { EvidenceDeliveryStore, InteractivePermissionDelivery, permissionDeliveryModule } from "./permission-delivery.js";
 import { HeadlessPermissionChannel } from "./permission-headless.js";
 import { INTERRUPT_CLASSES, PERMISSION_POLICY_VERSION } from "./permission-policy.js";
 import { PermissionJournal, permissionJournalModule } from "./evidence/permission-journal.js";
@@ -361,12 +361,14 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     taskEnded: taskId => permissionAgent.pipeline?.taskEnded(taskId),
   });
   manager.observeListings(rows => sessionPermissions.observe(rows));
-  let permissionDeliveryLedger: EvidenceDeliveryLedger | undefined;
-  try {
-    evidence.register(permissionDeliveryModule);
-    permissionDeliveryLedger = new EvidenceDeliveryLedger(evidence);
-  } catch { permissionDeliveryLedger = undefined; }
-  const permissionDelivery = new InteractivePermissionDelivery({ pipeline: () => permissionAgent.pipeline, ledger: permissionDeliveryLedger });
+  let permissionDeliveryStore: EvidenceDeliveryStore | undefined;
+  if (permissionJournal) {
+    try {
+      evidence.register(permissionDeliveryModule);
+      permissionDeliveryStore = new EvidenceDeliveryStore({ store: evidence, journal: permissionJournal });
+    } catch { permissionDeliveryStore = undefined; }
+  }
+  const permissionDelivery = new InteractivePermissionDelivery({ pipeline: () => permissionAgent.pipeline, store: permissionDeliveryStore });
   permissionAgent.delivery = permissionDelivery;
   teams.usePermissionAgent(permissionAgent);
   const settlePermissionAuthority = async (): Promise<PermissionFence> => {

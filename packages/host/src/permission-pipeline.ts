@@ -23,6 +23,7 @@ import {
 } from "./evidence/permission-journal.js";
 import type { EvidenceModule, EvidenceTx } from "./evidence/types.js";
 import type { EvidenceStore } from "./evidence/store.js";
+import type { AuditChainPort } from "./permission-delivery-store.js";
 import {
   HOST_REJECT_CODES,
   INTERRUPT_CLASSES,
@@ -38,6 +39,8 @@ const MODULE = "permission-pipeline";
 const JOURNAL_MODULE = "permission-journal";
 const DECISIONS = "permission_pipeline_decisions";
 const RECEIPTS = "permission_pipeline_receipts";
+const DELIVERY_MODULE = "permission-delivery";
+const DELIVERY_REQUESTS = "permission_delivery_requests";
 const MAX_TEXT = 2_000;
 
 const sha256 = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -151,6 +154,7 @@ export interface HostPermissionPipelineOptions {
   state: PermissionPipelineState;
   halted?: (projectId: string) => boolean;
   haltEpoch?: (projectId: string) => string | undefined;
+  audit?: AuditChainPort | undefined;
   now?: () => number;
 }
 
@@ -163,6 +167,7 @@ export class HostPermissionPipeline implements PermissionPipeline {
   private readonly haltedOf: ((projectId: string) => boolean) | undefined;
   private readonly haltEpochOf: ((projectId: string) => string | undefined) | undefined;
   private readonly clock: () => number;
+  private readonly audit: AuditChainPort | undefined;
   private readonly inFlight = new Map<string, { taskId: string; work: Promise<PermissionOutcome> }>();
 
   constructor(options: HostPermissionPipelineOptions) {
@@ -174,6 +179,7 @@ export class HostPermissionPipeline implements PermissionPipeline {
     this.haltedOf = options.halted;
     this.haltEpochOf = options.haltEpoch;
     this.clock = options.now ?? Date.now;
+    this.audit = options.audit;
   }
 
   private inForce(coverage: Covered): Covered | undefined {
@@ -245,9 +251,20 @@ export class HostPermissionPipeline implements PermissionPipeline {
         if (recorded?.authorityHash !== current.coverage.authorityHash || recorded.projectId !== projectId ||
             recorded.taskId !== taskId) return false;
         const deliveries = this.journal.deliveries(decision.id);
-        return deliveries.at(-1)?.kind === "receipt" && deliveries.every(d => d.kind === "intent" || d.kind === "receipt");
+        return deliveries.at(-1)?.kind === "receipt" && deliveries.every(d => d.kind === "intent" || d.kind === "receipt")
+          && this.interactiveReceipts(decision.id, deliveries);
       });
     } catch { return false; }
+  }
+
+  private interactiveReceipts(decisionId: string, deliveries: PermissionDelivery[]): boolean {
+    const store = this.journal.evidenceStore;
+    const interactive = deliveries.filter(delivery => delivery.requestId !== undefined);
+    if (store.status().modules[DELIVERY_MODULE] !== "ready") return interactive.length === 0;
+    const rows = store.read(db => db.all<{ request_id: string; state: string; attempt: number }>(
+      `SELECT request_id, state, attempt FROM ${DELIVERY_REQUESTS} WHERE decision_id=?`, decisionId));
+    return rows.every(row => row.state === "receipt")
+      && interactive.every(delivery => rows.some(row => row.request_id === delivery.requestId && row.attempt === delivery.attempt));
   }
 
   relayAuthority(projectId: string, previous: readonly string[] = []): string | undefined {
@@ -303,12 +320,27 @@ export class HostPermissionPipeline implements PermissionPipeline {
     }
   }
 
+  authorityOf(decisionId: string): { recorded: string | null; current: string | null } {
+    try {
+      const row = this.state.decision(decisionId);
+      if (!row) return { recorded: null, current: null };
+      const current = this.coverage(row.projectId);
+      return { recorded: row.authorityHash, current: current.served ? current.coverage.authorityHash : null };
+    } catch {
+      return { recorded: null, current: null };
+    }
+  }
+
   recordDelivery(decisionId: string, kind: PermissionDelivery["kind"], detail?: string): void {
-    this.journal.appendDelivery({
-      decisionId,
-      at: this.timestamp(),
-      kind,
-      ...(detail === undefined ? {} : { detail: bounded(detail) }),
+    const input = { decisionId, at: this.timestamp(), kind, ...(detail === undefined ? {} : { detail: bounded(detail) }) };
+    const audit = this.audit;
+    if (!audit) return this.journal.appendDelivery(input);
+    this.journal.evidenceStore.write(tx => {
+      this.journal.appendDeliveryInTx(tx, input);
+      audit.appendInTx(tx, {
+        action: `permission.delivery.${kind}`, actor: "host:permission-headless", objectId: decisionId,
+        detail: { decisionId, channel: "headless", kind },
+      });
     });
   }
 

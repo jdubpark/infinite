@@ -136,6 +136,7 @@ export interface PermissionPipeline {
   classOf(request: PermissionRequest): PermissionClassMatch | undefined;
   decide(request: PermissionRequest, options?: PermissionDecideOptions): Promise<PermissionOutcome>;
   applicable(decisionId: string, request?: PermissionRequest): boolean;
+  authorityOf?(decisionId: string): { recorded: string | null; current: string | null };
   halted?(projectId: string): boolean;
   recordDelivery(decisionId: string, kind: PermissionDelivery["kind"], detail?: string): void;
   taskEnded(taskId: string): void;

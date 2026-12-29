@@ -92,6 +92,7 @@ test("mission project resolves through the current Git-root binding", () => {
   assert.equal(selected.checkout, "product-repo");
   assert.equal(resolveMissionProject(projects, "docs", "/unused", () => undefined).group.implicit, true);
   assert.throws(() => resolveMissionProject(projects, undefined, "/checkout/unbound", () => undefined), /No repository project is bound/);
+  for (const empty of ["", " "]) assert.throws(() => resolveMissionProject(projects, empty, "/checkout/repo", () => "product-repo"), /project ID is empty/);
 });
 
 test("mission project resolves a non-primary checkout to its group and that checkout", () => {

@@ -521,7 +521,7 @@ test("goal relay inspection issues only owner GET requests and keeps private evi
 
 test("goal relay rejects invalid paths, flags and arguments before calling the host", async () => {
   const { api, calls } = fakeApi();
-  const invalidPaths = ["", ".", "../evaluator", "/evaluator", "a/../b", "a//b", "a/.git/b", "a\\b", "a/*", "a?b", "a:b", "a\nb", "a\0b", "a".repeat(301), "--json"];
+  const invalidPaths = ["", ".", "../evaluator", "/evaluator", "a/../b", "a//b", "a/.git/b", "a\\b", "a/*", "a?b", "a:b", "a\nb", "a\0b", "a".repeat(301)];
   for (const evaluator of invalidPaths) {
     const parsed = parseClientArgs(["goal", "relay", G, "--evaluator", evaluator]);
     await assert.rejects(handleGoalClientCommand(parsed.args, parsed.options, api), /repository-relative path/);
@@ -534,6 +534,7 @@ test("goal relay rejects invalid paths, flags and arguments before calling the h
     await assert.rejects(handleGoalClientCommand(args, {}, api), /Usage: infinite goal relay/);
   }
   assert.throws(() => parseClientArgs(["goal", "relay", G, "--evaluator"]), /incomplete Infinite option/);
+  assert.throws(() => parseClientArgs(["goal", "relay", G, "--evaluator", "--json"]), /Missing option value before --json/);
   assert.throws(() => parseClientArgs(["goal", "record", G, "--evaluator", "check.mjs"]), /applies to infinite goal relay/);
   assert.deepEqual(calls, []);
 });

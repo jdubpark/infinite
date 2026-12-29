@@ -187,6 +187,8 @@ test("goal options and forms are refused outside their command", async () => {
   assert.deepEqual(parseClientArgs(["goal", "start", "Keep it", "--every", "60", "--wake", "owner"]).options, { "--every": "60", "--wake": "owner" });
   assert.throws(() => parseClientArgs(["--every", "60", "codex"]), /--every applies to infinite goal start\./);
   assert.throws(() => parseClientArgs(["goal", "start", "Keep it", "--minutes", "30"]), /--minutes applies to infinite start\./);
+  for (const next of ["--project", "--json", "--projct"])
+    assert.throws(() => parseClientArgs(["goal", "start", "Keep it", "--success", next, "docs"]), new RegExp(`Missing option value before ${next}`));
   for (const positional of [[], ["create", "x"]]) {
     const host = fakeHost();
     await assert.rejects(handleGoalClientCommand(positional, {}, host.api), { message: GOAL_USAGE });

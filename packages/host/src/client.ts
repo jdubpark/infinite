@@ -510,16 +510,17 @@ export function parseClientArgs(argv: string[]): ParsedClientArgs {
   const includes: string[] = [];
   const option = () => {
     const name = args.shift()!;
-    if (name === "--include" && args.length) includes.push(args.shift()!);
-    else if (CLIENT_BOOLEAN_OPTIONS.has(name)) options[name] = true;
-    else if (CLIENT_STRING_OPTIONS.has(name) && args.length) options[name] = args.shift()!;
-    else throw new Error(`Unknown or incomplete Infinite option: ${name.split("=")[0]}`);
+    if (CLIENT_BOOLEAN_OPTIONS.has(name)) { options[name] = true; return; }
+    if ((name !== "--include" && !CLIENT_STRING_OPTIONS.has(name)) || !args.length) throw new Error(`Unknown or incomplete Infinite option: ${name.split("=")[0]}`);
+    const value = args.shift()!;
+    if (/^--[a-z][a-z-]*$/.test(value)) throw new Error(`Missing option value before ${value}`);
+    if (name === "--include") includes.push(value);
+    else options[name] = value;
   };
   while (args[0]?.startsWith("--")) option();
   const command = args.shift() ?? "";
   const positional: string[] = [];
   if (CLIENT_COMMANDS.has(command)) while (args.length) { if (args[0].startsWith("--")) option(); else positional.push(args.shift()!); }
-  if (command === "pair" && argv.includes("--machine") && options["--machine"] === undefined) throw new Error("Missing option value before --machine");
   if (command !== "pair" && ["--machine", "--access-id", "--access-secret-file"].some(name => name in options)) throw new Error("Relay options apply to infinite pair");
   if (options["--cloud"] && options["--laptop"]) throw new Error("Choose either cloud execution or --laptop");
   if (options["--laptop"]) {

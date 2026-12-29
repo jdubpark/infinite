@@ -12,7 +12,8 @@ export function resolveMissionProject(
   currentDirectory: string,
   binding: (directory: string) => string | undefined,
 ): MissionProjectTarget {
-  if (explicitId) {
+  if (explicitId !== undefined) {
+    if (!explicitId.trim()) throw new Error("The project ID is empty. Give an ID, or leave it out to use the project of this directory.");
     const group = groups.groups.find(item => item.id === explicitId);
     if (group) return { group };
     const holder = groups.groups.find(item => groupHoldsCheckout(item, explicitId));

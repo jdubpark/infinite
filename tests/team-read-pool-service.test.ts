@@ -231,7 +231,11 @@ test("a returning lead sees its readers and only the findings that overlap its r
   for (const id of children) assert.ok(!peerView.memberReports.some((report: TeamMember) => report.memberId === id));
   await submit(peer, findings);
   const planner = await next("project-manager");
-  assert.match(planner.prompt, /"uses"/);
+  assert.match(planner.prompt, /"uses".*memberId from memberReports/);
+  const planView = JSON.parse(readFileSync(join(planner.cwd, ".git/infinite-team-context.json"), "utf8"));
+  for (const id of [children[0], returning.memberId]) {
+    assert.ok(planView.memberReports.some((report: TeamMember) => report.memberId === id && report.report));
+  }
   await submit(planner, {
     kind: "plan", summary: "Update the API",
     brief: { title: "Fix API", problem: "Incomplete API", evidence: findings.evidence, dataShape: "Module",

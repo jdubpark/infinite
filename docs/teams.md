@@ -461,11 +461,11 @@ Earlier versions sent posts with only a `taskId` to everyone. The host now appli
 
 Use `entry_list({})` for current summaries, with shared findings last. Refresh after integration because a winner's earlier posts can become visible then. Use `entry_get` for the evidence behind one summary.
 
-Use `{"shared":true}` to page through current shared findings from other members, even when the default list fills up. Use `{"since":0}` for visible history, including your own and superseded posts. Filter history by `kinds`, `taskId` or `path`. For both queries, keep the filters and pass the returned `cursor` as `since` while `more` is true. Command users put filters inside `query`, as in `{"op":"list","query":{"shared":true}}`. Routing grants no additional access.
+Use `{"shared":true}` to page through current shared findings from other members, even when the default list fills up. Shared findings have no task or path. For visible history, including your own and superseded posts, use `{"since":0}`. Filter history by `kinds`, `taskId` or `path`. To continue either query, pass the returned `cursor` as `since` while `more` is true. Keep `shared:true` on each page of shared findings. Command users put filters inside `query`, as in `{"op":"list","query":{"shared":true}}`. Routing grants no additional access.
 
 When the host can read the board, it gives implementers and scouts a shorter context file if that saves at least 512 bytes. The file keeps owner instructions, task contracts, checks and reports without a task. Implementers get results for their task and direct dependencies. A returning scout keeps earlier attempts on its assignment and reports from readers it requested.
 
-The planner can set `"uses":["inspect-api"]` on a task to include specific scout evidence. Cite up to four distinct completed discovery task IDs or read step IDs. Use `requestId:stepId` when two requests reuse a step ID. Without citations, the worker keeps completed discovery records and read results for overlapping paths.
+The planner can set `"uses":["inspect-api"]` on a task to include specific scout evidence. Cite up to four distinct completed discovery task IDs or read step IDs. When two requests reuse a step ID, use the scout's `memberId` from `memberReports`. If no citation resolves to a scout in this run, the worker keeps completed discovery records and read results for overlapping paths.
 
 When present, `additionalReportsPath` gives the repository-relative path to other reports and summaries the member can read. They stay available even if the board goes offline. The host records the size of the primary file at launch. This metric excludes the additional file and cannot tell how much a member read. Sprite launches and other roles keep the full file.
 

@@ -32,9 +32,10 @@ function workerEvidence(stored: LaunchSource, member: TeamMember, snapshot: Team
   const task = member.role === "implementer" ? snapshot.tasks.find(item => item.id === member.taskId) : undefined;
   if (member.role === "implementer" && !task) return;
   const tasks = new Set(task ? [task.id, ...task.dependsOn] : []);
-  const findings = new Set(resolveTaskFindingRefs(run, task?.uses));
+  const findings = new Set(resolveTaskFindingRefs(run, task?.uses).filter(ref => ref.startsWith(`${run.id}:`)));
+  const needsFallback = task !== undefined && findings.size === 0;
   const scouts = scoutReports(run, member, snapshot);
-  if (task && !task.uses?.length) {
+  if (needsFallback) {
     for (const id of matchingReadMembers(stored, task.paths)) scouts.add(id);
   }
   const usesScout = (id?: string) => id !== undefined && (scouts.has(id) || findings.has(`${run.id}:${id}`));
@@ -60,7 +61,7 @@ function workerEvidence(stored: LaunchSource, member: TeamMember, snapshot: Team
       return false;
     }),
     discovery: discovery && { ...discovery, tasks: discovery.tasks.map(scout => {
-      if (task && !task.uses?.length && scout.status === "complete") return scout;
+      if (needsFallback && scout.status === "complete") return scout;
       if (usesScout(scout.memberId) || (!scout.evidence && !scout.summary)) return scout;
       const { evidence, summary, ...record } = scout;
       omitted.discovery.push({ id: scout.id, memberId: scout.memberId, evidence, summary });

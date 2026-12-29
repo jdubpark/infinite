@@ -84,7 +84,8 @@ export const memberListQuerySchema = z.object({
   since: z.number().int().min(0).optional(),
   shared: z.literal(true).optional(),
   limit: z.number().int().min(1).max(20).optional(),
-}).strict();
+}).strict().refine(query => !query.shared || (query.taskId === undefined && query.path === undefined
+  && !query.kinds?.some(kind => kind !== "finding")), "Shared findings have no task or path and cannot include other kinds");
 export type MemberListQuery = z.infer<typeof memberListQuerySchema>;
 
 const binding = { runId: idString, memberId: idString, revision: z.number().int().min(0) };

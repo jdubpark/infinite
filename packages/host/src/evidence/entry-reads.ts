@@ -20,7 +20,8 @@ export type EntryDigest =
 
 const COLUMNS = "seq, entry_id, at, kind, author, authority, author_member_id, state, body_bytes, supersedes, encrypted_head";
 const VISIBLE = "run_id=? AND scope='run' AND state!='withdrawn'";
-const activeScan = (filter = "") => `SELECT ${COLUMNS} FROM entries WHERE run_id=? AND scope='run' AND state='active' AND kind IN (${ADDRESSED_KIND_SQL})${filter} ORDER BY seq DESC LIMIT ?`;
+const ACTIVE = `scope='run' AND state='active' AND kind IN (${ADDRESSED_KIND_SQL})`;
+const activeScan = (filter = "") => `SELECT ${COLUMNS} FROM entries WHERE run_id=? AND ${ACTIVE}${filter} ORDER BY seq DESC LIMIT ?`;
 const runScan = (filter = "") => `SELECT ${COLUMNS}, scope FROM entries WHERE run_id=? AND seq > ?${filter} ORDER BY seq LIMIT ?`;
 const taskScan = (filter = "") => `SELECT ${COLUMNS}, scope FROM entries WHERE run_id=? AND task_key=? AND seq > ?${filter} ORDER BY seq LIMIT ?`;
 export const ACTIVE_SCAN_SQL = activeScan();
@@ -196,13 +197,13 @@ export function listForMember(
   const since = query.since ?? 0;
   const filter = privateEntryFilter(authors, scope.memberId);
   const fetched = query.taskId === undefined
-    ? db.all<ScannedRow>(runScan(filter.sql), scope.runId, since, ...filter.params, scanRows + 1)
+    ? db.all<ScannedRow>(runScan(query.shared ? ` AND ${ACTIVE}${filter.sql}` : filter.sql), scope.runId, since, ...filter.params, scanRows + 1)
     : db.all<ScannedRow>(taskScan(filter.sql), scope.runId, db.index("task", query.taskId), since, ...filter.params, scanRows + 1);
   const capped = fetched.length > scanRows;
   const scanned = capped ? fetched.slice(0, scanRows) : fetched;
   const scannedSeq = scanned.length > 0 ? scanned[scanned.length - 1].seq : since;
   const rows = scanned.filter(row => row.scope === "run"
-    && (!query.shared || (row.state === "active" && row.kind === "finding" && row.author_member_id !== scope.memberId))
+    && (!query.shared || (row.kind === "finding" && row.author_member_id !== scope.memberId))
     && (row.state === "active" || row.state === "superseded")
     && (query.kinds === undefined || query.kinds.includes(row.kind as EntryKind)));
   let unreadable = 0;

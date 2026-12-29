@@ -1,5 +1,5 @@
 import type { EntryDigest } from "./evidence/entry-reads.js";
-import { resolveTaskFindingRefs } from "./outcome-findings.js";
+import { resolveTaskFindings } from "./outcome-findings.js";
 import type { TeamContextSnapshot } from "./team-prompts.js";
 import { matchingReadMembers } from "./team-read-pool.js";
 import type { Stored } from "./teams.js";
@@ -32,8 +32,9 @@ function workerEvidence(stored: LaunchSource, member: TeamMember, snapshot: Team
   const task = member.role === "implementer" ? snapshot.tasks.find(item => item.id === member.taskId) : undefined;
   if (member.role === "implementer" && !task) return;
   const tasks = new Set(task ? [task.id, ...task.dependsOn] : []);
-  const findings = new Set(resolveTaskFindingRefs(run, task?.uses).filter(ref => ref.startsWith(`${run.id}:`)));
-  const needsFallback = task !== undefined && findings.size === 0;
+  const { refs, unresolved } = resolveTaskFindings(run, task?.uses);
+  const findings = new Set(refs.filter(ref => ref.startsWith(`${run.id}:`)));
+  const needsFallback = task !== undefined && (unresolved || findings.size === 0);
   const scouts = scoutReports(run, member, snapshot);
   if (needsFallback) {
     for (const id of matchingReadMembers(stored, task.paths)) scouts.add(id);

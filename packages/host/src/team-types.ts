@@ -582,7 +582,7 @@ export const teamTaskPlanSchema = z.object({
   paths: z.array(ownedPathSchema).min(1).max(SHARED_INPUT_LIMITS.allowedPaths),
   dependsOn: z.array(taskId).max(12),
   criterionRefs: teamTaskCriterionRefsSchema.optional(),
-  uses: taskFindingUsesSchema.optional().describe("Cite up to four distinct completed discovery task IDs or read step IDs. For repeated IDs, use the scout's memberId from memberReports."),
+  uses: taskFindingUsesSchema.optional().describe("Cite up to four distinct completed discovery task IDs or read step IDs. For a specific read, use the scout's taskId from memberReports."),
   kind: z.enum(TASK_KINDS).optional(),
   risk: z.literal("elevated").optional(),
   track: capabilityTrackSchema.optional(),

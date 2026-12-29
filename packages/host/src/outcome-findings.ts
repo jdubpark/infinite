@@ -453,16 +453,18 @@ function resolveReadStepMember(run: TeamRun, ref: string): string | undefined {
         }
       }
     }
-    const bareMatches = new Set<string>();
+    const direct = new Set<string>();
+    const nested = new Set<string>();
     for (const request of group) {
       for (const phase of request.phases) {
         for (const step of phase.steps) {
           if (step.id !== ref) continue;
           const memberId = targetMemberOf(step);
-          if (memberId !== undefined) bareMatches.add(memberId);
+          if (memberId !== undefined) (request.depth === 1 ? direct : nested).add(memberId);
         }
       }
     }
+    const bareMatches = direct.size ? direct : nested;
     if (bareMatches.size === 1) return bareMatches.values().next().value;
     if (bareMatches.size > 1) return undefined;
   }
@@ -470,39 +472,31 @@ function resolveReadStepMember(run: TeamRun, ref: string): string | undefined {
 }
 
 export function resolveTaskFindingRefs(run: TeamRun, uses: readonly string[] | undefined): string[] {
-  if (!uses?.length) return [];
+  return resolveTaskFindings(run, uses).refs;
+}
+
+export function resolveTaskFindings(run: TeamRun, uses: readonly string[] | undefined) {
+  const refs = new Set<string>();
+  if (!uses?.length) return { refs: [], unresolved: false };
   const completedMembers = completedLocalScoutMembers(run);
-  const resolved: string[] = [];
-  const seen = new Set<string>();
-  const add = (value: string) => {
-    if (seen.has(value) || resolved.length >= MAX_TASK_FINDING_USES) return;
-    seen.add(value);
-    resolved.push(value);
-  };
   const runPrefix = `${run.id}:`;
-  for (const raw of uses) {
-    if (!FINDING_REF_RE.test(raw)) continue;
-    if (completedMembers.has(raw)) {
-      add(`${run.id}:${raw}`);
-      continue;
-    }
-    if (raw.startsWith(runPrefix) && completedMembers.has(raw.slice(runPrefix.length))) {
-      add(raw);
-      continue;
-    }
+  const resolveRef = (raw: string) => {
+    if (!FINDING_REF_RE.test(raw)) return;
+    if (completedMembers.has(raw)) return runPrefix + raw;
+    if (raw.startsWith(runPrefix) && completedMembers.has(raw.slice(runPrefix.length))) return raw;
     const discovery = run.discovery?.tasks.find(scout => scout.id === raw && scout.status === "complete" && scout.memberId !== undefined);
-    if (discovery?.memberId) {
-      add(`${run.id}:${discovery.memberId}`);
-      continue;
-    }
+    if (discovery?.memberId) return runPrefix + discovery.memberId;
     const readMember = resolveReadStepMember(run, raw);
-    if (readMember !== undefined) {
-      add(`${run.id}:${readMember}`);
-      continue;
-    }
-    if (run.goal !== undefined && OUTCOME_ID_REF_RE.test(raw) && !raw.startsWith(runPrefix)) add(raw);
+    if (readMember !== undefined) return runPrefix + readMember;
+    if (run.goal !== undefined && OUTCOME_ID_REF_RE.test(raw) && !raw.startsWith(runPrefix)) return raw;
+  };
+  let unresolved = false;
+  for (const raw of uses) {
+    const ref = resolveRef(raw);
+    if (ref === undefined) unresolved = true;
+    else if (refs.size < MAX_TASK_FINDING_USES) refs.add(ref);
   }
-  return resolved;
+  return { refs: [...refs], unresolved };
 }
 
 function blankFinding(): FindingMeasure {

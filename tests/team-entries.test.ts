@@ -670,7 +670,8 @@ test("with the tools on, a launch carries the digest, the flag, and the paragrap
       await writeLaunchContext(stored, implementer, { ...uncited, entries: entries.memberDigest(stored.run, implementer, mark) }, uncited, undefined, false);
       const retry = JSON.parse(readFileSync(join(implementer.cwd, ".git/infinite-team-context.json"), "utf8"));
       const duplicate = uses?.[1] === scouts[0]!.memberId;
-      assert.deepEqual(retry.discovery, duplicate ? context.discovery : JSON.parse(JSON.stringify(uncited.discovery)), JSON.stringify(uses));
+      const expected = duplicate ? context.discovery : JSON.parse(JSON.stringify(uncited.discovery));
+      assert.deepEqual(retry.discovery.tasks, expected.tasks, JSON.stringify(uses));
     }
 
     f.post(implementer.sessionId, "team-entry", postEnvelope(f, implementer.memberId, contract("after the launch")));

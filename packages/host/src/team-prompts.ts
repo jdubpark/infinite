@@ -560,7 +560,7 @@ Confirm the remote branch and PR head equal ${run.headCommit}. Confirm required 
       `Original source commit: ${run.baseCommit}. Current integration commit: ${run.headCommit}. Reviewers must inspect the full git diff from the original source commit to the current integration commit.`,
       roleInstructions,
       role === "project-manager" && entryTools && !run.relayApplied && hasScoutEvidence(run)
-        ? `When a task needs scout evidence, set "uses" to an array of up to ${MAX_TASK_FINDING_USES} distinct completed discovery task IDs or read step IDs. For repeated step IDs, use the scout's memberId from memberReports.`
+        ? `When a task needs scout evidence, set "uses" to an array of up to ${MAX_TASK_FINDING_USES} distinct completed discovery task IDs or read step IDs. Your read steps take precedence over nested steps. For a specific read, use the scout's taskId from memberReports. It stays the same across retries.`
         : "",
       goalCriterionPlanInstructions,
       !run.relayApplied && role === "project-manager" ? "When the objective requests an improvement such as faster, smaller, cheaper, or more reliable, include the measured baseline, a numeric target, and the command that measures both in the plan." : "",

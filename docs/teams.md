@@ -465,7 +465,9 @@ Use `{"shared":true}` to page through current shared findings from other members
 
 When the host can read the board, it gives implementers and scouts a shorter context file if that saves at least 512 bytes. The file keeps owner instructions, task contracts, checks and reports without a task. Implementers get results for their task and direct dependencies. A returning scout keeps earlier attempts on its assignment and reports from readers it requested.
 
-The planner can set `"uses":["inspect-api"]` on a task to include specific scout evidence. Cite up to four distinct completed discovery task IDs or read step IDs. When two requests reuse a step ID, use the scout's `memberId` from `memberReports`. If no citation resolves to a scout in this run, the worker keeps completed discovery records and read results for overlapping paths.
+The planner can set `"uses":["inspect-api"]` on a task to include specific scout evidence. Cite up to four distinct completed discovery task IDs or read step IDs. Within a revision, the planner's read steps take precedence over nested steps with the same name. To select a specific read, use the scout's `taskId` from `memberReports`. It stays the same across retries.
+
+The worker keeps the reports that its citations identify. If any citation fails to resolve or none identify a scout in this run, the worker also keeps completed discovery records and read results for overlapping paths.
 
 When present, `additionalReportsPath` gives the repository-relative path to other reports and summaries the member can read. They stay available even if the board goes offline. The host records the size of the primary file at launch. This metric excludes the additional file and cannot tell how much a member read. Sprite launches and other roles keep the full file.
 

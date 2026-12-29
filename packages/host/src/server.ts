@@ -1069,7 +1069,10 @@ export function createApp(config: ProviderConfig, key: Buffer, options: { config
       ...permissionDelegation.statusFor(res.locals.role), rates, rateFlags: permissionRateFlags(journal, now),
       ...agentStatus, headless: await headlessChannel.status().catch(() => null) });
   });
-  registerPermissionAgentRoutes(app, { requireRole, jobs: permissionReplays });
+  registerPermissionAgentRoutes(app, {
+    requireRole, jobs: permissionReplays,
+    migration: { requireRole, config, delegation: permissionDelegation, permissionAgentReady: () => permissionAgentState() === "active" },
+  });
   app.get("/api/permissions/rates", requireRole(["owner", "controller"]), (req, res) => {
     if (!permissionJournal) return res.status(503).json({ error: "The permission journal is unavailable on this host." });
     const query = permissionRatesQuerySchema.parse(req.query);

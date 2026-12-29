@@ -15,7 +15,8 @@ export function registerProviderRoutes(app: express.Express, deps: Auth & {
   const registry = new ProviderRegistry(config.customDrivers, hostVerifier);
   app.get("/api/providers", requireRole(["owner", "controller", "viewer"]), (_req, res) => {
     const providers = registry.list().filter(d => d.id !== "demo" || config.enableDemo).map(d => ({
-      id: d.id, label: d.label, builtIn: d.builtIn, configured: !d.builtIn || Object.hasOwn(config.agents, d.id),
+      id: d.id, label: d.label, builtIn: d.builtIn,
+      configured: !d.builtIn || Object.hasOwn(config.agents, d.id) || (d.id === "nanocode" && Boolean(config.permissionAgent?.nanocode)),
       executionClass: d.executionClass, supportsHooks: d.supportsHooks, supportsStructuredStream: d.supportsStructuredStream,
       supportsResume: d.supportsResume, observesToolInputs: d.observesToolInputs,
       headlessPermissionChannel: d.headlessPermissionChannel, ownerOnlyPrompts: d.ownerOnlyPrompts, trust: d.trust,

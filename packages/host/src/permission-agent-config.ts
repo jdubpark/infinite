@@ -38,6 +38,7 @@ const strongProfile = z.union([teamModelProfileSchema, nanocodeProfile]);
 export type PermissionProfile = TeamModelProfile | (z.infer<typeof nanocodeProfile> & { sha256: string });
 
 export const permissionAgentConfigSchema = z.object({
+  retireLegacyCoordinator: z.boolean().optional(),
   decisionReview: decisionReview.optional(),
   isolation: reviewerIsolation.optional(),
   light: teamModelProfileSchema.optional(),
@@ -62,6 +63,7 @@ export const permissionAgentConfigSchema = z.object({
 export type PermissionAgentConfig = z.infer<typeof permissionAgentConfigSchema>;
 
 export interface PermissionAgentSettings {
+  retireLegacyCoordinator?: boolean;
   decisionReview?: DecisionReviewConfig;
   isolation?: ReviewerIsolationConfig;
   light?: TeamModelProfile;
@@ -92,6 +94,7 @@ export function permissionAgentSettings(config: {
 }): PermissionAgentSettings {
   const block = config.permissionAgent;
   return {
+    retireLegacyCoordinator: block?.retireLegacyCoordinator === true,
     ...(block?.decisionReview ? { decisionReview: block.decisionReview } : {}),
     ...(block?.isolation ? { isolation: block.isolation } : {}),
     light: block?.light ?? config.teams?.lineup?.permissionReviewer,

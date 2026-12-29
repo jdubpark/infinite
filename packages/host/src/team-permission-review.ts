@@ -18,14 +18,22 @@ import type { Stored } from "./teams.js";
 const ownerAuthorityHash = (run: TeamRun) => permissionAuthorityHash(run.permissions, ownerDirectionLines(run));
 const permissionRecoveryRoundLimit = 2;
 const workerScreenScanMs = 1_000;
+const retirementReason = "The legacy permission coordinator has retired. The owner must review this request.";
 function sameRecoveryRequest(request: TeamPermissionRecoveryRequest, target: TeamMember, prompt: Prompt, revision: number) {
   return request.revision === revision && request.targetMemberId === target.memberId && request.targetSessionId === target.sessionId &&
     request.promptId === prompt.id && request.promptHash === prompt.hash && request.evidenceHash === permissionEvidenceHash(prompt);
 }
 
 export class TeamPermissionReview extends TeamPermissionRecovery {
+  private legacyPermissionsRetired() {
+    return this.host.config?.permissionAgent?.retireLegacyCoordinator === true;
+  }
   async maybeStartPermissionReview(stored: Stored, target: TeamMember, observedState?: Awaited<ReturnType<Manager["state"]>>) {
     const run = stored.run;
+    if (this.legacyPermissionsRetired() &&
+        !run.members.some(member => member.revision === run.revision && member.role === "permission-coordinator" && activeMember(member)) &&
+        !run.permissionDecisions?.some(decision => ["pending", "reviewing", "approved", "answering"].includes(decision.status)) &&
+        !run.permissionRecovery?.requests.some(request => livePermissionRecoveryStatuses.has(request.status))) return false;
     if (isSearchChallenger(run, target.memberId) || !run.permissions || run.permissionsRevokedAt || target.status !== "running" || stored.halt ||
         ["paused", "cancelled", "blocked"].includes(run.status) || target.revision !== run.revision || this.coordinatorExclusion(stored)) return false;
     if (run.members.some(member => {
@@ -93,7 +101,7 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
         return this.startPermissionCoordinatorReview(stored, target, prompt, currentRecovery);
       return false;
     }
-    if (!coordinatorPermissionPrompt(prompt)) return false;
+    if (this.legacyPermissionsRetired() || !coordinatorPermissionPrompt(prompt)) return false;
     const collapsed = isCollapsedPermissionPrompt(prompt);
     if (oneShotPermissionOption(prompt) === undefined && !collapsed && !this.stableDiagnosticPrompt(target, prompt)) return false;
     if (!run.lineup || !run.lineup.permissionReviewer && run.lineup.coordinator.tier !== "strong" || permissionRequestCount(run) >= run.permissions.maxDecisions) return false;
@@ -179,6 +187,7 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
       this.host.save(stored);
       return false;
     };
+    if (this.legacyPermissionsRetired()) return stopRecovery(retirementReason);
     const reviewer = this.host.reviewerProfile(run);
     if (!run.permissions || run.permissionsRevokedAt || stored.halt || ["paused", "cancelled", "blocked"].includes(run.status) ||
         target.status !== "running" || target.revision !== run.revision || !run.lineup || !reviewer ||
@@ -269,6 +278,13 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
       this.host.save(stored);
       return false;
     }
+    const stopIfRetired = (prepared?: TeamMember) => {
+      if (!this.legacyPermissionsRetired()) return false;
+      if (prepared) prepared.status = "stopped";
+      if (decision.status === "pending") this.escalatePermissionDecision(stored, decision, retirementReason, retirementReason);
+      return true;
+    };
+    if (stopIfRetired()) return false;
     const workspaceEvidenceHash = digest({ changedPaths, evidence: permissionEvidence.digest });
     if (recovery && (run.permissionDecisions ?? []).some(prior => prior.recoveryRequestId === recovery.id && prior.targetMemberId === target.memberId &&
         prior.targetSessionId === target.sessionId && prior.promptId === prompt.id && prior.promptHash === promptHash && prior.evidenceHash === evidenceHash &&
@@ -338,6 +354,7 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
         stopRecovery(decision.reason!);
         return false;
       }
+      if (stopIfRetired()) return false;
       deliveryAuthority = { policy: run.delivery!, branch: teamDeliveryBranch(run), headCommit: run.headCommit!, review: run.review!,
         checks: run.checks.filter(check => check.revision === run.revision).map(({ command, status, exitCode }) => ({ command, status, exitCode })) };
     }
@@ -383,6 +400,7 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
         await this.host.memberWork.collect(stored, member, signal);
         await assertMemberReadOnly(member.cwd, member.baseCommit, this.host.prefixFor(run), signal);
       }, () => {
+        if (stopIfRetired()) return;
         member.sessionId = sessionId;
         member.stopRequestId = stopRequestId;
         member.cursor = 0;
@@ -457,7 +475,9 @@ export class TeamPermissionReview extends TeamPermissionRecovery {
       await assertMemberReadOnly(cwd, member.baseCommit, this.host.prefixFor(run), signal);
       return cwd;
     }, cwd => {
-      member.cwd = cwd; run.members.push(member); commitMemberPromptStore(stored, promptDraft, member); decision.status = "reviewing";
+      member.cwd = cwd; run.members.push(member); commitMemberPromptStore(stored, promptDraft, member);
+      if (stopIfRetired(member)) return;
+      decision.status = "reviewing";
       if (recovery) recovery.status = recovery.rounds ? "reviewing-evidence" : "diagnosing";
       this.host.event(stored, assignedEvent);
     });

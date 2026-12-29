@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { getDefaultAutoSelectFamilyAttemptTimeout, setDefaultAutoSelectFamilyAttemptTimeout } from "node:net";
 import { createRemoteClient, RemoteError, type RemoteConnection, type RemoteClient, type RemoteEvents } from "@infinite/remote";
 import { MAX_PENDING_REQUESTS, UUID } from "@infinite/remote/protocol";
 import { nodeRemoteAead } from "./remote-crypto.js";
@@ -59,6 +60,11 @@ export const DEFAULT_API_TIMEOUT_MS = 15000;
 const RELAY_REQUEST_TIMEOUT_MS = 30000;
 const RELAY_CHANNEL_TIMEOUT_MS = RELAY_REQUEST_TIMEOUT_MS + 1000;
 const MAX_API_TIMEOUT_MS = 2_147_483_647;
+const CONNECT_ATTEMPT_TIMEOUT_MS = 1000;
+
+export function allowSlowConnects() {
+  setDefaultAutoSelectFamilyAttemptTimeout(Math.max(CONNECT_ATTEMPT_TIMEOUT_MS, getDefaultAutoSelectFamilyAttemptTimeout()));
+}
 
 const cleanDetail = (value: unknown): string | undefined => {
   if (typeof value !== "string") return undefined;
@@ -145,6 +151,7 @@ async function relayEvents(remote: RemoteClient, path: string, signal: AbortSign
 }
 
 export function createClientApi(config: ClientConfig, clientId = randomUUID()): ClientApi & { clientId: string; transport: ClientTransport } {
+  allowSlowConnects();
   const { relay, access } = config;
   if (relay !== undefined && (typeof relay?.machineId !== "string" || !UUID.test(relay.machineId))) throw new Error("Invalid machine UUID in client configuration");
   if (access !== undefined && (!relay || typeof access?.clientId !== "string" || typeof access.clientSecret !== "string")) throw new Error("Invalid relay access configuration");

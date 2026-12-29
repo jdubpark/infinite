@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import { getDefaultAutoSelectFamilyAttemptTimeout, setDefaultAutoSelectFamilyAttemptTimeout, type AddressInfo } from "node:net";
 import test from "node:test";
 import { createClientApi, HttpError, requestSlots, type ClientApi } from "../packages/host/src/client-api.js";
 import { askForBrief, olderHost } from "../packages/host/src/team-cli.js";
@@ -20,6 +20,19 @@ async function withServer(
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
 }
+
+test("a client gives each address one second to connect and keeps a longer configured limit", () => {
+  const original = getDefaultAutoSelectFamilyAttemptTimeout();
+  try {
+    for (const [configured, expected] of [[250, 1000], [3000, 3000]] as const) {
+      setDefaultAutoSelectFamilyAttemptTimeout(configured);
+      createClientApi({ origin: "http://127.0.0.1:1", token: "fixture-token" });
+      assert.equal(getDefaultAutoSelectFamilyAttemptTimeout(), expected);
+    }
+  } finally {
+    setDefaultAutoSelectFamilyAttemptTimeout(original);
+  }
+});
 
 test("ClientApi.json applies the default 15s timeout when omitted and never clamps a caller timeout override", async t => {
   await withServer((req, res) => {

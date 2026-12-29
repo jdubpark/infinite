@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import type { DirectConfig } from "./client-api.js";
+import { allowSlowConnects, type DirectConfig } from "./client-api.js";
 import { captureWorkspace, type WorkspaceManifest, type WorkspaceStoreTarget } from "./workspace-checkpoint.js";
 import {
   collectSharedPool, discoverClientWorkspaceScopes,
@@ -277,6 +277,7 @@ async function pendingReason(options: SyncServiceOptions, signal: AbortSignal): 
 }
 
 async function runSyncService(): Promise<void> {
+  allowSlowConnects();
   const abort = new AbortController();
   let released = false, reported = false, options: SyncServiceOptions | undefined, reason: string | undefined;
   let changeDetector: Awaited<ReturnType<typeof watchWorkspaceChanges>>;

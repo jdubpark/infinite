@@ -8,6 +8,8 @@ import { linearCheckedLine, linearIssueDescription, linearIssueLink } from "../a
 import { readUsageRollup, usageFigure, usageProvenance, usageRollupLines, type UsageTotalsView } from "../apps/mobile/src/features/teams/usage-model.ts";
 import type { MissionProgressMember, MissionProgressSnapshot, MissionSubtask } from "../apps/mobile/src/api/client.ts";
 import type { LinearTracking } from "../apps/mobile/src/features/teams/model.ts";
+import { searchAttempts, type SearchRecord } from "@infinite/attention";
+import { searchStateSchema } from "../packages/host/src/search-engine.js";
 import { MissionProgressService, projectMissionChild } from "../packages/host/src/mission-progress.js";
 import type { TeamRun } from "../packages/host/src/team-types.js";
 
@@ -365,4 +367,40 @@ test("the phone child resolution links only the recorded team and keeps its outc
     "no snapshot, team recorded: unavailable": 26, "not-created, no team: not-created": 17, "not-created, team recorded: unavailable": 40,
     "other mission, no team: unavailable": 11, "other mission, team recorded: unavailable": 23,
   });
+});
+
+const searchRecord = (over: Partial<SearchRecord> = {}): SearchRecord => searchStateSchema.parse({
+  id: "search-1", mode: "live", start: "after-fail", state: "wide", criterionId: "c1", command: "parser-test", decisionKey: "task-1", baseCommit: "b".repeat(40),
+  contestants: [{ memberId: "m1", profileId: "p-first" }, { memberId: "m2", profileId: "p-second" }], ...over,
+});
+const gate = (result: "pass" | "fail-scope" | "fail-empty" | "fail-check") => ({ result, ms: 10, at: "2026-01-01T00:00:00.000Z" });
+const searchedTeam = (...searches: SearchRecord[]) => ({
+  searches, tasks: [{ id: "task-1", title: "Parse dates" }],
+  members: [{ memberId: "m1", modelProfile: { label: "Claude" } }, { memberId: "m2" }],
+});
+
+test("search attempts name both agents, what each did and which one won", () => {
+  assert.deepEqual(searchAttempts({}), []);
+  const won = searchRecord({ state: "resolved", winner: "m2", contestants: [
+    { memberId: "m1", profileId: "p-first", gate: gate("fail-check") }, { memberId: "m2", profileId: "p-second", gate: gate("pass") },
+  ] });
+  assert.deepEqual(searchAttempts(searchedTeam(won)), [{
+    id: "search-1", title: "Parse dates", state: "Attempt 2 won",
+    attempts: ["Attempt 1 · Claude · check failed", "Attempt 2 · p-second · check passed, winner"],
+  }]);
+});
+
+test("an open search says who is still working, and a closed one never does", () => {
+  const contestants = [{ memberId: "m1", profileId: "p-first", resultAt: "2026-01-01T00:00:00.000Z" }, { memberId: "m2", profileId: "p-second" }];
+  const [open] = searchAttempts(searchedTeam(searchRecord({ contestants })));
+  assert.equal(open!.state, "In progress");
+  assert.deepEqual(open!.attempts.map(line => line.split(" · ").at(-1)), ["waiting for its check", "working"]);
+  const [closed] = searchAttempts(searchedTeam(searchRecord({ state: "abandoned", endReason: "champion-question", contestants })));
+  assert.equal(closed!.state, "Ended early: the first attempt stopped (question)");
+  assert.deepEqual(closed!.attempts.map(line => line.split(" · ").at(-1)), ["not checked", "not checked"]);
+  const [late] = searchAttempts(searchedTeam(searchRecord({ state: "exhausted", endReason: "wait", contestants: [
+    { memberId: "m1", profileId: "p-first", gate: gate("fail-scope") }, { memberId: "m2", profileId: "p-second", left: "wait" },
+  ] })));
+  assert.equal(late!.state, "No attempt won: time ran out");
+  assert.deepEqual(late!.attempts.map(line => line.split(" · ").at(-1)), ["changed files outside its scope", "stopped: time ran out"]);
 });

@@ -59,6 +59,15 @@ test("the team summary prefers the coordinator brief and lists the live member f
   assert.equal(choosePhoneBrief([{ sessionId: "s-pm", status: pending }], "s-pm")?.status.state, "pending");
 });
 
+test("the summary card lists every search attempt with its profile and the winner", () => {
+  assert.doesNotMatch(teamSummaryText(team, []), /SEARCH ATTEMPTS/);
+  const summary = teamSummaryText({ ...team, tasks: [{ id: "task-1", title: "Alarm stop", status: "running" }], searches: [{
+    id: "search-1", mode: "live", state: "resolved", decisionKey: "task-1", winner: "impl-2",
+    contestants: [{ memberId: "impl", profileId: "p-first", gate: { result: "fail-check" } }, { memberId: "impl-2", profileId: "p-second", gate: { result: "pass" } }],
+  }] }, []);
+  assert.match(summary, /SEARCH ATTEMPTS \(1\)\n {2}• Alarm stop: Attempt 2 won\n {4}Attempt 1 · p-first · check failed\n {4}Attempt 2 · p-second · check passed, winner/);
+});
+
 test("the summary card reads the coordinator brief and the log card returns to it", () => {
   const detailed = {
     ...team,

@@ -202,13 +202,14 @@ infinite projects rename PROJECT_ID NAME
 infinite projects hide PROJECT_ID
 infinite projects show PROJECT_ID
 infinite projects primary PROJECT_ID CHECKOUT_ID
-infinite start [--project PROJECT_ID] "task"
+infinite start [--project PROJECT_ID] [--minutes N] "task"
 infinite mission status MISSION_ID [--json]
 infinite mission progress MISSION_ID [--after CURSOR] [--json]
 infinite mission watch MISSION_ID [--json]
 infinite mission answer MISSION_ID DECISION_ID "text"
 infinite mission steer MISSION_ID "text"
 infinite mission pause|resume|cancel MISSION_ID
+infinite mission extend MISSION_ID MINUTES
 infinite board [--project PROJECT_ID]
 ```
 
@@ -225,7 +226,10 @@ revision and sends one update. `start` resolves the current Git root's enrolled
 checkout and starts a mission in its containing project, sending that checkout
 with the mission. `--project` accepts a project ID or a checkout ID. A project ID
 lets the host choose the repository's checkout, and a checkout ID starts the
-mission on that checkout. Mission controls read the
+mission on that checkout. `--minutes` sets the mission's time limit, from 5 to
+1,440 minutes. Without it the host allows 240. `mission extend` adds 5 to 1,440
+minutes to a running or paused mission, or to one its time limit stopped, and
+prints the new stop time. Mission controls read the
 current revision before submitting an action. `board` refreshes every two
 seconds in a terminal (retaining the last received board with a notice on
 transient read failures instead of exiting): use Up/Down to select a row, Tab to
@@ -238,6 +242,62 @@ subtask summary); `infinite mission watch MISSION_ID [--json]` follows live
 mission progress (`GET /api/missions/:id/progress`) and linked subteam
 blackboard entries (`j`/`k` or `↑`/`↓` subtask, `e` entries, `Enter` detail,
 `f` follow, `q` quit). Team rows use `infinite team watch`.
+
+## Goals
+
+A goal runs reviewed team cycles in one repository toward one sentence. These
+commands work over the relay and on a direct connection. Starting a goal and
+every control except `steer` and `outcome` need an owner device key.
+
+```sh
+infinite goal start "Keep the setup guide correct" [--project ID] [--success TEXT] [--every MINUTES] [--wake KIND,...] [--file FILE]
+infinite goal list [--json]
+infinite goal status GOAL_ID [--json]
+infinite goal steer GOAL_ID "text"
+infinite goal pause|resume|cancel GOAL_ID
+infinite goal extend GOAL_ID MINUTES
+infinite goal outcome GOAL_ID achieved|not-achieved|inconclusive "summary" "evidence"
+```
+
+`goal start` uses the repository bound to the current directory, or `--project`
+with a checkout ID or a project ID. A project with several repositories needs a
+checkout ID. The first line of the sentence, cut to 100 characters, is the title.
+`--success` states what would show that the goal was achieved, and the sentence
+is used when it is absent.
+
+`--every` makes a [standing goal](teams.md#standing-objectives). It starts a
+cycle now, starts another every 30 to 10,080 minutes, and has no cycle limit, so
+it runs until you pause or cancel it. `--wake` lists the project signals that
+start the next cycle early: `revert`, `external-commit`, `delivery-landed`,
+`owner`, and `ci-failure`. A supervised project refuses a standing goal, and the
+command prints the host's reason. Without `--every` the goal is finite, and the
+host's defaults allow 3 cycles in 60 minutes.
+
+`--file` reads the other goal fields from a JSON object of at most 64 KiB:
+`allowedPaths`, `nonGoals`, `evidence`, `maxRuns`, `maxMinutes`, `extendMinutes`,
+`maxTotalMinutes`, `maxMembers`, `linearIssueId`, and the `criteria` described in
+[Goals and agent teams](teams.md). The sentence and the options replace the same
+fields in the file. Put a `requestId` UUID in the file to make the start safe to
+repeat: the host returns the goal it already created for that ID.
+
+After a start the command prints the daily and the weekly spend ceiling for the
+project and the host, or says that none is set. Set ceilings before you start a
+standing goal, because cycles continue without you. `infinite fuse` shows the
+spend against each ceiling.
+
+`goal status` prints the reason for the current state, when the next cycle is
+due, each cycle with its team, and the latest value of each metric with the bound
+you set. The values are what the project's checks reported. They are not an
+evaluation of the goal.
+
+Each control reads the goal's current revision and sends one request. If the host
+does not confirm a request, the command does not send it again. It prints the
+`infinite goal status` command that shows whether the request took effect.
+`goal outcome` records your own judgement after the goal stops. When an agent's
+provisional assessment stopped the goal, your outcome answers that assessment.
+`goal record`, `goal verdicts`, and `goal relay` are described in
+[Goals and agent teams](teams.md) and
+[Search and goal relays](#search-and-goal-relays).
 
 ## Swarm
 

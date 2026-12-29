@@ -381,7 +381,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   const headlessChannel = new HeadlessPermissionChannel({ key, target: manager.socketTarget, legacySockets: () => manager.activePermissionSockets(), sessions: manager, services: permissionAgent,
     requiresReceipt: session => teams.relayDelivery.requiresReceipt(session),
     publication: (session, action) => teams.relayDelivery.request(session, action),
-    teamLive: session => teams.permissionAgentLive(session), teamTask: session => teams.permissionAgentTask(session) });
+    teamLive: session => teams.permissionAgentLive(session), teamSettle: runId => teams.permissionAuthorityChanged(runId), teamTask: session => teams.permissionAgentTask(session) });
   permissionAgent.headless = headlessChannel;
   manager.useHeadlessChannel(headlessChannel);
   const missions = new MissionService(config, key, manager, teams, projectGroups);
@@ -2037,7 +2037,6 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     balances.start(); sprites?.start();
     void permissionCore.prepareReviewers().then(async () => {
       if (!server.listening) return;
-      void teams.permissionAuthorityChanged().catch(() => {});
       await headlessChannel.listen();
       await teams.relayDelivery.open();
     }).catch(() => console.warn("[Infinite] The headless permission channel could not start."));

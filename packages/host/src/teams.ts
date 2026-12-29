@@ -891,7 +891,7 @@ export class TeamService {
   }
   private get agentSwitched() { return this.permissions.agentSwitched; }
   usePermissionAgent(services: PermissionAgentServices) { this.permissions.usePermissionAgent(services); }
-  permissionAuthorityChanged(): Promise<void> { return this.permissions.permissionAuthorityChanged(); }
+  permissionAuthorityChanged(runId?: string): Promise<boolean> { return this.permissions.permissionAuthorityChanged(runId); }
   permissionAgentLive(session: Pick<Session, "id" | "team">): boolean { return this.permissions.permissionAgentLive(session); }
   permissionAgentTask(session: Pick<Session, "team">): { title: string; text: string } | undefined { return this.permissions.permissionAgentTask(session); }
   private finishLinkedPermissionRecovery(...args: Parameters<TeamPermissionReview["finishLinkedPermissionRecovery"]>) { return this.permissions.finishLinkedPermissionRecovery(...args); }

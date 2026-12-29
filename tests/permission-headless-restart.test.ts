@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { PermissionMeasurements } from "../packages/host/src/evidence/permission-measurements.js";
 import { startHookServer } from "../packages/host/src/hooks.js";
@@ -18,6 +19,7 @@ import { pilotDigest } from "../packages/host/src/permission-replay.js";
 import { ProjectGroupService } from "../packages/host/src/project-groups.js";
 import { createApp } from "../packages/host/src/server.js";
 import { assignment } from "../packages/host/src/team-kernel.js";
+import type { TeamPermissionDecision } from "../packages/host/src/team-types.js";
 import { writeSealed } from "../packages/host/src/vault.js";
 import { fakePipeline } from "./headless-rig.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
@@ -205,7 +207,7 @@ test("the deliveries of one decision reach a restarted host in the order they ha
   assert.deepEqual(arrived, ["intent", "intent", "receipt"]);
 });
 
-test("a call made while the host restarts waits for the reviewer check and reaches its restored run before any team step", { timeout: 60_000 }, async t => {
+function restartRig(t: TestContext) {
   const f = schedulerFixture();
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "inf-restart-reviewer-")));
   const binaryPath = join(dir, "infinite-nanocode-reviewer"), authFile = join(dir, "login", "reviewer.json"), checked = join(dir, "checked");
@@ -237,34 +239,91 @@ test("a call made while the host restarts waits for the reviewer check and reach
   } });
   f.writeTeam();
   const socket = permissionChannelPath(f.config);
-  const start = async () => {
-    const host = createApp(f.config, f.key);
-    host.teams.start = () => {};
-    await new Promise<void>(resolve => host.server.listen(0, "127.0.0.1", resolve));
-    return async () => {
-      const closing = host.closeConnections();
-      await new Promise<void>(resolve => host.server.close(() => resolve()));
-      await closing;
-    };
-  };
   let stop: (() => Promise<void>) | undefined;
+  return {
+    f, member, socket, checked,
+    worker: () => workerRig([], { sessionId: id, token: channelToken(f.key, id), socket, call: channelCall, now: Date.now }),
+    stop: async () => { await stop?.(); stop = undefined; },
+    start: async (fence?: () => Promise<"invalidated" | "uncertain">) => {
+      const host = createApp(f.config, f.key);
+      host.teams.start = () => {};
+      if (fence) host.manager.invalidateTeamPermission = fence;
+      await new Promise<void>(resolve => host.server.listen(0, "127.0.0.1", resolve));
+      stop = async () => {
+        const closing = host.closeConnections();
+        await new Promise<void>(resolve => host.server.close(() => resolve()));
+        await closing;
+      };
+    },
+    close: async () => {
+      writeFileSync(checked, "");
+      await stop?.();
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test("a call made while the host restarts waits for the reviewer check and reaches its restored run before any team step", { timeout: 60_000 }, async t => {
+  const r = restartRig(t);
   try {
-    await (await start())();
-    writeFileSync(checked, "");
+    await r.start();
+    await r.stop();
+    writeFileSync(r.checked, "");
     await delay(500);
-    assert.equal(existsSync(socket), false, "a host that stopped during its reviewer check never opens the channel");
-    rmSync(checked);
-    const w = workerRig([], { sessionId: id, token: channelToken(f.key, id), socket, call: channelCall, now: Date.now });
-    const answer = w.pre("cat ~/.ssh/id_ed25519", "toolu_1");
-    stop = await start();
+    assert.equal(existsSync(r.socket), false, "a host that stopped during its reviewer check never opens the channel");
+    rmSync(r.checked);
+    const answer = r.worker().pre("cat ~/.ssh/id_ed25519", "toolu_1");
+    await r.start();
     await delay(200);
-    assert.equal(existsSync(socket), false, "the channel stays closed until the host knows whether its reviewers work");
-    writeFileSync(checked, "");
+    assert.equal(existsSync(r.socket), false, "the channel stays closed until the host knows whether its reviewers work");
+    writeFileSync(r.checked, "");
     assert.equal((await answer).decision, "defer", "the restored run's call waits for the owner");
-  } finally {
-    writeFileSync(checked, "");
-    await stop?.();
-    f.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
+  } finally { await r.close(); }
+});
+
+test("a call of a restored run waits while the host fences an older coordinator answer, and is denied when the fence is not confirmed", { timeout: 90_000 }, async t => {
+  const r = restartRig(t), { member } = r;
+  const decision: TeamPermissionDecision = {
+    id: randomUUID(), revision: 1, policyHash: "a".repeat(64), targetMemberId: member.memberId, targetSessionId: member.sessionId, targetCwd: member.cwd,
+    promptId: 1, promptHash: "b".repeat(64), evidenceHash: "c".repeat(64), prompt: { id: 1, kind: "permission", title: "Run a command", options: [] } as never,
+    option: 0, expiresAt: r.f.run.createdAt, answerRequestId: randomUUID(), status: "uncertain",
+  };
+  const unfenced = () => { r.f.run.permissionDecisions = [decision]; r.f.writeTeam({ unfencedAnswers: [decision.id] }); };
+  const approved = async (command: string) => {
+    const w = r.worker();
+    assert.equal((await w.pre(command, "toolu_owner")).decision, "defer");
+    assert.equal(w.channel.exited(0), true);
+    w.channel.answer({ requestId: "a1", promptId: w.prompts[0]!, option: 0 });
+    return { w, resume: () => w.pre(command, "toolu_owner") };
+  };
+  try {
+    writeFileSync(r.checked, "");
+    await r.start();
+    const first = await approved("cat ~/.ssh/id_ed25519"), second = await approved("cat ~/.ssh/id_rsa");
+    await Promise.all([first.w.channel.drained(), second.w.channel.drained()]);
+    await r.stop();
+
+    unfenced();
+    let fences = 0, confirm!: (result: "invalidated") => void;
+    const fence = new Promise<"invalidated">(resolve => { confirm = resolve; });
+    await r.start(() => { fences++; return fence; });
+    let settled = 0;
+    const count = <T>(answer: Promise<T>) => answer.finally(() => { settled++; });
+    const calls = [count(first.resume()), count(r.worker().pre("cat ~/.aws/credentials", "toolu_2")), count(raise(r.worker(), "cat ~/.aws/credentials"))] as const;
+    await delay(1_000);
+    assert.deepEqual([settled, fences], [0, 1], "every call waits for the one fence");
+    confirm("invalidated");
+    const [resumed, checked, requested] = await Promise.all(calls);
+    assert.deepEqual(resumed, { decision: "allow" });
+    assert.equal(checked.decision, "defer");
+    assert.deepEqual(requested, { decision: "deny", reason: requesterNotice("needs-owner") });
+    await r.stop();
+
+    unfenced();
+    let tries = 0;
+    await r.start(async () => { tries++; await delay(500); return "uncertain"; });
+    const refusedCalls = await Promise.all([r.worker().pre("cat ~/.aws/credentials", "toolu_3"), raise(r.worker(), "make build"), second.resume()]);
+    assert.deepEqual([refusedCalls, tries], [[unavailable, unavailable, unavailable], 1], "one attempt to fence answers every waiting call");
+  } finally { await r.close(); }
 });

@@ -149,17 +149,18 @@ export class TeamPermissionAgent {
     return (stored.run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering"].includes(decision.status))
       || (stored.run.permissionRecovery?.requests ?? []).some(request => livePermissionRecoveryStatuses.has(request.status));
   }
-  permissionAuthorityChanged(): Promise<void> {
-    const affected = () => [...this.host.records.values()].filter(stored => this.agentEligible(stored) &&
-      (this.coordinatorReviewsLive(stored) || !this.agentSwitched.has(stored.run.id)));
-    const ids = affected().map(stored => stored.run.id);
-    if (this.host.closed || ids.length === 0) return Promise.resolve();
-    return Promise.all(ids.map(id => this.host.enqueue(id, async () => {
+  async permissionAuthorityChanged(runId?: string): Promise<boolean> {
+    const unsettled = () => [...this.host.records.values()].filter(stored => (runId === undefined || stored.run.id === runId) &&
+      (this.coordinatorReviewsLive(stored) || activeTeamRun(stored.run.status) && !this.agentSwitched.has(stored.run.id)) &&
+      this.agentEligible(stored)).map(stored => stored.run.id);
+    if (this.host.closed) return false;
+    await Promise.all(unsettled().map(id => this.host.enqueue(id, async () => {
       if (this.host.closed) return;
       const stored = this.host.records.get(id);
       if (stored && this.agentEligible(stored) && (this.coordinatorReviewsLive(stored) || !this.agentSwitched.has(id)))
         await this.retireCoordinatorReviews(stored);
-    }))).then(() => undefined);
+    })));
+    return unsettled().length === 0;
   }
   private agentHolds(sessionId: string, promptId: number | undefined) {
     if (promptId === undefined) return false;

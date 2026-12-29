@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import type { DirectConfig } from "./client-api.js";
+import { allowSlowConnects, type DirectConfig } from "./client-api.js";
 import { forwardExecutor, type ExecutorControl } from "./executor-tunnel.js";
 import { captureWorkspace, hasWorkspaceBlobs, materializeWorkspace, putWorkspaceBlob, readWorkspaceBlob, validateWorkspaceManifest, type WorkspaceManifest } from "./workspace-checkpoint.js";
 import { recordClientLaptopState, removeClientLaptopState } from "./workspace-pool-gc.js";
@@ -227,6 +227,7 @@ function executorEndpoint(child: ChildProcess, signal: AbortSignal): Promise<str
 }
 
 async function runLaptopService(): Promise<void> {
+  allowSlowConnects();
   const abort = new AbortController();
   let released = false, reported = false, executor: ChildProcess | undefined, monitor: ReturnType<typeof setInterval> | undefined;
   const stop = () => abort.abort();

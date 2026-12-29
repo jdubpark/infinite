@@ -1,9 +1,7 @@
 #!/usr/bin/env node
-import { setDefaultAutoSelectFamilyAttemptTimeout } from "node:net";
 import { handleClientCommand } from "./client.js";
 import { handleBareTtyEntry } from "./tui-bridge.js";
 
-setDefaultAutoSelectFamilyAttemptTimeout(2000);
 const cliArgs = process.argv.slice(2);
 const isInternalService = (process.argv[2] === "--laptop-service" || process.argv[2] === "--sync-service") && Boolean(process.send);
 if (!isInternalService && !(await handleBareTtyEntry(cliArgs)) && !(await handleClientCommand(cliArgs))) {

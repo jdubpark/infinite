@@ -688,7 +688,7 @@ function pinnedPrompts(legacy = false) {
     const shouldRequestReaders = role === "project-manager";
     assert.equal(prompt.includes(READ_POOL_INSTRUCTION_LEAD), shouldRequestReaders, `${role} ${provider} read-pool`);
     const normalized = shouldRequestReaders ? withoutReadPoolInstructions(prompt) : prompt;
-    const original = legacy ? normalized.replace(entryInstructions(provider), previousEntryParagraph(provider)) : normalized;
+    const original = legacy ? normalized.replace(entryInstructions(provider), previousEntryParagraph(provider)).replace("path?, shared?, since?", "path?, since?") : normalized;
     return placeholdered(beforeFamilySteering(beforeCredentialGuidance(original, role), role, provider, ENTRY_PROFILE));
   })));
 }
@@ -697,7 +697,7 @@ function pinnedContexts() {
   return PIN_ROLES.map(role => JSON.stringify(teamContext(run, "Owner feedback excerpt.", { checks: PIN_CHECKS }, role), null, 2));
 }
 const PIN_PROMPTS_SHA256 = "3686933351c62af2577448bf68a95620e0d78e732ea5b103cb2b257164631ef8";
-const CURRENT_PROMPTS_SHA256 = "91d1edf5019c4515e4a0b00415f0570b99da5a1b293bc835f3372aae3243a1c2";
+const CURRENT_PROMPTS_SHA256 = "d21e785b559c9da0cf9e201aa6ef23c23984b31519e92b0c1a6e96e57db116a2";
 const PIN_CONTEXTS_SHA256 = "9ee8fe8ac898e2d70ddbb012ba398387d526294ea61739fb7aad4385b7a7412b";
 
 test("original prompt and context bytes survive family steering", () => {

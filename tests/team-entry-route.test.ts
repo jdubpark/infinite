@@ -425,6 +425,7 @@ test("entry reads and launch digests exclude both search contestants before inte
     const hidden = (id: string) => assert.equal(refused(h, getRequest(observer, id)).status, 404);
     const expectPublic = (winner: boolean) => {
       assert.equal(JSON.stringify(h.handle(listRequest(observer))).includes(shared), winner);
+      assert.equal(JSON.stringify(h.handle(listRequest(observer, { shared: true }))).includes(shared), winner);
       assert.equal(JSON.stringify(w.board.memberDigest(w.run, observer, mark)).includes(shared), false);
       for (const answer of [h.handle(listRequest(observer)), h.handle(listRequest(observer, { taskId: task.id })), w.board.memberDigest(w.run, observer, mark)]) {
         const body = JSON.stringify(answer);

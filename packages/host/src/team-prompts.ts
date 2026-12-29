@@ -1,4 +1,4 @@
-import { CAPABILITY_TRACKS, inputSourceLabel, plannerReadsClosed, ownerSteering, decisionAnswerLabel, decisionAuthorityQuestion, autoPinned, autoRouted, eligibleImplementers, hostSelects, lineupProfiles, scoutPool, withoutCriteria } from "./team-types.js";
+import { CAPABILITY_TRACKS, MAX_TASK_FINDING_USES, inputSourceLabel, plannerReadsClosed, ownerSteering, decisionAnswerLabel, decisionAuthorityQuestion, autoPinned, autoRouted, eligibleImplementers, hostSelects, lineupProfiles, scoutPool, withoutCriteria } from "./team-types.js";
 import { createHash } from "node:crypto";
 import { entryToolsFor } from "./entry-roles.js";
 import { registerText, scopeSentence } from "./register-prompt.js";
@@ -553,6 +553,9 @@ Confirm the remote branch and PR head equal ${run.headCommit}. Confirm required 
       !run.relayApplied && run.delivery && role === "delivery" && !continuedPullRequest(run) && !carriedPullRequest(run) ? `If an attempt may have stopped after remote inspection or a delivery failure, inspect the exact configured repository, branch, base branch, and pull request before any write. When the base moved and no publication occurred, report exactly {"kind":"delivery-reconciliation","headCommit":"${run.headCommit}","repository":"${run.delivery.repository}","branch":"${deliveryBranch}","baseHeadCommit":"exact observed base commit","disposition":"no-publication","summary":"What the remote inspection showed"}. For an existing branch at exactly the reviewed head with no PR, use disposition "owned-branch" and include remoteHeadCommit. For an existing PR at exactly the reviewed head, use disposition "pull-request" and include remoteHeadCommit and pullRequestUrl. These are agent-reported observations, not host verification. Never claim no publication from incomplete evidence; never create a duplicate PR, rewrite an owned branch, force-push, or switch credentials/tools. ${run.delivery.mode === "merge" ? mergeBaseMovedSentence : prBaseMovedSentence}` : "",
       `Original source commit: ${run.baseCommit}. Current integration commit: ${run.headCommit}. Reviewers must inspect the full git diff from the original source commit to the current integration commit.`,
       roleInstructions,
+      role === "project-manager" && entryTools && !run.relayApplied && (run.discovery?.tasks.some(item => item.status === "complete") || run.reads?.requests.length)
+        ? `When a task needs scout evidence, set "uses" to an array of up to ${MAX_TASK_FINDING_USES} distinct completed discovery task IDs or read step IDs. Use requestId:stepId for ambiguous steps.`
+        : "",
       goalCriterionPlanInstructions,
       !run.relayApplied && role === "project-manager" ? "When the objective requests an improvement such as faster, smaller, cheaper, or more reliable, include the measured baseline, a numeric target, and the command that measures both in the plan." : "",
       role === "reviewer" ? "For a rewrite or port, confirm the new behavior was compared with the original using generated inputs, not only hand-picked examples." : "",

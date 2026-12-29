@@ -221,6 +221,19 @@ test("a returning lead sees its readers and only the findings that overlap its r
     assert.deepEqual(listForMember(db, scope, {}).heads.map(head => head.summary), ["src/api/index.ts"]);
   });
   await submit(returning, findings);
+  const planner = await next("project-manager");
+  assert.match(planner.prompt, /"uses"/);
+  await submit(planner, {
+    kind: "plan", summary: "Update the API",
+    brief: { title: "Fix API", problem: "Incomplete API", evidence: findings.evidence, dataShape: "Module",
+      acceptance: ["The API loads"], expectedOutcome: "The API loads", uiChanges: false },
+    tasks: [{ id: "api", title: "Fix API", instructions: "Update the API", paths: ["src/api/index.ts"], dependsOn: [] }],
+  });
+  const worker = await next("implementer");
+  const context = JSON.parse(readFileSync(join(worker.cwd, ".git/infinite-team-context.json"), "utf8"));
+  const reports = context.memberReports.map((report: TeamMember) => report.memberId);
+  assert.ok(reports.includes(returning.memberId), "the planner omitted uses but the read step covers the worker's path");
+  assert.ok(!reports.includes(other.memberId));
 });
 
 test("a refused partial result or legacy finding spends the scout retry and fails only the exhausted step", async t => {

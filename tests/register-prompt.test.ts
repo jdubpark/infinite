@@ -48,7 +48,7 @@ const withoutGoalPlanInstruction = (text: string) => text.split("\n\n").filter(p
 const withoutAutonomousQuestionInstruction = (text: string) => text.split("\n\n").filter(paragraph => !paragraph.startsWith(autonomousQuestionInstruction)).join("\n\n");
 
 const PIN_PROMPTS_SHA256 = "b17ea4ed8a3f97861036bd9b10e6547d825e06a7963a5a927cee7da8be339c35";
-const CURRENT_PROMPTS_SHA256 = "d2d09dd782b2973f1bfc2877da74770e73f603953e1e2e2ddd0f782fb71dbf63";
+const CURRENT_PROMPTS_SHA256 = "c7339e15699fe751a2aaaaba660057c85e277c2ddadebf69582bb17842b71422";
 
 test("without the register the goal section is byte for byte", () => {
   const prompts: string[] = [];
@@ -71,7 +71,7 @@ test("without the register the goal section is byte for byte", () => {
             if (shouldRequestReaders) normalized = withoutReadPoolInstructions(normalized);
             const text = beforeFamilySteering(beforeCredentialGuidance(normalized, role), role, provider, PROFILE);
             prompts.push(placeholdered(text));
-            previous.push(placeholdered(text.replace(entryInstructions(provider), previousEntryParagraph(provider))));
+            previous.push(placeholdered(text.replace(entryInstructions(provider), previousEntryParagraph(provider)).replace("path?, shared?, since?", "path?, since?")));
           }
         }
       }

@@ -121,7 +121,11 @@ function addressedTo(scope: MemberScope, head: MemberHead): boolean {
     case "blocker":
     case "finding":
       if (head.paths.length === 0 && head.taskId === undefined) return true;
-      if (scope.taskId === undefined) return head.kind !== "finding" || scope.role !== "scout";
+      if (scope.role === "scout") {
+        if (!head.paths.length) return false;
+        return scope.paths.length ? pathsOverlap(scope.paths, head.paths) : head.kind !== "finding";
+      }
+      if (scope.taskId === undefined) return true;
       if (head.taskId !== undefined && (head.taskId === scope.taskId || scope.dependsOn.includes(head.taskId))) return true;
       return head.paths.length > 0 && pathsOverlap(scope.paths, head.paths);
     default: return false;
@@ -198,6 +202,7 @@ export function listForMember(
   const scanned = capped ? fetched.slice(0, scanRows) : fetched;
   const scannedSeq = scanned.length > 0 ? scanned[scanned.length - 1].seq : since;
   const rows = scanned.filter(row => row.scope === "run"
+    && (!query.shared || (row.state === "active" && row.kind === "finding" && row.author_member_id !== scope.memberId))
     && (row.state === "active" || row.state === "superseded")
     && (query.kinds === undefined || query.kinds.includes(row.kind as EntryKind)));
   let unreadable = 0;
@@ -208,6 +213,7 @@ export function listForMember(
       unreadable += 1;
       continue;
     }
+    if (query.shared && !sharedFinding(head)) continue;
     if (query.path !== undefined && !(head.paths.length > 0 && pathsOverlap([query.path], head.paths))) continue;
     if (Buffer.byteLength(JSON.stringify(head), "utf8") > MEMBER_LIST_BYTES) {
       unreadable += 1;

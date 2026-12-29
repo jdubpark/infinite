@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CORRECTION_FILE_BYTES, GOAL_RECORD_USAGE, handleGoalClientCommand, objectiveRecordLines, readCorrectionFile } from "../packages/host/src/objective-cli.js";
+import { FILE_BYTES } from "../packages/host/src/goal-cli.js";
+import { GOAL_RECORD_USAGE, handleGoalClientCommand, objectiveRecordLines, readCorrectionFile } from "../packages/host/src/objective-cli.js";
 import { clientCommandCandidate, handleClientCommand, parseClientArgs } from "../packages/host/src/client.js";
 import type { ObjectiveRecordView } from "../packages/host/src/objective-record.js";
 
@@ -180,7 +181,7 @@ test("the command reads a version and maps each error", async () => {
   const unknown = fakeApi({ status: 500 });
   await assert.rejects(handleGoalClientCommand(["record", G], {}, unknown.api), { status: 500 });
 
-  for (const positional of [["record"], ["list", G], ["record", G, "x"]]) {
+  for (const positional of [["record"], ["record", G, "x"]]) {
     const { api, paths } = fakeApi();
     await assert.rejects(handleGoalClientCommand(positional, {}, api), { message: GOAL_RECORD_USAGE });
     assert.deepEqual(paths, []);
@@ -227,7 +228,7 @@ test("a correction reads the version, then posts once", () => withTempDir(async 
 
 test("a correction file is checked before anything is sent", () => withTempDir(async dir => {
   const large = join(dir, "large.json");
-  writeFileSync(large, " ".repeat(CORRECTION_FILE_BYTES + 1));
+  writeFileSync(large, " ".repeat(FILE_BYTES + 1));
   const notJson = join(dir, "not-json.json");
   writeFileSync(notJson, "{ ops: ");
   const unknownKey = join(dir, "unknown-key.json");

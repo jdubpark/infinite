@@ -68,6 +68,10 @@ infinite routing resume-explore PROJECT
 infinite search status PROJECT [--json]
 infinite search pause PROJECT
 infinite search resume PROJECT
+infinite goal start "SENTENCE" [--project ID] [--success TEXT] [--every MINUTES] [--wake KIND,...] [--file FILE] [--json]
+                                          --every makes a standing goal that starts cycles until you stop it
+infinite goal list [--json] | status ID [--json] | steer ID TEXT | pause|resume|cancel ID | extend ID MINUTES
+infinite goal outcome ID achieved|not-achieved|inconclusive "SUMMARY" "EVIDENCE"
 infinite goal relay ID [--json]             Inspect recorded optimization relay decisions (owner, direct connection)
 infinite goal relay ID --evaluator PATH [--json]  Inspect observed calibration evidence
 infinite signal add --project ID TEXT [--request-id UUID] [--json]

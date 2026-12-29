@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
 import { z } from "zod";
+import { boundText, clean, handleGoalControlCommand, readJsonFile, type BoundProject } from "./goal-cli.js";
 import { correctionSchema } from "./objective-input.js";
 import type { Correction, CorrectionOp } from "./objective-input.js";
 import { OBJECTIVE_ERRORS } from "./objective-record.js";
@@ -24,13 +24,11 @@ export const GOAL_RECORD_USAGE = [
   "       infinite goal record ID rate SUBJECT SCORE [--version N] [--request-id ID] [--json]",
   "       infinite goal record ID apply --file PATH [--version N] [--request-id ID] [--json]",
 ].join("\n");
-export const CORRECTION_FILE_BYTES = 64 * 1024;
 const VERSION = /^[1-9][0-9]{0,5}$/;
 const SCORE = /^[1-5](?:\.[05])?$/;
 const SCORE_USAGE = "Give SCORE as a number from 1 to 5 in halves, such as 3 or 3.5.";
 const UUID = z.uuid();
 const PLACEHOLDER_REQUEST_ID = "00000000-0000-4000-8000-000000000000";
-const clean = (value: unknown) => String(value ?? "").replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, " ");
 
 function faultOf(error: unknown): { status?: unknown; code?: unknown } {
   return typeof error === "object" && error !== null ? error as { status?: unknown; code?: unknown } : {};
@@ -98,11 +96,7 @@ function thresholdText(threshold: ObjectiveRecordView["record"]["criteria"][numb
       return threshold.min !== undefined ? `count at least ${threshold.min}` : `count at most ${threshold.max}`;
     case "share": return `share at least ${threshold.min}`;
     case "score": return `score at least ${threshold.min} of ${threshold.of}`;
-    case "bound": {
-      const unit = threshold.unit === undefined ? "" : ` ${threshold.unit}`;
-      if (threshold.atLeast !== undefined && threshold.atMost !== undefined) return `bound ${threshold.atLeast} to ${threshold.atMost}${unit}`;
-      return threshold.atLeast !== undefined ? `bound at least ${threshold.atLeast}${unit}` : `bound at most ${threshold.atMost}${unit}`;
-    }
+    case "bound": return `bound ${boundText(threshold)}`;
   }
 }
 
@@ -151,17 +145,7 @@ export function objectiveRecordLines(view: ObjectiveRecordView, goalId: string):
 }
 
 export function readCorrectionFile(path: string): CorrectionOp[] {
-  let size = 0;
-  let text = "";
-  try {
-    size = statSync(path).size;
-    if (size <= CORRECTION_FILE_BYTES) text = readFileSync(path, "utf8");
-  } catch {
-    throw new Error("The correction file cannot be read. Nothing was sent.");
-  }
-  if (size > CORRECTION_FILE_BYTES) throw new Error("The correction file is over 64 KiB. Nothing was sent.");
-  let parsed: unknown;
-  try { parsed = JSON.parse(text); } catch { throw new Error("The correction file is not JSON. Nothing was sent."); }
+  const parsed = readJsonFile(path, "correction");
   const ops = typeof parsed === "object" && parsed !== null && Array.isArray((parsed as { ops?: unknown }).ops) ? (parsed as { ops: unknown[] }).ops : undefined;
   if (ops === undefined) throw new Error("The correction file needs an ops array. Nothing was sent.");
   const checked = correctionSchema.safeParse({ requestId: PLACEHOLDER_REQUEST_ID, version: 1, ops });
@@ -179,8 +163,8 @@ type Form =
   | { kind: "apply" };
 
 function formOf(positional: string[]): Form {
-  const [verb, goalId, form, target, value, ...rest] = positional;
-  if (verb !== "record" || !goalId || rest.length > 0) throw new Error(GOAL_RECORD_USAGE);
+  const [, goalId, form, target, value, ...rest] = positional;
+  if (!goalId || rest.length > 0) throw new Error(GOAL_RECORD_USAGE);
   if (positional.length === 2) return { kind: "read" };
   if (positional.length === 3 && form === "apply") return { kind: "apply" };
   if (positional.length === 4 && (form === "retire" || form === "confirm") && target !== undefined) return { kind: "op", verb: form, id: target };
@@ -351,9 +335,10 @@ async function handleRelay(positional: string[], options: Options, api: GoalApi)
   return true;
 }
 
-export async function handleGoalClientCommand(positional: string[], options: Options, api: GoalApi): Promise<boolean> {
+export async function handleGoalClientCommand(positional: string[], options: Options, api: GoalApi, bound: BoundProject = () => undefined): Promise<boolean> {
   if (positional[0] === "relay") return handleRelay(positional, options, api);
   if (positional[0] === "verdicts") return handleVerdicts(positional, options, api);
+  if (positional[0] !== "record") return handleGoalControlCommand(positional, options, api, bound);
   const form = formOf(positional);
   const goalId = positional[1];
   const requested = options["--version"];

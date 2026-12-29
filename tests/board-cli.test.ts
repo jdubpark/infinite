@@ -3,8 +3,9 @@ import test from "node:test";
 import {
   appendBoardComposer, answerPinnedMissionDecision, boardItemIdentity, boardLines, handleBoardClientCommand,
   createBoardInputParser, MissionSubmitter, orderedBoardItems, pinOpenMissionDecision,
-  projectsLines, reconcileBoardCursor, resolveMissionProject, runBoard,
+  projectsLines, reconcileBoardCursor, runBoard,
 } from "../packages/host/src/board-cli.js";
+import { resolveMissionProject } from "../packages/host/src/mission-project.js";
 import type { Board, Mission } from "../packages/host/src/mission-types.js";
 import type { ProjectGroup, ProjectGroupCheckout, ProjectGroupList, ProjectGroupRepo } from "../packages/host/src/project-group-types.js";
 

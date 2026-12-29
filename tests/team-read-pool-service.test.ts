@@ -105,7 +105,9 @@ function reportingPool(h = openPool()) {
     }, Boolean, 30000);
     assert.ok(member);
     assert.equal(f.launches.at(-1)?.requestId, member.sessionId);
-    const context = JSON.parse(readFileSync(join(member.cwd, ".git", "infinite-team-context.json"), "utf8"));
+    const filename = member.role === "scout" && f.run.provider === "codex"
+      ? `infinite-team-context-${member.memberId}.json` : "infinite-team-context.json";
+    const context = JSON.parse(readFileSync(join(member.cwd, ".git", filename), "utf8"));
     checkCredentials({ prompt: f.launches.at(-1)!.prompt, context });
     clean(context);
     return member;
@@ -179,6 +181,7 @@ test("a scout lead can correct a refused child request within its funded attempt
 
 test("a returning lead sees its readers and only the findings that overlap its read paths", async t => {
   const f = schedulerFixture();
+  f.run.provider = "codex";
   const store = new EvidenceStore({ databasePath: evidenceDatabasePath(f.config.stateDir), vaultKey: f.key });
   const entries = new Blackboard(store);
   const { h, next, submit } = reportingPool(openPool([], { entries }, f));
@@ -187,6 +190,7 @@ test("a returning lead sees its readers and only the findings that overlap its r
   run.blackboard = { tools: true };
   run.goal!.maxMembers = 20;
   const request = readModules(["other", "lead"], 1);
+  request.phases.push({ id: "verify", steps: readModules(["peer"], 1).phases[0]!.steps });
   const step = request.phases[0]!.steps[1]!;
   step.lead = { maxAttempts: 6 };
   step.paths = ["src/api"];
@@ -196,7 +200,7 @@ test("a returning lead sees its readers and only the findings that overlap its r
   const lead = await next("scout");
   await submit(lead, rejectedRead);
   const retry = await next("scout");
-  await submit(retry, readModules(["alpha", "beta"], 1));
+  await submit(retry, readModules(["lead", "beta"], 1));
   const children = [];
   for (const path of ["src/api/index.ts", "src/unrelated.ts"]) {
     const reader = await next("scout");
@@ -210,7 +214,7 @@ test("a returning lead sees its readers and only the findings that overlap its r
   const returning = await next("scout");
   assert.equal(returning.taskId, lead.taskId);
   const read = (path: string) => JSON.parse(readFileSync(join(returning.cwd, path), "utf8"));
-  const view = read(".git/infinite-team-context.json");
+  const view = read(`.git/infinite-team-context-${returning.memberId}.json`);
   const ids = view.memberReports.map((report: TeamMember) => report.memberId);
   for (const id of [lead.memberId, retry.memberId, ...children]) assert.ok(ids.includes(id));
   assert.ok(!ids.includes(other.memberId));
@@ -221,18 +225,23 @@ test("a returning lead sees its readers and only the findings that overlap its r
     assert.deepEqual(listForMember(db, scope, {}).heads.map(head => head.summary), ["src/api/index.ts"]);
   });
   await submit(returning, findings);
+  const peer = await next("scout");
+  assert.equal(peer.cwd, returning.cwd);
+  const peerView = read(`.git/infinite-team-context-${peer.memberId}.json`);
+  for (const id of children) assert.ok(!peerView.memberReports.some((report: TeamMember) => report.memberId === id));
+  await submit(peer, findings);
   const planner = await next("project-manager");
   assert.match(planner.prompt, /"uses"/);
   await submit(planner, {
     kind: "plan", summary: "Update the API",
     brief: { title: "Fix API", problem: "Incomplete API", evidence: findings.evidence, dataShape: "Module",
       acceptance: ["The API loads"], expectedOutcome: "The API loads", uiChanges: false },
-    tasks: [{ id: "api", title: "Fix API", instructions: "Update the API", paths: ["src/api/index.ts"], dependsOn: [] }],
+    tasks: [{ id: "api", title: "Fix API", instructions: "Update the API", paths: ["src/api/index.ts"], dependsOn: [], uses: ["lead"] }],
   });
   const worker = await next("implementer");
   const context = JSON.parse(readFileSync(join(worker.cwd, ".git/infinite-team-context.json"), "utf8"));
   const reports = context.memberReports.map((report: TeamMember) => report.memberId);
-  assert.ok(reports.includes(returning.memberId), "the planner omitted uses but the read step covers the worker's path");
+  assert.ok(reports.includes(returning.memberId), "the step ID is ambiguous but the lead covers the worker's path");
   assert.ok(!reports.includes(other.memberId));
 });
 

@@ -343,6 +343,7 @@ test("members can page through current shared findings when contracts fill the d
     const b = memberOf(run, hostEntryIds.implB);
     const reviewer = memberOf(run, hostEntryIds.rev);
     const old = ingestOne(board, run, reviewer, finding("Old detail"));
+    insertRows(store, run.id, { kind: "report", state: "active", author: "host", authority: "receipt" }, 1_001);
     const first = ingestOne(board, run, reviewer, finding("Correction", { supersedes: old }));
     ingestOne(board, run, b, finding("My own note"));
     ingestOne(board, run, a, finding("Local issue", { paths: ["src/b"] }));

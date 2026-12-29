@@ -228,6 +228,9 @@ test("refusals are fixed and carry no member text", () => {
 
     check(refused(w.harness(implA, { entryTools: false }), postRequest(implA, contract(MARKER))), 403, ENTRY_REFUSALS["entry-tools-off"]);
     check(refused(h, { ...postRequest(implA, contract("big")), padding: `${MARKER}${"x".repeat(17000)}` }), 413, ENTRY_REFUSALS["entry-too-large"]);
+    for (const filter of [{ path: "src" }, { taskId: "api" }, { kinds: ["contract"] }]) {
+      assert.equal(refused(h, listRequest(implA, { shared: true, ...filter })).status, 400);
+    }
     check(refused(h, { op: "post", ...bindingOf(implA), requestId: randomUUID(), entry: { kind: "contract", summary: `${MARKER}\n`, paths: [], body: { interface: "a", change: MARKER } } }),
       400, "entry-invalid at entry.summary: the request does not match the entry schema.");
     check(refused(h, { ...postRequest(implA, contract(MARKER)), runId: MARKER }), 403, ENTRY_REFUSALS["entry-binding"]);

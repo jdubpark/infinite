@@ -665,10 +665,12 @@ test("with the tools on, a launch carries the digest, the flag, and the paragrap
     assert.equal(usage.digestBytes, Buffer.byteLength(canonicalJson(context.entries), "utf8"));
     assert.ok(prompt.includes(entryInstructions("demo")), "the launch prompt carries the entry paragraph");
 
-    const uncited = { ...snapshot, tasks: snapshot.tasks.map(task => ({ ...task, uses: undefined })) };
-    await writeLaunchContext(stored, implementer, { ...uncited, entries: entries.memberDigest(stored.run, implementer, mark) }, uncited, undefined, false);
-    const retry = JSON.parse(readFileSync(join(implementer.cwd, ".git/infinite-team-context.json"), "utf8"));
-    assert.deepEqual(retry.discovery, JSON.parse(JSON.stringify(uncited.discovery)));
+    for (const uses of [undefined, ["read-ap"]]) {
+      const uncited = { ...snapshot, tasks: snapshot.tasks.map(task => ({ ...task, uses })) };
+      await writeLaunchContext(stored, implementer, { ...uncited, entries: entries.memberDigest(stored.run, implementer, mark) }, uncited, undefined, false);
+      const retry = JSON.parse(readFileSync(join(implementer.cwd, ".git/infinite-team-context.json"), "utf8"));
+      assert.deepEqual(retry.discovery, JSON.parse(JSON.stringify(uncited.discovery)));
+    }
 
     f.post(implementer.sessionId, "team-entry", postEnvelope(f, implementer.memberId, contract("after the launch")));
     scheduler.ingestEntries();

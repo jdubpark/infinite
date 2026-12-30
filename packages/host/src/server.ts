@@ -279,7 +279,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     try { manager.meta(id); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
   } });
   const blackboard = new Blackboard(evidence);
-  const teams = new TeamService(config, key, manager, startInProject, linear, readings, {
+  const teams: TeamService = new TeamService(config, key, manager, startInProject, linear, readings, {
     sprites, source: projectSource,
     graphs: repositoryGraphs,
     events: outbox,
@@ -354,7 +354,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
       halted: projectId => halt.check({ projectId }).state === "halted",
       haltEpoch: projectId => halt.epoch(projectId),
     });
-  const sessionPermissions = new SessionPermissionRequests(config, manager, {
+  const sessionPermissions: SessionPermissionRequests = new SessionPermissionRequests(config, manager, {
     delivery: () => permissionAgent.delivery,
     serves: projectId => permissionAgent.pipeline ? permissionAgent.pipeline.serves(projectId).served : true,
     authority: projectId => { const found = permissionDelegation?.coverage(projectId); return found?.covered ? found.authorityHash : undefined; },

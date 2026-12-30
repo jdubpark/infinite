@@ -917,12 +917,14 @@ export class Manager {
     const requiresFuse = Boolean(request.team) || effectiveTransport === "headless" || !builtIn;
     if (builtIn && !request.resumedFrom && request.nativeArgs) assertFreshNativeContext(provider, request.nativeArgs);
     if (request.workspace && (request.provider !== "codex" || !request.localUi))
-      throw new Error("Laptop execution requires the Codex native interface");
+      throw new ContentError("Laptop execution requires the Codex native interface", 400);
     let nativeOpenCode: ReturnType<typeof validateNativeOpenCodeArgs> | undefined;
-    if (request.localUi) {
+    if (request.localUi) try {
       if (!["codex", "opencode"].includes(request.provider)) throw new Error("Local native UI is available for Codex and OpenCode");
       if (request.provider === "codex") validateNativeCodexArgs(request.nativeArgs ?? [], request.nativeArgs === undefined ? request.prompt : "", Boolean(request.workspace));
       else nativeOpenCode = validateNativeOpenCodeArgs(request.nativeArgs ?? [], request.nativeArgs === undefined ? request.prompt : "");
+    } catch (error) {
+      throw new ContentError((error as Error).message, 400);
     }
     const id = request.requestId;
     const fingerprint = sessionRequestFingerprint(request, id);

@@ -588,7 +588,7 @@ test("a fuse interrupt whose push failed is offered again", async () => {
   const dir = mkdtempSync("/tmp/inf-push-");
   const store = new PushStore(dir, randomBytes(32));
   store.add("controller", "ExponentPushToken[a]", "android");
-  store.add("controller", "ExponentPushToken[b]", "android");
+  store.add("viewer", "ExponentPushToken[b]", "android");
   let failing = true;
   let sends = 0;
   const sender = async (messages: { to: string }[]) => { sends += 1; return messages.map(message => failing || message.to.endsWith("[b]") ? { status: "error" as const, message: "network" } : { status: "ok" as const, id: "x" }); };
@@ -708,7 +708,7 @@ test("notifier holds a delegated member's complete hook prompt for the review gr
       session,
       fingerprint: "fixture",
     });
-    app = createApp({ ...f.config, socketDir }, f.key);
+    app = createApp({ ...f.config, socketDir, tokens: [{ id: "owner", label: "owner", role: "owner", hash: "a".repeat(64) }] }, f.key);
     const working: WorkerState = {
       status: "running",
       seq: 1,

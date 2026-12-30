@@ -221,9 +221,11 @@ test("late registerForPush continuation after unregisterPush does not re-pair or
     await flush();
     assert.equal(typeof releaseRegisterPost, "function");
 
-    await unregisterPush(machineA);
+    const pendingUnregister = unregisterPush(machineA);
+    await flush();
+    assert.equal(pushTestControl.calls().filter(call => call.method === "DELETE").length, 0);
     releaseRegisterPost();
-    await pendingRegister;
+    await Promise.all([pendingUnregister, pendingRegister]);
     await flush();
 
     assert.equal(pushTestControl.tokenListenerCount(), 0);
@@ -232,6 +234,7 @@ test("late registerForPush continuation after unregisterPush does not re-pair or
 
     const postCount = pushTestControl.calls().filter(call => call.method === "POST").length;
     assert.equal(postCount, 1);
+    assert.equal(pushTestControl.calls().filter(call => call.method === "DELETE").length, 1);
 
     pushTestControl.emitTokenRotation({ type: "ios", data: "apns-after-disconnect" });
     await flush();
@@ -387,20 +390,17 @@ test("in-flight registerForPush does not clobber a newer rotation retry or degra
     assert.equal(await registerForPush(machineA), "registered");
     pushTestControl.clearCalls();
 
-    let releaseStaleRegisterPost!: () => void;
+    let releaseStaleRegisterFetch!: (value: { data: string }) => void;
     let failRotatedPosts = true;
-    pushTestControl.setTokenFetcher(async options => ({
-      data: options?.devicePushToken ? "ExponentPushToken[rot-newer]" : "ExponentPushToken[stale-register]",
-    }));
+    pushTestControl.setTokenFetcher(async options => {
+      if (options?.devicePushToken) return { data: "ExponentPushToken[rot-newer]" };
+      return await new Promise<{ data: string }>(resolve => {
+        releaseStaleRegisterFetch = resolve;
+      });
+    });
     pushTestControl.setApiHandler(async (_connection, _path, init) => {
       const token = (init?.body as { token?: string } | undefined)?.token;
-      if (token === "ExponentPushToken[stale-register]") {
-        await new Promise<void>(resolve => {
-          releaseStaleRegisterPost = resolve;
-        });
-        return {};
-      }
-      if (token === "ExponentPushToken[rot-newer]" && failRotatedPosts) {
+      if (init?.method !== "DELETE" && token === "ExponentPushToken[rot-newer]" && failRotatedPosts) {
         throw new Error("rotated post failed");
       }
       return {};
@@ -408,7 +408,7 @@ test("in-flight registerForPush does not clobber a newer rotation retry or degra
 
     const inFlightRegister = registerForPush(machineA);
     await flush();
-    assert.equal(typeof releaseStaleRegisterPost, "function");
+    assert.equal(typeof releaseStaleRegisterFetch, "function");
 
     pushTestControl.emitTokenRotation({ type: "android", data: "fcm-newer" });
     await flush();
@@ -418,26 +418,23 @@ test("in-flight registerForPush does not clobber a newer rotation retry or degra
     }
     assert.equal(getPushStates()["machine-a"], "degraded");
 
-    releaseStaleRegisterPost();
+    releaseStaleRegisterFetch({ data: "ExponentPushToken[stale-register]" });
     const returnedState = await inFlightRegister;
     await flush();
     assert.equal(returnedState, "degraded");
     assert.equal(getPushStates()["machine-a"], "degraded");
     assert.equal(pushTestControl.storedToken(), "ExponentPushToken[initial]");
 
-    let releaseSecondStalePost!: () => void;
-    pushTestControl.setTokenFetcher(async options => ({
-      data: options?.devicePushToken ? "ExponentPushToken[rot-retry-still-active]" : "ExponentPushToken[stale-register-2]",
-    }));
+    let releaseSecondStaleFetch!: (value: { data: string }) => void;
+    pushTestControl.setTokenFetcher(async options => {
+      if (options?.devicePushToken) return { data: "ExponentPushToken[rot-retry-still-active]" };
+      return await new Promise<{ data: string }>(resolve => {
+        releaseSecondStaleFetch = resolve;
+      });
+    });
     pushTestControl.setApiHandler(async (_connection, _path, init) => {
       const token = (init?.body as { token?: string } | undefined)?.token;
-      if (token === "ExponentPushToken[stale-register-2]") {
-        await new Promise<void>(resolve => {
-          releaseSecondStalePost = resolve;
-        });
-        return {};
-      }
-      if (token === "ExponentPushToken[rot-retry-still-active]" && failRotatedPosts) {
+      if (init?.method !== "DELETE" && token === "ExponentPushToken[rot-retry-still-active]" && failRotatedPosts) {
         throw new Error("first attempt fails");
       }
       return {};
@@ -445,10 +442,11 @@ test("in-flight registerForPush does not clobber a newer rotation retry or degra
 
     const secondInFlight = registerForPush(machineA);
     await flush();
+    assert.equal(typeof releaseSecondStaleFetch, "function");
     pushTestControl.emitTokenRotation({ type: "android", data: "fcm-retry-active" });
     await flush();
 
-    releaseSecondStalePost();
+    releaseSecondStaleFetch({ data: "ExponentPushToken[stale-register-2]" });
     await secondInFlight;
     await flush();
 

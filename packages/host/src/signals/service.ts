@@ -64,11 +64,12 @@ const SIGNALS_EVIDENCE_MODULE: EvidenceModule = {
 
 type Sealed =
   | { projectId: string; kind: "owner"; key: string; text: string }
-  | { projectId: string; kind: "ci-failure"; key: string; runId?: string; commit?: string; workflow?: string; checkName?: string; branch?: string }
+  | { projectId: string; kind: "ci-failure"; key: string; runId?: string; runIds?: string[]; commit?: string; workflow?: string; checkName?: string; branch?: string }
   | { projectId: string; kind: Exclude<CommitSignalKind, "ci-failure">; key: string; runId?: string; commit?: string };
 type Row = { seq: number; signal_id: string; kind: string; at: string; sealed: string };
 
-export type SignalInput = { projectId: string; kind: SignalKind; key: string; runId?: string; commit?: string; text?: string; workflow?: string; checkName?: string; branch?: string };
+export type SignalInput = { projectId: string; key: string; runId?: string; commit?: string; text?: string; workflow?: string; checkName?: string; branch?: string }
+  & ({ kind: "ci-failure"; runIds?: string[] } | { kind: Exclude<SignalKind, "ci-failure">; runIds?: never });
 
 const MAX_CI_FIELD_LENGTH = 200;
 const CI_FIELD = /^[^\x00-\x1f\x7f-\x9f]+$/;
@@ -106,7 +107,7 @@ export class SignalService {
     return this.recordAll([input])[0]!;
   }
 
-  recordAll(inputs: readonly SignalInput[]): RecordResult[] {
+  recordAll(inputs: readonly SignalInput[], options: { within?: (tx: EvidenceTx, results: RecordResult[]) => void } = {}): RecordResult[] {
     const checked = inputs.map(checkInput);
     const failed = (failure: "invalid" | "unavailable") => checked.map((input): RecordResult => ({ recorded: false, failure: input ? failure : "invalid" }));
     if (!checked.some(Boolean)) return failed("invalid");
@@ -116,6 +117,7 @@ export class SignalService {
     const written = this.store.tryWrite(tx => {
       results = checked.map((input): RecordResult => input ? insert(tx, input, at) : { recorded: false, failure: "invalid" });
       if (results.some(result => result.recorded)) tx.run(CAP_SQL);
+      return options.within?.(tx, results);
     });
     if (!written) return failed("unavailable");
     for (const result of results) {
@@ -228,21 +230,27 @@ export function outsideCommit(scan: Pick<AppliedScan, "continuous" | "commits" |
   return scan.commits.slice(from).some(commit => !attributed.has(commit.id));
 }
 
-function validCiField(value: string | undefined): string | undefined | null {
+function validCiField(value: string | undefined, maxLength = MAX_CI_FIELD_LENGTH): string | undefined | null {
   if (value === undefined) return undefined;
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
-  if (trimmed.length === 0 || trimmed.length > MAX_CI_FIELD_LENGTH || !CI_FIELD.test(trimmed)) return null;
+  if (trimmed.length === 0 || trimmed.length > maxLength || !CI_FIELD.test(trimmed)) return null;
   return trimmed;
 }
 
 function checkInput(input: SignalInput): Sealed | undefined {
   if (!input || typeof input !== "object") return undefined;
-  const { projectId, kind, key, runId, commit, text, workflow, checkName, branch } = input;
+  const { projectId, kind, key, runId, runIds, commit, text, workflow, checkName, branch } = input;
   const baseValid = typeof projectId === "string" && PROJECT_ID.test(projectId)
     && typeof kind === "string" && KINDS.has(kind)
     && typeof key === "string" && key.length <= MAX_SIGNAL_KEY_LENGTH && KEY.test(key);
   if (!baseValid) return undefined;
+  if (runIds !== undefined) {
+    if (kind !== "ci-failure" || !Array.isArray(runIds) || runIds.length < 2 || runIds[0] !== runId) return undefined;
+    for (const [i, id] of runIds.entries()) {
+      if (typeof id !== "string" || !RUN_ID.test(id) || (i > 0 && id <= runIds[i - 1])) return undefined;
+    }
+  }
   if (kind === "owner") {
     if (runId !== undefined || commit !== undefined || workflow !== undefined || checkName !== undefined || branch !== undefined) return undefined;
     if (typeof text !== "string" || text.trim().length === 0 || text.length > MAX_SIGNAL_TEXT_LENGTH) return undefined;
@@ -254,11 +262,12 @@ function checkInput(input: SignalInput): Sealed | undefined {
   if (kind === "ci-failure") {
     const cleanWorkflow = validCiField(workflow);
     const cleanCheckName = validCiField(checkName);
-    const cleanBranch = validCiField(branch);
+    const cleanBranch = validCiField(branch, 255);
     if (cleanWorkflow === null || cleanCheckName === null || cleanBranch === null) return undefined;
     return {
       projectId, kind: "ci-failure", key,
       ...(runId === undefined ? {} : { runId }),
+      ...(runIds === undefined ? {} : { runIds: [...runIds] }),
       ...(commit === undefined ? {} : { commit }),
       ...(cleanWorkflow === undefined ? {} : { workflow: cleanWorkflow }),
       ...(cleanCheckName === undefined ? {} : { checkName: cleanCheckName }),
@@ -273,15 +282,23 @@ function checkInput(input: SignalInput): Sealed | undefined {
   };
 }
 
+export function lookupSignal(db: EvidenceDb, input: Pick<SignalInput, "projectId" | "kind" | "key">) {
+  const dedup = db.index("signal", `${input.projectId}\u0000${input.kind}\u0000${input.key}`);
+  return { dedup, previous: priorSignal(db, input.projectId, dedup) };
+}
+
+function priorSignal(db: EvidenceDb, projectId: string, dedup: string): RecordResult | undefined {
+  const known = db.get<{ seq: number }>(`SELECT seq FROM ${KEYS} WHERE dedup=?`, dedup);
+  if (!known) return undefined;
+  const prior = db.get<Row>("SELECT seq, signal_id, kind, at, sealed FROM project_signals WHERE seq=?", known.seq);
+  if (!prior) return { recorded: false, failure: "gone" };
+  const signal = openSignal(db, prior, projectId);
+  return signal ? { recorded: false, signal } : { recorded: false, failure: "unavailable" };
+}
+
 function insert(tx: EvidenceTx, input: Sealed, at: string): RecordResult {
-  const dedup = tx.index("signal", `${input.projectId}\u0000${input.kind}\u0000${input.key}`);
-  const known = tx.get<{ seq: number }>(`SELECT seq FROM ${KEYS} WHERE dedup=?`, dedup);
-  if (known !== undefined) {
-    const prior = tx.get<Row>("SELECT seq, signal_id, kind, at, sealed FROM project_signals WHERE seq=?", known.seq);
-    if (prior === undefined) return { recorded: false, failure: "gone" };
-    const signal = openSignal(tx, prior, input.projectId);
-    return signal ? { recorded: false, signal } : { recorded: false, failure: "unavailable" };
-  }
+  const { dedup, previous } = lookupSignal(tx, input);
+  if (previous) return previous;
   const span = tx.get<{ low: number | null; high: number | null }>(`SELECT (SELECT min(seq) FROM ${KEYS}) AS low, (SELECT max(seq) FROM ${KEYS}) AS high`);
   if (span && span.low !== null && span.high !== null && span.high - span.low + 1 >= MAX_SIGNAL_KEYS
     && (tx.get<{ n: number }>(`SELECT count(*) AS n FROM ${KEYS}`)?.n ?? 0) >= MAX_SIGNAL_KEYS) return { recorded: false, failure: "full" };
@@ -326,9 +343,8 @@ function readPage(
 
 function openSignal(db: EvidenceDb, row: Row, projectId: string): ProjectSignal | undefined {
   try {
-    const sealed = db.open<Sealed>(TABLE, row.signal_id, row.sealed);
-    if (sealed.projectId !== projectId || sealed.kind !== row.kind || typeof sealed.key !== "string") return undefined;
-    if (sealed.kind === "owner" && typeof sealed.text !== "string") return undefined;
+    const sealed = checkInput(db.open<SignalInput>(TABLE, row.signal_id, row.sealed));
+    if (!sealed || sealed.projectId !== projectId || sealed.kind !== row.kind) return undefined;
     return toSignal(row.seq, row.signal_id, row.at, sealed);
   } catch {
     return undefined;
@@ -343,6 +359,7 @@ function toSignal(seq: number, id: string, at: string, sealed: Sealed): ProjectS
     return {
       seq, id, projectId: sealed.projectId, kind: "ci-failure", key: sealed.key, at,
       ...(sealed.runId === undefined ? {} : { runId: sealed.runId }),
+      ...(sealed.runIds === undefined ? {} : { runIds: sealed.runIds }),
       ...(sealed.commit === undefined ? {} : { commit: sealed.commit }),
       ...(sealed.workflow === undefined ? {} : { workflow: sealed.workflow }),
       ...(sealed.checkName === undefined ? {} : { checkName: sealed.checkName }),

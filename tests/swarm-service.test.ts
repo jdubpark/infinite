@@ -535,6 +535,7 @@ test("provider discovery keeps custom commands private and headless sessions use
     config.agents = { grok: { command: process.execPath, args: ["-e", 'console.log(JSON.stringify({type:"text",text:"direct output"}))'] } };
     Object.assign(config, { customDrivers: {
       external: { command: "fixture-driver", args: ["private-argument"], family: "claude", executionClass: "structured-headless" },
+      "remote-sdk": { command: "fixture-sdk", args: ["private-sdk"], executionClass: "api-sdk" },
     } });
   } });
   t.after(() => host.stop());
@@ -554,12 +555,14 @@ test("provider discovery keeps custom commands private and headless sessions use
     assert.ok(!drivers.some(d => d.id === "demo"));
     const custom = drivers.find(d => d.id === "external");
     assert.ok(custom && custom.configured && !custom.builtIn && custom.supportsStructuredStream);
-    assert.equal(custom.launchable, false);
+    assert.equal(custom.launchable, true);
     assert.equal(custom.ownerOnlyPrompts, true);
     assert.equal(custom.trust.supportsAutoMergeReview, false);
     assert.equal(custom.trust.usageCovered, false);
     assert.equal(custom.trust.defaultFamily, undefined);
     assert.doesNotMatch(JSON.stringify(custom), /fixture-driver|private-argument|"config"/);
+    const apiSdk = drivers.find(d => d.id === "remote-sdk");
+    assert.ok(apiSdk && apiSdk.configured && !apiSdk.builtIn && apiSdk.launchable === false);
   }
   const session = { provider: "grok", projectId, title: "Direct session" };
   for (const [fields, reason] of [
@@ -573,7 +576,8 @@ test("provider discovery keeps custom commands private and headless sessions use
     assert.equal(refusal.status, 400);
     assert.equal(refusal.body.error, reason);
   }
-  assert.equal((await api("/sessions", "owner", { ...session, provider: "external", requestId: randomUUID() })).status, 400);
+  assert.equal((await api("/sessions", "owner", { ...session, provider: "remote-sdk", requestId: randomUUID() })).status, 400);
+  assert.equal((await api("/sessions", "owner", { ...session, provider: "external", transport: "pty", requestId: randomUUID() })).status, 400);
   const target = { scope: "project", projectId };
   assert.equal((await api("/halt", "owner", { ...target, requestId: randomUUID() })).status, 200);
   const held = await api("/sessions", "owner", { ...session, requestId: randomUUID(), transport: "headless" });

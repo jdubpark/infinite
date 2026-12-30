@@ -344,7 +344,8 @@ coordinator, then each of its teams, then the teams still queued. A standalone
 team has its own block, and solo sessions share one. Standing goals (`◎`) and
 routines (`↻`) follow as text rows. Blocks that need you sort first, followed
 by blocks that have a fault or are blocked. A blocked team outside a mission and
-a goal needs you, and its note shows the host's block reason.
+a goal needs you, and its note shows the host's block reason. With a key that is
+not the owner's, the header and the notes name the owner in place of you.
 
 A team block starts with one title row. The row holds a trunk mark (`┃`) that
 is red when the team needs you, the title, and the stage track with the current

@@ -52,7 +52,10 @@ The count of work
 waiting on a person adds open team decisions outside missions and open mission
 decisions, so a run can wait on its owner while no agent holds a prompt. A
 blocked team outside a mission and a goal adds one, unless an open decision or a
-held prompt already counts the same owner action.
+held prompt already counts the same owner action. A paused team adds its open
+decision only when the host's `held` field says that the answer is taken. The
+clients write "waiting on you" on the owner's device and "waiting on the owner"
+on every other device.
 
 No state records completion, approval, or a merge. "Merge reported" is the
 delivery agent's report.

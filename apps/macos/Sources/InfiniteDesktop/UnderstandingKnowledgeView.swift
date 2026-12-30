@@ -422,8 +422,8 @@ struct UnderstandingKnowledgeView: View {
         return "\(app.activeID)|\(profile?.pinnedMachineID ?? app.activeID)|\(originHash)"
     }
     private var cacheCredential: String {
-        guard let active = app.active, let token = try? DeviceKeychain.read(active.id) else { return "unavailable" }
-        return SHA256.hash(data: Data(token.utf8)).map { String(format: "%02x", $0) }.joined()
+        guard let active = app.active, let secret = DeviceKeychain.credentialScope(for: active.id) else { return "unavailable" }
+        return SHA256.hash(data: Data(secret.utf8)).map { String(format: "%02x", $0) }.joined()
     }
     private func saveCache() async {
         guard cacheCredential != "unavailable" else { return }

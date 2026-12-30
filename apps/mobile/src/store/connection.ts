@@ -4,21 +4,49 @@ import { useSyncExternalStore } from "react";
 import { connectionKey, type Connection } from "../api/client";
 
 const PROFILES_KEY = "infinite.machines.v2";
+const PENDING_ENROLLMENTS_KEY = "infinite.pending-enrollments.v1";
+
+export type PendingEnrollment = {
+  id: string;
+  connection: Connection;
+  expectedMachineId: string;
+  expectedDeviceId: string;
+  expectedRole: "owner" | "controller" | "viewer";
+  expectedMachineLabel: string;
+  createdAt: string;
+};
+
 type SavedConnections = { active: string; profiles: Connection[] };
 const EMPTY: SavedConnections = { active: "", profiles: [] };
+const EMPTY_PENDING: PendingEnrollment[] = [];
 let snapshot: SavedConnections | undefined;
 let loading: Promise<SavedConnections> | undefined;
+let pendingSnapshot: PendingEnrollment[] | undefined;
+let pendingLoading: Promise<PendingEnrollment[]> | undefined;
 const listeners = new Set<() => void>();
+const pendingListeners = new Set<() => void>();
 
 function publish(saved: SavedConnections) {
   snapshot = saved;
   listeners.forEach(listener => listener());
 }
 
+function publishPending(pending: PendingEnrollment[]) {
+  pendingSnapshot = pending;
+  pendingListeners.forEach(listener => listener());
+}
+
 export function useConnections() {
   return useSyncExternalStore(
     listener => { listeners.add(listener); return () => listeners.delete(listener); },
     () => snapshot ?? EMPTY,
+  );
+}
+
+export function usePendingEnrollments() {
+  return useSyncExternalStore(
+    listener => { pendingListeners.add(listener); return () => pendingListeners.delete(listener); },
+    () => pendingSnapshot ?? EMPTY_PENDING,
   );
 }
 
@@ -31,8 +59,23 @@ export async function loadConnections(): Promise<SavedConnections> {
   return loading;
 }
 
+export async function loadPendingEnrollments(): Promise<PendingEnrollment[]> {
+  if (pendingSnapshot) return pendingSnapshot;
+  pendingLoading ??= (async () => {
+    const value = await SecureStore.getItemAsync(PENDING_ENROLLMENTS_KEY);
+    return value ? JSON.parse(value) as PendingEnrollment[] : EMPTY_PENDING;
+  })().then(entries => { publishPending(entries); return entries; }).finally(() => { pendingLoading = undefined; });
+  return pendingLoading;
+}
+
 async function persist(saved: SavedConnections) {
   await SecureStore.setItemAsync(PROFILES_KEY, JSON.stringify(saved), {
+    keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+  });
+}
+
+async function persistPending(entries: PendingEnrollment[]) {
+  await SecureStore.setItemAsync(PENDING_ENROLLMENTS_KEY, JSON.stringify(entries), {
     keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
   });
 }
@@ -42,10 +85,22 @@ function update(change: (saved: SavedConnections) => SavedConnections) {
   const next = writes.then(async () => {
     await loadConnections();
     const saved = change(snapshot ?? EMPTY);
-    publish(saved);
     await persist(saved);
+    publish(saved);
   });
   writes = next.catch(() => {});
+  return next;
+}
+
+let pendingWrites: Promise<void> = Promise.resolve();
+function updatePending(change: (entries: PendingEnrollment[]) => PendingEnrollment[]) {
+  const next = pendingWrites.then(async () => {
+    await loadPendingEnrollments();
+    const entries = change(pendingSnapshot ?? EMPTY_PENDING);
+    await persistPending(entries);
+    publishPending(entries);
+  });
+  pendingWrites = next.catch(() => {});
   return next;
 }
 
@@ -58,6 +113,33 @@ export async function saveConnection(connection: Connection) {
   const next = { ...connection, id: connection.id ?? Crypto.randomUUID() };
   await update(saved => ({ active: next.id, profiles: [...saved.profiles.filter(profile => connectionKey(profile) !== next.id), next] }));
   return next;
+}
+
+export async function updateSavedConnection(connection: Connection) {
+  const key = connectionKey(connection);
+  await update(saved => {
+    if (!saved.profiles.some(profile => connectionKey(profile) === key)) return saved;
+    return {
+      ...saved,
+      profiles: saved.profiles.map(profile => connectionKey(profile) === key ? connection : profile),
+    };
+  });
+  return connection;
+}
+
+export async function savePendingEnrollment(entry: PendingEnrollment): Promise<PendingEnrollment> {
+  await updatePending(entries => [...entries.filter(item => item.id !== entry.id), entry]);
+  return entry;
+}
+
+export async function clearPendingEnrollment(id: string): Promise<void> {
+  await updatePending(entries => entries.filter(item => item.id !== id));
+}
+
+export async function promotePendingEnrollment(id: string, activeConnection: Connection): Promise<Connection> {
+  const saved = await saveConnection(activeConnection);
+  await clearPendingEnrollment(id);
+  return saved;
 }
 
 export async function selectConnection(id: string) {
@@ -73,14 +155,13 @@ export function clearConnection(id?: string) {
     const profiles = saved.profiles.filter(profile => connectionKey(profile) !== key);
     return { active: profiles.some(profile => connectionKey(profile) === saved.active) ? saved.active : profiles[0] ? connectionKey(profiles[0]) : "", profiles };
   };
-  if (snapshot && target) publish(remove(snapshot, target));
   const next = writes.then(async () => {
     await loadConnections();
     if (!snapshot) return;
     const key = target ?? snapshot.active;
     const saved = key && snapshot.profiles.some(profile => connectionKey(profile) === key) ? remove(snapshot, key) : snapshot;
-    publish(saved);
     await persist(saved);
+    publish(saved);
   });
   writes = next.catch(() => {});
   return next;

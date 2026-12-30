@@ -1,6 +1,11 @@
 import Foundation
 
 public actor RemoteClient {
+    private enum AuthMode: Sendable {
+        case v1(String)
+        case v2(RemoteAuthV2)
+    }
+
     private struct OutboundFrame: Sendable {
         let payload: String
         let completion: CheckedContinuation<Void, Error>?
@@ -18,6 +23,7 @@ public actor RemoteClient {
         let session: URLSession
         let socket: URLSessionWebSocketTask
         var cipher: RemoteCipher
+        var openedResponses: UInt64 = 0
         var pending: [String: CheckedContinuation<JSON, Error>] = [:]
         var deadlines: [String: Task<Void, Never>] = [:]
         var streams: [String: @Sendable (JSON) -> Void] = [:]
@@ -58,16 +64,24 @@ public actor RemoteClient {
 
     public let clientID = UUID().uuidString.lowercased()
     private let profile: HostProfile
-    private let token: String
+    private let authMode: AuthMode
+    private let access: RemoteAccessCredentials?
     private var state: ConnectionState = .idle
     private var requestCounter = 0
     private var operationCorrelationSupported = false
     private var negotiatedChannelID: UUID?
     private var onCapabilitiesChanged: (@Sendable (Bool) -> Void)?
 
-    public init(profile: HostProfile, token: String) {
+    public init(profile: HostProfile, token: String, access: RemoteAccessCredentials? = nil) {
         self.profile = profile
-        self.token = token
+        self.authMode = .v1(token)
+        self.access = access
+    }
+
+    public init(profile: HostProfile, auth: RemoteAuthV2, access: RemoteAccessCredentials? = nil) {
+        self.profile = profile
+        self.authMode = .v2(auth)
+        self.access = access
     }
 
     public func setOperationCorrelationSupported(_ supported: Bool) {
@@ -116,7 +130,7 @@ public actor RemoteClient {
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 7 * 24 * 60 * 60
         let session = URLSession(configuration: config)
-        let socket = session.webSocketTask(with: try profile.socketURL())
+        let socket = session.webSocketTask(with: try profile.webSocketRequest(access: access))
         socket.maximumMessageSize = 8 * 1024 * 1024 + 4096
         guard case .connecting(let current) = state, current.id == connecting.id else {
             socket.cancel(with: .goingAway, reason: nil)
@@ -126,19 +140,31 @@ public actor RemoteClient {
         connecting.session = session
         connecting.socket = socket
         socket.resume()
-        let handshake = try RemoteHandshake(token: token, machineID: profile.relayMachineID ?? "")
-        try await socket.send(.string(String(decoding: handshake.hello.data(), as: UTF8.self)))
-        let welcome: JSON = try await withThrowingTaskGroup(of: JSON.self) { group in
-            group.addTask { try await Self.receive(socket) }
-            group.addTask {
-                try await Task.sleep(nanoseconds: 10_000_000_000)
-                socket.cancel(with: .goingAway, reason: nil)
-                throw DesktopError("The server did not authenticate in time.")
+        let cipher: RemoteCipher
+        switch authMode {
+        case .v1(let token):
+            let handshake = try RemoteHandshake(token: token, machineID: profile.relayMachineID ?? "")
+            try await socket.send(.string(String(decoding: handshake.hello.data(), as: UTF8.self)))
+            let welcome = try await Self.receiveWithTimeout(socket)
+            if let refusal = RemoteRefusal.parse(welcome) {
+                throw refusal.desktopError()
             }
-            defer { group.cancelAll() }
-            return try await group.next()!
+            cipher = try handshake.accept(welcome, pinnedMachineID: profile.pinnedMachineID)
+        case .v2(let auth):
+            guard let machineID = (profile.relayMachineID ?? profile.pinnedMachineID)?.lowercased(),
+                  Ed25519KeyValidation.isLowerUUID(machineID) else {
+                throw DesktopError("Remote v2 connections require a pinned machine identifier.", code: "identity-failed")
+            }
+            let handshake = try RemoteHandshakeV2(auth: auth, machineID: machineID)
+            try await socket.send(.string(String(decoding: handshake.hello.data(), as: UTF8.self)))
+            let welcome = try await Self.receiveWithTimeout(socket)
+            if let refusal = RemoteRefusal.parse(welcome) {
+                throw refusal.desktopError()
+            }
+            let accepted = try handshake.accept(welcome)
+            try await socket.send(.string(String(decoding: accepted.auth.data(), as: UTF8.self)))
+            cipher = accepted.cipher
         }
-        let cipher = try handshake.accept(welcome, pinnedMachineID: profile.pinnedMachineID)
         guard case .connecting(let currentAfter) = state, currentAfter.id == connecting.id else {
             socket.cancel(with: .goingAway, reason: nil)
             session.invalidateAndCancel()
@@ -191,6 +217,19 @@ public actor RemoteClient {
         state = .open(channel)
     }
 
+    private static func receiveWithTimeout(_ socket: URLSessionWebSocketTask) async throws -> JSON {
+        try await withThrowingTaskGroup(of: JSON.self) { group in
+            group.addTask { try await Self.receive(socket) }
+            group.addTask {
+                try await Task.sleep(nanoseconds: 10_000_000_000)
+                socket.cancel(with: .goingAway, reason: nil)
+                throw DesktopError("The server did not authenticate in time.")
+            }
+            defer { group.cancelAll() }
+            return try await group.next()!
+        }
+    }
+
     private static func receive(_ socket: URLSessionWebSocketTask) async throws -> JSON {
         switch try await socket.receive() {
         case .string(let string): return try JSON.parse(Data(string.utf8))
@@ -200,7 +239,11 @@ public actor RemoteClient {
 
     private func received(_ frame: JSON, channelID: UUID) throws {
         guard case .open(let channel) = state, channel.id == channelID else { return }
+        if channel.openedResponses == 0, let refusal = RemoteRefusal.parse(frame) {
+            throw refusal.desktopError()
+        }
         let message = try channel.cipher.open(frame)
+        channel.openedResponses += 1
         if message["type"].string == "terminal-event" || message["type"].string == "terminal-closed" {
             let stream = message["streamId"].string
             if let handler = channel.streams[stream] {
@@ -256,7 +299,9 @@ public actor RemoteClient {
         if fields["type"]?.string == "events-open" { channel.openingEventStreams.insert(id) }
         var object = fields
         object["id"] = .string(id)
-        object["token"] = .string(token)
+        if case .v1(let token) = authMode {
+            object["token"] = .string(token)
+        }
         let frame = try channel.cipher.seal(.object(object))
         let encoded = String(decoding: try frame.data(), as: UTF8.self)
         let channelID = channel.id
@@ -400,7 +445,9 @@ public actor RemoteClient {
         requestCounter += 1
         var object = fields
         object["id"] = .string(String(requestCounter))
-        object["token"] = .string(token)
+        if case .v1(let token) = authMode {
+            object["token"] = .string(token)
+        }
         let encoded = String(decoding: try channel.cipher.seal(.object(object)).data(), as: UTF8.self)
         try await withCheckedThrowingContinuation { continuation in
             if case .terminated = channel.outboundContinuation.yield(OutboundFrame(payload: encoded, completion: continuation)) {
@@ -444,8 +491,11 @@ public actor RemoteClient {
             channel.session.invalidateAndCancel()
             let waiters = Array(channel.pending.values)
             channel.pending.removeAll()
+            let resumeError: Error = error is DesktopError
+                ? error
+                : DesktopError("Connection interrupted. A pending send may have been delivered. Check the session before retrying.", code: "delivery-unknown")
             for waiter in waiters {
-                waiter.resume(throwing: DesktopError("Connection interrupted. A pending send may have been delivered. Check the session before retrying.", code: "delivery-unknown"))
+                waiter.resume(throwing: resumeError)
             }
             for task in channel.deadlines.values { task.cancel() }
             channel.deadlines.removeAll()

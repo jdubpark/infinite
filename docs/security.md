@@ -1024,7 +1024,9 @@ Limits that remain:
   tier. The host reads a literal shell body (`sh -c '...'`) to three layers
   and applies a wrapper's working directory (`env -C`, `sudo -D`, `cd`). A
   deeper body, a body that the outer shell expands, and a directory that the
-  text does not establish are raised. A wrapper that the host does not know
+  text does not establish are raised. A `cd` that leads to a path of more than
+  4,096 characters counts as such a directory.
+  A wrapper that the host does not know
   is raised when its words contain a command that a class rule names; that
   search is bounded, and a request past its bounds is raised too. Options
   between a program and its subcommand do not hide the subcommand. Interpreter

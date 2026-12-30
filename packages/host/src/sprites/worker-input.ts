@@ -58,6 +58,7 @@ export class SpriteInputs {
   readonly receipts = new Map<string, StoredReceipt>();
   private readonly restored = new Map<string, Delivery>();
   private readonly stops = new Set<string>();
+  private stopSeen = false;
   private readonly waiting = new Set<() => void>();
   private readonly tracer: ConformanceTracer;
   private readonly sessionId: string;
@@ -68,6 +69,8 @@ export class SpriteInputs {
     this.sessionId = sessionId;
     this.epoch = epoch;
   }
+
+  hasStop() { return this.stopSeen; }
 
   offline() {
     for (const release of this.waiting) release();
@@ -85,7 +88,10 @@ export class SpriteInputs {
       const message = data.op === "input" && data.submit && typeof data.text === "string" ? data.text : undefined;
       this.receipts.set(requestId, receipt);
       this.restored.set(requestId, { receipt, message });
-      if (data.op === "stop") this.stops.add(requestId);
+      if (data.op === "stop") {
+        this.stops.add(requestId);
+        this.stopSeen = true;
+      }
       if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.input-restored", {
         requestId, state: "uncertain", frame: null, final: false,
       });

@@ -9,6 +9,11 @@ const hopHeaders = [
   "te", "trailer", "transfer-encoding", "upgrade",
 ];
 
+export interface ForwardGatewayOptions {
+  onActivity?: () => void;
+  track?: Set<() => void>;
+}
+
 function headers(message: IncomingMessage, toPlatform = false) {
   const skip = new Set(hopHeaders);
   for (const value of message.headersDistinct.connection ?? []) {
@@ -36,7 +41,13 @@ function gatewayPath(url: string, allowed: ReadonlySet<string>) {
   return "/v1/gateway/custom_api/" + match[1] + rest + (match[3] ?? "");
 }
 
-export function forwardGateway(req: IncomingMessage, res: ServerResponse, allowed: ReadonlySet<string>, agent?: Agent) {
+export function forwardGateway(
+  req: IncomingMessage,
+  res: ServerResponse,
+  allowed: ReadonlySet<string>,
+  agent?: Agent,
+  options?: ForwardGatewayOptions,
+) {
   const path = gatewayPath(req.url ?? "", allowed);
   if (!path) return res.writeHead(404, { "X-Infinite-Gateway-Rejected": "1" }).end();
   const length = req.headers["content-length"];
@@ -47,23 +58,29 @@ export function forwardGateway(req: IncomingMessage, res: ServerResponse, allowe
     transform(chunk: Buffer, _encoding, done) {
       size += chunk.length;
       if (size > maxRequest) done(new Error("Gateway request too large"));
-      else done(null, chunk);
+      else {
+        options?.onActivity?.();
+        done(null, chunk);
+      }
     },
   });
   let upstream: ClientRequest;
   let response: IncomingMessage | undefined;
   let closed = false;
+  const abort = () => stop(503);
   function stop(status?: number) {
     if (closed) return;
     closed = true;
+    options?.track?.delete(abort);
     req.unpipe(body);
     body.destroy();
     upstream?.destroy();
     response?.destroy();
     if (!status || res.destroyed || res.writableEnded) return;
     if (res.headersSent) res.destroy();
-    else res.writeHead(status, { Connection: "close" }).end();
+    else res.writeHead(status, { Connection: "close", ...(status === 503 ? { "X-Infinite-Watchdog-Expired": "1" } : {}) }).end();
   }
+  options?.track?.add(abort);
 
   try {
     const fields = headers(req, true);
@@ -74,6 +91,7 @@ export function forwardGateway(req: IncomingMessage, res: ServerResponse, allowe
       try {
         if (closed) return incoming.destroy();
         response = incoming;
+        incoming.on("data", () => options?.onActivity?.());
         incoming.once("error", () => stop(502));
         res.writeHead(incoming.statusCode ?? 502, headers(incoming));
         incoming.pipe(res);

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { SpriteCheckUnavailable, type SpriteCheckReceipt, type SpriteCheckSession } from "./sprites/check-run.js";
 import { redactCheckCommand } from "./sprites/guest-input.js";
 import type { SpritesService } from "./sprites/service.js";
-import { checkCurrent, runCheckCommands, type CheckBatch, type CheckIdentity, type VerificationCommand } from "./team-check-batch.js";
+import { checkCurrent, DEFAULT_CHECK_MINUTES, runCheckCommands, type CheckBatch, type CheckIdentity, type VerificationCommand } from "./team-check-batch.js";
 import type { ConsumerHost } from "./team-consumer.js";
 import { timestamp } from "./team-kernel.js";
 import type { TeamCommand, TeamRun } from "./team-types.js";
@@ -44,6 +44,7 @@ export async function runSpriteChecks(input: {
       checkId: randomUUID(), runId: run.id, projectId: run.projectId, cwd: run.workspace, commit: head,
       commands: commands.map(entry => entry.command), imageSetup, prefix: host.prefixFor(run),
       assertPath: cwd => host.assertRunPath(stored, cwd), signal,
+      timeoutMs: (host.config.teams?.checkMinutes ?? DEFAULT_CHECK_MINUTES) * 60_000,
     });
   } catch (error) {
     if (!(error instanceof SpriteCheckUnavailable)) throw error;

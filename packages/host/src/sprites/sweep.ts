@@ -1,8 +1,9 @@
 import { NOOP_TRACER, type ConformanceTracer } from "../conformance/trace.js";
 import { mapConcurrent } from "../keyed-queue.js";
 import type { SpritesConfig } from "./config.js";
+import { isUnexpectedSuspend, type SpriteIdleBreaker } from "./idle-breaker.js";
 import { isGeneratedSpriteName, type SpriteLedger } from "./ledger.js";
-import type { SpritesApi, SpriteSummary } from "./types.js";
+import { isSuspendedSpriteStatus, type SpritesApi, type SpriteSummary } from "./types.js";
 
 export class SpriteOwnershipError extends Error {
   constructor() {
@@ -26,6 +27,7 @@ export class SpriteSweep {
 
   private readonly tracer: ConformanceTracer;
   private readonly sessionIdFor?: (name: string) => string | undefined;
+  private readonly idleBreaker?: Pick<SpriteIdleBreaker, "trip">;
 
   constructor(
     private readonly config: SpritesConfig,
@@ -36,10 +38,16 @@ export class SpriteSweep {
     private readonly held: (name: string) => boolean = () => false,
     private readonly reconcileMember?: (name: string, missing: boolean) => Promise<void>,
     tracer: ConformanceTracer = NOOP_TRACER,
-    sessionIdFor?: (name: string) => string | undefined,
+    sessionIdFor?: ((name: string) => string | undefined) | Pick<SpriteIdleBreaker, "trip">,
+    idleBreaker?: Pick<SpriteIdleBreaker, "trip">,
   ) {
     this.tracer = tracer;
-    this.sessionIdFor = sessionIdFor;
+    if (typeof sessionIdFor === "function") {
+      this.sessionIdFor = sessionIdFor;
+      this.idleBreaker = idleBreaker;
+    } else {
+      this.idleBreaker = sessionIdFor ?? idleBreaker;
+    }
   }
 
   start() {
@@ -65,7 +73,8 @@ export class SpriteSweep {
       const cutoff = now - orphanGraceMinutes * 60_000;
       const sprites = await this.api.listSprites(namePrefix);
       if (this.closed) return;
-      const present = new Set(sprites.map(sprite => sprite.name));
+      const byName = new Map(sprites.map(sprite => [sprite.name, sprite]));
+      const present = new Set(byName.keys());
       const remove = new Set<string>();
       const records = this.ledger.activeRecords();
       const inUse = new Set(records.map(record => record.source));
@@ -80,13 +89,45 @@ export class SpriteSweep {
       const reconcileMember = this.reconcileMember;
       if (reconcileMember) {
         const live = records.filter(record => record.state === "live" && record.owner.kind === "team-member");
-        members = mapConcurrent(live, MEMBER_RECONCILE_CONCURRENCY, async ({ name }) => {
+        members = mapConcurrent(live, MEMBER_RECONCILE_CONCURRENCY, async record => {
+          const { name, owner } = record;
           try {
             if (this.closed || this.held(name)) return;
+            const summary = byName.get(name);
+            if (summary && isSuspendedSpriteStatus(summary.status)) {
+              const lastTransportMs = record.watchdog?.lastTransportAt ? Date.parse(record.watchdog.lastTransportAt) : 0;
+              const idleTimeoutMs = record.idlePolicy?.mode === "suspend" ? record.idlePolicy.idleTimeoutMs : undefined;
+              const unexpected = lastTransportMs > 0 && isUnexpectedSuspend(summary.status, idleTimeoutMs, lastTransportMs, now);
+              if (unexpected) {
+                this.idleBreaker?.trip({
+                  spriteName: name,
+                  observedStatus: summary.status,
+                  idleTimeoutMs,
+                  at: new Date(now).toISOString(),
+                });
+              }
+              if (this.tracer.enabled) {
+                this.tracer.record("sprite-substrate", name, "substrate.suspended", {
+                  spriteName: name,
+                  observedStatus: summary.status,
+                  duringActiveLink: unexpected,
+                });
+              }
+            }
             const missing = !present.has(name) && await this.api.getSprite(name) === undefined;
             if (this.closed) return;
             if (missing) {
               if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionIdFor?.(name) ?? name, "sprite.lookup", { attempt: 0, name, result: "absent" });
+              if (owner.kind === "team-member") {
+                if (this.tracer.enabled) {
+                  this.tracer.record("sprite-substrate", name, "sprite.absence-confirmed", {
+                    spriteName: name,
+                    runId: owner.runId,
+                    memberId: owner.memberId,
+                    source: "sweep",
+                  });
+                }
+              }
             }
             if (!this.held(name)) await reconcileMember(name, missing);
           } catch {

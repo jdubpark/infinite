@@ -1,6 +1,7 @@
 import type { TeamRole } from "../team-role.js";
 import type { TeamMemberSavedWork } from "../team-state-schemas.js";
 import { SPRITE_HOME, SPRITE_WORK } from "./launch-spec.js";
+import type { SpriteWatchdogState } from "./types.js";
 
 export const SPRITE_SCRATCH = SPRITE_HOME + "/scratch";
 export const SPRITE_MEMBER_ROLES = ["project-manager", "scout", "implementer", "integrator", "reviewer"] as const satisfies readonly TeamRole[];
@@ -16,6 +17,8 @@ export interface SpriteMemberPlacement {
   hostSave?: Exclude<TeamMemberSavedWork, { state: "lost" }>;
   scratchIssue?: "truncated" | "unavailable";
   collected?: Pick<SpriteCollectManifest, "head" | "tree">;
+  watchdog?: SpriteWatchdogState;
+  idlePolicy?: { mode: "off" | "suspend"; idleTimeoutMs?: number };
 }
 
 export interface SpriteCollectManifest {

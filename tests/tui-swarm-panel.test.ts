@@ -162,7 +162,7 @@ async function everyClient(t: Parameters<typeof openPanels>[0]) {
   Object.assign(solo, { usage: priced(0, 2) });
   const question = { question: "Proceed?", options: [], createdAt: new Date(now).toISOString() };
   fixture.teams.push({ ...run, id: randomUUID(), title: "lost-subteam", missionId: randomUUID(), status: "implementing", members: [], decisions: [{ ...question, id: "d-sub", revision: run.revision }], usage: { total: priced(0, 0) } });
-  fixture.missions.push({ ...heldMission(), canAnswerPaused: true, decisions: [{ ...question, id: "d-held" }], usage: { total: priced(2.25, 4), unmeasuredMembers: 0 } });
+  fixture.missions.push({ ...heldMission(), createdAt: new Date(now - 60_000).toISOString(), canAnswerPaused: true, decisions: [{ ...question, id: "d-held" }], usage: { total: priced(2.25, 4), unmeasuredMembers: 0 } });
   fixture.missions.push({ ...heldMission("parked-rollout"), decisions: [{ ...question, id: "d-parked" }] });
 
   const snapshot = await modelOf(fixture);
@@ -208,10 +208,12 @@ test("a held mission and a team of an unread mission count only the decisions th
   assert.match(lines[line("held-rollout")]!, /\$2\.25/);
   assert.ok(line("held-rollout") < line("lost-subteam") && line("held-rollout") < line("parked-rollout"), command);
   assert.equal(command.split("Proceed?").length, 2, "only the question that takes an answer is shown");
-  await ui.shows("· 2 waiting on you ·");
+  await ui.shows("· 2 waiting on you ·", "parked-rollout");
+  const drawn = ui.screen().split("\n"), row = (title: string) => drawn.findIndex(text => text.includes(title) && text.trimEnd().endsWith("paused"));
+  assert.ok(row("held-rollout") >= 0 && row("held-rollout") < row("parked-rollout"), ui.screen());
   await ui.select(`mission:${held!.id}`, "held-rollout (mission, paused) · 1 waiting on you · $2.25");
   await ui.select(`mission:${parked!.id}`, "parked-rollout (mission, paused) · cost not measured");
-  assert.deepEqual(phone.held.map(row => row.detail), ["Paused · 1 waiting on you · $2.25", "Paused"]);
+  assert.deepEqual(phone.held.map(row => row.detail), ["Paused", "Paused · 1 waiting on you · $2.25"]);
   assert.equal(phone.lanes.sections.flatMap(section => section.units).find(unit => unit.title === "lost-subteam")?.waiting, 0);
 });
 

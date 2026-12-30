@@ -26,32 +26,39 @@ async function answerFirstThenDraftSecond(t: TestContext) {
   const directory = mkdtempSync(join(tmpdir(), "draft-owner-"));
   let projectId = "repo";
   const store = (scope: string) => localDraftStore(join(directory, "client.json"), { origin: "http://127.0.0.1", token: "fixture-token", sessionId: scope, projectId }, () => {});
-  const [stdin, stdout, abort] = [new MockTtyInput(), new MockTtyOutput(120, 36), new AbortController()];
+  let stdin: MockTtyInput, stdout: MockTtyOutput, close: () => Promise<void>;
   const replies: { settle: (value: unknown) => void; refuse: (error: Error) => void }[] = [];
   const mock = makeMockApi({
     onGet: path => path === "/decision-queue" ? { decisions: [first, second] } : undefined,
     onPost: () => new Promise((settle, refuse) => { replies.push({ settle, refuse }); }),
   });
   let state: WorkbenchState | null = null;
-  const run = runWorkbenchLoop({
-    api: mock.api, stdin, stdout, role: "owner", activeProjectId: "project", projects: [{ id: "project", name: "Project", repoProjectIds: ["repo"] }],
-    initialWorkspace: "decisions", probeAppearance: false, installSignalHandlers: false, signal: abort.signal, env: {},
-    onStateChange: next => { state = next; }, draftStoreFactory: store,
-  });
-  const close = async () => { abort.abort(); await run; };
-  t.after(async () => { await close(); rmSync(directory, { recursive: true, force: true }); });
   const shows = (text: string) => waitForCondition(() => stdout.vt.text().includes(text)).catch(() => assert.fail(`The screen does not show ${text}:\n${stdout.vt.text()}`));
+  const start = async () => {
+    const abort = new AbortController();
+    [stdin, stdout, state] = [new MockTtyInput(), new MockTtyOutput(120, 36), null];
+    const run = runWorkbenchLoop({
+      api: mock.api, stdin, stdout, role: "owner", activeProjectId: "project", projects: [{ id: "project", name: "Project", repoProjectIds: ["repo"] }],
+      initialWorkspace: "decisions", probeAppearance: false, installSignalHandlers: false, signal: abort.signal, env: {},
+      onStateChange: next => { state = next; }, draftStoreFactory: store,
+    });
+    close = async () => { abort.abort(); await run; };
+    await waitForCondition(() => Boolean(state?.freshness.mutationsAllowed && state.decisions.decisions.length === 2));
+    await shows("Which host?");
+  };
+  t.after(async () => { await close(); rmSync(directory, { recursive: true, force: true }); });
   const send = (text: string) => stdin.send(text);
   const move = async (key: "j" | "k", text: string) => { send(escape); send(key); await shows(text); };
-  await waitForCondition(() => Boolean(state?.freshness.mutationsAllowed && state.decisions.decisions.length === 2));
-  await shows("Which host?");
+  await start();
   send("cUse the staging host\r");
   await waitForCondition(() => replies.length === 1);
   await move("j", "Which day?");
   send("cWait for Monday");
   await shows("Wait for Monday");
   return {
-    replies, close, shows, send, move,
+    replies, shows, send, move,
+    close: () => close(),
+    restart: async () => { await close(); await start(); },
     useProject: (id: string) => { projectId = id; },
     state: () => state!,
     posts: () => mock.requests.filter(request => request.method === "POST").map(request => ({ path: request.path, ...request.body as { requestId: string; text: string } })),
@@ -118,6 +125,53 @@ test("an unconfirmed answer stays locked until its retry is confirmed, also when
   await ui.close();
   assert.equal(ui.stored(first), undefined);
   assert.deepEqual(ui.stored(second), ["draft", "Wait for Monday"]);
+});
+
+async function retryUnconfirmedAnswer(t: TestContext) {
+  const ui = await answerFirstThenDraftSecond(t);
+  ui.replies[0]!.refuse(Object.assign(new Error("Input delivery may be uncertain."), { status: 502, code: "delivery-unknown" }));
+  await waitForCondition(() => ui.state().mutations.entries[decisionTargetKey(first.key)]?.state === "uncertain");
+  await ui.move("k", "Use the staging host");
+  ui.send("\r");
+  await waitForCondition(() => ui.replies.length === 2);
+  return ui;
+}
+
+for (const refusal of [
+  Object.assign(new Error("Control changed or expired."), { status: 409, code: "control-lost" }),
+  Object.assign(new Error("This device may not answer."), { status: 403 }),
+]) {
+  test(`a retry refused with HTTP ${refusal.status} keeps the unconfirmed answer locked, also after a restart`, async t => {
+    const ui = await retryUnconfirmedAnswer(t);
+    const { requestId } = ui.posts()[0]!;
+    ui.replies[1]!.refuse(refusal);
+    await ui.shows(refusal.message);
+    ui.send("\r");
+    await waitForCondition(() => ui.replies.length === 3);
+    assert.deepEqual(ui.posts().map(post => post.requestId), [requestId, requestId, requestId]);
+    ui.replies[2]!.refuse(refusal);
+    await ui.shows(refusal.message);
+    await ui.restart();
+    await ui.shows(`Delivery unconfirmed (req ${requestId.slice(0, 8)})`);
+    ui.send("c\r");
+    assert.equal(ui.state().statusMessage, "Draft send is unconfirmed. Press Ctrl+R to mark unsent or Ctrl+X to discard.");
+    assert.equal(ui.posts().length, 3);
+  });
+}
+
+test("only a receipt that knows what happened settles a retried answer", async t => {
+  const ui = await retryUnconfirmedAnswer(t);
+  ui.replies[1]!.settle({ state: "uncertain", result: "refused", seq: 3 });
+  await waitForCondition(() => ui.state().mutations.entries[decisionTargetKey(first.key)]?.state === "uncertain");
+  ui.send("\r");
+  await waitForCondition(() => ui.replies.length === 3);
+  ui.replies[2]!.settle({ state: "delivered", result: "still-open", seq: 3 });
+  await waitForCondition(() => Object.keys(ui.state().mutations.entries).length === 0);
+  ui.send("c, please\r");
+  await waitForCondition(() => ui.replies.length === 4);
+  const ids = ui.posts().map(post => post.requestId);
+  assert.deepEqual([ids[1], ids[2], ids[3] === ids[0]], [ids[0], ids[0], false]);
+  assert.equal(ui.posts()[3]!.text, "Use the staging host, please");
 });
 
 for (const [key, name] of [["\x18", "discarded"], ["\x12", "marked unsent"]] as const) {

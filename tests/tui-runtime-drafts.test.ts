@@ -455,7 +455,7 @@ test("a departed decision takes priority over an older unconfirmed mission", asy
   await waitForCondition(() => Object.values(ui.state().mutations.entries).some(e => e.kind === "mission-create" && e.state === "uncertain"));
   const mission = ui.posts()[0]!;
   const { requestId } = mission.body as { requestId: string };
-  const other = `▲ Delivery unconfirmed (req ${requestId.slice(0, 8)}) · check its result before sending again`;
+  const other = `▲ Delivery unconfirmed (req ${requestId.slice(0, 8)}) · check its result before sending again · Ctrl+X in the composer releases it`;
   ui.send(escape);
   assert.equal(ui.receipt(), other);
   const { prefix, post } = await ui.failAnswer(a);
@@ -470,6 +470,12 @@ test("a departed decision takes priority over an older unconfirmed mission", asy
   assert.deepEqual(Object.values(ui.state().mutations.entries).map(e => e.requestId), [requestId]);
   assert.equal(ui.receipt(), other);
   assert.deepEqual(ui.posts(), [mission, post]);
+  ui.send("/mission Review the docs\x18");
+  assert.deepEqual(ui.state().mutations.entries, {});
+  ui.send("\r");
+  await waitForCondition(() => ui.posts().length === 3);
+  const next = ui.posts()[2]!.body as { requestId: string; objective: string };
+  assert.deepEqual([next.objective, next.requestId === requestId], ["Review the docs", false]);
 });
 
 test("locked drafts offer mark unsent and discard only in composer focus", async t => {

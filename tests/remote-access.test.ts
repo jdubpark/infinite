@@ -418,6 +418,12 @@ test("remote access rejects wrong keys, revoked keys, privileged paths and exces
     assert.deepEqual(await client.request("/projects", { body: { repository: "example/product" } }), { count: 25, method: "POST", path: "/api/projects" });
     runner.oversized();
     await assert.rejects(client.request("/me"), (error: RemoteError) => error.status === 413 && error.code === "response-too-large");
+    runner.oversized();
+    await assert.rejects(client.request("/projects", { body: { repository: "example/product" } }), (error: RemoteError) => {
+      assert.deepEqual([error.status, error.code], [502, "delivery-unknown"]);
+      assert.match(error.message, /exceeds the remote limit/);
+      return true;
+    });
     const beforeRevoke = runner.requests.length;
     runner.config.tokens.splice(0);
     await assert.rejects(client.request("/me"), (error: RemoteError) => error.code === "disconnected");

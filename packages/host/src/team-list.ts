@@ -81,7 +81,7 @@ export type TeamListMember = Pick<ViewMember, "memberId" | "sessionId" | "role" 
 export type TeamListTask = Pick<ViewTask, "id" | "title" | "status" | "paths" | "dependsOn" | "memberId" | "changedPaths" | "ownerRating">;
 
 export type TeamListItem = Pick<TeamView, "id" | "projectId" | "provider" | "title" | "status" | "revision" | "parallelism" | "createdAt" | "updatedAt" | "lastActivityAt"
-  | "workspace" | "branch" | "baseCommit" | "headCommit" | "reason" | "missionId" | "permissionsRevokedAt" | "decisions" | "workers" | "waitReasons" | "resumable" | "continuable"> & {
+  | "workspace" | "branch" | "baseCommit" | "headCommit" | "reason" | "missionId" | "permissionsRevokedAt" | "decisions" | "workers" | "waitReasons" | "resumable" | "continuable" | "held"> & {
   members: TeamListMember[];
   tasks: TeamListTask[];
   checks: Pick<TeamView["checks"][number], "command" | "phase" | "status" | "revision">[];
@@ -145,6 +145,7 @@ function projectItem(view: Pick<TeamView, keyof TeamListItem>): TeamListItem {
   return {
     id, projectId, provider, title, status, revision, parallelism, createdAt, updatedAt, lastActivityAt, workspace, branch, baseCommit, headCommit, reason,
     missionId, permissionsRevokedAt, decisions, workers, waitReasons: listWaitReasons(waitReasons), resumable, continuable,
+    held: view.held,
     members: view.members.map(memberRow),
     tasks: view.tasks.map(taskRow),
     checks: view.checks.map(check => ({ command: check.command, phase: check.phase, status: check.status, revision: check.revision })),

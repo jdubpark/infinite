@@ -156,6 +156,7 @@ export class TeamViews {
       checks: run.checks.map(({ scan: _scan, ...check }) => check),
       resumable: state.resumable,
       continuable: state.continuable,
+      held: heldWaiting(stored),
       ...(permissionDecisions ? { permissionDecisions: permissionDecisions.map(({ prompt: _prompt, coordinatorSessionId: _sessionId, ...decision }) => decision) } : {}),
       ...(permissionRecovery ? { permissionRecovery: { outcomes: permissionRecovery.outcomes.slice(-10).map(({ requestId: _requestId, ...outcome }) => ({
         ...outcome, cause: boundedRecoveryText(outcome.cause), action: boundedRecoveryText(outcome.action),

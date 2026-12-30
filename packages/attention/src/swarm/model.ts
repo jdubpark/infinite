@@ -214,7 +214,7 @@ function buildUnit(args: {
   const ownerWait = team.missionId === undefined && team.goal === undefined && team.status === "blocked";
   const live = !terminal && (working || ownerWait || [...agents, ...side].some(agent => LIVE_AGENT_STATES.includes(agent.state)));
   const active = STAGE_BY_STATUS[team.status];
-  const openDecisions = team.decisions.filter(decision => decision.revision === team.revision && decision.answer === undefined).length;
+  const openDecisions = team.status === "paused" && team.held === false ? 0 : team.decisions.filter(decision => decision.revision === team.revision && decision.answer === undefined).length;
   const asked = openDecisions > 0 || [...agents, ...side].some(agent => agent.state === "needs-you");
   const waiting = managed ? 0 : openDecisions + (ownerWait && !asked ? 1 : 0);
   const blockReason = team.status === "blocked" ? team.reason?.trim() : undefined;

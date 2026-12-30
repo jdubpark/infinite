@@ -36,10 +36,10 @@ describe("standing goals on the phone", () => {
     t.mock.timers.reset();
     return host;
   }
-  async function phone(t: TestContext, path: string, host: ReturnType<typeof stubFixture>, fuse: () => unknown = spending, role = "owner") {
+  async function phone(t: TestContext, path: string, host: ReturnType<typeof stubFixture>, fuse: () => unknown = spending) {
     const network = { fuse, losesReply: false };
     const sent: CreateGoal[] = [];
-    const view = await open(path, { ...me, role }, "/api/project-groups", async page => {
+    const view = await open(path, me, "/api/project-groups", async page => {
       await page.route(`${origin}/api/fuse`, async route => {
         const reply = await network.fuse();
         await route.fulfill(reply ? { json: reply } : { status: 503, json: { error: "Unavailable" } });
@@ -69,6 +69,13 @@ describe("standing goals on the phone", () => {
   async function repeatEverySixHours(page: Page) {
     await page.getByRole("checkbox", { name: "Keep going" }).click();
     await page.getByLabel("Minutes between cycle starts").fill("360");
+  }
+  async function twoPolls(page: Page) {
+    for (let poll = 0; poll < 2; poll++) {
+      const next = page.waitForResponse(`${origin}/api/me`);
+      await page.clock.fastForward(11_000);
+      await next;
+    }
   }
   const bodies = (sent: CreateGoal[]) => sent.map(({ requestId: _requestId, ...body }) => body);
 
@@ -122,16 +129,9 @@ describe("standing goals on the phone", () => {
     assert.equal(await start.isEnabled(), true);
   });
 
-  test("only an owner's goal that keeps going reads the spending limits, and turning it on again reads them afresh", async t => {
+  test("only a goal that keeps going reads the spending limits, and turning it on again reads them afresh", async t => {
     let reads = 0;
     const count = () => { reads += 1; return spending({ listUsdLimit: 25 }); };
-    const twoPolls = async (view: Page) => {
-      for (let poll = 0; poll < 2; poll++) {
-        const next = view.waitForResponse(`${origin}/api/me`);
-        await view.clock.fastForward(11_000);
-        await next;
-      }
-    };
     const { page, network, start, keepGoing } = await phone(t, "/goal/new", hostAtCurrentTime(t), count);
     const limit = page.getByText("This workspace: $25.00 at list price per day");
     await describeGoal(page);
@@ -152,13 +152,23 @@ describe("standing goals on the phone", () => {
     assert.equal(await start.isDisabled(), true);
     answer.resolve(spending({ listUsdLimit: 30 }));
     await page.getByText("This workspace: $30.00 at list price per day").waitFor();
+  });
 
-    reads = 0;
-    const viewer = await phone(t, "/goal/new", hostAtCurrentTime(t), count, "viewer");
-    await viewer.page.getByText("An owner key is required to start a goal.").waitFor();
-    await twoPolls(viewer.page);
-    assert.equal(await viewer.keepGoing.isDisabled(), true);
-    assert.equal(reads, 0);
+  test("an owner who becomes a viewer with Keep going on stops reading the spending limits and cannot start the goal", async t => {
+    let reads = 0;
+    const { page, start, keepGoing } = await phone(t, "/goal/new", hostAtCurrentTime(t), () => { reads += 1; return spending({ listUsdLimit: 25 }); });
+    await describeGoal(page);
+    await keepGoing.click();
+    await page.getByText("This workspace: $25.00 at list price per day").waitFor();
+    assert.equal(await start.isEnabled(), true);
+    await page.route(`${origin}/api/me`, route => route.fulfill({ json: { ...me, role: "viewer" } }));
+    await pollUntil(page.getByText("An owner key is required to start a goal."));
+    const before = reads;
+    await twoPolls(page);
+    assert.equal(reads, before);
+    assert.equal(await page.getByText(/spending limit/i).count(), 0);
+    assert.equal(await page.getByLabel("Minutes between cycle starts").count(), 1, "Keep going is still on");
+    assert.equal(await start.isDisabled(), true);
   });
 
   for (const [asked, granted] of [[40, 40], [200, 60]] as const)
@@ -238,18 +248,18 @@ describe("standing goals on the phone", () => {
     const member = (memberId: string, revision: number, status: string, over: Partial<TeamMember> = {}) => ({
       memberId, sessionId: `session-${memberId}`, role: "implementer", revision, title: "implementer", status, provider: "codex", taskId: "task-1", startedAt: observedAt, modelProfile: light, ...over,
     }) as TeamMember;
-    const task = (title: string) => ({ id: "task-1", title, instructions: "Do it.", paths: ["src"], dependsOn: [], status: "running", memberId: "third" });
+    const task = (title: string, over: object = {}) => ({ id: "task-1", title, instructions: "Do it.", paths: ["src"], dependsOn: [], status: "running", memberId: "third", ...over });
     const search = (over: object) => searchStateSchema.parse({
       id: "first-search", mode: "live", start: "after-fail", state: "wide", criterionId: "c1", command: "parser-test", decisionKey: "task-1", baseCommit: "b".repeat(40), ...over });
     const gate = (result: string) => ({ result, ms: 10, at: observedAt });
     const team = {
       id: "run", projectId: "fixture", provider: "codex", title: "Read the export", objective: "Read every export.", parallelism: 3, revision: 2, status: "implementing", round: 0,
       createdAt: observedAt, updatedAt: observedAt, workspace: "/work/run", branch: "infinite/run", baseCommit: "b".repeat(40), lineup,
-      tasks: [task("Update exporter")], continuations: [{ revision: 1, tasks: [task("Repair parser")] }], decisions: [], checks: [], steering: [], events: [],
+      tasks: [task("Update exporter"), task("Write the tests", { id: "task-2", memberId: "fifth" })], continuations: [{ revision: 1, tasks: [task("Repair parser")] }], decisions: [], checks: [], steering: [], events: [],
       members: [member("first", 1, "stopped", { modelProfile: { ...light, id: "backup", label: "Backup worker" } }), member("second", 1, "stopped", { modelProfile: strong }),
-        member("third", 2, "running", { taskId: undefined, title: "implementer: Write the exporter", sprite: {} }),
-        member("fourth", 2, "queued", { taskId: undefined, title: "implementer: Write the docs", startedAt: undefined, modelProfile: strong }),
-        member("fifth", 2, "running", { taskId: undefined, title: "implementer: Write the tests" })],
+        member("third", 2, "running", { sprite: {} }),
+        member("fourth", 2, "queued", { startedAt: undefined, modelProfile: strong }),
+        member("fifth", 2, "running", { taskId: "task-2" })],
       searches: [
         search({ revision: 1, state: "resolved", winner: "second", contestants: [{ memberId: "first", profileId: "light", gate: gate("fail-check") }, { memberId: "second", profileId: "strong", gate: gate("pass") }] }),
         search({ id: "second-search", revision: 2, contestants: [{ memberId: "third", profileId: "light" }, { memberId: "fourth", profileId: "strong" }] }),
@@ -271,13 +281,13 @@ describe("standing goals on the phone", () => {
     }
     await page.getByRole("tab", { name: /^Agents/ }).click();
     for (const [work, spoken, shown] of [
-      ["Write the exporter", "Working. Runs in a Sprite. Show log", ["Sprite"]],
+      ["Update exporter", "Working. Runs in a Sprite. Show log", ["Sprite"]],
       ["Write the tests", "Working. Runs on the host. Show log", ["Host"]],
-      ["Write the docs", "Queued. Show log", []],
+      ["Update exporter", "Queued. Show log", []],
     ] as const) {
       const row = button(`Implementer, ${work}. ${spoken}`);
       await row.waitFor();
-      assert.deepEqual(await row.getByText(/^(Sprite|Host)$/).allInnerTexts(), shown, work);
+      assert.deepEqual(await row.getByText(/^(Sprite|Host)$/).allInnerTexts(), shown, spoken);
     }
   });
 });

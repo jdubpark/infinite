@@ -1,9 +1,12 @@
 import { readFileSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { IncomingMessage, Server } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
+import type { AuthorityStamp } from "./authority/types.js";
+import type { AuthorityCoordinator } from "./authority/coordinator.js";
+import type { AuthorityReconciler } from "./authority/reconciler.js";
 import {
   createCipherChannel, createRefusal, createServerHello, equalBytes, HANDSHAKE_TIMEOUT_MS, keyFromHash,
   matchesClientHello, MAX_FRAME_BYTES, MAX_PENDING_REQUESTS, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
@@ -203,7 +206,11 @@ function parseEventsCommand(value: unknown): RemoteEventsCommand {
   return message as unknown as RemoteEventsCommand;
 }
 
-export function connectRemoteAccess(server: Server, config: Config): () => void {
+export function connectRemoteAccess(
+  server: Server,
+  config: Config,
+  authority?: { coordinator: AuthorityCoordinator; reconciler: AuthorityReconciler },
+): () => void {
   if (!config.remote?.enabled) return () => {};
   if (runtimeSecurity(config.deployment).tenancy !== "single-tenant") throw new Error("Remote machine access requires a single-tenant runner");
   const machineId = config.machine?.id;
@@ -217,6 +224,8 @@ export function connectRemoteAccess(server: Server, config: Config): () => void 
 
   const peer = (send: (text: string, onSent?: () => void) => boolean, terminate: () => void) => {
     let channel: CipherChannel | undefined, authenticatedKey: Uint8Array | undefined, dead = false, refused = false, pending = 0, lastId = 0;
+    let unregisterAuthority: (() => void) | undefined;
+    let peerStamp: AuthorityStamp | undefined;
     const controllers = new Set<AbortController>();
     const terminals = new Map<string, WebSocket>();
     const eventStreams = new Map<string, { controller: AbortController; buffered: number }>();
@@ -227,7 +236,7 @@ export function connectRemoteAccess(server: Server, config: Config): () => void 
     peers.add(handle);
     function close() {
       if (dead) return;
-      dead = true; clearTimeout(timeout); clearTimeout(idle); clearInterval(revocation); channel?.destroy(); authenticatedKey?.fill(0);
+      dead = true; unregisterAuthority?.(); unregisterAuthority = undefined; clearTimeout(timeout); clearTimeout(idle); clearInterval(revocation); channel?.destroy(); authenticatedKey?.fill(0);
       for (const controller of controllers) controller.abort();
       for (const terminal of terminals.values()) terminal.terminate();
       terminals.clear();
@@ -437,6 +446,36 @@ export function connectRemoteAccess(server: Server, config: Config): () => void 
             else close();
             return;
           }
+          if (authority) {
+            authority.coordinator.reconcileLiveConfig(["device-auth"]);
+            const matchedDevice = config.tokens.find(device => {
+              const candidate = keyFromHash(device.hash);
+              const matches = equalBytes(candidate, authenticatedKey!); candidate.fill(0); return matches;
+            });
+            if (!matchedDevice) {
+              refused = true;
+              if (send(JSON.stringify(createRefusal()))) setTimeout(close, REFUSAL_LINGER_MS).unref();
+              else close();
+              return;
+            }
+            let stamp: AuthorityStamp;
+            try {
+              stamp = authority.coordinator.captureStamp([{ kind: "device-auth", scopeId: matchedDevice.id }], { allowHalted: true });
+            } catch {
+              refused = true;
+              if (send(JSON.stringify(createRefusal()))) setTimeout(close, REFUSAL_LINGER_MS).unref();
+              else close();
+              return;
+            }
+            peerStamp = stamp;
+            unregisterAuthority = authority.reconciler.registerHandle({
+              id: `remote-peer:${randomUUID()}`,
+              kind: "remote-events",
+              stamp,
+              allowHalted: true,
+              close: () => close(),
+            });
+          }
           const welcome = createServerHello(authenticatedKey, hello, machineId!, randomBytes);
           channel = createCipherChannel(authenticatedKey, hello, welcome, "server", { aead: nodeRemoteAead });
           if (!send(JSON.stringify(welcome))) close();
@@ -446,7 +485,8 @@ export function connectRemoteAccess(server: Server, config: Config): () => void 
         const value = object(channel.open(frame));
         const request = value.type === "request" ? parseRequest(value) : value.type === "events-open" || value.type === "events-close" ? parseEventsCommand(value) : parseTerminalCommand(value);
         const suppliedKey = tokenKey(request.token);
-        const matches = !!authenticatedKey && equalBytes(suppliedKey, authenticatedKey) && authorized();
+        const stampOk = !authority || (peerStamp !== undefined && authority.coordinator.verifyStamp(peerStamp, { allowHalted: true }).ok);
+        const matches = !!authenticatedKey && equalBytes(suppliedKey, authenticatedKey) && authorized() && stampOk;
         suppliedKey.fill(0);
         if (!matches || Number(request.id) <= lastId) throw new Error("Device revoked or request replayed");
         refreshIdle();

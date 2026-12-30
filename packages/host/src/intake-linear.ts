@@ -1,6 +1,27 @@
 import { z } from "zod";
+import { AuthorityFenceError } from "./authority/types.js";
 import type { LinearService } from "./linear.js";
 import type { IntakeThread } from "./intake-types.js";
+
+export interface IntakeLinearPermit {
+  readonly signal?: AbortSignal;
+  assertLive?(): void;
+  revalidate?(): void | Promise<void>;
+  release(): void;
+}
+
+function normalizeLinearPermit(
+  value: IntakeLinearPermit | (() => void) | void,
+): IntakeLinearPermit | undefined {
+  if (!value) return undefined;
+  if (typeof value === "function") return { release: value };
+  return value;
+}
+
+function combineSignals(left?: AbortSignal, right?: AbortSignal): AbortSignal | undefined {
+  if (left && right) return AbortSignal.any([left, right]);
+  return left ?? right;
+}
 
 export interface IntakeIssue {
   id: string; identifier: string; url: string; title: string; description: string;
@@ -79,13 +100,14 @@ export class IntakeLinear {
     return { issues: facts(nodes), capped: true };
   }
 
-  async states(issueIds: string[]): Promise<Map<string, IntakeIssue | "deleted">> {
+  async states(issueIds: string[], signal?: AbortSignal): Promise<Map<string, IntakeIssue | "deleted">> {
     const result = new Map<string, IntakeIssue | "deleted">();
     for (let index = 0; index < issueIds.length; index += statePage) {
+      if (signal?.aborted) throw new AuthorityFenceError("authority-retired", "Linear state read aborted.");
       const chunk = issueIds.slice(index, index + statePage);
       const data = await this.linear.request("InfiniteIntakeIssueStates",
         `query InfiniteIntakeIssueStates($filter: IssueFilter!, $first: Int!) { issues(filter: $filter, includeArchived: true, first: $first) { nodes { ${issueFields} } } }`,
-        { filter: { id: { in: chunk } }, first: chunk.length });
+        { filter: { id: { in: chunk } }, first: chunk.length }, signal);
       const nodes = z.object({ issues: z.object({ nodes: z.array(z.unknown()).max(chunk.length) }) }).parse(data).issues.nodes;
       const answered = new Set<string>(), found = new Map<string, IntakeIssue>();
       for (const node of nodes) {
@@ -103,42 +125,76 @@ export class IntakeLinear {
     return result;
   }
 
-  async createIssue(input: { id: string; teamId: string; title: string; description: string; label: string }, authorize?: () => void | Promise<void>): Promise<IntakeIssue> {
-    const labelData = await this.linear.request("InfiniteIntakeLabel",
-      "query InfiniteIntakeLabel($filter: IssueLabelFilter!, $first: Int!) { issueLabels(filter: $filter, first: $first) { nodes { id team { id } } } }",
-      { filter: { name: { eqIgnoreCase: input.label }, or: [{ team: { id: { eq: input.teamId } } }, { team: { null: true } }] }, first: 50 });
-    const labels = z.object({ issueLabels: z.object({ nodes: z.array(z.object({ id: z.uuid(), team: z.object({ id: z.uuid() }).nullable().optional() })).max(50) }) }).parse(labelData).issueLabels.nodes;
-    const label = labels.find(item => item.team?.id === input.teamId) ?? labels.find(item => !item.team);
-    if (!label) throw new MissingLabelError();
-    await authorize?.();
-    let failure: unknown;
+  async createIssue(
+    input: { id: string; teamId: string; title: string; description: string; label: string },
+    authorize?: () => void | (() => void) | IntakeLinearPermit | Promise<void | (() => void) | IntakeLinearPermit>,
+    signal?: AbortSignal,
+  ): Promise<IntakeIssue> {
+    const permit = normalizeLinearPermit(await authorize?.());
+    const effectiveSignal = combineSignals(signal, permit?.signal);
     try {
-      const data = await this.linear.request("InfiniteIntakeIssueCreate",
-        `mutation InfiniteIntakeIssueCreate($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { ${issueFields} } } }`,
-        { input: { id: input.id, teamId: input.teamId, title: input.title, description: input.description, labelIds: [label.id] } });
-      const issue = issueFacts(z.object({ issueCreate: z.object({ success: z.literal(true), issue: z.unknown() }) }).parse(data).issueCreate.issue);
-      if (issue.id === input.id) return issue;
-      failure = new Error("Linear did not confirm the issue.");
-    } catch (error) { failure = error; }
-    try {
-      const found = (await this.states([input.id])).get(input.id);
-      if (found && found !== "deleted") return found;
-    } catch {}
-    throw failure;
+      permit?.assertLive?.();
+      if (effectiveSignal?.aborted) throw new AuthorityFenceError("authority-retired", "Linear issue creation was cancelled.");
+      const labelData = await this.linear.request("InfiniteIntakeLabel",
+        "query InfiniteIntakeLabel($filter: IssueLabelFilter!, $first: Int!) { issueLabels(filter: $filter, first: $first) { nodes { id team { id } } } }",
+        { filter: { name: { eqIgnoreCase: input.label }, or: [{ team: { id: { eq: input.teamId } } }, { team: { null: true } }] }, first: 50 }, effectiveSignal);
+      const labels = z.object({ issueLabels: z.object({ nodes: z.array(z.object({ id: z.uuid(), team: z.object({ id: z.uuid() }).nullable().optional() })).max(50) }) }).parse(labelData).issueLabels.nodes;
+      const label = labels.find(item => item.team?.id === input.teamId) ?? labels.find(item => !item.team);
+      if (!label) throw new MissingLabelError();
+      await permit?.revalidate?.();
+      permit?.assertLive?.();
+      if (effectiveSignal?.aborted) throw new AuthorityFenceError("authority-retired", "Linear issue creation was cancelled.");
+      let failure: unknown;
+      try {
+        const data = await this.linear.request("InfiniteIntakeIssueCreate",
+          `mutation InfiniteIntakeIssueCreate($input: IssueCreateInput!) { issueCreate(input: $input) { success issue { ${issueFields} } } }`,
+          { input: { id: input.id, teamId: input.teamId, title: input.title, description: input.description, labelIds: [label.id] } }, effectiveSignal);
+        const issue = issueFacts(z.object({ issueCreate: z.object({ success: z.literal(true), issue: z.unknown() }) }).parse(data).issueCreate.issue);
+        if (issue.id === input.id) return issue;
+        failure = new Error("Linear did not confirm the issue.");
+      } catch (error) { failure = error; }
+      if (effectiveSignal?.aborted || failure instanceof AuthorityFenceError) throw failure;
+      permit?.assertLive?.();
+      try {
+        const found = (await this.states([input.id], effectiveSignal)).get(input.id);
+        if (found && found !== "deleted") return found;
+      } catch {}
+      throw failure;
+    } finally {
+      permit?.release();
+    }
   }
 
-  async comment(issueId: string, input: { id: string; body: string }): Promise<void> {
+  async comment(
+    issueId: string,
+    input: { id: string; body: string },
+    signal?: AbortSignal,
+    beforeSend?: () => AbortSignal | undefined | Promise<AbortSignal | undefined>,
+  ): Promise<void> {
+    if (signal?.aborted) throw new AuthorityFenceError("authority-retired", "Linear comment delivery was cancelled.");
     let sent = false;
+    let activeSignal = signal;
+    const wrappedBeforeSend = beforeSend
+      ? async () => {
+          const next = await beforeSend();
+          if (next) activeSignal = next;
+          return next;
+        }
+      : undefined;
     try {
       const data = await this.linear.request("InfiniteIntakeCommentCreate",
         "mutation InfiniteIntakeCommentCreate($input: CommentCreateInput!) { commentCreate(input: $input) { success comment { id body issue { id } } } }",
-        { input: { id: input.id, issueId, body: input.body } });
+        { input: { id: input.id, issueId, body: input.body } }, signal, wrappedBeforeSend);
       sent = z.object({ commentCreate: z.object({ success: z.literal(true), comment }) }).parse(data).commentCreate.comment.id === input.id;
-    } catch { sent = false; }
+    } catch (error) {
+      if (signal?.aborted || activeSignal?.aborted || error instanceof AuthorityFenceError) throw error;
+      sent = false;
+    }
     if (sent) return;
+    if (signal?.aborted || activeSignal?.aborted) throw new AuthorityFenceError("authority-retired", "Linear comment confirmation was cancelled.");
     const data = await this.linear.request("InfiniteIntakeComment",
       "query InfiniteIntakeComment($filter: CommentFilter!) { comments(filter: $filter, includeArchived: true, first: 1) { nodes { id body issue { id } } } }",
-      { filter: { id: { eq: input.id } } });
+      { filter: { id: { eq: input.id } } }, activeSignal);
     const found = z.object({ comments: z.object({ nodes: z.array(comment).max(1) }) }).parse(data).comments.nodes;
     if (!found.some(item => item.id === input.id && item.issue.id === issueId)) throw new Error("Linear did not confirm the comment.");
   }

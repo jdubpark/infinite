@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import type { FeedTimelineResponse } from "@infinite/attention/feed";
+import { openAuthorityLedger } from "../packages/host/src/authority/ledger.js";
+import { ProvenanceFlowState } from "../packages/host/src/authority/provenance.js";
 import { feedConfigSchema } from "../packages/host/src/config.js";
 import { verifySessionAnswer } from "../packages/host/src/decision-answer.js";
 import type { DecisionQueue } from "../packages/host/src/decision-queue.js";
@@ -123,13 +125,21 @@ test("With discussions disabled the timeline reads full views only for unfinishe
     const directory = join(config.stateDir, "teams");
     const key = readFileSync(config.keyFile);
     const now = Date.now();
-    for (const [index, id] of ids.entries()) {
-      const run = smallRun({
-        id, title: `Review ${index}`, provider: "demo", projectId: "rehearsal", workspace: config.projects[0]!.path,
-        createdAt: new Date(now - (100 + index) * 1000).toISOString(), updatedAt: new Date(now - (50 - index) * 1000).toISOString(),
-        status: index === 0 ? "paused" : "ready-for-review", parallelismCeiling: 1,
-      });
-      writeSealed(join(directory, `${id}.sealed`), key, `team:${id}`, { run, prepared: true, fingerprint: "fixture", receipts: {} });
+    const evidence = new EvidenceStore({ databasePath: evidenceDatabasePath(config.stateDir), vaultKey: key });
+    try {
+      const ledger = openAuthorityLedger(evidence);
+      const cleanProvenance = new ProvenanceFlowState().toPersisted();
+      for (const [index, id] of ids.entries()) {
+        const run = smallRun({
+          id, title: `Review ${index}`, provider: "demo", projectId: "rehearsal", workspace: config.projects[0]!.path,
+          createdAt: new Date(now - (100 + index) * 1000).toISOString(), updatedAt: new Date(now - (50 - index) * 1000).toISOString(),
+          status: index === 0 ? "paused" : "ready-for-review", parallelismCeiling: 1,
+        });
+        writeSealed(join(directory, `${id}.sealed`), key, `team:${id}`, { run, prepared: true, fingerprint: "fixture", receipts: {} });
+        ledger.saveProvenance("team-run", id, cleanProvenance);
+      }
+    } finally {
+      evidence.close();
     }
   } });
   t.after(() => host.stop());

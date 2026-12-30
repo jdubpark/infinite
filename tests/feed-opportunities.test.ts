@@ -14,6 +14,8 @@ import {
   type FeedOpportunityActionRequest,
 } from "@infinite/attention/feed";
 import { feedColors } from "../apps/mobile/src/features/feed/look.ts";
+import { openAuthorityLedger } from "../packages/host/src/authority/ledger.js";
+import { ProvenanceFlowState } from "../packages/host/src/authority/provenance.js";
 import { Blackboard } from "../packages/host/src/evidence/blackboard.js";
 import { memberEntryId, memberEntryPostSchema } from "../packages/host/src/evidence/member-entry.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
@@ -43,9 +45,16 @@ function savedTeam(config: Config, title: string): TeamRun {
   };
   const directory = join(config.stateDir, "teams");
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  writeSealed(join(directory, `${id}.sealed`), readFileSync(config.keyFile), `team:${id}`, {
+  const key = readFileSync(config.keyFile);
+  writeSealed(join(directory, `${id}.sealed`), key, `team:${id}`, {
     run, prepared: true, fingerprint: "fixture", receipts: {},
   });
+  const evidence = new EvidenceStore({ databasePath: evidenceDatabasePath(config.stateDir), vaultKey: key });
+  try {
+    openAuthorityLedger(evidence).saveProvenance("team-run", id, new ProvenanceFlowState().toPersisted());
+  } finally {
+    evidence.close();
+  }
   return run;
 }
 

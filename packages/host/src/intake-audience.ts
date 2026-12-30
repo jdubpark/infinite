@@ -186,15 +186,22 @@ export function createIntakeMissionCreator({ config, missions, groups, audience,
   config: Config; missions: MissionService; groups: GroupReader; audience: ReturnType<typeof createIntakeAudienceGuard>;
   assertNoHandoff: (projectId: string) => void;
 }) {
-  return async (body: CreateMission, origin?: MissionOrigin, authorize?: () => void): Promise<Mission> => {
-    const authorizeRequest = () => {
-      authorize?.();
+  return async (body: CreateMission, origin?: MissionOrigin, authorize?: () => void | (() => void) | Promise<void | (() => void)>): Promise<Mission> => {
+    const checkAudience = () => {
       if (origin?.kind === "intake" && origin.source === undefined && config.intake?.slack && !audience.missionAllowed(body))
         throw new TeamError(403, "intake-audience-denied", "The intake mission is outside the configured Slack workspace audience.");
     };
-    authorizeRequest();
+    const authorizeRequest = async () => {
+      checkAudience();
+      return await authorize?.();
+    };
+    checkAudience();
     const recorded = missions.replayCreate(body);
-    if (recorded) return recorded;
+    if (recorded) {
+      const release = await authorize?.();
+      if (typeof release === "function") release();
+      return recorded;
+    }
     const group = groups.get(body.groupId);
     for (const repo of group.repos) for (const checkout of repo.checkouts) assertNoHandoff(checkout.projectId);
     return missions.create({ ...body, groupId: group.id }, body, origin, authorizeRequest);

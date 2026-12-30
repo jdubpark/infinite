@@ -269,6 +269,7 @@ test("two hosts sharing one socketDir or overlapping socketDirA === runDirB keep
   const rootA = mkdtempSync(join(tmpdir(), "ha-"));
   const rootB = mkdtempSync(join(tmpdir(), "hb-"));
   const rootC = mkdtempSync(join(tmpdir(), "hc-"));
+  const rootOverlap = mkdtempSync(join(tmpdir(), "ho-"));
   const sharedSocketDir = mkdtempSync(join(tmpdir(), "hs-"));
   const scriptA = join(rootA, "agent.mjs");
   const scriptB = join(rootB, "agent.mjs");
@@ -278,7 +279,7 @@ test("two hosts sharing one socketDir or overlapping socketDirA === runDirB keep
   const { config: configB, key: keyB } = makeConfig(rootB, { runDir: join(rootB, "run"), socketDir: sharedSocketDir, script: scriptB });
   const overlapDir = join(rootC, "run");
   const { config: configC, key: keyC } = makeConfig(rootC, { runDir: overlapDir });
-  const { config: configOverlap, key: keyOverlap } = makeConfig(rootA, { runDir: join(rootA, "run-ov"), socketDir: overlapDir });
+  const { config: configOverlap, key: keyOverlap } = makeConfig(rootOverlap, { runDir: join(rootOverlap, "run-ov"), socketDir: overlapDir });
   let appA: ReturnType<typeof createApp> | undefined;
   let appB: ReturnType<typeof createApp> | undefined;
   let appC: ReturnType<typeof createApp> | undefined;
@@ -341,6 +342,7 @@ test("two hosts sharing one socketDir or overlapping socketDirA === runDirB keep
     rmSync(rootA, { recursive: true, force: true });
     rmSync(rootB, { recursive: true, force: true });
     rmSync(rootC, { recursive: true, force: true });
+    rmSync(rootOverlap, { recursive: true, force: true });
   }
 });
 

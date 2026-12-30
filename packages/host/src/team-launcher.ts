@@ -35,7 +35,7 @@ import type { LinearService } from "./linear.js";
 import { projectGithubRepository, scopeKnownToProxy, sessionGithubScope } from "./github-grants.js";
 import type { RepositoryGraphResult } from "./repository-graphs.js";
 import { CommandStopUnconfirmed, TeamError, assertMemberReadOnly, assertMemberScope, memberContextPath, prepareMemberScratch, prepareMemberWorkspace, removeMemberWorkspace, teamOperationCommand, type CommandResult } from "./team-workspace.js";
-import { writeLaunchContext } from "./team-launch-context.js";
+import { writeFencedLaunchContext } from "./authority/team-launch-fence.js";
 import { hostProcesses, type ProcessTable, type ProcessWitness } from "./process-census.js";
 import { isReadOnlyPinnedScoutProvider, isRenamedReadBase, isSharedReadWorkspace, prepareSharedReadWorkspace, sharedReadStagingPath } from "./scout-workspace.js";
 import { LaunchHeldError } from "./host-load.js";
@@ -731,7 +731,7 @@ export class TeamLauncher {
     }
     if (!sprites) return;
     if (run.replay || member.runId !== run.id) throw new Error("Invalid Sprite assignment");
-    const projectContext = manager.projectContexts.snapshot(run.projectId);
+    const projectContext = manager.authority ? manager.projectContexts.snapshotWithProvenance(run.projectId, manager.authority.coordinator) : manager.projectContexts.snapshot(run.projectId);
     if (run.relayApplied && !separableProjectContext(projectContext, run.projectId, config.projects.find(p => p.id === run.projectId)!.path))
       throw new TeamError(409, "relay-isolation-required", "The isolated assignment cannot accept shared project context.");
     const plan = spritePlan(config, run, member, assignment(member), projectContext, context, manager.headlessChannel);
@@ -776,7 +776,7 @@ export class TeamLauncher {
       if (member.sprite.seed) this.host.save(stored);
       sprites.plans.save(owner, member.sessionId, launch);
       plan = launch;
-      result = await sprites.operations.launch({ owner, source: image.name, seed, ...spec });
+      result = await sprites.operations.launch({ owner, source: image.name, seed, ...spec, ...(launch.authorityStamp ? { authorityStamp: launch.authorityStamp } : {}), ...(launch.provenance ? { provenance: launch.provenance } : {}) });
     }
     if (result.status === "failed" || result.status === "held" && result.cause !== "connector") sprites.plans.remove(owner);
     if (result.status === "held") throw new LaunchHeldError(result.reason);
@@ -842,7 +842,7 @@ export class TeamLauncher {
       removeRunEvents(run, notes);
       return true;
     };
-    let prepared: { launch: SpritePlan; image: Image } | undefined;
+    let prepared: { launch: SpritePlan; image: Image } | undefined; let preparedProvenance: import("./authority/session-provenance.js").PreparedSessionProvenance | undefined;
     if (!run.relayApplied) assertTeamExecutionIdentity(this.host.config, run, member.provider);
     if (!operation && !this.host.hasLaunch(member) && !pendingSwitch) {
       const taskTrack = member.role === "implementer" ? run.tasks.find(task => task.id === member.taskId)?.track : undefined;
@@ -887,7 +887,7 @@ export class TeamLauncher {
         prepared = { launch, image: ready };
       }
       if (member.sprite) contextPath = undefined;
-      const contextBytes = await writeLaunchContext(stored, member, context, snapshot, this.host.prefixFor(run), sharedRead);
+      const { bytes: contextBytes, prepared: fencedPrepared } = await writeFencedLaunchContext(this.host.manager.authority, this.host.manager.projectContexts, stored, member, context, snapshot, this.host.prefixFor(run), sharedRead); preparedProvenance = fencedPrepared;
       if (this.host.searchRuntime.refuseChallengerLaunch(stored, member)) return;
       this.host.options?.entries?.recordLaunch(stored.run, member, { launchSeq, promptBytes: Buffer.byteLength(promptForLaunch(), "utf8"), contextBytes, digestBytes: digest ? Buffer.byteLength(canonicalJson(digest), "utf8") : 0 }, readStep?.paths);
     } else if (run.relayApplied && !member.sprite) throw new TeamError(409, "relay-isolation-required", "The previous session has no isolated placement.");
@@ -910,7 +910,7 @@ export class TeamLauncher {
       const start = async () => {
         if (!operation && cancelledSearchLaunch(run, member) && !this.host.hasLaunch(member)) return;
         const header = member.sprite ? await this.spriteLaunch(stored, member, prepared).catch(spriteLaunchFailure) : this.host.replays.header(run);
-        return this.host.manager.createTeamSession(request, assignment(member), member.cwd, member.modelProfile, stored.root, this.host.replays.trusted(run), { ...header, ...(contextPath ? { teamContextPath: contextPath } : {}) }, github?.base ? await scopeKnownToProxy(this.host.config, github) : github);
+        return this.host.manager.createTeamSession(request, assignment(member), member.cwd, member.modelProfile, stored.root, this.host.replays.trusted(run), { ...header, ...(contextPath ? { teamContextPath: contextPath } : {}), ...(preparedProvenance ? { preparedProvenance } : {}) }, github?.base ? await scopeKnownToProxy(this.host.config, github) : github);
       };
       result = await this.host.startInProject(run.projectId, () => member.sprite && !this.host.hasLaunch(member)
         ? this.host.manager.withSpriteSlot(member.sessionId, start, spriteOwner(member)) : start());

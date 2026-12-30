@@ -1,8 +1,19 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { MAX_EVENTS_EVENT_BYTES } from "@infinite/remote/protocol";
+import type { EffectGate } from "./authority/effect-gate.js";
+import type { AuthorityReconciler } from "./authority/reconciler.js";
+import type { AuthorityStamp, StampCheckResult } from "./authority/types.js";
 
 export type LiveTopic = "sessions" | "teams" | `session/${string}`;
-export type LiveUpdate = { topic: LiveTopic | "refetch"; data: unknown };
+export type LiveUpdate = { topic: LiveTopic | "refetch" | "close"; data: unknown };
+export interface LiveSubscribeOptions {
+  stamp?: AuthorityStamp;
+  verify?: (stamp: AuthorityStamp) => StampCheckResult;
+  effectGate?: EffectGate;
+  reconciler?: AuthorityReconciler;
+  allowHalted?: boolean;
+  onRevoked?: (reason: string) => void;
+}
 export interface LiveSource {
   sessions(): Promise<unknown>;
   teams(): unknown;
@@ -13,7 +24,21 @@ export interface LiveSource {
 type EncodedUpdate = { update: LiveUpdate; json: string; bytes: number; digest: string };
 type Encoding = Omit<EncodedUpdate, "update"> & { version?: string | number };
 type RefetchUpdate = { update: LiveUpdate; json: string };
-type Listener = { topics: Set<LiveTopic>; cursors: Map<string, number>; digests: Map<LiveTopic, string>; sentAt: Map<LiveTopic, number>; refetch: Map<LiveTopic, number>; emit(update: LiveUpdate, json: string): void };
+type Listener = {
+  id: string;
+  topics: Set<LiveTopic>;
+  cursors: Map<string, number>;
+  digests: Map<LiveTopic, string>;
+  sentAt: Map<LiveTopic, number>;
+  refetch: Map<LiveTopic, number>;
+  emit(update: LiveUpdate, json: string): void;
+  stamp?: AuthorityStamp;
+  verify?: (stamp: AuthorityStamp) => StampCheckResult;
+  effectGate?: EffectGate;
+  onRevoked?: (reason: string) => void;
+  unregisterReconciler?: () => void;
+  closed: boolean;
+};
 type EventPage = { events: unknown[]; cursor: number; more: boolean };
 type EventRead = { topic: `session/${string}`; id: string; after: number };
 
@@ -51,16 +76,62 @@ export class LiveFeed {
     if (!Number.isFinite(intervalMs) || intervalMs < 100 || intervalMs > 5000) throw new Error("Invalid live feed interval");
   }
 
-  subscribe(topics: LiveTopic[], after: number, emit: (update: LiveUpdate, json: string) => void): () => void {
-    const listener: Listener = { topics: new Set(topics), cursors: new Map(), digests: new Map(), sentAt: new Map(), refetch: new Map(), emit };
+  subscribe(
+    topics: LiveTopic[],
+    after: number,
+    emit: (update: LiveUpdate, json: string) => void,
+    options?: LiveSubscribeOptions,
+  ): () => void {
+    if (options && (options.verify || options.effectGate || options.reconciler) && !options.stamp) {
+      throw new Error("LiveFeed authority subscription requires a captured AuthorityStamp.");
+    }
+    const id = randomUUID();
+    const listener: Listener = {
+      id,
+      topics: new Set(topics),
+      cursors: new Map(),
+      digests: new Map(),
+      sentAt: new Map(),
+      refetch: new Map(),
+      emit,
+      stamp: options?.stamp,
+      verify: options?.verify,
+      effectGate: options?.effectGate,
+      onRevoked: options?.onRevoked,
+      closed: false,
+    };
+    const remove = () => {
+      if (listener.closed) return;
+      listener.closed = true;
+      listener.unregisterReconciler?.();
+      listener.unregisterReconciler = undefined;
+      this.listeners.delete(listener);
+      if (!this.listeners.size && this.timer) { clearInterval(this.timer); this.timer = undefined; this.encodings.clear(); }
+    };
+    const revoke = (reason: string) => {
+      if (listener.closed) return;
+      remove();
+      if (listener.onRevoked) {
+        try { listener.onRevoked(reason); } catch {}
+      } else {
+        const closeUpdate: LiveUpdate = { topic: "close", data: { reason } };
+        try { listener.emit(closeUpdate, JSON.stringify(closeUpdate)); } catch {}
+      }
+    };
+    if (options?.stamp && options.reconciler) {
+      listener.unregisterReconciler = options.reconciler.registerHandle({
+        id: `live-feed:${id}`,
+        kind: "live-feed",
+        stamp: options.stamp,
+        allowHalted: options.allowHalted ?? true,
+        close: reason => revoke(reason),
+      });
+    }
     for (const topic of topics) if (topic.startsWith("session/")) listener.cursors.set(topic, after);
     this.listeners.add(listener);
     if (!this.timer) this.timer = setInterval(() => { void this.tick(); }, this.intervalMs);
     void this.tick();
-    return () => {
-      this.listeners.delete(listener);
-      if (!this.listeners.size && this.timer) { clearInterval(this.timer); this.timer = undefined; this.encodings.clear(); }
-    };
+    return remove;
   }
 
   get subscriberCount() { return this.listeners.size; }
@@ -69,6 +140,11 @@ export class LiveFeed {
   close() {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
+    for (const listener of [...this.listeners]) {
+      listener.closed = true;
+      listener.unregisterReconciler?.();
+      listener.unregisterReconciler = undefined;
+    }
     this.listeners.clear();
     this.encodings.clear();
   }
@@ -86,6 +162,54 @@ export class LiveFeed {
       this.encodings.set(topic, { version, bytes, digest, json: bytes > MAX_EVENTS_EVENT_BYTES ? "" : json });
     }
     return encoded;
+  }
+
+  private async emitChecked(listener: Listener, update: LiveUpdate, json: string): Promise<boolean> {
+    if (listener.closed) return false;
+    if (listener.stamp && listener.verify) {
+      if (listener.effectGate) {
+        const acquired = await listener.effectGate.acquireEffect(
+          listener.stamp,
+          stamp => listener.verify!(stamp),
+          { allowHalted: true },
+        );
+        if (!acquired.ok) {
+          this.revokeListener(listener, "authority-revoked");
+          return false;
+        }
+        try {
+          if (listener.closed) return false;
+          listener.emit(update, json);
+          return true;
+        } catch {
+          return true;
+        } finally {
+          acquired.permit.release();
+        }
+      }
+      const verdict = listener.verify(listener.stamp);
+      if (!verdict.ok) {
+        this.revokeListener(listener, "authority-revoked");
+        return false;
+      }
+    }
+    try { listener.emit(update, json); } catch {}
+    return true;
+  }
+
+  private revokeListener(listener: Listener, reason: string): void {
+    if (listener.closed) return;
+    listener.closed = true;
+    listener.unregisterReconciler?.();
+    listener.unregisterReconciler = undefined;
+    this.listeners.delete(listener);
+    if (!this.listeners.size && this.timer) { clearInterval(this.timer); this.timer = undefined; }
+    if (listener.onRevoked) {
+      try { listener.onRevoked(reason); } catch {}
+    } else {
+      const closeUpdate: LiveUpdate = { topic: "close", data: { reason } };
+      try { listener.emit(closeUpdate, JSON.stringify(closeUpdate)); } catch {}
+    }
   }
 
   private async tick() {
@@ -127,7 +251,8 @@ export class LiveFeed {
         }
       }));
       const encodedTopics = new Map<LiveTopic, EncodedUpdate>(), encodedPages = new Map<string, EncodedUpdate>();
-      for (const listener of this.listeners) for (const topic of listener.topics) {
+      for (const listener of [...this.listeners]) for (const topic of listener.topics) {
+        if (listener.closed) break;
         if (!snapshots.has(topic)) continue;
         let encoded: EncodedUpdate | undefined;
         if (topic.startsWith("session/")) {
@@ -151,7 +276,7 @@ export class LiveFeed {
         listener.sentAt.set(topic, Date.now());
         if (encoded.bytes > MAX_EVENTS_EVENT_BYTES || lastRefetch !== undefined) listener.refetch.set(topic, Date.now());
         const outgoing = listener.refetch.has(topic) ? encodeRefetch(topic) : encoded;
-        try { listener.emit(outgoing.update, outgoing.json); } catch {}
+        if (!await this.emitChecked(listener, outgoing.update, outgoing.json)) break;
       }
     } finally { this.ticking = false; }
   }

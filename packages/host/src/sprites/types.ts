@@ -123,8 +123,8 @@ export interface SpritesApi {
   workerToken(name: string): Promise<string>;
   exec(name: string, input: SpriteExecInput): Promise<SpriteExecResult>;
   openExec(name: string, input: SpriteCommand & { tty?: boolean; signal?: AbortSignal }): Promise<SpriteExecSession>;
-  putService(name: string, service: string, definition: SpriteServiceDefinition): Promise<void>;
-  getService(name: string, service: string): Promise<Record<string, unknown> | undefined>;
+  putService(name: string, service: string, definition: SpriteServiceDefinition, signal?: AbortSignal): Promise<void>;
+  getService(name: string, service: string, signal?: AbortSignal): Promise<Record<string, unknown> | undefined>;
   deleteService(name: string, service: string): Promise<void>;
   serviceLogs(name: string, service: string, options: { tailBytes: number }): Promise<string>;
   listCheckpoints(name: string): Promise<{ id: string }[]>;

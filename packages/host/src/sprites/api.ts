@@ -107,14 +107,16 @@ async function readTerminalEvent(response: Response, operation: string): Promise
   return (await readStreamEvents(response, operation)).at(-1)!;
 }
 
-export async function retrySprite<T>(operation: () => Promise<T>, includeConflict = false): Promise<T> {
+export async function retrySprite<T>(operation: () => Promise<T>, includeConflict = false, signal?: AbortSignal): Promise<T> {
   for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
     try {
       return await operation();
     } catch (error) {
+      signal?.throwIfAborted();
       if (attempt >= 2 || !(error instanceof SpritesHttpError) ||
         !(error.status === 429 || error.status === 503 || (includeConflict && error.status === 409))) throw error;
-      await delay(250 * 2 ** attempt);
+      await delay(250 * 2 ** attempt, undefined, signal ? { signal } : undefined);
     }
   }
 }
@@ -141,6 +143,7 @@ export class HttpSpritesApi implements SpritesApi {
     allowEmpty?: boolean;
   } = {}): Promise<Response> {
     let response: Response;
+    options.signal?.throwIfAborted();
     try {
       const deadline = AbortSignal.timeout(options.timeoutMs ?? REQUEST_TIMEOUT_MS);
       response = await fetch(new URL(path, this.config.apiUrl), {
@@ -155,6 +158,7 @@ export class HttpSpritesApi implements SpritesApi {
         signal: options.signal ? AbortSignal.any([deadline, options.signal]) : deadline,
       });
     } catch {
+      options.signal?.throwIfAborted();
       throw new Error(`Could not send Sprites API request for ${operation}`);
     }
     if (response.status === (options.status ?? 200)) return response;
@@ -206,15 +210,15 @@ export class HttpSpritesApi implements SpritesApi {
     }
   }
 
-  async putService(name: string, service: string, definition: SpriteServiceDefinition): Promise<void> {
+  async putService(name: string, service: string, definition: SpriteServiceDefinition, signal?: AbortSignal): Promise<void> {
     const response = await this.request("put service", `/v1/sprites/${segment(name)}/services/${segment(service)}`, {
-      method: "PUT", body: definition, ndjson: true,
+      method: "PUT", body: definition, ndjson: true, signal,
     });
     await readTerminalEvent(response, "put service");
   }
 
-  async getService(name: string, service: string): Promise<Record<string, unknown> | undefined> {
-    const response = await this.request("get service", `/v1/sprites/${segment(name)}/services/${segment(service)}`, { allowNotFound: true });
+  async getService(name: string, service: string, signal?: AbortSignal): Promise<Record<string, unknown> | undefined> {
+    const response = await this.request("get service", `/v1/sprites/${segment(name)}/services/${segment(service)}`, { allowNotFound: true, signal });
     if (response.status === 404) return undefined;
     return readJson(response, z.record(z.string(), z.unknown()), "get service");
   }

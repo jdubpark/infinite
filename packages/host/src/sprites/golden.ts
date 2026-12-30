@@ -13,7 +13,7 @@ import type { SpriteHost } from "./service.js";
 import { assertSpriteOwner, SpriteOwnershipError } from "./sweep.js";
 import type { SpriteHoldCause } from "./types.js";
 
-const recipeVersion = 5;
+const recipeVersion = 6;
 const sha256 = z.string().regex(/^[0-9a-f]{64}$/);
 const image = goldenToolchainSchema.extend({
   projectId: z.string().min(1),

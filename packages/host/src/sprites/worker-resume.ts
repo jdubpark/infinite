@@ -14,11 +14,13 @@ import { isEvalSession, type Bootstrap, type Session, type WorkerState } from ".
 import { unseal, writeSealed } from "../vault.js";
 import { codexMember } from "./codex-profile.js";
 import { viewerScript } from "./codex-viewer-protocol.js";
+import { isUnexpectedSuspend } from "./idle-breaker.js";
 import { runnerDirectory } from "./launch-guest.js";
 import { isGeneratedSpriteName, SpriteLedger } from "./ledger.js";
 import { spriteProfile } from "./member-spec.js";
 import type { SpritesService } from "./service.js";
 import { assertSpriteOwner } from "./sweep.js";
+import { advanceOfflineWatchdog, isStoppedOrSuspendedSpriteStatus, isSuspendedSpriteStatus } from "./types.js";
 import { SpriteWorkerStarts, workerGone, type StartRecord } from "./worker-resume-state.js";
 import { SpriteWorkerRetry, retryMessage, type PreparationFailure } from "./worker-retry.js";
 
@@ -31,10 +33,12 @@ type Resume = Pick<Bootstrap, "session" | "profile" | "permissionChannel"> & {
   hooks: Bootstrap["attention"]["hooks"];
 };
 
-function assigned(run: TeamRun | undefined, session: Session) {
+function assigned(run: TeamRun | undefined, session: Session, haltReplay = false) {
   const { team, runtime } = session;
-  if (!team || runtime?.transport !== "sprite" || !run || run.id !== team.runId || run.revision !== team.revision ||
-      run.projectId !== session.projectId || run.replay || !activeTeamRun(run.status) ||
+  const revisionOk = run !== undefined && (run.revision === team?.revision || (haltReplay && team !== undefined && team.revision <= run.revision));
+  const statusOk = run !== undefined && (activeTeamRun(run.status) || (haltReplay && ["paused", "cancelled", "blocked"].includes(run.status)));
+  if (!team || runtime?.transport !== "sprite" || !run || run.id !== team.runId || !revisionOk ||
+      run.projectId !== session.projectId || run.replay || !statusOk ||
       session.provider === "codex" && !codexMember(run, team.role)) return;
   const member = run.members.find(item => item.memberId === team.memberId);
   if (!member || member.runId !== run.id || member.revision !== team.revision || member.role !== team.role ||
@@ -60,10 +64,14 @@ export class SpriteWorkerRecovery {
   private attemptCounters?: Map<string, number>;
   private readonly tracer: ConformanceTracer;
 
-  constructor(private readonly host: RecoveryHost, private readonly sprites: SpritesService,
-    private readonly start: (input: Resume) => Promise<void>, private readonly gone = workerGone,
-    tracer: ConformanceTracer = NOOP_TRACER) {
-    this.tracer = tracer;
+  constructor(
+    private readonly host: RecoveryHost,
+    private readonly sprites: SpritesService,
+    private readonly start: (input: Resume) => Promise<void>,
+    private readonly gone = workerGone,
+    tracer?: ConformanceTracer,
+  ) {
+    this.tracer = tracer ?? sprites.tracer ?? NOOP_TRACER;
   }
 
   private emitRecoverExit(
@@ -87,10 +95,19 @@ export class SpriteWorkerRecovery {
     return attempt;
   }
 
-  private eligible(session: Session, viewerPid?: number) {
+  private isHaltedSession(dir: string, id: string): boolean {
+    try {
+      const saved = unseal<WorkerState>(this.host.manager.key, id + ":status", readFileSync(join(dir, "status.sealed"), "utf8"));
+      return saved.spriteHaltRequested === true;
+    } catch {
+      return false;
+    }
+  }
+
+  private eligible(session: Session, viewerPid?: number, haltReplay = false) {
     const { team, runtime } = session;
     if (this.host.closed || !team || runtime?.transport !== "sprite" || isEvalSession(session) ||
-        !assigned(this.host.records.get(team.runId)?.run, session) || !assigned(this.host.sealedRun(team.runId), session)) return false;
+        !assigned(this.host.records.get(team.runId)?.run, session, haltReplay) || !assigned(this.host.sealedRun(team.runId), session, haltReplay)) return false;
     const { name } = runtime.sprite;
     const { config, key } = this.host.manager;
     const record = SpriteLedger.lookup(config.stateDir, key, name);
@@ -140,7 +157,8 @@ export class SpriteWorkerRecovery {
     if (retry.waiting() || this.failedStops.isActive(id, Date.now())) return;
     const { session } = manager.meta(id);
     const { team, runtime } = session;
-    if (!team || runtime?.transport !== "sprite" || !assigned(this.host.records.get(team.runId)?.run, session)) return;
+    const haltReplay = this.isHaltedSession(dir, id);
+    if (!team || runtime?.transport !== "sprite" || !assigned(this.host.records.get(team.runId)?.run, session, haltReplay)) return;
     const file = join(dir, "status.sealed");
     const starts = new SpriteWorkerStarts(dir, manager.key, id, this.tracer);
     const { name } = runtime.sprite;
@@ -163,7 +181,7 @@ export class SpriteWorkerRecovery {
         }
         let stage: PreparationFailure = "owner";
         const attempt = async () => {
-          if (!this.eligible(session)) {
+          if (!this.eligible(session, undefined, haltReplay)) {
             exitEmitted = true;
             this.emitRecoverExit(tracer, id, attemptNumber, "not-eligible");
             return;
@@ -212,11 +230,35 @@ export class SpriteWorkerRecovery {
             this.emitRecoverExit(tracer, id, attemptNumber, "census-alive");
             return;
           }
-          const current = () => this.eligible(session, session.provider === "codex" ? state.spritePid : undefined) && readFileSync(file, "utf8") === raw;
+          const halted = haltReplay || state.spriteHaltRequested === true;
+          const current = () => this.eligible(session, session.provider === "codex" ? state.spritePid : undefined, halted) && readFileSync(file, "utf8") === raw;
           if (!current()) {
             exitEmitted = true;
             this.emitRecoverExit(tracer, id, attemptNumber, "changed");
             return;
+          }
+          const nowMs = Date.now();
+          let currentWatchdog = state.spriteWatchdog;
+          if (currentWatchdog) {
+            const priorWatchdog = this.sprites.ledger.get(name)?.watchdog;
+            const advanced = advanceOfflineWatchdog(currentWatchdog, state.attention.lastActivityAt, nowMs, priorWatchdog);
+            currentWatchdog = advanced.watchdog;
+            this.sprites.ledger.setWatchdog(name, currentWatchdog);
+            if (advanced.enteredUnconfirmed && currentWatchdog.advisoryExpiryAt) {
+              if (this.tracer.enabled) {
+                this.tracer.record("sprite-substrate", name, "watchdog.host-unconfirmed", {
+                  spriteName: name,
+                  sessionId: id,
+                  runId: team.runId,
+                  memberId: team.memberId,
+                  grantSeq: currentWatchdog.grantSeq,
+                  advisoryExpiryAt: currentWatchdog.advisoryExpiryAt,
+                });
+              }
+            }
+          }
+          if (state.spriteUnexpectedSuspend) {
+            this.sprites.idleBreaker?.trip(state.spriteUnexpectedSuspend);
           }
           if (session.provider === "codex") {
             if (hasActiveControl(state, Date.now()) || !isGeneratedSpriteName(this.sprites.config.namePrefix, name) ||
@@ -229,7 +271,7 @@ export class SpriteWorkerRecovery {
             const unchanged = () => current() && isDeepStrictEqual(starts.read(), identity) && isDeepStrictEqual(manager.meta(id).session, session);
             return this.host.enqueue(team.runId, async () => {
               const stored = this.host.records.get(team.runId);
-              const member = assigned(stored?.run, session);
+              const member = assigned(stored?.run, session, halted);
               if (!stored || !member || !this.sprites.stopReview) {
                 exitEmitted = true;
                 this.emitRecoverExit(tracer, id, attemptNumber, "not-eligible");
@@ -282,6 +324,14 @@ export class SpriteWorkerRecovery {
           if (!sprite) {
             if (tracer.enabled) tracer.record("sprite-ownership", id, "sprite.lookup", { attempt: attemptNumber, name, result: "absent" });
             if (tracer.enabled) tracer.record("sprite-ownership", id, "sprite.absent-confirmed", { attempt: attemptNumber, name });
+            if (this.tracer.enabled) {
+              this.tracer.record("sprite-substrate", name, "sprite.absence-confirmed", {
+                spriteName: name,
+                runId: team.runId,
+                memberId: team.memberId,
+                source: "worker-recovery",
+              });
+            }
             await this.sprites.confirmMemberMissing(name);
             exitEmitted = true;
             this.emitRecoverExit(tracer, id, attemptNumber, "absent");
@@ -303,13 +353,50 @@ export class SpriteWorkerRecovery {
             throw error;
           }
           if (tracer.enabled) tracer.record("sprite-ownership", id, "sprite.lookup", { attempt: attemptNumber, name, result: "present-owned" });
+          const waking = isStoppedOrSuspendedSpriteStatus(sprite.status);
           stage = "token";
           const scoped = await this.sprites.workerBootstrap({ ...runtime.sprite, dir: runnerDirectory(team.memberId) }, team);
+          const activityMs = Date.parse(state.attention.lastActivityAt);
+          const transportMs = currentWatchdog?.lastTransportAt ? Date.parse(currentWatchdog.lastTransportAt) : 0;
+          const lastConfirmedMs = Math.max(
+            Number.isFinite(activityMs) ? activityMs : 0,
+            Number.isFinite(transportMs) ? transportMs : 0,
+          );
+          const unexpectedSuspend = isUnexpectedSuspend(
+            sprite.status,
+            scoped.idleTimeoutMs,
+            lastConfirmedMs,
+            nowMs,
+          );
+          if (isSuspendedSpriteStatus(sprite.status)) {
+            if (this.tracer.enabled) {
+              this.tracer.record("sprite-substrate", name, "substrate.suspended", {
+                spriteName: name,
+                observedStatus: sprite.status,
+                duringActiveLink: unexpectedSuspend,
+              });
+            }
+            if (unexpectedSuspend) {
+              this.sprites.idleBreaker?.trip({
+                spriteName: name,
+                observedStatus: sprite.status,
+                idleTimeoutMs: scoped.idleTimeoutMs,
+                at: new Date(nowMs).toISOString(),
+              });
+            }
+          }
           await this.host.enqueue(team.runId, async () => {
             if (!current()) {
               exitEmitted = true;
               this.emitRecoverExit(tracer, id, attemptNumber, "changed");
               return;
+            }
+            if (unexpectedSuspend) {
+              const stored = this.host.records.get(team.runId);
+              if (stored) {
+                this.host.event(stored, `sprite-unexpected-suspend: Sprite ${name} for member ${team.memberId} suspended unexpectedly with status ${sprite.status}.`);
+                this.host.save(stored);
+              }
             }
             stage = "channel";
             const socket = manager.headlessChannel?.primarySocketPath?.() ?? state.permissionSocketPath;
@@ -323,7 +410,15 @@ export class SpriteWorkerRecovery {
             starts.reserve(prior, epoch, plan, tracer.enabled ? { attempt: attemptNumber, fromEpoch, outFrom, tracer } : undefined);
             if (tracer.enabled) tracer.record("sprite-ownership", id, "sprite.spawn", { attempt: attemptNumber, epoch, outFrom, resume: true });
             await this.start({
-              session, profile: plan.profile, hooks: plan.hooks, sprite: { ...scoped, resume: true, epoch, outFrom },
+              session, profile: plan.profile, hooks: plan.hooks,
+              sprite: {
+                ...scoped,
+                resume: true,
+                epoch,
+                outFrom,
+                ...(waking ? { waking: true as const } : {}),
+                ...(currentWatchdog ? { initialWatchdog: currentWatchdog } : {}),
+              },
               ...(session.headless?.channel && socket ? { permissionChannel: { socket } } : {}),
             });
             retry.started(budget);
@@ -349,8 +444,8 @@ export class SpriteWorkerRecovery {
         if (!exhaustion) return;
         await this.host.enqueue(team.runId, () => {
           const stored = this.host.records.get(team.runId);
-          const member = assigned(stored?.run, session);
-          const sealed = assigned(this.host.sealedRun(team.runId), session);
+          const member = assigned(stored?.run, session, haltReplay);
+          const sealed = assigned(this.host.sealedRun(team.runId), session, haltReplay);
           if (!stored || !member || !sealed || this.host.closed) return;
           if (sealed.spriteRecoveryId !== exhaustion.id) {
             if (member.spriteRecoveryId !== exhaustion.id) {

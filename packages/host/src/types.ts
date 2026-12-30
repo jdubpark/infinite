@@ -515,6 +515,9 @@ export interface WorkerState {
   spritePid?: number;
   spriteEpoch?: number;
   spriteOutSeq?: number;
+  spriteWatchdog?: import("./sprites/types.js").SpriteWatchdogState;
+  spriteUnexpectedSuspend?: { spriteName: string; observedStatus: string; idleTimeoutMs?: number; at: string };
+  spriteHaltRequested?: true;
   socketPath?: string;
   permissionSocketPath?: string;
   exitCode?: number;

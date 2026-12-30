@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { Duplex } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
+import { NOOP_TRACER, type ConformanceTracer } from "../conformance/trace.js";
 import {
-  encodeLine, errorSchema, helloSchema, hookReplySchema, hostFrameSchema, JsonLines, MAX_LINE_BYTES, runnerFrameSchema,
-  LINK_VERSION, PING_MS, pongSchema, signalSchema, SILENCE_MS, versionError, welcomeSchema,
-  type HookReply, type HookRequest, type HostCommand, type HostFrame, type OutRecord, type Welcome,
+  encodeLine, errorSchema, helloV2Schema, hookReplySchema, hostFrameSchema, JsonLines, LEGACY_LINK_VERSION,
+  LINK_VERSION, MAX_LINE_BYTES, PING_MS, pongSchema, runnerFrameSchema, signalSchema, SILENCE_MS, versionErrorFor,
+  welcomeV2Schema, welcomeV3Schema,
+  type HookReply, type HookRequest, type HostCommand, type HostFrame, type OutRecord, type WatchdogAckFrame,
+  type Welcome, type WelcomeV3,
 } from "./link-protocol.js";
 
 export type SpriteLinkState =
@@ -23,8 +26,19 @@ interface Queued {
   receipt?: FrameReceipt;
 }
 
+export interface SpriteLinkTraceContext {
+  spriteName: string;
+  sessionId: string;
+  runId: string;
+  memberId: string;
+}
+
 export interface SpriteLinkOptions {
+  linkVersion?: 2 | 3;
   onWelcome?: (lastApplied: number) => void;
+  onWelcomeV3?: (welcome: WelcomeV3["hello"]) => void;
+  onWatchdogAck?: (ack: WatchdogAckFrame["wda"], generation: number) => void;
+  onReplayComplete?: (generation: number) => void;
   open: (signal: AbortSignal) => Duplex | Promise<Duplex>;
   outFrom: number;
   epoch: number;
@@ -33,9 +47,23 @@ export interface SpriteLinkOptions {
   onRecord: (record: OutRecord) => void | Promise<void>;
   onHook: (request: HookRequest, signal: AbortSignal) => Promise<HookReply>;
   onState?: (event: SpriteLinkState) => void;
+  tracer?: ConformanceTracer;
+  traceContext?: SpriteLinkTraceContext;
+}
+
+export interface WatchdogGrantInput {
+  grantSeq: number;
+  attempt: number;
+  guestBoot: string;
+  disconnectBudgetMs: number;
+  inactivityBudgetMs: number;
+  resetInactivity?: boolean;
 }
 
 export class SpriteLinkClient {
+  private readonly options: SpriteLinkOptions;
+  protected linkVersion: 2 | 3;
+  private readonly tracer: ConformanceTracer;
   private readonly stop = new AbortController();
   private readonly jobs = new Map<string, AbortController>();
   private readonly replies = new Map<string, HookReply | "queued">();
@@ -50,13 +78,22 @@ export class SpriteLinkClient {
   private tail?: number;
   private received = 0;
   private generation = 0;
+  private replayNotifiedGeneration = 0;
   private screenVersion = 0;
+  private lastTransportMs = 0;
   private readonly epoch: number;
   private readonly instance = randomUUID();
   private rejected?: { frame: number | "hello" | "ping"; count: number };
+  private guestBoot?: string;
+  private attempt = 1;
+  private pausedForHalt = false;
+  private haltResume?: () => void;
 
-  constructor(private readonly options: SpriteLinkOptions) {
-    const { epoch, outFrom } = helloSchema.shape.hello.shape;
+  constructor(options: SpriteLinkOptions) {
+    this.options = options;
+    this.linkVersion = options.linkVersion ?? LEGACY_LINK_VERSION;
+    this.tracer = options.tracer ?? NOOP_TRACER;
+    const { epoch, outFrom } = helloV2Schema.shape.hello.shape;
     this.epoch = epoch.parse(options.epoch);
     this.cursor = outFrom.parse(options.outFrom);
     const ping = options.pingMs ?? PING_MS;
@@ -64,9 +101,18 @@ export class SpriteLinkClient {
     if (!Number.isSafeInteger(ping) || ping < 1 || !Number.isSafeInteger(silence) || silence < 2 * ping || silence > 0x7fffffff) {
       throw new Error("Invalid Sprite heartbeat interval");
     }
-    void this.connect();
+    queueMicrotask(() => {
+      if (!this.stop.signal.aborted) void this.connect();
+    });
   }
 
+  get protocolVersion(): 2 | 3 { return this.linkVersion; }
+  get clientInstance(): string { return this.instance; }
+  get currentEpoch(): number { return this.epoch; }
+  get currentGuestBoot(): string | undefined { return this.guestBoot; }
+  get currentAttempt(): number { return this.attempt; }
+  get linkGeneration(): number { return this.generation; }
+  get lastTransportActivityMs(): number { return this.lastTransportMs; }
   get connected() { return this.online && !!this.stream && !this.stream.destroyed && !this.stop.signal.aborted; }
   get screenCursor() { return this.tail !== undefined && this.cursor >= this.tail ? this.cursor : undefined; }
   get inputGeneration() { return this.screenCursor !== undefined && this.cursor === this.received ? this.screenVersion : undefined; }
@@ -95,7 +141,58 @@ export class SpriteLinkClient {
   }
   relaunch(argv: string[]): void { this.enqueue({ k: "relaunch", argv }); }
 
+  sendWatchdogGrant(input: WatchdogGrantInput): boolean {
+    if (this.linkVersion !== LINK_VERSION || !this.connected) return false;
+    this.enqueue({
+      k: "wd",
+      grantSeq: input.grantSeq,
+      attempt: input.attempt,
+      guestBoot: input.guestBoot,
+      epoch: this.epoch,
+      instance: this.instance,
+      disconnectBudgetMs: input.disconnectBudgetMs,
+      inactivityBudgetMs: input.inactivityBudgetMs,
+      ...(input.resetInactivity !== undefined ? { resetInactivity: input.resetInactivity } : {}),
+    });
+    if (this.tracer.enabled) {
+      this.tracer.record("sprite-substrate", this.options.traceContext?.spriteName ?? "sprite", "watchdog.grant-sent", {
+        spriteName: this.options.traceContext?.spriteName ?? "sprite",
+        sessionId: this.options.traceContext?.sessionId ?? "session",
+        attempt: input.attempt,
+        guestBoot: input.guestBoot,
+        epoch: this.epoch,
+        instance: this.instance,
+        grantSeq: input.grantSeq,
+        disconnectBudgetMs: input.disconnectBudgetMs,
+        inactivityBudgetMs: input.inactivityBudgetMs,
+        resetInactivity: input.resetInactivity === true,
+      });
+    }
+    return true;
+  }
+
+  pauseForHalt(): void {
+    this.pausedForHalt = true;
+    this.online = false;
+    for (const job of this.jobs.values()) job.abort();
+    this.jobs.clear();
+    this.stream?.destroy();
+    this.stream = undefined;
+  }
+
+  resumeForHaltReplay(): void {
+    if (!this.pausedForHalt) return;
+    this.pausedForHalt = false;
+    const resume = this.haltResume;
+    this.haltResume = undefined;
+    resume?.();
+  }
+
   close(): void {
+    this.pausedForHalt = false;
+    const resume = this.haltResume;
+    this.haltResume = undefined;
+    resume?.();
     this.stop.abort();
     this.stream?.destroy();
     for (const job of this.jobs.values()) job.abort();
@@ -136,8 +233,17 @@ export class SpriteLinkClient {
     }
   }
 
+  private maybeNotifyReplayComplete() {
+    if (!this.online || this.replayNotifiedGeneration === this.generation) return;
+    if (this.tail === undefined || this.cursor >= this.tail) {
+      this.replayNotifiedGeneration = this.generation;
+      this.options.onReplayComplete?.(this.generation);
+    }
+  }
+
   private welcome({ hello: { lastApplied, lastOut, pending } }: Welcome) {
     if (lastOut !== undefined && lastOut < this.cursor) throw new Error("Invalid Sprite output cursor");
+    this.lastTransportMs = Date.now();
     this.tail = lastOut;
     this.received = this.cursor;
     this.generation++;
@@ -155,8 +261,9 @@ export class SpriteLinkClient {
     const unsent = new Map<number, Queued>();
     for (const entry of this.queue.values()) {
       const { frame, receipt } = entry;
-      if ((frame.k === "hr" && !waiting.has(frame.id)) ||
-          (frame.k === "i" && receipt?.replay && !receipt.replay(lastOut))) {
+      if (frame.k === "wd"
+          || (frame.k === "hr" && !waiting.has(frame.id))
+          || (frame.k === "i" && receipt?.replay && !receipt.replay(lastOut))) {
         if (this.rejected?.frame === frame.n) this.rejected = undefined;
         continue;
       }
@@ -170,6 +277,7 @@ export class SpriteLinkClient {
     this.online = true;
     this.flush();
     this.options.onState?.({ state: "up" });
+    this.maybeNotifyReplayComplete();
   }
 
   private cancel(id: string) {
@@ -247,14 +355,106 @@ export class SpriteLinkClient {
     }
   }
 
+  private writeHello(stream: Duplex): void {
+    if (this.linkVersion === LINK_VERSION) {
+      stream.write(encodeLine({
+        hello: {
+          v: LINK_VERSION,
+          epoch: this.epoch,
+          instance: this.instance,
+          outFrom: this.cursor,
+          inNext: this.acknowledged + 1,
+          caps: ["watchdog"],
+        },
+      }));
+      return;
+    }
+    stream.write(encodeLine({
+      hello: {
+        v: LEGACY_LINK_VERSION,
+        epoch: this.epoch,
+        instance: this.instance,
+        outFrom: this.cursor,
+        inNext: this.acknowledged + 1,
+      },
+    }));
+  }
+
+  protected handleProtocolError(error: { code: string; message: string }): void {
+    this.reject(error);
+  }
+
+  private handleWelcomeFrame(value: unknown, requests: Map<string, HookRequest>): boolean {
+    if (this.linkVersion === LINK_VERSION) {
+      const welcome = welcomeV3Schema.safeParse(value);
+      if (!welcome.success) {
+        const err = errorSchema.safeParse(value);
+        if (err.success) {
+          this.handleProtocolError(err.data.e);
+          return false;
+        }
+        this.handleProtocolError(versionErrorFor(LINK_VERSION));
+        return false;
+      }
+      if (!welcome.data.hello.caps.includes("watchdog")) {
+        this.handleProtocolError(versionErrorFor(LINK_VERSION));
+        return false;
+      }
+      this.guestBoot = welcome.data.hello.guestBoot;
+      this.attempt = welcome.data.hello.attempt;
+      if (this.tracer.enabled) {
+        this.tracer.record("sprite-substrate", this.options.traceContext?.spriteName ?? "sprite", "watchdog.negotiated", {
+          spriteName: this.options.traceContext?.spriteName ?? "sprite",
+          sessionId: this.options.traceContext?.sessionId ?? "session",
+          runId: this.options.traceContext?.runId ?? "run",
+          memberId: this.options.traceContext?.memberId ?? "member",
+          protocolVersion: LINK_VERSION,
+          caps: welcome.data.hello.caps.join(","),
+          attempt: welcome.data.hello.attempt,
+          guestBoot: welcome.data.hello.guestBoot,
+          epoch: this.epoch,
+          instance: this.instance,
+        });
+      }
+      this.options.onWelcomeV3?.(welcome.data.hello);
+      this.welcome(welcome.data);
+      for (const frame of welcome.data.hello.pending) requests.set(frame.id, frame);
+      return true;
+    }
+    const welcome = welcomeV2Schema.safeParse(value);
+    if (!welcome.success) {
+      if (welcome.error.issues.some(issue => issue.path.at(-1) === "v")) {
+        this.reject(versionErrorFor(LEGACY_LINK_VERSION));
+        return false;
+      }
+      this.reject(errorSchema.parse(value).e);
+      return false;
+    }
+    if (this.tracer.enabled) {
+      this.tracer.record("sprite-substrate", this.options.traceContext?.spriteName ?? "sprite", "watchdog.negotiated", {
+        spriteName: this.options.traceContext?.spriteName ?? "sprite",
+        sessionId: this.options.traceContext?.sessionId ?? "session",
+        runId: this.options.traceContext?.runId ?? "run",
+        memberId: this.options.traceContext?.memberId ?? "member",
+        protocolVersion: LEGACY_LINK_VERSION,
+        caps: "none",
+        attempt: 1,
+        guestBoot: "legacy-v2",
+        epoch: this.epoch,
+        instance: this.instance,
+      });
+    }
+    this.welcome(welcome.data);
+    for (const frame of welcome.data.hello.pending) requests.set(frame.id, frame);
+    return true;
+  }
+
   private async read(stream: Duplex, silence: NodeJS.Timeout) {
     const lines = new JsonLines();
     let next = this.cursor + 1;
     let buffered = 0;
     stream.on("drain", () => this.flush());
-    stream.write(encodeLine({ hello: {
-      v: LINK_VERSION, epoch: this.epoch, instance: this.instance, outFrom: this.cursor, inNext: this.acknowledged + 1,
-    } }));
+    this.writeHello(stream);
     for await (const bytes of stream) {
       silence.refresh();
       const requests = new Map<string, HookRequest>();
@@ -262,27 +462,31 @@ export class SpriteLinkClient {
         if (this.stop.signal.aborted || stream.destroyed) return;
         if (!this.online) {
           if (pongSchema.safeParse(value).success) continue;
-          const welcome = welcomeSchema.safeParse(value);
-          if (!welcome.success) {
-            if (welcome.error.issues.some(issue => issue.path.at(-1) === "v")) return this.reject(versionError);
-            return this.reject(errorSchema.parse(value).e);
-          }
-          this.welcome(welcome.data);
-          for (const frame of welcome.data.hello.pending) requests.set(frame.id, frame);
+          if (!this.handleWelcomeFrame(value, requests)) return;
           continue;
         }
         const frame = runnerFrameSchema.parse(value);
         if ("e" in frame) return this.reject(frame.e);
         if ("q" in frame) {
+          this.lastTransportMs = Date.now();
           if (this.rejected?.frame === "ping") this.rejected = undefined;
-        } else if ("ack" in frame) this.acknowledge(frame.ack);
-        else if (frame.k === "h") requests.set(frame.id, frame);
-        else if (frame.k === "hc") {
+        } else if ("ack" in frame) {
+          this.lastTransportMs = Date.now();
+          this.acknowledge(frame.ack);
+        } else if ("wda" in frame) {
+          this.lastTransportMs = Date.now();
+          this.options.onWatchdogAck?.(frame.wda, this.generation);
+        } else if (frame.k === "h") {
+          this.lastTransportMs = Date.now();
+          requests.set(frame.id, frame);
+        } else if (frame.k === "hc") {
+          this.lastTransportMs = Date.now();
           requests.delete(frame.id);
           this.cancel(frame.id);
-        }
-        else if (frame.n >= next) {
+        } else if (frame.n >= next) {
+          this.lastTransportMs = Date.now();
           if (frame.n !== next) throw new Error("Gap in Sprite output");
+          if (frame.k === "started" && frame.attempt !== undefined) this.attempt = frame.attempt;
           const n = next++;
           this.received = n;
           if (this.tail !== undefined && this.cursor < this.tail) this.tail = Math.max(this.tail, n);
@@ -294,6 +498,7 @@ export class SpriteLinkClient {
             this.cursor = n;
             this.screenVersion++;
             buffered -= size;
+            this.maybeNotifyReplayComplete();
           }).catch(error => { stream.destroy(error); });
         }
       }
@@ -309,10 +514,14 @@ export class SpriteLinkClient {
     const { signal } = this.stop;
     let backoff = 50;
     while (!signal.aborted) {
+      if (this.pausedForHalt) {
+        await new Promise<void>(resolve => { this.haltResume = resolve; });
+        continue;
+      }
       let failure: unknown;
       try {
         this.stream = await this.options.open(signal);
-        if (!signal.aborted) await this.receive(this.stream);
+        if (!signal.aborted && !this.pausedForHalt) await this.receive(this.stream);
       } catch (error) {
         failure = error;
       } finally {
@@ -324,6 +533,7 @@ export class SpriteLinkClient {
       }
       if (signal.aborted) return;
       await this.delivered;
+      if (this.pausedForHalt) continue;
       await delay(backoff, undefined, { signal }).catch(() => {});
       backoff = Math.min(5000, backoff * 2);
     }

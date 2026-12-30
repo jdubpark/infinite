@@ -812,7 +812,7 @@ export class TeamService {
       get linear() { return service.linear; }, get replays() { return service.replays; },
       get intentChecks() { return service.intentChecks; }, get verdicts() { return service.verdicts; }, get readPool() { return service.readPool; }, get searchRuntime() { return service.searchRuntime; },
       get reviewFeedback() { return service.reviewFeedback; }, get stopBackoff() { return service.stopBackoff; },
-      get agentSwitched() { return service.agentSwitched; },
+      get agentSwitched() { return service.agentSwitched; }, get tracer() { return service.options?.sprites?.tracer; },
       stopCappedRead: (stored, member) => service.launcher.stopCappedRead(stored, member),
       retire: stored => service.retire(stored),
       startPublication: stored => service.startPublication(stored),

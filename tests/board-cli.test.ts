@@ -91,6 +91,7 @@ test("mission project resolves through the current Git-root binding", () => {
   assert.equal(selected.checkout, "product-repo");
   assert.equal(resolveMissionProject(projects, "docs", "/unused", () => undefined).group.implicit, true);
   assert.throws(() => resolveMissionProject(projects, undefined, "/checkout/unbound", () => undefined), /No repository project is bound/);
+  for (const empty of ["", " "]) assert.throws(() => resolveMissionProject(projects, empty, "/checkout/repo", () => "product-repo"), /project ID is empty/);
 });
 
 test("mission project resolves a non-primary checkout to its group and that checkout", () => {
@@ -146,6 +147,32 @@ test("start posts the group alone for a group id and the checkout for a checkout
     const { requestId: _requestId, ...rest } = posted;
     assert.deepEqual(rest, expected);
   }
+});
+
+test("a mission's time limit takes whole minutes, and an extension prints the time that is left", async () => {
+  const posted: unknown[] = [], said: string[] = [], log = console.log;
+  const mission = { id: "m1", revision: 4, deadlineAt: "2026-10-19T05:00:00.000Z", clockStoppedAt: undefined as string | undefined };
+  const api = { json: async (_path: string, body?: unknown) => { if (body !== undefined) posted.push(body); return mission; } };
+  const command = (name: "start" | "mission", positional: string[], options: Record<string, string> = {}) =>
+    handleBoardClientCommand(name, positional, options, config, api as never, "/unused/config.json");
+  console.log = (line: string) => { said.push(line); };
+  try {
+    await command("mission", ["extend", "m1", "45"]);
+    mission.clockStoppedAt = "2026-10-19T03:29:30.000Z";
+    await command("mission", ["extend", "m1", "45"]);
+  } finally { console.log = log; }
+  assert.deepEqual(said, ["Mission m1 now stops at 2026-10-19T05:00:00.000Z.", "Mission m1 has 90 minutes left. Its clock is stopped while it waits."]);
+  for (const minutes of ["4", "1441", "7.5", "soon"]) {
+    await assert.rejects(command("start", ["ship it"], { "--project": "product", "--minutes": minutes }), /whole number from 5 to 1440/);
+    await assert.rejects(command("mission", ["extend", "m1", minutes]), /whole number from 5 to 1440/);
+  }
+  await assert.rejects(command("mission", ["extend", "m1"]), /Usage: infinite mission extend ID MINUTES/);
+  for (const extra of ["--request-id", "--revision", "--json"]) {
+    await assert.rejects(command("start", ["ship it"], { "--project": "product", [extra]: "3" }), new RegExp(`^Error: ${extra} does not apply here\\. Usage: infinite start`));
+    for (const action of [["extend", "m1", "15"], ["steer", "m1", "Check"], ["answer", "m1", "d1", "Yes"], ["cancel", "m1"]])
+      await assert.rejects(command("mission", action, { [extra]: "3" }), new RegExp(`^Error: ${extra} does not apply here\\. Usage: infinite mission`));
+  }
+  assert.equal(posted.length, 2, "a refused command changes nothing");
 });
 
 test("projects lists checkouts, primary marks, sync summaries, hidden groups, and suggestions", () => {

@@ -1,4 +1,3 @@
-import { closeSync, openSync, readSync } from "node:fs";
 import {
   EVAL_STATES,
   type BaselineJobView,
@@ -10,13 +9,13 @@ import {
   type PairResult,
   type ReplayPrior,
 } from "./eval-types.js";
+import { readJsonFile } from "./objective-cli.js";
 
 type Options = Record<string, string | boolean>;
 export { handleDuelClientCommand } from "./duel-cli.js";
 export type EvalApi = { json<T = unknown>(path: string, body?: unknown, signal?: AbortSignal, headers?: Record<string, string>, method?: string): Promise<T> };
 
 const USAGE = "Usage: infinite eval status PROJECT [--json] | infinite eval run PROJECT --file job.json --request-id UUID [--json] | infinite eval job JOB [--json] | infinite eval pause|resume|cancel JOB | infinite eval retire TASK | infinite eval report JOB [--json] | infinite eval priors PROJECT [--json]";
-const JOB_FILE_LIMIT = 64 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NOT_FOUND = new Map([
   ["unknown-project", "No project has this ID."],
@@ -153,27 +152,7 @@ function jobRequest(options: Options): { requestId: string; job: unknown } {
   if (typeof file !== "string" || typeof requestId !== "string" || !UUID.test(requestId)) {
     throw new Error("Usage: infinite eval run PROJECT --file job.json --request-id UUID [--json]");
   }
-  let fd: number;
-  try {
-    fd = openSync(file, "r");
-  } catch {
-    throw new Error("The job file cannot be read.");
-  }
-  let text: string;
-  try {
-    const buffer = Buffer.alloc(JOB_FILE_LIMIT + 1);
-    let bytes = 0;
-    for (let n = -1; n !== 0 && bytes < buffer.length; bytes += n) n = readSync(fd, buffer, bytes, buffer.length - bytes, null);
-    if (bytes > JOB_FILE_LIMIT) throw new Error("The job file is larger than 64 KiB.");
-    text = buffer.toString("utf8", 0, bytes);
-  } finally {
-    closeSync(fd);
-  }
-  try {
-    return { requestId, job: JSON.parse(text) };
-  } catch {
-    throw new Error("The job file is not valid JSON.");
-  }
+  return { requestId, job: readJsonFile(file, "job") };
 }
 
 export async function handleEvalClientCommand(positional: string[], options: Options, api: EvalApi): Promise<boolean> {

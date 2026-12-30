@@ -34,6 +34,7 @@ import { egressDoctorLine, installHostEgress } from "./egress.js";
 import type { Config, Role } from "./types.js";
 
 import { handleClientCommand } from "./client.js";
+import { GOAL_HELP } from "./goal-cli.js";
 import { handleMachineCommand } from "./machine-cli.js";
 import { handleLocalBehaviorCheckCommand } from "./understanding-cli.js";
 import { handleNanocodeScoutCommand } from "./nanocode-scout-cli.js";
@@ -344,8 +345,8 @@ infinite understand check --file DEFINITION.json [--json]  Check locally without
 infinite projects group NAME REPO_ID...    Create a multi-repository project
 infinite projects rename|hide|show ID       Rename or hide a project
 infinite projects primary ID CHECKOUT_ID   Choose the checkout a project works in
-infinite start [--project ID] "task"       Start a mission
-infinite mission status|watch|answer|steer|pause|resume|cancel ...
+infinite start [--project ID] [--minutes N] "task"  Start a mission
+infinite mission status|watch|answer|steer|pause|resume|cancel|extend ...
 infinite mission progress ID [--after CURSOR] [--json]  Read child assignments and check receipts
 infinite board [--project ID]              Watch the owner board
 infinite swarm [TEAM_ID] [--json]          Watch every agent, or one team's board
@@ -364,8 +365,7 @@ infinite routing resume-explore PROJECT
 infinite search status PROJECT [--json]
 infinite search pause PROJECT
 infinite search resume PROJECT
-infinite goal relay ID [--json]             Inspect recorded optimization relay decisions (owner, direct connection)
-infinite goal relay ID --evaluator PATH [--json]  Inspect observed calibration evidence
+${GOAL_HELP}
 infinite signal add --project ID TEXT [--request-id UUID] [--json]
 infinite signal list --project ID [--after SEQ] [--json]
 infinite egress [--project ID] [--json]    Hosts agents reached through the egress proxy

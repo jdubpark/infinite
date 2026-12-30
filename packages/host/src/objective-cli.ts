@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
+import { closeSync, openSync, readSync } from "node:fs";
 import { z } from "zod";
 import { correctionSchema } from "./objective-input.js";
 import type { Correction, CorrectionOp } from "./objective-input.js";
@@ -30,7 +30,7 @@ const SCORE = /^[1-5](?:\.[05])?$/;
 const SCORE_USAGE = "Give SCORE as a number from 1 to 5 in halves, such as 3 or 3.5.";
 const UUID = z.uuid();
 const PLACEHOLDER_REQUEST_ID = "00000000-0000-4000-8000-000000000000";
-const clean = (value: unknown) => String(value ?? "").replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, " ");
+export const clean = (value: unknown) => String(value ?? "").replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, " ");
 
 function faultOf(error: unknown): { status?: unknown; code?: unknown } {
   return typeof error === "object" && error !== null ? error as { status?: unknown; code?: unknown } : {};
@@ -98,11 +98,7 @@ function thresholdText(threshold: ObjectiveRecordView["record"]["criteria"][numb
       return threshold.min !== undefined ? `count at least ${threshold.min}` : `count at most ${threshold.max}`;
     case "share": return `share at least ${threshold.min}`;
     case "score": return `score at least ${threshold.min} of ${threshold.of}`;
-    case "bound": {
-      const unit = threshold.unit === undefined ? "" : ` ${threshold.unit}`;
-      if (threshold.atLeast !== undefined && threshold.atMost !== undefined) return `bound ${threshold.atLeast} to ${threshold.atMost}${unit}`;
-      return threshold.atLeast !== undefined ? `bound at least ${threshold.atLeast}${unit}` : `bound at most ${threshold.atMost}${unit}`;
-    }
+    case "bound": return `bound ${boundText(threshold)}`;
   }
 }
 
@@ -150,18 +146,25 @@ export function objectiveRecordLines(view: ObjectiveRecordView, goalId: string):
   return lines.map(clean);
 }
 
-export function readCorrectionFile(path: string): CorrectionOp[] {
-  let size = 0;
-  let text = "";
+export function boundText({ atLeast, atMost, unit }: { atLeast?: number; atMost?: number; unit?: string }): string {
+  const range = atLeast !== undefined && atMost !== undefined ? `${atLeast} to ${atMost}` : atLeast !== undefined ? `at least ${atLeast}` : `at most ${atMost}`;
+  return unit === undefined ? range : `${range} ${unit}`;
+}
+
+export function readJsonFile(path: string, what: string): unknown {
+  const bytes = Buffer.alloc(CORRECTION_FILE_BYTES + 1);
+  let length = 0;
   try {
-    size = statSync(path).size;
-    if (size <= CORRECTION_FILE_BYTES) text = readFileSync(path, "utf8");
-  } catch {
-    throw new Error("The correction file cannot be read. Nothing was sent.");
-  }
-  if (size > CORRECTION_FILE_BYTES) throw new Error("The correction file is over 64 KiB. Nothing was sent.");
-  let parsed: unknown;
-  try { parsed = JSON.parse(text); } catch { throw new Error("The correction file is not JSON. Nothing was sent."); }
+    const file = openSync(path, "r");
+    try { for (let read = -1; read !== 0 && length < bytes.length; length += read) read = readSync(file, bytes, length, bytes.length - length, null); }
+    finally { closeSync(file); }
+  } catch { throw new Error(`The ${what} file cannot be read. Nothing was sent.`); }
+  if (length > CORRECTION_FILE_BYTES) throw new Error(`The ${what} file is over 64 KiB. Nothing was sent.`);
+  try { return JSON.parse(bytes.toString("utf8", 0, length)); } catch { throw new Error(`The ${what} file is not JSON. Nothing was sent.`); }
+}
+
+export function readCorrectionFile(path: string): CorrectionOp[] {
+  const parsed = readJsonFile(path, "correction");
   const ops = typeof parsed === "object" && parsed !== null && Array.isArray((parsed as { ops?: unknown }).ops) ? (parsed as { ops: unknown[] }).ops : undefined;
   if (ops === undefined) throw new Error("The correction file needs an ops array. Nothing was sent.");
   const checked = correctionSchema.safeParse({ requestId: PLACEHOLDER_REQUEST_ID, version: 1, ops });

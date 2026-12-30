@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import type { Board, BoardItem, Mission } from "./mission-types.js";
+import { createMissionSchema, missionExtendSchema, type Board, type BoardItem, type Mission } from "./mission-types.js";
 import type { MissionProgressPage } from "./mission-progress.js";
 import type { ProjectGroup, ProjectGroupList } from "./project-group-types.js";
 import type { TeamRun } from "./team-types.js";
 import { recommendationLine } from "./question-recommendation.js";
 import type { ClientApi as Api } from "./client-api.js";
 import { boundTeamProject } from "./team-cli.js";
+import { assertOnlyOptions, confirmed } from "./goal-cli.js";
 import { teamWatchFrame } from "./team-watch.js";
 import { runMissionWatch } from "./mission-watch.js";
 import { tryLaunchBoardTui } from "./tui-bridge.js";
@@ -162,7 +163,8 @@ export function resolveMissionProject(
   currentDirectory: string,
   binding: (directory: string) => string | undefined,
 ): MissionProjectTarget {
-  if (explicitId) {
+  if (explicitId !== undefined) {
+    if (!explicitId.trim()) throw new Error("The project ID is empty. Give an ID, or leave it out to use the project of this directory.");
     const group = groups.groups.find(item => item.id === explicitId);
     if (group) return { group };
     const holder = groups.groups.find(item => groupHoldsCheckout(item, explicitId));
@@ -384,17 +386,23 @@ export async function handleBoardClientCommand(
   if (command === "start") {
     const projectFlag = options["--project"] === undefined ? undefined : String(options["--project"]);
     const objective = positional.join(" ").trim();
-    if (!objective) throw new Error('Usage: infinite start [--project ID] "task"');
+    const usage = 'Usage: infinite start [--project ID] [--minutes N] "task"';
+    if (!objective) throw new Error(usage);
+    assertOnlyOptions(options, ["--project", "--minutes"], usage);
+    const minutes = options["--minutes"] === undefined ? undefined : createMissionSchema.shape.maxMinutes.safeParse(Number(options["--minutes"]));
+    if (minutes?.success === false) throw new Error("Give --minutes as a whole number from 5 to 1440.");
     const groups = await api.json<ProjectGroupList>("/project-groups");
     const target = resolveMissionProject(groups, projectFlag, process.cwd(), directory => boundTeamProject(config, configPath, directory));
-    const body = { requestId: randomUUID(), groupId: target.group.id, objective, ...(target.checkout ? { checkouts: [target.checkout] } : {}) };
-    const mission = await api.json<Mission>("/missions", body);
+    const body = { requestId: randomUUID(), groupId: target.group.id, objective, ...(minutes ? { maxMinutes: minutes.data } : {}), ...(target.checkout ? { checkouts: [target.checkout] } : {}) };
+    const mission = await confirmed(api.json<Mission>("/missions", body), `infinite mission status ${body.requestId} --json`);
     console.log(`Started mission ${mission.id} in ${target.group.name}.\nFollow it with infinite board.`);
     return true;
   }
   if (command === "mission") {
     const [action, id, argument, ...rest] = positional;
-    if (!action || !id) throw new Error("Usage: infinite mission status ID | progress ID [--after CURSOR] [--json] | watch ID [--json] | answer ID DECISION_ID TEXT | steer ID TEXT | pause|resume|cancel ID");
+    const usage = "Usage: infinite mission status ID | progress ID [--after CURSOR] [--json] | watch ID [--json] | answer ID DECISION_ID TEXT | steer ID TEXT | pause|resume|cancel ID | extend ID MINUTES";
+    if (!action || !id) throw new Error(usage);
+    assertOnlyOptions(options, action === "status" ? ["--json"] : action === "progress" ? ["--json", "--after"] : action === "watch" ? ["--json", "--no-mouse"] : [], usage);
     if (action === "watch") {
       if (argument || rest.length) throw new Error("Usage: infinite mission watch ID [--json]");
       await runMissionWatch(api, id, { json: Boolean(options["--json"]), config, configPath, noMouse: Boolean(options["--no-mouse"]) });
@@ -416,19 +424,27 @@ export async function handleBoardClientCommand(
       return true;
     }
     const current = await api.json<Mission>(`/missions/${id}`);
-    const requestId = randomUUID();
+    const send = (path: string, fields: object = {}) =>
+      confirmed(api.json<Mission>(`/missions/${id}/${path}`, { requestId: randomUUID(), revision: current.revision, ...fields }), `infinite mission status ${id} --json`);
     if (action === "answer") {
       if (!argument || !rest.length) throw new Error("Usage: infinite mission answer ID DECISION_ID TEXT");
-      const decisionId = argument, text = rest.join(" ");
-      await api.json(`/missions/${id}/answer/${decisionId}`, { requestId, revision: current.revision, text });
+      await send(`answer/${argument}`, { text: rest.join(" ") });
     } else if (action === "steer") {
       const text = [argument, ...rest].filter(Boolean).join(" ");
       if (!text) throw new Error("Usage: infinite mission steer ID TEXT");
-      await api.json(`/missions/${id}/steer`, { requestId, revision: current.revision, text });
+      await send("steer", { text });
     } else if (["pause", "resume", "cancel"].includes(action)) {
       if (argument || rest.length) throw new Error(`Usage: infinite mission ${action} ID`);
-      await api.json(`/missions/${id}/${action}`, { requestId, revision: current.revision });
-    } else throw new Error("Usage: infinite mission status|progress|watch|answer|steer|pause|resume|cancel ...");
+      await send(action);
+    } else if (action === "extend") {
+      const minutes = missionExtendSchema.shape.minutes.safeParse(Number(argument));
+      if (rest.length || !minutes.success) throw new Error("Usage: infinite mission extend ID MINUTES. Give MINUTES as a whole number from 5 to 1440.");
+      const { deadlineAt, clockStoppedAt } = await send("extend", { minutes: minutes.data });
+      console.log(clockStoppedAt
+        ? `Mission ${id} has ${Math.floor((Date.parse(deadlineAt) - Date.parse(clockStoppedAt)) / 60000)} minutes left. Its clock is stopped while it waits.`
+        : `Mission ${id} now stops at ${safe(deadlineAt)}.`);
+      return true;
+    } else throw new Error("Usage: infinite mission status|progress|watch|answer|steer|pause|resume|cancel|extend ...");
     console.log(`Mission ${id} ${action} requested.`);
     return true;
   }

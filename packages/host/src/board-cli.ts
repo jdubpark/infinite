@@ -7,7 +7,7 @@ import type { TeamRun } from "./team-types.js";
 import { recommendationLine } from "./question-recommendation.js";
 import type { ClientApi as Api } from "./client-api.js";
 import { boundTeamProject } from "./team-cli.js";
-import { confirmed } from "./goal-cli.js";
+import { assertOnlyOptions, confirmed } from "./goal-cli.js";
 import { teamWatchFrame } from "./team-watch.js";
 import { runMissionWatch } from "./mission-watch.js";
 import { tryLaunchBoardTui } from "./tui-bridge.js";
@@ -386,7 +386,9 @@ export async function handleBoardClientCommand(
   if (command === "start") {
     const projectFlag = options["--project"] === undefined ? undefined : String(options["--project"]);
     const objective = positional.join(" ").trim();
-    if (!objective) throw new Error('Usage: infinite start [--project ID] [--minutes N] "task"');
+    const usage = 'Usage: infinite start [--project ID] [--minutes N] "task"';
+    if (!objective) throw new Error(usage);
+    assertOnlyOptions(options, ["--project", "--minutes"], usage);
     const minutes = options["--minutes"] === undefined ? undefined : createMissionSchema.shape.maxMinutes.safeParse(Number(options["--minutes"]));
     if (minutes?.success === false) throw new Error("Give --minutes as a whole number from 5 to 1440.");
     const groups = await api.json<ProjectGroupList>("/project-groups");
@@ -398,7 +400,9 @@ export async function handleBoardClientCommand(
   }
   if (command === "mission") {
     const [action, id, argument, ...rest] = positional;
-    if (!action || !id) throw new Error("Usage: infinite mission status ID | progress ID [--after CURSOR] [--json] | watch ID [--json] | answer ID DECISION_ID TEXT | steer ID TEXT | pause|resume|cancel ID | extend ID MINUTES");
+    const usage = "Usage: infinite mission status ID | progress ID [--after CURSOR] [--json] | watch ID [--json] | answer ID DECISION_ID TEXT | steer ID TEXT | pause|resume|cancel ID | extend ID MINUTES";
+    if (!action || !id) throw new Error(usage);
+    assertOnlyOptions(options, action === "status" ? ["--json"] : action === "progress" ? ["--json", "--after"] : action === "watch" ? ["--json", "--no-mouse"] : [], usage);
     if (action === "watch") {
       if (argument || rest.length) throw new Error("Usage: infinite mission watch ID [--json]");
       await runMissionWatch(api, id, { json: Boolean(options["--json"]), config, configPath, noMouse: Boolean(options["--no-mouse"]) });

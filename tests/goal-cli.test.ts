@@ -95,7 +95,7 @@ test("goal start turns a sentence into one creation request", async () => {
 
     const refusals: [string[], Options, RegExp, string?][] = [
       [[], {}, /Usage: infinite goal start/],
-      [sentence, { "--version": "2" }, /Usage: infinite goal start/],
+      [sentence, { "--minutes": "30" }, /^Error: --minutes does not apply here\. Usage: infinite goal start/],
       [sentence, {}, /No repository project is bound to this directory/],
       [sentence, { "--project": "pair" }, /Choose one of pair with --project: web, docs/],
       [sentence, { "--project": "web", "--every": "5" }, /nothing was sent\. standing\.cadenceMinutes: /],
@@ -234,11 +234,11 @@ test("a start says for each period whether a spend ceiling is set", () => {
 });
 
 test("goal options and forms are refused outside their command", async () => {
-  assert.deepEqual(parseClientArgs(["goal", "start", "Keep it", "--every", "60", "--wake", "owner"]).options, { "--every": "60", "--wake": "owner" });
-  assert.throws(() => parseClientArgs(["--every", "60", "codex"]), /--every applies to infinite goal start\./);
-  assert.throws(() => parseClientArgs(["goal", "start", "Keep it", "--minutes", "30"]), /--minutes applies to infinite start\./);
-  for (const next of ["--project", "--json", "--projct", "--project=docs"])
-    assert.throws(() => parseClientArgs(["goal", "start", "Keep it", "--success", next, "docs"]), new RegExp(`Missing option value before ${next.split("=")[0]}$`));
+  assert.throws(() => parseClientArgs(["--every", "60", "codex"]), /Unknown or incomplete Infinite option: --every/);
+  for (const next of ["--project", "--json", "--projct"])
+    assert.throws(() => parseClientArgs(["goal", "start", "Keep it", "--success", next, "docs"]), new RegExp(`Missing option value before ${next}$`));
+  assert.equal(parseClientArgs(["team", "start", "x", "--title", "--dry-run"]).options["--title"], "--dry-run");
+  assert.throws(() => parseClientArgs(["pair", "--token-file", "--machine"]), /Missing option value before --machine/);
   for (const positional of [[], ["create", "x"]]) {
     const host = fakeHost();
     await assert.rejects(goalCommand(positional, {}, host.api), { message: GOAL_USAGE });

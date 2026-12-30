@@ -36,12 +36,10 @@ infinite goal outcome ID achieved|not-achieved|inconclusive "SUMMARY" "EVIDENCE"
 infinite goal relay ID [--json]             Inspect recorded optimization relay decisions (owner, direct connection)
 infinite goal relay ID --evaluator PATH [--json]  Inspect observed calibration evidence`;
 
-const commandOf: Record<string, string> = { "--success": "goal start", "--every": "goal start", "--wake": "goal start", "--minutes": "start" };
-export const START_OPTIONS = Object.keys(commandOf);
-export function assertStartOptionScope(command: string, subcommand: string | undefined, options: Options): void {
-  const used = command === "goal" ? `goal ${subcommand}` : command;
-  const flag = START_OPTIONS.find(name => options[name] !== undefined && commandOf[name] !== used);
-  if (flag) throw new Error(`${flag} applies to infinite ${commandOf[flag]}.`);
+export const START_OPTIONS = ["--success", "--every", "--wake", "--minutes"];
+export function assertOnlyOptions(options: Options, accepted: string[], usage: string): void {
+  const extra = Object.keys(options).find(option => option !== "--client-config" && !accepted.includes(option));
+  if (extra) throw new Error(`${extra} does not apply here. ${usage}`);
 }
 
 function checked<T>(parse: () => T): T {
@@ -176,8 +174,7 @@ export async function handleGoalControlCommand(positional: string[], options: Op
   const [name, ...args] = positional;
   if (name === undefined || !Object.hasOwn(USAGE, name)) throw new Error(GOAL_USAGE);
   const verb = name as Verb, usage = `Usage: ${USAGE[verb]}`;
-  const accepted = ["--json", "--client-config", ...(verb === "start" ? ["--project", "--success", "--every", "--wake", "--file"] : [])];
-  if (Object.keys(options).some(option => !accepted.includes(option))) throw new Error(usage);
+  assertOnlyOptions(options, ["--json", ...(verb === "start" ? ["--project", "--success", "--every", "--wake", "--file"] : [])], usage);
   const print = (value: unknown, lines: () => string[]) => {
     if (options["--json"]) console.log(JSON.stringify(value, null, 2));
     else for (const line of lines()) console.log(line);

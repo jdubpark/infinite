@@ -1896,8 +1896,17 @@ For merge mode with an open pull request:
   `delivery`. It reports a `pull-request` reconciliation only after the base branch
   moves past that commit, and the host then carries the change again.
 
-After an explicitly blocked delivery attempt, an owner can request a fresh
-strong-coordinator reconciliation through
+When a delivery agent ends without a report, the run blocks with
+`missing-agent-report` and the host starts no other agent. The host knows that the
+session ended. It does not know what the agent published, or whether a GitHub
+command that the agent started still runs. For a standalone run, the block reason
+names the command below. For a run of a goal, a mission or a handoff, and for a run
+that continues an earlier pull request, a person must look at the pull request.
+The route below refuses those runs. It accepts a standalone run whose delivery agent
+the host stopped after a stall or at a provider limit.
+
+After a delivery attempt that reported blocked, or whose agent ended without a
+report, an owner can request a fresh strong-coordinator reconciliation through
 `POST /api/teams/:id/reconcile-delivery` with `requestId`, `revision`, and a
 `text` field recording the resolved dependency and remote evidence. The CLI is
 `infinite team reconcile-delivery ID TEXT... [--pending ID --head COMMIT
@@ -1925,6 +1934,11 @@ process-quiescence attestation using the API's optional `failedOperation`:
 Read `pendingOperation.id`, `failureCode`, `sourceMemberId`, and `sourceRole`
 from the current team status. The request must also identify the current
 `revision` and a fresh `requestId`, which must be reused if the response is lost.
+After an end without a report, the host refuses the request until two minutes have
+passed since the run's last recorded activity, and the refusal names the time.
+The GitHub proxy stops a `gh` command after 60 seconds.
+An uncertain answer of the permission agent does not close this route, because the
+session that it was meant for has ended.
 Every member must be stopped, Linear must confirm current requirements, and
 both the integration and original delivery workspaces must be clean at the
 exact reviewed head. The host records the failure, original report,

@@ -50,6 +50,7 @@ export interface ComposerState {
   trigger: ComposerTrigger | null;
   isEmpty: boolean;
   dirty: boolean;
+  heldDrafts?: ReadonlyMap<string, unknown>;
 }
 
 export type ComposerSubmitResult =

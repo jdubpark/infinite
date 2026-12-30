@@ -23,7 +23,7 @@ export type Internals = {
   records: Map<string, Held>;
   step(stored: Held): Promise<void>;
   save(stored: Held): void;
-  teams: { objectiveTests: { reviewedReceipts(run: string): Receipts; reviewedPins(run: string): Pins } };
+  teams: { reviewedObservations(run: string): CheckObservation[] | undefined; objectiveTests: { reviewedReceipts(run: string): Receipts; reviewedPins(run: string): Pins } };
   runCreated(requestId: string): boolean;
   afterFailure(stored: Held, team: TeamView | undefined): After;
   settleCycle(stored: Held, cycle: GoalCycle, team?: TeamView): void;
@@ -47,6 +47,8 @@ const OPEN: Readonly<Record<string, Partial<TeamView>>> = {
   "delivery-recovery": fields({ deliveryRecovery: { status: "exhausted" } }),
   "delivery-receipt": fields({ deliveryReceipt: { revision: 1 } }),
   "unpublished-head": fields({ headCommit: HEAD, publication: { failure: { commit: HEAD } } }),
+  "permission-uncertain": fields({ permissionDecisions: [{ status: "answered" }, { status: "uncertain" }] }),
+  "permission-escalated": fields({ permissionDecisions: [{ status: "escalated" }, { status: "stale" }] }),
   "issue-changed": fields({ linear: { status: "blocked", reason: REFUSED } }),
 };
 const DRAINS: Readonly<Record<string, Partial<TeamView>>> = {
@@ -55,7 +57,7 @@ const DRAINS: Readonly<Record<string, Partial<TeamView>>> = {
   "issue-pending": fields({ linear: { status: "pending", reason: "Linear has not confirmed the issue." } }),
   "issue-error": fields({ linear: { status: "error", reason: "Linear did not answer." } }),
 };
-const SETTLED: Partial<TeamView> = fields({ publishing: undefined, linear: undefined });
+const SETTLED: Partial<TeamView> = fields({ publishing: undefined, linear: undefined, permissionDecisions: [{ status: "answered" }, { status: "stale" }] });
 
 function world(t: TestContext) {
   const f = stubFixture(t);
@@ -397,8 +399,10 @@ class StandingSim extends Sim {
       const found = values.get(`${metric.command} ${metric.name}`), fault = this.r.next(), criterion = this.criterion(metric), value = found?.head === HEAD ? found.value : undefined;
       if (fault < 0.03) continue;
       const commit = fault < 0.06 ? OTHER : HEAD, digest = fault >= 0.06 && fault < 0.1 ? "0".repeat(64) : definitionDigest(criterion), configured = fault < 0.1 || fault >= 0.2;
-      const outcome = value === undefined || !configured ? "unknown" : (metric.up ? value >= metric.limit : value <= metric.limit) ? "pass" : "fail";
-      if (fault >= 0.1 && outcome !== "unknown") known.add(metric.id);
+      const holds = value !== undefined && (metric.up ? value >= metric.limit : value <= metric.limit), older = fault >= 0.2 && fault < 0.27;
+      const outcome = value === undefined || !configured ? "unknown" : holds !== older ? "pass" : "fail";
+      if (older && value !== undefined) bump(this.counts, `receipt:older-${outcome}`);
+      if (fault >= 0.1 && outcome !== "unknown" && !older) known.add(metric.id);
       receipts.push({ handle: `receipt:${run}:1:${metric.id}`, kind: "metric", subject: "criterion", id: metric.id, commit, outcome, at: new Date().toISOString(), digest,
         detail: { kind: "metric", observed: !configured ? "not-configured" : value === undefined ? "absent" : "value", name: metric.name, command: metric.command, bound: { kind: "bound", ...(metric.up ? { atLeast: metric.limit } : { atMost: metric.limit }) } } });
     }

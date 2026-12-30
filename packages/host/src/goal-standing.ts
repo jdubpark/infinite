@@ -2,6 +2,7 @@ import { autonomyOf } from "./autonomy.js";
 import { runStoppingReason } from "./goal-reasons.js";
 import type { CycleClass, CycleWake, GoalCycle, ProductGoal } from "./goal-types.js";
 import { SHARED_INPUT_LIMITS } from "./schema-primitives.js";
+import { permissionUncertain } from "./team-kernel.js";
 import type { TeamView } from "./team-types.js";
 import { maxPendingWakeSignals, type PendingWake } from "./signals/types.js";
 
@@ -62,7 +63,7 @@ export function afterFailedRun(goal: ProductGoal, project: { autonomy?: unknown 
   if (team?.status !== "blocked" || team.stopReason || !goOnAfter.has(team.blockCode ?? "")) return { next: "block" };
   if (team.linear?.status === "blocked") return { next: "block", reason: team.linear.reason };
   if (team.pendingOperation || team.leftoverProcesses || team.members.some(member => member.role === "delivery")) return { next: "block" };
-  if (unresolvedOperation({ ...team, publishing: false }, false)) return { next: "block" };
+  if (permissionUncertain(team) || unresolvedOperation({ ...team, publishing: false }, false)) return { next: "block" };
   const other = goal.cycles.slice(0, -1).reverse().findIndex(cycle => cycle.class !== "failed");
   const failures = other < 0 ? goal.cycles.length : other + 1;
   if (failures >= maxFailedCycles || goal.cycles.length >= (goal.maxRuns ?? 0) || goal.memberCount >= goal.maxMembers || now >= Date.parse(goal.deadlineAt)) return { next: "block" };

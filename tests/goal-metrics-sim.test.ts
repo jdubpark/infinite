@@ -144,11 +144,11 @@ const SURVIVAL_FLOORS: Readonly<Record<"finite" | "standing", Readonly<Record<st
   finite: { "finite:counted": 45, "finite:continued": 35, "finite:third-failure": 6, "finite:ended-after-counting": 8, "finite:held-by-the-fuse": 3,
     "drain:member-running": 10, "drain:publishing": 10, "drain:issue-pending": 10, "drain:issue-error": 10,
     "code:repair-limit": 20, "code:repeated-check-failure": 20, "code:missing-agent-report": 20, "code:member-stalled": 20, "code:none": 1, "code:agent-blocked": 1, "code:permission-recovery-exhausted": 1, "code:code-of-a-later-release": 1,
-    "open:pending-operation": 2, "open:leftover-process": 2, "open:delivery-member": 2, "open:delivery-recovery": 2, "open:delivery-receipt": 2, "open:unpublished-head": 2, "open:issue-changed": 2,
+    "open:pending-operation": 2, "open:leftover-process": 2, "open:delivery-member": 2, "open:delivery-recovery": 2, "open:delivery-receipt": 2, "open:unpublished-head": 2, "open:issue-changed": 1, "open:permission-uncertain": 1, "open:permission-escalated": 1,
     "open:at its end": 8, "open:after it drained": 8, "open:after its goal paused": 2, "lost:after it drained": 2,
     "outside:supervised-before-a-launch": 1, "outside:lost-before-a-launch": 1, "outside:fuse-before-a-launch": 1,
     "owner:paused-failed": 8, "owner:resumed-failed": 8, "owner:extended-failed": 1, "owner:extended-stopped": 6, "host:crashed-in-step": 150, "host:restarted": 400 },
-  standing: { "gap:closer": 49, "gap:tie": 41, "gap:farther": 27, "gap:first": 99, "gap:dropped": 46, "gap:unproven": 143, "gap:no-receipt": 81, "gap:unmeasured": 104,
+  standing: { "gap:closer": 49, "gap:tie": 41, "gap:farther": 27, "gap:first": 99, "gap:dropped": 46, "gap:unproven": 143, "gap:no-receipt": 81, "gap:unmeasured": 104, "receipt:older-pass": 5, "receipt:older-fail": 5,
     "standing:paused": 97, "owner:resumed-standing": 94, "metric:redefined": 147, "host:crashed-in-step": 306, "host:restarted": 195 },
 };
 
@@ -173,6 +173,10 @@ const SURVIVAL_MUTATIONS: readonly { name: string; kind: "finite" | "standing"; 
   { name: "the decision after a failed run does not see that the run had a delivery agent", kind: "finite", invariant: "I7", reference: false, mutate: service => {
     const decide = service.afterFailure.bind(service);
     service.afterFailure = (stored, team) => decide(stored, team && { ...team, members: team.members.filter(member => member.role !== "delivery") });
+  } },
+  { name: "the decision after a failed run does not see an uncertain permission answer", kind: "finite", invariant: "I7", reference: false, mutate: service => {
+    const decide = service.afterFailure.bind(service);
+    service.afterFailure = (stored, team) => decide(stored, team && { ...team, permissionDecisions: undefined });
   } },
   { name: "a goal goes on after any block code but a provider limit", kind: "finite", invariant: "I12", reference: false, mutate: service => {
     const decide = service.afterFailure.bind(service);
@@ -210,7 +214,20 @@ const SURVIVAL_MUTATIONS: readonly { name: string; kind: "finite" | "standing"; 
     const tests = service.teams.objectiveTests;
     const reviewedReceipts: typeof tests.reviewedReceipts = run => {
       const found = tests.reviewedReceipts(run);
-      return typeof found === "object" ? found.map(item => ({ ...item, outcome: "fail" as const })) : found;
+      return typeof found === "object" ? found.map(item => ({ ...item, outcome: item.outcome === "unknown" ? "fail" as const : item.outcome })) : found;
+    };
+    service.teams = { ...service.teams, objectiveTests: { ...tests, reviewedReceipts } };
+  } },
+  { name: "a number counts although its receipt belongs to an older measurement", kind: "standing", invariant: "I10", reference: false, mutate: service => {
+    const { objectiveTests: tests, reviewedObservations } = service.teams;
+    const reviewedReceipts: typeof tests.reviewedReceipts = run => {
+      const found = tests.reviewedReceipts(run);
+      return typeof found === "object" ? found.map(item => {
+        if (item.outcome === "unknown" || item.detail.kind !== "metric") return item;
+        const { command, name, bound: { atMost = Infinity, atLeast = -Infinity } } = item.detail;
+        const value = reviewedObservations(run)?.find(row => row.command === command && row.name === name)?.value;
+        return { ...item, outcome: value !== undefined && value <= atMost && value >= atLeast ? "pass" as const : "fail" as const };
+      }) : found;
     };
     service.teams = { ...service.teams, objectiveTests: { ...tests, reviewedReceipts } };
   } },

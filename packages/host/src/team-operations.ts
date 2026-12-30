@@ -6,7 +6,7 @@ import type { TeamCommand, TeamMember, TeamPermissionRecoveryOutcome, TeamPermis
 import type { LinearService } from "./linear.js";
 import { CommandStopUnconfirmed, TeamError, commandScope, type CommandScope } from "./team-workspace.js";
 import type { CommandFence } from "./team-command-fence.js";
-import { automaticRecoveryLimit, commitId, deliveredAtRevision, livePermissionRecoveryStatuses, timestamp, type TeamKernel } from "./team-kernel.js";
+import { automaticRecoveryLimit, commitId, deliveredAtRevision, livePermissionRecoveryStatuses, permissionUncertain, timestamp, type TeamKernel } from "./team-kernel.js";
 import { genericOperationFailureReason, recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
 import type { TeamReplay } from "./team-replay.js";
 import type { TeamSearchRuntime } from "./team-search-runtime.js";
@@ -224,10 +224,9 @@ export class TeamOperations {
       }
       run.recovery = { attempts, status: "exhausted", source };
     }
-    const permissionUncertain = (run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering", "escalated", "uncertain"].includes(decision.status));
     const recoverable = Boolean(code && automaticRecoveryCodes.has(code) && sourceMember && sourceMember.revision === run.revision &&
       sourceMember.role !== "delivery" && sourceMember.role !== "permission-coordinator" && !pending && !stored.deliveryAttempt &&
-      !run.deliveryReceipt && !deliveredAtRevision(run) && !run.stopReason && !run.permissionsRevokedAt && !permissionUncertain &&
+      !run.deliveryReceipt && !deliveredAtRevision(run) && !run.stopReason && !run.permissionsRevokedAt && !permissionUncertain(run) &&
       (!run.linearTracking || run.linear?.status === "synced") && !["paused", "cancelled"].includes(run.status));
     if (recoverable && code && sourceMember) {
       const attempts = run.recovery?.attempts ?? 0;

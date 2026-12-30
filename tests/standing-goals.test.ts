@@ -741,5 +741,6 @@ test("a standing goal whose number keeps moving toward its bound does not pause;
   assert.deepEqual(await settle(63), [0, "running"]);
   assert.deepEqual(await settle(62, { receipt: { commit: "c".repeat(40) } }), [1, "running"], "a receipt for another head proves nothing");
   assert.deepEqual(await settle(62, { receipt: "pending" }), [2, "running"], "a pending receipt proves nothing");
-  assert.deepEqual(await settle(63), [3, "paused"]);
+  assert.deepEqual(await settle(55), [3, "paused"], "a failing receipt does not belong to a number that meets the bound");
+  assert.deepEqual(stored.bestGaps?.map(row => row.gap), [3]);
 });

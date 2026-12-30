@@ -219,7 +219,7 @@ test("missionWatchText renders coordinator state, decisions, subtask selection, 
   assert.match(baseText, /recorded:running\s+worker:running/);
   assert.match(baseText, /earlier attempt: recorded:stopped\s+r1/);
   assert.match(baseText, /passed\s+r2 round:1 abcdef12 exit:0/);
-  assert.match(baseText, /j\/k ↑↓ subtask · e entries · enter detail · f follow\(on\) · q quit/);
+  assert.match(baseText, /j\/k ↑↓ subtask · e entries · m mission board · enter detail · f follow\(on\) · q quit/);
 
   const resyncText = missionWatchText(
     mission,
@@ -339,6 +339,14 @@ test("runMissionWatch updates progress cursor across polls, survives resync, and
     {
       json: async <T>(path: string): Promise<T> => {
         if (path === `/missions/${MISSION_ID}`) return mission as T;
+        if (path === `/teams/${TEAM_1}/entries/sync`) {
+          return {
+            version: 1, runId: TEAM_1, headChangeSeq: 43, visibilityGeneration: "vis1:test",
+            resync: { required: true, reason: "initial" },
+            changes: sampleEntries.map(head => ({ type: "upsert", entryId: head.entryId, changeSeq: 43, head })),
+            more: false, nextCursor: null, checkpoint: "cp-1",
+          } as T;
+        }
         if (path.startsWith(`/teams/${TEAM_1}/entries/`)) return { head: sampleEntries[1]!, body: { ok: true } } as T;
         if (path === `/teams/${TEAM_1}/entries`) return { entries: sampleEntries, cursor: 43, more: false } as T;
         jsonPoll += 1;
@@ -370,7 +378,7 @@ test("runMissionWatch updates progress cursor across polls, survives resync, and
       { json: async () => mission } as never,
       "/unused",
     ),
-    { message: "Usage: infinite mission watch ID [--json]" },
+    { message: "Usage: infinite mission watch ID [--board] [--json]" },
   );
   assert.equal(TEAM_2.length > 0, true);
 });
@@ -399,6 +407,7 @@ test("runMissionWatch pages past entry 50 with since and surfaces detail errors 
       json: async <T>(path: string): Promise<T> => {
         pagedPaths.push(path);
         if (path === `/missions/${MISSION_ID}`) return mission as T;
+        if (path === `/teams/${TEAM_1}/entries/sync`) throw Object.assign(new Error("Not found"), { status: 404 });
         if (path === `/teams/${TEAM_1}/entries`) return { entries: page1Entries, cursor: 50, more: true } as T;
         if (path === `/teams/${TEAM_1}/entries?since=50`) return { entries: page2Entries, cursor: 51, more: false } as T;
         if (path === `/teams/${TEAM_1}/entries/e-51`) throw new Error("detail store timeout");
@@ -618,14 +627,14 @@ test("runMissionWatch advances blackboard cursor past 500 entries across follow 
     summary: "Team2 fresh entry",
   };
 
-  const entryPaths: string[] = [];
+  const entryRequests: { path: string; body?: unknown }[] = [];
   const frames: string[] = [];
   const abort = new AbortController();
   let poll = 0;
 
   await runMissionWatch(
     {
-      json: async <T>(path: string): Promise<T> => {
+      json: async <T>(path: string, body?: unknown): Promise<T> => {
         if (path === `/missions/${MISSION_ID}`) {
           poll += 1;
           if (poll === 4) {
@@ -658,18 +667,37 @@ test("runMissionWatch advances blackboard cursor past 500 entries across follow 
           }
           return page as T;
         }
-        if (path.startsWith(`/teams/${TEAM_1}/entries`)) {
-          entryPaths.push(path);
-          const match = /\?since=(\d+)/.exec(path);
-          const since = match ? Number(match[1]) : 0;
-          const slice = allTeam1Entries.filter(item => item.seq > since).slice(0, 50);
-          const cursor = slice.length ? slice[slice.length - 1]!.seq : since;
-          const more = allTeam1Entries.some(item => item.seq > cursor);
-          return { entries: slice, cursor, more } as T;
+        if (path === `/teams/${TEAM_1}/entries/sync`) {
+          const req = (body ?? {}) as { checkpoint?: string; cursor?: string };
+          entryRequests.push({ path, body: req });
+          if (req.checkpoint === "cp-t1-550") {
+            return {
+              version: 1, runId: TEAM_1, headChangeSeq: 550, visibilityGeneration: "vis1:test",
+              resync: { required: false }, changes: [], more: false, nextCursor: null, checkpoint: "cp-t1-550",
+            } as T;
+          }
+          const start = req.cursor ? Number(req.cursor.replace("cur-", "")) : 0;
+          const slice = allTeam1Entries.filter(item => item.seq > start).slice(0, 50);
+          const next = slice.length ? slice[slice.length - 1]!.seq : start;
+          const more = allTeam1Entries.some(item => item.seq > next);
+          return {
+            version: 1, runId: TEAM_1, headChangeSeq: 550, visibilityGeneration: "vis1:test",
+            resync: start === 0 ? { required: true, reason: "initial" } : { required: false },
+            changes: slice.map(head => ({ type: "upsert", entryId: head.entryId, changeSeq: 550, head })),
+            more,
+            nextCursor: more ? `cur-${next}` : null,
+            checkpoint: more ? null : "cp-t1-550",
+          } as T;
         }
-        if (path.startsWith(`/teams/${TEAM_2}/entries`)) {
-          entryPaths.push(path);
-          return { entries: [team2Entry], cursor: 7, more: false } as T;
+        if (path === `/teams/${TEAM_2}/entries/sync`) {
+          const req = (body ?? {}) as { checkpoint?: string; cursor?: string };
+          entryRequests.push({ path, body: req });
+          return {
+            version: 1, runId: TEAM_2, headChangeSeq: 7, visibilityGeneration: "vis1:test",
+            resync: { required: true, reason: "initial" },
+            changes: [{ type: "upsert", entryId: team2Entry.entryId, changeSeq: 7, head: team2Entry }],
+            more: false, nextCursor: null, checkpoint: "cp-t2-7",
+          } as T;
         }
         throw new Error(`Unexpected path: ${path}`);
       },
@@ -685,10 +713,11 @@ test("runMissionWatch advances blackboard cursor past 500 entries across follow 
     },
   );
 
-  assert.equal(entryPaths.includes(`/teams/${TEAM_1}/entries?since=500`), true);
-  assert.equal(entryPaths.includes(`/teams/${TEAM_1}/entries?since=550`), true);
-  assert.equal(entryPaths.includes(`/teams/${TEAM_2}/entries`), true);
-  assert.equal(entryPaths.some(path => path.startsWith(`/teams/${TEAM_2}/entries?since=`)), false);
+  assert.equal(entryRequests.some(req => req.path === `/teams/${TEAM_1}/entries/sync` && (req.body as { cursor?: string }).cursor === "cur-500"), true);
+  assert.equal(entryRequests.some(req => req.path === `/teams/${TEAM_1}/entries/sync` && (req.body as { checkpoint?: string }).checkpoint === "cp-t1-550"), true);
+  const team2Reqs = entryRequests.filter(req => req.path === `/teams/${TEAM_2}/entries/sync`);
+  assert.equal(team2Reqs.length, 1);
+  assert.equal((team2Reqs[0]!.body as { checkpoint?: string }).checkpoint, undefined);
   assert.ok(frames.some(frame => frame.includes("Team1 entry 550")));
   assert.ok(frames.some(frame => frame.includes("Team2 fresh entry")));
 });
@@ -753,13 +782,17 @@ test("runMissionWatch refreshes cached entry states to withdrawn and superseded 
     { ...sampleEntries[0]!, entryId: "e-1", seq: 42, state: "active", summary: "Initial check" },
     { ...sampleEntries[1]!, entryId: "e-2", seq: 43, state: "active", summary: "Initial finding" },
   ];
+  let changeLog: { seq: number; entryId: string }[] = [
+    { seq: 1, entryId: "e-1" },
+    { seq: 2, entryId: "e-2" },
+  ];
   const frames: string[] = [];
   const abort = new AbortController();
   let poll = 0;
 
   await runMissionWatch(
     {
-      json: async <T>(path: string): Promise<T> => {
+      json: async <T>(path: string, body?: unknown): Promise<T> => {
         if (path === `/missions/${MISSION_ID}`) {
           poll += 1;
           if (poll === 2) {
@@ -775,12 +808,14 @@ test("runMissionWatch refreshes cached entry states to withdrawn and superseded 
                 summary: "Updated finding",
               },
             ];
+            changeLog.push({ seq: 3, entryId: "e-1" }, { seq: 4, entryId: "e-2" }, { seq: 5, entryId: "e-3" });
           } else if (poll === 3) {
             serverEntries = [
               serverEntries[0]!,
               serverEntries[1]!,
               { ...serverEntries[2]!, state: "withdrawn" },
             ];
+            changeLog.push({ seq: 6, entryId: "e-3" });
             abort.abort();
           }
           return mission as T;
@@ -792,18 +827,35 @@ test("runMissionWatch refreshes cached entry states to withdrawn and superseded 
             poll,
           ) as T;
         }
+        if (path === `/teams/${TEAM_1}/entries/sync`) {
+          const req = (body ?? {}) as { checkpoint?: string };
+          const headSeq = changeLog[changeLog.length - 1]!.seq;
+          if (!req.checkpoint) {
+            return {
+              version: 1, runId: TEAM_1, headChangeSeq: headSeq, visibilityGeneration: "vis1:test",
+              resync: { required: true, reason: "initial" },
+              changes: serverEntries.map(head => ({ type: "upsert", entryId: head.entryId, changeSeq: headSeq, head })),
+              more: false, nextCursor: null, checkpoint: `cp-${headSeq}`,
+            } as T;
+          }
+          const since = Number(req.checkpoint.replace("cp-", ""));
+          const seen = new Set<string>();
+          const changes = [];
+          for (const item of changeLog.filter(entry => entry.seq > since)) {
+            if (seen.has(item.entryId)) continue;
+            seen.add(item.entryId);
+            const head = serverEntries.find(entry => entry.entryId === item.entryId)!;
+            changes.push({ type: "upsert", entryId: item.entryId, changeSeq: item.seq, head });
+          }
+          return {
+            version: 1, runId: TEAM_1, headChangeSeq: headSeq, visibilityGeneration: "vis1:test",
+            resync: { required: false }, changes, more: false, nextCursor: null, checkpoint: `cp-${headSeq}`,
+          } as T;
+        }
         if (path.startsWith(`/teams/${TEAM_1}/entries/`)) {
           const entryId = path.slice(`/teams/${TEAM_1}/entries/`.length);
           const head = serverEntries.find(item => item.entryId === entryId)!;
           return { head, body: { entryId } } as T;
-        }
-        if (path.startsWith(`/teams/${TEAM_1}/entries`)) {
-          const match = /\?since=(\d+)/.exec(path);
-          const since = match ? Number(match[1]) : 0;
-          const slice = serverEntries.filter(item => item.seq > since).slice(0, 50);
-          const cursor = slice.length ? slice[slice.length - 1]!.seq : since;
-          const more = serverEntries.some(item => item.seq > cursor);
-          return { entries: slice, cursor, more } as T;
         }
         throw new Error(`Unexpected path: ${path}`);
       },

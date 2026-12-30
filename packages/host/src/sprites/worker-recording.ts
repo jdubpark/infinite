@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { initialAttention, type Attention } from "@infinite/attention";
 import type { Terminal } from "@xterm/headless";
+import { memberEntryEnvelopeSchema, memberEntryId, type MemberEntryEnvelope } from "../evidence/member-entry.js";
 import type { TerminalSnapshots } from "../terminal-snapshot.js";
 import { terminalSizeFromEvent, type TerminalBarrier } from "../terminal-size.js";
 import { sessionRuntimeSchema, type Bootstrap, type Event, type WorkerState } from "../types.js";
@@ -60,7 +61,14 @@ export async function restoreSprite(config: Bootstrap, dir: string, journal: Jou
   const channel = { run: 1, epoch: config.sprite.epoch, consumed: new Set<string>(), view: saved.permissionChannel };
   const deferred = new Set<string>();
   const inputs = new SpriteInputs(tracer, session.id, config.sprite.epoch);
-  const entries = { posts: new Map<string, unknown>(), readCalls: 0, servedBytes: 0 };
+  const entries = {
+    posts: new Map<string, Extract<MemberEntryEnvelope, { op: "post" }>>(),
+    readCalls: 0,
+    servedBytes: 0,
+  };
+  const teamBinding = session.team
+    ? { runId: session.team.runId, memberId: session.team.memberId, revision: session.team.revision }
+    : undefined;
   let report: { requestId: string; digest: string } | undefined;
   let pendingOutput = "", pendingStart: number | undefined;
   let lastActivity = Date.parse(saved.attention.lastActivityAt);
@@ -108,10 +116,15 @@ export async function restoreSprite(config: Bootstrap, dir: string, journal: Jou
         report = { requestId: data.requestId, digest: typeof data.refusedPlanDigest === "string"
           ? data.refusedPlanDigest : createHash("sha256").update(JSON.stringify(data)).digest("hex") };
       } else if (type === "team-entry") {
-        const { entry, requestId } = data;
-        if (typeof requestId !== "string" || !entry || typeof entry !== "object" || !("body" in entry))
+        const parsed = memberEntryEnvelopeSchema.safeParse(data);
+        if (!teamBinding || !parsed.success || parsed.data.op !== "post"
+          || parsed.data.runId !== teamBinding.runId
+          || parsed.data.memberId !== teamBinding.memberId
+          || parsed.data.revision !== teamBinding.revision
+          || memberEntryId(teamBinding, parsed.data.entry) !== parsed.data.requestId) {
           throw new Error("Invalid Sprite entry receipt");
-        entries.posts.set(requestId, entry.body);
+        }
+        entries.posts.set(parsed.data.requestId, parsed.data);
       } else if (type === "team-entry-read") {
         if (typeof data.servedBytes !== "number" || !Number.isSafeInteger(data.servedBytes) || data.servedBytes < 0)
           throw new Error("Invalid Sprite entry read");

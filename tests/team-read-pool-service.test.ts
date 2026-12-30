@@ -361,10 +361,18 @@ for (const kind of ["blocked", "question", "capped evidence"] as const) {
       assert.equal(h.f.manager.events(sessionId, 0, 10, new Set(["team-entry"])).events.length, 0);
       h.f.post(sessionId, "team-entry", post);
       let writes = 0;
+      let refused: readonly string[] = [];
       ingestRunEntries(h.stored.run, { members: [scout], events: h.f.manager.events, done: new Set(),
-        entries: { ingest() { writes++; } } as unknown as IngestDeps["entries"] });
+        entries: {
+          ingest(_run: unknown, _member: unknown, posts: readonly unknown[], _reads: readonly unknown[], refusedIds?: readonly string[]) {
+            writes += posts.length;
+            refused = refusedIds ?? [];
+            return { result: "stored", stored: 0, dropped: 0, invalid: 0, unresolvedSupersedes: 0, kept: new Set() };
+          },
+        } as unknown as IngestDeps["entries"] });
       assert.ok(scout.entryCursor);
       assert.equal(writes, 0);
+      assert.deepEqual(refused, [post.requestId]);
       await h.tick();
       const progress = saved().run.members.at(-1)!.readProgress;
       assert.ok(progress);

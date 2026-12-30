@@ -2,6 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { ClientApi } from "./client-api.js";
 import { openCliScreen } from "./cli-screen.js";
 import type { EntryPage } from "./evidence/blackboard.js";
+import type { EntryCurrentResponse, EntrySyncResponse, SyncResyncReason } from "./evidence/blackboard-sync.js";
 import type { EntryHead, EntryKind } from "./evidence/entry-types.js";
 import {
   canAskForBrief,
@@ -406,55 +407,343 @@ export async function askForBrief(api: WatchApi, team: any, rows: TeamBriefRow[]
 const BOARD_PAGE_LIMIT = 100;
 const MAX_SYNC_PAGES = 100;
 const MAX_RETAINED_BOARD_ENTRIES = 600;
-export const BOARD_TAIL_REVALIDATE_ENTRIES = 100;
-export const BOARD_REVALIDATE_EVERY_TICKS = 5;
+const CURRENT_REVALIDATE_BATCH = 100;
+const MAX_SYNC_RECOVERY_ATTEMPTS = 2;
+export const LEGACY_REVALIDATE_EVERY_TICKS = 5;
+export const LEGACY_TAIL_REVALIDATE_ENTRIES = 100;
+
+export type BoardInFlightSync = {
+  cursor: string;
+  isInitial: boolean;
+  visibilityGeneration: string;
+  staged: EntryHead[];
+  resyncPreviousIds?: string[];
+  invalidated?: boolean;
+};
 
 export type BoardEntryCache = {
   entries: EntryHead[];
-  cursor: number;
-  ticks: number;
+  checkpoint: string | null;
+  legacyCursor: number;
+  legacyTicks?: number;
+  syncSupported: boolean;
+  visibilityGeneration?: string;
+  deleted?: boolean;
+  syncPending?: boolean;
+  error?: string;
+  changedIds?: ReadonlySet<string>;
+  inFlight?: BoardInFlightSync;
 };
+
+export function createBoardEntryCache(): BoardEntryCache {
+  return { entries: [], checkpoint: null, legacyCursor: 0, legacyTicks: 0, syncSupported: true };
+}
 
 const isValidBoardCursor = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
-export async function syncBoardEntryCache(
-  api: WatchApi,
+function isSyncUnsupportedError(error: unknown): boolean {
+  const status = (error as { status?: unknown } | undefined)?.status;
+  const code = (error as { code?: unknown } | undefined)?.code;
+  return status === 405 || (status === 404 && code !== "team-not-found");
+}
+
+export function isTeamNotFoundError(error: unknown): boolean {
+  const status = (error as { status?: unknown } | undefined)?.status;
+  const code = (error as { code?: unknown } | undefined)?.code;
+  return status === 404 && (code === "team-not-found" || code === undefined);
+}
+
+function isSyncLimitError(error: unknown): boolean {
+  const status = (error as { status?: unknown } | undefined)?.status;
+  const code = (error as { code?: unknown } | undefined)?.code;
+  return status === 413 && code === "sync-limit";
+}
+
+function validSyncPage(page: unknown, teamId: string): page is EntrySyncResponse {
+  if (!page || typeof page !== "object") return false;
+  const p = page as Partial<EntrySyncResponse>;
+  return p.version === 1
+    && p.runId === teamId
+    && typeof p.visibilityGeneration === "string"
+    && Array.isArray(p.changes)
+    && Boolean(p.resync);
+}
+
+type SyncPassResult =
+  | { kind: "ok"; entries: Map<string, EntryHead>; checkpoint: string; visibilityGeneration: string; isInitial: boolean }
+  | { kind: "incomplete"; inFlight: BoardInFlightSync }
+  | { kind: "resync"; reason: SyncResyncReason }
+  | { kind: "mismatch" }
+  | { kind: "unsupported" };
+
+async function runSyncPass(
+  api: Pick<WatchApi, "json">,
   teamId: string,
-  cache: BoardEntryCache,
+  start: { checkpoint?: string | null; inFlight?: BoardInFlightSync },
+  committedEntries: readonly EntryHead[],
   signal: AbortSignal,
-): Promise<BoardEntryCache> {
-  const merged = new Map<string, EntryHead>();
-  for (const entry of cache.entries) merged.set(entry.entryId, entry);
-  const startCursor = cache.cursor;
-  let nextSince = startCursor;
-  let finalCursor = startCursor;
-  let hasMore = false;
-  for (let hops = 0; hops < MAX_SYNC_PAGES && !signal.aborted; hops += 1) {
-    const query = nextSince > 0 ? `&since=${nextSince}` : "";
-    const page = await api.json<EntryPage>(`/teams/${teamId}/entries?limit=${BOARD_PAGE_LIMIT}${query}`, undefined, signal);
-    const pageEntries = Array.isArray(page?.entries) ? page.entries : [];
-    for (const entry of pageEntries) merged.set(entry.entryId, entry);
-    const validCursor = isValidBoardCursor(page?.cursor);
-    if (validCursor && page.cursor > finalCursor) finalCursor = page.cursor;
-    hasMore = Boolean(page?.more);
-    if (!hasMore || pageEntries.length === 0 || !validCursor || page.cursor <= nextSince) break;
-    nextSince = page.cursor;
+): Promise<SyncPassResult> {
+  const encodedId = encodeURIComponent(teamId);
+  const path = `/teams/${encodedId}/entries/sync`;
+  const resuming = start.inFlight;
+  const firstBody = resuming
+    ? { cursor: resuming.cursor, limit: BOARD_PAGE_LIMIT }
+    : { ...(start.checkpoint ? { checkpoint: start.checkpoint } : {}), limit: BOARD_PAGE_LIMIT };
+  let page: EntrySyncResponse;
+  try {
+    page = await api.json<EntrySyncResponse>(path, firstBody, signal);
+  } catch (error) {
+    if (isSyncUnsupportedError(error)) return { kind: "unsupported" };
+    throw error;
   }
-  const nextTicks = cache.ticks + 1;
-  if (startCursor > 0 && !hasMore && nextTicks % BOARD_REVALIDATE_EVERY_TICKS === 0) {
-    const tail = [...merged.values()].sort((a, b) => a.seq - b.seq).slice(-BOARD_TAIL_REVALIDATE_ENTRIES);
-    if (tail.some(entry => entry.seq <= startCursor)) {
-      const refreshSince = Math.max(0, tail[0]!.seq - 1);
-      const query = refreshSince > 0 ? `&since=${refreshSince}` : "";
-      const refreshed = await api.json<EntryPage>(`/teams/${teamId}/entries?limit=${BOARD_PAGE_LIMIT}${query}`, undefined, signal);
-      const refreshedEntries = Array.isArray(refreshed?.entries) ? refreshed.entries : [];
-      for (const entry of refreshedEntries) merged.set(entry.entryId, entry);
-      if (isValidBoardCursor(refreshed?.cursor) && refreshed.cursor > finalCursor) finalCursor = refreshed.cursor;
+  if (!page || page.version !== 1 || !Array.isArray(page.changes) || !page.resync) {
+    return { kind: "unsupported" };
+  }
+  if (!validSyncPage(page, teamId)) return { kind: "mismatch" };
+  if (page.resync.required && page.resync.reason !== "initial") {
+    return { kind: "resync", reason: page.resync.reason };
+  }
+  const isInitial = resuming
+    ? resuming.isInitial
+    : start.checkpoint === null || start.checkpoint === undefined || (page.resync.required && page.resync.reason === "initial");
+  const expectedVisGen = resuming ? resuming.visibilityGeneration : page.visibilityGeneration;
+  if (page.visibilityGeneration !== expectedVisGen) return { kind: "mismatch" };
+  const stagedMap = new Map<string, EntryHead>();
+  for (const entry of resuming ? resuming.staged : isInitial ? [] : committedEntries) {
+    stagedMap.set(entry.entryId, entry);
+  }
+  for (const change of page.changes) {
+    if (change.type === "upsert") stagedMap.set(change.entryId, change.head);
+    else stagedMap.delete(change.entryId);
+  }
+  let hops = 1;
+  for (;;) {
+    if (!page.more) {
+      if (!page.checkpoint) return { kind: "mismatch" };
+      return { kind: "ok", entries: stagedMap, checkpoint: page.checkpoint, visibilityGeneration: expectedVisGen, isInitial };
+    }
+    if (!page.nextCursor) return { kind: "mismatch" };
+    if (hops >= MAX_SYNC_PAGES || signal.aborted) {
+      return {
+        kind: "incomplete",
+        inFlight: {
+          cursor: page.nextCursor,
+          isInitial,
+          visibilityGeneration: expectedVisGen,
+          staged: [...stagedMap.values()],
+          ...(resuming?.resyncPreviousIds ? { resyncPreviousIds: resuming.resyncPreviousIds } : {}),
+          ...(resuming?.invalidated ? { invalidated: true } : {}),
+        },
+      };
+    }
+    page = await api.json<EntrySyncResponse>(path, { cursor: page.nextCursor, limit: BOARD_PAGE_LIMIT }, signal);
+    hops += 1;
+    if (!validSyncPage(page, teamId)) return { kind: "mismatch" };
+    if (page.resync.required && page.resync.reason !== "initial") {
+      return { kind: "resync", reason: page.resync.reason };
+    }
+    if (page.visibilityGeneration !== expectedVisGen) return { kind: "mismatch" };
+    for (const change of page.changes) {
+      if (change.type === "upsert") stagedMap.set(change.entryId, change.head);
+      else stagedMap.delete(change.entryId);
     }
   }
+}
+
+async function revalidateEntryIds(
+  api: Pick<WatchApi, "json">,
+  teamId: string,
+  ids: readonly string[],
+  expectedVisGen: string,
+  signal: AbortSignal,
+): Promise<{ kind: "ok"; results: EntryCurrentResponse["results"] } | { kind: "mismatch" }> {
+  if (ids.length === 0) return { kind: "ok", results: [] };
+  const path = `/teams/${encodeURIComponent(teamId)}/entries/current`;
+  const results: EntryCurrentResponse["results"] = [];
+  const queue: string[][] = [];
+  for (let i = 0; i < ids.length; i += CURRENT_REVALIDATE_BATCH) {
+    queue.push(ids.slice(i, i + CURRENT_REVALIDATE_BATCH));
+  }
+  while (queue.length > 0) {
+    if (signal.aborted) return { kind: "mismatch" };
+    const batch = queue.shift()!;
+    try {
+      const response = await api.json<EntryCurrentResponse>(path, { entryIds: batch }, signal);
+      if (!response || response.version !== 1 || response.runId !== teamId || !Array.isArray(response.results)) {
+        return { kind: "mismatch" };
+      }
+      if (response.visibilityGeneration !== expectedVisGen) return { kind: "mismatch" };
+      if (response.results.length !== batch.length) return { kind: "mismatch" };
+      for (let i = 0; i < batch.length; i += 1) {
+        if (response.results[i]?.entryId !== batch[i]) return { kind: "mismatch" };
+      }
+      results.push(...response.results);
+    } catch (error) {
+      if (isSyncLimitError(error) && batch.length > 1) {
+        const mid = Math.ceil(batch.length / 2);
+        queue.unshift(batch.slice(0, mid), batch.slice(mid));
+        continue;
+      }
+      throw error;
+    }
+  }
+  return { kind: "ok", results };
+}
+
+function diffEntryIds(previousById: ReadonlyMap<string, EntryHead>, nextMap: ReadonlyMap<string, EntryHead>): Set<string> {
+  const changedIds = new Set<string>();
+  for (const [entryId, head] of nextMap) {
+    const prev = previousById.get(entryId);
+    if (!prev || prev.state !== head.state || prev.summary !== head.summary || prev.supersedes !== head.supersedes) {
+      changedIds.add(entryId);
+    }
+  }
+  for (const entryId of previousById.keys()) {
+    if (!nextMap.has(entryId)) changedIds.add(entryId);
+  }
+  return changedIds;
+}
+
+async function finishBoardRecovery(
+  api: Pick<WatchApi, "json">,
+  teamId: string,
+  previousById: ReadonlyMap<string, EntryHead>,
+  previousIds: readonly string[],
+  fresh: Extract<SyncPassResult, { kind: "ok" }>,
+  signal: AbortSignal,
+): Promise<{ kind: "ok"; cache: BoardEntryCache } | { kind: "mismatch" }> {
+  const nextMap = new Map(fresh.entries);
+  const unseenIds = previousIds.filter(entryId => !nextMap.has(entryId));
+  if (unseenIds.length > 0) {
+    const revalidated = await revalidateEntryIds(api, teamId, unseenIds, fresh.visibilityGeneration, signal);
+    if (revalidated.kind !== "ok") return { kind: "mismatch" };
+    for (const item of revalidated.results) {
+      if (item.type === "upsert") nextMap.set(item.entryId, item.head);
+      else nextMap.delete(item.entryId);
+    }
+  }
+  const changedIds = diffEntryIds(previousById, nextMap);
+  const entries = [...nextMap.values()].sort((a, b) => a.seq - b.seq).slice(-MAX_RETAINED_BOARD_ENTRIES);
+  const legacyCursor = entries.length > 0 ? entries[entries.length - 1]!.seq : 0;
+  return {
+    kind: "ok",
+    cache: {
+      entries,
+      checkpoint: fresh.checkpoint,
+      legacyCursor,
+      syncSupported: true,
+      visibilityGeneration: fresh.visibilityGeneration,
+      changedIds,
+    },
+  };
+}
+
+async function syncBoardEntryCacheLegacy(
+  api: Pick<WatchApi, "json">, teamId: string, cache: BoardEntryCache, signal: AbortSignal, legacyIncludeLimit = true,
+): Promise<BoardEntryCache> {
+  const merged = new Map<string, EntryHead>();
+  const previousById = new Map<string, EntryHead>();
+  for (const entry of cache.entries) {
+    merged.set(entry.entryId, entry);
+    previousById.set(entry.entryId, entry);
+  }
+  let nextSince = cache.legacyCursor;
+  let finalCursor = cache.legacyCursor;
+  const fetchPagesFrom = async (startSince: number, maxPages: number) => {
+    let cursor = startSince;
+    for (let hops = 0; hops < maxPages && !signal.aborted; hops += 1) {
+      const query = legacyIncludeLimit
+        ? (cursor > 0 ? `?since=${cursor}&limit=${BOARD_PAGE_LIMIT}` : `?limit=${BOARD_PAGE_LIMIT}`)
+        : (cursor > 0 ? `?since=${cursor}` : "");
+      const page = await api.json<EntryPage>(`/teams/${encodeURIComponent(teamId)}/entries${query}`, undefined, signal);
+      const pageEntries = Array.isArray(page?.entries) ? page.entries : [];
+      for (const entry of pageEntries) merged.set(entry.entryId, entry);
+      const validCursor = isValidBoardCursor(page?.cursor);
+      if (validCursor && page.cursor > finalCursor) finalCursor = page.cursor;
+      if (!page?.more || pageEntries.length === 0 || !validCursor || page.cursor <= cursor) break;
+      cursor = page.cursor;
+    }
+  };
+  await fetchPagesFrom(nextSince, MAX_SYNC_PAGES);
+  const nextTicks = (cache.legacyTicks ?? 0) + 1;
+  if (cache.entries.length > 0 && nextTicks % LEGACY_REVALIDATE_EVERY_TICKS === 0 && !signal.aborted) {
+    const tail = [...merged.values()].sort((a, b) => a.seq - b.seq).slice(-LEGACY_TAIL_REVALIDATE_ENTRIES);
+    const tailStart = tail.length > 0 ? Math.max(0, tail[0]!.seq - 1) : 0;
+    await fetchPagesFrom(tailStart, 4);
+  }
+  const changedIds = diffEntryIds(previousById, merged);
   const entries = [...merged.values()].sort((a, b) => a.seq - b.seq).slice(-MAX_RETAINED_BOARD_ENTRIES);
-  return { entries, cursor: finalCursor, ticks: nextTicks };
+  return { entries, checkpoint: null, legacyCursor: finalCursor, legacyTicks: nextTicks, syncSupported: false, changedIds };
+}
+
+export async function syncBoardEntryCache(
+  api: Pick<WatchApi, "json">, teamId: string, cache: BoardEntryCache, signal: AbortSignal, options?: { legacyIncludeLimit?: boolean },
+): Promise<BoardEntryCache> {
+  const legacyIncludeLimit = options?.legacyIncludeLimit ?? true;
+  if (!cache.syncSupported) return syncBoardEntryCacheLegacy(api, teamId, cache, signal, legacyIncludeLimit);
+  const previousById = new Map(cache.entries.map(entry => [entry.entryId, entry]));
+  const deletedCache = (): BoardEntryCache => ({
+    entries: [], checkpoint: null, legacyCursor: 0, syncSupported: true, deleted: true, changedIds: new Set(previousById.keys()),
+  });
+  const invalidatedErrorCache = (detail?: string): BoardEntryCache => ({
+    entries: [], checkpoint: null, legacyCursor: 0, syncSupported: true,
+    error: detail
+      ? `Blackboard visibility changed and resync failed (${clean(detail)}); entries withheld until sync recovers.`
+      : "Blackboard visibility changed and resync could not complete; entries withheld until sync recovers.",
+    changedIds: new Set(previousById.keys()),
+  });
+  const catchSyncError = (error: unknown, isInvalidated: boolean): BoardEntryCache => {
+    if (signal.aborted) throw error;
+    if (isTeamNotFoundError(error)) return deletedCache();
+    if (isInvalidated) return invalidatedErrorCache((error as Error).message);
+    throw error;
+  };
+  let pass: SyncPassResult;
+  try {
+    pass = await runSyncPass(api, teamId, cache.inFlight ? { inFlight: cache.inFlight } : { checkpoint: cache.checkpoint }, cache.entries, signal);
+  } catch (error) { return catchSyncError(error, Boolean(cache.inFlight?.invalidated)); }
+  if (pass.kind === "unsupported") return syncBoardEntryCacheLegacy(api, teamId, { ...cache, syncSupported: false, inFlight: undefined }, signal, legacyIncludeLimit);
+  if (pass.kind === "incomplete") {
+    return cache.inFlight?.invalidated
+      ? { entries: [], checkpoint: null, legacyCursor: 0, syncSupported: true, syncPending: true, inFlight: { ...pass.inFlight, invalidated: true } }
+      : { ...cache, inFlight: pass.inFlight };
+  }
+  if (pass.kind === "ok") {
+    if (cache.inFlight?.resyncPreviousIds) {
+      try {
+        const recovered = await finishBoardRecovery(api, teamId, previousById, cache.inFlight.resyncPreviousIds, pass, signal);
+        if (recovered.kind === "ok") return recovered.cache;
+      } catch (error) { return catchSyncError(error, Boolean(cache.inFlight.invalidated)); }
+    } else {
+      const changedIds = diffEntryIds(previousById, pass.entries);
+      const entries = [...pass.entries.values()].sort((a, b) => a.seq - b.seq).slice(-MAX_RETAINED_BOARD_ENTRIES);
+      const legacyCursor = entries.length > 0 ? entries[entries.length - 1]!.seq : cache.legacyCursor;
+      return { entries, checkpoint: pass.checkpoint, legacyCursor, syncSupported: true, visibilityGeneration: pass.visibilityGeneration, changedIds };
+    }
+  }
+  if (pass.kind === "resync" && pass.reason === "run-deleted") return deletedCache();
+  const invalidated = Boolean(cache.inFlight?.invalidated) || pass.kind === "mismatch"
+    || (pass.kind === "resync" && (pass.reason === "visibility-changed" || pass.reason === "policy-changed"));
+  const previousIds = cache.inFlight?.resyncPreviousIds ?? [...previousById.keys()];
+  for (let attempt = 0; attempt < MAX_SYNC_RECOVERY_ATTEMPTS && !signal.aborted; attempt += 1) {
+    try {
+      const fresh = await runSyncPass(api, teamId, { checkpoint: null }, [], signal);
+      if (fresh.kind === "resync" && fresh.reason === "run-deleted") return deletedCache();
+      if (fresh.kind === "incomplete") {
+        const inFlight = { ...fresh.inFlight, resyncPreviousIds: previousIds, ...(invalidated ? { invalidated: true } : {}) };
+        return invalidated
+          ? { entries: [], checkpoint: null, legacyCursor: 0, syncSupported: true, syncPending: true, changedIds: new Set(previousById.keys()), inFlight }
+          : { ...cache, inFlight };
+      }
+      if (fresh.kind !== "ok") continue;
+      const recovered = await finishBoardRecovery(api, teamId, previousById, previousIds, fresh, signal);
+      if (recovered.kind === "ok") return recovered.cache;
+    } catch (error) { return catchSyncError(error, invalidated); }
+  }
+  if (invalidated) return invalidatedErrorCache();
+  const { inFlight: _dropped, ...cleanCache } = cache;
+  return { ...cleanCache, error: "Blackboard resync could not complete; retrying." };
 }
 
 export async function runTeamWatch({
@@ -467,12 +756,14 @@ export async function runTeamWatch({
   id: string | undefined;
   options: {
     json: boolean; logs: boolean; board: boolean; memberId?: string; pollIntervalMs?: number; onOut?: (chunk: string) => void;
-    raise?: (signal: NodeJS.Signals) => void;
+    raise?: (signal: NodeJS.Signals) => void; signal?: AbortSignal;
   };
   api: WatchApi;
 }): Promise<boolean> {
   const writeOut = options.onOut ?? ((chunk: string) => { process.stdout.write(chunk); });
   const abort = new AbortController(), stop = () => abort.abort();
+  if (options.signal?.aborted) stop();
+  else options.signal?.addEventListener("abort", stop, { once: true });
   const { json, logs, board } = options;
   const tty = subcommand === "watch" && Boolean(process.stdout.isTTY) && !json;
   const interactive = tty && Boolean(process.stdin.isTTY && process.stdin.setRawMode);
@@ -488,7 +779,7 @@ export async function runTeamWatch({
   let status = "";
   let briefRows: TeamBriefRow[] = [];
   let boardState = createTeamBoardState();
-  let boardCache: BoardEntryCache = { entries: [], cursor: 0, ticks: 0 };
+  let boardCache: BoardEntryCache = createBoardEntryCache();
   let boardEntries: EntryHead[] = [];
   const detailCache = new Map<string, TeamBoardDetail>();
   let lastTeam: any = null;
@@ -596,7 +887,19 @@ export async function runTeamWatch({
           if (subcommand === "status" && logs) await printTeamLogs(api, team, abort.signal);
           else if (mode === "board") {
             boardCache = await syncBoardEntryCache(api, String(team.id), boardCache, abort.signal);
+            if (boardCache.deleted) {
+              boardEntries = [];
+              boardState = createTeamBoardState();
+              detailCache.clear();
+              lastTeam = null;
+              card = "";
+              notice = "";
+              status = "";
+              if (!pending) show(`This team is not on the host.\n\n${interactive ? "q quit" : "Ctrl+C detaches"}`);
+              continue;
+            }
             boardEntries = boardCache.entries;
+            if ((boardCache.error || boardCache.syncPending) && boardEntries.length === 0) detailCache.clear();
             if (pending) continue;
             const synced = syncBoardEntries(boardState, boardEntries);
             boardState = synced.state;
@@ -604,7 +907,7 @@ export async function runTeamWatch({
             let detail: TeamBoardDetail | null = null;
             if (boardState.detailOpen && synced.selected) {
               detail = detailCache.get(synced.selected.entryId) ?? null;
-              if (!detail) {
+              if (!detail || boardCache.changedIds?.has(synced.selected.entryId)) {
                 detail = await api.json<TeamBoardDetail>(`/teams/${team.id}/entries/${synced.selected.entryId}`, undefined, abort.signal);
                 detailCache.set(synced.selected.entryId, detail);
                 if (detailCache.size > 100) {
@@ -620,7 +923,8 @@ export async function runTeamWatch({
                 detailCache.set(synced.selected.entryId, detail);
               }
             }
-            if (!pending) show(teamBoardText(team, boardEntries, boardState, detail, clock(), interactive, process.stdout.columns || 80));
+            const boardNotice = boardCache.error ?? (boardCache.syncPending ? "Resyncing blackboard after visibility change..." : "");
+            if (!pending) show(teamBoardText(team, boardEntries, boardState, detail, clock(), interactive, process.stdout.columns || 80), boardNotice);
           } else if (mode === "logs") {
             const member = preferredMember(team, memberId, !interactive);
             if (member?.memberId) memberId = String(member.memberId);
@@ -645,9 +949,24 @@ export async function runTeamWatch({
         }
       } catch (error) {
         if (abort.signal.aborted || subcommand !== "watch") throw error;
-        const failure = `Update failed: ${clean((error as Error).message)}`;
-        if (tty && card) { notice = `${failure}. Showing the last received card.`; status = ""; paint(); }
-        else show(`${failure}\n\n${interactive ? "q quit" : "Ctrl+C detaches"}`);
+        if (id && isTeamNotFoundError(error)) {
+          boardEntries = [];
+          boardCache = createBoardEntryCache();
+          boardState = createTeamBoardState();
+          detailCache.clear();
+          lastTeam = null;
+          card = "";
+          notice = "";
+          status = "";
+          show(`This team is not on the host.\n\n${interactive ? "q quit" : "Ctrl+C detaches"}`);
+        } else {
+          const failure = `Update failed: ${clean((error as Error).message)}`;
+          if (mode === "board" && (boardCache.inFlight?.invalidated || boardCache.syncPending)) {
+            boardEntries = []; boardCache = { ...createBoardEntryCache(), error: failure }; detailCache.clear(); card = "";
+          }
+          if (tty && card) { notice = `${failure}. Showing the last received card.`; status = ""; paint(); }
+          else show(`${failure}\n\n${interactive ? "q quit" : "Ctrl+C detaches"}`);
+        }
       }
       if (subcommand !== "watch") break;
       if (wake.signal.aborted) wake = new AbortController();
@@ -658,7 +977,7 @@ export async function runTeamWatch({
       }
     } while (!abort.signal.aborted);
   } catch (error) { if (!abort.signal.aborted) throw error; }
-  finally { close(); }
+  finally { options.signal?.removeEventListener("abort", stop); close(); }
   if (crashed) throw crashed.error;
   return true;
 }

@@ -26,10 +26,10 @@ import { TURN_INTERRUPTED_MESSAGE, isEvalSession } from "./types.js";
 
 export type FeedHost = Parameters<typeof readDecisionQueue>[0] & {
   manager: Pick<Manager, "meta" | "metaRevision">;
-  teams: Pick<TeamService, "listItems" | "get"> | Pick<TeamService, "list">;
+  teams: (Pick<TeamService, "listItems" | "get"> | Pick<TeamService, "list">) & Partial<Pick<TeamService, "readRunForEntries">>;
   missions: Pick<MissionService, "list">;
   goals: Pick<GoalService, "list">;
-  blackboard: Pick<Blackboard, "list" | "get"> & Partial<Pick<Blackboard, "activeEntryIds">>;
+  blackboard: Pick<Blackboard, "list" | "get"> & Partial<Pick<Blackboard, "activeEntryIds" | "allEntryIds" | "syncRun">>;
   missionManagedSession(id: string): boolean;
 };
 
@@ -49,6 +49,7 @@ export interface FeedPostOffer {
 }
 
 export type FeedPublisher = (offer: FeedPostOffer) => "created" | "queued";
+export type FeedSuppressor = (sourceKeys: readonly string[]) => void;
 
 export function feedPostFrom(offer: FeedPostOffer, picks?: readonly number[]) {
   const { authorId, linkedEntity, sourceKey, createdAt, draft, withhold } = offer;
@@ -193,7 +194,11 @@ export function feedDecision(item: QueueDecision, needsControl = false): FeedDec
 
 export class FeedProjector {
   private cursors = new Map<string, number>();
+  private syncStates = new Map<string, { checkpoint?: string; cursor?: string }>();
   private models = new Map<string, { revision: string; model?: string }>();
+  private inspectedPostSeq = 0;
+  private inspectedRetentionRevision = -1;
+  private knownTeamPosts = new Map<string, Map<string, FeedPost["authority"]>>();
   private seeded = false;
   private readonly currentSources = new Map<string, { projectId: string; revision?: number; label: string; statusKey?: string; claimKey?: string }>();
 
@@ -203,10 +208,51 @@ export class FeedProjector {
 
   private activeEntries(teamId: string, revision: number): Set<string> {
     try {
-      const ids = this.deps.blackboard.activeEntryIds?.(teamId, revision) ?? [];
+      const run = this.deps.teams.readRunForEntries?.(teamId);
+      const ids = this.deps.blackboard.activeEntryIds?.(run ?? teamId, revision, { kind: "feed-projector" }) ?? [];
       return new Set(ids.map(id => digest("entry", teamId, id)));
     } catch (error) {
       if (error instanceof EvidenceError && error.code === "unavailable") return new Set();
+      throw error;
+    }
+  }
+
+  isPostSourceVisible(post: Pick<FeedPost, "sourceKey" | "linkedEntity" | "authority">): boolean {
+    const link = post.linkedEntity;
+    if (!post.sourceKey || !link || link.kind !== "team" || !this.deps.blackboard.activeEntryIds) return true;
+    const teamId = link.id;
+    const run = this.deps.teams.readRunForEntries?.(teamId);
+    const tracked = this.store.teamEntryKeys(teamId);
+    const trackedEntry = Object.entries(tracked).find(([, key]) => key === post.sourceKey);
+    try {
+      const activeIds = new Set(this.deps.blackboard.activeEntryIds(run ?? teamId, undefined, { kind: "feed-projector" }));
+      if (trackedEntry) return activeIds.has(trackedEntry[0]);
+      if (this.deps.blackboard.allEntryIds) {
+        const allIds = this.deps.blackboard.allEntryIds(run ?? teamId);
+        for (const entryId of allIds) {
+          const base = digest("entry", teamId, entryId);
+          if (post.sourceKey === base || post.sourceKey === FEED_QUESTION_KEY + base || post.sourceKey === FEED_ANSWER_KEY + base) {
+            return activeIds.has(entryId);
+          }
+        }
+        return true;
+      }
+      const isEntryLike = post.authority === "agent-claim"
+        || post.authority === "owner-direction"
+        || post.sourceKey.startsWith(FEED_QUESTION_KEY)
+        || post.sourceKey.startsWith(FEED_ANSWER_KEY);
+      if (isEntryLike && /^(?:question:|answer:)?[0-9a-f]{32}$/.test(post.sourceKey)) {
+        for (const entryId of activeIds) {
+          const base = digest("entry", teamId, entryId);
+          if (post.sourceKey === base || post.sourceKey === FEED_QUESTION_KEY + base || post.sourceKey === FEED_ANSWER_KEY + base) {
+            return true;
+          }
+        }
+        return false;
+      }
+      return true;
+    } catch (error) {
+      if (error instanceof EvidenceError && error.code === "unavailable") return false;
       throw error;
     }
   }
@@ -262,7 +308,7 @@ export class FeedProjector {
     this.seeded = true;
   }
 
-  async sync(signal?: AbortSignal, publish?: FeedPublisher): Promise<void> {
+  async sync(signal?: AbortSignal, publish?: FeedPublisher, suppress?: FeedSuppressor): Promise<void> {
     if (signal?.aborted || !this.store.available()) return;
     this.seed();
     const revision = this.store.retentionRevision;
@@ -307,11 +353,112 @@ export class FeedProjector {
     }
     this.models = models;
     const entries = new Map<string, EntryHead[]>();
+    const activeByTeam = new Map<string, Set<string>>();
+    const allEntriesByTeam = new Map<string, string[]>();
     const cursors = new Map<string, number>();
+    const syncStates = new Map<string, { checkpoint?: string; cursor?: string }>();
+    const priorStates = new Map<string, { checkpoint?: string; cursor?: string }>();
+    const baseRetentionRevision = this.store.retentionRevision;
+    const basePostSeq = this.inspectedRetentionRevision === baseRetentionRevision ? this.inspectedPostSeq : 0;
+    const workingTeamPosts = new Map<string, Map<string, FeedPost["authority"]>>();
+    if (this.inspectedRetentionRevision === baseRetentionRevision) {
+      for (const [teamId, keys] of this.knownTeamPosts) workingTeamPosts.set(teamId, new Map(keys));
+    }
+    const postScan = this.store.liveTeamPostKeysSince(basePostSeq);
+    for (const item of postScan.records) {
+      const map = workingTeamPosts.get(item.teamId) ?? new Map<string, FeedPost["authority"]>();
+      map.set(item.sourceKey, item.authority);
+      workingTeamPosts.set(item.teamId, map);
+    }
+    const trackedKeyTeams = this.store.teamEntryKeyTeams();
+    const reconcileTeamIds = new Set<string>([
+      ...teams.map(team => team.id),
+      ...workingTeamPosts.keys(),
+      ...trackedKeyTeams,
+    ]);
+    let blackboardUnavailable = false;
+    for (const teamId of reconcileTeamIds) {
+      const run = this.deps.teams.readRunForEntries?.(teamId);
+      let activeLoaded = false;
+      if (this.deps.blackboard.activeEntryIds) {
+        try {
+          activeByTeam.set(teamId, new Set(this.deps.blackboard.activeEntryIds(run ?? teamId, undefined, { kind: "feed-projector" })));
+          activeLoaded = true;
+        } catch (error) {
+          if (!(error instanceof EvidenceError && error.code === "unavailable")) throw error;
+          blackboardUnavailable = true;
+        }
+      }
+      if (activeLoaded && this.deps.blackboard.allEntryIds) {
+        try {
+          allEntriesByTeam.set(teamId, this.deps.blackboard.allEntryIds(run ?? teamId));
+        } catch (error) {
+          if (!(error instanceof EvidenceError && error.code === "unavailable")) throw error;
+          activeByTeam.delete(teamId);
+          blackboardUnavailable = true;
+        }
+      }
+    }
     for (const team of teams) {
+      const run = this.deps.teams.readRunForEntries?.(team.id);
+      if (run && this.deps.blackboard.syncRun) {
+        const prior = this.syncStates.get(team.id);
+        if (prior !== undefined) priorStates.set(team.id, prior);
+        try {
+          const syncPass = (start: { checkpoint?: string; cursor?: string } | undefined) => {
+            const heads: EntryHead[] = [];
+            const firstReq = start?.cursor !== undefined
+              ? { cursor: start.cursor, limit: 100 }
+              : start?.checkpoint !== undefined
+                ? { checkpoint: start.checkpoint, limit: 100 }
+                : { limit: 100 };
+            let page = this.deps.blackboard.syncRun!(run, firstReq, { kind: "feed-projector" });
+            if (page.resync.required && page.resync.reason !== "initial") {
+              return { resync: page.resync.reason, heads: [] as EntryHead[], nextState: undefined as { checkpoint?: string; cursor?: string } | undefined };
+            }
+            let hops = 1;
+            for (;;) {
+              for (const change of page.changes) {
+                if (change.type === "upsert") heads.push(change.head);
+              }
+              if (!page.more || !page.nextCursor) {
+                return {
+                  resync: undefined,
+                  heads,
+                  nextState: page.checkpoint ? { checkpoint: page.checkpoint } : start?.checkpoint ? { checkpoint: start.checkpoint } : undefined,
+                };
+              }
+              if (hops >= 100) {
+                return {
+                  resync: undefined,
+                  heads,
+                  nextState: { ...(start?.checkpoint ? { checkpoint: start.checkpoint } : {}), cursor: page.nextCursor },
+                };
+              }
+              page = this.deps.blackboard.syncRun!(run, { cursor: page.nextCursor, limit: 100 }, { kind: "feed-projector" });
+              hops += 1;
+              if (page.resync.required && page.resync.reason !== "initial") {
+                return { resync: page.resync.reason, heads: [] as EntryHead[], nextState: undefined as { checkpoint?: string; cursor?: string } | undefined };
+              }
+            }
+          };
+          let result = syncPass(prior);
+          if (result.resync !== undefined) {
+            result = result.resync === "run-deleted"
+              ? { resync: undefined, heads: [], nextState: undefined }
+              : syncPass(undefined);
+          }
+          entries.set(team.id, result.heads);
+          if (result.nextState !== undefined) syncStates.set(team.id, result.nextState);
+        } catch (error) {
+          if (!(error instanceof EvidenceError && error.code === "unavailable")) throw error;
+          if (prior !== undefined) syncStates.set(team.id, prior);
+        }
+        continue;
+      }
       const since = this.cursors.get(team.id) ?? 0;
       try {
-        const page = this.deps.blackboard.list(team.id, { since, limit: 100 });
+        const page = this.deps.blackboard.list(run ?? team.id, { since, limit: 100 }, { kind: "feed-projector" });
         entries.set(team.id, page.entries);
         cursors.set(team.id, page.cursor);
       } catch (error) {
@@ -319,20 +466,119 @@ export class FeedProjector {
         cursors.set(team.id, since);
       }
     }
-    const held = this.store.runAtomic(() => {
+    const { queuedEntries: held, staleSourceKeys, removedKeysByTeam } = this.store.runAtomic(() => {
       const projection = new HostProjection(this.store, decisions, controls, publish ?? (offer => {
         this.store.createPost(feedPostFrom(offer));
         return "created";
       }), this.holdsKey);
       for (const team of teams) projection.projectTeam(team, entries.get(team.id) ?? []);
+      const stale = new Set<string>();
+      const removedByTeam = new Map<string, Set<string>>();
+      const markRemoved = (teamId: string, key: string) => {
+        stale.add(key);
+        const set = removedByTeam.get(teamId) ?? new Set<string>();
+        set.add(key);
+        removedByTeam.set(teamId, set);
+      };
+      const entryKeyPattern = /^(?:question:|answer:)?[0-9a-f]{32}$/;
+      for (const teamId of reconcileTeamIds) {
+        const recorded = projection.projectedEntryKeys.get(teamId);
+        const activeIds = activeByTeam.get(teamId);
+        const allIds = allEntriesByTeam.get(teamId);
+        const existingMap = workingTeamPosts.get(teamId);
+        if (!recorded && !activeIds) continue;
+        const stored = this.store.teamEntryKeys(teamId);
+        const next: Record<string, string> = { ...stored };
+        let changed = false;
+        if (recorded) {
+          for (const [entryId, sourceKey] of recorded) {
+            if (next[entryId] !== sourceKey) {
+              next[entryId] = sourceKey;
+              changed = true;
+            }
+          }
+        }
+        if (activeIds) {
+          if (allIds) {
+            for (const entryId of allIds) {
+              const base = digest("entry", teamId, entryId);
+              const candidates = [base, FEED_QUESTION_KEY + base, FEED_ANSWER_KEY + base];
+              if (activeIds.has(entryId)) {
+                if (existingMap) {
+                  for (const key of candidates) {
+                    if (existingMap.has(key) && next[entryId] !== key) {
+                      next[entryId] = key;
+                      changed = true;
+                    }
+                  }
+                }
+              } else {
+                if (existingMap) {
+                  for (const key of candidates) {
+                    if (existingMap.has(key)) markRemoved(teamId, key);
+                  }
+                }
+                if (entryId in next) {
+                  markRemoved(teamId, next[entryId]!);
+                  delete next[entryId];
+                  changed = true;
+                }
+              }
+            }
+          } else if (existingMap) {
+            const activeKeys = new Set<string>();
+            for (const entryId of activeIds) {
+              const base = digest("entry", teamId, entryId);
+              activeKeys.add(base);
+              activeKeys.add(FEED_QUESTION_KEY + base);
+              activeKeys.add(FEED_ANSWER_KEY + base);
+            }
+            for (const [sourceKey, authority] of existingMap) {
+              if (!entryKeyPattern.test(sourceKey)) continue;
+              const isEntryLike = authority === "agent-claim"
+                || authority === "owner-direction"
+                || sourceKey.startsWith(FEED_QUESTION_KEY)
+                || sourceKey.startsWith(FEED_ANSWER_KEY);
+              if (isEntryLike && !activeKeys.has(sourceKey)) markRemoved(teamId, sourceKey);
+            }
+          }
+          for (const [entryId, sourceKey] of Object.entries(next)) {
+            if (!activeIds.has(entryId)) {
+              markRemoved(teamId, sourceKey);
+              delete next[entryId];
+              changed = true;
+            }
+          }
+        }
+        if (changed) this.store.saveTeamEntryKeys(teamId, next);
+      }
+      const removedPostIds = stale.size > 0 ? this.store.removePostsBySourceKeys([...stale]) : new Set<string>();
+      for (const postId of removedPostIds) stale.add(`update:${postId}`);
       for (const goal of recent(goals, row => row.updatedAt)) projection.projectPlan("goal", goal);
       for (const mission of recent(missions, row => row.updatedAt)) projection.projectPlan("mission", mission);
       for (const session of solo) projection.projectSession(session, models.get(session.id)?.model);
       projection.reconcile(sessionControls);
-      return projection.queuedEntries;
+      return { queuedEntries: projection.queuedEntries, staleSourceKeys: [...stale], removedKeysByTeam: removedByTeam };
     });
-    for (const [teamId, seq] of held) cursors.set(teamId, Math.min(cursors.get(teamId) ?? 0, seq - 1));
+    for (const [teamId, keys] of removedKeysByTeam) {
+      const existing = workingTeamPosts.get(teamId);
+      if (!existing) continue;
+      for (const key of keys) existing.delete(key);
+      if (existing.size === 0) workingTeamPosts.delete(teamId);
+    }
+    this.knownTeamPosts = workingTeamPosts;
+    this.inspectedRetentionRevision = baseRetentionRevision;
+    if (!blackboardUnavailable) this.inspectedPostSeq = postScan.maxSeq;
+    else this.inspectedPostSeq = basePostSeq;
+    if (staleSourceKeys.length > 0) suppress?.(staleSourceKeys);
+    for (const [teamId, seq] of held) {
+      cursors.set(teamId, Math.min(cursors.get(teamId) ?? 0, seq - 1));
+      const prior = priorStates.get(teamId);
+      if (prior !== undefined) syncStates.set(teamId, prior);
+      else syncStates.delete(teamId);
+    }
     this.cursors = cursors;
+    this.syncStates = syncStates;
     this.currentSources.clear();
     for (const team of allTeams) this.currentSources.set(`team:${team.id}`, {
       projectId: team.projectId, revision: team.revision, label: displayText(team.title, 100),
@@ -372,6 +618,7 @@ class HostProjection {
   private readonly roles = new Map<string, string>();
   private readonly pending = new Set<string>();
   readonly queuedEntries = new Map<string, number>();
+  readonly projectedEntryKeys = new Map<string, Map<string, string>>();
 
   constructor(private readonly store: FeedStore, private readonly decisions: QueueDecision[],
     private readonly controls: ReadonlyMap<string, ProfileControl>, private readonly publish: FeedPublisher,
@@ -505,7 +752,11 @@ class HostProjection {
       const question = report?.[1] === "question";
       const aside = question ? FEED_QUESTION_KEY : direction && entry.summary.startsWith("owner answer:") ? FEED_ANSWER_KEY : "";
       if (aside && this.store.postBySourceKey(key)) continue;
-      const queued = this.post(author, { ...entity, revision: entry.revision }, aside + key, entry.at,
+      const fullKey = aside + key;
+      const teamKeys = this.projectedEntryKeys.get(team.id) ?? new Map<string, string>();
+      teamKeys.set(entry.entryId, fullKey);
+      this.projectedEntryKeys.set(team.id, teamKeys);
+      const queued = this.post(author, { ...entity, revision: entry.revision }, fullKey, entry.at,
         { kind: "entry", entry: entry.kind, report: report?.[1], said, receipt }, authority, { runId: team.id, id: entry.entryId });
       if (queued && !this.queuedEntries.has(team.id)) this.queuedEntries.set(team.id, entry.seq);
     }

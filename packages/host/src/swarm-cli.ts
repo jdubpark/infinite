@@ -14,7 +14,7 @@ import {
   type SwarmSnapshot, type SwarmStop, type SwarmTeamRecord,
 } from "./swarm-view.js";
 import {
-  BOARD_REVALIDATE_EVERY_TICKS, BOARD_TAIL_REVALIDATE_ENTRIES, runTeamWatch, syncBoardEntryCache, teamBoardText,
+  createBoardEntryCache, LEGACY_REVALIDATE_EVERY_TICKS, LEGACY_TAIL_REVALIDATE_ENTRIES, runTeamWatch, syncBoardEntryCache, teamBoardText,
   type BoardEntryCache, type TeamBoardDetail,
 } from "./team-watch-board.js";
 
@@ -60,7 +60,7 @@ const codeOf = (error: unknown) => (error as { code?: unknown } | undefined)?.co
 const failureOf = (error: unknown) => clean((error as Error | undefined)?.message).replace(/\.$/, "");
 const decisionKey = ({ owner, ownerId, decisionId }: SwarmDecision) => `${owner}/${ownerId}/${decisionId}`;
 const boardView = (teamId: string, member?: string): BoardView => ({
-  teamId, cache: { entries: [], cursor: 0, ticks: 0 }, bodies: new Map(), member, focus: member ? "member" : "post",
+  teamId, cache: createBoardEntryCache(), bodies: new Map(), member, focus: member ? "member" : "post",
 });
 
 function refreshReads(api: Api): Api {
@@ -113,12 +113,19 @@ async function readBoard(api: Api, view: BoardView, signal: AbortSignal): Promis
   ]);
   view.team = team;
   view.cache = cache;
+  if (cache.deleted) {
+    view.bodies.clear();
+    view.post = undefined;
+    return;
+  }
   const head = shownEntry(view);
   if (!head) return;
   const known = view.bodies.has(head.entryId);
-  const old = cache.entries.indexOf(head) < cache.entries.length - BOARD_TAIL_REVALIDATE_ENTRIES;
+  const legacyOld = !cache.syncSupported
+    && cache.entries.indexOf(head) < cache.entries.length - LEGACY_TAIL_REVALIDATE_ENTRIES
+    && (cache.legacyTicks ?? 0) % LEGACY_REVALIDATE_EVERY_TICKS === 0;
   let body = view.bodies.get(head.entryId);
-  if (!known || (old && cache.ticks % BOARD_REVALIDATE_EVERY_TICKS === 0)) {
+  if (!known || legacyOld) {
     try {
       const detail = await api.json<TeamBoardDetail>(`${teamPath(view.teamId)}/entries/${encodeURIComponent(head.entryId)}`, undefined, signal);
       body = detail.body;

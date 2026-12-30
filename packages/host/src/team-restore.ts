@@ -168,7 +168,7 @@ const storedFields = {
   fingerprint: true, receipts: true, prepared: true, root: true, anchor: true, goalPlanCorrectionRevision: true,
   deliveryReviewLineage: true, deliveryReviewApproval: true, retention: true, census: true, leftover: true,
   outbox: true, ledgerStatus: true, permissionTaskEnded: true, ledgerBlockSource: true, ledgerGap: true,
-  pending: true, verificationRecovery: true, halt: true, ownerHalt: true, unfencedAnswers: true, answersMarked: true,
+  pending: true, verificationRecovery: true, halt: true, ownerHalt: true, unfencedAnswers: true, answersMarked: true, unresolvedSupersedeWarned: true,
   deliveryAttempt: true, continuationHead: true, checkHead: true, checkObservations: true, source: true,
   handoffPolicy: true, goalExtensions: true, ratings: true, ledgerReplaces: true, objectiveRecord: true,
   objectiveNotice: true, intentCheck: true, register: true, verdict: true, reviewIntake: true, memberPromptSections: true,

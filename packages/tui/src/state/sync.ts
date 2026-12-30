@@ -427,6 +427,12 @@ export function createTeamEntrySyncCache(): TeamEntrySyncCache {
 const isValidBoardCursor = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
+function isTeamNotFoundError(error: unknown): boolean {
+  const status = (error as { status?: unknown } | undefined)?.status;
+  const code = (error as { code?: unknown } | undefined)?.code;
+  return status === 404 && (code === "team-not-found" || code === undefined);
+}
+
 export function shouldRevalidateTeamTail(
   startCursor: number,
   hasMore: boolean,
@@ -648,6 +654,10 @@ export class LiveSyncEngine {
       }
     } catch (error) {
       if (effectiveSignal?.aborted) return;
+      if (job.id === "team-entries" && job.teamId && isTeamNotFoundError(error)) {
+        this.teamEntryCaches.delete(job.teamId);
+        this.callbacks.onTeamEntries?.(job.teamId, createTeamEntrySyncCache());
+      }
       this.degradedSources.add(job.id);
       const next = this.freshness.syncError(this.now(), error instanceof Error ? error.message : "Poll request failed.");
       this.scheduleStaleTimer();

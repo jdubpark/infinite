@@ -6,6 +6,7 @@ import { commandDigest } from "../packages/host/src/objective-input.js";
 import type { TeamCheck } from "../packages/host/src/team-types.js";
 import type { Counts } from "./outcome-sim-script.js";
 import { simulate, type Variant, Violation } from "./fixtures/goal-metrics-sim.js";
+import { simulateSurvival, type Mutation as SurvivalMutation } from "./fixtures/goal-survival-sim.js";
 
 const DEFAULT_SEEDS = 200;
 const ONLY = process.env.GOAL_METRICS_SIM_SEED;
@@ -133,6 +134,77 @@ for (const mutation of MUTATIONS) {
   test(`the simulator catches a mutant: ${mutation.name} (${mutation.invariant})`, { skip: ONLY !== undefined && "GOAL_METRICS_SIM_SEED reruns one corpus seed" }, t => {
     const violation = sweep(SEEDS, {}, mutation.variant);
     assert.ok(violation, `none of ${SEEDS.length} seeds caught it`);
+    assert.match(violation.message, new RegExp(`: ${mutation.invariant}: `), `caught by another invariant first: ${violation.message}`);
+    t.diagnostic(`caught at ${violation.message.split("; rerun")[0]}`);
+  });
+}
+
+const SURVIVAL_SEEDS = { finite: SEEDS, standing: SEEDS.slice(0, 100) } as const;
+const SURVIVAL_FLOORS: Readonly<Record<"finite" | "standing", Readonly<Record<string, number>>>> = {
+  finite: { "finite:counted": 93, "finite:continued": 76, "finite:third-failure": 15, "finite:ended-after-counting": 17, "drain:member-running": 27, "drain:publishing": 22, "drain:issue-pending": 24,
+    "open:pending-operation": 5, "open:leftover-process": 5, "open:delivery-attempt": 5, "open:delivery-recovery": 5, "open:delivery-receipt": 5, "open:unpublished-head": 5, "open:issue-changed": 7,
+    "open:at its end": 16, "open:after it drained": 16, "open:after its goal paused": 5, "lost:after it drained": 4, "lost:after its goal paused": 1,
+    "owner:paused-failed": 16, "owner:resumed-failed": 16, "owner:extended-failed": 3, "owner:extended-stopped": 12, "host:crashed-in-step": 152, "host:restarted": 418 },
+  standing: { "gap:closer": 66, "gap:tie": 70, "gap:farther": 45, "gap:first": 115, "gap:dropped": 66, "gap:unproven": 162, "gap:unmeasured": 105,
+    "standing:paused": 92, "owner:resumed-standing": 88, "metric:redefined": 163, "host:crashed-in-step": 151, "host:restarted": 218 },
+};
+
+for (const kind of ["finite", "standing"] as const) {
+  test(`a ${kind} goal goes on after a failed run, and counts a better number, only under its invariants, across host stops`, async t => {
+    const counts: Counts = {}, started = performance.now();
+    const seeds = SURVIVAL_SEEDS[kind], violation = await simulateSurvival(t, kind, seeds, counts);
+    if (violation) throw violation;
+    t.diagnostic(`goal survival sim (${kind}): ${seeds.length} seeds from ${seeds[0]} in ${((performance.now() - started) / 1000).toFixed(1)} s, ${JSON.stringify(Object.fromEntries(sortedCounts(counts)))}`);
+    if (!DEFAULT_CORPUS) return;
+    for (const [name, floor] of Object.entries(SURVIVAL_FLOORS[kind])) {
+      assert.ok((counts[name] ?? 0) >= floor, `${name} ran ${counts[name] ?? 0} times, under its floor of ${floor}: the generator stopped producing it`);
+    }
+  });
+}
+
+const SURVIVAL_MUTATIONS: readonly { name: string; kind: "finite" | "standing"; invariant: string; mutate: SurvivalMutation; reference?: false }[] = [
+  { name: "the decision after a failed run does not see the operations the run left open", kind: "finite", invariant: "I7", reference: false, mutate: service => {
+    const decide = service.afterFailure.bind(service);
+    service.afterFailure = (stored, team) => decide(stored, team && { ...team, pendingOperation: undefined, leftoverProcesses: undefined, deliveryRecovery: undefined, deliveryReceipt: undefined, publication: undefined });
+  } },
+  { name: "the decision after a failed run does not see the run's Linear issue", kind: "finite", invariant: "I7", reference: false, mutate: service => {
+    const decide = service.afterFailure.bind(service);
+    service.afterFailure = (stored, team) => decide(stored, team && { ...team, linear: undefined });
+  } },
+  { name: "a failed run gives its place under maxRuns back", kind: "finite", invariant: "I8", reference: false, mutate: service => {
+    const decide = service.afterFailure.bind(service);
+    service.afterFailure = (stored, team) => {
+      const next = decide(stored, team);
+      if (next === "continue") stored.goal.maxRuns!++;
+      return next;
+    };
+  } },
+  { name: "the failure count forgets the failures before the last run", kind: "finite", invariant: "I9", reference: false, mutate: service => {
+    const decide = service.afterFailure.bind(service);
+    service.afterFailure = (stored, team) => decide({ ...stored, goal: { ...stored.goal, cycles: stored.goal.cycles.map((cycle, index, all) => index < all.length - 1 ? { ...cycle, class: undefined } : cycle) } }, team);
+  } },
+  { name: "a number equal to the best one counts as closer", kind: "standing", invariant: "I10", reference: false, mutate: service => {
+    const settle = service.settleCycle.bind(service);
+    service.settleCycle = (stored, cycle, team) => {
+      if (cycle.class === undefined) for (const row of stored.bestGaps ?? []) row.gap += 0.5;
+      settle(stored, cycle, team);
+    };
+  } },
+  { name: "the gap of a changed or removed criterion stays in the goal's record", kind: "standing", invariant: "I11", mutate: service => {
+    const settle = service.settleCycle.bind(service);
+    service.settleCycle = (stored, cycle, team) => {
+      const before = stored.bestGaps ?? [];
+      settle(stored, cycle, team);
+      const dropped = before.filter(row => !stored.bestGaps?.some(kept => kept.criterion === row.criterion));
+      if (dropped.length) stored.bestGaps = [...stored.bestGaps ?? [], ...dropped];
+    };
+  } },
+];
+
+for (const mutation of SURVIVAL_MUTATIONS) {
+  test(`the survival simulator catches a mutant: ${mutation.name} (${mutation.invariant})`, { skip: ONLY !== undefined && "GOAL_METRICS_SIM_SEED reruns one corpus seed" }, async t => {
+    const seeds = SURVIVAL_SEEDS[mutation.kind], violation = await simulateSurvival(t, mutation.kind, seeds, {}, { mutate: mutation.mutate, ...(mutation.reference === false ? { reference: false } : {}) });
+    assert.ok(violation, `none of ${seeds.length} seeds caught it`);
     assert.match(violation.message, new RegExp(`: ${mutation.invariant}: `), `caught by another invariant first: ${violation.message}`);
     t.diagnostic(`caught at ${violation.message.split("; rerun")[0]}`);
   });

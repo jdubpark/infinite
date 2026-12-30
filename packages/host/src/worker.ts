@@ -446,6 +446,7 @@ const limitTracker = new WorkerLimitWatch(provider, config.attention.limitConfir
 const telemetry = new WorkerProviderTelemetry({ session, restored: recovery?.telemetry, state: () => state, transcriptWatch, limitTracker, persist, append, record });
 let missCount = 0;
 let answering: number | undefined;
+let answeringLease: string | undefined;
 
 function checkScreen() {
   if (state.status !== "running" || spriteOfflineAt !== undefined || permissionChannel?.waiting()) return;
@@ -567,7 +568,7 @@ function changeControl(rawRequest: Extract<WorkerRequest, { op: "control" }>): C
     if (!owns) throw new Refusal("control-lost");
     if (request.action === "release") {
       controller = null;
-      controlChangeGeneration++;
+      if (request.leaseId !== answeringLease) controlChangeGeneration++;
     } else controller!.lease.expiresAt = Date.now() + CONTROL_TTL_MS;
   }
   state = { ...state, control: controller?.lease ?? null };
@@ -848,6 +849,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     if (!reviewedScreen && screenPrompt()) throw new Refusal("prompt-changed");
   };
   answering = prompt.id;
+  answeringLease = request.leaseId;
   try {
     let result: AnswerResult = "still-open";
     if (yesNo) {
@@ -940,7 +942,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     if (teamRequest) return publicReceipt(receipt);
     throw error;
   } finally {
-    answering = undefined;
+    answering = answeringLease = undefined;
   }
 }
 

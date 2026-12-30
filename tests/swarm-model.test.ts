@@ -276,7 +276,8 @@ test("a blocked run waits on the owner only outside a mission or goal, and count
   assert.equal(liveSub?.blockReason, reason);
 
   const gone = buildSwarm(input({ teams: [blocked("run", { missionId: "M-gone" })] }));
-  assert.deepEqual(gone.live.map(swarm => [swarm.id, swarm.kind, swarm.waiting]), [["run", "team", 1]]);
+  assert.deepEqual([gone.live, gone.totals.waitingOnPerson], [[], 0], "the owner cannot answer a team of a mission, also before its mission arrives");
+  assert.equal(findUnit(gone, "run")?.blockReason, reason);
 
   const blank = buildSwarm(input({ teams: [blocked("run", { reason: "   " })] }));
   assert.equal(findUnit(blank, "run")?.blockReason, undefined);

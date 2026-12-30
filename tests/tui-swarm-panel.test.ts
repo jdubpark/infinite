@@ -14,7 +14,7 @@ import type { QueueDecision } from "../packages/tui/src/state/types.js";
 import { hostEntryRun } from "./fixtures/host-entry-run.js";
 import { swarmFixture, type SwarmFixture } from "./fixtures/swarm-data";
 import { openPanels, type Handler } from "./fixtures/tui-panels.js";
-import { waitForCondition } from "./fixtures/tui-runtime.js";
+import { makeMockApi, waitForCondition } from "./fixtures/tui-runtime.js";
 import { inProcessHost } from "./helpers.js";
 import { entriesOf, hostApi, hostReply, teamOf } from "./swarm-harness.js";
 
@@ -72,9 +72,9 @@ async function openSwarm(t: Parameters<typeof openPanels>[0], get: Handler, opti
   return { ...ui, tab, select, enter, back };
 }
 
-function heldMission(): SwarmFixture["missions"][number] {
+function heldMission(title = "held-rollout", repository = "shop-api"): SwarmFixture["missions"][number] {
   const at = new Date().toISOString();
-  return { id: "44444444-4444-4444-8444-444444444444", title: "held-rollout", status: "paused", createdAt: at, updatedAt: at, subtasks: [], decisions: [] };
+  return { id: randomUUID(), title, status: "paused", repoProjectIds: [repository], createdAt: at, updatedAt: at, subtasks: [], decisions: [] };
 }
 
 const boardItem = (kind: "team" | "mission", { id, title }: { id: string; title: string }) => {
@@ -162,11 +162,25 @@ test("the Swarm view says that it loads, shows the host's reason, and keeps the 
   await failing.shows("Could not refresh the swarm. The last loaded data is shown. Host returned HTTP 503", "search-index", "agents 5");
 });
 
+test("a failed read of the swarm cancels the reads that still run beside it", async t => {
+  const { api } = makeMockApi({ onGet: answer(smallSwarm()) }), running: AbortSignal[] = [];
+  const json: typeof api.json = (path, body, signal, headers, method) => {
+    if (path === LIST) return Promise.reject(refused);
+    if (path !== "/missions") return api.json(path, body, signal, headers, method);
+    running.push(signal!);
+    return new Promise(() => {});
+  };
+  const ui = await openSwarm(t, () => undefined, { api: { ...api, json } });
+  await ui.shows("Could not load the swarm: Host returned HTTP 503.");
+  assert.equal(running[0]?.aborted, true);
+});
+
 test("the swarm is read only while its view is open", async t => {
   const fixture = smallSwarm();
   const ui = await openSwarm(t, answer(fixture));
   await ui.shows("search-index");
   await waitForCondition(() => ui.reads(LIST) >= 2, 5000);
+  assert.deepEqual(["/goals", "/routines", "/machine/resources"].map(ui.reads), [0, 0, 0], "the view reads nothing that it does not draw");
   ui.send("\x1b[49;5u");
   await waitForCondition(() => ui.state().activeWorkspace === "board");
   const reads = ui.reads(LIST);
@@ -285,19 +299,21 @@ test("the answer key takes the item that the shown panel has selected", async t 
   await press(decisions[0]!.key);
 });
 
-test("the project filter hides the runs and sessions of other projects", async t => {
-  const fixture = smallSwarm();
+test("the project filter hides the runs, missions and sessions of other projects, also before the Board was read", async t => {
+  const fixture = smallSwarm(), coordinator = { memberId: randomUUID(), sessionId: randomUUID(), status: "running" as const };
   const other = { ...teamOf(fixture, "search-index"), id: "33333333-3333-4333-8333-333333333333", title: "billing-export", projectId: "repo-1" };
   fixture.teams.push(other);
+  fixture.missions = [heldMission("other-rollout"), heldMission("held-rollout", "repo-1"), { ...heldMission("new-mission", "repo-1"), status: "planning", coordinator }];
   const ui = await openSwarm(t, answer(fixture), { project: "proj-1" });
-  await ui.shows("billing-export", "agents 4");
-  assert.ok(!/search-index|Solo sessions/.test(ui.screen()), ui.screen());
+  await ui.shows("billing-export", "held-rollout", "new-mission", "agents 5");
+  assert.ok(!/search-index|Solo sessions|other-rollout/.test(ui.screen()), ui.screen());
+  await ui.select(`team:${other.id}`, "billing-export");
   assert.deepEqual(await ui.enter(), { kind: "team", teamId: other.id, tab: "board" });
   await ui.back();
   ui.send("/board all\r");
   await waitForCondition(() => ui.state().board.projectFilterId === null);
   ui.send("\x1b[51;5u");
-  await ui.shows("billing-export", "search-index", "Solo sessions", "agents 9");
+  await ui.shows("billing-export", "search-index", "Solo sessions", "other-rollout", "agents 10");
 });
 
 test("Areas shows the paths that the plan, the recorded tool calls and Git name, and who sent no signal", async t => {
@@ -318,6 +334,28 @@ test("Areas shows the paths that the plan, the recorded tool calls and Git name,
     "integrated: IM implementer 2 (search-index)", "no signal:", "IM implementer 4 (search-index)", "shop-web › app/checkout", "SO review notes",
   );
   assert.match(loaded.screen(), /shop-api › src\/domain\/cart\s/);
+
+  const notes = fixture.sessions.find(session => session.title === "review notes")!, agents = agentsOf((await modelOf(fixture)).model).length;
+  fixture.sessions.push({ ...notes, id: randomUUID(), title: "late helper" });
+  await loaded.shows(`agents ${agents + 1}`, "reads and edits: Loading…");
+  assert.ok(!loaded.screen().includes("late helper"), "an agent whose activity was not read yet is not an agent without a signal");
+});
+
+test("Areas counts two sessions with one title as two, and says how many lines it leaves out", async t => {
+  const fixture = swarmFixture(Date.now()), notes = fixture.sessions.find(session => session.title === "review notes")!, twin = { ...notes, id: randomUUID() };
+  Object.assign(fixture, { teams: [], missions: [], sessions: [notes, twin] });
+  fixture.sessionTouches[twin.id] = { ...fixture.sessionTouches[notes.id]!, sessionId: twin.id };
+  const ui = await openSwarm(t, answer(fixture));
+  await ui.tab("areas");
+  await ui.shows("shop-web › app/checkout", "read:       SO review notes, SO review notes");
+  assert.ok(!ui.screen().includes("more lines"), ui.screen());
+
+  fixture.sessionTouches[notes.id]!.files = Array.from({ length: 40 }, (_, index) => ({ path: `area-${index}/file.ts`, reads: 1, edits: 0, lastAt: notes.createdAt }));
+  const long = await openSwarm(t, answer(fixture));
+  await long.tab("areas");
+  await long.shows("… ", " more lines");
+  const shown = long.screen().match(/shop-web › /g)!.length + long.screen().match(/read: /g)!.length;
+  assert.ok(long.screen().includes(`… ${82 - shown} more lines`), long.screen());
 });
 
 test("the Swarm view shows what a real host answers, and its blocked run waits on the owner", { timeout: 120_000 }, async t => {
@@ -341,6 +379,6 @@ test("the Swarm view shows what a real host answers, and its blocked run waits o
   assert.deepEqual(agentsOf(model).map(agent => agent.role).sort(), ["IM", "IM", "PM", "PR", "RV", "SO"]);
   assert.deepEqual(tiles(ui.screen()).map(([name, , title]) => [name, title]), agentsOf(model).map(agent => [tileOf(agent)[0], tileOf(agent)[2]]));
   await ui.tab("areas");
-  await ui.shows("no signal:");
+  await waitForCondition(() => ui.screen().includes("no signal:") && !ui.screen().includes("reads and edits:"), 5000);
   assert.ok(!ui.screen().includes("Could not"), ui.screen());
 });

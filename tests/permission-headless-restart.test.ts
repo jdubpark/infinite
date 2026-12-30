@@ -147,22 +147,35 @@ test("an owner's allow is not recorded as delivered when the session's status ca
   assert.deepEqual(await w.check(production), { decision: "deny", reason: requesterNotice("needs-owner") });
 });
 
-test("an agent that is not ready takes no call of an admitted session, and only a project without delegation is left to the provider", async () => {
+test("while the agent is not ready an ordinary call goes on at once, and a class call or a call the provider asks about is denied after the attempts", async () => {
+  const h = hostRig(fakePipeline({ serves: () => ({ served: false, reason: "not-ready" }) }).pipeline);
+  let waited = 0;
+  const w = workerRig([], { sessionId: h.session.id, token: channelToken(h.key, h.session.id), now: () => waited,
+    sleep: async ms => { waited += ms; }, call: (_socket, request) => h.channel.handle(request) });
+  try {
+    assert.deepEqual([await w.pre("ls", "toolu_0"), waited], [{ decision: "none" }, 0]);
+    assert.deepEqual([await w.pre("deploy production", "toolu_1"), waited], [unavailable, 3_900]);
+    assert.deepEqual([await raise(w, "make safe-build"), waited], [unavailable, 7_800]);
+  } finally { h.done(); }
+});
+
+test("an agent that is not ready decides no call of an admitted session, and only a project without delegation is left to the provider", async () => {
   const unserved = (reason: "not-ready" | "not-covered") => ({
     serves: () => ({ served: false as const, reason }), decide: async () => ({ kind: "not-served" as const, reason }),
   });
   const team = { runId: "run-1", memberId: "member-1", revision: 1, role: "implementer" } as NonNullable<Session["team"]>;
-  const closed = { team, teamLive: () => false, delivery: { active: () => false } as unknown as PermissionAgentServices["delivery"] };
-  for (const [pipeline, result, resume, extra] of [
-    [undefined, "not-ready", "not-ready"],
-    [fakePipeline({ serves: unserved("not-ready").serves }).pipeline, "not-ready", "not-ready"],
-    [fakePipeline().pipeline, "not-ready", "not-ready", closed],
-    [fakePipeline({ decide: unserved("not-ready").decide }).pipeline, "not-ready", "withheld"],
-    [fakePipeline({ decide: unserved("not-covered").decide }).pipeline, "not-served", "withheld"],
-    [fakePipeline(unserved("not-covered")).pipeline, "not-served", "withheld", closed],
-  ] as Array<[PermissionAgentServices["pipeline"], string, string, typeof closed?]>) {
+  const closed = { team, teamLive: () => false, teamTask: () => undefined, delivery: { active: () => false } as unknown as PermissionAgentServices["delivery"] };
+  for (const [pipeline, result, resume, ordinary, extra] of [
+    [undefined, "not-ready", "not-ready", "not-ready"],
+    [fakePipeline({ serves: unserved("not-ready").serves }).pipeline, "not-ready", "not-ready", "none"],
+    [fakePipeline().pipeline, "not-ready", "not-ready", "none", closed],
+    [fakePipeline({ decide: unserved("not-ready").decide }).pipeline, "not-ready", "withheld", "none"],
+    [fakePipeline({ decide: unserved("not-covered").decide }).pipeline, "not-served", "withheld", "none"],
+    [fakePipeline(unserved("not-covered")).pipeline, "not-served", "withheld", "not-served", closed],
+  ] as Array<[PermissionAgentServices["pipeline"], string, string, string, typeof closed?]>) {
     const h = hostRig(pipeline, { channel: true }, extra), call = bash("deploy production");
     try {
+      assert.deepEqual(await h.ask({ op: "class", call: bash("ls") }), { result: ordinary });
       assert.deepEqual(await h.ask({ op: "class", call }), { result });
       assert.deepEqual(await h.ask({ op: "decide", call, requestId: `headless:${h.session.id}:toolu_1` }), { result });
       assert.equal((await h.ask({ op: "resume", call, sessionRoot: h.session.cwd })).result, resume);
@@ -265,8 +278,8 @@ function restartRig(t: TestContext) {
     f, socket, checked,
     worker: () => workerRig([], { sessionId: id, token: channelToken(f.key, id), socket, call: channelCall, now: Date.now }),
     refused: async (command: string) => {
-      for (const extra of [{ op: "class" }, { op: "resume", sessionRoot: member.cwd }])
-        assert.deepEqual(await channelCall(socket, { v: 1, sessionId: id, token: channelToken(f.key, id), call: bash(command), ...extra } as ChannelRequest, 1_000), { result: "not-ready" });
+      for (const [result, extra] of [["not-ready", { op: "class" }], ["not-ready", { op: "resume", sessionRoot: member.cwd }], ["none", { op: "class", call: bash("ls") }]] as const)
+        assert.deepEqual(await channelCall(socket, { v: 1, sessionId: id, token: channelToken(f.key, id), call: bash(command), ...extra } as ChannelRequest, 1_000), { result });
     },
     unfenced: () => { f.run.permissionDecisions = [decision]; f.writeTeam({ unfencedAnswers: [decision.id] }); },
     api: async (path: string, body?: object) => {

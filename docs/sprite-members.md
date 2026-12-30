@@ -279,7 +279,7 @@ If a final collect cannot succeed, the owner can discard uncollected work with `
 
 | Event | Behaviour |
 | --- | --- |
-| Host API restart | Workers are detached processes, so they keep their links. The headless permission client asks again for up to 4 seconds when the channel socket is closed or missing or the permission agent is not ready. That covers a planned restart and not a crash, after which the service manager waits before it starts the API. The first call of a restored run switches that run to the permission agent. |
+| Host API restart | Workers are detached processes, so they keep their links. The headless permission client asks again for up to 4 seconds when the channel socket is closed or missing. That covers a planned restart and not a crash, after which the service manager waits before it starts the API. The first call of a restored run switches that run to the permission agent. |
 | Network loss | The worker reconnects from `spriteOutSeq` with the same epoch and instance. The provider keeps running. Detachment starts the 5 second offline wait for hooks. |
 | Runner restart during relaunch | If the log has advanced past `relaunchAfter`, a start or start failure reached disk and the runner counts that input as applied. Otherwise the host retries it. The runner resolves the intent before it adds a lost exit for an unmatched start. |
 | Mid-launch API restart | The launch operation resumes from the reserved Sprite name. |

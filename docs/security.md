@@ -1097,15 +1097,16 @@ that arrives during an owner halt is denied with `unavailable`, and nothing
 waits for the release. While one call
 waits, every other call of the session is denied, except a resumed call that
 the owner allowed and the host confirmed. A call is denied with
-`unavailable` when the host cannot be reached or is not ready. The worker first
+`unavailable` when the host cannot be reached. The worker first
 asks again for up to 4 seconds. That covers a planned API restart. It does not
 cover a crash, because the service manager waits before it starts the API
 again, so a call made then is denied. The host is not ready while the
 permission agent is not ready and while it still withdraws an earlier
-coordinator answer of the run. It decides nothing for the call until then. A
-session that started with the permission channel is therefore denied, and not
-left to the provider's own rules, while the agent is not ready. An unanswered
-call is retired after 29 days. A session cannot be resumed after its worker ended while a call
+coordinator answer of the run. It decides nothing until then, but the class
+rules still run, because they need no reviewer. In a session that started with
+the permission channel an ordinary call goes on under the provider's own
+rules. A class call, and a call that the provider asks about, is denied after
+the same 4 seconds. An unanswered call is retired after 29 days. A session cannot be resumed after its worker ended while a call
 waited.
 
 Each start of the provider in a served session gets a run number. The host

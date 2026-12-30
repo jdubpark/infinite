@@ -374,17 +374,19 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
     }
     const pipeline = this.pipeline(), served = pipeline?.serves(session.projectId);
     const ready = served?.served ? !session.team || this.options.services.delivery?.active?.() !== false : served?.reason === "not-covered";
-    if (session.headless?.channel && !ready || session.team && this.options.teamSettled?.(session.team.runId) === false) return { result: "not-ready" };
+    const unready = session.headless?.channel && !ready || session.team && this.options.teamSettled?.(session.team.runId) === false;
+    if (unready && (request.op !== "class" || !pipeline)) return { result: "not-ready" };
     if (request.op === "resume") return this.resumable(session, request);
     const call = validCall((request as { call?: unknown }).call);
     if (!call || (request.op !== "class" && request.op !== "decide")) throw new Error("invalid");
-    if (!session.headless?.channel || !pipeline || !served?.served || !this.teamServed(session)) return { result: "not-served" };
-    const task = headlessTask(session, this.options.teamTask);
+    if (!session.headless?.channel || !pipeline || !unready && !(served?.served && this.teamServed(session))) return { result: "not-served" };
+    const task = unready ? { title: "", text: "" } : headlessTask(session, this.options.teamTask);
     if (!task) return { result: "not-served" };
     if (request.op === "class") {
       const built = headlessRequest(session, call, classRequestId(session.id, call), task);
       const match = pipeline.classOf(built);
       if (!match) return { result: "none" };
+      if (unready) return { result: "not-ready" };
       let outcome;
       try { outcome = await pipeline.decide(built); } catch { outcome = undefined; }
       if (outcome?.kind === "not-served") return { result: outcome.reason === "not-ready" ? "not-ready" : "not-served" };

@@ -51,7 +51,7 @@ export const raise = (w: ReturnType<typeof workerRig>, command: string, extra: R
   w.request({ hook_event_name: "PermissionRequest", tool_name: "Bash", tool_input: { command }, ...extra }, run);
 
 export function hostRig(pipeline: PermissionPipeline | undefined, headless: Session["headless"] = { channel: true },
-  extra: { team?: Session["team"]; teamLive?: (session: Session) => boolean; delivery?: PermissionAgentServices["delivery"] } = {}) {
+  extra: { team?: Session["team"]; teamLive?: (session: Session) => boolean; teamTask?: () => undefined; delivery?: PermissionAgentServices["delivery"] } = {}) {
   const root = realpathSync(mkdtempSync("/tmp/inf-headless-host-"));
   const key = randomBytes(32);
   const session = { id: randomUUID(), projectId: "rehearsal", provider: "claude", cwd: root, title: "T", initialPrompt: "do it", headless, ...(extra.team ? { team: extra.team } : {}) } as Session;
@@ -59,7 +59,7 @@ export function hostRig(pipeline: PermissionPipeline | undefined, headless: Sess
     key, runDir: root, services: { pipeline, delivery: extra.delivery },
     sessions: { meta: () => ({ session }), list: async () => [{ id: session.id, status: "running", headless }] },
     ...(extra.teamLive ? { teamLive: extra.teamLive } : {}),
-    ...(extra.team ? { teamTask: () => ({ title: "Team task", text: "Run objective" }) } : {}),
+    ...(extra.team ? { teamTask: extra.teamTask ?? (() => ({ title: "Team task", text: "Run objective" })) } : {}),
   });
   const ask = (request: Record<string, unknown>) => channel.handle({ v: 1, sessionId: session.id, token: channelToken(key, session.id), ...request });
   return { channel, session, key, ask, done: () => rmSync(root, { recursive: true, force: true }) };

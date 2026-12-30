@@ -149,13 +149,12 @@ async function startGoal(words: string[], options: Options, api: GoalApi, resolv
   };
   checked(() => parseGoalCreateBody(body));
   const goal = await confirmed(api.json<ProductGoal>("/goals", body), `infinite goal status ${id}`);
-  const limit = goal.extendMinutes && goal.ceilingAt !== goal.deadlineAt ? `${goal.deadlineAt}. While its team is active, the host can extend that to ${goal.ceilingAt}` : goal.deadlineAt;
+  const limit = (first: string, last?: string) => goal.extendMinutes && first !== last ? `${first}. While its team is active, the host can extend that to ${last}` : first;
   if (options["--json"]) console.log(JSON.stringify(goal, null, 2));
   else console.log(clean(`Started goal ${goal.id} in ${projectId}. ${goal.standing
-    ? `It runs a cycle every ${goal.standing.cadenceMinutes} minutes until you pause or cancel it. The first cycle stops at ${limit}.`
-    : `It runs at most ${goal.maxRuns} cycles and stops at ${limit}.`}`) + `\nFollow it with infinite goal status ${goal.id}`);
-  const ceilings = spendCeilingLines(await api.json<FuseView>("/fuse").catch(() => undefined), projectId).join("\n");
-  if (options["--json"]) console.error(ceilings); else console.log(ceilings);
+    ? `It runs a cycle every ${goal.standing.cadenceMinutes} minutes until you pause or cancel it. Each cycle runs at most ${limit(`${goal.maxMinutes} minutes`, `${goal.maxTotalMinutes} minutes`)}.`
+    : `It runs at most ${goal.maxRuns} cycles and stops at ${limit(goal.deadlineAt, goal.ceilingAt)}.`}`) + `\nFollow it with infinite goal status ${goal.id}`);
+  (options["--json"] ? console.error : console.log)(spendCeilingLines(await api.json<FuseView>("/fuse").catch(() => undefined), projectId).join("\n"));
 }
 
 const actionSchemas = { steer: goalSteerSchema, pause: goalActionSchema, resume: goalActionSchema, cancel: goalActionSchema, extend: goalExtendSchema, outcome: goalOutcomeSchema };

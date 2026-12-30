@@ -216,14 +216,14 @@ test("goal status prints cycles, the next cycle, the reason and each metric's la
 });
 
 test("a start prints the goal and its time limits, and then reads the spend ceilings", async () => {
-  const order: string[] = [], { log } = console;
   const host = fakeHost(() => goal({ extendMinutes: 30, ceilingAt: "2026-12-30T04:00:00.000Z" }));
-  const api = { json: <T>(path: string, body?: unknown) => { order.push(path); return host.api.json<T>(path, body); } };
-  console.log = (line: string) => { order.push(line); };
-  try { await goalCommand(["start", "Keep it"], { "--project": "web" }, api); } finally { console.log = log; }
-  assert.deepEqual(order, ["/project-groups", "/goals",
+  const api = { json: <T>(path: string, body?: unknown) => { console.log(path); return host.api.json<T>(path, body); } };
+  const { out } = await captured(() => goalCommand(["start", "Keep it"], { "--project": "web" }, api));
+  assert.equal(out, ["/project-groups", "/goals",
     `Started goal ${G} in web. It runs at most 3 cycles and stops at 2026-12-30T01:00:00.000Z. While its team is active, the host can extend that to 2026-12-30T04:00:00.000Z.\nFollow it with infinite goal status ${G}`,
-    "/fuse", "Daily spend ceiling: $20.00 at list price for this project, $5.00 metered for this project, 5000 tokens for the host\nWeekly spend ceiling: not set"]);
+    "/fuse", "Daily spend ceiling: $20.00 at list price for this project, $5.00 metered for this project, 5000 tokens for the host\nWeekly spend ceiling: not set"].join("\n"));
+  const standing = fakeHost(() => goal({ standing: { shape: "objective", cadenceMinutes: 60 }, maxMinutes: 45, extendMinutes: 30, maxTotalMinutes: 90 }));
+  assert.match((await captured(() => goalCommand(["start", "Keep it"], { "--project": "web" }, standing.api))).out, /cancel it\. Each cycle runs at most 45 minutes\. While its team is active, the host can extend that to 90 minutes\.\nFollow/);
 });
 
 test("goal options and forms are refused outside their command", async () => {
@@ -316,7 +316,7 @@ test("every goal and mission time command works on a real host, directly and thr
     assert.deepEqual([swallowed.code, (await goals()).length], [1, existing]);
 
     const started = await ok("goal", "start", "Keep the docs correct", "--project", "app", "--every", "60", "--wake", "owner");
-    const id = /Started goal (\S+) in app\. It runs a cycle every 60 minutes until you pause or cancel it\./.exec(started)?.[1] ?? "";
+    const id = /Started goal (\S+) in app\. It runs a cycle every 60 minutes until you pause or cancel it\. Each cycle runs at most 60 minutes\.\n/.exec(started)?.[1] ?? "";
     assert.match(started, /Daily spend ceiling: \$900\.00 at list price for this project\nWeekly spend ceiling: 900000000 tokens for the host/);
     const created = await settled(id, value => value.activeTeamId !== undefined);
     assert.deepEqual([created.standing, created.maxRuns], [{ shape: "objective", cadenceMinutes: 60, wakeOn: ["owner"] }, undefined]);

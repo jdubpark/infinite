@@ -284,11 +284,11 @@ host's defaults allow 3 cycles in 60 minutes.
 fields in the file. The file cannot set `standing`, `requestId`, or
 `parallelism`: only `--every` starts work without a cycle limit.
 
-After a start the command prints the goal's ID, its time limit, and the final
-ceiling when the file allows automatic extensions. Then it prints the daily and
-the weekly spend ceiling for the project and the host, or says that none is set.
-Set ceilings before you start a standing goal, because cycles continue without
-you. `infinite fuse` shows the spend against each ceiling.
+After a start the command prints the goal's ID and time limit, and the final
+ceiling if the file allows extensions. For a standing goal these are minutes per
+cycle. Then it prints the daily and weekly spend ceilings of the project and the
+host, or says that none is set. Set them before you start a standing goal,
+because cycles continue without you. `infinite fuse` shows the current spend.
 
 `goal status` prints the goal's revision, your latest direction, the reason for
 the current state, when the next cycle is due, each cycle with its team, and the

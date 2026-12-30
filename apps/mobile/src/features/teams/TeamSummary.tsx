@@ -11,9 +11,7 @@ import { Card } from "../../components/Glass";
 import { theme } from "../../theme";
 import { ROLE_NAMES, type TeamMember, type TeamView } from "./model";
 import { Clamp, Disclosure, t } from "./parts";
-import { controlEventText, plainScreen, relativeAge } from "./summary";
-
-type BriefRow = { sessionId: string; status: TeamBriefStatus };
+import { controlEventText, plainScreen, relativeAge, withAskedBrief, type BriefRow } from "./summary";
 
 const roleName = (role: string) => ROLE_NAMES[role as TeamMember["role"]] ?? role;
 
@@ -45,9 +43,7 @@ export function UnderstandingSummary({ connection, team }: { connection: Connect
     }));
     return { rows, at: Date.now() };
   }, 4000, [connection, targets]);
-  const polled = poll.data?.rows ?? [];
-  const keep = asked && !briefText(polled.find(row => row.sessionId === asked.sessionId)?.status);
-  const rows = keep ? [...polled.filter(row => row.sessionId !== asked.sessionId), asked] : polled;
+  const rows = withAskedBrief(poll.data?.rows ?? [], asked);
   const chosen = chooseTeamBrief(rows, summaryMember(team)?.sessionId);
   const member = team.members.find(item => item.sessionId === chosen?.sessionId);
   const brief = chosen?.status.summary?.repository?.brief;

@@ -16,6 +16,9 @@ import { git, independentDeliveryLineup } from "../team-fixture.js";
 import { waitFor } from "../helpers.js";
 import { deliveryInternals, movedBaseRecord, type DeliveryStored } from "./team-delivery-record.js";
 import { schedulerFixture } from "./team-scheduler.js";
+import { unresolvedOperation } from "../../packages/host/src/goal-standing.js";
+import type { TeamRun } from "../../packages/host/src/team-types.js";
+import { TeamError } from "../../packages/host/src/team-workspace.js";
 
 const profiles = {
   gpt: { id: "writer-g", label: "Model G", provider: "codex", model: "gpt-6", effort: "high" },
@@ -337,5 +340,149 @@ for (const [fault, invariant, seedValue, force] of [
 ] as const satisfies readonly (readonly [CarryFault, string, number, CarryForce])[]) {
   test(`moved-base carry simulator catches ${fault} through ${invariant}`, { timeout: 300000, skip: process.env.TEAM_SIM_SEED !== undefined }, async () => {
     await assert.rejects(simulateCarry(seedValue, fault, force), new RegExp(`seed=${seedValue} step=\\d+ invariant=${invariant}`));
+  });
+}
+
+const ENDS = ["before-push", "after-push", "after-pull-request", "after-merge"] as const;
+type End = typeof ENDS[number] | "blocked" | "report";
+type EndFault = "blocked-report" | "forget-end-time" | "refuse-uncertain-answer" | "forget-start";
+const endCounts: Record<string, number> = {};
+const endFloors = [...(["merge", "pr"] as const).flatMap(mode => [...ENDS.map(end => `end:${mode}:${end}`), `found:${mode}:open`, `found:${mode}:merged`]),
+  "owner-route", "refused-early", "restarted", "uncertain:no-report", "uncertain:blocked"];
+
+async function simulateEnds(seed: number, fault?: EndFault) {
+  const random = rand(seed), mode = seed % 2 ? "merge" : "pr";
+  const f = schedulerFixture({ activeLaunches: true });
+  const { run } = f, { id, workspace } = run, source = run.members[0]!;
+  const lineup = structuredClone(independentDeliveryLineup), target = { repository: "example/app", baseBranch: "main" };
+  const delivery = mode === "pr" ? { mode, ...target } as const : { mode, ...target, mergeMethod: "squash" } as const;
+  const author = ["-c", "user.name=Example", "-c", "user.email=dev@example.invalid"];
+  writeFileSync(join(workspace, "feature.txt"), "Reviewed feature\n");
+  git(workspace, "add", "--", ".");
+  git(workspace, ...author, "commit", "-m", "Add the reviewed feature");
+  const head = git(workspace, "rev-parse", "HEAD");
+  const past = async (role: TeamMember["role"], profile: TeamModelProfile, baseCommit: string, report: TeamReport): Promise<TeamMember> => {
+    const member: TeamMember = { ...source, memberId: randomUUID(), sessionId: randomUUID(), role, status: "stopped", provider: profile.provider, modelProfile: profile, baseCommit, report };
+    await f.manager.createTeamSession({ requestId: member.sessionId, provider: profile.provider, title: role, prompt: "" }, { runId: id, memberId: member.memberId, revision: 1, role }, workspace);
+    f.exitWithoutNativeSession(member.sessionId);
+    return member;
+  };
+  const writer = await past("implementer", lineup.implementers[0]!, run.baseCommit!, { kind: "result", summary: "Added the feature." });
+  const reviewer = await past("reviewer", lineup.reviewer, head, { kind: "review", verdict: "approved", summary: "Reviewed the exact integration head." });
+  writer.taskId = "feature";
+  Object.assign(run, { provider: "codex", lineup, status: "reviewing", headCommit: head, branch: `infinite/team-${id}`, delivery, members: [writer, reviewer],
+    tasks: [{ id: "feature", title: "Add the feature", instructions: "Write the file.", agentProfileId: writer.modelProfile!.id, paths: ["feature.txt"], dependsOn: [],
+      revision: 1, status: "integrated", memberId: writer.memberId, commit: head }],
+    review: { verdict: "approved", summary: "Reviewed the exact integration head.", revision: 1 } } satisfies Partial<TeamRun>);
+  f.config.agents = { codex: { command: "codex", args: [] }, claude: { command: "claude", args: [] }, opencode: { command: "opencode", args: [] } };
+  f.config.projects[0]!.team = { checks: [{ command: process.execPath, args: ["-e", "0"] }], delivery };
+  f.config.teams!.publishHeads = false;
+  f.writeTeam({ checkHead: head, deliveryReviewLineage: { headCommit: head, families: ["claude"], unknown: false },
+    deliveryReviewApproval: { reviewerMemberId: reviewer.memberId, revision: 1, round: 0, headCommit: head } });
+  const earlier = f.launches.length, url = "https://github.com/example/app/pull/1";
+  let remote: "nothing" | "branch" | "open" | "merged" = "nothing", merge: { commit: string; cwd: string } | undefined;
+  let service = f.openTeam(), record = scheduler(service).record(id), step = 0, worked = 0, owned = true, silent = false;
+  const message = (name: string) => `seed=${seed} step=${step} invariant=${name}`;
+  const count = (name: string) => { if (!fault) endCounts[name] = (endCounts[name] ?? 0) + 1; };
+  const reopen = async () => { await service.close(); service = f.openTeam(); record = scheduler(service).record(id); count("restarted"); };
+  function work(member: TeamMember, index: number): TeamReport | undefined {
+    const end: End = index === 0 ? ENDS[Math.floor((seed - 1) / 2) % ENDS.length]! : index > 5 ? "report" : random.pick([...ENDS, "blocked", "blocked", "report"] as const);
+    if (index > 0) count(`found:${mode}:${remote}`);
+    if (index > 0 && silent) {
+      assert.match(member.contextFeedback ?? "", new RegExp(`ended without a report.*does not know what it published.*already merged, that merge is the delivery.*report blocked for a merged pull request: report it with the "${mode === "merge" ? "delivery" : "pull-request"}" kind.*Before any write or publication action, inspect.*never create a duplicate`, "s"));
+    }
+    if (end !== "report") count(`end:${mode}:${end}`);
+    if (end === "blocked") return { kind: "blocked", summary: "GitHub refused the request." };
+    if (end === "before-push") return undefined;
+    if (remote === "nothing") remote = "branch";
+    if (end === "after-push") return undefined;
+    if (remote === "branch") remote = "open";
+    if (end === "after-pull-request") return undefined;
+    if (remote === "open" && (mode === "merge" || end === "after-merge")) {
+      remote = "merged";
+      merge = { cwd: member.cwd, commit: git(member.cwd, ...author, "commit-tree", `${head}^{tree}`, "-p", run.baseCommit!, "-m", "Merge the reviewed head") };
+    }
+    if (end === "after-merge") return undefined;
+    const evidence = { headCommit: head, pullRequestUrl: url, summary: "GitHub confirmed this pull request." };
+    if (mode === "pr") return { kind: "pull-request", ...evidence };
+    if (merge!.cwd !== member.cwd) git(member.cwd, "fetch", "--no-tags", "--", merge!.cwd, merge!.commit);
+    return { kind: "delivery", ...evidence, mergeCommit: merge!.commit };
+  }
+  async function ask(waitedMs: number) {
+    const endedAt = record.run.lastActivityAt!, before = structuredClone(record.run);
+    record.run.lastActivityAt = new Date(Date.parse(endedAt) - waitedMs).toISOString();
+    try {
+      if (fault === "refuse-uncertain-answer" && record.run.permissionAgentDecisions?.some(item => item.delivery === "uncertain"))
+        throw new TeamError(409, "delivery-reconciliation-unavailable", "An unresolved permission decision must be reconciled before delivery can continue.");
+      await service.reconcileDelivery(id, { requestId: randomUUID(), revision: 1, text: "Inspect the remote state and finish the delivery." });
+      return undefined;
+    } catch (error) {
+      assert.ok(error instanceof TeamError && error.code === "delivery-reconciliation-unavailable", String(error));
+      record.run.lastActivityAt = endedAt;
+      assert.deepEqual(record.run, before, "a refused request changes nothing");
+      return error.message;
+    }
+  }
+  try {
+    for (step = 1; step <= 150 && !["merged", "ready-for-review"].includes(record.run.status); step++) {
+      await deliveryInternals(service).step(record as DeliveryStored);
+      await waitFor(() => Promise.resolve(record.pending), pending => !pending || Boolean(pending.failure), 20000);
+      assert.equal(record.pending, undefined, `seed=${seed} step=${step} ${JSON.stringify(record.pending?.failure)}`);
+      await service.idle();
+      for (const launch of f.launches.slice(earlier + worked)) {
+        const member = record.run.members.find(item => item.sessionId === launch.requestId)!;
+        assert.equal(record.deliveryAttempt?.memberId, member.memberId);
+        assert.ok(launch.prompt.includes(member.contextFeedback ?? ""));
+        assert.ok(owned || !silent, message("owner-only"));
+        const own = work(member, worked++), report = own ?? (fault === "blocked-report" ? { kind: "blocked" as const, summary: "The session ended." } : undefined);
+        owned = false; silent = !own;
+        if (report) f.report(launch.requestId, { requestId: randomUUID(), runId: id, memberId: member.memberId, revision: 1, report });
+        f.exitWithoutNativeSession(launch.requestId);
+      }
+      if (record.run.status !== "blocked" || record.halt) { if (random.chance(0.3)) await reopen(); continue; }
+      const endedAt = record.run.lastActivityAt;
+      if (silent) assert.match(record.run.reason ?? "", new RegExp(`infinite team reconcile-delivery ${id} "TEXT"`));
+      for (let idle = random.int(0, 2); idle > 0; idle--) await deliveryInternals(service).step(record as DeliveryStored);
+      if (random.chance(0.5)) await reopen();
+      assert.equal(record.run.lastActivityAt, endedAt, "nothing moves the recorded end of a drained run");
+      assert.ok(unresolvedOperation(service.get(id), Boolean(record.deliveryAttempt)), "a goal must wait for this delivery");
+      if (silent) {
+        assert.match(await ask(random.int(0, 99) * 1000 + (fault === "forget-end-time" ? 180_000 : 0)) ?? "", /Try again after \d{4}-/, message("early-request"));
+        count("refused-early");
+      }
+      const last = record.run.members.find(member => member.memberId === record.deliveryAttempt?.memberId)!;
+      const uncertain = fault ? fault === "refuse-uncertain-answer" : random.chance(0.5);
+      if (uncertain) {
+        (record.run.permissionAgentDecisions ??= []).push({ requestId: randomUUID(), memberId: last.memberId, sessionId: last.sessionId, role: "delivery",
+          promptId: 1, at: endedAt!, result: "undeliverable", delivery: "uncertain" });
+        count(`uncertain:${silent ? "no-report" : "blocked"}`);
+      }
+      if (fault === "forget-start") delete last.startedAt;
+      assert.equal(await ask(silent ? 121_000 : 0), undefined, message(uncertain ? "uncertain-answer" : "open-route"));
+      owned = true;
+      count("owner-route");
+    }
+    const { run: final } = record;
+    assert.equal(final.status, mode === "merge" ? "merged" : "ready-for-review", `seed=${seed} ${final.reason}`);
+    assert.equal(record.deliveryAttempt, undefined);
+    assert.deepEqual([final.deliveryReceipt?.pullRequestUrl ?? final.pullRequest?.pullRequestUrl, final.deliveryReceipt?.mergeCommit], [url, mode === "merge" ? merge!.commit : undefined]);
+  } finally {
+    await service.close();
+    f.close();
+  }
+}
+
+test("a delivery agent that ends without a report waits for the owner, who can finish it from any point", { timeout: 300000 }, async t => {
+  const seeds = process.env.TEAM_SIM_SEED === undefined ? Array.from({ length: 16 }, (_, index) => index + 1) : [seed];
+  t.diagnostic(`delivery end seeds ${seeds.join(",")} (TEAM_SIM_SEED replays one)`);
+  for (const value of seeds) await simulateEnds(value);
+  t.diagnostic(`delivery end coverage ${JSON.stringify(endCounts)}`);
+  if (process.env.TEAM_SIM_SEED !== undefined) return;
+  for (const name of endFloors) assert.ok((endCounts[name] ?? 0) > 0, `${name} never ran: the delivery end corpus stopped producing it`);
+});
+for (const [fault, invariant] of [["blocked-report", "owner-only"], ["forget-end-time", "early-request"], ["refuse-uncertain-answer", "uncertain-answer"],
+  ["forget-start", "open-route"]] as const satisfies readonly (readonly [EndFault, string])[]) {
+  test(`delivery end simulator catches ${fault} through ${invariant}`, { timeout: 60000, skip: process.env.TEAM_SIM_SEED !== undefined }, async () => {
+    await assert.rejects(simulateEnds(1, fault), new RegExp(`seed=1 step=\\d+ invariant=${invariant}`));
   });
 }

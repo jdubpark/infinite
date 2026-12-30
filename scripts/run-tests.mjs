@@ -338,10 +338,10 @@ async function runPrivateProcess(command, args, buffered, failed) {
   }
 }
 
-function collectTapFailures(text, failed) {
-  for (const line of text.split("\n")) {
-    const name = /^\s*not ok \d+ - (.*)$/.exec(line)?.[1];
-    if (name !== undefined && !/ # (?:SKIP|TODO)\b/i.test(name)) failed.push(name);
+export function collectTapFailures(text, failed) {
+  for (const [, , name, detail] of text.matchAll(/^([ \t]*)not ok \d+ - (.*)(?:\n\1 {2}---\n([\s\S]*?)\n\1 {2}\.\.\.$)?/gm)) {
+    if (/ # (?:SKIP|TODO)\b/i.test(name)) continue;
+    failed.push([name, ...(detail?.split("\n").slice(0, 40) ?? [])].join("\n#     "));
   }
 }
 

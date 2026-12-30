@@ -242,18 +242,18 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   const openComposer = (scopeKey: string) => new ComposerController({ store: options.draftStoreFactory?.(scopeKey), generateRequestId: generateId });
   let composerScopeKey = activeComposerScopeKey(state);
   let composer = openComposer(composerScopeKey);
+  const composerView = (): ComposerState => ({ ...composer.getState(), heldDrafts: submittedDrafts });
 
   const currentCols = () => Math.max(20, Math.trunc(stdout.columns || 80));
   const currentRows = () => Math.max(6, Math.trunc(stdout.rows || 24));
   const buffer = new DoubleBuffer(currentCols(), currentRows());
 
   const buildCurrentRenderContext = (): WorkbenchRenderContext => {
-    const composerState = composer.getState();
     return {
       state,
       needsDecisionNotice: decisionFrames.needsNotice,
       theme,
-      composer: composerState,
+      composer: composerView(),
       nowMs: now(),
       xtermPanes,
       ...(options.hostLabel ? { host: { hostName: options.hostLabel } } : {}),
@@ -710,8 +710,8 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
       case "composer": {
         if (effect.action.type === "composer.submit") { handleComposerSubmit(); return; }
         if (effect.action.type === "composer.mark-unsent" || effect.action.type === "composer.discard") {
-          const receipt = resolveUncertainReceipt(state, composer.getState(), decisionFrames.painted);
-          if (receipt?.kind === "other" && effect.action.type === "composer.discard") {
+          const receipt = resolveUncertainReceipt(state, composerView(), decisionFrames.painted);
+          if (receipt?.kind === "other" && receipt.releaseHere && effect.action.type === "composer.discard") {
             dispatch({ type: "mutation-discard", targetKey: receipt.entry.targetKey });
             setStatus("Unconfirmed request released after review.");
             return;

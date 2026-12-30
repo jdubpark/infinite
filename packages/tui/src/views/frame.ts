@@ -387,7 +387,7 @@ function formatUncertainReceipt(state: WorkbenchState, receipt: UncertainReceipt
   const held = getUncertainMutations(state.mutations).find(entry => entry.requestId === id);
   const refusal = isClientRefusalStatus(held?.lastStatus) ? `retry refused: ${sanitizeInlineText(held?.lastError ?? "")} · ` : "";
   const prefix = `Delivery unconfirmed${id ? ` (req ${id.slice(0, 8)})` : ""} · ${refusal}`;
-  if (receipt.kind === "other") return prefix + "check its result before sending again · Ctrl+X in the composer releases it";
+  if (receipt.kind === "other") return prefix + `check its result before sending again${receipt.releaseHere ? " · Ctrl+X in the composer releases it" : ""}`;
   if (receipt.kind === "draft") {
     const hint = receipt.composerFocused
       ? `${receipt.retryHere ? "Enter retries · " : ""}Ctrl+R mark unsent · Ctrl+X discard`

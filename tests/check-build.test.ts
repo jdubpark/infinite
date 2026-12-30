@@ -161,7 +161,8 @@ test("discovery rejects non-string typechecks on required and additional workspa
 test("custom workspace commands and npm lifecycle hooks keep their separate typechecks", async (t) => {
   const f = fixture(t);
   f.workspace("attention", { build: workspaceStep });
-  f.workspace("remote", { typecheck: workspaceStep });
+  f.workspace("remote", { typecheck: workspaceStep, postbuild: workspaceStep });
+  f.write("steps.json", { "build:attention": { wait: ["end postbuild:remote"] } });
   f.workspace("tui", { prebuild: workspaceStep, postbuild: workspaceStep });
   f.workspace("host", { pretypecheck: workspaceStep, posttypecheck: workspaceStep });
   assert.equal(await runCheckBuild({ root: f.root }), 0);
@@ -169,6 +170,7 @@ test("custom workspace commands and npm lifecycle hooks keep their separate type
   for (const name of [...libraries, "host"]) {
     before(events, `end build:${name}`, `start typecheck:${name}`);
   }
+  before(events, "end build:attention", "start prebuild:tui");
   before(events, "end prebuild:tui", "start build:tui");
   before(events, "end build:tui", "start postbuild:tui");
   before(events, "end pretypecheck:host", "start typecheck:host");

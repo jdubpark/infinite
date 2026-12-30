@@ -13,7 +13,7 @@ const libraries = [...sharedLibraries, "@infinite/tui"];
 const host = "@infinite/host";
 const mobile = "@infinite/mobile";
 const builds = new Set([...libraries, host]);
-const canonicalBuild = "sh scripts/cloud-npm.sh 'npm run build -w @infinite/attention & a=$!; npm run build -w @infinite/remote & r=$!; npm run build -w @infinite/tui & u=$!; ec=0; wait \"$a\" || ec=$?; wait \"$r\" || ec=$?; wait \"$u\" || ec=$?; [ \"$ec\" -eq 0 ] || exit \"$ec\"; npm run build -w @infinite/host || exit $?; :'";
+const canonicalBuild = "sh scripts/cloud-npm.sh 'npm run build -w @infinite/remote & r=$!; { npm run build -w @infinite/attention && npm run build -w @infinite/tui; } & u=$!; ec=0; wait \"$r\" || ec=$?; wait \"$u\" || ec=$?; [ \"$ec\" -eq 0 ] || exit \"$ec\"; npm run build -w @infinite/host || exit $?; :'";
 const canonicalTypecheck = "sh scripts/cloud-npm.sh '[ \"${1:-}\" = \"--\" ] && shift; npm run typecheck --workspaces --if-present ${1:+-- \"$@\"} & w=$!; tsc -p tsconfig.type-tests.json \"$@\" & t=$!; tsc -p tsconfig.mcp-exact.json \"$@\" & m=$!; ec=0; wait \"$w\" || ec=$?; wait \"$t\" || ec=$?; wait \"$m\" || ec=$?; [ \"$ec\" -eq 0 ] && :'";
 const capacity = 3;
 const posix = process.platform !== "win32";
@@ -175,7 +175,7 @@ function task(id, command, after = [], slots = 1) {
 }
 
 const build = (name, after = []) => task(name, ["npm", "run", "build", "-w", name], after);
-const libraryBuilds = () => libraries.map((name) => build(name));
+const libraryBuilds = () => [...sharedLibraries.map((name) => build(name)), build("@infinite/tui", ["@infinite/attention"])];
 const typecheck = (name, after) => task(`typecheck:${name}`, ["npm", "run", "typecheck", `--workspace=${name}`], after);
 
 function checkPlan(root, stamp) {

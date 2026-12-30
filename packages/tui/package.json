@@ -13,6 +13,7 @@
     "typecheck": "sh ../../scripts/cloud-npm.sh 'tsc --noEmit -p tsconfig.json'"
   },
   "dependencies": {
+    "@infinite/attention": "0.1.0",
     "@xterm/headless": "^5.5.0"
   }
 }

@@ -1190,7 +1190,9 @@ owner role, and a folded Codex command now counts as one.
 
 If another request opens before the owner's feedback text is typed, the worker
 keeps the text back and returns an uncertain receipt. A client can stop showing
-that text once the new request replaces the card.
+that text once the new request replaces the card. The worker does not see a
+request that a hook announced while the rejected dialog was still open and that
+is not on the screen yet, so the text is typed in that case.
 
 For other providers the worker requires the reviewed title and detail exactly
 before every key it sends. A redraw stops delivery.

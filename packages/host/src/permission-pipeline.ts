@@ -23,6 +23,7 @@ import {
 } from "./evidence/permission-journal.js";
 import type { EvidenceModule, EvidenceTx } from "./evidence/types.js";
 import type { EvidenceStore } from "./evidence/store.js";
+import type { AuditGate } from "./audit/types.js";
 import type { AuditChainPort } from "./permission-delivery-store.js";
 import {
   HOST_REJECT_CODES,
@@ -156,6 +157,7 @@ export interface HostPermissionPipelineOptions {
   haltEpoch?: (projectId: string) => string | undefined;
   audit?: AuditChainPort | undefined;
   enrollmentEpoch?: (projectId: string) => string | undefined;
+  auditGate?: AuditGate;
   now?: () => number;
 }
 
@@ -168,6 +170,7 @@ export class HostPermissionPipeline implements PermissionPipeline {
   private readonly haltedOf: ((projectId: string) => boolean) | undefined;
   private readonly haltEpochOf: ((projectId: string) => string | undefined) | undefined;
   private enrollmentEpochOf: ((projectId: string) => string | undefined) | undefined;
+  private readonly auditGate: AuditGate | undefined;
   private readonly clock: () => number;
   private readonly audit: AuditChainPort | undefined;
   private readonly inFlight = new Map<string, { taskId: string; work: Promise<PermissionOutcome> }>();
@@ -181,6 +184,7 @@ export class HostPermissionPipeline implements PermissionPipeline {
     this.haltedOf = options.halted;
     this.haltEpochOf = options.haltEpoch;
     this.enrollmentEpochOf = options.enrollmentEpoch;
+    this.auditGate = options.auditGate;
     this.clock = options.now ?? Date.now;
     this.audit = options.audit;
   }
@@ -321,6 +325,7 @@ export class HostPermissionPipeline implements PermissionPipeline {
 
   applicable(decisionId: string, request?: PermissionRequest): boolean {
     try {
+      if (this.auditGate && !this.auditGate.allows("permission-reuse")) return false;
       const row = this.state.decision(decisionId);
       if (!row || this.halted(row.projectId)) return false;
       const current = this.coverage(row.projectId);
@@ -342,16 +347,20 @@ export class HostPermissionPipeline implements PermissionPipeline {
     }
   }
 
-  recordDelivery(decisionId: string, kind: PermissionDelivery["kind"], detail?: string): void {
+  recordDelivery(decisionId: string, kind: PermissionDelivery["kind"], detail?: string, onTx?: (tx: EvidenceTx) => void): void {
     const input = { decisionId, at: this.timestamp(), kind, ...(detail === undefined ? {} : { detail: bounded(detail) }) };
     const audit = this.audit;
-    if (!audit) return this.journal.appendDelivery(input);
+    if (!audit) return this.journal.appendDelivery(input, onTx);
     this.journal.evidenceStore.write(tx => {
       this.journal.appendDeliveryInTx(tx, input);
-      audit.appendInTx(tx, {
-        action: `permission.delivery.${kind}`, actor: "host:permission-headless", objectId: decisionId,
-        detail: { decisionId, channel: "headless", kind },
-      });
+      if (onTx) {
+        onTx(tx);
+      } else {
+        audit.appendInTx(tx, {
+          action: `permission.delivery.${kind}`, actor: "host:permission-headless", objectId: decisionId,
+          detail: { decisionId, channel: "headless", kind },
+        });
+      }
     });
   }
 
@@ -405,6 +414,10 @@ export class HostPermissionPipeline implements PermissionPipeline {
     const match = reading.match;
     if (match) {
       return this.record({ ...base, at: this.timestamp(), rules: [match.rule.startsWith("class:") ? match.rule : `class:${match.rule}`], tiers: [], verdict: "owner", interruptClass: match.interruptClass }, coverage, false);
+    }
+
+    if (this.auditGate && !this.auditGate.allows("permission-reuse")) {
+      return { kind: "held" };
     }
 
     const qualification = this.core.qualify(request);

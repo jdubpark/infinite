@@ -16,10 +16,11 @@ import type { PermissionDeliverySource } from "./permission-delivery.js";
 import { memberTaskOf, permissionScratch, teamPermissionRequest, teamPermissionTarget, teamPermissionTask } from "./team-permission-adapter.js";
 import { activeMember, activeTeamRun, assignment, digest, livePermissionRecoveryStatuses, permissionPromptKey, terminalPermissionCoordinator, type TeamKernel, timestamp } from "./team-kernel.js";
 import type { SpriteMemberWork } from "./sprites/member-work.js";
-import type { Stored } from "./teams.js";
+import type { Stored, TeamServiceOptions } from "./teams.js";
 
 export type PermissionHost = TeamKernel & {
   readonly memberWork: Pick<SpriteMemberWork, "collect">;
+  readonly options?: TeamServiceOptions;
   prefixFor(run: TeamRun): TeamCommand | undefined;
   assertDelivery(stored: Stored): void;
   invalidatePermissionDecisions(stored: Stored, reason: string, fenceAgent?: boolean): Promise<boolean>;
@@ -132,6 +133,9 @@ export class TeamPermissionAgent {
     } catch { return false; }
   }
   protected coordinatorExclusion(stored: Stored) {
+    if (this.host.options?.audit && !this.host.options.audit.gate.allows("permission-reuse")) {
+      return "The audit gate currently holds autonomous permission reuse.";
+    }
     if (stored.run.relayApplied) return relayCoordinatorReason;
     return this.agentEligible(stored) ? coordinatorRetiredReason : undefined;
   }

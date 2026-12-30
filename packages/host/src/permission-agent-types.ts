@@ -139,7 +139,7 @@ export interface PermissionPipeline {
   applicable(decisionId: string, request?: PermissionRequest): boolean;
   authorityOf?(decisionId: string): { recorded: string | null; current: string | null };
   halted?(projectId: string): boolean;
-  recordDelivery(decisionId: string, kind: PermissionDelivery["kind"], detail?: string): void;
+  recordDelivery(decisionId: string, kind: PermissionDelivery["kind"], detail?: string, onTx?: (tx: import("./evidence/types.js").EvidenceTx) => void): void;
   taskEnded(taskId: string): void;
 }
 

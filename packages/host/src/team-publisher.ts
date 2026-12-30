@@ -1,13 +1,18 @@
+import { randomUUID } from "node:crypto";
 import { NOOP_TRACER } from "./conformance/trace.js";
 import type { TeamMember } from "./team-types.js";
 import type { Config } from "./types.js";
 import { mirrorRemoteUrl } from "./project-source.js";
 import { hostGithubGrantEnvironment } from "./github-grants.js";
-import { publishTeamHead, TeamError } from "./team-workspace.js";
+import { LaunchHeldError } from "./host-load.js";
+import { observeRemoteBranchCommit, publishTeamHeadDetailed, TeamError } from "./team-workspace.js";
 import { carriedPullRequest } from "./team-prompts.js";
 import { filesystemEntryExists, type TeamKernel } from "./team-kernel.js";
 import { TrackedTaskSet } from "./team-diagnostics.js";
 import type { Stored, TeamServiceOptions } from "./teams.js";
+
+const AUDIT_LAG_SOURCE = "team-publisher";
+const AUDIT_RETRY_MS = 500;
 
 export type PublisherHost = Pick<TeamKernel, "records" | "config" | "save" | "event" | "enqueue"> & {
   readonly options: TeamServiceOptions | undefined;
@@ -18,10 +23,113 @@ export type PublisherHost = Pick<TeamKernel, "records" | "config" | "save" | "ev
 
 export class TeamPublisher {
   private readonly publishingRuns = new Set<string>();
+  private readonly pendingAuditResults = new Map<string, { runId: string; detail: Record<string, unknown> }>();
+  private readonly uncertainPushes = new Map<string, { branch: string; attemptId: string }>();
+  private auditRetryTimer?: NodeJS.Timeout;
+  private closed = false;
   readonly publicationTasks: Set<Promise<void>>;
   readonly publicationControllers = new Map<string, AbortController>();
   constructor(private readonly host: PublisherHost) {
     this.publicationTasks = new TrackedTaskSet<Promise<void>>(() => this.host.onBackgroundTask?.());
+  }
+  close() {
+    this.closed = true;
+    this.stopAuditRetryTimer();
+  }
+  private stopAuditRetryTimer() {
+    if (this.auditRetryTimer) {
+      clearInterval(this.auditRetryTimer);
+      this.auditRetryTimer = undefined;
+    }
+  }
+  private ensureAuditRetryTimer() {
+    if (this.closed || this.auditRetryTimer) return;
+    this.auditRetryTimer = setInterval(() => {
+      this.flushPendingAuditResults();
+    }, AUDIT_RETRY_MS);
+    this.auditRetryTimer.unref();
+  }
+  flushPendingAuditResults(): boolean {
+    if (this.pendingAuditResults.size === 0) return true;
+    const audit = this.host.options?.audit;
+    if (!audit) {
+      this.pendingAuditResults.clear();
+      this.stopAuditRetryTimer();
+      return true;
+    }
+    for (const [attemptId, entry] of [...this.pendingAuditResults.entries()]) {
+      const ok = audit.store.tryWrite(tx => {
+        audit.chain.appendInTx(tx, {
+          action: "delivery.publish.result",
+          actor: { kind: "host", id: "delivery-publisher" },
+          object: { kind: "run", id: entry.runId },
+          runId: entry.runId,
+          detail: entry.detail,
+        });
+      });
+      if (!ok) {
+        audit.noteChainLag?.(AUDIT_LAG_SOURCE);
+        this.ensureAuditRetryTimer();
+        return false;
+      }
+      this.pendingAuditResults.delete(attemptId);
+    }
+    this.stopAuditRetryTimer();
+    audit.clearChainLag?.(AUDIT_LAG_SOURCE);
+    return true;
+  }
+  private recordAuditResult(attemptId: string, runId: string, detail: Record<string, unknown>): void {
+    const audit = this.host.options?.audit;
+    if (!audit) return;
+    this.pendingAuditResults.set(attemptId, { runId, detail });
+    if (!this.flushPendingAuditResults()) {
+      audit.noteChainLag?.(AUDIT_LAG_SOURCE);
+      this.ensureAuditRetryTimer();
+    }
+  }
+  async recordDeliveryLaunch<T>(stored: Stored, member: TeamMember, launch: () => Promise<T>): Promise<T | undefined> {
+    const audit = this.host.options?.audit;
+    if (!audit) return launch();
+    if (!this.flushPendingAuditResults()) return undefined;
+    if (!audit.gate.allows("autonomous-release")) return undefined;
+    const { run } = stored;
+    const attemptId = randomUUID();
+    const baseDetail = {
+      v: 1,
+      attemptId,
+      runId: run.id,
+      projectId: run.projectId,
+      branch: run.branch,
+      commit: run.headCommit ?? run.baseCommit,
+      memberId: member.memberId,
+      sessionId: member.sessionId,
+      operation: "delivery-launch",
+    };
+    const committed = audit.store.tryWrite(tx => {
+      audit.chain.appendInTx(tx, {
+        action: "delivery.publish.intent",
+        actor: { kind: "host", id: "delivery-publisher" },
+        object: { kind: "run", id: run.id },
+        runId: run.id,
+        detail: baseDetail,
+      });
+    });
+    if (!committed) return undefined;
+    let remoteOutcome: "confirmed" | "refused" | "uncertain" = "refused";
+    try {
+      const result = await launch();
+      remoteOutcome = result ? "confirmed" : "refused";
+      return result;
+    } catch (error) {
+      remoteOutcome = error instanceof LaunchHeldError ? "refused" : "uncertain";
+      throw error;
+    } finally {
+      this.recordAuditResult(attemptId, run.id, {
+        ...baseDetail,
+        published: remoteOutcome === "confirmed",
+        remoteOutcome,
+      });
+    }
   }
   isPublicationPending(stored: Stored): boolean {
     if (this.publishingRuns.has(stored.run.id)) return true;
@@ -50,6 +158,15 @@ export class TeamPublisher {
   }
   publicationGate(stored: Stored, role: TeamMember["role"]) {
     if (role !== "reviewer" && role !== "delivery") return false;
+    const audit = this.host.options?.audit;
+    if (role === "delivery" && audit) {
+      if (!this.flushPendingAuditResults() || !audit.gate.allows("autonomous-release")) {
+        if (stored.run.relayApplied) {
+          throw new TeamError(409, "relay-publication-refused", "The audit gate currently holds autonomous delivery publication.");
+        }
+        return true;
+      }
+    }
     if (!this.needsPublication(stored)) {
       const { run } = stored;
       if (role === "delivery" && run.relayApplied && (!run.publication?.commit || run.publication.failure ||
@@ -61,9 +178,12 @@ export class TeamPublisher {
     this.startPublication(stored);
     return true;
   }
-  startPublication(stored: Stored) {
+  startPublication(stored: Stored, options?: { manual?: boolean }) {
     const { run } = stored, target = this.publicationTarget(stored), commit = run.headCommit;
     if (!target || !commit || !this.needsPublication(stored) || this.publishingRuns.has(run.id)) return false;
+    const audit = this.host.options?.audit;
+    if (!this.flushPendingAuditResults()) return false;
+    if (!options?.manual && audit && !audit.gate.allows("autonomous-release")) return false;
     const now = this.host.options?.now?.() ?? Date.now();
     const failure = run.publication?.failure;
     if (failure?.commit === commit && now < Date.parse(failure.retryAt)) return false;
@@ -73,9 +193,42 @@ export class TeamPublisher {
     this.publicationControllers.set(id, controller);
     let task: Promise<void>;
     task = (async () => {
-      let outcome: Awaited<ReturnType<typeof publishTeamHead>> = { published: false, category: "other" };
+      let outcome: Awaited<ReturnType<typeof publishTeamHeadDetailed>> = { published: false, category: "other", remoteOutcome: "uncertain" };
       let branch = checkpoint ?? runBranch, diverged = false;
       const isolated = run.relayApplied === true && !!run.delivery;
+      const uncertainKey = `${id}:${commit}`;
+      const recordPublishIntent = (attemptId: string, targetBranch: string): boolean => {
+        if (!audit) return true;
+        return audit.store.tryWrite(tx => {
+          audit.chain.appendInTx(tx, {
+            action: "delivery.publish.intent",
+            actor: { kind: "host", id: "delivery-publisher" },
+            object: { kind: "run", id },
+            runId: id,
+            detail: { v: 1, attemptId, runId: id, projectId: run.projectId, repository: target.repository, branch: targetBranch, commit },
+          });
+        });
+      };
+      const recordPublishResult = (
+        attemptId: string,
+        targetBranch: string,
+        attemptOutcome: Awaited<ReturnType<typeof publishTeamHeadDetailed>>,
+        extra?: Record<string, unknown>,
+      ): void => {
+        this.recordAuditResult(attemptId, id, {
+          v: 1,
+          attemptId,
+          runId: id,
+          projectId: run.projectId,
+          repository: target.repository,
+          branch: targetBranch,
+          commit,
+          published: attemptOutcome.published,
+          remoteOutcome: attemptOutcome.published ? "confirmed" : attemptOutcome.remoteOutcome,
+          ...(attemptOutcome.published ? {} : { category: attemptOutcome.category }),
+          ...extra,
+        });
+      };
       const grantEnv = (ref: string) => {
         const env = hostGithubGrantEnvironment(this.host.config, { sid: `publish:${id}`, project: run.projectId, repo: target.repository, ops: ["push"], refs: [ref] });
         if (isolated && (!env.INFINITE_GITHUB_GRANT || !env.INFINITE_GITHUB_PROXY || ref !== `refs/heads/${runBranch}` ||
@@ -83,15 +236,61 @@ export class TeamPublisher {
             !this.host.relayDelivery?.canPush(stored, true))) throw new Error("The host could not authorize the reviewed head.");
         return env;
       };
-      try {
-        outcome = await publishTeamHead(run.workspace, target.remoteUrl, commit, branch, this.host.config.teams?.commandPrefix, controller.signal, grantEnv, undefined, undefined, isolated);
-        if (!isolated && !checkpoint && !outcome.published && outcome.category === "rejected") {
-          branch = `${runBranch}-${commit.slice(0, 8)}`;
-          outcome = await publishTeamHead(run.workspace, target.remoteUrl, commit, branch, this.host.config.teams?.commandPrefix, controller.signal, grantEnv);
-          diverged = outcome.published;
+      const fetchGrantEnv = () => hostGithubGrantEnvironment(this.host.config, { sid: `publish:${id}`, project: run.projectId, repo: target.repository, ops: ["fetch"] });
+      const canPushAutomatic = () => options?.manual === true || !audit || audit.gate.allows("autonomous-release");
+      const priorUncertain = this.uncertainPushes.get(uncertainKey);
+      let skipPush = false;
+      if (priorUncertain) {
+        const observed = await observeRemoteBranchCommit(run.workspace, target.remoteUrl, priorUncertain.branch, this.host.config.teams?.commandPrefix, controller.signal, fetchGrantEnv);
+        if (observed.ok && observed.commit === commit) {
+          this.uncertainPushes.delete(uncertainKey);
+          branch = priorUncertain.branch;
+          diverged = branch !== runBranch && branch !== checkpoint;
+          outcome = { published: true };
+          recordPublishResult(priorUncertain.attemptId, branch, outcome, { reconciled: true });
+          skipPush = true;
+        } else if (!observed.ok) {
+          outcome = { published: false, category: observed.category, remoteOutcome: "uncertain" };
+          skipPush = true;
+        } else {
+          this.uncertainPushes.delete(uncertainKey);
         }
-      } catch {
-        outcome = { published: false, category: "other" };
+      }
+      if (!skipPush) {
+        const primaryAttemptId = randomUUID();
+        if (!canPushAutomatic() || !recordPublishIntent(primaryAttemptId, branch)) {
+          outcome = { published: false, category: "other", remoteOutcome: "refused" };
+        } else {
+          try {
+            outcome = await publishTeamHeadDetailed(run.workspace, target.remoteUrl, commit, branch, this.host.config.teams?.commandPrefix, controller.signal, grantEnv, undefined, undefined, isolated);
+          } catch {
+            outcome = { published: false, category: "other", remoteOutcome: "uncertain" };
+          }
+          recordPublishResult(primaryAttemptId, branch, outcome);
+          if (outcome.published) {
+            this.uncertainPushes.delete(uncertainKey);
+          } else if (outcome.remoteOutcome === "uncertain") {
+            this.uncertainPushes.set(uncertainKey, { branch, attemptId: primaryAttemptId });
+          } else if (!isolated && !checkpoint && outcome.category === "rejected") {
+            const fallbackBranch = `${runBranch}-${commit.slice(0, 8)}`;
+            const fallbackAttemptId = randomUUID();
+            if (canPushAutomatic() && recordPublishIntent(fallbackAttemptId, fallbackBranch)) {
+              branch = fallbackBranch;
+              try {
+                outcome = await publishTeamHeadDetailed(run.workspace, target.remoteUrl, commit, branch, this.host.config.teams?.commandPrefix, controller.signal, grantEnv);
+              } catch {
+                outcome = { published: false, category: "other", remoteOutcome: "uncertain" };
+              }
+              recordPublishResult(fallbackAttemptId, branch, outcome);
+              if (outcome.published) {
+                this.uncertainPushes.delete(uncertainKey);
+                diverged = true;
+              } else if (outcome.remoteOutcome === "uncertain") {
+                this.uncertainPushes.set(uncertainKey, { branch, attemptId: fallbackAttemptId });
+              }
+            }
+          }
+        }
       }
       await this.host.enqueue(id, () => {
         if (this.host.records.get(id) !== stored) return;

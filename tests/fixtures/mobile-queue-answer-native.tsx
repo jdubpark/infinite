@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { RemoteError, type RemoteConnection, type RemoteRequestOptions } from "../../packages/remote/src/index";
-export { RemoteError, sessionListReader } from "../../packages/remote/src/index";
+export { evaluateWitnessCheckpoint, RemoteError, sessionListReader } from "../../packages/remote/src/index";
 export { ActivityIndicator, AppState, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View, useIsFocused, useRouter } from "./mobile-permissions-native";
 export { LiveStatus, TopBar, t } from "./mobile-permissions-native";
 export const Keyboard = {
@@ -31,6 +31,7 @@ export const useFocusEffect = (effect: () => void | (() => void)) => useEffect(e
 export const randomUUID = () => crypto.randomUUID();
 export const getRandomBytes = (length: number) => crypto.getRandomValues(new Uint8Array(length));
 export const WHEN_UNLOCKED_THIS_DEVICE_ONLY = 0;
+export const scheduleNotificationAsync = async () => "";
 const stored = new Map<string, string>();
 export const getItemAsync = async (key: string) => stored.get(key) ?? null;
 export const setItemAsync = async (key: string, value: string) => {

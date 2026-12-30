@@ -99,7 +99,7 @@ class OpenFailure extends Error {
   }
 }
 
-type RegisteredModule = { module: EvidenceModule; state: ModuleState };
+type RegisteredModule = { module: EvidenceModule; state: ModuleState; permanentFailure?: boolean };
 
 type MetaRow = { value: unknown };
 
@@ -121,11 +121,13 @@ export type EventQuery = { runId?: string; kinds?: string[]; after?: number; lim
 export class EvidenceStore {
   private readonly databasePath: string;
   private readonly busyTimeoutMs: number;
-  private readonly rowKey: Buffer;
-  private readonly indexKey: Buffer;
-  private readonly eventKey: Buffer;
-  private readonly syncTokenKey: Buffer;
+  private rowKey: Buffer;
+  private indexKey: Buffer;
+  private eventKey: Buffer;
+  private syncTokenKey: Buffer;
+  private readonly openOverride?: () => DatabaseSync;
   private readonly modules = new Map<string, RegisteredModule>();
+  private readonly commitListeners = new Set<() => void>();
   private readonly loggedFailures = new Set<string>();
   private sqlite: SqliteModule | undefined;
   private db: DatabaseSync | undefined;
@@ -133,26 +135,43 @@ export class EvidenceStore {
   private reason: string | undefined;
   private activeTx: EvidenceTx | undefined;
 
-  constructor(options: { databasePath: string; vaultKey: Buffer; busyTimeoutMs?: number }) {
+  constructor(options: { databasePath: string; vaultKey: Buffer; busyTimeoutMs?: number; open?: () => DatabaseSync }) {
     const timeout = options?.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS;
     if (!options || typeof options.databasePath !== "string" || options.databasePath.length === 0
       || !Buffer.isBuffer(options.vaultKey) || options.vaultKey.length !== 32
-      || !Number.isSafeInteger(timeout) || timeout < 0 || timeout > MAX_BUSY_TIMEOUT_MS) {
-      throw new TypeError("Invalid evidence store options");
-    }
-    this.databasePath = options.databasePath;
-    this.busyTimeoutMs = timeout;
+      || !Number.isSafeInteger(timeout) || timeout < 0 || timeout > MAX_BUSY_TIMEOUT_MS) throw new TypeError("Invalid evidence store options");
+    this.databasePath = options.databasePath; this.busyTimeoutMs = timeout; this.openOverride = options.open;
     this.rowKey = deriveEvidenceKey(options.vaultKey, "row-encryption");
     this.indexKey = deriveEvidenceKey(options.vaultKey, "blind-index");
     this.eventKey = deriveEvidenceKey(options.vaultKey, "event-key");
     this.syncTokenKey = deriveEvidenceKey(options.vaultKey, "sync-token");
-    try {
-      this.db = this.open();
-    } catch (error) {
+    try { this.db = this.open(); } catch (error) {
       this.reason = error instanceof OpenFailure ? error.reason : "open-failed";
       this.wipeKeys();
       const detail = error instanceof OpenFailure ? error.detail : failureToken(error);
       console.warn(`Evidence store unavailable: ${this.reason}${detail ? ` (${detail})` : ""}.`);
+    }
+  }
+
+  tryReopen(vaultKey: Buffer): boolean {
+    if (this.db) {
+      for (const entry of this.modules.values()) if (entry.state !== "ready" && !entry.permanentFailure) this.migrateModule(entry);
+      return true;
+    }
+    if (this.reason === "closed" || !Buffer.isBuffer(vaultKey) || vaultKey.length !== 32) return false;
+    this.rowKey = deriveEvidenceKey(vaultKey, "row-encryption");
+    this.indexKey = deriveEvidenceKey(vaultKey, "blind-index");
+    this.eventKey = deriveEvidenceKey(vaultKey, "event-key");
+    this.syncTokenKey = deriveEvidenceKey(vaultKey, "sync-token");
+    try {
+      this.db = this.open();
+      this.reason = undefined;
+      for (const entry of this.modules.values()) if (entry.state !== "ready" && !entry.permanentFailure) this.migrateModule(entry);
+      return true;
+    } catch (error) {
+      this.reason = error instanceof OpenFailure ? error.reason : "open-failed";
+      this.wipeKeys();
+      return false;
     }
   }
 
@@ -172,6 +191,11 @@ export class EvidenceStore {
     const entry: RegisteredModule = { module, state: "unavailable" };
     this.modules.set(module.name, entry);
     if (!this.db) return;
+    this.migrateModule(entry);
+  }
+
+  private migrateModule(entry: RegisteredModule): void {
+    const { module } = entry;
     try {
       const outcome = this.write(tx => {
         const stored = tx.get<MetaRow>("SELECT version AS value FROM schema_modules WHERE name=?", module.name);
@@ -188,12 +212,10 @@ export class EvidenceStore {
         );
         return "ready";
       });
-      if (outcome === "newer") {
-        this.warnOnce(`Evidence module ${module.name} unavailable: its stored version is newer than this host.`);
-        return;
-      }
+      if (outcome === "newer") { entry.permanentFailure = true; this.warnOnce(`Evidence module ${module.name} unavailable: its stored version is newer than this host.`); return; }
       entry.state = "ready";
     } catch (error) {
+      if (error instanceof EvidenceError && error.code === "invalid-module") entry.permanentFailure = true;
       this.warnOnce(`Evidence module ${module.name} unavailable: migration failed (${failureToken(error)}).`);
     }
   }
@@ -245,6 +267,8 @@ export class EvidenceStore {
         guard();
         assertTransactionOpen(db);
         commit(db);
+        active = false; this.activeTx = undefined;
+        for (const listener of this.commitListeners) { try { listener(); } catch {} }
         return result;
       } catch (error) {
         rollback(db);
@@ -256,6 +280,8 @@ export class EvidenceStore {
     }
   }
 
+  onCommit(listener: () => void): () => void { this.commitListeners.add(listener); return () => { this.commitListeners.delete(listener); }; }
+
   tryWrite(fn: (tx: EvidenceTx) => void): boolean {
     try {
       this.write(fn);
@@ -266,11 +292,13 @@ export class EvidenceStore {
     }
   }
 
-  appendEvent(tx: EvidenceTx, event: Omit<RunEvent, "seq">): { seq: number; inserted: boolean } {
-    if (!this.activeTx || tx !== this.activeTx) {
-      throw new TypeError("appendEvent needs the transaction of the current evidence write");
-    }
+  assertActiveTx(tx: EvidenceTx): void {
+    if (!this.activeTx || tx !== this.activeTx) throw new TypeError("This operation needs the transaction of the current evidence write");
     assertTransactionOpen(this.ready());
+  }
+
+  appendEvent(tx: EvidenceTx, event: Omit<RunEvent, "seq">): { seq: number; inserted: boolean } {
+    this.assertActiveTx(tx);
     const fault = examineEvent(event);
     if (fault === "envelope") throw new EvidenceError("invalid-event", "The event envelope is invalid.");
     if (fault === "data") throw new EvidenceError("invalid-event", "Event data must be a JSON object.");
@@ -444,6 +472,11 @@ export class EvidenceStore {
   }
 
   private open(): DatabaseSync {
+    if (this.openOverride) {
+      const sqlite = process.getBuiltinModule("node:sqlite");
+      if (sqlite && typeof sqlite.DatabaseSync === "function") this.sqlite = sqlite;
+      return this.openOverride();
+    }
     const sqlite = process.getBuiltinModule("node:sqlite");
     if (!sqlite || typeof sqlite.DatabaseSync !== "function") throw new OpenFailure("open-failed", "sqlite-missing");
     this.sqlite = sqlite;
@@ -928,44 +961,17 @@ function processRuns(pid: number): boolean {
   }
 }
 
-function fileSize(path: string): number {
-  try {
-    return statSync(path).size;
-  } catch {
-    return 0;
-  }
-}
-
-function removeQuietly(path: string): void {
-  try {
-    rmSync(path, { force: true });
-  } catch {
-  }
-}
-
-function closeQuietly(db: DatabaseSync | undefined): void {
-  try {
-    db?.close();
-  } catch {
-  }
-}
-
-function rollback(db: DatabaseSync): void {
-  try {
-    db.exec("ROLLBACK");
-  } catch {
-  }
-}
-
+function fileSize(path: string): number { try { return statSync(path).size; } catch { return 0; } }
+function removeQuietly(path: string): void { try { rmSync(path, { force: true }); } catch {} }
+function closeQuietly(db: DatabaseSync | undefined): void { try { db?.close(); } catch {} }
+function rollback(db: DatabaseSync): void { try { db.exec("ROLLBACK"); } catch {} }
 function isThenable(value: unknown): value is PromiseLike<unknown> {
   return typeof value === "object" && value !== null && typeof (value as { then?: unknown }).then === "function";
 }
-
 function sqliteCode(error: unknown): number | undefined {
   const code = (error as { errcode?: unknown } | undefined)?.errcode;
   return typeof code === "number" ? code & 0xff : undefined;
 }
-
 function unreadableDatabase(error: unknown): boolean {
   const code = sqliteCode(error);
   return code === undefined || code === 1 || code === 11 || code === 26;

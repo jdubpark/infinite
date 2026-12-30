@@ -3,12 +3,12 @@ import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, ti
 export const EVIDENCE_KEY_VERSION = 1;
 export const SYNC_TOKEN_MAX_BYTES = 16_384;
 
-export type EvidenceKeyPurpose = "row-encryption" | "blind-index" | "event-key" | "sync-token";
+export type EvidenceKeyPurpose = "row-encryption" | "blind-index" | "event-key" | "sync-token" | "audit-commitment" | "audit-signing";
 
 const indexClasses = [
   "project", "task", "area", "goal", "mission", "model", "usage-record", "signal", "feature-map",
   "eval-commit", "eval-path", "eval-set", "feed-source", "feed-request", "feed-fingerprint",
-  "authority-scope", "provenance-entity",
+  "authority-scope", "provenance-entity", "run", "device",
 ] as const;
 export type EvidenceIndexClass = typeof indexClasses[number];
 

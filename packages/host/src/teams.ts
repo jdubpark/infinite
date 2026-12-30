@@ -101,7 +101,7 @@ export type TeamServiceOptions = {
   entries?: Blackboard;
   capture?: CaptureSink; memory?: (run: TeamRun) => string | undefined; tracer?: ConformanceTracer;
   delivery?: (runId: string, head: string, since: string) => DeliveryFact | undefined; replayLaunchGate?: ReplayLaunchGate;
-  sprites?: SpritesService;
+  sprites?: SpritesService; audit?: { store: import("./evidence/store.js").EvidenceStore; chain: import("./evidence/audit-chain.js").AuditChain; gate: import("./audit/types.js").AuditGate; noteChainLag?: (source?: string) => void; clearChainLag?: (source: string) => void };
 };
 export type RetentionState = { status: TeamRun["status"]; statusAt: string; integratedAt: Record<string, string>; removalErrors: Record<string, string[]>; retryAt?: Record<string, string>;
   evidenceHeldAt?: string };
@@ -677,6 +677,7 @@ export class TeamService {
   }
   async close(): Promise<void> {
     this.relayDelivery.close();
+    this.publisher.close();
     const reviewFeedback = this.reviewFeedback.close();
     this.closed = true;
     this.scheduler.close();
@@ -861,7 +862,7 @@ export class TeamService {
   private permissionHost(): PermissionHost {
     const service = this;
     return {
-      get memberWork() { return service.memberWork; },
+      get memberWork() { return service.memberWork; }, get options() { return service.options; },
       get records() { return service.records; },
       get commands() { return service.commands; },
       get manager() { return service.manager; },
@@ -933,7 +934,7 @@ export class TeamService {
       noteLeftover: (stored, result) => service.noteLeftover(stored, result),
       permissionRecoveryHistory: run => service.permissionRecoveryHistory(run),
       prefixFor: run => service.prefixFor(run),
-      publicationGate: (stored, role) => service.publicationGate(stored, role),
+      publicationGate: (stored, role) => service.publicationGate(stored, role), recordDeliveryLaunch: (stored, member, start) => service.publisher.recordDeliveryLaunch(stored, member, start),
       publishHeadsEnabled: () => service.publishHeadsEnabled(),
       stallWindowFor: member => service.stallWindowFor(member),
       stopped: member => service.stopped(member),

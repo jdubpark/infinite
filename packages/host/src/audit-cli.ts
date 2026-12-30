@@ -142,6 +142,7 @@ export type CliWitnessVerifyResult = {
   record?: WitnessRecord;
   alarm?: WitnessAlarm;
   storageError?: string;
+  verificationFailed?: boolean;
 };
 
 export async function verifyCliWitness(options: {
@@ -156,69 +157,95 @@ export async function verifyCliWitness(options: {
   const writeErr = options.stderr ?? (line => console.error(line));
   const witnessFile = cliWitnessPath(configPath);
   const key = cliConnectionKey(config);
+  const expectedPublicKey = "auth" in config ? config.auth?.checkpointPublicKey : undefined;
+  if (!audit?.signed && expectedPublicKey === undefined && !existsSync(witnessFile)) {
+    return {};
+  }
 
-  return withWitnessLock(witnessFile, async () => {
-    let store: WitnessStoreFile;
-    try {
-      store = loadCliWitnessStore(witnessFile);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      writeErr(`[Infinite] AUDIT ALARM (witness-storage-unreadable): ${message}`);
-      return { storageError: message };
-    }
-    const stored = store.records[key];
-    if (!audit?.signed) {
-      if (stored?.alarm) {
-        const line = formatWitnessAlarmLine(stored);
+  let lastStored: WitnessRecord | undefined;
+  try {
+    return await withWitnessLock(witnessFile, async () => {
+      let store: WitnessStoreFile;
+      try {
+        store = loadCliWitnessStore(witnessFile);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        writeErr(`[Infinite] AUDIT ALARM (witness-storage-unreadable): ${message}`);
+        return { storageError: message };
+      }
+      const stored = store.records[key];
+      lastStored = stored;
+      if (!audit?.signed) {
+        if (stored?.alarm) {
+          const line = formatWitnessAlarmLine(stored);
+          if (line) writeErr(line);
+        }
+        if (stored || expectedPublicKey !== undefined) {
+          writeErr(`[Infinite] AUDIT WARNING (checkpoint-missing): host ${key} did not provide a signed audit checkpoint.`);
+          return {
+            ...(stored ? { record: stored } : {}),
+            ...(stored?.alarm ? { alarm: stored.alarm } : {}),
+            verificationFailed: true,
+          };
+        }
+        return {};
+      }
+
+      const result = await evaluateWitnessCheckpoint({
+        connection: key,
+        stored,
+        incoming: audit.signed,
+        role,
+        holdReasons: audit.holdReasons,
+        ...(expectedPublicKey !== undefined ? { expectedPublicKey } : {}),
+        maxProofRowsPerRefresh: MAX_CLI_PROOF_ROWS,
+        persistRecord: record => {
+          store.records[key] = record;
+          saveCliWitnessStore(witnessFile, store);
+          lastStored = record;
+        },
+        transport: {
+          fetchProof: (afterSeq, limit) => api.json<AuditProofPage>(`/audit/proof?after=${afterSeq}&limit=${limit}`),
+          fetchRestoreCurrent: async () => {
+            const res = await api.json<{ restore: RestoreCurrentSummary | null }>("/audit/restore/current");
+            return res.restore ?? undefined;
+          },
+          postWitness: async (request: WitnessRequest) => {
+            await api.json("/audit/witness", request);
+          },
+          requestId: () => randomUUID(),
+        },
+      });
+
+      const alarm = result.alarm ?? result.record?.alarm;
+      if (alarm) {
+        const line = result.record
+          ? formatWitnessAlarmLine(result.record)
+          : `[Infinite] AUDIT ALARM (${alarm.code}): checkpoint verification failed for ${key}.`;
         if (line) writeErr(line);
       }
-      return { ...(stored ? { record: stored } : {}), ...(stored?.alarm ? { alarm: stored.alarm } : {}) };
-    }
-
-    const result = await evaluateWitnessCheckpoint({
-      connection: key,
-      stored,
-      incoming: audit.signed,
-      role,
-      holdReasons: audit.holdReasons,
-      maxProofRowsPerRefresh: MAX_CLI_PROOF_ROWS,
-      persistRecord: record => {
-        store.records[key] = record;
-        saveCliWitnessStore(witnessFile, store);
-      },
-      transport: {
-        fetchProof: (afterSeq, limit) => api.json<AuditProofPage>(`/audit/proof?after=${afterSeq}&limit=${limit}`),
-        fetchRestoreCurrent: async () => {
-          const res = await api.json<{ restore: RestoreCurrentSummary | null }>("/audit/restore/current");
-          return res.restore ?? undefined;
-        },
-        postWitness: async (request: WitnessRequest) => {
-          await api.json("/audit/witness", request);
-        },
-        requestId: () => randomUUID(),
-      },
+      if (result.restorePrompt) {
+        writeErr(
+          `[Infinite] Host restore declared (${result.restorePrompt.summary.restoreId}): ${result.restorePrompt.summary.reason} `
+          + `(lostRows=${result.restorePrompt.lostRows}). Acknowledge with: infinite audit restore ack --restore-id ${result.restorePrompt.summary.restoreId} --confirm restored-from-backup`,
+        );
+      } else if (!alarm && result.restoreNotice) {
+        writeErr(
+          `[Infinite] Host restore acknowledged (epoch ${result.restoreNotice.summary.restoreEpoch}, lostRows=${result.restoreNotice.lostRows}).`,
+        );
+      }
+      const finalRecord = result.record ?? stored;
+      return { ...(finalRecord ? { record: finalRecord } : {}), ...(alarm ? { alarm } : {}) };
     });
-
-    const alarm = result.alarm ?? result.record?.alarm;
-    if (alarm) {
-      const line = result.record
-        ? formatWitnessAlarmLine(result.record)
-        : `[Infinite] AUDIT ALARM (${alarm.code}): checkpoint verification failed for ${key}.`;
-      if (line) writeErr(line);
-    }
-    if (result.restorePrompt) {
-      writeErr(
-        `[Infinite] Host restore declared (${result.restorePrompt.summary.restoreId}): ${result.restorePrompt.summary.reason} `
-        + `(lostRows=${result.restorePrompt.lostRows}). Acknowledge with: infinite audit restore ack --restore-id ${result.restorePrompt.summary.restoreId} --confirm restored-from-backup`,
-      );
-    } else if (!alarm && result.restoreNotice) {
-      writeErr(
-        `[Infinite] Host restore acknowledged (epoch ${result.restoreNotice.summary.restoreEpoch}, lostRows=${result.restoreNotice.lostRows}).`,
-      );
-    }
-    const finalRecord = result.record ?? stored;
-    return { ...(finalRecord ? { record: finalRecord } : {}), ...(alarm ? { alarm } : {}) };
-  });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    writeErr(`[Infinite] AUDIT WARNING (verification-failed): host ${key} audit checkpoint verification failed (${message}).`);
+    return {
+      ...(lastStored ? { record: lastStored } : {}),
+      ...(lastStored?.alarm ? { alarm: lastStored.alarm } : {}),
+      verificationFailed: true,
+    };
+  }
 }
 
 type Options = Record<string, string | boolean>;
@@ -246,6 +273,7 @@ export async function handleAuditClientCommand(
       witness: witnessResult.record ?? null,
       ...(witnessResult.alarm ? { alarm: witnessResult.alarm } : {}),
       ...(witnessResult.storageError ? { storageError: witnessResult.storageError } : {}),
+      ...(witnessResult.verificationFailed ? { verificationFailed: true } : {}),
     };
     if (json) {
       console.log(JSON.stringify(payload, null, 2));
@@ -265,9 +293,11 @@ export async function handleAuditClientCommand(
         console.log(`Witness alarm: ${witnessResult.alarm.code}`);
       } else if (witnessResult.storageError) {
         console.log(`Witness alarm: witness-storage-unreadable (${witnessResult.storageError})`);
+      } else if (witnessResult.verificationFailed) {
+        console.log("Witness warning: host audit verification failed");
       }
     }
-    if (witnessResult.alarm || witnessResult.storageError) process.exitCode = 3;
+    if (witnessResult.alarm || witnessResult.storageError || witnessResult.verificationFailed) process.exitCode = 3;
     return true;
   }
 

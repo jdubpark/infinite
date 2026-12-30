@@ -28,6 +28,7 @@ export function validateClientConfig(raw: unknown): ClientConfig {
       || typeof auth.privateKeySeed !== "string" || !HEX_32.test(auth.privateKeySeed)
       || typeof auth.publicKey !== "string" || !HEX_32.test(auth.publicKey)
       || typeof auth.hostPublicKey !== "string" || !HEX_32.test(auth.hostPublicKey)
+      || (auth.checkpointPublicKey !== undefined && (typeof auth.checkpointPublicKey !== "string" || !HEX_32.test(auth.checkpointPublicKey)))
     ) {
       throw new Error("Invalid v2 device credentials in client configuration");
     }

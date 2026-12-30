@@ -21,9 +21,10 @@ export function AuditAlarmBanner() {
   if (!active || !witness) return null;
   const alarm = witness.alarm;
   const storageError = witness.storageError;
+  const verificationFailed = witness.verificationFailed === true;
   const prompt = witness.restorePrompt;
   const notice = witness.restoreNotice;
-  if (!alarm && !storageError && !prompt && !notice) return null;
+  if (!alarm && !storageError && !verificationFailed && !prompt && !notice) return null;
 
   const submitDeclare = async () => {
     setBusy(true);
@@ -53,7 +54,7 @@ export function AuditAlarmBanner() {
     }
   };
 
-  if (!alarm && !storageError && !prompt && notice) {
+  if (!alarm && !storageError && !verificationFailed && !prompt && notice) {
     return (
       <View style={[styles.noticeContainer, { paddingTop: Math.max(insets.top, theme.space.compact) }]}>
         <Text style={styles.title}>Host restored from backup</Text>
@@ -73,15 +74,19 @@ export function AuditAlarmBanner() {
         {alarm
           ? `Host audit alarm: ${alarm.code}`
           : storageError
-            ? "Host audit witness storage unreadable"
-            : "Host restore awaiting acknowledgment"}
+            ? "Host audit witness storage error"
+            : verificationFailed
+              ? "Host audit history unverified"
+              : "Host restore awaiting acknowledgment"}
       </Text>
       <Text style={styles.body}>
         {alarm
           ? `Checkpoint verification failed for ${active.label ?? active.url}. Halt controls stay available.`
           : storageError
-            ? `Stored audit witness could not be read (${storageError}). Halt controls stay available.`
-            : `Reason: ${prompt!.summary.reason}. Base seq ${prompt!.summary.base.seq}, lost rows ${prompt!.lostRows}.`}
+            ? `Audit witness storage failed (${storageError}). Halt controls stay available.`
+            : verificationFailed
+              ? `Could not verify the signed audit checkpoint for ${active.label ?? active.url}. Halt controls stay available.`
+              : `Reason: ${prompt!.summary.reason}. Base seq ${prompt!.summary.base.seq}, lost rows ${prompt!.lostRows}.`}
       </Text>
       {alarm && prompt ? (
         <Text style={styles.body}>

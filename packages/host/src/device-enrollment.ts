@@ -234,7 +234,7 @@ export class DeviceEnrollmentService {
     this.tracer = options.tracer ?? NOOP_TRACER;
     this.audit = options.audit;
     this.now = options.now ?? (() => Date.now());
-    this.checkpointPublicKey = options.checkpointPublicKey ?? config.remote?.checkpointPublicKey;
+    this.checkpointPublicKey = options.checkpointPublicKey;
     this.crypto = options.crypto ?? nodeRemoteCrypto;
     this.path = options.enrollmentsPath ?? join(config.stateDir, "remote", "enrollments.sealed");
     this.loadAndReconcile();

@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { join } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
+import { pathToFileURL } from "node:url";
 import { WebSocket } from "ws";
 import { terminalConnection } from "../packages/host/src/client-transport.js";
 import { hashToken } from "../packages/host/src/config.js";
@@ -26,6 +29,16 @@ import { openRecoveryHost, recoveryManager } from "./fixtures/sprite-recovery-ho
 import { processes, waitFor, WORKER_ENTRY } from "./helpers.js";
 import { base, fixture, token, account } from "./sprite-launch-fake.js";
 
+let gateFile = "";
+const { spawn } = childProcess;
+childProcess.spawn = ((command: string, args: string[], options: childProcess.SpawnOptions) => {
+  if (!gateFile || !args.at(-1)?.includes(WORKER_ENTRY)) return spawn(command, args, options);
+  const gate = pathToFileURL(resolve("tests/fixtures/exec-stream-gate.mjs"));
+  gate.searchParams.set("file", gateFile);
+  return spawn(command, [...args.slice(0, -1), "--import", gate.href, args.at(-1)!], options);
+}) as typeof childProcess.spawn;
+syncBuiltinESMExports();
+
 function runner(directory: string) {
   const store = new RunnerStore(directory);
   const started = store.append({ k: "started", pid: 42, cols: 80, rows: 30 });
@@ -42,7 +55,6 @@ function runner(directory: string) {
   let active: WebSocket | undefined;
   let held = false;
   let beat: NodeJS.Timeout | undefined;
-  let batch: HostFrame[] | undefined;
 
   function send(socket: WebSocket, frame: RunnerFrame | Welcome) {
     if (socket.readyState === WebSocket.OPEN) socket.send(Buffer.concat([Buffer.from([1]), Buffer.from(encodeLine(frame))]));
@@ -116,9 +128,7 @@ function runner(directory: string) {
                 inputs.push(Buffer.from(frame.d, "base64").toString("utf8"));
                 if (drop.input || drop.enter && inputs.at(-1) === "\r") continue;
               }
-              const frames = batch;
-              if (!frames) accept(socket, [frame]);
-              else if (frames.push(frame) === 1) setImmediate(() => accept(socket, frames.splice(0)));
+              accept(socket, [frame]);
             }
           }
         }
@@ -141,9 +151,8 @@ function runner(directory: string) {
       clearInterval(beat);
       beat = setInterval(() => { if (active) send(active, { q: Date.now() }); }, 1000);
     },
-    resume(batched = false) {
+    resume() {
       clearInterval(beat);
-      if (batched) batch = [];
       for (const socket of connections) socket.resume();
     },
     hold() { held = true; },
@@ -230,6 +239,7 @@ async function withMember(t: TestContext, exercise: (member: Member) => Promise<
   const f = await fixture(t);
   const peer = runner(f.dir);
   f.state.workerExec = peer.attach;
+  gateFile = join(f.dir, "stream-gate");
   let api: Awaited<ReturnType<typeof openRecoveryHost>> | undefined;
   const sessionId = randomUUID();
   const stateDir = join(f.dir, "state");
@@ -704,6 +714,12 @@ test("feedback text and its Enter reach the Sprite runner in one frame, however 
   assert.deepEqual([receipt.state, receipt.result], ["delivered", "closed"]);
 }));
 
+async function gateStream({ saved }: Member, state: "open" | "close") {
+  writeFileSync(gateFile, state);
+  process.kill(saved().workerPid!, "SIGUSR2");
+  await waitFor(async () => readFileSync(gateFile, "utf8"), text => text === state + " done");
+}
+
 async function blockAfterOptionKey(t: TestContext, env: Member, text = "stop") {
   const { manager, peer, team, sessionId, saved, output } = env;
   const until = async (reached: () => boolean | Promise<boolean>, failure: string) => {
@@ -722,7 +738,7 @@ async function blockAfterOptionKey(t: TestContext, env: Member, text = "stop") {
   await flood(1);
   await until(() => peer.replies.length === 1, "the runner received no hook reply");
   const size = Buffer.byteLength(encodeLine(peer.replies[0]));
-  const count = Math.ceil(10 * 1024 * 1024 / size);
+  const count = Math.ceil(256 * 1024 / size);
   assert.ok(count <= 1000, "hook replies of " + size + " bytes cannot fill the stream before the worker stops waiting for the dialog to close");
 
   const shown = output("\x1b[?2004h\x1b[2J\x1b[HBash command\r\n  rm -rf build\r\n\r\nDo you want to proceed?\r\n" +
@@ -740,7 +756,7 @@ async function blockAfterOptionKey(t: TestContext, env: Member, text = "stop") {
   pending.catch(() => {});
   await until(() => peer.inputs.length === 1, "the option key did not reach the runner");
   const selected = Date.now();
-  peer.pause();
+  await gateStream(env, "close");
   await flood(count);
   const closedAt = Date.now();
   const closed = output("\x1b[2J\x1b[HTell Claude what to do differently:\r\n> ");
@@ -755,7 +771,7 @@ test("feedback waits for a blocked Sprite stream that drains inside the bound, t
   await new Promise(resolve => setTimeout(resolve, 400));
   assert.deepEqual(peer.inputs, ["\r"]);
   const released = Date.now();
-  peer.resume(true);
+  await gateStream(env, "open");
   const first = await pending;
   assert.notEqual(first.state, "refused", "the answer was refused with " + first.result + " while its stream waited for a drain");
   const receipt = await waitFor(call, reply => reply.state === "delivered", 20_000);
@@ -779,7 +795,7 @@ test("feedback is refused when the Sprite stream stays blocked past the bound, a
   assert.deepEqual([refused.state, refused.result], ["refused", "prompt-changed"], "the answer was not refused while its stream stayed blocked");
   assert.ok(waited >= 1000, "the answer was refused after " + waited + " ms, before the wait for a drain ran out");
   assert.equal(peer.hellos.length, 1, "the link reconnected, so the refusal does not show a blocked stream");
-  peer.resume(true);
+  await gateStream(env, "open");
   const key = { op: "key", key: "tab", requestId: randomUUID() } as const;
   await waitFor(() => send(key), receipt => receipt.state === "delivered", 20_000);
   assert.deepEqual(peer.inputs, ["\r", "\t"], "a keystroke of the refused answer followed its option key");
@@ -788,26 +804,12 @@ test("feedback is refused when the Sprite stream stays blocked past the bound, a
   assert.equal(peer.hellos.length, 1);
 }));
 
-async function waitForFeedbackPoll({ output, saved, events }: Member) {
-  const redraw = async () => {
-    const after = saved().seq;
-    const drawn = output("\r> ");
-    await waitFor(async () => saved().spriteOutSeq, cursor => cursor === drawn);
-    return Date.parse(events(after).find(event => event.type === "output")!.at);
-  };
-  const closePollMs = 100, screenSettleMs = 150;
-  for (const interval of [closePollMs, screenSettleMs]) {
-    const start = await redraw();
-    await waitFor(redraw, at => at > start + interval);
-  }
-}
-
 for (const taken of [false, true]) test(`feedback is refused when ${taken ? "another device takes control and output" : "output"} arrives while it waits for a blocked Sprite stream, and nothing is typed onto the new screen`, { timeout: 90_000 }, t => withMember(t, async env => {
   const { peer, saved, output, send, manager, sessionId } = env;
   const { call, pending, closedAt, replies } = await blockAfterOptionKey(t, env, "first line\nsecond line");
   let returned = false;
   void pending.then(() => { returned = true; }, () => {});
-  await waitForFeedbackPoll(env);
+  await waitFor(async () => existsSync(gateFile + ".waiting"), Boolean);
   const actor = { id: "laptop", label: "Laptop" };
   const lease = taken ? await workerCall<ControlLease>(manager.socketTarget, sessionId, { op: "control", action: "claim", actor, takeover: true }) : undefined;
   const changed = output("\x1b[?2004l\x1b[2J\x1b[H> ");
@@ -815,7 +817,7 @@ for (const taken of [false, true]) test(`feedback is refused when ${taken ? "ano
   assert.deepEqual(peer.inputs, ["\r"]);
   assert.equal(returned, false, "the setup failed: the worker stopped waiting for the stream before the runner read again");
   const released = Date.now();
-  peer.resume(true);
+  await gateStream(env, "open");
   const refused = await pending;
   t.diagnostic("stream released " + (released - closedAt) + " ms after the dialog closed, answer returned " + (Date.now() - released) + " ms later");
   assert.deepEqual([refused.state, refused.result], ["refused", taken ? "control-lost" : "prompt-changed"],

@@ -6,10 +6,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { fixture, git, independentDeliveryLineup, limitLineup } from "./team-fixture.js";
 import { waitFor } from "./helpers.js";
 import { TeamError } from "../packages/host/src/teams.js";
-import { teamDeliveryReconcileSchema, type TeamDeliveryReconcile, type TeamReport } from "../packages/host/src/team-types.js";
-import { unseal } from "../packages/host/src/vault.js";
+import { teamDeliveryReconcileSchema, type TeamDeliveryReconcile, type TeamReport, type TeamRun } from "../packages/host/src/team-types.js";
+import { unseal, writeSealed } from "../packages/host/src/vault.js";
 import type { ProjectSourceService, ProjectSourceStatus } from "../packages/host/src/project-source.js";
 import { teamPrompt } from "../packages/host/src/team-prompts.js";
+import { missingDeliveryReportReason } from "../packages/host/src/team-recovery.js";
 import type { EvidenceStore } from "../packages/host/src/evidence/store.js";
 import type { RunEvent } from "../packages/host/src/evidence/types.js";
 import { type DeliveryStored, deliveryInternals, deliveryRecord } from "./fixtures/team-delivery-record.js";
@@ -22,6 +23,11 @@ async function blockedDeliveryRecord() {
   h.member.status = "stopped";
   h.member.report = { kind: "blocked", summary: "The provider denied workflow-file publication." };
   return h;
+}
+
+function endWithoutReport(h: Awaited<ReturnType<typeof blockedDeliveryRecord>>, agoMs: number) {
+  h.member.report = undefined; h.run.blockCode = "missing-agent-report";
+  h.run.lastActivityAt = new Date(Date.now() - agoMs).toISOString();
 }
 
 async function failedMovedBaseDeliveryRecord() {
@@ -226,13 +232,35 @@ test("an exited delivery without a receipt is not merged or replayed by steering
     writeFileSync(join(f.receipts, "delivery-release"), "exit without receipt");
     const blocked = await f.settled(created.body.id);
     assert.equal(blocked.status, "blocked");
-    assert.match(blocked.reason ?? "", /without a valid structured report/);
+    assert.match(blocked.reason ?? "", new RegExp(`without a valid structured report.*infinite team reconcile-delivery ${blocked.id} "TEXT"`));
     assert.equal(blocked.deliveryReceipt, undefined);
     await f.host.stopApi(); await f.host.start();
     const retry = await f.host.fetchApi(`/teams/${blocked.id}/steer`, "owner", { requestId: randomUUID(), revision: blocked.revision, text: "Retry" });
     assert.equal(retry.status, 409);
     const receipts = readdirSync(f.receipts).filter(name => name.endsWith(".json")).map(name => JSON.parse(readFileSync(join(f.receipts, name), "utf8")));
     assert.equal(receipts.filter(receipt => receipt.role === "delivery").length, 1);
+    const first = blocked.members.find(member => member.role === "delivery")!;
+    writeFileSync(join(f.receipts, "delivery-remote.json"), JSON.stringify({ kind: "delivery", pullRequestUrl: "https://github.com/example/app/pull/1",
+      mergeCommit: git(first.cwd, "rev-parse", "synthetic-merge"), cwd: first.cwd }));
+    const reconcile = () => f.host.fetchApi(`/teams/${blocked.id}/reconcile-delivery`, "owner",
+      { requestId: randomUUID(), revision: blocked.revision, text: "GitHub shows pull request 1 as merged." });
+    const early = await reconcile();
+    assert.deepEqual([early.status, early.body.code], [409, "delivery-reconciliation-unavailable"]);
+    assert.match(early.body.error, /less than two minutes ago.*Try again after \d{4}-/);
+    await f.host.stopApi();
+    const key = readFileSync(f.host.config.keyFile), record = join(f.host.config.stateDir, "teams", `${blocked.id}.sealed`);
+    const stored = unseal<DeliveryStored>(key, `team:${blocked.id}`, readFileSync(record, "utf8"));
+    stored.run.lastActivityAt = new Date(Date.parse(stored.run.lastActivityAt!) - 121_000).toISOString();
+    writeSealed(record, key, `team:${blocked.id}`, stored);
+    await f.host.start();
+    const reconciled = await reconcile();
+    assert.equal(reconciled.status, 200, JSON.stringify(reconciled.body));
+    const merged = await f.settled(blocked.id);
+    assert.equal(merged.status, "merged", merged.reason);
+    assert.equal(merged.deliveryReceipt?.mergeCommit, git(first.cwd, "rev-parse", "synthetic-merge"));
+    assert.deepEqual(merged.members.filter(member => member.role === "delivery").map(member => member.report?.kind), [undefined, "delivery"]);
+    const launches = readFileSync(join(f.receipts, "delivery-attempts.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.match(launches.at(-1).prompt, /does not know what it published.*that merge is the delivery.*Before any write or publication action, inspect/s);
   } finally { await f.close(); }
 });
 
@@ -529,7 +557,7 @@ test("a moved README base with no publication is reconciled, rechecked, strongly
 });
 
 test("owner delivery reconciliation refuses unsafe prior attempts without changing team state", { timeout: 90000 }, async () => {
-  const scenarios = ["dirty", "head-drift", "active-member", "uncertain-permission", "wrong-role"] as const;
+  const scenarios = ["dirty", "head-drift", "active-member", "uncertain-permission", "wrong-role", "unreachable", "never-started", "too-early"] as const;
   for (const scenario of scenarios) {
     const h = await blockedDeliveryRecord();
     try {
@@ -540,6 +568,9 @@ test("owner delivery reconciliation refuses unsafe prior attempts without changi
         targetSessionId: h.member.sessionId, targetCwd: h.member.cwd, promptId: 1, promptHash: "prompt", evidenceHash: "evidence", prompt: {} as never,
         option: 0, expiresAt: new Date(Date.now() + 60000).toISOString(), answerRequestId: randomUUID(), status: "uncertain" }];
       if (scenario === "wrong-role") h.member.role = "reviewer";
+      if (["unreachable", "never-started", "too-early"].includes(scenario)) endWithoutReport(h, scenario === "too-early" ? 100_000 : 121_000);
+      if (scenario === "unreachable") h.member.status = "unavailable";
+      if (scenario === "never-started") h.member.startedAt = undefined;
       const before = { revision: h.run.revision, status: h.run.status, members: h.run.members.length, attempt: structuredClone(h.stored.deliveryAttempt), events: h.run.events.length };
       await assert.rejects(h.teams.reconcileDelivery(h.id, { requestId: randomUUID(), revision: h.run.revision, text: "Inspect current remote state before any delivery action." }),
         error => error instanceof TeamError && error.status === 409);
@@ -581,6 +612,29 @@ test("owner delivery reconciliation starts one strong worker at the pinned head 
     assert.equal(h.run.members.length, priorMemberCount + 1, "an idempotent retry must not queue another delivery member");
     assert.equal(h.stored.deliveryAttempt?.memberId, fresh.memberId);
   } finally { await h.f.close(); }
+});
+
+test("an escalated request and an uncertain answer of the permission agent leave the owner's delivery route open", { timeout: 90000 }, async () => {
+  for (const end of ["blocked report", undefined, "No activity for 30 minutes", "Codex usage limit"]) {
+    const h = await blockedDeliveryRecord();
+    try {
+      if (end !== "blocked report") { endWithoutReport(h, 121_000); h.member.stoppedReason = end; }
+      h.run.permissionAgentDecisions = [{ requestId: randomUUID(), memberId: h.member.memberId, sessionId: h.member.sessionId, role: "delivery", promptId: 1,
+        at: new Date().toISOString(), result: "undeliverable", delivery: "uncertain" }];
+      h.run.permissionDecisions = [{ id: randomUUID(), revision: 1, policyHash: "policy", targetMemberId: h.member.memberId, targetSessionId: h.member.sessionId, targetCwd: h.member.cwd,
+        promptId: 1, promptHash: "prompt", evidenceHash: "evidence", prompt: {} as never, option: 0, expiresAt: new Date().toISOString(), answerRequestId: randomUUID(), status: "escalated" }];
+      await h.teams.reconcileDelivery(h.id, { requestId: randomUUID(), revision: 1, text: "Finish the delivery." });
+      await waitFor(() => Promise.resolve(h.run.members.at(-1)!), member => member.memberId !== h.member.memberId && member.role === "delivery", 10000);
+      assert.equal(h.run.recovery?.source.reportKind, h.member.report?.kind);
+    } finally { await h.f.close(); }
+  }
+});
+
+test("the reason for a missing delivery report names the owner's route only where the host accepts it", () => {
+  const run = { id: "run-1" } as TeamRun;
+  assert.match(missingDeliveryReportReason(run), /`infinite team reconcile-delivery run-1 "TEXT"`/);
+  for (const other of [{ goal: {} }, { missionId: "mission-1" }, { handoff: {} }, { pullRequest: {} }])
+    assert.match(missingDeliveryReportReason({ ...run, ...other } as TeamRun), /report\. A person must look at the pull request\.$/);
 });
 
 test("attested reconciliation clears only a settled moved-base preparation failure and preserves its receipt", { timeout: 90000 }, async () => {

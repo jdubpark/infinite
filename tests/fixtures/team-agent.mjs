@@ -792,6 +792,12 @@ async function main() {
       .filter(value => value.runId === assignment.runId && value.role === "delivery");
     appendFileSync(join(receiptDir, "delivery-attempts.jsonl"), JSON.stringify({ memberId: assignment.memberId, revision: assignment.revision,
       head, reconciling, prompt: launchPrompt }) + "\n", { mode: 0o600 });
+    if (scenario === "delivery-unreported" && existingDeliveryMembers.length > 1) {
+      const { cwd, ...found } = JSON.parse(readFileSync(join(receiptDir, "delivery-remote.json"), "utf8"));
+      execFileSync("git", ["fetch", "--no-tags", "--", cwd, found.mergeCommit], { stdio: "ignore" });
+      await report({ ...found, headCommit: context.headCommit, summary: "Found the publication that the earlier delivery agent left; made no further write." });
+      return;
+    }
     if (reconciling) {
       const branch = readFileSync(join(receiptDir, "delivery-branch"), "utf8").trim();
       const baseHeadCommit = existsSync(join(receiptDir, "delivery-base-head"))

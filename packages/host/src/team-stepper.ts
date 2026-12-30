@@ -17,7 +17,7 @@ import { permissionEvidenceHash } from "./team-permissions.js";
 import { activeMember, answerFeedback, assignment, canReuseMemberPrompt, damagedReadStateReason, livePermissionRecoveryStatuses, permissionCoordinatorDecision, terminalPermissionCoordinator, timestamp, type TeamKernel } from "./team-kernel.js";
 import { expireQueuedPermissionReview, isBenignFenceError, isBenignStopError, type TeamDiagnostics } from "./team-diagnostics.js";
 import type { TeamReviewFeedback } from "./team-review-feedback.js";
-import { recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
+import { missingDeliveryReportReason, recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
 import { runtimeUnavailableReason } from "./team-mutations.js";
 import { holdsReadSlot, holdsWorkerSlot, type LimitSwitch, type TeamLauncher } from "./team-launcher.js";
 import type { TeamIntent } from "./team-intent.js";
@@ -415,7 +415,8 @@ export class TeamStepper {
                 this.host.save(stored); continue;
               }
               if (this.host.intentChecks.failed(stored, member) || this.host.verdicts.failed(stored, member)) return;
-              this.host.block(stored, new TeamError(409, "missing-agent-report", "An agent exited without a valid structured report. Its task is unresolved."), member); return;
+              this.host.block(stored, new TeamError(409, "missing-agent-report", member.role === "delivery" ? missingDeliveryReportReason(run)
+                : "An agent exited without a valid structured report. Its task is unresolved."), member); return;
             }
             const nowMs = this.host.currentDate().getTime(), controlHeld = hasActiveControl(state, nowMs), stopBackoffActive = this.host.stopBackoff.isActive(member.memberId, nowMs);
             if (state.status === "running" && member.status === "unavailable" && member.role !== "permission-coordinator" && !stopBackoffActive) member.status = "running";

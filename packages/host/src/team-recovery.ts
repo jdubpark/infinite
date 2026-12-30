@@ -106,6 +106,11 @@ export function recoverableUnattributedResult(stored: Stored, pending: PendingOp
       (run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering", "uncertain"].includes(decision.status))) return false;
   return true;
 }
+const deliverySettleMs = 2 * 60_000;
+export function missingDeliveryReportReason(run: TeamRun) {
+  return `The delivery agent exited without a valid structured report. ${run.goal || run.missionId || run.handoff || run.pullRequest ? "A person must look at the pull request."
+    : `The host does not know what it published. Two minutes after its end, \`infinite team reconcile-delivery ${run.id} "TEXT"\` starts another delivery agent, which inspects the branch and the pull request first.`}`;
+}
 export function deliveryBranchMatches(run: TeamRun, branch: string) {
   const recorded = pullRequestBranch(run) ?? (run.delivery?.mode === "merge" ? run.observedPullRequest?.branch : undefined);
   return recorded ? branch === recorded : branch === run.branch || branch === teamDeliveryBranch(run);
@@ -166,18 +171,22 @@ export class TeamRecovery {
       if (failedOperation && !failedPendingEligible) throw unavailable();
       if (failedPendingEligible && recoveryAttempts >= automaticRecoveryLimit)
         throw new TeamError(409, "delivery-recovery-exhausted", "The team exhausted its delivery recovery allowance. Its failed operation and remote report remain retained.");
-      const retainedFailure = previous?.report?.kind === "blocked" || Boolean(reconciliation && reconciliation.disposition !== "pull-request" &&
+      const unreported = Boolean(previous?.startedAt && !previous.report);
+      const retainedFailure = unreported || previous?.report?.kind === "blocked" || Boolean(reconciliation && reconciliation.disposition !== "pull-request" &&
         reconciliation.repository === run.delivery?.repository && deliveryBranchMatches(run, reconciliation.branch) && reconciliation.headCommit === run.headCommit);
       if (!attempt || !previous || previous.role !== "delivery" || previous.revision !== run.revision || previous.status !== "stopped" ||
           !retainedFailure || attempt.revision !== run.revision || !run.headCommit ||
           attempt.headCommit !== run.headCommit || previous.baseCommit !== run.headCommit || !run.branch)
-        throw new TeamError(409, "delivery-reconciliation-unavailable", "The recorded delivery attempt does not identify a stopped, blocked delivery report for the current reviewed head.");
+        throw new TeamError(409, "delivery-reconciliation-unavailable", "The recorded delivery attempt does not identify a stopped delivery agent that reported blocked, or ended without a report, for the current reviewed head.");
       if (run.deliveryReceipt || run.pullRequest)
         throw new TeamError(409, "delivery-reconciliation-unavailable", "A recorded pull request or delivery receipt must be reconciled before starting another delivery attempt.");
       if (run.members.some(member => member.status !== "stopped"))
         throw new TeamError(409, "delivery-reconciliation-unavailable", "Every team member must be confirmed stopped before delivery reconciliation.");
       if ((run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering", "uncertain"].includes(decision.status)))
         throw new TeamError(409, "delivery-reconciliation-unavailable", "An unresolved permission decision must be reconciled before delivery can continue.");
+      const settledAt = Date.parse(run.lastActivityAt ?? run.updatedAt) + deliverySettleMs;
+      if (unreported && Date.now() < settledAt)
+        throw new TeamError(409, "delivery-reconciliation-unavailable", `The delivery agent ended without a report less than two minutes ago, and a GitHub command that it started can still run. Try again after ${new Date(settledAt).toISOString()}.`);
       if (!run.lineup?.coordinator || run.lineup.coordinator.tier !== "strong")
         throw new TeamError(409, "delivery-lineup-required", "Delivery reconciliation requires the configured strong coordinator profile.");
 
@@ -206,7 +215,8 @@ export class TeamRecovery {
         "Owner-authorized reconciliation of an interrupted delivery attempt.",
         `Owner reconciliation instructions: ${body.text}`,
         `Prior delivery member: ${previous.memberId}; prior revision: ${previous.revision}; pinned head: ${priorAttempt.headCommit}; branch: ${teamDeliveryBranch(run)}.`,
-        `Prior ${priorReport?.kind === "blocked" ? "blocked" : "delivery"} report (preserved verbatim in the original member record): ${JSON.stringify(priorReport)}`,
+        priorReport ? `Prior ${priorReport.kind === "blocked" ? "blocked" : "delivery"} report (preserved verbatim in the original member record): ${JSON.stringify(priorReport)}`
+          : `The prior delivery agent ended without a report. The host does not know what it published: a branch, an open pull request, or a merge of exactly this head can exist. If a pull request for exactly this head is already merged, that merge is the delivery, even though it moved the base branch and even where another instruction here says to report blocked for a merged pull request: report it with the "${run.delivery?.mode === "merge" ? "delivery" : "pull-request"}" kind and make no further write.`,
         ...(failedReceipt ? [`The failure of pending operation ${failedReceipt.pendingId} (${failedReceipt.failure.code}, ${failedReceipt.failure.at}) is preserved in deliveryOperationReconciliations.`,
           `Operator process-quiescence claim, not host-verified: ${JSON.stringify(failedReceipt.attestation.text)}`,
           "The prior no-publication report is historical, not current remote evidence. Before any write or publication, re-inspect the remote branch, any pull request, CI, and the pinned base head, then report a fresh structured result."] :
@@ -220,13 +230,13 @@ export class TeamRecovery {
           run.deliveryOperationReconciliations.push(failedReceipt);
           delete stored.pending;
         }
-        this.host.event(stored, `Owner authorized a fresh delivery reconciliation at ${head} on ${teamDeliveryBranch(run)}; prior attempt ${previous.memberId} and its delivery report remain in team history.${failedReceipt ? ` Failed operation ${failedReceipt.pendingId} (${failedReceipt.failure.code}, ${failedReceipt.failure.at}) was preserved. Operator claim, not host-verified: ${JSON.stringify(failedReceipt.attestation.text.slice(0, 500))}` : ""}`);
+        this.host.event(stored, `Owner authorized a fresh delivery reconciliation at ${head} on ${teamDeliveryBranch(run)}; prior attempt ${previous.memberId} ${priorReport ? "and its delivery report remain" : "ended without a report and remains"} in team history.${failedReceipt ? ` Failed operation ${failedReceipt.pendingId} (${failedReceipt.failure.code}, ${failedReceipt.failure.at}) was preserved. Operator claim, not host-verified: ${JSON.stringify(failedReceipt.attestation.text.slice(0, 500))}` : ""}`);
         this.host.prepareMember(stored, "delivery", undefined, feedback, member => {
           stored.deliveryAttempt = { memberId: member.memberId, revision: member.revision, headCommit: head };
           run.deliveryRecovery = { attempts: recoveryAttempts, status: "planning", revision: run.revision, headCommit: head,
             policyHash: digest(run.delivery!), sourceMemberId: member.memberId };
           run.recovery = { attempts: recoveryAttempts, status: "planning", source: { code: "delivery-recovery", memberId: previous.memberId,
-            revision: previous.revision, reportKind: previous.report!.kind, reason: body.text, at: timestamp() } };
+            revision: previous.revision, ...(previous.report ? { reportKind: previous.report.kind } : {}), reason: body.text, at: timestamp() } };
           run.reason = undefined; run.blockCode = undefined;
         });
       } catch (error) {

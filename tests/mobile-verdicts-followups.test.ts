@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { outcomeParts } from "../apps/mobile/src/features/teams/goal-verdicts.ts";
 import { ROLE_NAMES, evaluatorOverlapText, type TeamRole } from "../apps/mobile/src/features/teams/model.ts";
+import { withAskedBrief } from "../apps/mobile/src/features/teams/summary.ts";
 import { orderedTeamMembers } from "../packages/attention/src/team-brief.ts";
 
 test("the phone keeps the outcome form below the provisional verdict panel", () => {
@@ -34,4 +35,12 @@ test("every host team role has a phone label and a rank", () => {
   const member = (memberId: string, role: string) => ({ memberId, sessionId: `s-${memberId}`, role, revision: 1, title: memberId, status: "running" });
   assert.deepEqual(orderedTeamMembers({ revision: 1, members: [member("d", "delivery"), member("e", "evaluator"), member("r", "reviewer"), member("i", "intent-checker"), member("p", "project-manager")] }).map(item => item.role),
     ["project-manager", "intent-checker", "reviewer", "evaluator", "delivery"]);
+});
+
+test("the phone drops a requested Brief when its agent is no longer among the agents it reads", () => {
+  const row = (sessionId: string, text = "") => ({ sessionId, status: { state: text ? "ready" : "empty", summary: { text } } });
+  const asked = row("s-a", "The first revision.");
+  assert.deepEqual(withAskedBrief([row("s-a"), row("s-b")], asked, ["s-a", "s-b"]), [row("s-b"), asked]);
+  assert.deepEqual(withAskedBrief([row("s-a", "A newer reading.")], asked, ["s-a"]), [row("s-a", "A newer reading.")]);
+  assert.deepEqual(withAskedBrief([row("s-b")], asked, ["s-b"]), [row("s-b")]);
 });

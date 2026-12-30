@@ -7,6 +7,7 @@ const view = { kind: "session", sessionId: SESSION.id, tab: "chat" } as const;
 const base = `/sessions/${SESSION.id}/messages?limit=`;
 const older = "Earlier messages may exist. They are not loaded here.", newer = "Newer messages are still loading.";
 const busy = Object.assign(new Error("Host returned HTTP 503. The host is busy."), { status: 503 });
+const pad = (index: number) => String(index).padStart(2, "0");
 const rested = () => new Promise(resolve => setTimeout(resolve, 2300));
 const say = (id: string, text: string, role = "assistant") => ({ id, role, text });
 
@@ -57,14 +58,58 @@ test("one load reads at most ten pages and says that newer messages are still lo
   assert.equal(chatReads(ui).length, 10);
 });
 
-test("an earlier part that the host cannot return whole stays marked as missing", async t => {
-  const [slow, fast] = [8, 200].map(step => journal(() => 1200, { 5: "An early reply", 1190: "The last reply" }, step));
+test("one load shares its ten pages between new and earlier messages", async t => {
+  const ui = await openPanels(t, { view, get: session(journal(() => 2500, { 10: "The first reply", 2490: "The last reply" }, 120), 2500) });
+  await ui.shows("The last reply", older);
+  const reads = chatReads(ui);
+  assert.equal(reads.length, 10);
+  assert.deepEqual([reads[0], reads[8], reads[9]], ["200&after=1500", "200&after=2460", "200&after=500"], "new messages come first");
+});
+
+test("an earlier part that needs more than one load is kept, and marked as missing until it is whole", async t => {
+  const [slow, fast] = [16, 200].map(step => journal(() => 1200, { 5: "An early reply", 190: "A middle reply", 1190: "The last reply" }, step));
   const ui = await openPanels(t, { view, get: session(path => (Number(new URLSearchParams(path.split("?")[1]).get("after")) < 200 ? slow! : fast!)(path), 1200) });
   await ui.shows("The last reply", older);
-  await rested();
-  assert.ok(ui.screen().includes(older), ui.screen());
-  assert.equal(chatReads(ui).filter(read => read === "200&after=0").length, 1, "the unfinished part is not read again and again");
+  assert.ok(!ui.screen().includes("An early reply"), "a part with a hole in it is not shown");
+  await ui.shows("An early reply", "A middle reply", "The last reply");
+  assert.ok(!ui.screen().includes(older), ui.screen());
+  assert.equal(chatReads(ui).filter(read => read.endsWith("&after=0")).length, 1, "no page is read twice");
 });
+
+test("a chat that starts again uses the length that the session has now", async t => {
+  let seq = 100, source = "recording";
+  const ui = await openPanels(t, {
+    view, get: path => path === `/sessions/${SESSION.id}` ? { ...SESSION, seq }
+      : path.startsWith(base) ? { messages: [say(`${source}:1`, `A reply from the ${source}`)], cursor: String(seq), more: false, source } : undefined,
+  });
+  await ui.shows("A reply from the recording");
+  seq = 30_000;
+  const reads = ui.reads(`/sessions/${SESSION.id}`);
+  ui.emit({ topic: "sessions", data: [] });
+  await waitForCondition(() => ui.reads(`/sessions/${SESSION.id}`) > reads, 5000);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  source = "transcript";
+  await ui.shows("A reply from the transcript");
+  assert.equal(chatReads(ui).filter(read => read.endsWith("&after=0")).length, 1);
+  assert.ok(chatReads(ui).includes("200&after=29000"), chatReads(ui).join(" "));
+});
+
+for (const [name, key] of [["the terminal is handed over", "\x1b[103;5u"], ["the pager is open", "\x1b[121;5u"]] as const) {
+  test(`the chat reads nothing while ${name}, and reads once on return`, async t => {
+    let back: (() => void) | undefined;
+    const away = () => new Promise<void>(resolve => { back = resolve; });
+    const ui = await openPanels(t, { view, onPtyHandoff: away, onOpenPager: away, get: session(journal(() => 5, { 3: "A reply" }), 5) });
+    await ui.shows("A reply");
+    ui.send(key);
+    await waitForCondition(() => back !== undefined);
+    const reads = chatReads(ui).length;
+    await rested();
+    assert.equal(chatReads(ui).length, reads);
+    back!();
+    await new Promise(resolve => setTimeout(resolve, 200));
+    assert.equal(chatReads(ui).length, reads + 1);
+  });
+}
 
 test("a cmux chat starts at its tail, keeps the host's cursor, and reloads when the host refuses it", async t => {
   let rewritten = false;
@@ -97,7 +142,7 @@ test("a chat that cannot be read keeps its messages and never reads as empty", a
   const ui = await openPanels(t, {
     view, get: session(() => {
       if (down) throw busy;
-      return { messages: [{ ...say("tool:1", "42 tests passed", "tool"), toolName: "Bash" }], cursor: "5", more: false, source: "transcript" };
+      return { messages: [{ ...say("tool:1", "npm test", "tool"), toolName: "Bash" }], cursor: "5", more: false, source: "transcript" };
     }, 5),
   });
   await ui.shows("Could not load the chat: Host returned HTTP 503.", "Not loaded.");
@@ -106,7 +151,16 @@ test("a chat that cannot be read keeps its messages and never reads as empty", a
   await ui.shows("● Bash", "Ctrl+O expand");
   down = true;
   await ui.shows("Could not refresh the chat. The last loaded data is shown.", "● Bash");
-  assert.ok(!ui.screen().includes("42 tests passed"));
+  assert.ok(!ui.screen().includes("npm test"));
   ui.send("\x1b[111;5u");
-  await ui.shows("42 tests passed");
+  await ui.shows("npm test");
+});
+
+test("a tool call is named as a call, and a long one says how many lines are left out", async t => {
+  const text = Array.from({ length: 30 }, (_, index) => `step ${pad(index + 1)}`).join("\n");
+  const ui = await openPanels(t, { view, rows: 60, get: session(() => ({ messages: [{ ...say("tool:1", text, "tool"), toolName: "Bash" }], cursor: "5", more: false, source: "transcript" }), 5) });
+  await ui.shows("Ctrl+O tool calls", "● Bash", "30 lines · Ctrl+O expand");
+  ui.send("\x1b[111;5u");
+  await ui.shows("step 24", "6 more lines are not shown.");
+  assert.ok(!ui.screen().includes("step 25"));
 });

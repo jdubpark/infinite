@@ -1,5 +1,6 @@
 import { emptyDigest, field, hostDigest, listOf, withClaims, type ClaimInput, type CrossingDigest } from "./crossing-digest.js";
 import { fitGoalDigest, nextGoalDigest, type CriterionInput, type GoalDigest, type HistoryLineInput } from "./goal-digest.js";
+import { leftBehind } from "./goal-parent.js";
 import { foldedCycles, isReviewed, maxPreviousWork } from "./goal-standing.js";
 import type { GoalCycle, ProductGoal } from "./goal-types.js";
 import { decisionAuthorityQuestion, type TeamView } from "./team-types.js";
@@ -283,13 +284,19 @@ export function recordGoalDigest(stored: { goal: ProductGoal; digestOrigin?: Goa
   return next;
 }
 
-export function formatPreviousWork(goal: ProductGoal, origin?: GoalDigestOrigin): string[] {
+export function formatPreviousWork(goal: ProductGoal, origin?: GoalDigestOrigin, parentRunId?: string): string[] {
   const reviewedCycles = goal.cycles.filter(isReviewed).slice(-maxPreviousWork);
-  const reviewedEntries = reviewedCycles.map(value =>
-    safeCodePointTruncate(`${value.brief?.title ?? `Feature ${value.cycle}`}: ${value.brief?.expectedOutcome ?? "Reviewed change"}`, MAX_PREVIOUS_WORK_CHARS),
-  );
+  const absent = leftBehind(goal, parentRunId).filter(cycle => reviewedCycles.includes(cycle));
+  const work = (...carryForward: string[]) => {
+    const listed = reviewedCycles.slice(carryForward.length + (absent.length ? 1 : 0) - maxPreviousWork);
+    const named = absent.filter(cycle => listed.includes(cycle)).map(cycle => cycle.cycle);
+    const note = `This checkout starts from the commit of cycle ${goal.cycles.find(cycle => cycle.teamId === parentRunId)?.cycle}. It does not contain the changes of cycle${named.length === 1 ? "" : "s"} ${named.join(", ")}.`;
+    return [...(named.length ? [note] : []), ...listed.map(value =>
+      safeCodePointTruncate(`${value.brief?.title ?? `Feature ${value.cycle}`}: ${value.brief?.expectedOutcome ?? "Reviewed change"}`, MAX_PREVIOUS_WORK_CHARS),
+    ), ...carryForward];
+  };
   const digest = readGoalDigest(goal, origin);
-  if (!digest) return reviewedEntries;
+  if (!digest) return work();
 
   const reviewedNums = new Set(reviewedCycles.map(cycle => cycle.cycle));
   const nonReviewedHistory = digest.history
@@ -308,7 +315,6 @@ export function formatPreviousWork(goal: ProductGoal, origin?: GoalDigestOrigin)
     { prefix: "Open items: ", items: digest.open, separator: "; " },
   ].filter(group => group.items.length > 0);
 
-  if (!groups.length) return reviewedEntries;
-  const carryForward = fitCarryForwardSections(`Carry-forward digest (cycle ${digest.cycle}):`, groups);
-  return [...reviewedEntries.slice(-(maxPreviousWork - 1)), carryForward];
+  if (!groups.length) return work();
+  return work(fitCarryForwardSections(`Carry-forward digest (cycle ${digest.cycle}):`, groups));
 }

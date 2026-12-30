@@ -159,8 +159,36 @@ test("goal-cycle-digest advances CrossingDigest -> GoalDigest and bounds previou
   assert.ok(!carry.includes("c1:"), "evaluator criterion ids must never leak into prompt previousWork");
   assert.ok(!carry.includes("42"), "assessment progress/scores must never leak into prompt previousWork");
 
+  const best = (value: ProductGoal): ProductGoal => ({ ...value, standing: { shape: "objective", cadenceMinutes: 30, base: "best" } });
+  assert.deepEqual(formatPreviousWork(best(goal), undefined, team1Id), previous, "a start from the newest reviewed cycle changes no text");
+  const commit = (cycle: number) => String(cycle).padStart(40, "0");
+  const older = Array.from({ length: 16 }, (_, index): GoalCycle => ({ ...cycle1, teamId: `older-${index}`, cycle: index + 1, headCommit: commit(index + 1), brief: { ...cycle1.brief!, title: `Older ${index}` } }));
+  const later = { ...goal, cycles: [...older, { ...cycle1, cycle: 17 }, { ...cycle2, cycle: 18 }], digest: { ...d2, cycle: 18, history: d2.history.map(item => ({ ...item, cycle: item.cycle + 16 })) } };
+  const branched = formatPreviousWork(best(later), undefined, "older-15");
+  assert.deepEqual([branched.length, branched[0], branched[1]!.split(":")[0], branched.at(-2), branched.at(-1)!.split(":")[0]],
+    [16, "This checkout starts from the commit of cycle 16. It does not contain the changes of cycle 17.", "Older 3", previous[0], "Carry-forward digest (cycle 18)"]);
+
   const legacyGoal = baseGoal([cycle1]);
   assert.deepEqual(formatPreviousWork(legacyGoal), ["Feature 1: Cache speeds up repeated lookups"]);
+  const reviewed = baseGoal([1, 2, 3, 4].map(cycle => ({ ...cycle1, teamId: `run-${cycle}`, cycle, headCommit: commit(cycle), ...(cycle === 3 ? { status: "blocked" } : {}) })));
+  const line = "Feature 1: Cache speeds up repeated lookups";
+  assert.deepEqual(formatPreviousWork(best(reviewed), undefined, "run-4"), [line, line, line]);
+  assert.deepEqual(formatPreviousWork(reviewed, undefined, "run-1"), [line, line, line], "a goal without the setting has no note");
+  assert.deepEqual(formatPreviousWork(best(reviewed), undefined, "run-1"), ["This checkout starts from the commit of cycle 1. It does not contain the changes of cycles 2, 4.", line, line, line]);
+
+  const started = (parents: Record<number, number>, parent: number, unchanged?: number) => {
+    const cycles = Object.entries(parents).map(([cycle, from]): GoalCycle => ({ ...cycle1, teamId: `run-${cycle}`, cycle: Number(cycle), baseCommit: commit(from), headCommit: commit(Number(cycle) === unchanged ? from : Number(cycle)), brief: { ...cycle1.brief!, title: `Feature ${cycle}` }, ...(from ? { startedFrom: from } : {}) }));
+    const work = formatPreviousWork(best(baseGoal(cycles)), undefined, `run-${parent}`);
+    return [work[0]!.startsWith("This checkout") ? work.shift() : undefined, ...work.map(entry => Number(/^Feature (\d+): /.exec(entry)![1]))];
+  };
+  const note = (from: number, absent: string) => `This checkout starts from the commit of cycle ${from}. It does not contain the changes of ${absent}.`;
+  assert.deepEqual(started({ 1: 0, 2: 1, 3: 1 }, 3), [note(3, "cycle 2"), 1, 2, 3], "a cycle that an earlier start left behind stays named");
+  assert.deepEqual(started({ 1: 0, 2: 1, 3: 1, 4: 3, 5: 3 }, 4), [note(4, "cycles 2, 5"), 1, 2, 3, 4, 5]);
+  assert.deepEqual(started({ 1: 0, 2: 1, 3: 1 }, 3, 2), [undefined, 1, 2, 3], "a cycle with the commit that it started from has no changes that could be missing");
+  assert.deepEqual(started({ 1: 0, 2: 1, 3: 1, 4: 0, 5: 4, 6: 4 }, 6), [note(6, "cycle 5"), 1, 2, 3, 4, 5, 6], "the base branch in a cycle without a recorded parent can hold the older ones");
+  assert.deepEqual(started({ 1: 0, 4: 3, 5: 3, 6: 5 }, 6), [note(6, "cycle 4"), 1, 4, 5, 6], "a folded parent still separates the newer cycles; nothing is said about the older ones");
+  const long = Object.fromEntries(Array.from({ length: 17 }, (_, index) => [index + 1, index === 2 ? 1 : index]));
+  assert.deepEqual(started(long, 17), [undefined, ...Array.from({ length: 15 }, (_, index) => index + 3)], "the note names no cycle that the list leaves out");
 
   const bloatedGoal = baseGoal([cycle1, cycle2]);
   bloatedGoal.digest = {

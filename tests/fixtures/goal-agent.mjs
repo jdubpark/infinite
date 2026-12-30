@@ -121,7 +121,8 @@ async function main() {
     }
     if (cycleScenario && progress.completed === 0 && !progress.draft)
       throw new Error("Escalation discarded the first worker's partial edit");
-    writeFileSync("features/progress.json", JSON.stringify({ completed: progress.completed + 1 }) + "\n");
+    const cycle = scenario === "cycle-values" ? { cycle: JSON.parse(readFileSync(teamContextFile, "utf8")).authority.goal.cycle } : {};
+    writeFileSync("features/progress.json", JSON.stringify({ completed: progress.completed + 1, ...cycle }) + "\n");
     await report({ kind: "result", summary: "Implemented the next scoped progress step" });
   } else if (assignment.role === "delivery") {
     if (existsSync(join(receipts, "hold-delivery"))) {

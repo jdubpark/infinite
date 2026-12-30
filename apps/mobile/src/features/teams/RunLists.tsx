@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
+import { orderedTeamMembers } from "@infinite/attention";
 import { api, connectionKey, type Connection, type Me, type SessionRow } from "../../api/client";
 import { AvatarStack } from "../../components/Avatar";
 import { Button } from "../../components/Button";
@@ -14,7 +15,6 @@ import {
 } from "./model";
 import { summarizeMobileListWaitReason } from "./inspector-model";
 import { providerName, RequestStatus } from "./parts";
-import { orderedMembers } from "./summary";
 import { useRunRequest } from "./useRunRequest";
 
 function useFolds() {
@@ -43,7 +43,7 @@ export function TeamList({ connection, me, teams, sessions, now }: { connection:
           const asks = approvals.get(team.id) ?? 0;
           const finished = ["ready-for-review", "cancelled", "no-change", "merged"].includes(team.status);
           const note = !asks && !finished && team.reason ? team.reason : "";
-          const agents = orderedMembers(team.members.filter(member => member.revision === team.revision), team.revision);
+          const agents = orderedTeamMembers(team).filter(member => member.revision === team.revision);
           return <TeamRunRow key={team.id} connection={connection} team={team} role={me.role} machine={machine} now={now} kind={kind} done={done} total={total} open={open} asks={asks} note={note} agents={agents} attention={attention} project={project} onOpen={() => router.push({ pathname: "/team/[id]", params: { id: team.id, machine } })} />;
         })}
       </View>;

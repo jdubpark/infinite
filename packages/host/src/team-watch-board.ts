@@ -5,14 +5,11 @@ import type { EntryPage } from "./evidence/blackboard.js";
 import type { EntryHead, EntryKind } from "./evidence/entry-types.js";
 import {
   canAskForBrief,
-  chooseTeamBrief,
   clean,
   decisionLines,
   failedTeamBriefRow,
-  orderedTeamMembers,
   roleNames,
   short,
-  summaryMember,
   teamHeading,
   teamLogsText,
   teamMonitorText,
@@ -23,9 +20,9 @@ import {
   waitReasonLines,
   wrapText,
   type TeamBriefRow,
-  type TeamBriefStatus,
   type TeamWatchCommand,
 } from "./team-watch.js";
+import { chooseTeamBrief, orderedTeamMembers, summaryMember, teamBriefMembers, type TeamBriefStatus } from "@infinite/attention";
 
 export type WatchApi = ClientApi;
 
@@ -331,10 +328,7 @@ function eventLine(event: { type?: string; data?: Record<string, unknown> }) {
 }
 
 async function teamBriefRows(api: WatchApi, team: any, signal: AbortSignal, previous: TeamBriefRow[] = []): Promise<TeamBriefRow[]> {
-  const ordered = orderedTeamMembers(team).filter(member => member?.sessionId);
-  const current = ordered.filter(member => member?.revision === team?.revision);
-  const targets = (current.length ? current : ordered).slice(0, 6);
-  return Promise.all(targets.map(async member => {
+  return Promise.all(teamBriefMembers(team).map(async member => {
     const sessionId = String(member.sessionId);
     try {
       return { sessionId, status: await api.json<TeamBriefStatus>(`/sessions/${sessionId}/summary?status=1`, undefined, signal) };

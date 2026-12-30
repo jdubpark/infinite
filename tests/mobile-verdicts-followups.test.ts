@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { outcomeParts } from "../apps/mobile/src/features/teams/goal-verdicts.ts";
 import { ROLE_NAMES, evaluatorOverlapText, type TeamRole } from "../apps/mobile/src/features/teams/model.ts";
-import { orderedMembers } from "../apps/mobile/src/features/teams/summary.ts";
+import { orderedTeamMembers } from "../packages/attention/src/team-brief.ts";
 
 test("the phone keeps the outcome form below the provisional verdict panel", () => {
   assert.deepEqual(outcomeParts({ provisional: true, stopped: true, role: "owner", reason: "Record your assessment." }), ["provisional-stop", "outcome-form"]);
@@ -32,6 +32,6 @@ test("every host team role has a phone label and a rank", () => {
   const roles: TeamRole[] = ["permission-coordinator", "project-manager", "scout", "implementer", "integrator", "reviewer", "delivery", "intent-checker", "evaluator", "judge"];
   for (const role of roles) assert.ok(ROLE_NAMES[role], role);
   const member = (memberId: string, role: string) => ({ memberId, sessionId: `s-${memberId}`, role, revision: 1, title: memberId, status: "running" });
-  assert.deepEqual(orderedMembers([member("d", "delivery"), member("e", "evaluator"), member("r", "reviewer"), member("i", "intent-checker"), member("p", "project-manager")], 1).map(item => item.role),
+  assert.deepEqual(orderedTeamMembers({ revision: 1, members: [member("d", "delivery"), member("e", "evaluator"), member("r", "reviewer"), member("i", "intent-checker"), member("p", "project-manager")] }).map(item => item.role),
     ["project-manager", "intent-checker", "reviewer", "evaluator", "delivery"]);
 });

@@ -1,4 +1,4 @@
-import { searchAttempts } from "@infinite/attention";
+import { briefText, briefWrittenAt, chooseTeamBrief, orderedTeamMembers, searchAttempts, summaryMember, type TeamBriefStatus } from "@infinite/attention";
 import { recommendationLine, type QuestionRecommendation } from "./question-recommendation.js";
 import { orderTeamWaitReasons } from "./team-wait-reasons.js";
 
@@ -78,61 +78,11 @@ export function teamWatchFrame(previous: string | null, next: string, tty: boole
   return `${next}\n`;
 }
 
-export type TeamBriefStatus = {
-  state?: string;
-  error?: string;
-  summary?: {
-    engine?: string;
-    text?: string;
-    at?: string;
-    repository?: {
-      generatedAt?: string;
-      brief?: {
-        summary?: string;
-        architecture?: { text?: string }[];
-        review?: { priority?: string; area?: string; why?: string; question?: string }[];
-        changes?: { text?: string }[];
-        checks?: { text?: string }[];
-        guidance?: { basis?: string; text?: string }[];
-        unknowns?: string[];
-      };
-    };
-  };
-};
 export type TeamBriefRow = { sessionId: string; status: TeamBriefStatus; fetchError?: string };
 
 export function failedTeamBriefRow(sessionId: string, error: string, previous: TeamBriefRow[] = []): TeamBriefRow {
   const prior = previous.find(row => row.sessionId === sessionId && row.status.summary);
   return prior ? { ...prior, fetchError: error } : { sessionId, status: { state: "unknown", error }, fetchError: error };
-}
-
-const roleRank = ["project-manager", "intent-checker", "scout", "implementer", "integrator", "reviewer", "evaluator", "judge", "delivery"];
-
-export function orderedTeamMembers(team: any): any[] {
-  const revision = team?.revision;
-  const members = Array.isArray(team?.members) ? team.members : [];
-  return [...members].sort((left, right) => {
-    const rank = (member: any) => {
-      const role = roleRank.indexOf(member?.role);
-      return [
-        member?.revision === revision ? 0 : 1,
-        member?.status === "running" || member?.status === "waiting" ? 0 : 1,
-        role < 0 ? roleRank.length : role,
-      ];
-    };
-    const a = rank(left);
-    const b = rank(right);
-    for (let index = 0; index < a.length; index += 1) if (a[index] !== b[index]) return a[index]! - b[index]!;
-    return clean(left?.title).localeCompare(clean(right?.title)) || clean(left?.memberId).localeCompare(clean(right?.memberId));
-  });
-}
-
-function briefBody(status: TeamBriefStatus | undefined): string {
-  return clean(status?.summary?.repository?.brief?.summary || status?.summary?.text).trim();
-}
-
-function briefWhen(status: TeamBriefStatus | undefined): string {
-  return status?.summary?.repository?.generatedAt || status?.summary?.at || "";
 }
 
 export function briefTime(iso: string, now?: number): string {
@@ -143,20 +93,6 @@ export function briefTime(iso: string, now?: number): string {
   const minutes = Math.max(0, Math.round((now - time) / 60000));
   const age = minutes < 1 ? "just now" : minutes < 60 ? `${minutes} min ago` : minutes < 48 * 60 ? `${Math.round(minutes / 60)} h ago` : `${Math.round(minutes / 1440)} d ago`;
   return `${stamp} (${age})`;
-}
-
-export function chooseTeamBrief(rows: { sessionId: string; status: TeamBriefStatus }[], coordinatorSessionId?: string) {
-  const written = rows.filter(row => briefBody(row.status));
-  const coordinator = rows.find(row => row.sessionId === coordinatorSessionId);
-  const coordinatorText = written.find(row => row.sessionId === coordinatorSessionId);
-  if (coordinatorText) return coordinatorText;
-  const newest = [...written].sort((left, right) => briefWhen(right.status).localeCompare(briefWhen(left.status)))[0];
-  return newest ?? coordinator ?? rows[0];
-}
-
-export function summaryMember(team: any) {
-  const current = orderedTeamMembers(team).filter(member => member?.revision === team?.revision);
-  return current.find(member => member?.role === "project-manager") ?? current[0] ?? orderedTeamMembers(team)[0];
 }
 
 function section(lines: string[], title: string, items: (string | string[])[], numbered = false) {
@@ -205,7 +141,7 @@ export function teamHeading(team: any, view: string) {
 
 export function canAskForBrief(team: any, rows: { sessionId: string; status: TeamBriefStatus }[]) {
   const chosen = chooseTeamBrief(rows, summaryMember(team)?.sessionId);
-  return Boolean(chosen && !briefBody(chosen.status) && (chosen.status.state === "empty" || chosen.status.state === "failed"));
+  return Boolean(chosen && !briefText(chosen.status) && (chosen.status.state === "empty" || chosen.status.state === "failed"));
 }
 
 export function teamSummaryText(team: any, rows: { sessionId: string; status: TeamBriefStatus }[], checkedAt = "", interactive = false, now?: number, repainted = false): string {
@@ -218,9 +154,9 @@ export function teamSummaryText(team: any, rows: { sessionId: string; status: Te
   const chosen = chooseTeamBrief(rows, coordinator?.sessionId);
   const member = orderedTeamMembers(team).find(item => item?.sessionId === chosen?.sessionId) ?? coordinator;
   const brief = chosen?.status.summary?.repository?.brief;
-  const text = briefBody(chosen?.status);
+  const text = briefText(chosen?.status);
   const label = brief || chosen?.status.summary?.engine === "jevcode" ? "BRIEF" : "SESSION SUMMARY";
-  const when = briefWhen(chosen?.status);
+  const when = briefWrittenAt(chosen?.status);
   lines.push("", [label, member ? roleNames[member.role] ?? short(member.role, 24) : "", when ? briefTime(when, now) : ""].filter(Boolean).join(" · "));
   if (!text) {
     const pending = chosen?.status.state === "pending" || chosen?.status.state === "running";

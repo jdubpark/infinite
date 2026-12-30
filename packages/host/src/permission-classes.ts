@@ -208,7 +208,7 @@ export function readRequest(request: PermissionRequest, resolvePath?: PathResolv
       : typeof input.command === "string" ? input.command : request.action;
     const reading = readShell(source, cwd, real, depth);
     for (const reason of reading.opaqueReasons) reasons.add(reason);
-    commands.push(...reading.commands);
+    for (const command of reading.commands) commands.push(command);
     reach(commands, targets, unresolved);
     for (const line of reading.rawLines) {
       const found: Target[] = [];
@@ -449,10 +449,11 @@ const CLASS_RULES: readonly ClassRule[] = [
       const destructive = reading.commands.filter(command => destructiveCommand(command, loose));
       if (!request.destructive && !destructive.length) return false;
       const scope = destructive.length ? destructive : reading.commands;
+      const outside = new Set(reading.targets.filter(target => !insideSession(request, target.path)).map(target => target.word));
       const paths: string[] = [];
       for (const command of scope) {
         const base = command.cwdUnknown ? undefined : command.cwd ?? request.requester.sessionRoot;
-        for (const target of reading.targets) if (command.words.includes(target.word) || command.redirects.some(redirect => redirect.target === target.word)) paths.push(target.path);
+        if (command.words.some(word => outside.has(word)) || command.redirects.some(redirect => outside.has(redirect.target))) return true;
         const gitDirectory = command.name !== "git" ? undefined
           : command.argv.includes("-C") ? resolveWord(command.argv[command.argv.indexOf("-C") + 1] ?? "", base, reading.resolve) ?? base : base;
         if (gitDirectory !== undefined) paths.push(gitDirectory);
@@ -529,8 +530,7 @@ function embeddedCommand(request: PermissionRequest, reading: RequestReading, fa
   let readings = 0;
   let unread = false;
   const queue = reading.commands.map(command => ({ command, layer: 0 }));
-  for (let item = queue.shift(); item; item = queue.shift()) {
-    const { command, layer } = item;
+  for (const { command, layer } of queue) {
     if (command.cwdUnknown || NEVER_RUN.has(command.name) || command.argv.length < 2) continue;
     if (command.argv.length > limits.words) { unread = true; continue; }
     const candidates: Array<{ source: string; depth: number }> = [];

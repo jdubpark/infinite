@@ -23,6 +23,7 @@ export interface ShellReading {
 type Token = { kind: "word"; text: string; expands: boolean } | { kind: "op"; text: string };
 
 export const MAX_SHELL_DEPTH = 3;
+const MAX_DIRECTORY_LENGTH = 4_096;
 
 const SEPARATORS = new Set([";", "&&", "||", "|", "|&", "&", "\n", "(", ")"]);
 const REDIRECTS = new Set([">", ">>", "<", ">|", "&>", "&>>", "<>", ">&", "<&", "<<<"]);
@@ -315,7 +316,7 @@ function changeDirectory(command: SimpleCommand, directory: Directory, real: Pat
   if (command.name === "cd" && operands.length === 0) return { path: "~", unknown: false };
   const target = operands.length === 1 && !/^[-+]/.test(operands[0]) && command.name !== "popd" ? operands[0] : undefined;
   const path = target === undefined || directory.unknown ? undefined : resolveWord(target, directory.path, real);
-  if (path !== undefined) return { path, unknown: false };
+  if (path !== undefined && path.length <= MAX_DIRECTORY_LENGTH) return { path, unknown: false };
   reasons.add("unresolved-directory");
   return { unknown: true };
 }
@@ -497,7 +498,7 @@ function build(tokens: Token[], reasons: Set<string>, directory: Directory, real
       if (wrapper.body?.has(words[start]?.text ?? "")) { hasBody = true; shellBody = words[start + 1]; start += 2; }
     }
     if (hasBody) {
-      if (wrapper.bodyOnly) writes.push(...words.slice(start).map(word => word.text));
+      if (wrapper.bodyOnly) for (const word of words.slice(start)) writes.push(word.text);
       start = words.length;
       if (shellBody && !shellBody.expands) body = shellBody.text;
       else reasons.add("inline-shell");

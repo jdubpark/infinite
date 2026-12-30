@@ -25,7 +25,7 @@ import type {
   PermissionReviewContext,
 } from "../packages/host/src/permission-agent-types.js";
 import { PermissionReviewHeld } from "../packages/host/src/permission-agent-types.js";
-import { requesterNotice, type RejectCode } from "../packages/host/src/permission-policy.js";
+import { INTERRUPT_CLASSES, requesterNotice, type RejectCode } from "../packages/host/src/permission-policy.js";
 import type { ProjectGroup, ProjectGroupList } from "../packages/host/src/project-group-types.js";
 import type { Config, Project } from "../packages/host/src/types.js";
 import { TeamError } from "../packages/host/src/team-workspace.js";
@@ -82,7 +82,10 @@ class FakeCore implements PermissionAgentCore {
   binding() { return this.rules; }
   readiness() { return { ready: this.ready, reasons: this.ready ? [] : ["No strong profile is configured."] }; }
   familyOf(profile: { provider: string; model?: string }) { return profile.model ? this.families[profile.model] : undefined; }
-  classify(request: PermissionRequest) { return this.classes.get(request.action); }
+  classify(request: PermissionRequest, interruptClasses: readonly string[] = INTERRUPT_CLASSES) {
+    const match = this.classes.get(request.action);
+    return match && interruptClasses.includes(match.interruptClass) ? match : undefined;
+  }
   qualify(request: PermissionRequest): PermissionQualification {
     const shape = request.shape;
     if (!shape.completeEvidence) return { qualified: false, reason: "incomplete-evidence" };
@@ -240,7 +243,13 @@ test("no request is decided for a project with no delegation, after a revoke, or
   assert.deepEqual(f.pipeline.serves("alpha-app"), { served: true });
   f.core.ready = false;
   assert.deepEqual(await f.pipeline.decide(request()), { kind: "not-served", reason: "not-ready" });
-  assert.equal(f.pipeline.classOf(request({ action: "deploy production" })), undefined);
+  const { delegation } = f, read = delegation.coverage;
+  for (const coverage of [read, () => { throw new Error("unreadable"); }]) {
+    delegation.coverage = coverage;
+    assert.deepEqual(f.pipeline.classOf(request({ action: "deploy production" })), { interruptClass: "production-or-staging", rule: "delivery-command" }, "the class rules need no replay and no owner record");
+    assert.equal(f.pipeline.classOf(request()), undefined);
+  }
+  delegation.coverage = read;
   f.core.ready = true;
 
   f.revoke();

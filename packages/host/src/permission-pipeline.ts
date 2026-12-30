@@ -260,9 +260,13 @@ export class HostPermissionPipeline implements PermissionPipeline {
   }
 
   classOf(request: PermissionRequest): PermissionClassMatch | undefined {
-    const result = this.coverage(request.requester.projectId);
-    if (!result.served) return undefined;
-    return this.core.classify(request, result.coverage.interruptClasses);
+    let classes: readonly string[] = INTERRUPT_CLASSES;
+    try {
+      const coverage = this.delegation.coverage(request.requester.projectId);
+      if (!coverage.covered) return undefined;
+      classes = coverage.interruptClasses;
+    } catch {}
+    return this.core.classify(request, classes);
   }
 
   async decide(request: PermissionRequest, options: PermissionDecideOptions = {}): Promise<PermissionOutcome> {

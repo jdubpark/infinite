@@ -4,9 +4,9 @@ import { matchDestructive } from "@infinite/attention";
 import type { PermissionClassMatch, PermissionQualification, PermissionRequest } from "./permission-agent-types.js";
 import type { InterruptClass } from "./permission-policy.js";
 import { canonicalJson } from "./evidence/crypto.js";
-import { MAX_SHELL_DEPTH, quoteWord, readShell, remoteOperand, resolveWord, type PathResolver, type SimpleCommand } from "./permission-shell.js";
+import { MAX_SHELL_DEPTH, quoteWord, RAW_LINE_LIMITS, readShell, remoteOperand, resolveWord, type PathResolver, type SimpleCommand } from "./permission-shell.js";
 
-export const CLASS_RULES_VERSION = 9;
+export const CLASS_RULES_VERSION = 10;
 
 export const PERMISSION_CLASS_LISTS = {
   hostReleaseCommands: [
@@ -527,7 +527,7 @@ function embeddedCommand(request: PermissionRequest, reading: RequestReading, fa
     return known.get(path);
   });
   const seen = new Set<string>();
-  let readings = 0;
+  let readings = 0, parts = 0;
   let unread = false;
   const queue = reading.commands.map(command => ({ command, layer: 0 }));
   for (const { command, layer } of queue) {
@@ -556,6 +556,7 @@ function embeddedCommand(request: PermissionRequest, reading: RequestReading, fa
       const match = matchRule(CLASS_RULES, candidate, facts, candidateReading);
       if (match && !match.raw) return "found";
       if (match) unread = true;
+      if ((parts += candidateReading.raw.length) > RAW_LINE_LIMITS.readings) return "unread";
       if (candidateReading.opaqueReasons.some(reason => RUNS_UNREAD_CODE.has(reason))) unread = true;
       if (layer + 1 < limits.layers) for (const inner of candidateReading.commands) queue.push({ command: inner, layer: layer + 1 });
     }

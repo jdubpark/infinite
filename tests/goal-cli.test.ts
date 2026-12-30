@@ -339,7 +339,7 @@ test("every goal and mission time command works on a real host, directly and thr
     assert.match(await ok("goal", "status", id), /Recorded outcome: inconclusive · The trial ended/);
     assert.match(await ok("goal", "list"), new RegExp(`${id}  cancelled  Keep the docs correct`));
     assert.match((await run("goal", "pause", randomUUID())).err, /This goal does not exist\./);
-    assert.match((await run("goal", "record", id, "--every", "60")).err, /Usage: infinite goal start/);
+    assert.match((await run("goal", "record", id, "--every", "60")).err, kind === "relay" ? /requires a direct connection/ : /Usage: infinite goal start/);
 
     const missionId = /Started mission (\S+) in docs/.exec(await ok("start", "--project", "docs", "--minutes", "30", "Write the guide"))?.[1] ?? "";
     const mission = async () => (await host.fetchApi(`/missions/${missionId}`)).body as Mission;

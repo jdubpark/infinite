@@ -43,7 +43,7 @@ export function UnderstandingSummary({ connection, team }: { connection: Connect
     }));
     return { rows, at: Date.now() };
   }, 4000, [connection, targets]);
-  const rows = withAskedBrief(poll.data?.rows ?? [], asked);
+  const rows = withAskedBrief(poll.data?.rows ?? [], asked, targets.split(","));
   const chosen = chooseTeamBrief(rows, summaryMember(team)?.sessionId);
   const member = team.members.find(item => item.sessionId === chosen?.sessionId);
   const brief = chosen?.status.summary?.repository?.brief;

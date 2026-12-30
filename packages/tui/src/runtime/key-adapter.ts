@@ -1,3 +1,4 @@
+import type { SwarmModel } from "@infinite/attention/swarm";
 import { segmentGraphemes } from "../render/cell.js";
 import {
   resolveInputAction,
@@ -13,12 +14,15 @@ import type {
   DecisionKeyInput,
   OverlayState,
   PtyHandoffRequest,
+  SelectedTarget,
   SessionSubTab,
   SystemSubTab,
   TeamSubTab,
   WorkbenchAction,
   WorkbenchState,
 } from "../state/types.js";
+import { selectedSession } from "../views/sessions.js";
+import { selectedSwarmRow, swarmRows } from "../views/swarm-rows.js";
 
 const SPECIAL_KEY_TO_DOM: Readonly<Record<string, string>> = {
   enter: "Enter",
@@ -748,4 +752,18 @@ export function selectedBoardItem(state: WorkbenchState) {
     projectFilterId: state.board.projectFilterId,
   });
   return items[state.board.selectedIndex];
+}
+
+export function selectedTarget(state: WorkbenchState, swarm: SwarmModel | undefined): SelectedTarget | undefined {
+  const deep = currentDeepView(state);
+  if (deep?.kind === "team") return { kind: "team", ids: [deep.teamId] };
+  if (deep?.kind === "mission") return { kind: "mission", ids: [deep.missionId] };
+  if (deep?.kind === "session") return { kind: "session", ids: [deep.sessionId] };
+  if (state.activeWorkspace === "swarm") return swarm && selectedSwarmRow(state, swarmRows(state, swarm))?.target;
+  if (state.activeWorkspace === "sessions") {
+    const session = selectedSession(state);
+    return session && { kind: "session", ids: [session.id] };
+  }
+  const item = state.activeWorkspace === "board" ? selectedBoardItem(state) : undefined;
+  return item && item.kind !== "goal" ? { kind: item.kind, ids: [item.id] } : undefined;
 }

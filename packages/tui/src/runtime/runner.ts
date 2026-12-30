@@ -14,7 +14,7 @@ import {
 import { LiveSyncEngine } from "../state/sync.js";
 import type {
   DeepView, DeviceRole, FreshnessState, MutationEntry, OverlayState,
-  ProjectGroupSummary, PtyHandoffRequest, SessionSummary, WorkbenchAction,
+  ProjectGroupSummary, PtyHandoffRequest, SelectedTarget, SessionSummary, WorkbenchAction,
   WorkbenchApi, WorkbenchState, WorkspaceId,
 } from "../state/types.js";
 import { osc52CopySequence } from "../terminal/clipboard.js";
@@ -27,6 +27,7 @@ import {
 import { resolveTheme, type Theme, type ThemePreference } from "../theme/tokens.js";
 import type { FrameRenderOutput } from "../views/frame.js";
 import { haltProblems, type InspectorDataBundle, type PaneScroll } from "../views/inspector-helpers.js";
+import { selectedSession, shownSessions } from "../views/sessions.js";
 import { selectedSwarmRow, swarmRows } from "../views/swarm-rows.js";
 import { TEAM_BOARD_SPLIT_WIDTH } from "../views/team.js";
 import type { BoardItemMeta, HostStatusSummary, ViewRenderContext } from "../views/view-types.js";
@@ -35,7 +36,7 @@ import { DecisionFrames, resolveUncertainReceipt, type DecisionFrame, type Drawn
 import { DetailLoader, type SwarmReader, type TeamBriefRules } from "./detail-loader.js";
 import { mapSession } from "./detail-mapping.js";
 import {
-  adaptInputEvent, selectedBoardItem, type AdaptedRuntimeEffect,
+  adaptInputEvent, selectedTarget, type AdaptedRuntimeEffect,
 } from "./key-adapter.js";
 import { PaneScroller } from "./pane-scroll.js";
 import {
@@ -502,6 +503,11 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
 
   const setStatus = (message: string | null) => dispatch({ type: "set-status-message", message });
 
+  const openItem = (kind: SelectedTarget["kind"], id: string) => dispatch({
+    type: "push-deep-view",
+    view: kind === "team" ? { kind, teamId: id, tab: "board" } : kind === "mission" ? { kind, missionId: id } : { kind, sessionId: id, tab: "chat" },
+  });
+
   const syncComposerTriggerOverlay = () => {
     const trigger = composer.getTrigger();
     const top = topOverlay(state);
@@ -731,11 +737,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         if (outcome.kind === "workspace") { dispatch({ type: "navigate-workspace", workspace: outcome.workspace }); return; }
         if (outcome.kind === "slash") { runSlashInput(outcome.command); return; }
         if (outcome.kind === "project") { dispatch({ type: "set-active-project", projectId: outcome.projectId }); return; }
-        if (outcome.kind === "open") {
-          if (outcome.itemKind === "team") dispatch({ type: "push-deep-view", view: { kind: "team", teamId: outcome.id, tab: "board" } });
-          else if (outcome.itemKind === "mission") dispatch({ type: "push-deep-view", view: { kind: "mission", missionId: outcome.id } });
-          else dispatch({ type: "push-deep-view", view: { kind: "session", sessionId: outcome.id, tab: "chat" } });
-        }
+        if (outcome.kind === "open") openItem(outcome.itemKind, outcome.id);
         return;
       }
       case "confirm-submit": handleConfirmOverlaySubmit(effect.overlay); return;
@@ -745,18 +747,13 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         if (deep?.kind === "mission") {
           const sub = state.missionView.snapshot?.subtasks[state.missionView.selectedSubtaskIndex];
           if (sub?.child.kind === "linked" && sub.child.missionId === deep.missionId && sub.child.projectId === sub.repoProjectId) {
-            dispatch({ type: "push-deep-view", view: { kind: "team", teamId: sub.child.runId, tab: "board" } });
+            openItem("team", sub.child.runId);
           } else dispatch({ type: "mission-toggle-detail" });
           return;
         }
-        if (state.activeWorkspace === "board") {
-          const item = selectedBoardItem(state);
-          if (item?.kind === "team") dispatch({ type: "push-deep-view", view: { kind: "team", teamId: item.id, tab: "board" } });
-          else if (item?.kind === "mission") dispatch({ type: "push-deep-view", view: { kind: "mission", missionId: item.id } });
-          else if (item?.kind === "session") dispatch({ type: "push-deep-view", view: { kind: "session", sessionId: item.id, tab: "chat" } });
-        } else if (state.activeWorkspace === "sessions" && state.sessions.selectedSessionId) {
-          dispatch({ type: "push-deep-view", view: { kind: "session", sessionId: state.sessions.selectedSessionId, tab: "chat" } });
-        }
+        const target = selectedTarget(state, details.data(state).swarm?.model);
+        if (target?.ids.length === 1) openItem(target.kind, target.ids[0]!);
+        else if (target) dispatch({ type: "navigate-workspace", workspace: "sessions" });
         return;
       }
       case "open-source": {
@@ -772,22 +769,16 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         const active = activeQueueDecision(state.decisions);
         if (!active) return;
         if (topOverlay(state)?.kind === "decision-inline") dispatch({ type: "pop-overlay" });
-        if (active.kind === "team") dispatch({ type: "push-deep-view", view: { kind: "team", teamId: active.origin.id, tab: "board" } });
-        else if (active.kind === "mission") dispatch({ type: "push-deep-view", view: { kind: "mission", missionId: active.origin.id } });
-        else dispatch({ type: "push-deep-view", view: { kind: "session", sessionId: active.origin.id, tab: "chat" } });
+        openItem(active.kind, active.origin.id);
         return;
       }
       case "answer-inline": {
-        const deep = currentDeepView(state);
-        const target = deep?.kind === "team" ? { kind: "team" as const, id: deep.teamId }
-          : deep?.kind === "mission" ? { kind: "mission" as const, id: deep.missionId }
-          : deep?.kind === "session" ? { kind: "session" as const, id: deep.sessionId }
-          : (() => { const item = selectedBoardItem(state); return item && item.kind !== "goal" ? { kind: item.kind, id: item.id } : null; })();
+        const target = selectedTarget(state, details.data(state).swarm?.model);
         if (!target) return;
-        const matched = state.decisions.decisions.find(d => d.kind === target.kind && d.origin.id === target.id);
+        const matched = state.decisions.decisions.find(d => d.kind === target.kind && target.ids.includes(d.origin.id));
         if (!matched) { dispatch({ type: "set-status-message", message: "No open decision for the selected item." }); return; }
         state = { ...state, decisions: { ...state.decisions, activeKey: matched.key, selectedAnswers: [], destructiveConfirm: null } };
-        dispatch({ type: "push-overlay", overlay: { kind: "decision-inline", decisionKey: matched.key, targetKind: target.kind, targetId: target.id, revision: answerRevision(matched) } });
+        dispatch({ type: "push-overlay", overlay: { kind: "decision-inline", decisionKey: matched.key, targetKind: matched.kind, targetId: matched.origin.id, revision: answerRevision(matched) } });
         return;
       }
       case "custom-answer": dispatch({ type: "set-focus-area", focus: "composer" }); return;
@@ -814,10 +805,8 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         return;
       }
       case "sessions-move": {
-        const items = state.sessions.items;
-        if (!items.length) return;
-        const idx = items.findIndex(item => item.id === state.sessions.selectedSessionId);
-        dispatch({ type: "sessions-select", sessionId: items[Math.max(0, Math.min(items.length - 1, (idx < 0 ? 0 : idx) + effect.offset))]!.id });
+        const items = shownSessions(state), selected = selectedSession(state);
+        if (selected) dispatch({ type: "sessions-select", sessionId: items[Math.max(0, Math.min(items.length - 1, items.indexOf(selected) + effect.offset))]!.id });
         return;
       }
       case "swarm-move": {

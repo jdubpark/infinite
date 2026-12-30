@@ -1,18 +1,25 @@
 import { AuthorityFenceError } from "../authority/types.js";
-import type { ConformanceTracer } from "../conformance/trace.js";
+import { NOOP_TRACER, type ConformanceTracer } from "../conformance/trace.js";
+import { LaunchHeldError } from "../host-load.js";
 import { retrySprite, SpritesHttpError } from "./api.js";
 import { GoldenBuildError } from "./golden-recipe.js";
 import { memberCommands, SpriteLockdownError, unlockFork } from "./guest-boot.js";
-import { forkMember, MEMBER_SERVICE, runnerFailure, SpriteConnectorHeld, SpriteSetupError, startMember, writeLaunch, type BeforeStart } from "./launch-guest.js";
+import {
+  assertSpriteIdlePolicy, forkMember, MEMBER_SERVICE, probeStarted, runnerDirectory, runnerFailure,
+  SpriteConnectorHeld, SpriteSetupError, startMember, writeLaunch, type BeforeStart,
+} from "./launch-guest.js";
 import { SPRITE_PATH, type SpriteStarted } from "./launch-spec.js";
 import {
   launchId, launchRequestSchema, type LaunchOperation, type LaunchOwner, type LaunchRequest, type PendingLaunch,
   type SpriteLaunchStore,
 } from "./launch-store.js";
+import { LEGACY_LINK_VERSION, LINK_VERSION } from "./link-protocol.js";
 import { seedRepository, type OpenSeed } from "./seed.js";
 import type { SpriteHost } from "./service.js";
 import { assertSpriteOwner, SpriteOwnershipError } from "./sweep.js";
-import { SpriteExecError, type SpriteHoldCause } from "./types.js";
+import { SpriteExecError, type SpriteHoldCause, type SpriteIdlePolicy } from "./types.js";
+
+export class SpriteLaunchDeferredError extends LaunchHeldError {}
 
 export interface SpriteDispatchPermit {
   readonly signal?: AbortSignal;
@@ -48,8 +55,22 @@ function failed({ owner, name }: PendingLaunch, reason: string, cleanup: Failure
   return { owner, name, phase: "failed", reason, cleanup };
 }
 
+function startedOperation(op: PendingLaunch, record: SpriteStarted): Extract<LaunchOperation, { phase: "started" }> {
+  const linkVersion = op.linkVersion ?? (record.attempt !== undefined ? LINK_VERSION : LEGACY_LINK_VERSION);
+  return {
+    phase: "started",
+    owner: op.owner,
+    name: op.name,
+    record,
+    linkVersion,
+    provider: op.spec.provider,
+    ...(op.spec.watchdog ? { watchdog: op.spec.watchdog } : {}),
+  };
+}
+
 export class SpriteLaunches {
   private readonly running = new Map<string, Promise<LaunchResult>>();
+  private readonly deferred = new Set<string>();
   private recovery?: Promise<void>;
   private retry?: NodeJS.Timeout;
   private monitoring = false;
@@ -82,8 +103,29 @@ export class SpriteLaunches {
     const { ledger, launches } = this.host;
     if (launches.active.has(name)) return true;
     const record = ledger.get(name);
-    return record?.state === "creating" && (!launches.recovered ||
-      (record.owner.kind === "team-member" && this.store.quarantined(record.owner)));
+    if (!record || record.state === "retiring" || record.state === "deleted") {
+      this.deferred.delete(name);
+      return false;
+    }
+    if (this.deferred.has(name)) {
+      if (record.owner.kind === "team-member") {
+        const op = this.store.get(record.owner);
+        if (op && op.name === name && (op.phase === "started" || op.phase === "failed")) {
+          this.deferred.delete(name);
+          return false;
+        }
+      }
+      return true;
+    }
+    if (record.state === "creating") {
+      return !launches.recovered || (record.owner.kind === "team-member" && this.store.quarantined(record.owner));
+    }
+    if (record.state === "live" && record.owner.kind === "team-member") {
+      if (this.store.quarantined(record.owner)) return true;
+      const op = this.store.get(record.owner);
+      if (op && op.name === name && op.phase !== "started" && op.phase !== "failed") return true;
+    }
+    return false;
   }
 
   async launch(input: LaunchRequest): Promise<LaunchResult> {
@@ -97,13 +139,21 @@ export class SpriteLaunches {
     if (image?.state !== "live" || !image.golden) throw new Error("Missing golden Sprite");
     const { user, commit, checkpoint } = image.golden;
     if (spec.user.uid !== user.uid || spec.user.gid !== user.gid) throw new Error("Invalid Sprite agent identity");
-    const reservation = gate.reserve(owner);
+    const idlePolicy: SpriteIdlePolicy = request.data.idlePolicy ?? { mode: "off" };
+    const reservation = gate.reserve(owner, { substrateIdle: idlePolicy.mode === "suspend" });
     if (!reservation.admitted) return { status: "held", cause: reservation.cause, reason: reservation.detail };
     const { name } = reservation.record;
     ledger.bindSource(name, source);
     const env = { ...spec.env, PATH: SPRITE_PATH };
     return this.run({
-      ...request.data, name, spec: { ...spec, env, user }, checkpoint, goldenCommit: commit, phase: "reserved",
+      ...request.data,
+      name,
+      idlePolicy,
+      spec: { ...spec, env, user },
+      checkpoint,
+      goldenCommit: commit,
+      phase: "reserved",
+      linkVersion: LINK_VERSION,
     }, true);
   }
 
@@ -154,10 +204,14 @@ export class SpriteLaunches {
       while (operation.phase !== "failed" && operation.phase !== "started") {
         const current: PendingLaunch = operation;
         try {
-          if (!fresh && current.phase !== "reserved") await this.options.assertRuntime?.(current.source);
-          operation = await this.advance(current);
+          if (!fresh && current.phase !== "reserved" && current.phase !== "written") await this.options.assertRuntime?.(current.source);
+          operation = await this.advance(current, fresh);
           fresh = true;
         } catch (error) {
+          if (error instanceof SpriteLaunchDeferredError) {
+            this.deferred.add(name);
+            throw error;
+          }
           if (current.phase === "written" && error instanceof SpriteConnectorHeld) return { status: "held", cause: "connector", reason: error.reason };
           const service = current.phase === "written";
           const safe = error instanceof SpritesHttpError || error instanceof SpriteOwnershipError || error instanceof SpriteLockdownError
@@ -169,6 +223,7 @@ export class SpriteLaunches {
         }
         this.store.save(operation);
       }
+      this.deferred.delete(name);
       if (operation.phase === "started") return { status: "started", name, record: operation.record };
       await this.cleanup(operation);
       return { status: "failed", name, reason: operation.reason };
@@ -177,18 +232,52 @@ export class SpriteLaunches {
     }
   }
 
-  private async advance(op: PendingLaunch): Promise<LaunchOperation> {
+  private async advance(op: PendingLaunch, fresh: boolean): Promise<LaunchOperation> {
     const { name, owner, phase } = op;
     const { ledger, api } = this.host;
     const record = ledger.get(name);
     if (record?.source !== op.source || record.owner.kind !== "team-member" || launchId(record.owner) !== launchId(owner)
       || (record.state !== "live" && !(phase === "reserved" && record.state === "creating")))
       return failed(op, "Sprite reservation no longer active", "none");
+    if (phase === "written" && !fresh) {
+      let member: Awaited<ReturnType<typeof api.getSprite>>;
+      try {
+        member = await retrySprite(() => api.getSprite(name));
+      } catch {
+        throw new SpriteLaunchDeferredError("Could not inspect member Sprite during launch recovery");
+      }
+      if (!member) return failed(op, "Missing member Sprite", "retire");
+      assertSpriteOwner(member, this.host.ownerLabel);
+      let existingService: unknown;
+      try {
+        existingService = await retrySprite(() => api.getService(name, MEMBER_SERVICE));
+      } catch {
+        throw new SpriteLaunchDeferredError("Could not inspect existing Sprite service");
+      }
+      if (existingService) {
+        let started: Awaited<ReturnType<typeof probeStarted>>;
+        try {
+          started = await probeStarted(api, name, runnerDirectory(owner.memberId), this.options.startedTimeoutMs ?? 60_000);
+        } catch {
+          throw new SpriteLaunchDeferredError("Could not read started record for existing Sprite service");
+        }
+        if (!started) throw new SpriteLaunchDeferredError("Existing Sprite service did not confirm started");
+        if (started.k === "failed") return failed(op, started.reason, "service");
+        return startedOperation(op, started);
+      }
+      await this.options.assertRuntime?.(op.source);
+      assertSpriteIdlePolicy(member, op.idlePolicy ?? { mode: "off" });
+      this.options.beforeStart?.(op.owner, op.name, op.spec.provider);
+      const started = await startMember(api, op, this.options.startedTimeoutMs ?? 60_000, this.options.beforeStart);
+      if (!started) return failed(op, await runnerFailure(api, name), "service");
+      if (started.k === "failed") return failed(op, started.reason, "service");
+      return startedOperation(op, started);
+    }
     if (phase !== "reserved") {
       const member = await retrySprite(() => api.getSprite(name));
       if (!member) return failed(op, "Missing member Sprite", "retire");
       assertSpriteOwner(member, this.host.ownerLabel);
-      if (member.autoIdle === true) throw new SpriteSetupError("The member Sprite has auto idle enabled");
+      assertSpriteIdlePolicy(member, op.idlePolicy ?? { mode: "off" });
     }
     switch (phase) {
       case "reserved":
@@ -203,8 +292,11 @@ export class SpriteLaunches {
           }
         }
         await this.options.assertRuntime?.(op.source);
-        await forkMember(this.host, op);
-        try { ledger.markLive(name); } catch {
+        await forkMember(this.host, op, "infinite-member", this.options.tracer ?? NOOP_TRACER);
+        try {
+          ledger.markLive(name);
+          ledger.setIdlePolicy(name, op.idlePolicy ?? { mode: "off" });
+        } catch {
           return failed(op, "Sprite reservation could not be marked live", "delete");
         }
         return { ...op, phase: "forked" };
@@ -241,7 +333,7 @@ export class SpriteLaunches {
           const started = await startMember(api, op, this.options.startedTimeoutMs ?? 60_000, this.options.beforeStart, permit);
           if (!started) return failed(op, await runnerFailure(api, name), "service");
           if (started.k === "failed") return failed(op, started.reason, "service");
-          return { phase: "started", owner, name, record: started };
+          return startedOperation(op, started);
         } finally {
           permit?.release();
         }

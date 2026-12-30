@@ -12,6 +12,7 @@ import {
 } from "../packages/host/src/sprites/link-protocol.js";
 import { bootProvider, privateDirectory, providerAccount, providerCommand, providerEvents, readLaunch } from "../packages/host/src/sprites/runner-account.js";
 import { RunnerStore, type RunnerActions } from "../packages/host/src/sprites/runner-store.js";
+import { simulateWatchdog, WATCHDOG_MUTANTS } from "./fixtures/sprite-runner-watchdog-sim.js";
 
 const start = { k: "started", pid: 12, cols: 80, rows: 25 } as const;
 const lost = { k: "x", code: null, signal: null, lost: true, tailComplete: false, drain: "skipped" } as const;
@@ -140,6 +141,16 @@ test("Sprite input order, epoch and durable output survive replays, gaps, torn w
   await simulate(seed);
   for (const [invariant, mutant] of Object.entries(mutations)) {
     await assert.rejects(simulate(seed, mutant), new RegExp(invariant + " seed="));
+  }
+});
+
+test("Sprite v3 watchdog grants, wake grace, truthful drain and post-expiry relaunch refusal hold under seeded faults", async t => {
+  const seed = Number(process.env.SPRITE_RUNNER_SEED ?? 573);
+  t.diagnostic("SPRITE_RUNNER_SEED=" + seed);
+  assert.ok(Number.isSafeInteger(seed));
+  await simulateWatchdog(seed);
+  for (const mutant of WATCHDOG_MUTANTS) {
+    await assert.rejects(simulateWatchdog(seed, mutant), new RegExp(mutant + " seed="));
   }
 });
 

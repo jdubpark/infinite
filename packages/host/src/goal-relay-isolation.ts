@@ -144,13 +144,22 @@ export function relayStartGuard(host: Pick<LauncherHost, "records" | "config" | 
     const stored = host.records.get(owner.runId);
     if (!stored) throw new SpriteSetupError("Missing team assignment before provider start.");
     const member = stored.run.members.find(candidate => candidate.memberId === owner.memberId);
+    if (
+      !member
+      || member.sprite?.name !== name
+      || member.revision !== stored.run.revision
+      || member.status !== "queued"
+      || stored.halt
+      || ["paused", "cancelled", "blocked", "ready-for-review", "merged", "no-change"].includes(stored.run.status)
+      || provider !== (member.provider ?? stored.run.provider)
+    ) {
+      throw new SpriteSetupError("The team assignment changed or halted before provider start.");
+    }
     if (!stored.run.relayApplied) {
-      if (provider === "codex" || member?.role === "delivery") throw new SpriteSetupError("Missing isolated assignment.");
+      if (provider === "codex" || member.role === "delivery") throw new SpriteSetupError("Missing isolated assignment.");
       return;
     }
-    if (!member || member.sprite?.name !== name || member.status !== "queued" || stored.halt ||
-        provider !== (member.provider ?? stored.run.provider) ||
-        !relayContextReady({ config: host.config, projectId: stored.run.projectId, projectContexts: host.manager.projectContexts }))
+    if (!relayContextReady({ config: host.config, projectId: stored.run.projectId, projectContexts: host.manager.projectContexts }))
       throw new SpriteSetupError("The isolated assignment changed before provider start.");
     try { assertRelayLaunch(stored, member, host.config, host.options?.sprites, host.relayPermissions); }
     catch { throw new SpriteSetupError("The isolated assignment changed before provider start."); }

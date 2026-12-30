@@ -99,7 +99,7 @@ export async function bootProvider(
     return spawn(command, deadline);
   };
   if (!store.lastOut) await store.start(argv, command => start(command, true));
-  else if (!await protect(performance.now() + 10_000, true)) store.append(failedStart("Sandbox lockdown failed"));
+  else if (!store.pendingExpiry && !await protect(performance.now() + 10_000, true)) store.append(failedStart("Sandbox lockdown failed"));
   return start;
 }
 
@@ -125,17 +125,20 @@ export function watchSandbox(
   detach: () => void,
   emit: (event: OutEvent) => void,
   intervalMs = 5000,
+  controller?: { paused: boolean },
 ) {
   let pending = false;
   const check = async () => {
+    if (controller?.paused) return;
     const intact = await sandbox.intact().catch(() => false);
-    if (intact) return;
+    if (intact || controller?.paused) return;
     detach();
     await sandbox.lockdown(performance.now() + 10_000).catch(() => {});
+    if (controller?.paused) return;
     if (intact === false) emit(failedStart("Sandbox changed"));
   };
   const timer = setInterval(() => {
-    if (pending) return;
+    if (pending || controller?.paused) return;
     pending = true;
     void Promise.resolve().then(() => enqueue(check)).catch(() => {
       console.error("Sprite sandbox watchdog failed");

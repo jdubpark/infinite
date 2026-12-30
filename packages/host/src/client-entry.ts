@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { handleClientCommand } from "./client.js";
+import { GOAL_HELP } from "./goal-cli.js";
 import { handleBareTtyEntry } from "./tui-bridge.js";
 
 const cliArgs = process.argv.slice(2);
@@ -49,9 +50,9 @@ infinite permissions log [--rejected] [--raised] [--workspace W] [--since T] [--
 infinite permissions mark DECISION_ID --wrong --note TEXT [--request-id UUID]
 infinite permissions replay (--pilot | --set FILE) [--json] [--request-id UUID]
                                           Measure the permission agent on a labelled set
-infinite start [--project ID] "task"
+infinite start [--project ID] [--minutes N] "task"
 infinite mission status ID [--json] | mission progress ID [--after CURSOR] [--json] | mission watch ID [--json]
-infinite mission answer ID DECISION_ID TEXT | steer ID TEXT | pause|resume|cancel ID
+infinite mission answer ID DECISION_ID TEXT | steer ID TEXT | pause|resume|cancel ID | extend ID MINUTES
 infinite board [--project ID] [--no-mouse]
 infinite tui [--project ID] [--json] [--no-mouse]
 infinite decisions [--project ID] [--json] [--no-mouse]
@@ -68,8 +69,7 @@ infinite routing resume-explore PROJECT
 infinite search status PROJECT [--json]
 infinite search pause PROJECT
 infinite search resume PROJECT
-infinite goal relay ID [--json]             Inspect recorded optimization relay decisions (owner, direct connection)
-infinite goal relay ID --evaluator PATH [--json]  Inspect observed calibration evidence
+${GOAL_HELP}
 infinite signal add --project ID TEXT [--request-id UUID] [--json]
 infinite signal list --project ID [--after SEQ] [--json]
 infinite understand [--workspace ID] [--json]  Read workspace Understanding

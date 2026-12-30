@@ -698,9 +698,11 @@ and a collapsed Ended section, with a composer that targets a project.
   a trailing "Hidden" heading. `infinite projects group NAME REPO...` creates a
   project. `infinite projects rename ID NAME`, `hide ID`, `show ID`, and
   `primary ID HOST_PROJECT_ID` each send one update. `infinite start [--project
-  ID] "task"` creates a mission. Without `--project` it uses the project
+  ID] [--minutes N] "task"` creates a mission. Without `--project` it uses the project
   containing the current checkout and passes that checkout as `checkouts`; with
-  `--project` naming a host project ID it passes that ID. `infinite board` is a
+  `--project` naming a host project ID it passes that ID. `--minutes` sends
+  `maxMinutes`, and `infinite mission extend ID MINUTES` extends the time limit
+  later. `infinite board` is a
   full-screen board with a composer at the bottom.
 - Mac: the sidebar lists projects. Home shows the board and a composer with a
   project picker. Selecting a project filters the board to it.

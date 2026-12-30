@@ -38,7 +38,10 @@ test("a Brief that is loading, unreadable or impossible is not reported as missi
     [[lead], () => ({ state: "failed", error: "The writer stopped." }), "The writer stopped."],
   ] as [object[], () => unknown, string][]) {
     const ui = await openPanels(t, { view: teamBrief, get: path => path === `/teams/${TEAM_A}` ? run(TEAM_A, 3, members) : path === status("s-lead") ? answer() : path === status("s-worker") ? ready("The parser is done.", "2026-12-16T11:00:00Z") : undefined });
-    if (members.length > 1) await waitForCondition(() => ui.reads(status("s-worker")) === 1);
+    if (members.length > 1) {
+      await waitForCondition(() => ui.reads(status("s-worker")) === 1);
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
     await ui.shows("Draft the parser", text);
     assert.ok(!/No Brief yet|The parser is done/.test(ui.screen()), ui.screen());
   }

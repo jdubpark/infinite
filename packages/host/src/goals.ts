@@ -23,6 +23,7 @@ import { addToPendingWake, type SignalReader } from "./signals/types.js";
 import { cadenceDue, classifyCycle, cycleWakeOf, defaultWakeMinGapMinutes, foldedCycles, keptCycles, latestReviewed, maxFailedCycles, restoreWake, runObjectiveLimitBytes, unresolvedOperation, retryableCreationFailure } from "./goal-standing.js";
 import { KEPT_PAUSED, LEFT_AS_IS, LEFT_PAUSED, STILL_HALTED, isHaltReason, pauseFailure, releaseRefusal, type HaltCovers, type HaltHeldBy, type HaltMark, type HaltOutcome } from "./halt/rules.js";
 import { correctionGate, correctionPins, creationGate, creationPins, correctGoalObjective, createGoalObjective, goalObjectiveNote, goalObjectiveView, goalRecordPort, loadGoalObjective, ratingStamp, steerGoalObjective, type ObjectiveUnavailable } from "./objective-goals.js";
+import { cycleMembers } from "@infinite/attention";
 import { cycleLaunch, type PendingLaunch } from "./goal-cycle-launch.js";
 import { beginRelay, confirmRelay, prepareRelay, relayStatus, type RelayJournal } from "./goal-relay-launch.js";
 import { answerProvisional, applyLateVerdict, assertVerdictAnswer, continueGoal, deliveryHold, holdReasonChange, markProvisional, owedStop, provisionalStop, refreshCycleVerdict, verdictFailed, CONTINUE_EVENT, DELIVERY_HOLD_REASON, LATE_RECEIPT_EVENT, PROVISIONAL_EVENT } from "./goal-verdicts.js";
@@ -815,7 +816,7 @@ export class GoalService {
     const fuse = applyFuseReason(goal, this.fuse?.check({ projectId: goal.projectId }));
     if (fuse.changed) { if (fuse.wait) this.event(stored, goal.reason!); this.save(stored); }
     if (fuse.wait) return;
-    await this.prepare(stored, goal.cycles.length + 1, Math.min(60, goal.maxMembers - goal.memberCount));
+    await this.prepare(stored, goal.cycles.length + 1, cycleMembers(goal.maxMembers - goal.memberCount));
   }
   private async prepare(stored: Stored, cycle: number, maxMembers: number, useWake = true) {
     stored.launch = cycleLaunch(stored, this.config, cycle, maxMembers, useWake, text => this.event(stored, text));
@@ -851,7 +852,7 @@ export class GoalService {
     goal.deadlineAt = new Date(startedAt + goal.maxMinutes * 60000).toISOString();
     goal.ceilingAt = new Date(startedAt + (goal.maxTotalMinutes ?? goal.maxMinutes) * 60000).toISOString();
     goal.lineup = structuredClone(this.config.teams!.lineup!);
-    await this.prepare(stored, foldedCycles(goal) + goal.cycles.length + 1, Math.min(60, goal.maxMembers), latest === "current");
+    await this.prepare(stored, foldedCycles(goal) + goal.cycles.length + 1, cycleMembers(goal.maxMembers), latest === "current");
   }
   private holdForTracking(stored: Stored) {
     const reason = trackingHoldReason(stored.goal.linear);

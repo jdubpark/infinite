@@ -31,7 +31,7 @@ import { correctionPinPaths, correctionSchema, inputPinPaths, type CriterionInpu
 import type { PinResolution } from "./objective-ops.js";
 import type { PinReader } from "./pin-reader.js";
 import { objectiveError, recordView, type ObjectiveRecordView } from "./objective-record.js";
-import { fillBounds, goalMetricsRead, pruneMetrics, settleMetrics } from "./goal-metrics.js";
+import { fillBounds, goalMetricsRead, pruneMetrics, settleBestGaps, settleMetrics } from "./goal-metrics.js";
 import { cancelReleasedGoalRun } from "./goal-released-run.js";
 
 type Action = { requestId: string; revision: number };
@@ -54,6 +54,7 @@ type Stored = {
   objectiveRecord?: unknown;
   objectiveNotice?: ObjectiveUnavailable;
   metrics?: unknown; digestOrigin?: GoalDigestOrigin;
+  bestGaps?: unknown;
 };
 const now = () => new Date().toISOString();
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -939,7 +940,9 @@ export class GoalService {
       else this.hold(stored, "blocked", "external-operation", unresolved);
       return;
     }
-    if (cycle.class === "failed" || (cycle.class === "reviewed" && verdictFailed(cycle))) goal.failedCycles = (goal.failedCycles ?? 0) + 1;
+    const head = team?.headCommit;
+    const closer = cycle.class === "reviewed" && settleBestGaps(stored, head, this.teams.reviewedObservations?.(cycle.teamId), head ? this.teams.objectiveTests?.reviewedPins(cycle.teamId, head) : undefined);
+    if (cycle.class === "failed" || (cycle.class === "reviewed" && verdictFailed(cycle) && !closer)) goal.failedCycles = (goal.failedCycles ?? 0) + 1;
     else if (cycle.class !== "excluded") goal.failedCycles = 0;
     if (!["running", "needs-input"].includes(goal.status)) return;
     goal.status = "running"; goal.reason = undefined;

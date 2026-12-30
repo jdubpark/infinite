@@ -130,7 +130,7 @@ function sampleEntries(): EntryHead[] {
       runId: "team-8c21f0ab",
       revision: 2,
       at: "2026-12-16T14:22:09Z",
-      kind: "report",
+      kind: "handoff",
       author: "member",
       authority: "claim",
       authorMemberId: "mem-impl-1",
@@ -211,32 +211,20 @@ function sampleTeamBundle(): InspectorDataBundle {
         "entry-33333333": {
           entryId: "entry-33333333",
           body: {
-            command: { command: "npm", args: ["run", "check"] },
-            status: "passed",
-            exitCode: 0,
-            round: 2,
-            report: {
-              verdict: "approved",
-              summary: "All **inspector** rendering checks passed.",
-              acceptance: [
-                { criterion: "c1", verdict: "pass", evidence: "Verified across 4 viewports" },
-              ],
-            },
-            changedPaths: { paths: ["packages/tui/src/views/team.ts", "packages/tui/src/views/mission.ts"] },
-            output: "PASS tests/tui-views-inspectors.test.ts\nok 1 - team view",
+            done: ["Verified across 4 viewports"],
+            remaining: [],
+            commands: ["npm run check"],
           },
         },
         "entry-11111111": {
           entryId: "entry-11111111",
-          body: { status: "failed", exitCode: 1, output: "lint error on line 12" },
+          body: { command: { command: "npm", args: ["run", "lint"] }, status: "failed", exitCode: 1, output: "lint error on line 12" },
         },
       },
-      memberEvents: {
-        "sess-mem-1": [
-          { at: "2026-12-16T14:28:10Z", text: "Input delivered: run cloud check" },
-          { at: "2026-12-16T14:29:02Z", text: "Signal tool-start: bash" },
-        ],
-      },
+      events: [
+        { at: "2026-12-16T14:28:10Z", text: "Input delivered: run cloud check" },
+        { at: "2026-12-16T14:29:02Z", text: "Signal tool-start: bash" },
+      ],
       brief: {
         state: "ready",
         engine: "jevcode",
@@ -468,7 +456,7 @@ test("Team Inspector renders all 5 sub-tabs, ordered wait reasons, OSC 8 Linear 
             assert.ok(text.includes("[OWNER]"));
             assert.ok(text.includes("Supersedes: entry-11111111"));
             assert.ok(text.includes("npm run check"));
-            assert.ok(text.includes("[PASS]"));
+            assert.ok(text.includes("Verified across 4 viewports"));
             assert.ok(text.includes("packages/tui/src/views/team.ts"));
           }
         } else if (tab === "overview") {
@@ -493,7 +481,7 @@ test("Team Inspector renders all 5 sub-tabs, ordered wait reasons, OSC 8 Linear 
             }
             assert.equal(foundRgb, true, `xterm truecolor fg lost at ${w}x${h} (${theme.name})`);
           }
-          if (h >= 24) assert.ok(text.includes("RECENT CONTROL EVENTS"));
+          if (h >= 24) assert.ok(text.includes("RECENT RUN EVENTS"));
         } else if (tab === "brief") {
           const compactText = text.replace(/\s+/g, " ");
           assert.ok(
@@ -686,7 +674,7 @@ test("Sessions List obeys Title First Rule and Session Detail renders Chat trans
         },
       ],
       files: [
-        { path: "packages/tui/src", kind: "dir" },
+        { path: "packages/tui/src", kind: "directory" },
         { path: "packages/tui/src/views/sessions.ts", kind: "file", size: 4096 },
       ],
       selectedFilePath: "packages/tui/src/views/sessions.ts",
@@ -865,6 +853,7 @@ test("System & Governance view renders all 5 sub-tabs across viewports and theme
             tool: "bash",
             summary: "npm run check",
             sessionId: "a1b2c3d4-1111",
+            raised: false,
           },
           {
             id: "pl-2",
@@ -876,6 +865,7 @@ test("System & Governance view renders all 5 sub-tabs across viewports and theme
             summary: "/etc/hosts",
             sessionId: "a1b2c3d4-1111",
             rejectState: "locked",
+            raised: false,
           },
           {
             id: "pl-3",
@@ -887,6 +877,7 @@ test("System & Governance view renders all 5 sub-tabs across viewports and theme
             summary: "deploy prod",
             sessionId: "a1b2c3d4-1111",
             rateFlagged: true,
+            raised: true,
           },
         ],
       },

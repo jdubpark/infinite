@@ -289,32 +289,32 @@ export function planSlashExecution(
       return {
         kind: "actions",
         actions: [
-          { type: "navigate-workspace", workspace: "system" },
           { type: "system-set-tab", tab: "usage" },
+          { type: "navigate-workspace", workspace: "system" },
         ],
       };
     case "resources":
       return {
         kind: "actions",
         actions: [
-          { type: "navigate-workspace", workspace: "system" },
           { type: "system-set-tab", tab: "resources" },
+          { type: "navigate-workspace", workspace: "system" },
         ],
       };
     case "permissions":
       return {
         kind: "actions",
         actions: [
-          { type: "navigate-workspace", workspace: "system" },
           { type: "system-set-tab", tab: "permissions" },
+          { type: "navigate-workspace", workspace: "system" },
         ],
       };
     case "understand":
       return {
         kind: "actions",
         actions: [
-          { type: "navigate-workspace", workspace: "system" },
           { type: "system-set-tab", tab: "understanding" },
+          { type: "navigate-workspace", workspace: "system" },
         ],
       };
     case "mission": {
@@ -561,8 +561,8 @@ export function planSlashExecution(
       return {
         kind: "actions",
         actions: [
-          { type: "navigate-workspace", workspace: "system" },
           { type: "system-set-tab", tab: "understanding" },
+          { type: "navigate-workspace", workspace: "system" },
         ],
       };
     }
@@ -571,8 +571,8 @@ export function planSlashExecution(
         return {
           kind: "actions",
           actions: [
-            { type: "navigate-workspace", workspace: "system" },
             { type: "system-set-tab", tab: "fuse" },
+            { type: "navigate-workspace", workspace: "system" },
           ],
         };
       }
@@ -622,8 +622,8 @@ export function planSlashExecution(
         return {
           kind: "actions",
           actions: [
-            { type: "navigate-workspace", workspace: "system" },
             { type: "system-set-tab", tab: "fuse" },
+            { type: "navigate-workspace", workspace: "system" },
           ],
         };
       }

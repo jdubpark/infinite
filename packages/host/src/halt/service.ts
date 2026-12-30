@@ -14,7 +14,7 @@ export type HaltState = { haltId: string; at: string; reason?: string; by: strin
 export type HaltView =
   | { readable: false; host?: undefined; projects: [] }
   | { readable: true; host?: HaltState; projects: (HaltState & { projectId: string })[] };
-export type HaltItem = { kind: HaltItemKind; id: string; title: string; reason?: string };
+export type HaltItem = HaltOutcome;
 export type HaltEngageResult = { halt: HaltView; engaged: boolean; paused: HaltItem[]; failed: HaltItem[] };
 export type HaltReleaseResult = { halt: HaltView; released: boolean; resumed: HaltItem[]; notResumed: HaltItem[] };
 
@@ -23,7 +23,6 @@ type EpochsState = { state: "readable"; epochs: HaltEpochs } | { state: "unreada
 
 const RETRY_MS = 60_000;
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-const item = ({ kind, id, title, reason }: HaltOutcome): HaltItem => ({ kind, id, title, ...(reason === undefined ? {} : { reason }) });
 const clip = (outcome: HaltOutcome): HaltOutcome => ({
   ...outcome, id: outcome.id.slice(0, 200), title: outcome.title.slice(0, 500),
   ...(outcome.reason === undefined ? {} : { reason: outcome.reason.slice(0, 4000) }),
@@ -257,16 +256,16 @@ export class HaltService {
   private engageResult(receipt: HaltReceipt): HaltEngageResult {
     return {
       halt: this.view(), engaged: receipt.changed,
-      paused: receipt.outcomes.filter(value => value.result === "paused").map(item),
-      failed: receipt.outcomes.filter(value => value.result === "failed").map(item),
+      paused: receipt.outcomes.filter(value => value.result === "paused"),
+      failed: receipt.outcomes.filter(value => value.result === "failed"),
     };
   }
 
   private releaseResult(receipt: HaltReceipt): HaltReleaseResult {
     return {
       halt: this.view(), released: receipt.changed,
-      resumed: receipt.outcomes.filter(value => value.result === "resumed").map(item),
-      notResumed: receipt.outcomes.filter(value => value.result !== "resumed").map(value => item(value.result === "held" ? { ...value, reason: value.reason ?? STILL_HALTED } : value)),
+      resumed: receipt.outcomes.filter(value => value.result === "resumed"),
+      notResumed: receipt.outcomes.filter(value => value.result !== "resumed").map(value => value.result === "held" ? { ...value, reason: value.reason ?? STILL_HALTED } : value),
     };
   }
 

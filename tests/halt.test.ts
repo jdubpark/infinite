@@ -267,7 +267,7 @@ test("a halt survives a restart, finishes an interrupted pass, and fails closed 
     const kept = await again.release(hostScope, { requestId: randomUUID(), keepPaused: true }, owner);
     assert.equal(kept.released, true);
     assert.deepEqual(kept.resumed, []);
-    assert.deepEqual(kept.notResumed.map(item => [item.id, item.reason]), [[f.run.id, KEPT_PAUSED]]);
+    assert.deepEqual(kept.notResumed.map(item => [item.id, item.result, item.reason]), [[f.run.id, "kept", KEPT_PAUSED]]);
     assert.equal(again.check({ projectId: "fixture" }).state, "clear");
     assert.equal(teams.get(f.run.id).status, "paused");
     assert.equal(teams.get(f.run.id).reason, KEPT_PAUSED, "a kept item no longer claims a halt");

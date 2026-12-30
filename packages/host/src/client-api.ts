@@ -242,7 +242,7 @@ export function createClientApi(config: ClientConfig, clientId = randomUUID()): 
       } else if (response.status === 403) {
         guidance = "This device is not permitted to perform that action.";
       } else {
-        guidance = "Inspect the current state before retrying a mutation.";
+        guidance = (method === "GET" ? detailMessage : undefined) ?? "Inspect the current state before retrying a mutation.";
       }
       const tag = code ? ` (${code}${category ? `: ${category}` : ""})` : "";
       throw new HttpError(response.status, `Host returned HTTP ${response.status}${tag}. ${guidance}`, code, category, retryAfterSeconds);

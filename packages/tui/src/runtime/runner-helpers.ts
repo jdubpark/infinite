@@ -151,18 +151,30 @@ export function resolveTeamMemberSessionId(
   return (active ?? members[0])?.sessionId ?? null;
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
+export function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
 }
 
-function asString(value: unknown): string | undefined {
+export function asRows(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value) ? value.map(asRecord).filter(row => row !== null) : [];
+}
+
+export function asString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
-function asNumber(value: unknown): number | undefined {
+export function asNumber(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function mapUsageTotals(raw: unknown, incomplete: boolean) {
+  const usage = asRecord(raw);
+  const measured = usage !== null && (!incomplete || Boolean(usage.messages));
+  if (!measured) return { measured };
+  const tokens = Object.values(asRecord(usage.tokens) ?? {}).reduce<number>((sum, count) => sum + (asNumber(count) ?? 0), 0);
+  return { measured, tokens, usd: asNumber(usage.cost), unpriced: asNumber(asRecord(usage.pricing)?.unknown) };
 }
 
 export function mapRawTeamToInspectorData(raw: unknown, fallbackId: string): TeamInspectorData | null {
@@ -182,6 +194,7 @@ export function mapRawTeamToInspectorData(raw: unknown, fallbackId: string): Tea
       const memberId = asString(m.memberId);
       if (!memberId) continue;
       const modelProfile = asRecord(m.modelProfile);
+      const partial = asRecord(m.usage)?.coverage === "partial";
       members.push({
         memberId,
         ...(asString(m.sessionId) ? { sessionId: asString(m.sessionId) } : {}),
@@ -198,6 +211,7 @@ export function mapRawTeamToInspectorData(raw: unknown, fallbackId: string): Tea
         ...(asString(m.stoppedReason) ? { stoppedReason: asString(m.stoppedReason) } : {}),
         ...(asString(m.replacedByMemberId) ? { replacedByMemberId: asString(m.replacedByMemberId) } : {}),
         ...(asString(m.replacesMemberId) ? { replacesMemberId: asString(m.replacesMemberId) } : {}),
+        usage: { ...mapUsageTotals(m.usage, partial), partial },
       });
     }
   }
@@ -212,6 +226,7 @@ export function mapRawTeamToInspectorData(raw: unknown, fallbackId: string): Tea
         title: asString(t.title) ?? asString(t.id)!,
         status: asString(t.status) ?? "queued",
         ...(Array.isArray(t.dependsOn) ? { dependsOn: t.dependsOn.filter((v): v is string => typeof v === "string") } : {}),
+        criterionIds: asRecord(t.criterionRefs)?.criteria as string[] | undefined,
         ...(asString(t.memberId) ? { memberId: asString(t.memberId) } : {}),
         ...(asString(t.profileId) ? { profileId: asString(t.profileId) } : {}),
         ...(asString(t.commit) ? { commit: asString(t.commit) } : {}),
@@ -264,32 +279,41 @@ export function mapRawTeamToInspectorData(raw: unknown, fallbackId: string): Tea
     for (const item of rec.checks) {
       const c = asRecord(item);
       if (!c) continue;
+      const command = asRecord(c.command);
       checks.push({
         revision: asNumber(c.revision) ?? (revision ?? 1),
         ...(asNumber(c.round) !== undefined ? { round: asNumber(c.round) } : {}),
         status: asString(c.status) ?? "running",
         ...(asString(c.headCommit) ? { headCommit: asString(c.headCommit) } : {}),
         ...(typeof c.exitCode === "number" || c.exitCode === null ? { exitCode: c.exitCode } : {}),
-        ...(asString(c.command) ? { command: asString(c.command) } : {}),
+        ...(command ? { command: [command.command, ...(Array.isArray(command.args) ? command.args : [])].join(" ") } : {}),
         ...(asString(c.startedAt) ? { startedAt: asString(c.startedAt) } : {}),
         ...(asString(c.finishedAt) ? { finishedAt: asString(c.finishedAt) } : {}),
-        ...(asString(c.outputTail) ? { outputTail: asString(c.outputTail) } : {}),
+        ...(asString(c.output) ? { outputTail: asString(c.output) } : {}),
       });
     }
   }
 
-  const linear = asRecord(rec.linear);
+  const issue = asRecord(asRecord(rec.linear)?.issue), goal = asRecord(rec.goal), assessment = asRecord(rec.assessment), usage = asRecord(rec.usage);
+  const verdicts = new Map(asRows(assessment?.criteria).map(row => [row.id, asString(row.state)]));
+  const unmeasuredMembers = asNumber(usage?.unmeasuredMembers) ?? 0, partialMembers = asNumber(usage?.partialMembers) ?? 0;
   return {
     id,
     title: asString(rec.title) ?? `Team ${id.slice(0, 8)}`,
     ...(asString(rec.objective) ? { objective: asString(rec.objective) } : {}),
-    status: status ?? "working",
+    status: status ?? "",
     revision: revision ?? 1,
     ...(asString(rec.projectId) ? { projectId: asString(rec.projectId) } : {}),
     ...(asString(rec.branch) ? { branch: asString(rec.branch) } : {}),
-    ...(asString(linear?.issueIdentifier) ? { linearId: asString(linear?.issueIdentifier) } : {}),
-    ...(asString(linear?.issueUrl) ? { linearUrl: asString(linear?.issueUrl) } : {}),
+    ...(asString(issue?.identifier) ? { linearId: asString(issue?.identifier) } : {}),
+    ...(asString(issue?.url) ? { linearUrl: asString(issue?.url) } : {}),
     ...(asString(rec.reason) ? { reason: asString(rec.reason) } : {}),
+    criteria: asRows(asRecord(goal?.record)?.criteria).map(row => ({
+      id: String(row.id), statement: asString(row.statement) ?? asString(goal?.successCriteria), provisionalState: verdicts.get(row.id),
+    })),
+    assessmentResult: asString(assessment?.result),
+    ...(usage ? { usageTotal: { ...mapUsageTotals(usage.total, unmeasuredMembers + partialMembers > 0), unmeasuredMembers, partialMembers } } : {}),
+    events: asRows(rec.events).map(event => ({ at: asString(event.at), text: asString(event.text) ?? "" })),
     waitReasons,
     decisions,
     tasks,

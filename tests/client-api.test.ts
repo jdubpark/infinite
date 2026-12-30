@@ -65,6 +65,17 @@ test("ClientApi.json applies the default 15s timeout when omitted and never clam
   });
 });
 
+test("a failed read says why the host refused it and a failed write keeps the advice to look first", async () => {
+  await withServer((_req, res) => {
+    res.writeHead(503, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "The usage ledger is unavailable." }));
+  }, async origin => {
+    const api = createClientApi({ origin, token: "fixture-token" });
+    await assert.rejects(api.json("/usage"), { message: "Host returned HTTP 503. The usage ledger is unavailable." });
+    await assert.rejects(api.json("/usage", {}), { message: "Host returned HTTP 503. Inspect the current state before retrying a mutation." });
+  });
+});
+
 test("ClientApi.json enforces per-call timeoutMs, honors caller AbortSignal, and parses non-OK JSON errors", async t => {
   const timers = new Set<ReturnType<typeof setTimeout>>();
   await withServer((req, res) => {

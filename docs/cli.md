@@ -77,6 +77,8 @@ Running `infinite` with no arguments or `infinite tui` in an interactive termina
 - `1` through `5` switch between `Board`, `Decisions`, `Swarm`, `Sessions`, and `System`.
 - `Ctrl+K` opens the command palette. `?` toggles keybinding help. `Ctrl+B` toggles the project rail.
 - `j`, `k`, `Up`, and `Down` move selection. `Enter` opens the selected item or detail view. `Esc` returns up the navigation stack or closes overlays.
+- In a team's Overview and Checks tabs, a session's Files tab, and the System tabs, `j`, `k`, `Page Up`, `Page Down`, `Home`, `End`, and the wheel scroll the panel. On a team's Board, the page keys scroll the open entry. On System Permissions, `p` changes the filter.
+- An open team, session, or System panel reads its data from the host again after a matching live event. When a read fails, the panel shows the host's reason and keeps the last loaded data. After an action that the host confirmed, the panel clears its data and reads it again.
 - `/` focuses the composer and opens slash completion. `i` focuses the composer. `Shift+Enter` inserts a newline in the composer, and `Enter` submits the current action or steer text.
 - `Ctrl+G` hands off the selected session to a full native PTY attachment (press `Ctrl+]` to return to the workbench). `Ctrl+Y` opens the current detail document in `$PAGER`. `y` copies the active selection or command via OSC 52.
 - In the Decision Queue, `1` through `9` choose an option, `r` selects the recommendation, `Enter` submits, `c` opens a custom answer, `t` hands off terminal-only prompts, `o` opens the source context, and `Shift+A` starts destructive confirmation (`allow` followed by `Enter`).

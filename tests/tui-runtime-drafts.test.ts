@@ -956,6 +956,17 @@ test("a changed receipt keeps the owner's text and says nothing was selected", a
   assert.deepEqual(ui.state().mutations.entries, {});
 });
 
+test("a still-open receipt keeps the request and the owner's text and says the request is open", async t => {
+  const request = sessionPrompt("Would you like to run the following command?", "r1", "$ npm test");
+  const ui = await openWorkbench(t, [request], { reply: { state: "delivered", result: "still-open", seq: 3 } });
+  ui.send("cUse the staging host\r");
+  await waitForCondition(() => ui.state().statusMessage === "The request is still open. Check the terminal.");
+  ui.paint();
+  assert.ok(ui.screen().includes("Use the staging host"));
+  assert.deepEqual(ui.state().decisions.decisions.map(item => item.key), [request.key]);
+  assert.deepEqual(ui.state().mutations.entries, {});
+});
+
 test("an uncertain receipt keeps the owner's text and does not claim delivery", async t => {
   const request = sessionPrompt("Would you like to run the following command?", "r1", "$ npm test");
   const ui = await openWorkbench(t, [request], { reply: { state: "uncertain", result: "closed", seq: 3 } });

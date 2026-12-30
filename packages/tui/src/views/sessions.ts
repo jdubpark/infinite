@@ -21,7 +21,9 @@ import {
   applyStaleDim,
   clipSingleLine,
   drawBriefWithHonestyFooter,
+  drawDetailNotice,
   drawScrollablePane,
+  drawScrolledPane,
   drawSubTabBar,
   formatBytes,
   formatClock,
@@ -29,6 +31,7 @@ import {
   formatStatusBadge,
   makeSpanLine,
   makeTextLine,
+  pendingText,
   sanitizeControlChars,
   sanitizeMultiline,
   type InspectorRenderContext,
@@ -78,6 +81,7 @@ function formatLocationText(
 }
 
 function formatLeaseText(session: SessionSummary): string {
+  if (session.controlHolder === undefined) return "lease:unknown";
   return session.controlHolder
     ? `lease:${sanitizeControlChars(session.controlHolder)}`
     : "lease:unclaimed";
@@ -322,7 +326,7 @@ export function renderSessionsView(grid: CellGrid, rect: Rect, ctx: InspectorRen
   }
 }
 
-function resolveActiveSession(ctx: InspectorRenderContext): SessionSummary {
+function resolveActiveSession(ctx: InspectorRenderContext): { readonly id: string; readonly known?: SessionSummary } {
   const deep = currentDeepView(ctx.state);
   const targetId =
     (deep?.kind === "session" ? deep.sessionId : null) ??
@@ -330,17 +334,9 @@ function resolveActiveSession(ctx: InspectorRenderContext): SessionSummary {
     ctx.state.sessions.selectedSessionId ??
     ctx.state.sessions.items[0]?.id ??
     "unknown";
-  const found = ctx.state.sessions.items.find(item => item.id === targetId);
-  if (found) return found;
-  return {
-    id: targetId,
-    title: `Session ${targetId.slice(0, 8)}`,
-    provider: "claude",
-    projectId: ctx.state.activeProjectId ?? "default",
-    status: "running",
-    executionLocation: "cloud",
-    controlHolder: null,
-  };
+  const detail = ctx.inspectorData?.sessionDetail;
+  const loaded = detail?.sessionId === targetId ? detail.session : undefined;
+  return { id: targetId, known: loaded ?? ctx.state.sessions.items.find(item => item.id === targetId) };
 }
 
 function resolveDeliveryReceipt(
@@ -613,14 +609,15 @@ function renderSessionTerminalTab(
 function renderSessionFilesTab(
   grid: CellGrid,
   rect: Rect,
-  session: SessionSummary,
+  session: SessionSummary | undefined,
   detail: SessionDetailData | undefined,
-  theme: ThemeTokens,
+  ctx: InspectorRenderContext,
 ): void {
   if (rect.width <= 0 || rect.height <= 0) return;
+  const { theme } = ctx;
   const innerW = Math.max(1, rect.width - 2);
 
-  if (session.executionLocation === "laptop") {
+  if (session?.executionLocation === "laptop") {
     const noticeLines: StyledLine[] = [
       makeTextLine("HYBRID LAPTOP SESSION · FILE PREVIEW UNAVAILABLE", theme.styles.needsYou, "heading", theme.colors.needsYouSurface),
       makeTextLine("", theme.styles.base, "blank"),
@@ -675,17 +672,17 @@ function renderSessionFilesTab(
   const files = detail?.files ?? [];
   const selectedPath = detail?.selectedFilePath ?? detail?.filePreview?.path ?? files[0]?.path ?? null;
   const treeInnerW = Math.max(1, treeRect.width - 2);
-  const treeLines: StyledLine[] = [
-    makeTextLine(`FILES (${files.length})`, theme.styles.heading, "heading"),
-  ];
+  const total = detail?.fileTotal ?? files.length;
+  const count = detail?.files ? ` (${files.length}${total > files.length ? ` of ${total}` : ""})` : "";
+  const treeLines: StyledLine[] = [makeTextLine(`FILES${count}`, theme.styles.heading, "heading")];
   if (files.length === 0) {
-    treeLines.push(makeTextLine("  No project files loaded.", theme.styles.muted));
+    treeLines.push(makeTextLine(`  ${detail?.files ? "The host lists no files for this project." : pendingText(ctx)}`, theme.styles.muted));
   } else {
     for (const node of files) {
       const isSel = node.path === selectedPath;
       const marker = isSel ? theme.selectedMarker : " ";
-      const glyph = node.kind === "dir" ? "▸" : "·";
-      const sizePart = node.kind === "file" && node.size !== undefined ? ` (${formatBytes(node.size)})` : "";
+      const glyph = node.kind === "directory" ? "▸" : "·";
+      const sizePart = ` (${node.kind === "file" ? formatBytes(node.size) : node.kind})`;
       treeLines.push(
         makeTextLine(
           clipSingleLine(`${marker} ${glyph} ${node.path}${sizePart}`, treeInnerW),
@@ -696,13 +693,7 @@ function renderSessionFilesTab(
       );
     }
   }
-  drawScrollablePane(
-    grid,
-    { x: treeRect.x + 1, y: treeRect.y, width: treeInnerW, height: treeRect.height },
-    treeLines,
-    0,
-    theme,
-  );
+  drawScrolledPane(grid, { x: treeRect.x + 1, y: treeRect.y, width: treeInnerW, height: treeRect.height }, treeLines, ctx);
 
   const preview = detail?.filePreview;
   const prevInnerW = Math.max(1, previewRect.width - 2);
@@ -763,7 +754,7 @@ export function renderSessionDetailView(
   const { theme } = ctx;
   fillRect(grid, rect, theme.styles.base);
 
-  const session = resolveActiveSession(ctx);
+  const session = resolveActiveSession(ctx), { known } = session;
   const detail =
     ctx.inspectorData?.sessionDetail?.sessionId === session.id
       ? ctx.inspectorData.sessionDetail
@@ -777,8 +768,8 @@ export function renderSessionDetailView(
 
   if (y < contentBottom) {
     const id8 = sanitizeControlChars(session.id).slice(0, 8);
-    const title = sanitizeControlChars(session.title) || `Session ${id8}`;
-    const badge = formatStatusBadge(session.status, theme);
+    const title = sanitizeControlChars(known?.title) || `Session ${id8}`;
+    const badge = known ? formatStatusBadge(known.status, theme) : null;
     const rightEdge = rect.x + rect.width - 1;
     let cx = rect.x + 1;
     const titleMax = Math.max(10, innerW - 28);
@@ -794,18 +785,19 @@ export function renderSessionDetailView(
       grid,
       cx,
       y,
-      ` · ${id8} · ${sanitizeControlChars(session.provider)} · `,
+      known ? ` · ${id8} · ${sanitizeControlChars(known.provider)} · ` : ` · ${id8}`,
       applyStaleDim(theme.styles.muted, stale),
       rightEdge - cx,
     );
-    drawText(grid, cx, y, badge.text, applyStaleDim(badge.style, stale), rightEdge - cx);
+    if (badge) drawText(grid, cx, y, badge.text, applyStaleDim(badge.style, stale), rightEdge - cx);
     y += 1;
   }
 
   if (y < contentBottom) {
-    const loc = formatLocationText(session, extra, ctx.nowMs);
-    const lease = formatLeaseText(session);
-    const metaLine = `project ${sanitizeControlChars(session.projectId)} · ${loc} · ${lease} · [Ctrl+G] Attach PTY`;
+    const facts = known
+      ? `project ${sanitizeControlChars(known.projectId)} · ${formatLocationText(known, extra, ctx.nowMs)} · ${formatLeaseText(known)}`
+      : `Session details: ${pendingText(ctx)}`;
+    const metaLine = `${facts} · [Ctrl+G] Attach PTY`;
     drawText(
       grid,
       rect.x + 1,
@@ -832,12 +824,7 @@ export function renderSessionDetailView(
     y += 1;
   }
 
-  const bodyRect: Rect = {
-    x: rect.x,
-    y,
-    width: rect.width,
-    height: Math.max(0, contentBottom - y),
-  };
+  const bodyRect = drawDetailNotice(grid, { x: rect.x, y, width: rect.width, height: Math.max(0, contentBottom - y) }, ctx);
 
   if (bodyRect.height > 0) {
     switch (activeTab) {
@@ -848,7 +835,7 @@ export function renderSessionDetailView(
         renderSessionTerminalTab(grid, bodyRect, session.id, detail, ctx);
         break;
       case "files":
-        renderSessionFilesTab(grid, bodyRect, session, detail, theme);
+        renderSessionFilesTab(grid, bodyRect, known, detail, ctx);
         break;
       case "brief":
         drawBriefWithHonestyFooter(grid, bodyRect, detail?.brief, theme, {

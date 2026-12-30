@@ -42,6 +42,8 @@ const TEAM_SUB_TABS: readonly TeamSubTab[] = ["board", "overview", "live", "brie
 const SESSION_SUB_TABS: readonly SessionSubTab[] = ["chat", "terminal", "files", "brief"];
 const SYSTEM_SUB_TABS: readonly SystemSubTab[] = ["resources", "usage", "fuse", "permissions", "understanding"];
 
+type PaneScrollEffect = { kind: "pane-scroll"; direction: -1 | 1; step: "line" | "page" | "edge"; otherwise?: WorkbenchAction };
+
 export type AdaptedRuntimeEffect =
   | { kind: "store"; action: WorkbenchAction }
   | { kind: "composer"; action: ResolvedInputAction }
@@ -56,6 +58,7 @@ export type AdaptedRuntimeEffect =
   | { kind: "custom-answer" }
   | { kind: "withdraw-entry" }
   | { kind: "brief-refresh" }
+  | PaneScrollEffect
   | { kind: "team-member-step"; offset: -1 | 1 }
   | { kind: "sessions-move"; offset: -1 | 1 }
   | { kind: "swarm-move"; offset: -1 | 1 }
@@ -406,11 +409,27 @@ function adaptSubTabShortcut(state: WorkbenchState, event: KeyEvent): AdaptedRun
     if (event.name === "r") return [{ kind: "store", action: { type: "system-set-tab", tab: "resources" } }];
     if (event.name === "u") return [{ kind: "store", action: { type: "system-set-tab", tab: "usage" } }];
     if (event.name === "f") return [{ kind: "store", action: { type: "system-set-tab", tab: "fuse" } }];
-    if (event.name === "p") return [{ kind: "store", action: { type: "system-set-tab", tab: "permissions" } }];
+    if (event.name === "p" && state.system.tab !== "permissions") return [{ kind: "store", action: { type: "system-set-tab", tab: "permissions" } }];
     if (event.name === "tab") {
       return [{ kind: "store", action: { type: "system-set-tab", tab: cycleItem(SYSTEM_SUB_TABS, state.system.tab, 1) } }];
     }
     return null;
+  }
+  return null;
+}
+
+function paneScrollEffect(resolved: ResolvedInputAction, state: WorkbenchState): PaneScrollEffect | null {
+  const deep = currentDeepView(state);
+  const board = deep?.kind === "team" && deep.tab === "board";
+  const long = deep?.kind === "team" ? deep.tab === "overview" || deep.tab === "checks"
+    : deep?.kind === "session" ? deep.tab === "files" : deep === null && state.activeWorkspace === "system";
+  if (resolved.type === "nav.page" && (long || board)) {
+    const direction = resolved.direction === "up" ? -1 : 1;
+    return { kind: "pane-scroll", direction, step: "page", ...(board ? { otherwise: { type: "team-entry-move", offset: direction } } : {}) };
+  }
+  if (long && resolved.type === "nav.jump") return { kind: "pane-scroll", direction: resolved.edge === "start" ? -1 : 1, step: "edge" };
+  if (long && (resolved.type === "nav.move" || resolved.type === "ui.scroll") && (resolved.direction === "up" || resolved.direction === "down")) {
+    return { kind: "pane-scroll", direction: resolved.direction === "up" ? -1 : 1, step: "line" };
   }
   return null;
 }
@@ -423,6 +442,8 @@ export function mapResolvedActionToEffects(
 ): AdaptedRuntimeEffect[] {
   const deep = currentDeepView(state);
   const inDecisions = deep === null && state.activeWorkspace === "decisions";
+  const scroll = paneScrollEffect(resolved, state);
+  if (scroll) return [scroll];
 
   switch (resolved.type) {
     case "terminal.focus":

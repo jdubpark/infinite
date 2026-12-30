@@ -1,27 +1,27 @@
 import type { WorkbenchApi } from "../state/types.js";
 import type { SwarmContext, SwarmRow, SwarmTouches } from "../views/swarm-rows.js";
-import { readHttpErrorStatus } from "./runner-helpers.js";
+import { readErrorText } from "./runner-helpers.js";
+
+const PARALLEL_READS = 4;
 
 export async function loadSwarmContext(api: WorkbenchApi, rows: readonly SwarmRow[], signal: AbortSignal, last?: SwarmContext): Promise<SwarmContext> {
-  const read = <T>(kind: string, id: string, part: string) => api.json<T>(`/${kind}/${encodeURIComponent(id)}/${part}`, undefined, signal).catch((error: unknown) => {
-    const status = readHttpErrorStatus(error);
-    if (status === 403 || status === 404) return undefined;
-    throw error;
-  });
-  const areas: Record<string, ReadonlySet<string>> = {};
-  const touches: Record<string, SwarmTouches> = {};
-  for (const id of new Set(rows.flatMap(row => row.agents.flatMap(agent => agent.projectId ?? [])))) {
-    const known = last?.areas[id];
-    const map = known ? undefined : await read<{ areas?: readonly { id: string }[] }>("projects", id, "graph/map");
-    const found = known ?? (map?.areas && new Set(map.areas.map(area => area.id)));
-    if (found) areas[id] = found;
+  const areas = { ...last?.areas }, touches = { ...last?.touches }, sources = new Map<string, () => Promise<void>>();
+  const read = <T>(kind: string, id: string, part: string) => api.json<T>(`/${kind}/${encodeURIComponent(id)}/${part}`, undefined, signal);
+  let problem: string | undefined;
+  for (const { unit, agents } of rows) for (const { id, sessionId = id, projectId } of agents) {
+    if (!projectId) continue;
+    if (!areas[projectId]) sources.set(`map/${projectId}`, async () => {
+      const map = await read<{ areas?: readonly { id: string }[] }>("projects", projectId, "graph/map");
+      if (map.areas) areas[projectId] = new Set(map.areas.map(area => area.id));
+    });
+    sources.set(unit?.id ?? sessionId, async () => {
+      const seen = unit ? (await read<{ members: readonly SwarmTouches[] }>("teams", unit.id, "context")).members : [await read<SwarmTouches>("sessions", sessionId, "context")];
+      for (const member of seen) touches[member.sessionId] = member;
+    });
   }
-  for (const { unit, agents } of rows) {
-    const team = unit?.live ? await read<{ members: readonly SwarmTouches[] }>("teams", unit.id, "context") : undefined;
-    for (const { id, sessionId = id } of agents) {
-      const seen = unit ? team?.members.find(member => member.sessionId === sessionId) : await read<SwarmTouches>("sessions", sessionId, "context");
-      touches[sessionId] = seen ?? { sessionId, observable: false, files: [] };
-    }
-  }
-  return { areas, touches };
+  const waiting = sources.values();
+  await Promise.all(Array.from({ length: PARALLEL_READS }, async () => {
+    for (const source of waiting) await source().catch((error: unknown) => { problem ??= readErrorText(error); });
+  }));
+  return { areas, touches, problem };
 }

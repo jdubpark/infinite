@@ -268,6 +268,8 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     const { body } = workbenchFrameLayout({ width: w, height: h }, { railOpen: state.railVisible });
     if (syncEngine) details.show(state, state.teamView.detailOpen || body.width >= TEAM_BOARD_SPLIT_WIDTH);
     syncXtermPreviewSubscription();
+    const swarm = details.data(state).swarm?.model, drawn = swarm && selectedSwarmRow(state, swarmRows(state, swarm));
+    if (drawn && drawn.key !== state.swarm.selectedUnitKey) dispatch({ type: "swarm-select-unit", unitKey: drawn.key });
     const ctx = { ...buildCurrentRenderContext(), scroll: paneScroller.forFrame(state) };
     const rendered = renderer(buffer.back, ctx);
     const cursor: CursorDirective = rendered.cursor

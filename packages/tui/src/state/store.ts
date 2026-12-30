@@ -319,7 +319,6 @@ export function createInitialWorkbenchState(options: InitialWorkbenchOptions = {
     swarm: {
       subView: "lanes",
       selectedUnitKey: null,
-      filterQuery: "",
     },
     sessions: {
       items: [],
@@ -667,9 +666,6 @@ export function reduceWorkbench(
 
     case "swarm-select-unit":
       return { ...state, swarm: { ...state.swarm, selectedUnitKey: action.unitKey } };
-
-    case "swarm-set-filter":
-      return { ...state, swarm: { ...state.swarm, filterQuery: action.query } };
 
     case "sessions-snapshot": {
       const kept = state.sessions.selectedSessionId

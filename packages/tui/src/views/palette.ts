@@ -772,7 +772,8 @@ function contextualHelpRows(state: WorkbenchState, context?: string): readonly [
   if (active === "swarm") {
     return [
       ["v", "Cycle Swarm sub-views (Lanes / Wall / Code Areas)"],
-      ["j / k / ↑ / ↓", "Select unit or agent in Inspector Strip"],
+      ["j / k / ↑ / ↓", "Select a run, a mission or the solo sessions"],
+      ["Page Up / Page Down", "Scroll Wall and Code Areas"],
       ["Enter / a", "Open the selected row / answer its open decision"],
     ];
   }

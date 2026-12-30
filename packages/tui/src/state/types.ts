@@ -449,7 +449,6 @@ export type BoardViewState = {
 export type SwarmViewState = {
   subView: SwarmSubView;
   selectedUnitKey: string | null;
-  filterQuery: string;
 };
 
 export type SessionsViewState = {
@@ -576,7 +575,6 @@ export type WorkbenchAction =
   | { type: "swarm-cycle-subview" }
   | { type: "swarm-set-subview"; subView: SwarmSubView }
   | { type: "swarm-select-unit"; unitKey: string | null }
-  | { type: "swarm-set-filter"; query: string }
   | { type: "sessions-snapshot"; items: SessionSummary[] }
   | { type: "sessions-select"; sessionId: string | null }
   | { type: "sessions-set-tab"; tab: SessionSubTab }

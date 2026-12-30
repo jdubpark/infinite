@@ -192,11 +192,15 @@ test("the swarm is read only while its view is open", async t => {
 
 test("a selected run stays selected when a refresh moves it, and Enter opens the drawn selection", async t => {
   const fixture = swarmFixture(Date.now()), login = teamOf(fixture, "fix-login");
+  const end = (run: SwarmFixture["teams"][number]) => {
+    fixture.teams = fixture.teams.filter(team => team !== run);
+    fixture.sessions = fixture.sessions.filter(session => !run.members.some(member => member.sessionId === session.id));
+  };
   const ui = await openSwarm(t, answer(fixture));
   await ui.shows("INSPECT · search-index");
   ui.send("j");
   await ui.shows("INSPECT · fix-login");
-  fixture.teams = fixture.teams.filter(team => team.title !== "search-index");
+  end(teamOf(fixture, "search-index"));
   await waitForCondition(() => !ui.screen().includes("search-index"), 5000);
   await ui.shows("▸ fix-login", "INSPECT · fix-login");
   assert.deepEqual(await ui.enter(), { kind: "team", teamId: login.id, tab: "board" });
@@ -205,7 +209,7 @@ test("a selected run stays selected when a refresh moves it, and Enter opens the
   await ui.shows("INSPECT · checkout-v2", "next: emails (queued after api, payments)");
   ui.send("k");
   await ui.shows("INSPECT · fix-login");
-  fixture.teams = fixture.teams.filter(team => team !== login);
+  end(login);
   await waitForCondition(() => !ui.screen().includes("fix-login"), 5000);
   await ui.shows("▸ checkout-v2");
   assert.deepEqual(await ui.enter(), { kind: "mission", missionId: fixture.missions[0]!.id });
@@ -371,7 +375,7 @@ test("Areas shows the paths that the plan, the recorded tool calls and Git name,
   await ui.shows("search-index");
   await ui.tab("areas");
   await ui.shows("not fully read: ", "shop-api › src/search ", "planned:    IM implementer 2 (search-index), IM implementer 4 (search-index)");
-  assert.ok(!/ read: | edit: |no signal|No planned/.test(ui.screen()), ui.screen());
+  assert.ok(!/· read: |─ edit: |no signal|No planned/.test(ui.screen()), ui.screen());
   context = path => answer(fixture)(path);
   const loaded = await openSwarm(t, get, { rows: 100, cols: 160 });
   await loaded.tab("areas");
@@ -509,6 +513,6 @@ test("the Swarm view shows what a real host answers, and its blocked run waits o
   assert.deepEqual(agentsOf(model).map(agent => agent.role).sort(), ["IM", "IM", "PM", "PR", "RV", "SO", "SO"]);
   assert.deepEqual(tiles(ui.screen()).map(([name, , title]) => [name, title]), agentsOf(model).map(agent => [tileOf(agent)[0], tileOf(agent)[2]]));
   await ui.tab("areas");
-  await ui.shows("rehearsal › src/lib ", "edit:       SO Editor", "read:       SO Editor", "no signal:", "SO Release notes");
+  await ui.shows("rehearsal › src/lib ", "edit:       SO Editor", "read:       SO Editor", "no signal: 6 · PM Project manager (Host entry run)");
   assert.ok(!/not fully read|Could not/.test(ui.screen()), ui.screen());
 });

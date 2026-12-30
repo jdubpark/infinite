@@ -849,7 +849,6 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     if (!reviewedScreen && screenPrompt()) throw new Refusal("prompt-changed");
   };
   answering = prompt.id;
-  answeringLease = request.leaseId;
   try {
     let result: AnswerResult = "still-open";
     if (yesNo) {
@@ -894,6 +893,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     };
     let typed = false;
     if (result === "closed") {
+      answeringLease = request.leaseId;
       if (!delivery) closePrompt();
       if (answerText !== undefined) {
         try {
@@ -1081,7 +1081,7 @@ async function answerSessionPermission(request: SessionPermissionAnswerRequest):
       record({ kind: "prompt-closed", promptId: prompt.id, reason: "answered-here", label: chosen.label }, "host");
     if (result === "closed" && text !== undefined) {
       await sleep(150);
-      const noDialog = () => { assertTarget(); if (screenPrompt()) throw new Refusal("prompt-changed"); };
+      const noDialog = () => { assertTarget(); if (screenPrompt() || attention.prompt && attention.prompt.id !== prompt.id) throw new Refusal("prompt-changed"); };
       noDialog();
       pty!.write(terminal?.modes.bracketedPasteMode ? `\x1b[200~${text}\x1b[201~` : text);
       noDialog();

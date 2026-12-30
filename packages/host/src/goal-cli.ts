@@ -36,7 +36,7 @@ infinite goal outcome ID achieved|not-achieved|inconclusive "SUMMARY" "EVIDENCE"
 infinite goal relay ID [--json]             Inspect recorded optimization relay decisions (owner, direct connection)
 infinite goal relay ID --evaluator PATH [--json]  Inspect observed calibration evidence`;
 
-export const START_OPTIONS = ["--success", "--every", "--wake", "--minutes"];
+export const START_OPTIONS: Record<string, string[]> = { goal: ["--success", "--every", "--wake"], start: ["--minutes"] };
 export function assertOnlyOptions(options: Options, accepted: string[], usage: string): void {
   const extra = Object.keys(options).find(option => option !== "--client-config" && !accepted.includes(option));
   if (extra) throw new Error(`${extra} does not apply here. ${usage}`);

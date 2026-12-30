@@ -167,7 +167,7 @@ test("a mission's time limit takes whole minutes, and an extension prints the ti
     await assert.rejects(command("mission", ["extend", "m1", minutes]), /whole number from 5 to 1440/);
   }
   await assert.rejects(command("mission", ["extend", "m1"]), /Usage: infinite mission extend ID MINUTES/);
-  for (const extra of ["--request-id", "--revision", "--every"]) {
+  for (const extra of ["--request-id", "--revision", "--json"]) {
     await assert.rejects(command("start", ["ship it"], { "--project": "product", [extra]: "3" }), new RegExp(`^Error: ${extra} does not apply here\\. Usage: infinite start`));
     for (const action of [["extend", "m1", "15"], ["steer", "m1", "Check"], ["answer", "m1", "d1", "Yes"], ["cancel", "m1"]])
       await assert.rejects(command("mission", action, { [extra]: "3" }), new RegExp(`^Error: ${extra} does not apply here\\. Usage: infinite mission`));

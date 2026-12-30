@@ -93,7 +93,6 @@ test("goal start turns a sentence into one creation request", async () => {
 
     const refusals: [string[], Options, RegExp, string?][] = [
       [[], {}, /Usage: infinite goal start/],
-      [sentence, { "--minutes": "30" }, /^Error: --minutes does not apply here\. Usage: infinite goal start/],
       [sentence, {}, /No repository project is bound to this directory/],
       [sentence, { "--project": "pair" }, /Choose one of pair with --project: web, docs/],
       [sentence, {}, /no longer in its project\. Choose one of shop with --project: shop-api$/, "shop"],
@@ -108,7 +107,7 @@ test("goal start turns a sentence into one creation request", async () => {
       [sentence, { "--project": "web", "--every": "60", "--file": holding("both", { standing: { shape: "objective", wakeOn: ["owner"] } }) }, /cannot set standing/],
       [sentence, { "--project": "web", "--file": holding("parallel", { parallelism: 1 }) }, /cannot set parallelism/],
       [sentence, { "--project": "web", "--file": holding("identity", { requestId: G.toUpperCase() }) }, /cannot set requestId\. The command chooses it\./],
-      [sentence, { "--project": "web", "--request-id": G }, /Usage: infinite goal start/],
+      [sentence, { "--project": "web", "--request-id": G }, /^Error: --request-id does not apply here\. Usage: infinite goal start/],
       [sentence, { "--project": "" }, /project ID is empty/, "web"],
       [sentence, { "--file": holding("empty-project", { projectId: "" }) }, /project ID is empty/, "web"],
       [sentence, { "--file": holding("null-project", { projectId: null }) }, /needs projectId as text/, "web"],
@@ -228,7 +227,8 @@ test("a start prints the goal and its time limits, and then reads the spend ceil
 });
 
 test("goal options and forms are refused outside their command", async () => {
-  assert.throws(() => parseClientArgs(["--every", "60", "codex"]), /Unknown or incomplete Infinite option: --every/);
+  for (const argv of [["--every", "60", "codex"], ["start", "Ship it", "--every", "60"], ["goal", "start", "Keep it", "--minutes", "30"]])
+    assert.throws(() => parseClientArgs(argv), /Unknown or incomplete Infinite option: --(?:every|minutes)$/);
   for (const next of ["--project", "--json", "--projct"])
     assert.throws(() => parseClientArgs(["goal", "start", "Keep it", "--success", next, "docs"]), new RegExp(`Missing option value before ${next}$`));
   assert.equal(parseClientArgs(["team", "start", "x", "--title", "--dry-run"]).options["--title"], "--dry-run");
@@ -339,6 +339,7 @@ test("every goal and mission time command works on a real host, directly and thr
     assert.match(await ok("goal", "status", id), /Recorded outcome: inconclusive · The trial ended/);
     assert.match(await ok("goal", "list"), new RegExp(`${id}  cancelled  Keep the docs correct`));
     assert.match((await run("goal", "pause", randomUUID())).err, /This goal does not exist\./);
+    assert.match((await run("goal", "record", id, "--every", "60")).err, /Usage: infinite goal start/);
 
     const missionId = /Started mission (\S+) in docs/.exec(await ok("start", "--project", "docs", "--minutes", "30", "Write the guide"))?.[1] ?? "";
     const mission = async () => (await host.fetchApi(`/missions/${missionId}`)).body as Mission;

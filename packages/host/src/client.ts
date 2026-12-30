@@ -508,11 +508,11 @@ export function parseClientArgs(argv: string[]): ParsedClientArgs {
   const args = [...argv];
   const options: Record<string, string | boolean> = {};
   const includes: string[] = [];
-  const strict = ["goal", "start"].includes(clientCommandCandidate(argv) ?? "");
+  const own: string[] | undefined = START_OPTIONS[clientCommandCandidate(argv) ?? ""];
   const option = () => {
     const name = args.shift()!;
-    const takesValue = CLIENT_STRING_OPTIONS.has(name) || (strict && START_OPTIONS.includes(name));
-    if (strict && takesValue && /^--[a-z][\w-]*(?:=|$)/i.test(args[0] ?? "")) throw new Error(`Missing option value before ${args[0].split("=")[0]}`);
+    const takesValue = CLIENT_STRING_OPTIONS.has(name) || own?.includes(name);
+    if (own && takesValue && /^--[a-z][\w-]*(?:=|$)/i.test(args[0] ?? "")) throw new Error(`Missing option value before ${args[0].split("=")[0]}`);
     if (name === "--include" && args.length) includes.push(args.shift()!);
     else if (CLIENT_BOOLEAN_OPTIONS.has(name)) options[name] = true;
     else if (takesValue && args.length) options[name] = args.shift()!;
@@ -814,7 +814,7 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
     if (command === "signal") return await handleSignalClientCommand(positional, options, api);
     if (command === "halt") return await handleHaltClientCommand(positional, options, api);
     if (command === "egress") return await handleEgressClientCommand(positional, options, api);
-    if (command === "goal" && ["record", "verdicts", "relay"].includes(positional[0]!) && !START_OPTIONS.some(name => name in options)) return await handleGoalClientCommand(positional, options, api);
+    if (command === "goal" && ["record", "verdicts", "relay"].includes(positional[0]!) && !START_OPTIONS.goal.some(name => name in options)) return await handleGoalClientCommand(positional, options, api);
     if (command === "goal") return await handleGoalControlCommand(positional, options, api, (groups, id) => resolveMissionProject(groups, id, process.cwd(), directory => boundTeamProject(config, path, directory)));
     if (command === "permissions") return await handlePermissionsClientCommand(positional, options, api);
     if (command === "eval") return await handleEvalClientCommand(positional, options, api);

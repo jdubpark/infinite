@@ -63,6 +63,12 @@ Each scout in a shared checkout reads its assignment from
 concurrent launches from overwriting each other's context. Sprite scouts and
 scouts on other providers use isolated read-only copies.
 
+When a member changes files in a read-only checkout, the failure reason names up
+to eight of them, and a recovery manager can read that reason. The host checks
+each full path with the credential scan before it shortens the name. A path that
+the scan refuses appears as "a file with a withheld name". The message about a
+frozen path follows the same rule.
+
 The host restricts Claude's tools as described under [Claude Code Mode](#claude-code-mode).
 For Codex scouts, it replaces sandbox and approval options with
 `--sandbox read-only -c approval_policy="never"` (supported by both interactive

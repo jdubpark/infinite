@@ -785,7 +785,7 @@ function renderUnderstandingTab(grid: CellGrid, rect: Rect, ctx: InspectorRender
       const { name, state, head, generatedAt, summary, fromSession } = repository;
       const parts = [name, state, head ? `head ${head.slice(0, 8)}` : "", generatedAt ? `written ${written(generatedAt)}` : "", fromSession ? "from an agent session" : ""];
       say(parts.filter(Boolean).join(" · "), theme.styles.accent);
-      say(summary ?? (repository.omitted ? "The host left this Brief out of its answer." : "No Brief yet."), summary ? base : muted, "    ");
+      say(summary ?? (repository.omitted ? "The host left this Brief out of its answer." : state === "unavailable" ? "The Briefs of this repository are unavailable." : "No Brief yet."), summary ? base : muted, "    ");
       if (repository.stale) say("This Brief describes an earlier commit.", needsYou, "    ");
       for (const note of [...repository.notes, ...repository.coverage]) say(note, muted, "    ");
     }

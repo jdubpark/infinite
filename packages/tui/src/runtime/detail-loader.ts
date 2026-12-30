@@ -28,12 +28,13 @@ interface Panel {
   readonly topics: readonly string[];
   readonly restMs: number;
   readonly polls?: boolean;
+  readonly parent?: string;
   readonly read?: (signal: AbortSignal, last: object | undefined) => Promise<unknown>;
   readonly map: (raw: unknown) => object | null;
 }
 
 interface Slot {
-  readonly panel: Panel;
+  panel: Panel;
   data?: object;
   error?: string;
   abort?: AbortController;
@@ -46,6 +47,8 @@ const briefPath = (sessionId: string) => `/sessions/${encodeURIComponent(session
 export class DetailLoader {
   private readonly slots = new Map<string, Slot>();
   private readonly writtenSummaries = new Map<string, unknown>();
+  private readonly refreshing = new Set<string>();
+  private suspended = false;
 
   constructor(private readonly api: WorkbenchApi, private readonly onChange: () => void, private readonly teamBriefs?: TeamBriefRules) {}
 
@@ -58,7 +61,11 @@ export class DetailLoader {
       this.slots.delete(path);
     }
     for (const panel of panels) {
-      if (this.slots.has(panel.path)) continue;
+      const shown = this.slots.get(panel.path);
+      if (shown) {
+        shown.panel = panel;
+        continue;
+      }
       const slot: Slot = { panel };
       this.slots.set(panel.path, slot);
       this.start(slot);
@@ -68,6 +75,7 @@ export class DetailLoader {
   live(update: LiveUpdate): void {
     const topic = update.topic === "refetch" ? asString(asRecord(update.data)?.topic) : update.topic;
     for (const slot of this.slots.values()) {
+      if (slot.panel.parent) continue;
       if (topic !== undefined && !slot.panel.topics.includes(topic) && !slot.error) continue;
       if (slot.abort || slot.rest) slot.due = true;
       else this.start(slot);
@@ -99,6 +107,12 @@ export class DetailLoader {
   clear(): void {
     for (const slot of this.slots.values()) this.stop(slot);
     this.slots.clear();
+    this.writtenSummaries.clear();
+  }
+
+  suspend(suspended: boolean): void {
+    this.suspended = suspended;
+    for (const slot of this.slots.values()) if (suspended || !slot.panel.parent) this.start(slot);
   }
 
   async refreshBrief(state: WorkbenchState, signal: AbortSignal): Promise<string> {
@@ -107,12 +121,15 @@ export class DetailLoader {
     const sessionId = deep?.kind === "session" ? deep.sessionId : shown?.sessionId;
     if (!sessionId) return shown?.error ?? "The Brief is not loaded. Open the Brief tab, then refresh it.";
     if (shown?.earlierRevision) return `${shown.earlierRevision} No agent of the current revision has a session that can write one.`;
-    const summary = await this.api.json<unknown>(`/sessions/${encodeURIComponent(sessionId)}/summary?after=0`, undefined, signal, undefined, undefined, BRIEF_WRITE_MS);
+    if (this.refreshing.has(sessionId)) return "The host is still writing this Brief.";
+    this.refreshing.add(sessionId);
+    const summary = await this.api.json<unknown>(`/sessions/${encodeURIComponent(sessionId)}/summary?after=0`, undefined, signal, undefined, undefined, BRIEF_WRITE_MS)
+      .finally(() => this.refreshing.delete(sessionId));
     const written = { state: "ready", summary }, brief = mapBrief(written), slot = this.slots.get(briefPath(sessionId));
     if (!brief.summary) {
       return asNumber(asRecord(summary)?.messages) === 0 ? "This session has no recorded activity, so the host wrote no Brief." : "The host returned no Brief.";
     }
-    this.writtenSummaries.set(sessionId, summary);
+    if (brief.sessionSummary) this.writtenSummaries.set(sessionId, summary);
     if (slot) {
       slot.data = { [sessionId]: written };
       this.start(slot);
@@ -160,9 +177,9 @@ export class DetailLoader {
       ...repositories.filter(repository => repository.omitted).slice(0, OMITTED_BRIEF_READS).map(({ id, name }): Panel => {
         const path = `${base}/brief?repository=${encodeURIComponent(id)}`;
         return {
-          ...common, path, label: `the Brief of ${name}`, into: "briefs", map: raw => ({ [id]: raw ? mapRepositoryBrief(raw) : { omitted: false } }),
+          ...common, polls: false, parent: base, path, label: `the Brief of ${name}`, into: "briefs", map: raw => ({ [id]: raw ? mapRepositoryBrief(raw) : { omitted: false } }),
           read: signal => this.api.json<unknown>(path, undefined, signal).catch(error => {
-            if (readHttpErrorStatus(error) === 404) return null;
+            if (readHttpErrorStatus(error) === 404 && !(error as { code?: unknown }).code) return null;
             throw error;
           }),
         };
@@ -231,6 +248,7 @@ export class DetailLoader {
 
   private start(slot: Slot): void {
     this.stop(slot);
+    if (this.suspended) return;
     const abort = new AbortController();
     slot.abort = abort;
     const settle = (data: object | null | undefined, error?: string) => {
@@ -242,6 +260,7 @@ export class DetailLoader {
         slot.rest = undefined;
         if (slot.due || slot.panel.polls) this.start(slot);
       }, slot.panel.restMs);
+      if (data) for (const child of this.slots.values()) if (child.panel.parent === slot.panel.path) this.start(child);
       this.onChange();
     };
     const read = slot.panel.read?.(abort.signal, slot.data) ?? this.api.json<unknown>(slot.panel.path, undefined, abort.signal);

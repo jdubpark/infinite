@@ -87,6 +87,15 @@ test("the Briefs that the host left out are read once for each answer about the 
   release(answer);
   await settled();
   assert.equal(briefs(), 2);
+  next = Promise.resolve(answer);
+  loader.live({ topic: "refetch", data: {} });
+  t.mock.timers.tick(60_000);
+  await settled();
+  assert.equal(briefs(), 3, "an event that concerns every panel");
+  loader.suspend(true);
+  loader.suspend(false);
+  await settled();
+  assert.deepEqual([reads.filter(path => path === base).length, briefs()], [4, 4], "a return from the terminal");
   loader.clear();
 });
 

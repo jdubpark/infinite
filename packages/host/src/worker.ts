@@ -902,7 +902,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
           for (const until = Math.min(Date.now() + 1000, started + 2700); pty instanceof SpritePty && pty.online && !pty.writesNow && Date.now() < until; ) await sleep(20);
           beforeWrite(false);
           if (pty instanceof SpritePty && pty.screenCursor !== drawn) throw new Refusal("prompt-changed", "The Sprite screen changed while feedback was waiting.");
-          if (attention.prompt && attention.prompt.id !== prompt.id) throw new Refusal("prompt-changed");
+          if (attention.prompt && (plainClaudeNotice || attention.prompt.id !== prompt.id)) throw new Refusal("prompt-changed");
           write((terminal.modes.bracketedPasteMode ? `\x1b[200~${answerText}\x1b[201~` : answerText) + "\r", true);
           typed = true;
         } catch (error) {

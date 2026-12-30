@@ -12,7 +12,10 @@ function loadRequestsEnv() {
     resolve: (specifier, context, next) => {
       if (specifier === "react") return { url: hooksUrl, shortCircuit: true };
       if (specifier === "expo-crypto") return { url: nativeUrl, shortCircuit: true };
-      if (specifier === "../../api/client" && context.parentURL?.endsWith("/apps/mobile/src/features/teams/useRunRequest.ts")) {
+      if (
+        (specifier === "../../api/client" && context.parentURL?.endsWith("/apps/mobile/src/features/teams/useRunRequest.ts"))
+        || (specifier === "./client" && context.parentURL?.endsWith("/apps/mobile/src/api/operations.ts"))
+      ) {
         return { url: clientStubUrl, shortCircuit: true };
       }
       return next(specifier, context);

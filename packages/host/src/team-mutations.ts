@@ -35,7 +35,7 @@ export type MutationsHost = Pick<TeamKernel, "commands" | "manager" | "config" |
   replay(stored: Stored, operation: string, body: Action | Mutation | TeamParallelism): boolean;
   mutation(stored: Stored, operation: string, body: Action | Mutation | TeamParallelism): boolean;
   admit(stored: Stored, operation: string, body: Action | Mutation | TeamParallelism): string | undefined;
-  recordReceipt(stored: Stored, requestId: string, fingerprint: string): void;
+  recordReceipt(stored: Stored, requestId: string, fingerprint: string, action?: string): void;
   memberStopped(stored: Stored, member: TeamMember, reason: MemberStopReason, detail?: MemberStopDetail): boolean;
   agentEligible(stored: Stored): boolean;
   fenceAgentDeliveries(runId: string): Promise<boolean>;
@@ -65,7 +65,7 @@ export class TeamMutations {
       if (stored.run.pullRequest && !pullRequestBranch(stored.run)) await this.host.reviewFeedback.resolveLegacyPullRequestBranch(stored);
       this.host.commands.get(id)?.abort();
       await this.invalidatePermissionDecisions(stored, "A steer started before the permission request could be answered.");
-      this.host.recordReceipt(stored, body.requestId, receipt);
+      this.host.recordReceipt(stored, body.requestId, receipt, "steer");
       this.host.fence.lift(stored);
       if (stored.run.recovery && stored.run.recovery.status !== "exhausted") {
         stored.run.recovery.status = "exhausted";
@@ -187,7 +187,7 @@ export class TeamMutations {
       if (!receipt) return this.host.view(stored);
       run.permissionsRevokedAt ??= timestamp();
       await this.invalidatePermissionDecisions(stored, "The owner revoked delegated permission decisions.");
-      this.host.recordReceipt(stored, body.requestId, receipt);
+      this.host.recordReceipt(stored, body.requestId, receipt, "revoke-permissions");
       this.host.event(stored, "Delegated permission decisions were revoked by the owner.");
       this.host.save(stored);
       return this.host.view(stored);

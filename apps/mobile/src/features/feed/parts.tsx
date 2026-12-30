@@ -12,6 +12,7 @@ import {
   type FeedPostView,
   type FeedProfile,
 } from "@infinite/attention/feed";
+import { classifyOperationFailure } from "@infinite/remote";
 import { ApiError, type Me } from "../../api/client";
 import { AgentFace } from "./AgentFace";
 import { CloseIcon } from "./icons";
@@ -168,18 +169,18 @@ const DEFINITIVE_409_CODES = new Set([
   "rejected",
   "space-unavailable",
   "space-questions-closed",
+  "request-conflict",
   "request-id-conflict",
   "halted",
 ]);
 
 export function isUncertainError(error: unknown): boolean {
   if (!(error instanceof ApiError)) return true;
-  if (error.status === 0 || error.status >= 500) return true;
   if (error.status === 409) {
     if (error.code === "answer-unconfirmed" || error.code === "uncertain-delivery") return true;
     return !error.code || !DEFINITIVE_409_CODES.has(error.code);
   }
-  return false;
+  return classifyOperationFailure(error.status, error.code, error.message).status === "indeterminate";
 }
 
 export function canSteerTarget(role: Me["role"] | undefined, target?: FeedControlTarget): boolean {

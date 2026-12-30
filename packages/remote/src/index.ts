@@ -1,8 +1,20 @@
 import {
-  acceptServerHello, createCipherChannel, createClientHello, HANDSHAKE_TIMEOUT_MS, MAX_FRAME_BYTES,
+  acceptServerHello, canonicalLiveTopic, createCipherChannel, createClientHello, HANDSHAKE_TIMEOUT_MS,
+  isLiveResyncReason, isLiveTopicV1, isLiveTopicV2, isRefusal, isValidLiveCursor, MAX_FRAME_BYTES,
   MAX_PENDING_REQUESTS, MAX_REQUEST_BYTES, MAX_TERMINAL_STREAMS, MAX_TERMINAL_BUFFERED_BYTES, MAX_EVENTS_STREAMS,
-  isRefusal, object, remoteSocketUrl, systemRandomBytes, tokenKey, UUID,
-  type CipherAead, type CipherChannel, type RandomBytes, type RemoteMethod, type RemoteRequest, type RemoteTerminalCommand, type RemoteEventsCommand, type TerminalInput,
+  object, remoteSocketUrl, systemRandomBytes, tokenKey, UUID,
+  type CipherAead, type CipherChannel, type LiveCursorMap, type LiveResyncReason, type LiveTopicCursor,
+  type LiveTopicV1, type LiveTopicV2, type RandomBytes, type RemoteEventsCommand,
+  type RemoteMethod, type RemoteRequest, type RemoteTerminalCommand, type TerminalInput,
+} from "./protocol.js";
+
+export * from "./operation.js";
+export {
+  canonicalLiveTopic, isLiveResyncReason, isLiveTopicV1, isLiveTopicV2, isValidLiveCursor,
+  parseLiveTopicV1, parseLiveTopicV2,
+} from "./protocol.js";
+export type {
+  LiveCursorMap, LiveResyncReason, LiveTopicCursor, LiveTopicV1, LiveTopicV2, MeCapabilitiesV2,
 } from "./protocol.js";
 
 export type {
@@ -39,10 +51,14 @@ export interface RemoteTerminal {
   close(): void;
 }
 export interface RemoteEventsOptions {
+  version?: 1 | 2;
   topics: string[];
   after?: number;
-  onEvent(event: { topic: string; data: unknown }): void;
-  onClose(event: { code: number; error?: RemoteError }): void;
+  cursors?: LiveCursorMap;
+  onEvent(event: { topic: string; data: unknown; cursor?: LiveTopicCursor }): void;
+  onResync?(event: { topic: string; reason: LiveResyncReason; cursor?: LiveTopicCursor }): void;
+  onHeartbeat?(): void;
+  onClose(event: { code: number; reason?: string; error?: RemoteError }): void;
 }
 export interface RemoteEvents { close(): void }
 export type { CipherAead, TerminalInput } from "./protocol.js";
@@ -90,10 +106,10 @@ export function createRemoteClient(connection: RemoteConnection, options: Remote
     terminals.delete(streamId);
     try { terminal?.onClose({ code, error }); } catch {}
   };
-  const notifyEventsClosed = (streamId: string, code: number, error?: RemoteError) => {
+  const notifyEventsClosed = (streamId: string, code: number, error?: RemoteError, reason?: string) => {
     const stream = eventStreams.get(streamId);
     eventStreams.delete(streamId);
-    try { stream?.onClose({ code, error }); } catch {}
+    try { stream?.onClose({ code, ...(reason ? { reason } : {}), ...(error ? { error } : {}) }); } catch {}
   };
   const interrupted = (mutation: boolean) => new RemoteError(
     mutation ? "Connection interrupted. Delivery may be uncertain; refresh the session before retrying." : "Machine connection interrupted. Reconnect to refresh.",
@@ -188,14 +204,39 @@ export function createRemoteClient(connection: RemoteConnection, options: Remote
           }
           return;
         }
-        if (response.type === "events-event" || response.type === "events-closed") {
+        if (
+          response.type === "events-event"
+          || response.type === "events-resync"
+          || response.type === "events-heartbeat"
+          || response.type === "events-closed"
+        ) {
           if (typeof response.streamId !== "string" || !/^[1-9][0-9]{0,15}$/.test(response.streamId)) throw new Error("Invalid events stream");
-          if (response.type === "events-closed") {
+          if (response.type === "events-heartbeat") {
+            try { eventStreams.get(response.streamId)?.onHeartbeat?.(); } catch {}
+          } else if (response.type === "events-closed") {
             if (!Number.isInteger(response.code) || Number(response.code) < 1000 || Number(response.code) > 4999) throw new Error("Invalid events close");
-            notifyEventsClosed(response.streamId, Number(response.code));
+            const reason = typeof response.reason === "string" ? response.reason.slice(0, 160) : undefined;
+            notifyEventsClosed(response.streamId, Number(response.code), undefined, reason);
+          } else if (response.type === "events-resync") {
+            if (typeof response.topic !== "string" || !isLiveResyncReason(response.reason)) throw new Error("Invalid events resync");
+            const cursor = typeof response.cursor === "number" || typeof response.cursor === "string" ? response.cursor : undefined;
+            try {
+              eventStreams.get(response.streamId)?.onResync?.({
+                topic: response.topic,
+                reason: response.reason,
+                ...(cursor === undefined ? {} : { cursor }),
+              });
+            } catch {}
           } else {
             if (typeof response.topic !== "string") throw new Error("Invalid events topic");
-            try { eventStreams.get(response.streamId)?.onEvent({ topic: response.topic, data: response.data }); } catch {}
+            const cursor = typeof response.cursor === "number" || typeof response.cursor === "string" ? response.cursor : undefined;
+            try {
+              eventStreams.get(response.streamId)?.onEvent({
+                topic: response.topic,
+                data: response.data,
+                ...(cursor === undefined ? {} : { cursor }),
+              });
+            } catch {}
           }
           return;
         }
@@ -305,15 +346,67 @@ export function createRemoteClient(connection: RemoteConnection, options: Remote
       };
     },
     async openEvents(init) {
-      const after = init.after ?? 0;
-      if (!Array.isArray(init.topics) || !init.topics.length || init.topics.length > 16 || new Set(init.topics).size !== init.topics.length ||
-          !Number.isSafeInteger(after) || after < 0 || init.topics.some(topic => topic !== "sessions" && topic !== "teams" && !/^session\/[0-9a-f-]{36}$/i.test(topic)))
+      const version = init.version ?? (init.cursors !== undefined ? 2 : 1);
+      if (version !== 1 && version !== 2) {
         throw new RemoteError("Invalid events subscription", 400, undefined, "invalid-request");
+      }
+      if (!Array.isArray(init.topics) || !init.topics.length || init.topics.length > 16) {
+        throw new RemoteError("Invalid events subscription", 400, undefined, "invalid-request");
+      }
+      const canonicalTopics: LiveTopicV2[] = [];
+      for (const topic of init.topics) {
+        if (typeof topic !== "string") throw new RemoteError("Invalid events subscription", 400, undefined, "invalid-request");
+        if (version === 1) {
+          if (!isLiveTopicV1(topic)) throw new RemoteError("Invalid events subscription", 400, undefined, "invalid-request");
+          canonicalTopics.push(canonicalLiveTopic(topic));
+        } else {
+          if (!isLiveTopicV2(topic)) throw new RemoteError("Invalid events subscription", 400, undefined, "invalid-request");
+          canonicalTopics.push(canonicalLiveTopic(topic));
+        }
+      }
+      if (new Set(canonicalTopics).size !== canonicalTopics.length) {
+        throw new RemoteError("Invalid events subscription", 400, undefined, "invalid-request");
+      }
+      const after = init.after ?? 0;
+      if (version === 1) {
+        if (init.cursors !== undefined || !Number.isSafeInteger(after) || after < 0) {
+          throw new RemoteError("Invalid events subscription", 400, undefined, "invalid-request");
+        }
+      }
+      let normalizedCursors: Record<string, LiveTopicCursor> | undefined;
+      if (version === 2 && init.cursors !== undefined) {
+        const topicSet = new Set<string>(canonicalTopics);
+        normalizedCursors = {};
+        for (const [rawTopic, cursor] of Object.entries(init.cursors)) {
+          if (!isLiveTopicV2(rawTopic)) throw new RemoteError("Invalid events subscription", 400, undefined, "invalid-request");
+          const topic = canonicalLiveTopic(rawTopic);
+          if (!topicSet.has(topic) || !isValidLiveCursor(topic, cursor)) {
+            throw new RemoteError("Invalid events subscription", 400, undefined, "invalid-request");
+          }
+          normalizedCursors[topic] = cursor;
+        }
+      } else if (version === 2 && init.after !== undefined && init.after > 0) {
+        if (!Number.isSafeInteger(after) || after < 0) {
+          throw new RemoteError("Invalid events subscription", 400, undefined, "invalid-request");
+        }
+        const seeded: Record<string, LiveTopicCursor> = {};
+        for (const topic of canonicalTopics) if (topic.startsWith("session/")) seeded[topic] = after;
+        if (Object.keys(seeded).length > 0) normalizedCursors = seeded;
+      }
       await connect();
       if (eventStreams.size >= MAX_EVENTS_STREAMS || pending.size >= MAX_PENDING_REQUESTS)
         throw new RemoteError("Too many open event streams or requests", 429, undefined, "busy");
       const streamId = nextId();
-      const request: RemoteEventsCommand = { type: "events-open", id: streamId, token, topics: init.topics, after };
+      const request: RemoteEventsCommand = version === 2
+        ? {
+            type: "events-open",
+            id: streamId,
+            token,
+            version: 2,
+            topics: canonicalTopics,
+            ...(normalizedCursors && Object.keys(normalizedCursors).length > 0 ? { cursors: normalizedCursors } : {}),
+          }
+        : { type: "events-open", id: streamId, token, topics: canonicalTopics as LiveTopicV1[], after };
       eventStreams.set(streamId, init);
       try {
         await new Promise<void>((resolve, reject) => {

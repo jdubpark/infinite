@@ -49,6 +49,14 @@ export interface TeamPublicationFailure {
   at: string;
   retryAt: string;
 }
+export interface TeamPublicationIntent {
+  operationId: string;
+  repository: string;
+  branch: string;
+  commit: string;
+  expectedRemoteCommit?: string | null;
+  startedAt: string;
+}
 export type TeamPublication =
   | { repository: string; branch: string; commit: string; publishedAt: string; failure?: TeamPublicationFailure }
   | { repository: string; branch: string; commit?: never; publishedAt?: never; failure: TeamPublicationFailure };

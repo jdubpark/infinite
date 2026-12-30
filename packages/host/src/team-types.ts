@@ -51,6 +51,7 @@ import {
   type TeamPendingOperation,
   type TeamPermissionAgentDecision,
   type TeamPublication,
+  type TeamPublicationIntent,
   type TeamRole,
 } from "./team-state-schemas.js";
 
@@ -767,6 +768,7 @@ export interface TeamRun {
   changes?: { headCommit: string; recordedAt: string; files: { path: string; status: "added" | "modified" | "removed" | "renamed"; added: number | null; removed: number | null }[]; truncated: boolean };
   delivery?: TeamDelivery;
   publication?: TeamPublication;
+  publicationIntent?: TeamPublicationIntent;
   deliveryReceipt?: { revision: number; headCommit: string; pullRequestUrl: string; mergeCommit: string; summary: string; reportedAt: string };
   pullRequest?: { revision: number; headCommit: string; pullRequestUrl: string; summary: string; reportedAt: string; branch?: string };
   observedPullRequest?: { revision: number; headCommit: string; pullRequestUrl: string; branch: string; summary: string; reportedAt: string };

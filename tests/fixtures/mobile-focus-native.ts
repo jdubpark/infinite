@@ -159,4 +159,20 @@ export function openEvents(connection: unknown, options: EventOptions) {
   return monitor.openEvents(connection, options);
 }
 
+export function connectionKey(connection: { id?: string; url?: string; relay?: { machineId?: string } }) {
+  return connection.id ?? `${connection.url ?? ""}/${connection.relay?.machineId ?? "direct"}`;
+}
+
+export function getLiveEventsVersion() {
+  return 1 as const;
+}
+
+export function watchConnectionClose() {
+  return () => {};
+}
+
+export function watchHostCapabilities() {
+  return () => {};
+}
+
 export type Connection = { url: string; token: string };

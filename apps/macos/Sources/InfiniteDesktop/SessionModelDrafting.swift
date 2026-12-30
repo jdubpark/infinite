@@ -122,6 +122,100 @@ extension SessionModel {
         }
     }
 
+    private func reconcilePendingInput(_ prepared: PreparedOperation) async -> OperationReconciliationOutcome {
+        if supportsOperationCorrelation {
+            do {
+                let lookup = try await deps.sendRequest(client, prepared.lookupPath(), nil, nil)
+                let outcome = prepared.evaluateLookup(lookup)
+                if case .replayable = outcome {
+                    return await verifySessionReadyForReplay()
+                }
+                return outcome
+            } catch let error as DesktopError where error.status != 404 {
+                return .heldUncertain(error.message)
+            } catch {
+            }
+        }
+        var cursor = 0
+        var intentFound = false
+        var complete = false
+        for _ in 0..<256 {
+            let page: JSON
+            do {
+                page = try await deps.sendRequest(
+                    client,
+                    "/sessions/\(session.id)/events?after=\(cursor)&limit=200&types=input-intent,input-result",
+                    nil,
+                    nil
+                )
+            } catch {
+                return .heldUncertain(error.localizedDescription)
+            }
+            guard case .object = page,
+                  case .array(let events) = page["events"],
+                  case .bool(let more) = page["more"],
+                  case .number(let rawCursor) = page["cursor"],
+                  rawCursor.isFinite,
+                  rawCursor >= 0,
+                  rawCursor <= 9007199254740991,
+                  let nextCursor = Int(exactly: rawCursor)
+            else {
+                return .heldUncertain("malformed-events-page")
+            }
+            for event in events {
+                let reqID = event["data"]["requestId"].string.lowercased()
+                guard reqID == prepared.operationID else { continue }
+                let eventType = event["type"].string
+                if eventType == "input-result" {
+                    if event["data"]["state"].string == "delivered" {
+                        return .settled(nil)
+                    }
+                    return .heldUncertain("uncertain")
+                }
+                if eventType == "input-intent" {
+                    intentFound = true
+                }
+            }
+            if !more {
+                complete = true
+                break
+            }
+            if nextCursor <= cursor { break }
+            cursor = nextCursor
+        }
+        if !complete {
+            return .heldUncertain("incomplete-event-scan")
+        }
+        if intentFound {
+            return .heldUncertain("intent-pending")
+        }
+        return await verifySessionReadyForReplay()
+    }
+
+    private func verifySessionReadyForReplay() async -> OperationReconciliationOutcome {
+        do {
+            let state = try await deps.sendRequest(client, "/sessions/\(session.id)", nil, nil)
+            guard case .object = state,
+                  case .string(let returnedID) = state["id"],
+                  !returnedID.isEmpty,
+                  returnedID.lowercased() == session.id.lowercased(),
+                  case .string(let status) = state["status"],
+                  !status.isEmpty
+            else {
+                return .heldUncertain("malformed-session-state")
+            }
+            if status != "running" && status != "starting" {
+                return .superseded("The session is no longer running (\(status)).")
+            }
+            if state["attention"]["prompt"] != .null {
+                return .superseded("A prompt is waiting on this session. Inspect the terminal before retrying.")
+            }
+            return .replayable
+        } catch {
+            return .heldUncertain(error.localizedDescription)
+        }
+    }
+
     func send(retry: Bool = false) async {
         guard ready, !busy, let generation = streamState.generation else { return }
         sending = true
@@ -149,6 +243,43 @@ extension SessionModel {
         let text = retryTarget?.text ?? draft.text
         let id = retryTarget?.id ?? UUID().uuidString.lowercased()
         let previousPending: PendingSend? = retry ? retryTarget : nil
+        let body: JSON = .object(["requestId": .string(id), "text": .string(text), "submit": .bool(true)])
+        let prepared = try? PreparedOperation(
+            operationID: id,
+            action: "input",
+            method: "POST",
+            path: "/sessions/\(session.id)/input",
+            target: OperationTarget(kind: "session", id: session.id),
+            body: body
+        )
+        if retry, let prepared {
+            let outcome = await reconcilePendingInput(prepared)
+            guard generation == streamState.generation else { return }
+            switch outcome {
+            case .settled:
+                if activeSendToken == sendToken, draft.pending?.id == id {
+                    if draft.text == text { draft.text = "" }
+                    draft.pending = nil
+                    draftVersion += 1
+                    try? await persistDraft(flush: true)
+                }
+                notice = "Input was already delivered to the terminal."
+                return
+            case .superseded(let reason):
+                if activeSendToken == sendToken, draft.pending?.id == id {
+                    draft.pending = nil
+                    draftVersion += 1
+                    try? await persistDraft(flush: true)
+                }
+                notice = reason
+                return
+            case .heldUncertain(let reason):
+                notice = "Delivery is still unconfirmed (\(reason)). Inspect the terminal before retrying."
+                return
+            case .replayable:
+                break
+            }
+        }
         draftTouched = true
         if !retry {
             draft.pending = PendingSend(id: id, text: text)
@@ -176,8 +307,13 @@ extension SessionModel {
             return
         }
         do {
-            let receipt = try await deps.sendRequest(client, "/sessions/\(session.id)/input", .object(["requestId": .string(id), "text": .string(text), "submit": .bool(true)]), leaseID)
+            let receipt = try await deps.sendRequest(client, "/sessions/\(session.id)/input", body, leaseID)
             guard generation == streamState.generation else { return }
+            if let prepared {
+                if case .indeterminate(_, let reason) = prepared.validateResponse(receipt, legacyHost: !supportsOperationCorrelation) {
+                    throw DesktopError(reason, code: "delivery-unknown")
+                }
+            }
             guard receipt["state"].string == "delivered" || receipt["receipt"]["state"].string == "delivered" else {
                 throw DesktopError("Delivery is uncertain. Inspect the terminal before retrying.", code: "delivery-unknown")
             }
@@ -189,7 +325,15 @@ extension SessionModel {
             }
             notice = "Delivered to the terminal."
         } catch {
-            if generation == streamState.generation { notice = error.localizedDescription }
+            guard generation == streamState.generation else { return }
+            if case .failed = PreparedOperation.classifyError(error) {
+                if activeSendToken == sendToken, draft.pending?.id == id {
+                    draft.pending = nil
+                    draftVersion += 1
+                    try? await persistDraft(flush: true)
+                }
+            }
+            notice = error.localizedDescription
         }
     }
 

@@ -54,7 +54,7 @@ export function registerMissionReadRoutes(app: Pick<Express, "get" | "post">, so
     return res.json(await progress.read(uuidSchema.parse(req.params.id), query.cursor));
   });
 
-  if (!sources.blackboard || !sources.config || !sources.enrollment || !sources.projectContexts) return;
+  if (!sources.blackboard || !sources.config || !sources.enrollment || !sources.projectContexts) return progress;
   const { blackboard } = sources;
   const projectionSources: MissionProjectionSources = {
     config: sources.config,
@@ -158,4 +158,5 @@ export function registerMissionReadRoutes(app: Pick<Express, "get" | "post">, so
       throw error;
     }
   });
+  return progress;
 }

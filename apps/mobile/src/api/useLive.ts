@@ -1,8 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useIsFocused } from "expo-router";
-import { openEvents, type Connection } from "./client";
+import {
+  canonicalLiveTopic,
+  isLiveTopicV2,
+  type LiveCursorMap,
+  type LiveResyncReason,
+  type LiveTopicCursor,
+  type LiveTopicV2,
+} from "@infinite/remote/protocol";
+import { connectionKey, getLiveEventsVersion, openEvents, watchConnectionClose, watchHostCapabilities, type Connection } from "./client";
 import { APP_BACKGROUND_GRACE_MS, inForeground, onForegroundChange } from "./foreground";
+import { ConnectionLiveMultiplexer, type MultiplexerConsumer } from "./liveMultiplexer";
 import { canUseLiveFallback, invalidatesLiveLoad, isLiveOnline, LIVE_STALE_DELAY_MS, shouldMarkLiveStale, shouldRetryEmptyLiveLoad } from "./liveStatus";
+
+const LIVE_INACTIVITY_TIMEOUT_MS = 45_000;
 
 export type Freshness<T> =
   | { kind: "loading"; online: boolean; seen: string; stale: boolean }
@@ -22,85 +33,53 @@ function freshnessView<T>(
   }
 }
 
-type Consumer = { after: () => number; onEvent(event: { topic: string; data: unknown }): void; onClose(): void; onRestart(): void; onOpen(): void };
-type StreamPhase =
-  | { kind: "idle" }
-  | { kind: "opening"; promise: Promise<void> }
-  | { kind: "live"; stream: { close(): void } }
-  | { kind: "restarting"; promise: Promise<void> };
-type SharedStream = { consumers: Set<Consumer>; phase: StreamPhase; generation: number };
-const streams = new Map<string, SharedStream>();
-function subscribeShared(connection: Connection, topics: string[], consumer: Consumer): { ready: Promise<void>; isCurrent(): boolean; close(): void; restart(): Promise<void> } {
-  const key = `${connection.url}/${connection.relay?.machineId ?? "direct"}/${connection.token}/${[...topics].sort().join(",")}`;
-  let shared = streams.get(key);
-  if (!shared) { shared = { consumers: new Set(), phase: { kind: "idle" }, generation: 0 }; streams.set(key, shared); }
-  shared.consumers.add(consumer);
-  const current = shared;
-  const startOpen = (restarting: boolean) => {
-    const generation = current.generation;
-    const after = Math.min(...[...current.consumers].map(item => item.after()));
-    const promise = openEvents(connection, {
-      topics,
-      after,
-      onEvent: event => { if (current.generation === generation) for (const item of current.consumers) item.onEvent(event); },
-      onClose: () => {
-        if (current.generation === generation) {
-          current.phase = { kind: "idle" };
-          for (const item of current.consumers) item.onClose();
-        }
-      },
-    }).then(stream => {
-      if (current.generation === generation && current.consumers.size) {
-        current.phase = { kind: "live", stream };
-        if (restarting) for (const item of [...current.consumers]) item.onOpen();
-      } else {
-        stream.close();
-        if (current.generation === generation && current.phase.kind !== "idle") current.phase = { kind: "idle" };
-      }
-    }, error => {
-      if (current.generation === generation) {
-        current.phase = { kind: "idle" };
-        if (restarting) for (const item of [...current.consumers]) item.onClose();
-      }
-      throw error;
-    });
-    current.phase = restarting ? { kind: "restarting", promise } : { kind: "opening", promise };
-    void promise.catch(() => {});
-    return promise;
-  };
-  const connect = () => {
-    switch (current.phase.kind) {
-      case "live": return Promise.resolve();
-      case "opening":
-      case "restarting":
-        return current.phase.promise;
-      case "idle":
-        return startOpen(false);
-    }
-  };
-  let closed = false;
-  const close = () => {
-    if (closed) return;
-    closed = true; current.consumers.delete(consumer);
-    if (!current.consumers.size) {
-      if (current.phase.kind === "live") current.phase.stream.close();
-      current.phase = { kind: "idle" };
-      streams.delete(key);
-    }
-  };
-  const restart = () => {
-    if (closed || !current.consumers.has(consumer)) return Promise.resolve();
-    if (current.phase.kind === "restarting") return current.phase.promise;
-    current.generation++;
-    if (current.phase.kind === "live") current.phase.stream.close();
-    current.phase = { kind: "idle" };
-    for (const item of [...current.consumers]) item.onRestart();
-    return startOpen(true);
-  };
-  const readyGeneration = current.generation;
-  const ready = connect();
-  const isCurrent = () => current.generation === readyGeneration && current.phase.kind === "live" && current.consumers.has(consumer) && !closed;
-  return { ready, isCurrent, close, restart };
+const multiplexers = new Map<string, ConnectionLiveMultiplexer>();
+let consumerSeq = 0;
+
+function multiplexerKey(connection: Connection): string {
+  return `${connectionKey(connection)}/${connection.url}/${connection.relay?.machineId ?? "direct"}/${connection.token}`;
+}
+
+watchConnectionClose(connection => {
+  const key = multiplexerKey(connection);
+  const existing = multiplexers.get(key);
+  if (existing) {
+    existing.closeAll();
+    multiplexers.delete(key);
+  }
+});
+
+watchHostCapabilities(connection => {
+  const key = multiplexerKey(connection);
+  const existing = multiplexers.get(key);
+  if (existing) void existing.notifyCapabilitiesChanged();
+});
+
+function getMultiplexer(connection: Connection): ConnectionLiveMultiplexer {
+  const key = multiplexerKey(connection);
+  let mux = multiplexers.get(key);
+  if (!mux) {
+    mux = new ConnectionLiveMultiplexer(
+      options => openEvents(connection, {
+        version: options.version,
+        topics: options.topics,
+        after: options.after,
+        cursors: options.cursors,
+        onEvent: options.onEvent,
+        onResync: options.onResync,
+        onHeartbeat: options.onHeartbeat,
+        onClose: options.onClose,
+      }),
+      { getVersion: () => getLiveEventsVersion(connection) },
+    );
+    multiplexers.set(key, mux);
+  }
+  return mux;
+}
+
+function jitteredDelay(baseMs: number): number {
+  const spread = Math.floor(baseMs * 0.25);
+  return Math.min(10000, baseMs + Math.floor(Math.random() * (spread + 1)));
 }
 
 type LiveOptions<T> = {
@@ -110,6 +89,8 @@ type LiveOptions<T> = {
   load(): Promise<T>;
   select(topic: string, payload: unknown, previous: T | null): T | undefined;
   after?: () => number;
+  cursors?: () => LiveCursorMap;
+  onResync?: (topic: string, reason: LiveResyncReason, cursor?: LiveTopicCursor) => void;
   refreshOnEvent?: boolean | ((topic: string, payload: unknown) => boolean);
   continuePolling?: (data: T | null) => boolean;
 };
@@ -130,17 +111,25 @@ export function useLive<T>(connection: Connection, options: LiveOptions<T>): {
     }
     const refocused = blurred.current;
     blurred.current = false;
-    let active = true, appActive = inForeground(), streamUp = false, lastLoadOk = false, connecting = false, polling = false, appRevision = 0;
+    let active = true, appActive = inForeground(), streamUp = false, fallbackOnly = false, lastLoadOk = false, connecting = false, polling = false;
     let backgroundedAt: number | null = appActive ? null : Date.now();
     let resumeCatchup = false, resumeEventSeen = false;
-    let unsubscribe: (() => void) | undefined, restartShared: (() => Promise<void>) | undefined, fallback: ReturnType<typeof setTimeout> | undefined, retry: ReturnType<typeof setTimeout> | undefined, staleTimer: ReturnType<typeof setTimeout> | undefined, backgroundGrace: ReturnType<typeof setTimeout> | undefined;
+    let unsubscribe: (() => void) | undefined;
+    let restartShared: (() => Promise<void>) | undefined;
+    let fallback: ReturnType<typeof setTimeout> | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let staleTimer: ReturnType<typeof setTimeout> | undefined;
+    let backgroundGrace: ReturnType<typeof setTimeout> | undefined;
     let resumeStateTimer: ReturnType<typeof setTimeout> | undefined;
+    let inactivityTimer: ReturnType<typeof setTimeout> | undefined;
     let retryMs = 500, revision = 0, pollAgain = false;
     let offlineSince: number | null = null;
     const stamp = () => new Date().toLocaleTimeString();
-    const clearTimers = () => { clearTimeout(fallback); clearTimeout(retry); fallback = retry = undefined; };
-    const onlineNow = () => isLiveOnline(streamUp && (!resumeCatchup || resumeEventSeen), lastLoadOk);
+    const clearInactivity = () => { clearTimeout(inactivityTimer); inactivityTimer = undefined; };
+    const clearTimers = () => { clearTimeout(fallback); clearTimeout(retry); clearInactivity(); fallback = retry = undefined; };
+    const onlineNow = () => isLiveOnline(streamUp && !fallbackOnly && (!resumeCatchup || resumeEventSeen), lastLoadOk);
     const detach = () => {
+      clearInactivity();
       const close = unsubscribe; unsubscribe = undefined; restartShared = undefined; close?.();
     };
     const toOffline = (stale?: boolean) => {
@@ -187,6 +176,15 @@ export function useLive<T>(connection: Connection, options: LiveOptions<T>): {
       if (onlineNow()) markOnline(seenOverride);
       else { toOffline(); delayStale(); }
     };
+    const resetInactivity = () => {
+      clearInactivity();
+      if (!active || !appActive || !streamUp || fallbackOnly || getLiveEventsVersion(connection) !== 2) return;
+      inactivityTimer = setTimeout(() => {
+        inactivityTimer = undefined;
+        if (!active || !appActive || !streamUp) return;
+        failed();
+      }, LIVE_INACTIVITY_TIMEOUT_MS);
+    };
     const load = async (manual = false) => {
       if (!active || !appActive) return;
       if (polling) { pollAgain = true; return; }
@@ -216,7 +214,7 @@ export function useLive<T>(connection: Connection, options: LiveOptions<T>): {
           }
         }
       } catch {
-        if (active && readRevision === revision && !streamUp) { lastLoadOk = false; updateOnline(); }
+        if (active && readRevision === revision && (!streamUp || fallbackOnly)) { lastLoadOk = false; updateOnline(); }
         if (resumeLoad && active && appActive && readRevision === revision) {
           recoverAfterResumeFailure();
         }
@@ -245,31 +243,45 @@ export function useLive<T>(connection: Connection, options: LiveOptions<T>): {
       clearTimeout(fallback);
       if (!canUseLiveFallback(value.current, current.current.continuePolling)) return;
       fallback = setTimeout(() => {
-        if (!active || !appActive || streamUp || !canUseLiveFallback(value.current, current.current.continuePolling)) return;
-        void load().finally(() => { if (active && appActive && !streamUp) scheduleFallback(); });
+        if (!active || !appActive || (streamUp && !fallbackOnly) || !canUseLiveFallback(value.current, current.current.continuePolling)) return;
+        void load().finally(() => { if (active && appActive && (!streamUp || fallbackOnly)) scheduleFallback(); });
       }, current.current.intervalMs);
     };
     const scheduleRetry = () => {
       clearTimeout(retry);
-      retry = setTimeout(() => { retry = undefined; void connect(); }, retryMs);
+      const delay = jitteredDelay(retryMs);
+      retry = setTimeout(() => { retry = undefined; void connect(); }, delay);
       retryMs = Math.min(retryMs * 2, 10000);
     };
     const failed = () => {
       if (!active || !appActive) return;
-      streamUp = false; detach(); updateOnline();
+      streamUp = false; fallbackOnly = false; detach(); updateOnline();
       if (canUseLiveFallback(value.current, current.current.continuePolling)) void load();
       scheduleFallback(); scheduleRetry();
+    };
+    const readCursors = (): LiveCursorMap => {
+      if (current.current.cursors) return current.current.cursors();
+      const sessionTopics = current.current.topics.filter(topic => topic.startsWith("session/") && isLiveTopicV2(topic));
+      if (sessionTopics.length === 1 && current.current.after) {
+        return { [canonicalLiveTopic(sessionTopics[0] as LiveTopicV2)]: current.current.after() };
+      }
+      return {};
     };
     const connect = async () => {
       if (!active || !appActive || connecting || streamUp) return;
       connecting = true;
-      const connectRevision = appRevision;
-      let waitingForSharedRestart = false;
+      const canonicalTopics = current.current.topics.filter(isLiveTopicV2).map(topic => canonicalLiveTopic(topic));
+      const consumerId = `live-${++consumerSeq}`;
+      const mux = getMultiplexer(connection);
       try {
-        const attached = subscribeShared(connection, current.current.topics, {
-          after: () => current.current.after?.() ?? 0,
+        const consumer: MultiplexerConsumer = {
+          id: consumerId,
+          topics: canonicalTopics,
+          cursors: readCursors,
+          ...(current.current.after ? { after: () => current.current.after?.() ?? 0 } : {}),
           onEvent(event) {
             if (!active || !appActive) return;
+            resetInactivity();
             if (resumeCatchup) { resumeEventSeen = true; markOnline(); return; }
             const next = current.current.select(event.topic, event.data, value.current);
             const refreshOnEvent = typeof current.current.refreshOnEvent === "function"
@@ -286,8 +298,19 @@ export function useLive<T>(connection: Connection, options: LiveOptions<T>): {
             }
             if (next === undefined || refreshOnEvent) void load();
           },
+          onResync(event) {
+            if (!active || !appActive) return;
+            resetInactivity();
+            current.current.onResync?.(event.topic, event.reason, event.cursor);
+            void load();
+          },
+          onHeartbeat() {
+            if (!active || !appActive) return;
+            resetInactivity();
+          },
           onClose() {
             streamUp = false;
+            clearInactivity();
             if (!active) return;
             if (appActive) failed();
             else detach();
@@ -299,19 +322,43 @@ export function useLive<T>(connection: Connection, options: LiveOptions<T>): {
             if (!lastLoadOk) updateOnline();
           },
           onOpen() {
+            connecting = false;
             if (!active || !appActive) return;
-            streamUp = true; lastLoadOk = false; retryMs = 500; clearTimers(); markOnline(stamp());
+            streamUp = true; retryMs = 500;
+            if (!fallbackOnly) {
+              lastLoadOk = false;
+              clearTimers();
+              markOnline(stamp());
+              resetInactivity();
+            }
           },
-        });
-        unsubscribe = attached.close; restartShared = attached.restart;
+          onFallbackOnly(uncovered) {
+            if (!active || !appActive) return;
+            const nextFallback = uncovered.length > 0;
+            if (nextFallback === fallbackOnly) return;
+            fallbackOnly = nextFallback;
+            if (fallbackOnly) {
+              clearInactivity();
+              updateOnline();
+              scheduleFallback();
+            } else if (streamUp) {
+              clearTimeout(fallback); fallback = undefined;
+              markOnline(stamp());
+              resetInactivity();
+            }
+          },
+        };
+        const attached = mux.subscribe(consumer);
+        unsubscribe = attached.close;
+        restartShared = attached.restart;
         await attached.ready;
-        if (!active || !appActive || connectRevision !== appRevision) { attached.close(); return; }
-        if (!attached.isCurrent()) { waitingForSharedRestart = Boolean(restartShared); return; }
-        streamUp = true; lastLoadOk = false; retryMs = 500; clearTimers(); markOnline(stamp());
+        if (!active || unsubscribe !== attached.close) { attached.close(); return; }
       } catch { failed(); }
       finally {
         connecting = false;
-        if (active && appActive && !streamUp && !retry && !waitingForSharedRestart) retry = setTimeout(() => { retry = undefined; void connect(); }, 0);
+        if (active && appActive && !streamUp && !fallbackOnly && !retry) {
+          scheduleRetry();
+        }
       }
     };
     const reconnectAfterResume = () => {
@@ -339,7 +386,6 @@ export function useLive<T>(connection: Connection, options: LiveOptions<T>): {
     void load();
     void connect();
     const removeForegroundListener = onForegroundChange(foreground => {
-      appRevision++;
       revision++;
       appActive = foreground;
       if (!foreground) {

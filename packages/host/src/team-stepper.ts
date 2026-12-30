@@ -263,7 +263,7 @@ export class TeamStepper {
                 if (!stopped) {
                   if (member.role === "permission-coordinator") member.status = "unavailable";
                   all = false;
-                }
+                } else if (member.memberId === stored.deliveryAttempt?.memberId && !member.report) { this.host.readMemberJournal(stored, member, true); member.status = "stopped"; }
               }
               continue;
             }

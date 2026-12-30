@@ -258,6 +258,7 @@ for (const how of ["pause", "halt"]) test(`the owner can continue a delivery tha
     if (how === "pause") await h.teams.pause(h.id, { requestId: randomUUID(), revision: 1 });
     else await h.teams.haltPause(mark, () => true);
     await refused(h, PAUSED, "its members are not confirmed stopped yet");
+    assert.match(await code(h.teams.resume(h.id, { requestId: randomUUID(), revision: 1 })), /This team requires workspace reconciliation/, "the host has not read the journal yet");
     await internalsOf(h).step(h.stored);
     assert.deepEqual([h.run.status, h.stored.halt, h.member.status], ["paused", undefined, "stopped"], h.run.reason);
     await refused(h, how === "halt" ? PAUSED : /Try again after \d{4}-/);
@@ -310,6 +311,40 @@ test("a pause after the delivery agent reported keeps its path", { timeout: 60_0
     h.run.lastActivityAt = minutesAgo(3);
     await refused(h, /^delivery-reconciliation-unavailable/);
     assert.match(await code(h.teams.resume(h.id, { requestId: randomUUID(), revision: 1 })), /^team-reconciliation-required: This team requires workspace reconciliation\./);
+  } finally { await h.f.close(); }
+});
+
+const unread = (h: Harness, report: TeamReport) => {
+  const event = { seq: 2, type: "team-report", at: minutesAgo(0), data: { requestId: randomUUID(), runId: h.id, memberId: h.member.memberId, revision: 1, report } };
+  managerOf(h).events = (_id, cursor) => cursor < 1 ? { cursor: 1, events: [], more: true } : { cursor: 2, events: cursor < 2 ? [event] : [], more: false };
+  Object.assign(h.member, { status: "running", report: undefined });
+};
+
+for (const how of ["pause", "halt"]) test(`a report that the host had not read when the owner's ${how} arrived keeps its path`, { timeout: 60_000 }, async () => {
+  const h = await record("merge");
+  try {
+    unread(h, { kind: "blocked", summary: "The push was refused." });
+    if (how === "pause") await h.teams.pause(h.id, { requestId: randomUUID(), revision: 1 });
+    else await h.teams.haltPause({ haltId: randomUUID(), reason: "Halted by the owner for this test." }, () => true);
+    await stepped(h);
+    assert.deepEqual([h.run.status, h.stored.halt, h.member.status, h.member.report?.kind], ["paused", undefined, "stopped", "blocked"], h.run.reason);
+    Object.assign(h.stored, { ownerHalt: undefined });
+    h.run.lastActivityAt = minutesAgo(3);
+    await refused(h, PAUSED);
+    assert.match(await code(h.teams.resume(h.id, { requestId: randomUUID(), revision: 1 })), /^team-reconciliation-required: This team requires workspace reconciliation\./);
+  } finally { await h.f.close(); }
+});
+
+test("a run that the host blocked while its delivery agent ran keeps the report that the host had not read", { timeout: 60_000 }, async () => {
+  const h = await record("merge");
+  const block = () => (h.teams as unknown as { block(stored: unknown, error: TeamError): void }).block(h.stored, new TeamError(409, "linear-issue-changed", "The Linear issue changed."));
+  try {
+    unread(h, { kind: "delivery", headCommit: h.headCommit, mergeCommit: h.headCommit, pullRequestUrl: PULL_REQUEST, summary: "Merged pull request 7." });
+    block();
+    await stepped(h);
+    assert.deepEqual([h.run.status, h.stored.halt, h.member.status, h.member.report?.kind], ["blocked", undefined, "stopped", "delivery"], h.run.reason);
+    h.run.lastActivityAt = minutesAgo(3);
+    await refused(h, /does not identify a stopped delivery agent/);
   } finally { await h.f.close(); }
 });
 

@@ -625,6 +625,8 @@ test("composer debounces draft saves at 200ms and enforces read-only uncertain l
   assert.equal(memoryStore.getCurrent(), undefined);
 
   reloaded.insertText("final message");
+  assert.equal(reloaded.confirmDelivered("22222222-2222-4222-8222-222222222201"), false);
+  assert.equal(reloaded.getSerializedText(), "final message", "a late answer to an earlier request leaves the draft");
   const finalSubmit = reloaded.submit();
   assert.equal(finalSubmit.ok, true);
   if (finalSubmit.ok) {

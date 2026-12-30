@@ -1,0 +1,127 @@
+{
+  "schemaVersion": 1,
+  "positive": [
+    {
+      "name": "v2-mutual-ed25519-x25519-aes256gcm-golden",
+      "machineId": "4f8c2e10-9a3b-4d7e-8c12-5f6a7b8c9d0e",
+      "deviceId": "d290f1ee-6c54-4b01-90e6-d701748f0851",
+      "hostPrivateKeySeed": "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30",
+      "hostPublicKey": "ed54a59fb1ac3a51239351362941b868e85a60e3d7b2485d828821dc7a69c279",
+      "devicePrivateKeySeed": "3132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f50",
+      "devicePublicKey": "6c28fd058c18c88c6cce2af981d2d11c851b123ed5b69b7876773ed099ea3f83",
+      "clientEphemeralPriv": "5152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f70",
+      "clientEphemeralPub": "0233f006ef4bed144ea0a5bb46c7067c7c2acec5f8cc811f3df59fdcd5ac7614",
+      "serverEphemeralPriv": "7172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f90",
+      "serverEphemeralPub": "d214723afdfe2cddbdc929b18a5e43017e44445fc5d6c8fcf88b1868c53f395c",
+      "clientNonce": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+      "serverNonce": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+      "x25519Shared": "cc5d7ecb3b4b01fb75d7a12c3a3f0f71db0d133176561f624769647d09057a28",
+      "transcript": "[\"infinite-remote-v2\",2,\"4f8c2e10-9a3b-4d7e-8c12-5f6a7b8c9d0e\",\"d290f1ee-6c54-4b01-90e6-d701748f0851\",\"ed54a59fb1ac3a51239351362941b868e85a60e3d7b2485d828821dc7a69c279\",\"6c28fd058c18c88c6cce2af981d2d11c851b123ed5b69b7876773ed099ea3f83\",\"a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf\",\"c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf\",\"0233f006ef4bed144ea0a5bb46c7067c7c2acec5f8cc811f3df59fdcd5ac7614\",\"d214723afdfe2cddbdc929b18a5e43017e44445fc5d6c8fcf88b1868c53f395c\"]",
+      "transcriptHash": "af05cce6514cf7dea3af1b2f66673f35125f09715c833bbbc5a66645ae15903c",
+      "serverSig": "fb03e19598845aafad6d3fbf6612eec45024bffb0249777746c01230b1180419fda217280b138b1222d8dd37e64248fa8017dfb7d58626d654503f98b850a90e",
+      "clientSig": "67da041d442b3e39ac04cf5dd786e6eb154ef90d6cf2283694570bf27a21b2ef120b978b50f250caa0e24d29850f1d2fee9fade0e77039e02cd9f30a9fad2a0a",
+      "clientWriteKey": "4ef421235512a4769ed7f3e705d5492a604ccd8cd3176c3a54d3ce308802a59a",
+      "serverWriteKey": "3b7bb9f3b7d5f5b9a4c1b1450a511753091aacc80b20877949fec2bd41466e43",
+      "frames": [
+        {
+          "direction": "client",
+          "seq": 0,
+          "iv": "000000000000000000000000",
+          "aad": "[\"infinite-remote-v2\",\"af05cce6514cf7dea3af1b2f66673f35125f09715c833bbbc5a66645ae15903c\",\"client\",0]",
+          "plaintext": { "type": "request", "id": "1", "method": "GET", "path": "/api/me" },
+          "ciphertextHex": "2b9d22e0e33b27d4843e1ebd03e442d5df8d50ae3b8af421f1c700216a555453e9749a1119bd6518a8769711912e75d2573e87877a9d22cc509a192467e04c9b77d1fe4e846c92c188acf0"
+        },
+        {
+          "direction": "server",
+          "seq": 0,
+          "iv": "000000000000000000000000",
+          "aad": "[\"infinite-remote-v2\",\"af05cce6514cf7dea3af1b2f66673f35125f09715c833bbbc5a66645ae15903c\",\"server\",0]",
+          "plaintext": { "type": "response", "id": "1", "status": 200, "body": { "role": "owner" } },
+          "ciphertextHex": "49451cff54475c600bc30df0ee5a49538f5e988845a9dc5b4389669e46518d321a16ee88503169cb694d4394fb95c769b45906e644ac91951835b70b502c51a163f675950b0f8fdcac11d106ce694abc08"
+        }
+      ]
+    }
+  ],
+  "negative": [
+    {
+      "id": "neg-malformed-extra-key",
+      "description": "Extra key added to ClientHelloV2, ServerHelloV2, ClientAuthV2, or CipherFrame",
+      "extraField": "extra",
+      "extraValue": 1
+    },
+    {
+      "id": "neg-uppercase-uuid-or-hex",
+      "description": "Uppercase character in machineId, deviceId, clientNonce, or ciphertextHex",
+      "uppercaseMachineId": "4F8c2e10-9a3b-4d7e-8c12-5f6a7b8c9d0e",
+      "uppercaseDeviceId": "D290f1ee-6c54-4b01-90e6-d701748f0851",
+      "uppercaseNonce": "A0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf"
+    },
+    {
+      "id": "neg-wrong-machine-id",
+      "description": "Server signs transcript for a different machineId",
+      "wrongMachineId": "99999999-9a3b-4d7e-8c12-5f6a7b8c9d0e"
+    },
+    {
+      "id": "neg-role-swapped-signature",
+      "description": "ClientAuthV2 signature computed over server-sig label instead of client-sig",
+      "swappedRoleLabel": "server-sig"
+    },
+    {
+      "id": "neg-low-order-x25519",
+      "description": "Low-order X25519 public keys producing all-zero shared secret",
+      "lowOrderPublicKeys": [
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"
+      ]
+    },
+    {
+      "id": "neg-small-order-ed25519",
+      "description": "Small-order Ed25519 public keys and non-canonical field encodings",
+      "invalidPublicKeys": [
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+      ]
+    },
+    {
+      "id": "neg-frame-replay",
+      "description": "Delivering seq 0 twice to server.open()",
+      "replaySeq": 0
+    },
+    {
+      "id": "neg-sequence-gap",
+      "description": "Delivering seq 1 when received === 0",
+      "gapSeq": 1
+    },
+    {
+      "id": "neg-direction-reflection",
+      "description": "Passing client -> server ciphertext frame into client.open()",
+      "reflectedFrameIndex": 0
+    },
+    {
+      "id": "neg-version-downgrade",
+      "description": "Returning ServerHello v1 to a v2 client or sending ClientHello v1 for a v2-latched device",
+      "v1Welcome": {
+        "type": "welcome",
+        "version": 1,
+        "machineId": "4f8c2e10-9a3b-4d7e-8c12-5f6a7b8c9d0e",
+        "nonce": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+        "proof": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "id": "neg-inner-token-forbidden",
+      "description": "Sealing an inner v2 request containing a token field",
+      "forbiddenInnerRequest": {
+        "type": "request",
+        "id": "1",
+        "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "method": "GET",
+        "path": "/api/me"
+      }
+    }
+  ]
+}

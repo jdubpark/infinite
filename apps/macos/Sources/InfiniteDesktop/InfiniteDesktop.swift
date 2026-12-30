@@ -527,40 +527,250 @@ struct SessionPane: View {
 }
 
 struct PairView: View {
+    private enum Mode: String, CaseIterable { case enroll = "Pairing code", manual = "Device key" }
+    private enum CeremonyPhase: Equatable {
+        case idle
+        case waitingAuthorizer(sasCode: String)
+        case awaitingApproval(sasCode: String, grant: EnrollmentGrant)
+        case committing(sasCode: String, grant: EnrollmentGrant)
+        case pendingVerify(record: PendingEnrollmentRecord, reason: String)
+    }
+
     @ObservedObject var app: AppModel
     @Environment(\.dismiss) private var dismiss
+    @State private var mode: Mode = .enroll
+    @State private var qrURI = ""
+    @State private var accessClientID = ""
+    @State private var accessClientSecret = ""
+    @State private var ceremony: CeremonyPhase = .idle
+    @State private var session: EnrollmentCeremonySession?
     @State private var label = ""
     @State private var origin = ""
     @State private var token = ""
     @State private var relay = ""
     @State private var busy = false
     @State private var error = ""
+
+    private var ceremonyBusy: Bool {
+        switch ceremony {
+        case .waitingAuthorizer, .awaitingApproval, .committing: return true
+        case .idle, .pendingVerify: return false
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Label("Connect your server", systemImage: "lock.shield").font(.title2.weight(.semibold))
-            Text("Use this Mac’s paired device key. It is saved in Keychain and never passed to the terminal renderer.").foregroundStyle(.secondary)
+            Text("Device keys stay in Keychain and are never sent to the terminal renderer. New enrollments generate an Ed25519 private key locally on this Mac.").foregroundStyle(.secondary)
+            Picker("Method", selection: $mode) {
+                ForEach(Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.segmented).disabled(busy || ceremonyBusy)
+            if mode == .enroll {
+                enrollBody
+            } else {
+                manualBody
+            }
+        }
+        .padding(26)
+        .frame(width: 530)
+        .onDisappear {
+            if let activeSession = session {
+                Task { await activeSession.cancel() }
+                session = nil
+            }
+        }
+    }
+
+    @ViewBuilder private var enrollBody: some View {
+        switch ceremony {
+        case .waitingAuthorizer(let sasCode):
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Security code").font(.caption).foregroundStyle(.secondary)
+                Text(sasCode).font(.system(size: 28, weight: .bold, design: .monospaced)).textSelection(.enabled)
+                Text("Confirm this 6-digit code matches the authorizing device, then approve there first.").foregroundStyle(.secondary)
+                HStack {
+                    Spacer()
+                    Button("Cancel") {
+                        Task { await session?.cancel(); session = nil; ceremony = .idle }
+                    }
+                }
+            }
+        case .awaitingApproval(let sasCode, let grant):
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Confirm pairing").font(.caption).foregroundStyle(.secondary)
+                Text(sasCode).font(.system(size: 28, weight: .bold, design: .monospaced)).textSelection(.enabled)
+                Text("Machine: \(grant.machineLabel)").font(.callout)
+                Text("Role: \(grant.role)").font(.callout)
+                HStack {
+                    Spacer()
+                    Button("Deny", role: .destructive) {
+                        Task {
+                            await session?.deny()
+                            session = nil
+                            ceremony = .idle
+                            error = "Enrollment canceled."
+                        }
+                    }
+                    Button("Approve") {
+                        guard let currentSession = session else { return }
+                        ceremony = .committing(sasCode: sasCode, grant: grant)
+                        error = ""
+                        Task {
+                            do {
+                                let outcome = try await currentSession.approveAndCommit { record, auth, access in
+                                    try await MainActor.run { try app.recordPendingEnrollment(record, auth: auth, access: access) }
+                                }
+                                session = nil
+                                switch outcome.result {
+                                case .active(let profile):
+                                    guard app.pendingEnrollments.contains(where: { $0.id == outcome.record.id }) else {
+                                        ceremony = .idle
+                                        error = "Pending enrollment was discarded."
+                                        return
+                                    }
+                                    try app.promoteEnrolledProfile(profile, auth: outcome.auth, access: outcome.access, pendingID: outcome.record.id)
+                                    await app.connect()
+                                    dismiss()
+                                case .refused(let reason):
+                                    app.discardPendingEnrollment(outcome.record.id)
+                                    ceremony = .idle
+                                    error = reason
+                                case .offline(let reason):
+                                    ceremony = .pendingVerify(record: outcome.record, reason: reason)
+                                }
+                            } catch {
+                                session = nil
+                                ceremony = .idle
+                                self.error = error.localizedDescription
+                            }
+                        }
+                    }.buttonStyle(.borderedProminent)
+                }
+            }
+        case .committing(let sasCode, let grant):
+            VStack(alignment: .leading, spacing: 10) {
+                ProgressView("Verifying v2 encrypted channel with \(grant.machineLabel)…")
+                Text(sasCode).font(.system(size: 22, weight: .semibold, design: .monospaced))
+            }
+        case .pendingVerify(let record, let reason):
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Verification pending for \(record.expectedMachineLabel) (\(record.expectedRole))").font(.headline)
+                Text(reason).foregroundStyle(.secondary)
+                HStack {
+                    Spacer()
+                    Button("Discard", role: .destructive) {
+                        app.discardPendingEnrollment(record.id)
+                        ceremony = .idle
+                    }.disabled(busy)
+                    Button(busy ? "Verifying…" : "Verify connection") {
+                        verifyPending(record)
+                    }.buttonStyle(.borderedProminent).disabled(busy)
+                }
+            }
+        case .idle:
+            if let existingPending = app.pendingEnrollments.first {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Pending enrollment: \(existingPending.expectedMachineLabel) (\(existingPending.expectedRole))").font(.headline)
+                    Text("Verify this enrollment with the host or discard it. Existing paired servers stay intact.").font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Button("Discard", role: .destructive) { app.discardPendingEnrollment(existingPending.id) }.disabled(busy)
+                        Button(busy ? "Verifying…" : "Verify connection") { verifyPending(existingPending) }.buttonStyle(.borderedProminent).disabled(busy)
+                    }
+                }
+                Divider()
+            }
             Form {
-                TextField("Name", text: $label, prompt: Text("Server"))
-                TextField("HTTPS address", text: $origin, prompt: Text("https://host.example.com"))
-                SecureField("Device key", text: $token)
-                TextField("Relay machine ID", text: $relay, prompt: Text("Leave empty for a direct connection"))
+                TextField("Pairing URI", text: $qrURI, prompt: Text("infinitepair://..."))
+                TextField("Name", text: $label, prompt: Text("Optional"))
+                TextField("Access client ID", text: $accessClientID, prompt: Text("Optional (Cloudflare Access)"))
+                SecureField("Access client secret", text: $accessClientSecret)
             }.textFieldStyle(.roundedBorder)
-            Text("The host must have encrypted remote access enabled. There is no unencrypted fallback.").font(.caption).foregroundStyle(.secondary)
             if !error.isEmpty { Text(error).foregroundStyle(Palette.error).font(.callout).textSelection(.enabled) }
             HStack {
-                Button("Import CLI connection…") { importConnection() }.disabled(busy)
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(busy)
-                Button(busy ? "Connecting…" : "Connect") {
-                    busy = true; error = ""
-                    Task {
-                        do { try await app.pair(label: label, origin: origin, token: token, relay: relay); token = ""; dismiss() }
-                        catch { self.error = error.localizedDescription }; busy = false
-                    }
-                }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(busy || origin.isEmpty || token.isEmpty)
+                Button("Start enrollment") {
+                    startEnrollment()
+                }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(busy || qrURI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-        }.padding(26).frame(width: 510)
+        }
     }
+
+    @ViewBuilder private var manualBody: some View {
+        Form {
+            TextField("Name", text: $label, prompt: Text("Server"))
+            TextField("HTTPS address", text: $origin, prompt: Text("https://host.example.com"))
+            SecureField("Device key", text: $token)
+            TextField("Relay machine ID", text: $relay, prompt: Text("Leave empty for a direct connection"))
+        }.textFieldStyle(.roundedBorder)
+        Text("The host must have encrypted remote access enabled. Legacy v1 keys automatically upgrade to forward-secret v2 on supported hosts.").font(.caption).foregroundStyle(.secondary)
+        if !error.isEmpty { Text(error).foregroundStyle(Palette.error).font(.callout).textSelection(.enabled) }
+        HStack {
+            Button("Import CLI connection…") { importConnection() }.disabled(busy)
+            Spacer()
+            Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(busy)
+            Button(busy ? "Connecting…" : "Connect") {
+                busy = true; error = ""
+                Task {
+                    do { try await app.pair(label: label, origin: origin, token: token, relay: relay); token = ""; dismiss() }
+                    catch { self.error = error.localizedDescription }; busy = false
+                }
+            }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(busy || origin.isEmpty || token.isEmpty)
+        }
+    }
+
+    private func startEnrollment() {
+        error = ""
+        let trimmedID = accessClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSecret = accessClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedID.isEmpty != trimmedSecret.isEmpty {
+            error = "Enter both the Access client ID and secret, or leave both empty."
+            return
+        }
+        do {
+            let created = try EnrollmentCeremonySession(
+                qrURI: qrURI,
+                label: label.isEmpty ? nil : label,
+                accessClientID: trimmedID.isEmpty ? nil : trimmedID,
+                accessClientSecret: trimmedSecret.isEmpty ? nil : trimmedSecret
+            )
+            session = created
+            ceremony = .waitingAuthorizer(sasCode: created.sasCode)
+            Task {
+                do {
+                    let grant = try await created.awaitAuthorizerGrant()
+                    ceremony = .awaitingApproval(sasCode: created.sasCode, grant: grant)
+                } catch {
+                    session = nil
+                    ceremony = .idle
+                    self.error = error.localizedDescription
+                }
+            }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func verifyPending(_ record: PendingEnrollmentRecord) {
+        busy = true
+        error = ""
+        Task {
+            let result = await app.verifyPendingEnrollment(record.id)
+            busy = false
+            switch result {
+            case .active:
+                ceremony = .idle
+                dismiss()
+            case .refused(let reason):
+                ceremony = .idle
+                error = reason
+            case .offline(let reason):
+                ceremony = .pendingVerify(record: record, reason: reason)
+                error = reason
+            }
+        }
+    }
+
     private func importConnection() {
         let panel = NSOpenPanel(); panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
         panel.message = "Choose the Infinite CLI connection file. Its key will be stored in Keychain after the server authenticates."
@@ -632,7 +842,7 @@ struct ConnectionsView: View {
                     VStack(alignment: .leading, spacing: 5) {
                         Text(profile.label).font(.headline)
                         Text(profile.origin).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-                        Text(profile.relayMachineID == nil ? "Direct · end-to-end encrypted" : "Relay · end-to-end encrypted").font(.caption).foregroundStyle(.secondary)
+                        Text("\(profile.relayMachineID == nil ? "Direct" : "Relay") · \(profile.protocolVersion == 2 ? "remote-v2 forward-secret" : "end-to-end encrypted")").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
                     if profile.id == app.activeID {
@@ -643,11 +853,25 @@ struct ConnectionsView: View {
                 }.padding(.vertical, 10)
                 Divider()
             }
+            if !app.pendingEnrollments.isEmpty {
+                ForEach(app.pendingEnrollments) { pending in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Pending enrollment: \(pending.expectedMachineLabel)").font(.headline)
+                            Text("Role: \(pending.expectedRole) · \(pending.profile.origin)").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Discard", role: .destructive) { app.discardPendingEnrollment(pending.id) }
+                        Button("Verify") { Task { _ = await app.verifyPendingEnrollment(pending.id) } }.buttonStyle(.borderedProminent)
+                    }.padding(.vertical, 6)
+                    Divider()
+                }
+            }
             HStack {
                 Button("Add server…") { showingPair = true }.buttonStyle(.borderedProminent)
                 Button("Forget selected server…", role: .destructive) { confirmForget = true }.disabled(app.active == nil)
             }
-            Text("Forgetting removes this Mac app's saved key. Revoke a lost device on the server to invalidate its access. The current Infinite transport has no forward secrecy; cmux connections use the qualified upstream Noise transport.")
+            Text("Forgetting removes this Mac app's saved Keychain credentials. Revoke a lost device on the server to disconnect active sessions within 1 second. Infinite uses infinite-remote-v2 (ephemeral X25519 forward secrecy and Ed25519 mutual authentication); cmux connections use the qualified upstream Noise transport.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }.padding(26).frame(maxWidth: .infinity, alignment: .leading)
             .sheet(isPresented: $showingPair) { PairView(app: app).ayuDark() }

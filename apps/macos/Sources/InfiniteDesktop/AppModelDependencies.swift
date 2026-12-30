@@ -26,6 +26,21 @@ struct AppModelDependencies: Sendable {
     var loadProfiles: @Sendable () -> ([HostProfile], String)
     var saveProfiles: @Sendable ([HostProfile], String) -> Void
     var readToken: @Sendable (String) throws -> String
+    var readAuthV2: @Sendable (String) throws -> RemoteAuthV2?
+    var saveAuthV2: @Sendable (RemoteAuthV2, String) throws -> Void
+    var removeAuthV2: @Sendable (String) throws -> Void
+    var removeToken: @Sendable (String) throws -> Void
+    var readAccess: @Sendable (String) throws -> RemoteAccessCredentials?
+    var saveAccess: @Sendable (RemoteAccessCredentials, String) throws -> Void
+    var removeAccess: @Sendable (String) throws -> Void
+    var loadPendingEnrollments: @Sendable () -> [PendingEnrollmentRecord]
+    var savePendingEnrollments: @Sendable ([PendingEnrollmentRecord]) -> Void
+    var savePendingAuth: @Sendable (RemoteAuthV2, String) throws -> Void
+    var readPendingAuth: @Sendable (String) throws -> RemoteAuthV2
+    var removePendingAuth: @Sendable (String) throws -> Void
+    var savePendingAccess: @Sendable (RemoteAccessCredentials, String) throws -> Void
+    var readPendingAccess: @Sendable (String) throws -> RemoteAccessCredentials?
+    var removePendingAccess: @Sendable (String) throws -> Void
     var fetchIdentity: @Sendable (RemoteClient) async throws -> JSON
     var readDraft: @Sendable (String) async throws -> DraftRecord
     var saveDraft: @Sendable (DraftRecord, String) async throws -> Void
@@ -58,6 +73,58 @@ struct AppModelDependencies: Sendable {
         self.reconcileRequest = reconcileRequest
     }
 
+    init(
+        loadProfiles: @escaping @Sendable () -> ([HostProfile], String),
+        saveProfiles: @escaping @Sendable ([HostProfile], String) -> Void,
+        readToken: @escaping @Sendable (String) throws -> String,
+        readAuthV2: @escaping @Sendable (String) throws -> RemoteAuthV2? = { _ in nil },
+        saveAuthV2: @escaping @Sendable (RemoteAuthV2, String) throws -> Void = { _, _ in },
+        removeAuthV2: @escaping @Sendable (String) throws -> Void = { _ in },
+        removeToken: @escaping @Sendable (String) throws -> Void = { _ in },
+        readAccess: @escaping @Sendable (String) throws -> RemoteAccessCredentials? = { _ in nil },
+        saveAccess: @escaping @Sendable (RemoteAccessCredentials, String) throws -> Void = { _, _ in },
+        removeAccess: @escaping @Sendable (String) throws -> Void = { _ in },
+        loadPendingEnrollments: @escaping @Sendable () -> [PendingEnrollmentRecord] = { [] },
+        savePendingEnrollments: @escaping @Sendable ([PendingEnrollmentRecord]) -> Void = { _ in },
+        savePendingAuth: @escaping @Sendable (RemoteAuthV2, String) throws -> Void = { _, _ in },
+        readPendingAuth: @escaping @Sendable (String) throws -> RemoteAuthV2 = { _ in throw DesktopError("Pending enrollment credentials not found.", code: "keychain-not-found") },
+        removePendingAuth: @escaping @Sendable (String) throws -> Void = { _ in },
+        savePendingAccess: @escaping @Sendable (RemoteAccessCredentials, String) throws -> Void = { _, _ in },
+        readPendingAccess: @escaping @Sendable (String) throws -> RemoteAccessCredentials? = { _ in nil },
+        removePendingAccess: @escaping @Sendable (String) throws -> Void = { _ in },
+        fetchIdentity: @escaping @Sendable (RemoteClient) async throws -> JSON,
+        readDraft: @escaping @Sendable (String) async throws -> DraftRecord,
+        saveDraft: @escaping @Sendable (DraftRecord, String) async throws -> Void,
+        clearDraftIfMatching: @escaping @Sendable (String, String) async throws -> Void,
+        sendRequest: @escaping @Sendable (RemoteClient, String, JSON) async throws -> JSON,
+        closeClient: @escaping @Sendable (RemoteClient) async -> Void
+    ) {
+        self.loadProfiles = loadProfiles
+        self.saveProfiles = saveProfiles
+        self.readToken = readToken
+        self.readAuthV2 = readAuthV2
+        self.saveAuthV2 = saveAuthV2
+        self.removeAuthV2 = removeAuthV2
+        self.removeToken = removeToken
+        self.readAccess = readAccess
+        self.saveAccess = saveAccess
+        self.removeAccess = removeAccess
+        self.loadPendingEnrollments = loadPendingEnrollments
+        self.savePendingEnrollments = savePendingEnrollments
+        self.savePendingAuth = savePendingAuth
+        self.readPendingAuth = readPendingAuth
+        self.removePendingAuth = removePendingAuth
+        self.savePendingAccess = savePendingAccess
+        self.readPendingAccess = readPendingAccess
+        self.removePendingAccess = removePendingAccess
+        self.fetchIdentity = fetchIdentity
+        self.readDraft = readDraft
+        self.saveDraft = saveDraft
+        self.clearDraftIfMatching = clearDraftIfMatching
+        self.sendRequest = sendRequest
+        self.closeClient = closeClient
+    }
+
     static let live = AppModelDependencies(
         loadProfiles: {
             let profiles: [HostProfile]
@@ -71,6 +138,29 @@ struct AppModelDependencies: Sendable {
             UserDefaults.standard.set(activeID, forKey: "activeHost")
         },
         readToken: { try DeviceKeychain.read($0) },
+        readAuthV2: { try DeviceKeychain.readV2Optional($0) },
+        saveAuthV2: { try DeviceKeychain.saveV2($0, for: $1) },
+        removeAuthV2: { try DeviceKeychain.removeV2($0) },
+        removeToken: { try DeviceKeychain.remove($0) },
+        readAccess: { try DeviceKeychain.readAccessOptional($0) },
+        saveAccess: { try DeviceKeychain.saveAccess($0, for: $1) },
+        removeAccess: { try DeviceKeychain.removeAccess($0) },
+        loadPendingEnrollments: {
+            if let data = UserDefaults.standard.data(forKey: "pendingEnrollments"),
+               let value = try? JSONDecoder().decode([PendingEnrollmentRecord].self, from: data) {
+                return value
+            }
+            return []
+        },
+        savePendingEnrollments: { records in
+            UserDefaults.standard.set(try? JSONEncoder().encode(records), forKey: "pendingEnrollments")
+        },
+        savePendingAuth: { try DeviceKeychain.savePendingAuth($0, for: $1) },
+        readPendingAuth: { try DeviceKeychain.readPendingAuth($0) },
+        removePendingAuth: { try DeviceKeychain.removePendingAuth($0) },
+        savePendingAccess: { try DeviceKeychain.savePendingAccess($0, for: $1) },
+        readPendingAccess: { try DeviceKeychain.readPendingAccessOptional($0) },
+        removePendingAccess: { try DeviceKeychain.removePendingAccess($0) },
         fetchIdentity: { try await $0.request("/me") },
         readDraft: { try await DraftStore.shared().read($0) },
         saveDraft: { try await DraftStore.shared().save($0, identity: $1) },

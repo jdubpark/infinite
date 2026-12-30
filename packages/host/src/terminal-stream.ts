@@ -6,6 +6,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import { z } from "zod";
 import { workerCall, type WorkerError } from "./ipc.js";
 import { controlActor, type PairedDevice } from "./device-control.js";
+import type { RemoteLoopbackBridge } from "./remote-loopback-bridge.js";
 import type { Manager } from "./manager.js";
 import { normalizeControlRequest, type ControlActor, type Event, type Receipt, type TerminalSize, type TerminalSnapshot, type WorkerState } from "./types.js";
 import { readTerminalSizeIndex, resolveReplayTerminalSize, TERMINAL_SIZE_INDEX_FILE, terminalSizeFromEvent, terminalSizeOf } from "./terminal-size.js";
@@ -126,7 +127,10 @@ export async function* terminalPages(
   } finally { watcher.close(); signal.removeEventListener("abort", notify); }
 }
 
-const authSchema = z.object({ token: z.string().regex(/^[\x21-\x7e]{32,200}$/), clientId: z.uuid().optional() }).strict();
+const authSchema = z.union([
+  z.object({ token: z.string().regex(/^[\x21-\x7e]{32,200}$/), clientId: z.uuid().optional() }).strict(),
+  z.object({ remoteCapability: z.string().regex(/^[A-Za-z0-9_-]{32,128}$/), clientId: z.uuid().optional() }).strict(),
+]);
 export const terminalInputSchema = z.union([
   z.object({ op: z.literal("raw"), requestId: z.uuid(), text: z.string().min(1).max(8192), leaseId: z.uuid().optional() }).strict(),
   z.object({ op: z.literal("input"), requestId: z.uuid(), text: z.string().min(1).max(32000).regex(/^[^\x00-\x08\x0b-\x1f\x7f]*$/), submit: z.literal(false), leaseId: z.uuid().optional() }).strict(),
@@ -140,7 +144,7 @@ type TerminalInput = z.infer<typeof terminalInputSchema>;
 const MAX_PENDING_BYTES = 256 * 1024;
 const MAX_PENDING_FRAMES = 128;
 
-export function connectTerminals(server: Server, manager: Manager, authenticate: (token: string) => PairedDevice | undefined, missionManaged?: (sessionId: string) => boolean | Promise<boolean>) {
+export function connectTerminals(server: Server, manager: Manager, authenticate: (token: string) => PairedDevice | undefined, missionManaged?: (sessionId: string) => boolean | Promise<boolean>, remoteBridge?: RemoteLoopbackBridge) {
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 192 * 1024, perMessageDeflate: false });
   const origin = new URL(manager.config.origin);
   server.on("upgrade", (req, socket, head) => {
@@ -300,7 +304,9 @@ export function connectTerminals(server: Server, manager: Manager, authenticate:
           const message: unknown = JSON.parse(data.toString());
           if (!device) {
             const auth = authSchema.parse(message);
-            device = authenticate(auth.token);
+            device = "token" in auth
+              ? authenticate(auth.token)
+              : remoteBridge?.authenticateLoopbackTerminal(req, auth.remoteCapability);
             if (!device) { fail(1008); return; }
             actor = controlActor(device, auth.clientId ?? randomUUID());
             legacy = !auth.clientId;

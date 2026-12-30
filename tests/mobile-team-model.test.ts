@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { approvalOwner, blockedTeamsFirst, canContinueBlockedTeam, canResumeBlockedTeam, goalControls, goalCounts, goalGroup, groupRuns, memberPlace, newer, nextCycleText, openDecisions, pendingApprovals, taskKind, teamControls, teamGroup, teamKind, teamPhases, workerStatus, type PermissionDecision, type ProductGoal, type TeamMember, type TeamTask, type TeamView } from "../apps/mobile/src/features/teams/model.ts";
+import { approvalOwner } from "@infinite/attention/swarm";
+import { blockedTeamsFirst, canContinueBlockedTeam, canResumeBlockedTeam, goalControls, goalCounts, goalGroup, groupRuns, memberPlace, newer, nextCycleText, openDecisions, pendingApprovals, taskKind, teamControls, teamGroup, teamKind, teamPhases, workerStatus, type PermissionDecision, type ProductGoal, type TeamMember, type TeamTask, type TeamView } from "../apps/mobile/src/features/teams/model.ts";
 import { CADENCE, LIMITS, runFields, spendLimitLines, type LimitKey } from "../apps/mobile/src/features/teams/goal-limits.ts";
 import type { FuseScopeView, FuseView } from "../apps/mobile/src/features/halt/FuseBanner.tsx";
 import { parseGoalCreateBody } from "../packages/host/src/objective-input.ts";
@@ -166,7 +167,7 @@ test("phone avatars and ages stay short and stable", () => {
 });
 
 const member = (memberId: string, status = "running") => ({ memberId, sessionId: `s-${memberId}`, role: "implementer", revision: 2, title: memberId, status }) as TeamMember;
-const waiting = (memberId: string, prompt: { id: number; kind: string; destructive?: unknown; multiSelect?: boolean; delegable?: boolean }) => ({ id: `s-${memberId}`, attention: { state: "needs-you", prompt } });
+const waiting = (memberId: string, prompt: { id: number; kind: string; owner?: "user" | "coordinator" | "undecided"; destructive?: unknown; multiSelect?: boolean; delegable?: boolean }) => ({ id: `s-${memberId}`, attention: { state: "needs-you", prompt } });
 const decided = (memberId: string, promptId: number, status: PermissionDecision["status"]) =>
   ({ id: `d-${memberId}-${promptId}`, revision: 2, targetMemberId: memberId, targetSessionId: `s-${memberId}`, promptId, expiresAt: "2026-01-01T00:05:00.000Z", status }) as PermissionDecision;
 const lineup = (tier?: "light" | "strong") => ({ coordinator: { id: "pm", label: "Coordinator", provider: "codex", model: "gpt", tier }, integrator: { id: "int", label: "Integrator", provider: "codex", model: "gpt" }, reviewer: { id: "rev", label: "Reviewer", provider: "codex", model: "gpt" }, implementers: [] });
@@ -193,6 +194,8 @@ test("agent prompts reach a person only when the coordinator cannot or did not d
   const run = team({ ...delegated, members: [member("a"), member("b"), member("c", "stopped"), { ...member("d"), revision: 1 }], permissionDecisions: [decided("b", 9, "escalated")] });
   const sessions = [waiting("a", permission), waiting("b", { id: 9, kind: "permission", delegable: true }), waiting("c", { id: 1, kind: "question" }), waiting("d", { id: 2, kind: "question" })];
   assert.deepEqual(pendingApprovals(run, sessions).map(item => item.member.memberId), ["b"]);
+  const answered = [waiting("a", { ...permission, owner: "user" }), waiting("b", { id: 9, kind: "permission", delegable: true, owner: "coordinator" })];
+  assert.deepEqual(pendingApprovals({ ...run, status: "paused" }, answered).map(item => item.member.memberId), ["a"], "the host's own answer comes before the phone's reading of the run");
   assert.equal(teamGroup(run, 1), "attention");
   assert.equal(teamKind(run, 1).kind, "attention");
   assert.equal(teamGroup(team({ status: "cancelled" }), 1), "closed");

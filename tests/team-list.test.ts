@@ -107,7 +107,7 @@ test("a list row keeps every field client list code reads, unchanged, and nothin
     "usage.total", "usage.unmeasuredMembers", "checks.*.status", "checks.*.revision",
     "checks.*.command", "checks.*.phase", "tasks.*.dependsOn",
     ...["memberId", "sessionId", "role", "revision", "title", "status", "taskId", "provider", "startedAt", "reportedAt", "lastActivityAt", "spinnerOnlySince", "stalledAt", "stoppedReason",
-      "pendingLimit", "modelProfile.label", "modelProfile.provider", "modelProfile.tier", "usage.cost"].map(key => `members.*.${key}`),
+      "pendingLimit", "modelProfile.label", "modelProfile.provider", "modelProfile.tier", "usage.cost", "usage.messages", "usage.pricing"].map(key => `members.*.${key}`),
     ...["id", "title", "status", "paths", "memberId", "changedPaths", "ownerRating"].map(key => `tasks.*.${key}`),
   ];
   for (const key of listed) assert.deepEqual(read(row, key.split(".")), read(view, key.split(".")), key);

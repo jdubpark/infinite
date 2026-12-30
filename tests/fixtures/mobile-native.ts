@@ -23,6 +23,7 @@ export function setAppState(state: AppStateStatus) {
 
 export const getRandomBytes = (length: number) => new Uint8Array(randomBytes(length));
 export const randomUUID = () => nodeUUID();
+export const scheduleNotificationAsync = async () => "notif-1";
 
 const store = new Map<string, string>();
 export const WHEN_UNLOCKED_THIS_DEVICE_ONLY = 0;

@@ -29,7 +29,7 @@ export interface DeviceRuntime {
 export function createDeviceRuntime(
   config: Config,
   key: Buffer,
-  options: { onDeviceAuthChanged?: () => void } = {},
+  options: { onDeviceAuthChanged?: () => void; checkpointPublicKey?: string } = {},
 ): DeviceRuntime {
   const deviceAudit = new SealedDeviceAuditLog(config, key);
   let enrollmentService: DeviceEnrollmentService | undefined;
@@ -68,7 +68,10 @@ export function createDeviceRuntime(
         : createEphemeralHostIdentityKey(config.machine!.id)
     : undefined;
   enrollmentService = hostKey
-    ? new DeviceEnrollmentService(config, key, deviceRegistry, hostKey, { audit: event => deviceAudit.append(event) })
+    ? new DeviceEnrollmentService(config, key, deviceRegistry, hostKey, {
+      audit: event => deviceAudit.append(event),
+      ...(options.checkpointPublicKey ? { checkpointPublicKey: options.checkpointPublicKey } : {}),
+    })
     : undefined;
   const hostCliEnrollmentIpc = createHostCliEnrollmentIpc(config, enrollmentService);
   return { pushStore, deviceAudit, deviceRegistry, remoteBridge, hostKey, enrollmentService, hostCliEnrollmentIpc };

@@ -113,7 +113,7 @@ extension AppModel {
         profile: HostProfile,
         v1Client: RemoteClient,
         identity: JSON
-    ) async throws -> (profile: HostProfile, client: RemoteClient, identity: JSON)? {
+    ) async throws -> (profile: HostProfile, client: RemoteClient, identity: JSON, credentialCheckpointKey: String?)? {
         guard identity["capabilities"]["remoteProtocolV2"].int >= 1 else { return nil }
         let machineID = identity["machine"]["id"].string.lowercased()
         let deviceID = identity["deviceId"].string.lowercased()
@@ -161,7 +161,7 @@ extension AppModel {
         nextProfile.protocolVersion = 2
         nextProfile.deviceID = upgradedDeviceID
         nextProfile.hostPublicKey = hostPublicKey
-        nextProfile.checkpointPublicKey = checkpointPublicKey
+        nextProfile.checkpointPublicKey = profile.checkpointPublicKey ?? checkpointPublicKey
         nextProfile.enrollmentState = "active"
         let access = try? deps.readAccess(profile.id)
         let v2Client = RemoteClient(profile: nextProfile, auth: auth, access: access)
@@ -173,7 +173,7 @@ extension AppModel {
                 profiles[index] = nextProfile
                 persistProfiles()
             }
-            return (nextProfile, v2Client, v2Identity)
+            return (nextProfile, v2Client, v2Identity, checkpointPublicKey)
         } catch {
             await deps.closeClient(v2Client)
             await deps.closeClient(v1Client)

@@ -193,10 +193,11 @@ export function registerDeviceRoutes(
     registry: HostDeviceRegistry;
     hostKey?: HostIdentityKey;
     enrollment?: DeviceEnrollmentService;
+    checkpointPublicKey?: string;
     requireRole: (roles: Role[]) => express.RequestHandler;
   },
 ): void {
-  const { config, registry, hostKey, enrollment, requireRole } = deps;
+  const { registry, hostKey, enrollment, checkpointPublicKey, requireRole } = deps;
 
   app.get("/api/devices", requireRole(["owner"]), (_req, res) => {
     try {
@@ -247,7 +248,7 @@ export function registerDeviceRoutes(
         deviceId: upgraded.deviceId,
         machineId: upgraded.machineId,
         hostPublicKey: hostKey.publicKey,
-        ...(config.remote?.checkpointPublicKey ? { checkpointPublicKey: config.remote.checkpointPublicKey } : {}),
+        ...(checkpointPublicKey ? { checkpointPublicKey } : {}),
         minProtocolVersion: upgraded.minProtocolVersion,
       });
     } catch (error) {

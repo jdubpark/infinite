@@ -155,6 +155,10 @@ export class AuditService {
     return this.signer.publicKey;
   }
 
+  publicKeyHex(): string {
+    return this.signer.publicKeyHex;
+  }
+
   auditState(): AuditStateName {
     return this.stateName;
   }

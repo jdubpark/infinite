@@ -127,6 +127,13 @@ enum HostConnectionState: Equatable {
         }
     }
     @Published var me: JSON = .null
+    @Published private(set) var auditWitness: DesktopAuditWitnessState?
+    func publishAuditWitness(_ state: DesktopAuditWitnessState?) { auditWitness = state }
+    let auditQueue = DraftKeyQueue()
+    var lastAuditRefreshAt = Date.distantPast
+    var auditPollTask: Task<Void, Never>?
+    var initialAuditPending = true
+    var auditCredentialKey: String?
     @Published var sessions: [AgentSession] = []
     var sessionsByID: [String: AgentSession] {
         Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
@@ -196,7 +203,7 @@ enum HostConnectionState: Equatable {
     var client: RemoteClient?
     var terminals: [String: SessionModel] = [:]
     private var pollTask: Task<Void, Never>?
-    private var connectionGeneration = UUID()
+    private(set) var connectionGeneration = UUID() { didSet { resetAuditWitness() } }
     private var displayGeneration = UUID()
     private var pollGeneration = UUID()
     private var sessionsSnapshotVersion: UInt64 = 0
@@ -268,6 +275,7 @@ enum HostConnectionState: Equatable {
         cmux.setDisplayVisible(visible)
         syncLiveSubscription()
         if visible { startPolling() } else { stopPolling() }
+        scheduleAuditRefresh()
     }
 
     private func wireLiveCoordinator() {
@@ -518,7 +526,7 @@ enum HostConnectionState: Equatable {
             }
             if built.isV2 {
                 try? deps.removeToken(profile.id)
-                if let authV2 = built.authV2 { finalizeRecoveredV2Profile(profile, auth: authV2, identity: identity) }
+                if let authV2 = built.authV2 { recoverProfileKeepingAuditPin(profile, authV2: authV2, identity: identity) }
             } else if let upgraded = try await upgradeProfileToV2(profile: profile, v1Client: next, identity: identity) {
                 next = upgraded.client
                 identity = upgraded.identity
@@ -529,6 +537,7 @@ enum HostConnectionState: Equatable {
                     if let stale = takeConnectingClient(for: generation) { await deps.closeClient(stale) }
                     return
                 }
+                retainUpgradePin(profile, credentialKey: upgraded.credentialCheckpointKey)
             }
             let correlated = identity["capabilities"]["operationCorrelation"].int == 1
             await next.setOperationCorrelationSupported(correlated)
@@ -542,6 +551,7 @@ enum HostConnectionState: Equatable {
             client = next; connectedProfileID = profile.id; me = identity; transportOperationCorrelation = correlated
             pendingCreation = createDraft; pendingTeamCreation = teamDraft; pendingMissionCreation = missionDraft
             connectionState = .connected; persistProfiles(); syncLiveSubscription(); startPolling()
+            await observeAudit(identity, generation: generation)
         } catch {
             if let stale = takeConnectingClient(for: generation) { await deps.closeClient(stale) }
             guard generation == connectionGeneration else { return }
@@ -584,7 +594,7 @@ enum HostConnectionState: Equatable {
                 if next != sessions { sessions = next }
             }
             sessionsLoaded = true
-            if !connected && connectedProfileID == activeID { connectionState = .connected }
+            if !connected && connectedProfileID == activeID { connectionState = .connected; scheduleAuditRefresh() }
             sessionFreshness.recovered()
             if !message.isEmpty { message = "" }
             for session in sessions {
@@ -947,7 +957,8 @@ enum HostConnectionState: Equatable {
     func model(for id: String) -> SessionModel? {
         if let existing = terminals[id] { return existing }
         guard let session = sessions.first(where: { $0.id == id }), let client else { return nil }
-        let model = SessionModel(session: session, client: client, profileID: activeID, role: me["role"].string, supportsStream: me["capabilities"]["remoteTerminal"].int == 1, summaryModel: summaryModel)
+        let model = SessionModel(session: session, client: client, profileID: activeID, role: me["role"].string,
+                                 supportsStream: me["capabilities"]["remoteTerminal"].int == 1, summaryModel: summaryModel, deps: sessionDependencies())
         model.supportsOperationCorrelation = supportsOperationCorrelation
         model.isLiveTopicActive = { [weak self] in
             self?.liveCoordinator.isLive(topic: "session/\(id.lowercased())") ?? false

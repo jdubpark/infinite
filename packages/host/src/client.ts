@@ -793,12 +793,6 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
       request: (...reqArgs) => current.request(...reqArgs),
       json: async <T>(reqPath: string, body?: unknown, signal?: AbortSignal, headers?: Record<string, string>, method?: string, timeoutMs?: number): Promise<T> => {
         const result = await current.json<T>(reqPath, body, signal, headers, method, timeoutMs);
-        if (command !== "audit" && reqPath === "/me" && result && typeof result === "object" && "audit" in result) {
-          const meRes = result as unknown as { role?: "owner" | "controller" | "viewer"; audit?: MeAudit };
-          if (meRes.role && meRes.audit) {
-            await verifyCliWitness({ configPath: path, config, api: current, role: meRes.role, audit: meRes.audit }).catch(() => {});
-          }
-        }
         if (command !== "pair" && !attemptedV2Upgrade && reqPath === "/me" && config.relay && config.token && result && typeof result === "object") {
           const meRes = result as unknown as Me;
           if (meRes.capabilities?.remoteProtocolV2) {
@@ -815,6 +809,12 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
               current = migrated.api;
               transport = current.transport;
             } catch {}
+          }
+        }
+        if (command !== "audit" && reqPath === "/me" && result && typeof result === "object") {
+          const meRes = result as unknown as { role?: "owner" | "controller" | "viewer"; audit?: MeAudit };
+          if (meRes.role) {
+            await verifyCliWitness({ configPath: path, config, api: current, role: meRes.role, audit: meRes.audit }).catch(() => {});
           }
         }
         return result;

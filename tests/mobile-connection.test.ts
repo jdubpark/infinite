@@ -2,8 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { loadPhone } from "./fixtures/mobile-connection-hooks.ts";
 import { randomUUID } from "node:crypto";
+import { computeHaltDigest, type MeAudit } from "@infinite/remote";
 import type { ApiError, ControlLease, Connection } from "../apps/mobile/src/api/client.ts";
 import { LIVE_STALE_DELAY_MS } from "../apps/mobile/src/api/liveStatus.ts";
+import { signCheckpointWithSeed } from "../packages/host/src/audit/checkpoint.js";
 import { connectRemoteAccess } from "../packages/host/src/remote-access.js";
 import { inProcessHost } from "./helpers.js";
 import { httpRunner, wireProxy } from "./remote-fixture.js";
@@ -919,5 +921,72 @@ test("a renewal response lost across background return retries the same held lea
     view.unmount();
     t.mock.timers.reset();
     setAppState("active"); closeConnection(connection); proxy.close(); runner.close();
+  }
+});
+
+test("M2: mobile observeMeAudit enforces hex checkpointPublicKey pinning on first contact", { skip }, async () => {
+  const { closeConnection, getWitnessState, isConnectionAlarmed, observeMeAudit } = phone!;
+  const seedA = Buffer.from("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20", "hex");
+  const seedB = Buffer.from("201f1e1d1c1b1a191817161514131211100f0e0d0c0b0a090807060504030201", "hex");
+  const checkpoint = {
+    version: 1 as const,
+    instanceId: "00000000-0000-4000-8000-000000000001",
+    restoreEpoch: 0,
+    seq: 1,
+    headHash: "5a037eabf9c23807961c80ac6a3bc077c0283d420e56e542c5f644b606709ea7",
+    haltRevision: 0,
+    haltDigest: computeHaltDigest(0, []),
+    haltEpochRevision: 0,
+    haltEpochDigest: "1".repeat(64),
+    state: "consistent" as const,
+    recordedAt: "2026-12-29T14:30:35.123456Z",
+  };
+  const signedA = signCheckpointWithSeed(seedA, checkpoint);
+  const signedB = signCheckpointWithSeed(seedB, checkpoint);
+  const hexA = Buffer.from(signedA.publicKey, "base64url").toString("hex");
+  const hexB = Buffer.from(signedB.publicKey, "base64url").toString("hex");
+  const baseAuth = {
+    version: 2 as const,
+    deviceId: "d290f1ee-6c54-4b01-90e6-d701748f0851",
+    privateKeySeed: "31".repeat(32),
+    publicKey: hexA,
+    hostPublicKey: hexA,
+  };
+  const makeAudit = (): MeAudit => ({ version: 1, status: "consistent", holdReasons: [], signed: signedA });
+  const makeConn = (tag: string, pin: string): Connection => ({
+    id: `m2-${tag}-${randomUUID()}`,
+    url: "http://127.0.0.1:1",
+    auth: { ...baseAuth, checkpointPublicKey: pin },
+  });
+  const mismatchConn = makeConn("mismatch", hexB);
+  const emptyPinConn = makeConn("empty", "");
+  const missingPinConn = makeConn("missing", hexA);
+  const matchConn = makeConn("match", hexA);
+  try {
+    await observeMeAudit(mismatchConn, "owner", makeAudit());
+    assert.equal(isConnectionAlarmed(mismatchConn), true);
+    assert.equal(getWitnessState(mismatchConn)?.alarm?.code, "identity-changed");
+    assert.equal(getWitnessState(mismatchConn)?.record, undefined);
+
+    await observeMeAudit(emptyPinConn, "owner", makeAudit());
+    assert.equal(getWitnessState(emptyPinConn)?.alarm?.code, "identity-changed");
+
+    await observeMeAudit(missingPinConn, "owner", undefined);
+    assert.equal(isConnectionAlarmed(missingPinConn), true);
+    assert.equal(getWitnessState(missingPinConn)?.verificationFailed, true);
+    await observeMeAudit(missingPinConn, "owner", makeAudit());
+    assert.equal(isConnectionAlarmed(missingPinConn), false);
+    assert.equal(getWitnessState(missingPinConn)?.verificationFailed, undefined);
+
+    await observeMeAudit(matchConn, "owner", makeAudit());
+    assert.equal(isConnectionAlarmed(matchConn), false);
+    assert.equal(getWitnessState(matchConn)?.record?.publicKey, signedA.publicKey);
+    await observeMeAudit(matchConn, "owner", { version: 1, status: "reconciling", holdReasons: [] });
+    assert.equal(isConnectionAlarmed(matchConn), true);
+    assert.equal(getWitnessState(matchConn)?.verificationFailed, true);
+    await observeMeAudit(matchConn, "owner", makeAudit());
+    assert.equal(isConnectionAlarmed(matchConn), false);
+  } finally {
+    for (const c of [mismatchConn, emptyPinConn, missingPinConn, matchConn]) closeConnection(c);
   }
 });

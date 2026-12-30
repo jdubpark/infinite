@@ -8,6 +8,7 @@ export class CheckpointSigner {
   private readonly privateKey: KeyObject;
   private readonly publicKeyObject: KeyObject;
   readonly publicKey: string;
+  readonly publicKeyHex: string;
   private cachedKey: string | undefined;
   private cached: SignedCheckpoint | undefined;
 
@@ -24,7 +25,9 @@ export class CheckpointSigner {
     seed.fill(0);
     this.publicKeyObject = createPublicKey(this.privateKey);
     const spki = this.publicKeyObject.export({ format: "der", type: "spki" });
-    this.publicKey = spki.subarray(spki.length - 32).toString("base64url");
+    const rawPublic = spki.subarray(spki.length - 32);
+    this.publicKey = rawPublic.toString("base64url");
+    this.publicKeyHex = rawPublic.toString("hex");
   }
 
   sign(checkpoint: AuditCheckpoint): SignedCheckpoint {

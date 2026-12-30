@@ -601,9 +601,9 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     },
   });
   let reconcileDeviceAuth: (() => void) | undefined;
-  const { pushStore, deviceAudit, deviceRegistry, remoteBridge, hostKey, enrollmentService, hostCliEnrollmentIpc } = createDeviceRuntime(config, key, {
-    onDeviceAuthChanged: () => reconcileDeviceAuth?.(),
-  });
+  const checkpointPublicKey = audit.publicKeyHex();
+  if (config.remote?.checkpointPublicKey && config.remote.checkpointPublicKey !== checkpointPublicKey) throw new Error("remote.checkpointPublicKey does not match the host audit signing key");
+  const { pushStore, deviceAudit, deviceRegistry, remoteBridge, hostKey, enrollmentService, hostCliEnrollmentIpc } = createDeviceRuntime(config, key, { onDeviceAuthChanged: () => reconcileDeviceAuth?.(), checkpointPublicKey });
   const authority = createAuthorityRuntime({
     config, key, evidence, halt, deviceAuth: deviceRegistry, enrollment, mirroredProjects, delegation: permissionDelegation,
     projectContexts: manager.projectContexts, groups: projectGroups, audienceGuard: intakeAudience,
@@ -1492,7 +1492,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     res.json(await changeProjectFiles(project, () => desktopFiles.directory(project, path)));
   });
   registerPushRoutes(app, config, pushStore);
-  registerDeviceRoutes(app, { config, registry: deviceRegistry, hostKey, enrollment: enrollmentService, requireRole });
+  registerDeviceRoutes(app, { config, registry: deviceRegistry, hostKey, enrollment: enrollmentService, checkpointPublicKey, requireRole });
   app.get("/api/sessions", (req, res) => sendSessionList(req, res, () => listSessions()));
   const eventsRoute = registerEventsRoute(app, {
     live, eventStreamCounts, authenticateRequest, currentAuthorityGeneration: () => authorityGeneration,

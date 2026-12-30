@@ -48,30 +48,8 @@ struct AppModelDependencies: Sendable {
     var sendRequest: @Sendable (RemoteClient, String, JSON) async throws -> JSON
     var closeClient: @Sendable (RemoteClient) async -> Void
     var reconcileRequest: @Sendable (RemoteClient, String) async throws -> JSON
-
-    init(
-        loadProfiles: @escaping @Sendable () -> ([HostProfile], String),
-        saveProfiles: @escaping @Sendable ([HostProfile], String) -> Void,
-        readToken: @escaping @Sendable (String) throws -> String,
-        fetchIdentity: @escaping @Sendable (RemoteClient) async throws -> JSON,
-        readDraft: @escaping @Sendable (String) async throws -> DraftRecord,
-        saveDraft: @escaping @Sendable (DraftRecord, String) async throws -> Void,
-        clearDraftIfMatching: @escaping @Sendable (String, String) async throws -> Void,
-        sendRequest: @escaping @Sendable (RemoteClient, String, JSON) async throws -> JSON,
-        closeClient: @escaping @Sendable (RemoteClient) async -> Void,
-        reconcileRequest: @escaping @Sendable (RemoteClient, String) async throws -> JSON
-    ) {
-        self.loadProfiles = loadProfiles
-        self.saveProfiles = saveProfiles
-        self.readToken = readToken
-        self.fetchIdentity = fetchIdentity
-        self.readDraft = readDraft
-        self.saveDraft = saveDraft
-        self.clearDraftIfMatching = clearDraftIfMatching
-        self.sendRequest = sendRequest
-        self.closeClient = closeClient
-        self.reconcileRequest = reconcileRequest
-    }
+    var loadWitness: @Sendable (String) async -> AuditWitnessLoadResult
+    var saveWitness: @Sendable (WitnessRecord) async throws -> Void
 
     init(
         loadProfiles: @escaping @Sendable () -> ([HostProfile], String),
@@ -97,7 +75,14 @@ struct AppModelDependencies: Sendable {
         saveDraft: @escaping @Sendable (DraftRecord, String) async throws -> Void,
         clearDraftIfMatching: @escaping @Sendable (String, String) async throws -> Void,
         sendRequest: @escaping @Sendable (RemoteClient, String, JSON) async throws -> JSON,
-        closeClient: @escaping @Sendable (RemoteClient) async -> Void
+        closeClient: @escaping @Sendable (RemoteClient) async -> Void,
+        reconcileRequest: @escaping @Sendable (RemoteClient, String) async throws -> JSON = { _, _ in
+            throw DesktopError("Request reconciliation is unavailable.")
+        },
+        loadWitness: @escaping @Sendable (String) async -> AuditWitnessLoadResult = { _ in .ok(nil) },
+        saveWitness: @escaping @Sendable (WitnessRecord) async throws -> Void = { _ in
+            throw DesktopError("Audit witness storage is unavailable.")
+        }
     ) {
         self.loadProfiles = loadProfiles
         self.saveProfiles = saveProfiles
@@ -123,6 +108,9 @@ struct AppModelDependencies: Sendable {
         self.clearDraftIfMatching = clearDraftIfMatching
         self.sendRequest = sendRequest
         self.closeClient = closeClient
+        self.reconcileRequest = reconcileRequest
+        self.loadWitness = loadWitness
+        self.saveWitness = saveWitness
     }
 
     static let live = AppModelDependencies(
@@ -170,11 +158,15 @@ struct AppModelDependencies: Sendable {
             return try await $0.request($1, body: $2, operationID: opID.isEmpty ? nil : opID)
         },
         closeClient: { await $0.close() },
-        reconcileRequest: { try await $0.request($1) }
+        reconcileRequest: { try await $0.request($1) },
+        loadWitness: { await AuditWitnessStore.shared.load(connection: $0) },
+        saveWitness: { try await AuditWitnessStore.shared.save($0) }
     )
 }
 
 struct SessionModelDependencies: Sendable {
+    enum AuditStatus: Equatable, Sendable { case clear, checking, alarmed, stale }
+    var auditStatus: @MainActor @Sendable () -> AuditStatus = { .clear }
     var readDraft: @Sendable (String) async throws -> DraftRecord
     var saveDraft: @Sendable (DraftRecord, String) async throws -> Void
     var acquireMutation: @Sendable (String, String) async throws -> DraftRecord

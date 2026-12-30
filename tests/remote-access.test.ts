@@ -877,8 +877,8 @@ test("the relay carries understanding work brief reads and refreshes, enforces r
 });
 
 test("infinite-remote-v2 runs HTTP RPC, terminals, live events, loopback checks, upgrade latch, and live revocation over relay", { timeout: 45000 }, async () => {
-  const checkpointKey = Buffer.from("ed54a59fb1ac3a51239351362941b868e85a60e3d7b2485d828821dc7a69c279", "hex").toString("hex");
-  const env = await startRelayedV2Host({ checkpointPublicKey: checkpointKey });
+  const env = await startRelayedV2Host();
+  const checkpointKey = env.host.audit.publicKeyHex();
   const clients: RemoteClient[] = [];
   let live: { close(): void } | undefined;
   try {

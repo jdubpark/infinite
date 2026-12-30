@@ -81,6 +81,8 @@ export const deliveredAtRevision = (run: Pick<TeamRun, "pullRequest" | "revision
 export const recoveriesUsed = (run: Pick<TeamRun, "deliveryRecovery" | "recovery" | "deliveryRecoveryAttempts">) =>
   Math.max(run.deliveryRecovery?.attempts ?? 0, run.recovery?.attempts ?? 0, run.deliveryRecoveryAttempts ?? 0);
 export const livePermissionRecoveryStatuses = new Set(["expanding", "diagnosing", "reviewing-evidence"]);
+export const permissionUncertain = (run: { permissionDecisions?: readonly Pick<TeamPermissionDecision, "status">[] }) =>
+  (run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering", "escalated", "uncertain"].includes(decision.status));
 export const screenPermissionPrompt = (prompt: Prompt) => prompt.source === "screen" && prompt.kind === "permission" && prompt.pinned === true && Boolean(prompt.hash);
 export const coordinatorPermissionPrompt = (prompt: Prompt) => !ownerOnlyPrompt(prompt) &&
   (oneShotPermissionOption(prompt) !== undefined || isCollapsedPermissionPrompt(prompt) || screenPermissionPrompt(prompt));

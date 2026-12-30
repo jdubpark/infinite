@@ -109,9 +109,9 @@ export function settleBestGaps(holder: { goal: { id: string }; objectiveRecord?:
     const digest = definitionDigest(criterion);
     const best = stored.find(row => row.criterion === id && row.digest === digest)?.gap;
     const receipt = receipts === "pending" ? undefined : receipts?.find(item => item.subject === "criterion" && item.id === id && item.digest === digest && item.commit === head);
-    const proven = receipt !== undefined && receipt.outcome !== "unknown" && pins !== "pending" && pinReason(criterion, head, pins) === undefined;
-    const value = proven ? runs.reviewedObservations?.(run)?.find(item => item.head === head && item.command === check.command && item.name === check.name)?.value : undefined;
-    const gap = value === undefined ? undefined : gapOf(threshold, value);
+    const value = pins !== "pending" && pinReason(criterion, head, pins) === undefined ? runs.reviewedObservations?.(run)?.find(item => item.head === head && item.command === check.command && item.name === check.name)?.value : undefined;
+    const measured = value === undefined ? undefined : gapOf(threshold, value);
+    const gap = receipt?.outcome === (measured === 0 ? "pass" : "fail") ? measured : undefined;
     if (gap !== undefined && best !== undefined && gap < best) closer = true;
     const known = [best, gap].filter(item => item !== undefined);
     if (known.length) next.push({ criterion: id, digest, gap: Math.min(...known) });

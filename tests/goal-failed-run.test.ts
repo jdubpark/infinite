@@ -58,6 +58,8 @@ const CASES: readonly Case[] = [
   { name: "a stopped command may still run", extra: pending({ failed: true, failureCode: "command-stop-unconfirmed", processes: "running" }) },
   { name: "an earlier command left a process behind", extra: fields({ leftoverProcesses: { since: "2026-11-14T00:00:00.000Z" } }) },
   { name: "a delivery agent of an earlier revision asked for a repair", extra: { revision: 2, members: [...members("stopped", "delivery"), ...members("stopped")] } },
+  { name: "a permission answer may have been sent", extra: fields({ permissionDecisions: [{ status: "uncertain" }] }) },
+  { name: "a permission request went to the owner", extra: fields({ permissionDecisions: [{ status: "escalated" }] }) },
   { name: "a reported merge is not validated", extra: fields({ deliveryReceipt: { revision: 1 } }) },
   { name: "the head did not reach GitHub", extra: unpublished },
   { name: "the run's Linear issue changed", extra: fields({ linear: { status: "blocked", reason: refused } }), reason: refused },
@@ -75,7 +77,7 @@ test("a failed run ends its goal as before when any item of the allow list does 
     f.teams.settle(first, item.status ?? "blocked", { reason: failed, blockCode: "repair-limit", ...item.extra }, item.members ?? 1);
   }
   for (const { blockCode, id, first } of controls) {
-    f.block(first, { blockCode });
+    f.block(first, { blockCode, ...fields({ permissionDecisions: [{ status: "answered" }, { status: "stale" }] }) });
     await f.run(id, 2);
     assert.equal(f.service().get(id).cycles[0]!.class, "failed", blockCode);
   }

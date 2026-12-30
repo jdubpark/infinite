@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { ActivityIndicator, Alert, Linking, Pressable, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
-import { MEMBER_LABELS, searchAttempts } from "@infinite/attention";
+import { MEMBER_LABELS, orderedTeamMembers, searchAttempts } from "@infinite/attention";
 import { api, connectionKey, listSessions, type Board as BoardData, type BoardItem, type Connection, type Me } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import { useLive } from "../../api/useLive";
@@ -30,7 +30,6 @@ import { TeamOverviewGroups } from "./TeamOverviewGroups";
 import { TeamUsageCard } from "./TeamUsage";
 import { AgentLog, UnderstandingSummary } from "./TeamSummary";
 import { memberScreenNotices, partitionMobileRoster } from "./inspector-model";
-import { orderedMembers } from "./summary";
 import { CostLine, RatingControl, RubricLine } from "../cost/parts";
 import { useTaskRating } from "../cost/useCost";
 import { MissionManagedLine } from "../board/MissionManagedLine";
@@ -112,7 +111,7 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
       .map(entry => [entry.member.memberId, entry.replacedByMemberId!]),
   );
   const activeIds = new Set(rawRoster.active.map(entry => entry.member.memberId));
-  const members = orderedMembers(team.members, team.revision);
+  const members = orderedTeamMembers(team);
   const current = members.filter(member => member.revision === team.revision);
   const activeRosterMembers = members.filter(member => activeIds.has(member.memberId));
   const finishedRosterMembers = members.filter(member => !activeIds.has(member.memberId));

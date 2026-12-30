@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import * as Crypto from "expo-crypto";
+import { briefText, briefWrittenAt, chooseTeamBrief, summaryMember, teamBriefMembers, type TeamBriefStatus } from "@infinite/attention";
 import { createRemoteClient } from "@infinite/remote";
 import { api, reportRefusal, type Connection, type LogEvent, type SessionDetail } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
@@ -10,9 +11,9 @@ import { Card } from "../../components/Glass";
 import { theme } from "../../theme";
 import { ROLE_NAMES, type TeamMember, type TeamView } from "./model";
 import { Clamp, Disclosure, t } from "./parts";
-import { briefText, briefTime, chooseBrief, controlEventText, plainScreen, relativeAge, summarySessionId, type TeamBriefView } from "./summary";
+import { controlEventText, plainScreen, relativeAge } from "./summary";
 
-type BriefRow = { sessionId: string; status: TeamBriefView };
+type BriefRow = { sessionId: string; status: TeamBriefStatus };
 
 const roleName = (role: string) => ROLE_NAMES[role as TeamMember["role"]] ?? role;
 
@@ -36,11 +37,10 @@ export function UnderstandingSummary({ connection, team }: { connection: Connect
   const [askError, setAskError] = useState("");
   const [asked, setAsked] = useState<BriefRow | null>(null);
   const askingRef = useRef(false);
-  const current = team.members.filter(member => member.revision === team.revision);
-  const targets = (current.length ? current : team.members).slice(0, 6).map(member => member.sessionId).join(",");
+  const targets = teamBriefMembers(team).map(member => member.sessionId).join(",");
   const poll = usePoll(async () => {
     const rows: BriefRow[] = await Promise.all(targets.split(",").filter(Boolean).map(async sessionId => {
-      try { return { sessionId, status: await api<TeamBriefView>(connection, `/sessions/${sessionId}/summary?status=1`) }; }
+      try { return { sessionId, status: await api<TeamBriefStatus>(connection, `/sessions/${sessionId}/summary?status=1`) }; }
       catch (error) { return { sessionId, status: { state: "unknown", error: error instanceof Error ? error.message : "The summary could not be loaded." } }; }
     }));
     return { rows, at: Date.now() };
@@ -48,14 +48,14 @@ export function UnderstandingSummary({ connection, team }: { connection: Connect
   const polled = poll.data?.rows ?? [];
   const keep = asked && !briefText(polled.find(row => row.sessionId === asked.sessionId)?.status);
   const rows = keep ? [...polled.filter(row => row.sessionId !== asked.sessionId), asked] : polled;
-  const chosen = chooseBrief(rows, summarySessionId(team.members, team.revision));
+  const chosen = chooseTeamBrief(rows, summaryMember(team)?.sessionId);
   const member = team.members.find(item => item.sessionId === chosen?.sessionId);
   const brief = chosen?.status.summary?.repository?.brief;
   const text = briefText(chosen?.status);
   const state = chosen?.status.state;
   const updating = state === "pending" || state === "running";
   const canAsk = !text && (state === "empty" || state === "failed") && Boolean(chosen?.sessionId);
-  const written = briefTime(chosen?.status);
+  const written = briefWrittenAt(chosen?.status);
   const age = poll.data ? relativeAge(written, poll.data.at) : "";
   const isBrief = Boolean(brief || chosen?.status.summary?.engine === "jevcode");
   const label = isBrief ? "Brief" : "Session summary";
@@ -68,7 +68,7 @@ export function UnderstandingSummary({ connection, team }: { connection: Connect
     setAskError("");
     const client = createRemoteClient(connection, { randomBytes: Crypto.getRandomBytes, requestTimeoutMs: 180000 });
     try {
-      const summary = await client.request<TeamBriefView["summary"]>(`/sessions/${sessionId}/summary?after=0`, { headers: { "X-Infinite-Client": await loadClientId() } });
+      const summary = await client.request<TeamBriefStatus["summary"]>(`/sessions/${sessionId}/summary?after=0`, { headers: { "X-Infinite-Client": await loadClientId() } });
       const ready = Boolean(summary?.repository?.brief?.summary || summary?.text);
       setAsked({ sessionId, status: { state: ready ? "ready" : "empty", summary, ...(ready ? {} : { error: "No recorded chat is available for a repository brief." }) } });
     } catch (error) {

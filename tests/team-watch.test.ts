@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chooseTeamBrief, failedTeamBriefRow, openQuestionLines, orderedTeamMembers, teamLogsText, teamMonitorText, teamSummaryText, teamWatchCommand, teamWatchFrame, teamWatchScreen, visibleScreen, wrapText } from "../packages/host/src/team-watch.ts";
-import { chooseBrief as choosePhoneBrief, orderedMembers, plainScreen, summarySessionId, type TeamBriefView } from "../apps/mobile/src/features/teams/summary.ts";
+import { chooseTeamBrief, orderedTeamMembers, summaryMember, teamBriefMembers, type TeamBriefStatus } from "../packages/attention/src/team-brief.ts";
+import { failedTeamBriefRow, openQuestionLines, teamLogsText, teamMonitorText, teamSummaryText, teamWatchCommand, teamWatchFrame, teamWatchScreen, visibleScreen, wrapText } from "../packages/host/src/team-watch.ts";
+import { plainScreen } from "../apps/mobile/src/features/teams/summary.ts";
 
 const team = {
   id: "team-1",
@@ -44,19 +45,23 @@ test("the watch card shows current members and stays stable when nothing changed
 });
 
 test("the team summary prefers the coordinator brief and lists the live member first", () => {
-  const members = team.members;
-  assert.equal(orderedTeamMembers(team)[0].memberId, "pm");
-  assert.equal(orderedMembers(members, 2)[0].memberId, "pm");
-  assert.equal(summarySessionId(members, 2), "s-pm");
-  const ready: TeamBriefView = { state: "ready", summary: { engine: "jevcode", text: "flat", at: "2026-10-18T00:00:00.000Z", repository: { generatedAt: "2026-10-18T00:00:00.000Z", brief: { summary: "Coordinator brief" } } } };
-  const newer: TeamBriefView = { state: "ready", summary: { text: "Implementer brief", at: "2026-10-18T01:00:00.000Z" } };
-  const pending: TeamBriefView = { state: "pending" };
+  assert.equal(orderedTeamMembers(team)[0]?.memberId, "pm");
+  assert.equal(summaryMember(team)?.sessionId, "s-pm");
+  const ready: TeamBriefStatus = { state: "ready", summary: { engine: "jevcode", text: "flat", at: "2026-10-18T00:00:00.000Z", repository: { generatedAt: "2026-10-18T00:00:00.000Z", brief: { summary: "Coordinator brief" } } } };
+  const newer: TeamBriefStatus = { state: "ready", summary: { text: "Implementer brief", at: "2026-10-18T01:00:00.000Z" } };
+  const pending: TeamBriefStatus = { state: "pending" };
   const rows = [{ sessionId: "s-pm", status: ready }, { sessionId: "s-impl", status: newer }];
   assert.equal(chooseTeamBrief(rows, "s-pm")?.status.summary?.repository?.brief?.summary, "Coordinator brief");
-  assert.equal(choosePhoneBrief(rows, "s-pm")?.status.summary?.repository?.brief?.summary, "Coordinator brief");
   assert.equal(chooseTeamBrief([{ sessionId: "s-pm", status: pending }, { sessionId: "s-impl", status: newer }], "s-pm")?.sessionId, "s-impl");
-  assert.equal(choosePhoneBrief([{ sessionId: "s-pm", status: pending }, { sessionId: "s-impl", status: newer }], "s-pm")?.sessionId, "s-impl");
-  assert.equal(choosePhoneBrief([{ sessionId: "s-pm", status: pending }], "s-pm")?.status.state, "pending");
+  assert.equal(chooseTeamBrief([{ sessionId: "s-pm", status: pending }], "s-pm")?.status.state, "pending");
+});
+
+test("the coordinator is among the six Briefs that a client reads, wherever the host lists it", () => {
+  const workers = Array.from({ length: 7 }, (_, index) => ({ memberId: `w${index}`, sessionId: `s-w${index}`, role: "implementer", revision: 2, title: `Task ${index}`, status: "running" }));
+  const read = teamBriefMembers({ revision: 2, members: [...workers, ...team.members] });
+  assert.equal(read.length, 6);
+  assert.equal(read[0]?.memberId, "pm");
+  assert.deepEqual(teamBriefMembers({ revision: 3, members: team.members }).map(member => member.memberId), ["pm", "impl", "old"]);
 });
 
 test("the summary card counts searches and lists every attempt with its profile and the winner", () => {
@@ -77,14 +82,14 @@ test("the summary card reads the coordinator brief and the log card returns to i
       { id: "old", question: "Keep the first plan?", answer: undefined, revision: 1 },
     ],
   };
-  const ready: TeamBriefView = { state: "ready", summary: { engine: "jevcode", text: "flat", at: "2026-10-18T00:00:00.000Z", repository: { generatedAt: "2026-10-18T00:00:00.000Z", brief: {
+  const ready: TeamBriefStatus = { state: "ready", summary: { engine: "jevcode", text: "flat", at: "2026-10-18T00:00:00.000Z", repository: { generatedAt: "2026-10-18T00:00:00.000Z", brief: {
     summary: "Coordinator brief",
     architecture: [{ text: "The scheduler owns the alarm" }],
     review: [{ priority: "high", area: "alarm gate", why: "It decides when the alarm stops", question: "Does rolling over count?" }],
     changes: [{ text: "Alarm stop waits for movement" }],
     unknowns: ["No device run is recorded"],
   } } } };
-  const newer: TeamBriefView = { state: "ready", summary: { text: "Implementer brief", at: "2026-10-18T01:00:00.000Z" } };
+  const newer: TeamBriefStatus = { state: "ready", summary: { text: "Implementer brief", at: "2026-10-18T01:00:00.000Z" } };
   const summary = teamSummaryText(detailed, [{ sessionId: "s-pm", status: ready }, { sessionId: "s-impl", status: newer }], "", true);
   assert.match(summary, /Stop the alarm once the person is up and moving/);
   assert.match(summary, /Coordinator brief/);
@@ -209,7 +214,6 @@ test("a failed brief refresh retains that session's previous summary", () => {
 
 test("the intent checker sorts after the project manager", () => {
   const ordered = orderedTeamMembers({
-    id: "team-2",
     revision: 1,
     members: [
       { memberId: "scout", sessionId: "s-scout", role: "scout", revision: 1, title: "Scout", status: "running" },

@@ -16,6 +16,7 @@ import {
   buildTrees, costLabel, emptyLine, foldedLabel, foldedLine, furOrder, goalRows, heldRows, heroLine, monkeyFacts, monkeyTarget, quietRows, seatName, seating, routineRows, seenWord, showsTotals, stateCounts, swarmSummary, toMonkey, treeMonkeys, unitMonkeys,
   type SwarmRoutine, type SwarmTeamRow,
 } from "../apps/mobile/src/features/swarm/model.ts";
+import { buildLanes } from "../apps/mobile/src/features/swarm/lanes.ts";
 import type { ProductGoal } from "../apps/mobile/src/features/teams/model.ts";
 import { swarmFixture } from "./fixtures/swarm-data.ts";
 
@@ -73,6 +74,31 @@ test("trees that wait on the owner come first, then trees with a fault, and the 
   }
   const pinned = buildTrees(model, context).filter(tree => tree.rank === 0).map(tree => tree.title);
   assert.ok(pinned.includes("fix-login") && pinned.includes("search-index"), pinned.join(", "));
+});
+
+test("a blocked team with only stopped members keeps its card, waits on the owner and shows the host's reason, and a blocked team of a mission does not", () => {
+  const reason = "Waiting on a provider permission that only the owner can answer.";
+  const patched = (title: string, patch: Partial<SwarmTeamRow>) => {
+    const teams = rows.map((team): SwarmTeamRow => team.title === title ? { ...team, status: "blocked", ...patch } : team);
+    return { teams, model: buildSwarm({ sessions: fixture.sessions, teams, missions: fixture.missions, now: fixture.now }) };
+  };
+  const waiting = model.totals.waitingOnPerson;
+  const blocked = patched("legacy-cleanup", { reason });
+  const card = buildTrees(blocked.model, { ...context, teams: blocked.teams }).find(tree => tree.title === "legacy-cleanup");
+  assert.deepEqual([card?.kind, card?.rank, card?.waiting], ["team", 0, 1]);
+  assert.deepEqual(card?.branches[0]?.note, { text: reason, icon: "needs-you", hot: true });
+  assert.deepEqual(card?.branches[0]?.monkeys.map(monkey => monkey.status), ["stopped"]);
+  assert.equal(blocked.model.totals.waitingOnPerson, waiting + 1);
+  assert.ok(!quietRows(blocked.model, fixture.now).some(row => row.title === "legacy-cleanup"));
+  const lane = buildLanes(blocked.model, { ...context, teams: blocked.teams }).sections.flatMap(section => section.units).find(unit => unit.title === "legacy-cleanup");
+  assert.deepEqual([lane?.rank, lane?.waiting, lane?.note?.text], [0, 1, reason]);
+
+  const bare = patched("legacy-cleanup", { reason: undefined });
+  assert.equal(buildTrees(bare.model, { ...context, teams: bare.teams }).find(tree => tree.title === "legacy-cleanup")?.branches[0]?.note?.text, "Blocked");
+  const owned = patched("payments", { reason: "Payments sandbox credentials expired." });
+  assert.equal(owned.model.totals.waitingOnPerson, waiting);
+  const branch = buildTrees(owned.model, { ...context, teams: owned.teams }).find(tree => tree.kind === "mission")?.branches.find(item => item.title === "payments");
+  assert.deepEqual([branch?.note?.text, branch?.note?.hot], ["Payments sandbox credentials expired.", false]);
 });
 
 test("a mission tree has its coordinator as the orchestrator, one branch per team with its git branch, and a row for each queued subtask", () => {

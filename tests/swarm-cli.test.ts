@@ -166,6 +166,58 @@ test("standing goals and routines are compact rows after the trees", () => {
   assert.equal(lines[lines.indexOf("Standing goals and routines") - 1], "");
 });
 
+test("a blocked team outside a mission or goal is a needs-you block with the host's reason", () => {
+  const R = "Waiting on a provider permission that only the owner can answer.";
+  const waiting = snapshotOf(swarmFixture(NOW)).model.totals.waitingOnPerson;
+  const stopsOf = (tree: ReturnType<typeof swarmHome>["trees"][number]) => (tree.kind === "mission" ? [tree.stop, ...tree.branches] : tree.kind === "team" ? [tree.branch] : [tree.stop]);
+  const blocked = (patch: object) => {
+    const fixture = swarmFixture(NOW);
+    const team = Object.assign(teamOf(fixture, "legacy-cleanup"), patch);
+    return { fixture, team };
+  };
+
+  const { fixture, team } = blocked({ status: "blocked", reason: R });
+  const snapshot = snapshotOf(fixture);
+  const home = swarmHome(snapshot, NOW);
+  const stop = home.stops.find(item => item.key === `team:${team.id}`)!;
+  assert.deepEqual([stop.urgency, stop.note], [0, R]);
+  const position = home.trees.findIndex(tree => tree.kind === "team" && tree.branch.key === `team:${team.id}`);
+  assert.ok(position >= 0);
+  home.trees.forEach((tree, index) => {
+    if (stopsOf(tree).every(item => item.urgency > 0)) assert.ok(position < index, "the blocked team sorts before every tree that does not need you");
+  });
+  assert.equal(snapshot.model.totals.waitingOnPerson, waiting + 1);
+  const lines = homeOf(snapshot);
+  assert.match(lines.find(line => line.includes("legacy-cleanup"))!, /blocked/);
+  assert.ok(lines.some(line => line.includes(`▸ ${R}`)));
+  assert.ok(lines.some(line => line.includes(`${waiting + 1} waiting on you`)));
+  const board = boardFrame(swarmBoard(snapshot, home, team, [], NOW), { width: 100, color: "none", now: NOW });
+  assert.ok(board.some(line => line.includes(`▸ ${R}`)));
+
+  const bare = blocked({ status: "blocked", reason: undefined });
+  const bareStop = swarmHome(snapshotOf(bare.fixture), NOW).stops.find(item => item.key === `team:${bare.team.id}`)!;
+  assert.deepEqual([bareStop.urgency, bareStop.note], [0, "Blocked."]);
+  for (const status of ["cancelled", "merged"]) {
+    const done = blocked({ status, reason: R });
+    assert.equal(swarmHome(snapshotOf(done.fixture), NOW).stops.some(item => item.key === `team:${done.team.id}`), false, status);
+  }
+
+  const goaled = blocked({ status: "blocked", reason: R, goal: { id: "goal-cycle", cycle: 3 } });
+  const owned = snapshotOf(goaled.fixture, {
+    goals: [{ id: "goal-cycle", title: "cycle goal", status: "running", standing: {}, cycles: [{}, {}, {}], activeTeamId: goaled.team.id }],
+  });
+  assert.equal(swarmHome(owned, NOW).stops.some(item => item.key === `team:${goaled.team.id}`), false);
+  assert.equal(owned.model.totals.waitingOnPerson, waiting);
+  assert.doesNotMatch(homeOf(owned).find(line => line.includes("cycle goal"))!, /running legacy-cleanup/);
+
+  const mission = swarmFixture(NOW);
+  const payments = Object.assign(teamOf(mission, "payments"), { status: "blocked", reason: "Payments sandbox credentials expired." });
+  const missionSnapshot = snapshotOf(mission);
+  const branch = swarmHome(missionSnapshot, NOW).stops.find(item => item.key === `team:${payments.id}`)!;
+  assert.deepEqual([branch.urgency, branch.note], [1, "Payments sandbox credentials expired."]);
+  assert.equal(missionSnapshot.model.totals.waitingOnPerson, waiting);
+});
+
 test("color follows NO_COLOR, the terminal and COLORTERM, and a plain frame carries no escape codes", () => {
   assert.equal(colorDepth({ COLORTERM: "truecolor" }, true), "truecolor");
   assert.equal(colorDepth({ COLORTERM: "24bit" }, true), "truecolor");

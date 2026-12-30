@@ -1,3 +1,4 @@
+import { isOpenSearch as isOpen } from "@infinite/attention";
 import { z } from "zod";
 import type { Criterion } from "./objective-types.js";
 import { SHARE_EPSILON } from "./routing-guards.js";
@@ -214,7 +215,7 @@ export function brakeEngaged(widened: readonly SearchClass[]): boolean {
 type Ctx = { s: SearchState; view: RunView; out: Decision[] };
 type Receipt = Extract<SearchEvent, { kind: "started" }>;
 
-export const isOpen = (s: SearchState) => s.state === "admitting" || s.state === "armed" || s.state === "wide";
+export { isOpen };
 const isWorking = (c: Contestant) => c.left === undefined && c.resultAt === undefined;
 const isDone = (c: Contestant) => c.left !== undefined || (c.gate !== undefined && c.gate.result !== "pass");
 const awaitsGate = (c: Contestant) => c.captured !== undefined && c.gate === undefined;

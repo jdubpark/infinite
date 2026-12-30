@@ -77,7 +77,7 @@ async function relaySprites(t: TestContext, projectId: string) {
 export async function relayFixture(t: TestContext, options: {
   setup?: true; mixed?: true; delivery?: true; delegation?: "workspace" | "coordinator" | "late";
 } = {}) {
-  const f = schedulerFixture();
+  const f = schedulerFixture({ activeLaunches: true });
   t.after(() => f.close());
   const project = f.config.projects[0]!, root = f.config.teams!.workspaceDir;
   const { sprites, state, streams, commands } = await relaySprites(t, project.id);

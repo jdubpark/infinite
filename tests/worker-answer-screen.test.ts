@@ -52,7 +52,7 @@ test("feedback is held back when another dialog is on the screen before attentio
   assert.deepEqual(await answerFirst([dialog("npm run check"), dialog("rm -rf build")], { option: 1, text }, async worker => {
     const kinds = await waitFor(async () => worker.events().map(event => event.data.kind), all => all.includes("answer"));
     assert.equal(kinds.slice(0, kinds.indexOf("answer")).filter(kind => kind === "prompt-open").length, 1, "attention held the new dialog before the feedback was checked");
-  }, { 1000: 6000 }), held);
+  }, { 150: 150, 1000: 600_000 }), held);
 });
 
 test("feedback is held back when a hook announces another request after the dialog closed", { timeout: 30_000 }, async () => {

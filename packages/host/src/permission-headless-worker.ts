@@ -137,7 +137,7 @@ export class HeadlessChannelWorker {
       } catch (error) { if (!neverConnected(error)) throw error; }
       const left = RETRY_MS - WAKE_MARGIN_MS - spent();
       if (left > 0) await (this.host.sleep ?? delay)(Math.min(backoff, left));
-      if (left <= 0 || spent() > RETRY_MS || !await waits() || request.op !== "resume" && this.deferred) throw new Error("The permission channel is not ready");
+      if (left <= 0 || !await waits() || spent() > RETRY_MS || request.op !== "resume" && this.deferred) throw new Error("The permission channel is not ready");
     }
   }
 

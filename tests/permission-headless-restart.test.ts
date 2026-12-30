@@ -16,7 +16,7 @@ import { permissionAgentConfigSchema } from "../packages/host/src/permission-age
 import type { PermissionAgentServices } from "../packages/host/src/permission-agent-types.js";
 import { PermissionDelegationService } from "../packages/host/src/permission-delegation.js";
 import { CLASS_CHECK_MS, DECIDE_MS, channelCall, channelToken, deferredCallOpen, type ChannelReply, type ChannelRequest } from "../packages/host/src/permission-headless.js";
-import { requesterNotice } from "../packages/host/src/permission-policy.js";
+import { INTERRUPT_CLASSES, requesterNotice } from "../packages/host/src/permission-policy.js";
 import { pilotDigest } from "../packages/host/src/permission-replay.js";
 import { ProjectGroupService } from "../packages/host/src/project-groups.js";
 import { createApp } from "../packages/host/src/server.js";
@@ -98,10 +98,14 @@ test("a host that is not ready leaves the owner's answer unused, and the confirm
 test("a request is sent once when it may have reached the host, cannot connect at all, or is overtaken by a stall or an exit", async () => {
   for (const [failure, wake] of [
     [failed("ECONNRESET", "read")], [failed("ENOENT")], [failed("EACCES", "connect")],
-    [failed("ENOENT", "connect"), "late"], [failed("ENOENT", "connect"), "exited"],
+    [failed("ENOENT", "connect"), "late"], [failed("ENOENT", "connect"), "late in the hook check"], [failed("ENOENT", "connect"), "exited"],
   ] as Array<[Error, string?]>) {
     let elapsed = 0;
-    const w = workerRig([failure], { now: () => elapsed, sleep: async () => { if (wake === "late") elapsed = 4_500; if (wake === "exited") w.channel.exited(0); } });
+    const w = workerRig([failure], { now: () => elapsed, sleep: async () => {
+      if (wake === "late") elapsed = 4_500;
+      if (wake === "late in the hook check") setImmediate(() => { elapsed = 4_500; });
+      if (wake === "exited") w.channel.exited(0);
+    } });
     assert.deepEqual(await raise(w, "make safe-build"), unavailable);
     assert.equal(decides(w).length, 1, `${failure.message} ${wake}`);
   }
@@ -159,20 +163,43 @@ test("while the agent is not ready an ordinary call goes on at once, and a class
   } finally { h.done(); }
 });
 
+test("a call that arrives under a halt while the agent is not ready is denied at once, and a release during the backoff changes nothing", async () => {
+  for (const op of ["decide", "class"]) for (const unreadable of [false, true]) {
+    let clear = false;
+    const asked: string[] = [], fake = fakePipeline({
+      serves: () => clear ? { served: true } : { served: false, reason: "not-ready" },
+      halted: () => { if (!clear && unreadable) throw new Error("unreadable"); return !clear; },
+    });
+    const h = hostRig(fake.pipeline), w = workerRig([], { sessionId: h.session.id, token: channelToken(h.key, h.session.id),
+      sleep: async () => { clear = true; }, call: (_socket, request) => { asked.push(request.op); return h.channel.handle(request); } });
+    try {
+      assert.deepEqual(await w.pre("ls", "toolu_0"), { decision: "none" });
+      assert.deepEqual(await h.ask({ op: "resume", call: bash("deploy production"), sessionRoot: h.session.cwd }), { result: "withheld", reason: "halted" });
+      assert.deepEqual(await (op === "decide" ? raise(w, "make safe-build") : w.pre("deploy production", "toolu_1")), unavailable);
+      assert.deepEqual([asked, fake.decided.length], [["class", op], 0], "nothing is sent again");
+    } finally { h.done(); }
+  }
+});
+
 test("an agent that is not ready decides no call of an admitted session, and only a project without delegation is left to the provider", async () => {
   const unserved = (reason: "not-ready" | "not-covered") => ({
     serves: () => ({ served: false as const, reason }), decide: async () => ({ kind: "not-served" as const, reason }),
   });
   const team = { runId: "run-1", memberId: "member-1", revision: 1, role: "implementer" } as NonNullable<Session["team"]>;
   const closed = { team, teamLive: () => false, teamTask: () => undefined, delivery: { active: () => false } as unknown as PermissionAgentServices["delivery"] };
+  const core = { classify: (request, classes) => {
+    assert.deepEqual(classes, INTERRUPT_CLASSES);
+    return fakePipeline().pipeline.classOf(request);
+  } } as Partial<PermissionAgentServices["core"]> as PermissionAgentServices["core"];
   for (const [pipeline, result, resume, ordinary, extra] of [
     [undefined, "not-ready", "not-ready", "not-ready"],
+    [undefined, "not-ready", "not-ready", "none", { core }],
     [fakePipeline({ serves: unserved("not-ready").serves }).pipeline, "not-ready", "not-ready", "none"],
     [fakePipeline().pipeline, "not-ready", "not-ready", "none", closed],
     [fakePipeline({ decide: unserved("not-ready").decide }).pipeline, "not-ready", "withheld", "none"],
     [fakePipeline({ decide: unserved("not-covered").decide }).pipeline, "not-served", "withheld", "none"],
     [fakePipeline(unserved("not-covered")).pipeline, "not-served", "withheld", "not-served", closed],
-  ] as Array<[PermissionAgentServices["pipeline"], string, string, string, typeof closed?]>) {
+  ] as Array<[PermissionAgentServices["pipeline"], string, string, string, Parameters<typeof hostRig>[2]?]>) {
     const h = hostRig(pipeline, { channel: true }, extra), call = bash("deploy production");
     try {
       assert.deepEqual(await h.ask({ op: "class", call: bash("ls") }), { result: ordinary });

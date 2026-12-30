@@ -876,7 +876,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
         }
         if (Date.now() >= until) break;
       }
-      if (onTarget) { beforeWrite(); write("\r", answerText === undefined); }
+      if (onTarget) { beforeWrite(); write("\r", answerText === undefined); answeringLease = request.leaseId; }
       else result = "changed";
     }
     if (result !== "changed")
@@ -893,7 +893,6 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     };
     let typed = false;
     if (result === "closed") {
-      answeringLease = request.leaseId;
       if (!delivery) closePrompt();
       if (answerText !== undefined) {
         try {

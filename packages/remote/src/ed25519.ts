@@ -127,6 +127,11 @@ function isSmallOrder(point: ExtPoint): boolean {
   return pointEqual(p8, IDENTITY);
 }
 
+export function isValidEd25519PublicKeyBytes(publicKey: Uint8Array): boolean {
+  const point = decodePoint(publicKey);
+  return Boolean(point && !isSmallOrder(point));
+}
+
 export function verifyEd25519(signature: Uint8Array, message: Uint8Array, publicKey: Uint8Array): boolean {
   if (signature.length !== 64 || publicKey.length !== 32) return false;
   const aPoint = decodePoint(publicKey);

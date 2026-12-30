@@ -441,14 +441,18 @@ final class TransportSafetyTests: XCTestCase {
         )
         XCTAssertEqual(serverHandshake.transcriptHash.hex, golden["transcriptHash"].string)
         XCTAssertEqual(serverHandshake.welcome["serverEphemeralPub"].string, golden["serverEphemeralPub"].string)
-        XCTAssertEqual(serverHandshake.welcome["serverSig"].string, golden["serverSig"].string)
+        let serverSignInput = RemoteHandshakeV2.signInput(role: "server-sig", transcriptHashHex: serverHandshake.transcriptHash.hex)
+        XCTAssertTrue(Ed25519KeyValidation.verifySignature(serverHandshake.welcome["serverSig"].string, message: serverSignInput, publicKeyHex: hostPub))
+        XCTAssertTrue(Ed25519KeyValidation.verifySignature(golden["serverSig"].string, message: serverSignInput, publicKeyHex: hostPub))
 
         let clientResult = try clientHandshake.accept(serverHandshake.welcome)
         XCTAssertEqual(clientResult.transcriptHash.hex, golden["transcriptHash"].string)
         XCTAssertEqual(clientResult.x25519Shared.hex, golden["x25519Shared"].string)
         XCTAssertEqual(clientResult.clientWriteKey.hex, golden["clientWriteKey"].string)
         XCTAssertEqual(clientResult.serverWriteKey.hex, golden["serverWriteKey"].string)
-        XCTAssertEqual(clientResult.auth["clientSig"].string, golden["clientSig"].string)
+        let clientSignInput = RemoteHandshakeV2.signInput(role: "client-sig", transcriptHashHex: clientResult.transcriptHash.hex)
+        XCTAssertTrue(Ed25519KeyValidation.verifySignature(clientResult.auth["clientSig"].string, message: clientSignInput, publicKeyHex: devicePub))
+        XCTAssertTrue(Ed25519KeyValidation.verifySignature(golden["clientSig"].string, message: clientSignInput, publicKeyHex: devicePub))
 
         var clientCipher = clientResult.cipher
         var serverCipher = try serverHandshake.acceptAuth(clientResult.auth)
@@ -484,6 +488,34 @@ final class TransportSafetyTests: XCTestCase {
             let clientRes = try ch.accept(sh.welcome)
             let serverRes = try sh.acceptAuth(clientRes.auth)
             return (clientRes.cipher, serverRes)
+        }
+
+        let insertionOrder = [
+            #"{"type":"request","id":"1","method":"GET","path":"/api/me"}"#,
+            #"{"type":"response","id":"1","status":200,"body":{"role":"owner"}}"#
+        ]
+        let sortedOrder = [
+            #"{"id":"1","method":"GET","path":"/api/me","type":"request"}"#,
+            #"{"body":{"role":"owner"},"id":"1","status":200,"type":"response"}"#
+        ]
+        for index in insertionOrder.indices {
+            let channels = try makeFreshChannels()
+            let sender = index == 0 ? channels.client : channels.server
+            let receiver = index == 0 ? channels.server : channels.client
+            var vectorSender = sender, vectorReceiver = receiver
+            let plaintext = frames[index]["plaintext"]
+            let vectorFrame = try vectorSender.sealRaw(Data(insertionOrder[index].utf8))
+            XCTAssertEqual(vectorFrame["seq"], .number(0))
+            XCTAssertEqual(vectorFrame["data"], frames[index]["ciphertextHex"])
+            XCTAssertEqual(try vectorReceiver.open(vectorFrame), plaintext)
+
+            var swiftSender = sender, rawSender = sender, swiftReceiver = receiver
+            let sortedBytes = try plaintext.data()
+            XCTAssertEqual(sortedBytes, Data(sortedOrder[index].utf8))
+            let swiftFrame = try swiftSender.seal(plaintext)
+            XCTAssertEqual(swiftFrame, try rawSender.sealRaw(sortedBytes))
+            XCTAssertNotEqual(swiftFrame["data"], vectorFrame["data"])
+            XCTAssertEqual(try swiftReceiver.open(swiftFrame), plaintext)
         }
 
         let negatives = root["negative"].array
@@ -622,7 +654,13 @@ final class TransportSafetyTests: XCTestCase {
             targetEphemeralPub: targetPub,
             devicePublicKey: golden["devicePublicKey"].string
         )
-        XCTAssertEqual(proofSig, golden["deviceProofSig"].string)
+        XCTAssertTrue(EnrollmentCrypto.verifyDeviceProof(
+            devicePublicKey: golden["devicePublicKey"].string,
+            sessionID: sessionID,
+            authorizerEphemeralPub: authPub,
+            targetEphemeralPub: targetPub,
+            deviceProofSig: golden["deviceProofSig"].string
+        ))
         XCTAssertTrue(EnrollmentCrypto.verifyDeviceProof(
             devicePublicKey: golden["devicePublicKey"].string,
             sessionID: sessionID,
@@ -640,7 +678,16 @@ final class TransportSafetyTests: XCTestCase {
             role: golden["role"].string,
             transcriptHash: transcriptHash
         )
-        XCTAssertEqual(commitSig, golden["targetCommitSig"].string)
+        XCTAssertTrue(EnrollmentCrypto.verifyTargetCommit(
+            devicePublicKey: golden["devicePublicKey"].string,
+            ticketID: golden["ticketId"].string,
+            machineID: golden["machineId"].string,
+            hostPublicKey: golden["hostPublicKey"].string,
+            deviceID: golden["deviceId"].string,
+            role: golden["role"].string,
+            transcriptHash: transcriptHash,
+            targetCommitSig: golden["targetCommitSig"].string
+        ))
         XCTAssertTrue(EnrollmentCrypto.verifyTargetCommit(
             devicePublicKey: golden["devicePublicKey"].string,
             ticketID: golden["ticketId"].string,

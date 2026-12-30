@@ -3,13 +3,14 @@ import {
   FEED_MAX_POST_LENGTH, FEED_OWNER_PROFILE_ID as ownerId, feedSpeedIntervalMs, scoreArenaTarget,
   type FeedActionReceipt, type FeedAnswerDecisionRequest, type FeedAnswerDecisionResponse,
   type FeedArenaConfigRequest, type FeedArenaConfigResponse, type FeedArenaSpeed,
-  type FeedCreatePostRequest, type FeedCreatePostResponse, type FeedDecisionAttachment, type FeedEngageRequest,
+  type FeedCreatePostRequest, type FeedCreatePostResponse, type FeedEngageRequest,
   type FeedEngageResponse, type FeedLinkedEntity, type FeedPost, type FeedPostView,
   type FeedOpportunitiesResponse, type FeedOpportunity, type FeedOpportunityActionRequest, type FeedOpportunityActionResponse,
   type FeedProfile, type FeedProfileActionRequest, type FeedProfileActionResponse,
   type FeedReadNotificationsRequest, type FeedReadNotificationsResponse, type FeedStance,
   type FeedSpaceRequest,
 } from "@infinite/attention/feed";
+import { authorize, checkDecision, currentActor, opposing, recorded, rotate } from "./feed-engine-helpers.js";
 import { DEFAULT_FEED_TURNS_PER_HOUR } from "./config.js";
 import { deriveOpportunities } from "./feed-opportunities.js";
 import { readDecisionQueue } from "./decision-queue-read.js";
@@ -23,6 +24,9 @@ import {
 } from "./feed-runner.js";
 import { FeedSpaces } from "./feed-spaces.js";
 import { FeedError, type FeedRuntime, type FeedStore } from "./feed-store.js";
+import { ProjectionRefreshController } from "./feed-projection-refresh.js";
+import type { EvidenceStore } from "./evidence/store.js";
+import type { WorkChangeBus } from "./work-change-bus.js";
 import { feedPostSource, feedVoice } from "./feed-voice.js";
 import type { FuseService } from "./fuse/service.js";
 import { parseCreateGoal } from "./goal-types.js";
@@ -51,6 +55,9 @@ interface FeedDependencies {
   fuse: Pick<FuseService, "check">;
   config: Pick<Config, "feed" | "projects">;
   host?: FeedControls;
+  changeBus?: WorkChangeBus;
+  cmuxEnabled?: boolean;
+  evidence?: EvidenceStore;
 }
 
 type ControlTarget = {
@@ -75,34 +82,11 @@ type SessionAnswer = (sessionId: string, body: {
   requestId: string; promptId: number; option?: number; text?: string;
 }, verifyOnly: boolean) => Promise<void>;
 
-const recorded = (detail: string): FeedActionReceipt => ({ kind: "recorded", detail });
-const opposing = (stance: FeedStance) => stance === "challenge" || stance === "escalate";
-function authorize(role: Role, ownerOnly = false) {
-  if (role !== "owner" && (ownerOnly || role !== "controller"))
-    throw new FeedError("forbidden", "This device cannot perform this action.", 403);
-}
-
-function checkDecision(attachment: FeedDecisionAttachment, decision: FeedDecisionAttachment) {
-  if (attachment.revision !== decision.revision || attachment.question !== decision.question ||
-      attachment.promptKind !== decision.promptKind || attachment.answerMode !== decision.answerMode ||
-      attachment.options.map(o => o.id).join("\0") !== decision.options.map(o => o.id).join("\0") ||
-      attachment.options.some((option, i) => option.key !== decision.options[i]?.key || option.label !== decision.options[i]?.label))
-    throw new FeedError("stale-decision", "The host changed this decision.", 409);
-}
-
-function currentActor(profile: FeedProfile) {
-  return profile.origin === "swarm-persona" && !profile.paused && profile.status !== "stopped";
-}
-
-function rotate<T>(values: T[], by: number): T[] {
-  if (!values.length) return [];
-  const index = by % values.length;
-  return values.slice(index).concat(values.slice(0, index));
-}
-
 export class FeedEngine {
   readonly store: FeedStore;
   private readonly spaces: FeedSpaces;
+  private readonly projectionRefresh: ProjectionRefreshController;
+  private readonly unregisterTelemetry?: () => void;
   private timer?: NodeJS.Timeout;
   private running = false;
   private stopped = false;
@@ -130,6 +114,15 @@ export class FeedEngine {
       if (state.runtime === "fuse-held") return "The host has paused discussions at a usage limit.";
       return null;
     });
+    this.projectionRefresh = new ProjectionRefreshController({
+      changeBus: deps.changeBus,
+      cmuxEnabled: deps.cmuxEnabled,
+      canRunBackground: () => !this.stopped && this.store.available() && !this.haltReason(),
+      runSync: () => this.sync(0),
+    });
+    if (deps.evidence) {
+      this.unregisterTelemetry = deps.evidence.registerTelemetry(() => this.projectionRefresh.telemetry());
+    }
   }
 
   private get host(): FeedControls {
@@ -230,6 +223,7 @@ export class FeedEngine {
   start() {
     if (this.running || this.stopped || !this.store.available()) return;
     this.running = true;
+    this.projectionRefresh.start();
     this.schedule();
   }
 
@@ -246,6 +240,8 @@ export class FeedEngine {
     this.running = false;
     this.stopped = true;
     clearInterval(this.timer);
+    this.projectionRefresh.stop();
+    this.unregisterTelemetry?.();
     this.shutdown.abort();
     await Promise.allSettled([this.active, this.projection, ...this.writing, this.spaces.stop()]);
   }
@@ -396,6 +392,7 @@ export class FeedEngine {
   }
 
   private async project() {
+    const targetGeneration = this.projectionRefresh.beginProjection();
     const staged = new Map<string, PostWrite>();
     this.staged = staged;
     try {
@@ -410,13 +407,30 @@ export class FeedEngine {
     }
     this.release(staged);
     this.lastSyncAt = performance.now();
+    this.projectionRefresh.completeProjection(targetGeneration);
   }
 
   async sync(maxAgeMs = 0) {
     if (this.stopped) return;
-    if (!this.projection && performance.now() - this.lastSyncAt < maxAgeMs) return;
-    this.projection ??= this.project().finally(() => { this.projection = undefined; });
-    await this.projection;
+    if (maxAgeMs > 0) {
+      if (!this.projection && performance.now() - this.lastSyncAt < maxAgeMs) return;
+      this.projection ??= this.project().finally(() => { this.projection = undefined; });
+      await this.projection;
+      return;
+    }
+    if (!this.deps.changeBus) {
+      this.projection ??= this.project().finally(() => { this.projection = undefined; });
+      await this.projection;
+      return;
+    }
+    const requestedGen = this.projectionRefresh.beginProjection();
+    for (let pass = 0; pass < 4; pass++) {
+      if (this.stopped) return;
+      this.projection ??= this.project().finally(() => { this.projection = undefined; });
+      await this.projection;
+      if (this.stopped) return;
+      if (this.projectionRefresh.syncedGeneration >= requestedGen) return;
+    }
   }
 
   tick(topic?: string) {
@@ -779,7 +793,7 @@ export class FeedEngine {
       if (opportunityId) {
         await this.sync();
         if (launching && this.deps.projector.hasLaunch?.(mode, input.requestId)) {
-          const conflict = () => new FeedError("request-id-conflict", "This request ID already belongs to other work.", 409);
+          const conflict = () => new FeedError("request-conflict", "This request ID already belongs to other work.", 409);
           const prior = this.store.prepareRequest<{ key: string }>(input.requestId, payload, () => { throw conflict(); });
           const run = mode === "team" ? this.host.teams.get(input.requestId) : this.host.goals.get(input.requestId);
           if (run.projectId !== input.projectId || run.objective !== input.body) throw conflict();

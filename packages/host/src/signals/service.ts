@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { EvidenceStore } from "../evidence/store.js";
 import type { EvidenceDb, EvidenceModule, EvidenceTx } from "../evidence/types.js";
 import type { AppliedScan } from "../outcome-scan.js";
+import type { WorkChangeBus } from "../work-change-bus.js";
 import { type CommitSignalKind, type ProjectSignal, type SignalKind, type SignalReader, signalKinds } from "./types.js";
 
 export const SIGNALS_MODULE = "signals";
@@ -82,11 +83,12 @@ export type RecordResult =
 
 export type SignalPage = { signals: ProjectSignal[]; head: number };
 
-export type SignalServiceOptions = { store: EvidenceStore; now?: () => number };
+export type SignalServiceOptions = { store: EvidenceStore; now?: () => number; changeBus?: WorkChangeBus };
 
 export class SignalService {
   private readonly store: EvidenceStore;
   private readonly now: () => number;
+  private changeBus?: WorkChangeBus;
   private headSeq: number | undefined;
   private retryAt = 0;
   private readonly logged = new Set<string>();
@@ -94,8 +96,13 @@ export class SignalService {
   constructor(options: SignalServiceOptions) {
     this.store = options.store;
     this.now = options.now ?? Date.now;
+    this.changeBus = options.changeBus;
     this.store.register(SIGNALS_EVIDENCE_MODULE);
     this.loadHead();
+  }
+
+  useChangeBus(bus: WorkChangeBus): void {
+    this.changeBus = bus;
   }
 
   head(): number | undefined {
@@ -120,9 +127,20 @@ export class SignalService {
       return options.within?.(tx, results);
     });
     if (!written) return failed("unavailable");
+    const latestByProject = new Map<string, number>();
     for (const result of results) {
-      if (result.recorded) this.headSeq = Math.max(this.headSeq ?? 0, result.signal.seq);
-      else if ("failure" in result && result.failure === "full") this.warnOnce("The project signal inbox remembers its maximum number of keys. New signals are refused until old keys expire.");
+      if (result.recorded) {
+        this.headSeq = Math.max(this.headSeq ?? 0, result.signal.seq);
+        const prior = latestByProject.get(result.signal.projectId) ?? 0;
+        if (result.signal.seq > prior) latestByProject.set(result.signal.projectId, result.signal.seq);
+      } else if ("failure" in result && result.failure === "full") {
+        this.warnOnce("The project signal inbox remembers its maximum number of keys. New signals are refused until old keys expire.");
+      }
+    }
+    if (this.changeBus && latestByProject.size > 0) {
+      for (const [projectId, seq] of latestByProject) {
+        this.changeBus.publish({ kind: "signals", projectId, seq });
+      }
     }
     return results;
   }

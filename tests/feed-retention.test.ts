@@ -61,7 +61,7 @@ test("A removed run leaves no projected material or replayable response after re
   assert.equal(store.completeRequest("other", {}, () => assert.fail()), independent.id);
   for (const id of ["pending", "receipt"]) {
     await assert.rejects(store.runIdempotent(id, {}, () => assert.fail()), { code: "request-removed" });
-    await assert.rejects(store.runIdempotent(id, { changed: true }, () => assert.fail()), { code: "request-id-conflict" });
+    await assert.rejects(store.runIdempotent(id, { changed: true }, () => assert.fail()), { code: "request-conflict" });
   }
   evidence.read(db => {
     for (const [table, key] of [["feed_posts", "post_id"], ["feed_profiles", "profile_id"],

@@ -207,7 +207,7 @@ async function simulate(t: TestContext, seed: number, mutant?: Mutant) {
           setMetadata(f, worker, states[choose(states.length)]!);
         } },
         { name: "toggle archive through Manager", run: async () => {
-          archived.session = await f.manager.setArchived(archived.session.id, archived.session.archivedAt === undefined);
+          archived.session = (await f.manager.setArchived(archived.session.id, archived.session.archivedAt === undefined)).session;
         } },
         { name: "stop or restore socket", run: async () => {
           if (closeWorker) {

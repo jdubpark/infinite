@@ -80,6 +80,8 @@ import { SpriteMemberWork } from "./sprites/member-work.js";
 import type { SpritesService } from "./sprites/service.js";
 import type { ConformanceTracer } from "./conformance/trace.js";
 export { TeamError } from "./team-workspace.js"; export { changeIndex } from "./team-changes.js";
+import { lookupSealedEntityOperation, matchOrMigrateSealedReceipt, putSealedReceipt, type SealedReceiptEntry } from "./operation-receipt-helpers.js";
+import { publishTeamPostCommit, type WorkChangeBus } from "./work-change-wiring.js";
 
 export type Mutation = { requestId: string; revision: number; text: string };
 export type VerificationMutation = TeamVerificationReconcile;
@@ -101,14 +103,14 @@ export type TeamServiceOptions = {
   entries?: Blackboard;
   capture?: CaptureSink; memory?: (run: TeamRun) => string | undefined; tracer?: ConformanceTracer;
   delivery?: (runId: string, head: string, since: string) => DeliveryFact | undefined; replayLaunchGate?: ReplayLaunchGate;
-  sprites?: SpritesService; audit?: { store: import("./evidence/store.js").EvidenceStore; chain: import("./evidence/audit-chain.js").AuditChain; gate: import("./audit/types.js").AuditGate; noteChainLag?: (source?: string) => void; clearChainLag?: (source: string) => void };
+  sprites?: SpritesService; changeBus?: WorkChangeBus; audit?: { store: import("./evidence/store.js").EvidenceStore; chain: import("./evidence/audit-chain.js").AuditChain; gate: import("./audit/types.js").AuditGate; noteChainLag?: (source?: string) => void; clearChainLag?: (source: string) => void };
 };
 export type RetentionState = { status: TeamRun["status"]; statusAt: string; integratedAt: Record<string, string>; removalErrors: Record<string, string[]>; retryAt?: Record<string, string>;
   evidenceHeldAt?: string };
 const REVIEW_QUIET_WINDOW_MS = 5 * 60_000;
 export type { PendingOperation } from "./team-state-schemas.js";
 export type Stored = {
-  run: TeamRun; fingerprint: string; receipts: Record<string, string>; prepared: boolean; root?: string; anchor?: string;
+  run: TeamRun; fingerprint: string; receipts: Record<string, SealedReceiptEntry>; prepared: boolean; root?: string; anchor?: string;
   goalPlanCorrectionRevision?: number; relayProfileDigest?: string; relayIsolationDigest?: string; relayAuthorityDigest?: string | null;
   deliveryReviewLineage?: DeliveryReviewLineage;
   deliveryReviewApproval?: DeliveryReviewApproval;
@@ -237,12 +239,11 @@ export class TeamService {
     this.restore.restore();
     if (options?.sprites) { this.memberWork.bind(options.sprites); manager.useSpriteWorkers?.(this.outboxHost()); }
   }
-  useUsage(service: UsageService) { this.usage = service; }
-  useMissionReservations(lookup: MissionReservationLookup) { this.missionReservations = lookup; }
-  useMissionReviews(destination: Parameters<TeamReviewFeedback["useMissions"]>[0]) { return this.reviewFeedback.useMissions(destination); }
-  useEvidence(store: EvidenceStore) { this.evidence = store; this.searchRuntime.useEvidence(store, this.records.values()); }
-  useRouter(router: RoutingRecorder) { this.router = router; }
-  useFuse(fuse: FuseGate) { this.fuse = fuse; }
+  useUsage(service: UsageService) { this.usage = service; } useEvidence(store: EvidenceStore) { this.evidence = store; this.searchRuntime.useEvidence(store, this.records.values()); }
+  useMissionReservations(lookup: MissionReservationLookup) { this.missionReservations = lookup; } useRouter(router: RoutingRecorder) { this.router = router; }
+  useMissionReviews(destination: Parameters<TeamReviewFeedback["useMissions"]>[0]) { return this.reviewFeedback.useMissions(destination); } useFuse(fuse: FuseGate) { this.fuse = fuse; }
+  lookupOperation(id: string, operationId: string, expectedDigest?: string, callerSubject?: string, callerRole?: string, mode?: "lookup" | "mutation") { const s = this.records.get(id); return lookupSealedEntityOperation({ targetKind: "team", targetId: id, operationId, expectedDigest, callerSubject, callerRole, mode, record: s ? { id: s.run.id, revision: s.run.revision, createdAt: s.run.createdAt, updatedAt: s.run.updatedAt, fingerprint: s.fingerprint, receipts: s.receipts } : undefined }); }
+  findOperationTarget(opId: string) { const k = opId.toLowerCase(); for (const [id, s] of this.records) if (id.toLowerCase() === k || Object.keys(s.receipts ?? {}).some(r => r.toLowerCase() === k)) return { kind: "team" as const, id: id.toLowerCase() }; return undefined; }
   useGoalRecords(port: GoalRecordPort) { this.intentChecks.goals = port; this.objectiveTests.goals = port; this.verdicts.goals = port; this.searchRuntime.goals = port; this.verdicts.restore(this.records.values()); }
   private fuseWait(stored: Stored, result: FuseCheck | FuseAdmission): boolean {
     const keeps = memberStateReasons.has(stored.run.reason ?? "");
@@ -303,6 +304,7 @@ export class TeamService {
     this.endPermissionTask(stored);
     if (!missingRunExecutionIdentity(this.config, stored.run)) this.objectiveTests.mark(stored);
     const wrote = this.activity.commit(stored, () => writeSealed(join(this.directory, `${stored.run.id}.sealed`), this.key, `team:${stored.run.id}`, storedWithPrunedPromptSections(stored)), timestamp, this.records);
+    if (wrote) publishTeamPostCommit(this.options?.changeBus, stored.run);
     if (this.options?.events && (wrote || stored.outbox?.length)) this.flushOutbox(stored);
     if (wrote || this.entryBacklog.has(stored.run.id) && this.options?.entries?.retryable()) this.mirrorEntries(stored.run);
   }
@@ -522,29 +524,22 @@ export class TeamService {
   assertHandoffPolicy(policy: HandoffPolicy, sourceProvider?: Provider) { return this.creator ? this.creator.assertHandoffPolicy(policy, sourceProvider) : TeamCreator.prototype.assertHandoffPolicy.call({ host: this } as never, policy, sourceProvider); }
   createForHandoff(request: CreateTeam, handoff: TeamHandoffContext, policy: HandoffPolicy): Promise<TeamView> { return this.creator.createForHandoff(request, handoff, policy); }
   private replay(stored: Stored, operation: string, body: Action | Mutation | TeamContinue | TeamParallelism | VerificationMutation) {
-    const prior = stored.receipts[body.requestId];
-    if (!prior) return false;
-    if (prior !== receiptDigest({ operation, ...body })) throw new TeamError(409, "request-conflict", "This request ID belongs to a different team action.");
-    return true;
+    return matchOrMigrateSealedReceipt(stored.receipts, body.requestId, receiptDigest({ operation, ...body }), operation, stored.run.revision, "This request ID belongs to a different team action.", () => this.save(stored));
   }
   private mutation(stored: Stored, operation: string, body: Action | Mutation | TeamContinue | TeamParallelism | VerificationMutation) {
     const fingerprint = this.admit(stored, operation, body);
-    if (fingerprint) this.recordReceipt(stored, body.requestId, fingerprint);
+    if (fingerprint) this.recordReceipt(stored, body.requestId, fingerprint, operation);
     return fingerprint !== undefined;
   }
   private admit(stored: Stored, operation: string, body: Action | Mutation | TeamContinue | TeamParallelism | VerificationMutation) {
     const fingerprint = receiptDigest({ operation, ...body });
-    const prior = stored.receipts[body.requestId];
-    if (prior) {
-      if (prior !== fingerprint) throw new TeamError(409, "request-conflict", "This request ID belongs to a different team action.");
-      return undefined;
-    }
+    if (matchOrMigrateSealedReceipt(stored.receipts, body.requestId, fingerprint, operation, stored.run.revision, "This request ID belongs to a different team action.", () => this.save(stored))) return undefined;
     if (body.revision !== stored.run.revision) throw new TeamError(409, "stale-team-revision", "The team changed. Refresh it before sending this action.");
     if (stored.run.status === "cancelled") throw new TeamError(409, "team-cancelled", "This team has been cancelled.");
     return fingerprint;
   }
-  private recordReceipt(stored: Stored, requestId: string, fingerprint: string) {
-    stored.receipts[requestId] = fingerprint;
+  private recordReceipt(stored: Stored, requestId: string, fingerprint: string, action = "mutation") {
+    putSealedReceipt(stored.receipts, requestId, { digest: fingerprint, action, revision: stored.run.revision, at: timestamp() });
     stored.ownerHalt = undefined;
   }
   steer(id: string, input: Mutation, source?: SteeringSource, censusReuseMs = 0) { return this.mutations.steer(id, input, source, censusReuseMs); }
@@ -600,7 +595,7 @@ export class TeamService {
       replay: (stored, operation, body) => service.replay(stored, operation, body),
       mutation: (stored, operation, body) => service.mutation(stored, operation, body),
       admit: (stored, operation, body) => service.admit(stored, operation, body),
-      recordReceipt: (stored, requestId, fingerprint) => service.recordReceipt(stored, requestId, fingerprint),
+      recordReceipt: (stored, requestId, fingerprint, action) => service.recordReceipt(stored, requestId, fingerprint, action),
       memberStopped: (stored, member, reason, detail) => service.memberStopped(stored, member, reason, detail),
       agentEligible: stored => service.agentEligible(stored), fenceAgentDeliveries: runId => service.fenceAgentDeliveries(runId),
       finishLinkedPermissionRecovery: (stored, decision, cause, action, outcome, consequence) => service.finishLinkedPermissionRecovery(stored, decision, cause, action, outcome, consequence),
@@ -635,7 +630,7 @@ export class TeamService {
       invalidatePermissionDecisions: (stored, reason, fenceAgent) => service.invalidatePermissionDecisions(stored, reason, fenceAgent),
       replay: (stored, operation, body) => service.replay(stored, operation, body),
       admit: (stored, operation, body) => service.admit(stored, operation, body),
-      recordReceipt: (stored, requestId, fingerprint) => service.recordReceipt(stored, requestId, fingerprint),
+      recordReceipt: (stored, requestId, fingerprint, action) => service.recordReceipt(stored, requestId, fingerprint, action),
       resumeVerificationRecovery: (stored, body, recovery) => service.resumeVerificationRecovery(stored, body, recovery),
       canResume: (stored, linearStatus, allowRemovedWorkspace) => service.canResume(stored, linearStatus, allowRemovedWorkspace),
       emit: (stored, kind, keyParts, ids, data) => service.emit(stored, kind, keyParts, ids, data),

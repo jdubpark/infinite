@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { Prompt } from "@infinite/attention";
 import type { Blackboard } from "../../packages/host/src/evidence/blackboard.js";
 import type { Manager } from "../../packages/host/src/manager.js";
+import type { SealedReceiptEntry } from "../../packages/host/src/operation-receipt-helpers.js";
 import { permissionAuthorityHash, permissionEvidenceHash } from "../../packages/host/src/team-permissions.js";
 import type { TeamRun, TeamStatus, TeamView } from "../../packages/host/src/team-types.js";
 import { TeamError } from "../../packages/host/src/team-workspace.js";
@@ -20,7 +21,7 @@ export type Kind = "pause" | "resume" | "cancel" | "steer" | "revoke" | "answer"
 const KINDS: readonly Kind[] = ["pause", "resume", "cancel", "steer", "revoke", "answer", "continue"];
 type Body = { requestId: string; revision: number; text?: string };
 type Request = { kind: Kind; body: Body; decisionId?: string };
-type Saved = { run: TeamRun; receipts: Record<string, string>; halt?: string };
+type Saved = { run: TeamRun; receipts: Record<string, SealedReceiptEntry>; halt?: string };
 type Fixture = ReturnType<typeof schedulerFixture>;
 
 const EVENT: Record<Kind, string> = {
@@ -39,7 +40,7 @@ export const RERUN = (seed: number) => `TEAM_SIM_SEED=${seed} node --import tsx 
 type Model = {
   status: TeamStatus; revision: number; halted: boolean; steering: readonly string[]; answers: Readonly<Record<string, string>>;
   revoked: boolean; continued: number; events: Readonly<Record<Kind, number>>;
-  acked: Readonly<Record<string, { request: Request; receipt: string }>>;
+  acked: Readonly<Record<string, { request: Request; receipt: SealedReceiptEntry }>>;
   replannable: boolean;
 };
 
@@ -64,7 +65,7 @@ function apply(m: Model, request: Request): Model {
   return next;
 }
 
-function acknowledge(pre: Model, request: Request, receipt = ""): Model {
+function acknowledge(pre: Model, request: Request, receipt: SealedReceiptEntry = ""): Model {
   return { ...apply(pre, request), acked: { ...pre.acked, [request.body.requestId]: { request, receipt } } };
 }
 
@@ -440,7 +441,7 @@ class Sim {
     const result = await this.host.call(service => send(service, this.f.run.id, request), request.kind);
     if (result.error !== undefined) this.fail("I2", `a retry of the acknowledged ${request.kind} was refused (${code(result.error)})`);
     if (result.writes.length > 0 || !before.equals(this.host.bytes())) this.fail("I2", `a retry of the acknowledged ${request.kind} wrote the record`);
-    if (this.host.read().receipts[request.body.requestId] !== receipt) this.fail("I2", `a retry of the acknowledged ${request.kind} changed its receipt`);
+    if (!isDeepStrictEqual(this.host.read().receipts[request.body.requestId], receipt)) this.fail("I2", `a retry of the acknowledged ${request.kind} changed its receipt`);
     this.effect(this.host.read(), "I2");
     bump(this.counts, `retry:${request.kind}`);
   }

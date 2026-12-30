@@ -14,16 +14,12 @@ import type {
 import { ApiError, type Connection } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import {
-  answerFeedDecision,
-  createFeedPost,
-  engageFeedPost,
   getFeedNotifications,
   getFeedPost,
   getFeedProfile,
   getFeedProfiles,
   getFeedStatus,
   isFeedUnsupported,
-  markFeedNotificationsRead,
   searchFeed,
 } from "./api";
 import {
@@ -43,7 +39,6 @@ import {
   useFeedMe,
   useFeedRequestIds,
 } from "./useFeedShared";
-import { composeRequestKey, decisionRequestKey } from "./requestIds";
 
 type ThreadPollResult =
   | { kind: "ok"; data: FeedThreadResponse; at: number }
@@ -131,70 +126,53 @@ export function useFeedThread(connection: Connection, postId: string) {
 
   const engage = useCallback(
     async (targetId: string, kind: FeedEngageKind, active?: boolean) => {
-      const key = `engage:${targetId}:${kind}:${active === undefined ? "auto" : active ? "1" : "0"}`;
-      const requestId = requests.acquire(key);
       try {
-        const res = await engageFeedPost(connection, targetId, { requestId, kind, active });
-        requests.release(key, requestId);
+        const res = await requests.engage(targetId, kind, active);
         setPostPatches((prev) => ({ ...prev, [res.post.id]: { post: res.post, at: Date.now() } }));
         setError("");
         return res;
       } catch (err) {
-        requests.settleError(key, requestId, err);
         setError(formatFeedError(err, "Could not update engagement."));
         throw err;
       }
     },
-    [connection, requests],
+    [requests],
   );
 
   const answerDecision = useCallback(
     async (targetId: string, input: { optionId?: string; text?: string; revision?: number }) => {
-      const key = decisionRequestKey(targetId, input);
-      const requestId = requests.acquire(key);
       try {
-        const res = await answerFeedDecision(connection, targetId, { requestId, ...input });
-        requests.release(key, requestId);
+        const res = await requests.answerDecision(targetId, input);
         setPostPatches((prev) => ({ ...prev, [res.post.id]: { post: res.post, at: Date.now() } }));
         setError("");
         void poll.refresh();
         return res;
       } catch (err) {
-        requests.settleError(key, requestId, err);
         if (isStaleFeedAction(err)) void poll.refresh();
         setError(formatFeedError(err, "Could not record decision answer."));
         throw err;
       }
     },
-    [connection, poll, requests],
+    [poll, requests],
   );
 
   const createPost = useCallback(
     async (input: Omit<FeedCreatePostRequest, "requestId">) => {
-      const mode = input.dispatchMode ?? "broadcast";
-      const key = composeRequestKey(input);
-      const requestId = requests.acquire(key);
       try {
-        const res = await createFeedPost(connection, {
-          requestId,
-          ...input,
-          dispatchMode: mode,
-        });
-        requests.release(key, requestId);
-        if (input.replyToId) {
+        const res = await requests.createPost(input);
+        if (!("reconciled" in res) && input.replyToId) {
           setExtraReplies((prev) => dedupePosts([...prev, res.post]));
         }
         setError("");
         void poll.refresh();
         return res;
       } catch (err) {
-        requests.settleError(key, requestId, err);
         if (isStaleFeedAction(err)) void poll.refresh();
         setError(formatFeedError(err, "Could not publish post."));
         throw err;
       }
     },
-    [connection, poll, requests],
+    [poll, requests],
   );
 
   const profileAction = useCallback(
@@ -333,42 +311,34 @@ export function useFeedProfile(connection: Connection, profileId: string) {
 
   const engage = useCallback(
     async (postId: string, kind: FeedEngageKind, active?: boolean) => {
-      const key = `engage:${postId}:${kind}:${active === undefined ? "auto" : active ? "1" : "0"}`;
-      const requestId = requests.acquire(key);
       try {
-        const res = await engageFeedPost(connection, postId, { requestId, kind, active });
-        requests.release(key, requestId);
+        const res = await requests.engage(postId, kind, active);
         setPostPatches((prev) => ({ ...prev, [res.post.id]: { post: res.post, at: Date.now() } }));
         setError("");
         return res;
       } catch (err) {
-        requests.settleError(key, requestId, err);
         setError(formatFeedError(err, "Could not update engagement."));
         throw err;
       }
     },
-    [connection, requests],
+    [requests],
   );
 
   const answerDecision = useCallback(
     async (postId: string, input: { optionId?: string; text?: string; revision?: number }) => {
-      const key = decisionRequestKey(postId, input);
-      const requestId = requests.acquire(key);
       try {
-        const res = await answerFeedDecision(connection, postId, { requestId, ...input });
-        requests.release(key, requestId);
+        const res = await requests.answerDecision(postId, input);
         setPostPatches((prev) => ({ ...prev, [res.post.id]: { post: res.post, at: Date.now() } }));
         setError("");
         void poll.refresh();
         return res;
       } catch (err) {
-        requests.settleError(key, requestId, err);
         if (isStaleFeedAction(err)) void poll.refresh();
         setError(formatFeedError(err, "Could not record decision answer."));
         throw err;
       }
     },
-    [connection, poll, requests],
+    [poll, requests],
   );
 
   return {
@@ -437,24 +407,20 @@ export function useFeedNotifications(connection: Connection) {
     if (inFlightSeqRef.current !== null) return;
     if (targetSeq === refusedSeqRef.current) return;
     inFlightSeqRef.current = targetSeq;
-    const key = `read:${targetSeq}`;
-    const requestId = requests.acquire(key);
-    markFeedNotificationsRead(connection, { requestId, upToSeq: targetSeq })
+    requests.markNotificationsRead(targetSeq)
       .then(() => {
-        requests.release(key, requestId);
         acknowledgedSeqRef.current = Math.max(acknowledgedSeqRef.current, targetSeq);
         setMarkedReadSeq((prev) => Math.max(prev, targetSeq));
       })
       .catch((err) => {
-        if (err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 429 && !isUncertainError(err)) {
-          requests.release(key, requestId);
+        if (!isUncertainError(err)) {
           refusedSeqRef.current = targetSeq;
         }
       })
       .finally(() => {
         inFlightSeqRef.current = null;
       });
-  }, [connection, data, meUnsupported, requests, role]);
+  }, [data, meUnsupported, requests, role]);
 
   const items = useMemo(
     () => (data ? data.items.map((item) => (item.seq <= markedReadSeq ? { ...item, read: true } : item)) : []),
@@ -557,11 +523,8 @@ export function useFeedSearch(connection: Connection, query: string) {
 
   const engage = useCallback(
     async (postId: string, kind: FeedEngageKind, active?: boolean) => {
-      const key = `engage:${postId}:${kind}:${active === undefined ? "auto" : active ? "1" : "0"}`;
-      const requestId = requests.acquire(key);
       try {
-        const res = await engageFeedPost(connection, postId, { requestId, kind, active });
-        requests.release(key, requestId);
+        const res = await requests.engage(postId, kind, active);
         setResult((prev) =>
           prev ? { ...prev, posts: prev.posts.map((post) => (post.id === res.post.id ? res.post : post)) } : prev,
         );
@@ -569,21 +532,17 @@ export function useFeedSearch(connection: Connection, query: string) {
         refresh();
         return res;
       } catch (err) {
-        requests.settleError(key, requestId, err);
         setError(formatFeedError(err, "Could not update engagement."));
         throw err;
       }
     },
-    [connection, refresh, requests],
+    [refresh, requests],
   );
 
   const answerDecision = useCallback(
     async (postId: string, input: { optionId?: string; text?: string; revision?: number }) => {
-      const key = decisionRequestKey(postId, input);
-      const requestId = requests.acquire(key);
       try {
-        const res = await answerFeedDecision(connection, postId, { requestId, ...input });
-        requests.release(key, requestId);
+        const res = await requests.answerDecision(postId, input);
         setResult((prev) =>
           prev ? { ...prev, posts: prev.posts.map((post) => (post.id === res.post.id ? res.post : post)) } : prev,
         );
@@ -591,13 +550,12 @@ export function useFeedSearch(connection: Connection, query: string) {
         refresh();
         return res;
       } catch (err) {
-        requests.settleError(key, requestId, err);
         if (isStaleFeedAction(err)) refresh();
         setError(formatFeedError(err, "Could not record decision answer."));
         throw err;
       }
     },
-    [connection, refresh, requests],
+    [refresh, requests],
   );
 
   const visibleResult = result?.query === trimmedQuery ? result : null;

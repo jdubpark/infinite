@@ -1,6 +1,18 @@
 import { useEffect, useState } from "react";
 import { RemoteError, type RemoteConnection, type RemoteRequestOptions } from "../../packages/remote/src/index";
-export { evaluateWitnessCheckpoint, RemoteError, sessionListReader } from "../../packages/remote/src/index";
+export {
+  canonicalOperationId,
+  classifyOperationFailure,
+  computeOperationDigest,
+  evaluateWitnessCheckpoint,
+  isOperationTargetKind,
+  OperationReconciler,
+  prepareOperation,
+  RemoteError,
+  sessionListReader,
+  validateOperationLookup,
+  validateOperationResponse,
+} from "../../packages/remote/src/index";
 export { ActivityIndicator, AppState, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View, useIsFocused, useRouter } from "./mobile-permissions-native";
 export { LiveStatus, TopBar, t } from "./mobile-permissions-native";
 export const Keyboard = {

@@ -6,6 +6,7 @@ import type { AnswerResult } from "@infinite/attention";
 import type { CmuxSessions } from "./cmux/index.js";
 import { workerCall } from "./ipc.js";
 import type { Manager } from "./manager.js";
+import { workerOperationIdentity } from "./operation-receipt-helpers.js";
 import type { Config, InputControl, Receipt } from "./types.js";
 
 interface AnswerHost {
@@ -72,9 +73,9 @@ export async function deliverSessionAnswer(host: AnswerHost, external: CmuxSessi
   const request = { op: "answer" as const, ...body };
   let receipt: AnswerReceipt;
   if (external) {
-    receipt = await external.call<AnswerReceipt>(id, { ...request, actor: res.locals.actor, leaseId: res.locals.leaseId });
+    receipt = await external.call<AnswerReceipt>(id, { ...request, actor: res.locals.actor, leaseId: res.locals.leaseId, ...workerOperationIdentity() });
   } else {
-    const authority = host.missionManagedSession(id) ? { missionManaged: true as const } : await host.inputAuthority(id, res);
+    const authority = host.missionManagedSession(id) ? { missionManaged: true as const, ...workerOperationIdentity() } : await host.inputAuthority(id, res);
     receipt = await workerCall<AnswerReceipt>(host.manager.socketTarget, id, { ...request, ...authority }, 12000);
   }
   const confirmed = receipt.requestId === body.requestId && confirmsClosure(receipt.state, receipt.result);

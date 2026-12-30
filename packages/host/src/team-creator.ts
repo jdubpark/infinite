@@ -240,7 +240,8 @@ export class TeamCreator {
         this.host.emit(stored, "run.created", [], { revision: 1 }, { projectId: run.projectId, purpose: "work", goalId: goal?.id, goalCycle: goal?.cycle,
           missionId: internal?.missionId, handoff: Boolean(internal?.handoff), parentRunId: internal?.baseRunId, lineup: Boolean(lineup), deliveryMode: run.delivery?.mode, ...(run.relayApplied && { relayApplied: true }) });
         if (run.relayApplied) this.host.emit(stored, "relay.applied", [], { revision: 1 }, { v: 1 });
-        this.host.save(stored);
+        try { this.host.save(stored); }
+        catch (error) { this.host.records.delete(run.id); throw error; }
         if (run.titleSource === "request" && this.host.titler) void this.nameRequest(run.id, parsed.objective).catch(error => console.warn("Best-effort team naming failed.", error));
         this.host.operation(stored, "prepare", async signal => {
           const assertParent = () => {

@@ -298,7 +298,7 @@ export interface InspectorDataBundle {
   readonly notice?: string;
 }
 
-export type PaneScroll = { offset: number; maxOffset: number; rows: number };
+export type PaneScroll = { offset: number; minOffset: number; maxOffset: number; rows: number };
 
 export interface InspectorRenderContext {
   state: WorkbenchState;

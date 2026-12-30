@@ -22,7 +22,7 @@ import type {
   WorkbenchState,
 } from "../state/types.js";
 import { selectedSession } from "../views/sessions.js";
-import { selectedSwarmRow, swarmRows } from "../views/swarm-rows.js";
+import { swarmRows } from "../views/swarm-rows.js";
 
 const SPECIAL_KEY_TO_DOM: Readonly<Record<string, string>> = {
   enter: "Enter",
@@ -429,11 +429,12 @@ function paneScrollEffect(resolved: ResolvedInputAction, state: WorkbenchState):
   const board = deep?.kind === "team" && deep.tab === "board";
   const long = deep?.kind === "team" ? deep.tab !== "board" && deep.tab !== "live"
     : deep?.kind === "session" ? deep.tab !== "terminal" : deep === null && state.activeWorkspace === "system";
-  if (resolved.type === "nav.page" && (long || board)) {
+  const swarm = deep === null && state.activeWorkspace === "swarm" && state.swarm.subView !== "lanes";
+  if (resolved.type === "nav.page" && (long || board || swarm)) {
     const direction = resolved.direction === "up" ? -1 : 1;
     return { kind: "pane-scroll", direction, step: "page", ...(board ? { otherwise: { type: "team-entry-move", offset: direction } } : {}) };
   }
-  if (long && resolved.type === "nav.jump") return { kind: "pane-scroll", direction: resolved.edge === "start" ? -1 : 1, step: "edge" };
+  if ((long || swarm) && resolved.type === "nav.jump") return { kind: "pane-scroll", direction: resolved.edge === "start" ? -1 : 1, step: "edge" };
   if (long && (resolved.type === "nav.move" || resolved.type === "ui.scroll") && (resolved.direction === "up" || resolved.direction === "down")) {
     return { kind: "pane-scroll", direction: resolved.direction === "up" ? -1 : 1, step: "line" };
   }
@@ -759,7 +760,7 @@ export function selectedTarget(state: WorkbenchState, swarm: SwarmModel | undefi
   if (deep?.kind === "team") return { kind: "team", ids: [deep.teamId] };
   if (deep?.kind === "mission") return { kind: "mission", ids: [deep.missionId] };
   if (deep?.kind === "session") return { kind: "session", ids: [deep.sessionId] };
-  if (state.activeWorkspace === "swarm") return swarm && selectedSwarmRow(state, swarmRows(state, swarm))?.target;
+  if (state.activeWorkspace === "swarm") return swarm && swarmRows(state, swarm).find(row => row.key === state.swarm.selectedUnitKey)?.target;
   if (state.activeWorkspace === "sessions") {
     const session = selectedSession(state);
     return session && { kind: "session", ids: [session.id] };

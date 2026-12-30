@@ -1,16 +1,17 @@
-import type { Agent, Swarm, SwarmModel, Unit } from "@infinite/attention/swarm";
+import { urgencyOf, type Agent, type Swarm, type SwarmModel, type Unit } from "@infinite/attention/swarm";
 import type { SelectedTarget, WorkbenchState } from "../state/types.js";
 
 export interface SwarmTouches {
   readonly sessionId: string;
   readonly observable: boolean;
-  readonly complete?: boolean;
+  readonly complete: boolean;
   readonly files: readonly { readonly path: string; readonly reads: number; readonly edits: number }[];
 }
 
 export interface SwarmContext {
   readonly areas: Readonly<Record<string, ReadonlySet<string>>>;
   readonly touches: Readonly<Record<string, SwarmTouches>>;
+  readonly problem?: string;
 }
 
 export interface SwarmViewData {
@@ -83,16 +84,17 @@ function rowsOf(swarm: Swarm): SwarmRow[] {
 
 export function swarmRows(state: WorkbenchState, model: SwarmModel): SwarmRow[] {
   const inProject = projectFilter(state);
-  const held = model.held.filter(mission => inProject(...mission.repoProjectIds)).map((mission): SwarmRow => ({
-    key: `mission:${mission.id}`, target: { kind: "mission", ids: [mission.id] }, title: mission.title, detail: `mission, ${mission.stopReason === "deadline" ? "stopped at time limit" : words(mission.status)}`,
-    agents: [], waiting: 0, unmeasured: 0,
+  const live = shownSwarms(state, model).map(rowsOf).map(rows => ({
+    rows, urgency: Math.min(...rows.map(({ agents, waiting, unit }) => urgencyOf({ agents, waiting, blocked: unit?.hold === "blocked" }))),
   }));
-  const rows = [...shownSwarms(state, model).flatMap(rowsOf), ...held];
-  const query = state.swarm.filterQuery.trim().toLowerCase();
-  if (!query) return rows;
-  return rows.filter(row => [
-    row.title, row.detail, row.unit?.projectId, ...row.agents.flatMap(agent => [agent.title, agent.role, agent.tool]),
-  ].some(text => text?.toLowerCase().includes(query)));
+  const held = model.held.filter(mission => inProject(...mission.repoProjectIds)).map(({ id, title, status, stopReason }) => ({
+    rows: [{
+      key: `mission:${id}`, target: { kind: "mission", ids: [id] }, title, detail: `mission, ${stopReason === "deadline" ? "stopped at time limit" : words(status)}`,
+      agents: [], waiting: 0, unmeasured: 0,
+    } satisfies SwarmRow],
+    urgency: urgencyOf({ agents: [], waiting: status === "needs-input" ? 1 : 0, blocked: status === "blocked" }),
+  }));
+  return [...live, ...held].sort((a, b) => a.urgency - b.urgency).flatMap(({ rows }) => rows);
 }
 
 export function quietRuns(state: WorkbenchState, model: SwarmModel): number {

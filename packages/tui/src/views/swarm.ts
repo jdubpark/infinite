@@ -16,7 +16,7 @@ import {
 import { insetRect, splitVertical } from "../render/layout.js";
 import type { SwarmSubView } from "../state/types.js";
 import { formatAgentState } from "../theme/tokens.js";
-import { drawDetailNotice, pendingText, type InspectorRenderContext } from "./inspector-helpers.js";
+import { drawDetailNotice, drawScrolledPane, makeTextLine, pendingText, type InspectorRenderContext } from "./inspector-helpers.js";
 import { quietRuns, selectedSwarmRow, swarmRows, type SwarmContext, type SwarmRow } from "./swarm-rows.js";
 import {
   clampScrollOffset,
@@ -84,9 +84,7 @@ function drawHeader(frame: SwarmFrame, rect: Rect): void {
   const tops = rows.filter(row => !rows.some(other => other.key === row.parent));
   const measured = tops.flatMap(row => row.costUsd ?? []);
   const waiting = rows.reduce((sum, row) => sum + row.waiting, 0);
-  const filter = sanitizeInlineText(state.swarm.filterQuery);
   const text = truncateWidth([
-    filter ? `filter:${filter}` : "",
     `agents ${rows.reduce((sum, row) => sum + row.agents.length, 0)}`,
     waiting > 0 ? `${waiting} waiting on you` : "",
     rows.length > 0 ? costWords(
@@ -168,8 +166,14 @@ function drawLanes(frame: SwarmFrame, rect: Rect, rows: readonly SwarmRow[], qui
   below.slice(0, space - shown.length).forEach((text, index) => drawText(grid, x, top + shown.length + index, truncateWidth(text, width), muted, width));
 }
 
+function drawHidden({ grid, ctx: { theme }, tone }: SwarmFrame, x: number, y: number, width: number, above: number, below: number, unit: string): void {
+  const text = [above > 0 ? `${above} ${unit} above` : "", below > 0 ? `${below} ${unit} below` : ""].filter(Boolean).join(" · ");
+  if (text) drawText(grid, x, y, truncateWidth(`${text} · Page Up / Page Down `, width), tone(theme.styles.needsYou), width);
+}
+
 function drawWall(frame: SwarmFrame, rect: Rect, rows: readonly SwarmRow[]): void {
-  const { grid, ctx: { theme }, selected, tone } = frame;
+  const { grid, ctx, selected, tone } = frame;
+  const { theme } = ctx;
   const base = tone(theme.styles.base);
   const muted = tone(theme.styles.muted);
   const width = Math.max(0, rect.width - 2);
@@ -181,10 +185,14 @@ function drawWall(frame: SwarmFrame, rect: Rect, rows: readonly SwarmRow[]): voi
   const columns = Math.max(1, Math.floor((width + 1) / 32));
   const tileWidth = Math.floor((width + 1) / columns) - 1;
   const tileHeight = 5;
-  const visible = Math.floor(rect.height / tileHeight);
-  const first = Math.max(0, tiles.findIndex(tile => tile.row === selected));
-  const offset = clampScrollOffset(Math.floor(first / columns), Math.ceil(tiles.length / columns), visible) * columns;
-  tiles.slice(offset, offset + visible * columns).forEach(({ row, agent }, index) => {
+  const lines = Math.ceil(tiles.length / columns);
+  const visible = Math.floor((rect.height - (lines * tileHeight > rect.height ? 1 : 0)) / tileHeight);
+  const start = clampScrollOffset(Math.floor(Math.max(0, tiles.findIndex(tile => tile.row === selected)) / columns), lines, visible);
+  const maxOffset = Math.max(0, lines - visible) - start, scrolled = Math.max(-start, Math.min(maxOffset, ctx.scroll?.offset ?? 0));
+  if (ctx.scroll) Object.assign(ctx.scroll, { offset: scrolled, minOffset: -start, maxOffset, rows: visible });
+  const offset = (start + scrolled) * columns, end = offset + visible * columns;
+  drawHidden(frame, rect.x + 1, rect.y + rect.height - 1, width, offset, tiles.length - end, "agents");
+  tiles.slice(offset, end).forEach(({ row, agent }, index) => {
     const tile = {
       x: rect.x + 1 + (index % columns) * (tileWidth + 1), y: rect.y + Math.floor(index / columns) * tileHeight, width: tileWidth, height: tileHeight,
     };
@@ -207,14 +215,14 @@ function drawWall(frame: SwarmFrame, rect: Rect, rows: readonly SwarmRow[]): voi
 
 function codeAreas(rows: readonly SwarmRow[], context: SwarmContext | undefined) {
   const areas = new Map<string, Record<LinkKind, Map<string, string>>>();
-  const silent: string[] = [];
-  let unread = false;
+  const silent: string[] = [], unread: string[] = [];
   for (const { unit, title, agents } of rows) {
     for (const agent of agents) {
+      if (!agent.projectId) continue;
       const name = sanitizeInlineText(`${agent.role} ${agent.title}${unit ? ` (${title})` : ""}`);
-      const mapped = context?.areas[agent.projectId ?? ""];
+      const mapped = context?.areas[agent.projectId];
       const link = (kind: LinkKind, path: string) => {
-        if (!agent.projectId || !usablePath(path)) return;
+        if (!usablePath(path)) return;
         const area = `${agent.projectId} › ${kind === "planned" ? areaOfOwned(path, mapped) : areaOf(path, mapped)}`;
         const links = areas.get(area) ?? { planned: new Map(), read: new Map(), edit: new Map(), integrated: new Map() };
         links[kind].set(agent.id, name);
@@ -225,8 +233,8 @@ function codeAreas(rows: readonly SwarmRow[], context: SwarmContext | undefined)
         for (const path of task.changedPaths?.paths ?? []) link("integrated", path);
       }
       const observed = context?.touches[agent.sessionId ?? agent.id];
-      if (!agent.observable || observed?.observable === false) silent.push(name);
-      else if (!observed || observed.complete === false) unread = true;
+      if (!observed?.complete) unread.push(name);
+      else if (!observed.observable) silent.push(name);
       for (const file of observed?.files ?? []) {
         if (file.reads > 0) link("read", file.path);
         if (file.edits > 0) link("edit", file.path);
@@ -240,24 +248,29 @@ function codeAreas(rows: readonly SwarmRow[], context: SwarmContext | undefined)
 function drawAreas(frame: SwarmFrame, rect: Rect, rows: readonly SwarmRow[]): void {
   const { grid, ctx, tone } = frame;
   const { theme } = ctx;
-  const { areas, silent, unread } = codeAreas(rows, ctx.inspectorData?.swarm?.context);
+  const context = ctx.inspectorData?.swarm?.context, { areas, silent, unread } = codeAreas(rows, context);
   const x = rect.x + 1;
   const width = Math.max(0, rect.width - 2);
   const muted = tone(theme.styles.muted);
-  const lines: { text: string; style: Style }[] = areas.flatMap(([area, links]) => [
-    { text: sanitizeInlineText(area), style: tone(theme.styles.heading) },
-    ...LINKS.filter(({ kind }) => links[kind].size > 0).map(({ kind, mark, style }) => ({
-      text: `  ${mark} ${`${kind}:`.padEnd(12)}${[...links[kind].values()].join(", ")}`, style: tone(theme.styles[style]),
-    })),
-  ]);
-  if (areas.length === 0) lines.push({ text: unread ? pendingText(ctx) : "No planned or observed file activity yet.", style: muted });
-  if (silent.length > 0) lines.unshift({ text: `no signal: ${silent.length} · ${silent.join(", ")}`, style: tone(theme.styles.needsYou) });
-  const legend = `Links: ${LINKS.map(({ kind, mark }) => `${mark} ${kind}`).join("   ")}${unread ? ` · reads and edits: ${pendingText(ctx)}` : ""}`;
-  drawText(grid, x, rect.y, truncateWidth(legend, width), muted, width);
+  const warning = tone(theme.styles.needsYou);
+  const lines = [
+    ...(context?.problem ? [{ text: `Could not read every source: ${sanitizeInlineText(context.problem)}`, style: warning }] : []),
+    ...(unread.length > 0 ? [{ text: `not fully read: ${unread.length} · ${unread.join(", ")}`, style: warning }] : []),
+    ...(silent.length > 0 ? [{ text: `no signal: ${silent.length} · ${silent.join(", ")}`, style: warning }] : []),
+    ...(areas.length + unread.length === 0 ? [{ text: "No planned or observed file activity yet.", style: muted }] : []),
+    ...areas.flatMap(([area, links]) => [
+      { text: sanitizeInlineText(area), style: tone(theme.styles.heading) },
+      ...LINKS.filter(({ kind }) => links[kind].size > 0).map(({ kind, mark, style }) => ({
+        text: `  ${mark} ${`${kind}:`.padEnd(12)}${[...links[kind].values()].join(", ")}`, style: tone(theme.styles[style]),
+      })),
+    ]),
+  ].flatMap(({ text, style }) => wrapWidth(text, width - 1).map(part => makeTextLine(part, style)));
+  drawText(grid, x, rect.y, truncateWidth(`Links: ${LINKS.map(({ kind, mark }) => `${mark} ${kind}`).join("   ")}`, width), muted, width);
   drawRule(grid, x, rect.y + 1, width, tone(theme.styles.rule), "horizontal");
-  const room = Math.max(0, rect.height - 2), cut = lines.length - room + 1;
-  if (cut > 1) lines.splice(Math.max(0, room - 1), Infinity, { text: `… ${cut} more lines`, style: muted });
-  lines.slice(0, room).forEach(({ text, style }, index) => drawText(grid, x, rect.y + 2 + index, truncateWidth(text, width), style, width));
+  const pane = { x, y: rect.y + 2, width, height: Math.max(0, rect.height - 2) };
+  drawScrolledPane(grid, pane, lines, ctx);
+  const above = ctx.scroll?.offset ?? 0;
+  drawHidden(frame, x, rect.y + 1, width, above, lines.length - above - pane.height, "lines");
 }
 
 function drawLegend(frame: SwarmFrame, rect: Rect): void {

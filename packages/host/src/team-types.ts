@@ -876,7 +876,7 @@ export type TeamView = Omit<TeamRun, "members" | "permissionDecisions" | "permis
   waitReasons?: TeamWaitReason[];
   resumable: boolean;
   continuable: boolean;
-  held: boolean;
+  held?: boolean;
 };
 
 export type GithubReviewSource = { kind: "github-review"; id: string; name: string };

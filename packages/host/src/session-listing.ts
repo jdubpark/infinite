@@ -1,5 +1,5 @@
 import { readFileSync, statSync } from "node:fs";
-import { applyLifecycle, initialAttention, oneShotPermissionOption, PROVIDER_NAMES, type Attention } from "@infinite/attention";
+import { applyLifecycle, initialAttention, oneShotPermissionOption, PROVIDER_NAMES, type Attention, type Prompt } from "@infinite/attention";
 import { TEAM_ROLE_VALUES } from "./team-role.js";
 import { teamCommandSchema, teamLineupSchema, teamModelProfileSchema, teamProjectSchema } from "./team-types.js";
 import { EXECUTION_IDENTITIES, SESSION_PURPOSES, sessionHeadlessSchema, sessionRuntimeSchema, type Session, type WorkerState } from "./types.js";
@@ -10,7 +10,7 @@ export function withPromptOwner<T extends { attention: Attention }>(state: T, pr
   return { ...state, attention: { ...attention, prompt: { ...attention.prompt, ownerOnly: true } } };
 }
 
-export function publicAttention(att: Attention): Attention {
+export function publicAttention(att: Attention, owner?: Prompt["owner"]): Attention {
   const lastMessage = att.lastMessage?.slice(0, 280);
   const limit = att.limit ? { ...att.limit, message: att.limit.message.slice(0, 300) } : undefined;
   if (att.state !== "needs-you" || !att.prompt) return { ...att, lastMessage, ...(limit ? { limit } : {}) };
@@ -22,6 +22,7 @@ export function publicAttention(att: Attention): Attention {
       ...prompt,
       ...(tool ? { tool: { name: tool.name, input: {} } } : {}),
       ...(oneShotPermissionOption(att.prompt) !== undefined ? { delegable: true } : {}),
+      ...(owner ? { owner } : {}),
     },
     lastMessage,
   };

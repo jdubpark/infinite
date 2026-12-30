@@ -27,6 +27,7 @@ export interface Prompt {
   commandPanel?: "claude-bash";
   ownerOnly?: true;
   delegable?: boolean;
+  owner?: "user" | "coordinator" | "undecided";
 }
 
 export type PromptClosedReason = "answered-here" | "resolved" | "vanished" | "superseded";

@@ -1,4 +1,5 @@
 import type { SearchRecord } from "@infinite/attention";
+import { approvalOwner, type AskedPrompt } from "@infinite/attention/swarm";
 import type { StatusKind } from "../../status";
 import type { OwnerRating, Rubric, TaskUsage } from "../cost/model";
 
@@ -286,14 +287,7 @@ export function memberKind(status: string): StatusKind {
   }
 }
 
-export type WaitingSession = { id: string; attention: { state: string; prompt?: { id: number; kind: string; destructive?: unknown; multiSelect?: boolean; delegable?: boolean } } };
-
-export function approvalOwner(team: TeamListItem, sessionId: string, prompt?: WaitingSession["attention"]["prompt"]): "coordinator" | "person" {
-  const decision = [...(team.permissionDecisions ?? [])].reverse().find(item => item.targetSessionId === sessionId && item.promptId === prompt?.id);
-  if (decision) return ["pending", "reviewing", "approved", "answering"].includes(decision.status) ? "coordinator" : "person";
-  const delegated = Boolean(team.permissions) && !team.permissionsRevokedAt && (team.permissionDecisions?.length ?? 0) < (team.permissions?.maxDecisions ?? 0);
-  return delegated && team.lineup?.coordinator.tier === "strong" && prompt?.delegable === true && prompt.kind === "permission" && !prompt.destructive && !prompt.multiSelect ? "coordinator" : "person";
-}
+export type WaitingSession = { id: string; attention: { state: string; prompt?: AskedPrompt } };
 
 export function pendingApprovals<M extends TeamListItem["members"][number], S extends WaitingSession>(team: Omit<TeamListItem, "members"> & { members: M[] }, sessions: S[]) {
   const listed = new Map(sessions.map(session => [session.id, session]));

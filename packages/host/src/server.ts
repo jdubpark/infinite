@@ -69,6 +69,7 @@ import { objectiveRoutes } from "./objective-routes.js";
 import { sendSessionList } from "./session-list.js";
 import { liveSessions } from "./sprites/member-liveness.js";
 import { withoutCodeMode } from "./session-listing.js";
+import { promptOwner } from "./notifier.js";
 import { parseGoalCreateBody } from "./objective-input.js";
 import { routingRoutes } from "./routing-routes.js";
 import { spawnTeamBundle } from "./team-workspace.js";
@@ -444,7 +445,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     session.executionLocation ?? (session.workspace ? "laptop" : "cloud");
   const usageRow = (id: string) => { const row = usage.session(id); return row.measured ? { usage: row } : {}; };
   const listSessions = async (options: { includeFullMessage?: boolean } = {}) => {
-    const native = (await manager.list({ includeFullMessage: options.includeFullMessage === true || Boolean(config.jev && config.jev.sessionReadings !== false) })).filter(session => !isEvalSession(session)).map(session => {
+    const native = (await manager.list({ includeFullMessage: true })).filter(session => !isEvalSession(session)).map(session => {
       const handoff = handoffs.listedView(session.id);
       const managed = managedBy(session);
       return { ...session, ...(managed ? { managedBy: managed } : {}), handoff, ...usageRow(session.id), executionLocation: executionLocation(session), backend: "infinite" as const, machineId: config.machine!.id,
@@ -454,7 +455,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
       .map(s => `${s.provider}:${s.nativeSession!.id}:${s.pid}`));
     const external = cmux ? (await cmux.list()).filter(s => s.status !== "running" || !s.nativeSession || !s.pid || !known.has(`${s.provider}:${s.nativeSession.id}:${s.pid}`)) : [];
     const merged = readings.merge([...native, ...external.map(s => ({ ...s, backend: "cmux" as const, machineId: config.machine!.id, resumable: resumable(s) }))]);
-    return options.includeFullMessage === true ? merged : merged.map(session => ({ ...session, attention: publicAttention(session.attention) }));
+    return options.includeFullMessage === true ? merged : merged.map(session => ({ ...session, attention: publicAttention(session.attention, promptOwner(session, sessionPermissions, teams)) }));
   };
   const sessionDetail = async (sessionId: string) => {
     if (cmux && !existsSync(join(config.stateDir, "sessions", sessionId, "meta.sealed"))) {

@@ -46,6 +46,7 @@ export type SwarmTeam = {
   usage?: { total: SwarmUsage; unmeasuredMembers?: number };
   workers?: { limit: number; max: number; running: number; ready: number };
   waitReasons?: SwarmWaitReason[];
+  reason?: string;
 };
 export type SwarmMission = {
   id: string; title: string; status: MissionStatus; stopReason?: "deadline";
@@ -132,6 +133,7 @@ type UnitBase = {
   headCommit?: string;
   tasks: SwarmTask[];
   waitReasons: SwarmWaitReason[];
+  blockReason?: string;
 };
 
 export type LiveUnit = UnitBase & {

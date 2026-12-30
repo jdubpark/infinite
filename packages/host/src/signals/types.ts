@@ -17,9 +17,13 @@ export type CiFailureFields = {
 };
 
 export type ProjectSignal =
-  | (ProjectSignalBase & { kind: "owner"; text: string; commit?: never; runId?: never; workflow?: never; checkName?: never; branch?: never })
-  | (ProjectSignalBase & { kind: "ci-failure"; commit?: string; runId?: string; text?: never } & CiFailureFields)
-  | (ProjectSignalBase & { kind: Exclude<CommitSignalKind, "ci-failure">; commit?: string; runId?: string; text?: never; workflow?: never; checkName?: never; branch?: never });
+  | (ProjectSignalBase & { kind: "owner"; text: string; commit?: never; runId?: never; runIds?: never; workflow?: never; checkName?: never; branch?: never })
+  | (ProjectSignalBase & { kind: "ci-failure"; commit?: string; runId?: string; runIds?: string[]; text?: never } & CiFailureFields)
+  | (ProjectSignalBase & { kind: Exclude<CommitSignalKind, "ci-failure">; commit?: string; runId?: string; runIds?: never; text?: never; workflow?: never; checkName?: never; branch?: never });
+
+export function signalRunIds(signal: Pick<ProjectSignal, "runId" | "runIds">): string[] {
+  return signal.runIds ?? (signal.runId ? [signal.runId] : []);
+}
 
 export interface SignalReader {
   head(): number | undefined;

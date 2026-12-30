@@ -1067,6 +1067,10 @@ export function writeSignal(tx: EvidenceTx, row: SignalRow): void {
 }
 
 export function projectLandings(db: EvidenceDb, projectRef: string, since: string): SignalRow[] {
+  return readProjectLandings(db, projectRef, since).signals;
+}
+
+export function readProjectLandings(db: EvidenceDb, projectRef: string, since: string) {
   return readSignalRows(
     db,
     "SELECT outcome_signals.* FROM outcome_signals JOIN run_summaries ON run_summaries.run_id=outcome_signals.run_id "
@@ -1074,7 +1078,7 @@ export function projectLandings(db: EvidenceDb, projectRef: string, since: strin
     + "AND outcome_signals.at>=? ORDER BY outcome_signals.at, outcome_signals.signal_id",
     projectRef,
     since,
-  ).signals;
+  );
 }
 
 export function readScanState(db: EvidenceDb, projectRef: string): ScanState | undefined {

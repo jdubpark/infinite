@@ -21,6 +21,13 @@ import { egressConfigSchema } from "./egress.js";
 import { MirroredProjects } from "./mirrored-projects.js";
 import { spritesConfigSchema } from "./sprites/config.js";
 import { memberTraceSettingsSchema } from "./member-traces.js";
+import { ciSignalsSchema } from "./signals/ci-config.js";
+
+declare module "./types.js" {
+  interface Config {
+    ciSignals?: z.input<typeof ciSignalsSchema>;
+  }
+}
 
 export { hostUsesSplitIdentity, missingTeamExecutionIdentity, profileUsesSplitIdentity };
 export const DEFAULT_HOOKS = { claude: true, codex: false } as const;
@@ -120,6 +127,7 @@ const configSchema = z
     sync: z.object({ sharedGroup: z.boolean().optional(), homeDir: z.string().refine(isAbsolute).optional() }).strict().optional(),
     source: z.object({ mirrorDir: z.string().refine(isAbsolute).optional(), refreshMinutes: z.number().int().min(1).max(1440).optional(), remoteOverrides: z.record(z.string(), z.string()).optional() }).strict().optional(),
     github: z.object({ reviewFeedback: reviewFeedbackConfigSchema.optional() }).strict().optional(),
+    ciSignals: ciSignalsSchema.optional(),
     eval: evalHostSchema.optional(),
     feed: feedConfigSchema.optional(),
     summaries: z.object({
@@ -214,6 +222,7 @@ const configSchema = z
           .array(z.enum(["needs-you", "turn-finished", "exited", "recording-error", "goal-started", "goal-finished", "goal-stuck", "goal-cancelled", "team-started", "team-finished", "team-stuck", "team-cancelled", "team-blocked", "host-storage", "autonomy-interrupt", "main-check", "sprites-hold"]))
           .default(["needs-you", "recording-error", "goal-started", "goal-finished", "goal-stuck", "goal-cancelled", "team-started", "team-finished", "team-stuck", "team-cancelled", "host-storage", "autonomy-interrupt", "main-check", "sprites-hold"]),
         quietAutonomous: z.boolean().optional(),
+        registrationDays: z.number().int().min(7).max(365).default(90),
       })
       .strict()
       .optional(),

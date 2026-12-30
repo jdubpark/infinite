@@ -19,7 +19,7 @@ import { applyFuseReason } from "./fuse/rules.js";
 import type { FuseGate } from "./fuse/types.js";
 import { KeyedQueue, PendingCreates, mapConcurrent, pauseWithPendingCreates } from "./keyed-queue.js";
 import { readSignals } from "./signals/consume.js";
-import { addToPendingWake, type SignalReader } from "./signals/types.js";
+import { addToPendingWake, signalRunIds, type SignalReader } from "./signals/types.js";
 import { afterFailedRun, cadenceDue, classifyCycle, cycleWakeOf, defaultWakeMinGapMinutes, foldedCycles, hasDrained, latestReviewed, maxFailedCycles, restoreWake, runObjectiveLimitBytes, unresolvedOperation, retryableCreationFailure } from "./goal-standing.js";
 import { KEPT_PAUSED, LEFT_AS_IS, LEFT_PAUSED, STILL_HALTED, isHaltReason, pauseFailure, releaseRefusal, type HaltCovers, type HaltHeldBy, type HaltMark, type HaltOutcome } from "./halt/rules.js";
 import { correctionGate, correctionPins, creationGate, creationPins, correctGoalObjective, createGoalObjective, goalObjectiveNote, goalObjectiveView, goalRecordPort, loadGoalObjective, ratingStamp, steerGoalObjective, type ObjectiveUnavailable } from "./objective-goals.js";
@@ -970,7 +970,7 @@ export class GoalService {
         const own = new Set(goal.cycles.map(cycle => cycle.teamId));
         if (stored.launch) own.add(stored.launch.request.requestId);
         pending = addToPendingWake(pending, read.signals.filter(signal =>
-          !(signal.runId && (own.has(signal.runId) || this.teams.goalIdOf(signal.runId) === goal.id))), now());
+          !signalRunIds(signal).some(id => own.has(id) || this.teams.goalIdOf(id) === goal.id)), now());
       }
     } catch {
       return "unknown";

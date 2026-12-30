@@ -8,6 +8,7 @@ export const trackingHoldPrefix = "New work waits for Linear tracking: ";
 export const trackingHoldReason = (view: LinearTrackingView | undefined) => `${trackingHoldPrefix}${view?.reason ?? "Linear has not confirmed this goal's issue."}`;
 export const repeatedFailuresReason = "Three cycles in a row failed, so this standing goal paused. Review the failed cycles, then resume it to reset the count.";
 export const stoppedRunReason = "The active team stopped before producing a reviewed result.";
+export const runStoppingReason = "The failed run is still stopping. The next feature starts after it has stopped.";
 export const failedRunEvent = (cycle: number, reason: string) => `Feature ${cycle} failed: ${reason} The goal starts its next feature once this run has stopped and nothing of it is unresolved.`;
 export const maxExtensionFailures = 3;
 export const correctionEvent = (version: number) => `The owner corrected the objective record to version ${version}.`;

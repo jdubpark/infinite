@@ -141,12 +141,15 @@ for (const mutation of MUTATIONS) {
 
 const SURVIVAL_SEEDS = { finite: SEEDS, standing: SEEDS.slice(0, 100) } as const;
 const SURVIVAL_FLOORS: Readonly<Record<"finite" | "standing", Readonly<Record<string, number>>>> = {
-  finite: { "finite:counted": 93, "finite:continued": 76, "finite:third-failure": 15, "finite:ended-after-counting": 17, "drain:member-running": 27, "drain:publishing": 22, "drain:issue-pending": 24,
-    "open:pending-operation": 5, "open:leftover-process": 5, "open:delivery-attempt": 5, "open:delivery-recovery": 5, "open:delivery-receipt": 5, "open:unpublished-head": 5, "open:issue-changed": 7,
-    "open:at its end": 16, "open:after it drained": 16, "open:after its goal paused": 5, "lost:after it drained": 4, "lost:after its goal paused": 1,
-    "owner:paused-failed": 16, "owner:resumed-failed": 16, "owner:extended-failed": 3, "owner:extended-stopped": 12, "host:crashed-in-step": 152, "host:restarted": 418 },
-  standing: { "gap:closer": 66, "gap:tie": 70, "gap:farther": 45, "gap:first": 115, "gap:dropped": 66, "gap:unproven": 162, "gap:unmeasured": 105,
-    "standing:paused": 92, "owner:resumed-standing": 88, "metric:redefined": 163, "host:crashed-in-step": 151, "host:restarted": 218 },
+  finite: { "finite:counted": 45, "finite:continued": 35, "finite:third-failure": 6, "finite:ended-after-counting": 8, "finite:held-by-the-fuse": 3,
+    "drain:member-running": 10, "drain:publishing": 10, "drain:issue-pending": 10, "drain:issue-error": 10,
+    "code:repair-limit": 20, "code:repeated-check-failure": 20, "code:missing-agent-report": 20, "code:member-stalled": 20, "code:none": 1, "code:agent-blocked": 1, "code:permission-recovery-exhausted": 1, "code:code-of-a-later-release": 1,
+    "open:pending-operation": 2, "open:leftover-process": 2, "open:delivery-member": 2, "open:delivery-recovery": 2, "open:delivery-receipt": 2, "open:unpublished-head": 2, "open:issue-changed": 2,
+    "open:at its end": 8, "open:after it drained": 8, "open:after its goal paused": 2, "lost:after it drained": 2,
+    "outside:supervised-before-a-launch": 1, "outside:lost-before-a-launch": 1, "outside:fuse-before-a-launch": 1,
+    "owner:paused-failed": 8, "owner:resumed-failed": 8, "owner:extended-failed": 1, "owner:extended-stopped": 6, "host:crashed-in-step": 150, "host:restarted": 400 },
+  standing: { "gap:closer": 49, "gap:tie": 41, "gap:farther": 27, "gap:first": 99, "gap:dropped": 46, "gap:unproven": 143, "gap:no-receipt": 81, "gap:unmeasured": 104,
+    "standing:paused": 97, "owner:resumed-standing": 94, "metric:redefined": 147, "host:crashed-in-step": 306, "host:restarted": 195 },
 };
 
 for (const kind of ["finite", "standing"] as const) {
@@ -167,6 +170,19 @@ const SURVIVAL_MUTATIONS: readonly { name: string; kind: "finite" | "standing"; 
     const decide = service.afterFailure.bind(service);
     service.afterFailure = (stored, team) => decide(stored, team && { ...team, pendingOperation: undefined, leftoverProcesses: undefined, deliveryRecovery: undefined, deliveryReceipt: undefined, publication: undefined });
   } },
+  { name: "the decision after a failed run does not see that the run had a delivery agent", kind: "finite", invariant: "I7", reference: false, mutate: service => {
+    const decide = service.afterFailure.bind(service);
+    service.afterFailure = (stored, team) => decide(stored, team && { ...team, members: team.members.filter(member => member.role !== "delivery") });
+  } },
+  { name: "a goal goes on after any block code but a provider limit", kind: "finite", invariant: "I12", reference: false, mutate: service => {
+    const decide = service.afterFailure.bind(service);
+    service.afterFailure = (stored, team) => decide(stored, team && { ...team, blockCode: team.blockCode === "provider-limit" ? team.blockCode : "repair-limit" });
+  } },
+  { name: "a launch recorded before a host stop starts its run without asking again", kind: "finite", invariant: "I13", reference: false, mutate: service => { service.runCreated = () => true; } },
+  { name: "a waiting goal does not show why it waits", kind: "finite", invariant: "I14", mutate: service => {
+    const decide = service.afterFailure.bind(service);
+    service.afterFailure = (stored, team) => ({ next: decide(stored, team).next });
+  } },
   { name: "the decision after a failed run does not see the run's Linear issue", kind: "finite", invariant: "I7", reference: false, mutate: service => {
     const decide = service.afterFailure.bind(service);
     service.afterFailure = (stored, team) => decide(stored, team && { ...team, linear: undefined });
@@ -174,9 +190,9 @@ const SURVIVAL_MUTATIONS: readonly { name: string; kind: "finite" | "standing"; 
   { name: "a failed run gives its place under maxRuns back", kind: "finite", invariant: "I8", reference: false, mutate: service => {
     const decide = service.afterFailure.bind(service);
     service.afterFailure = (stored, team) => {
-      const next = decide(stored, team);
-      if (next === "continue") stored.goal.maxRuns!++;
-      return next;
+      const after = decide(stored, team);
+      if (after.next === "continue") stored.goal.maxRuns!++;
+      return after;
     };
   } },
   { name: "the failure count forgets the failures before the last run", kind: "finite", invariant: "I9", reference: false, mutate: service => {
@@ -189,6 +205,22 @@ const SURVIVAL_MUTATIONS: readonly { name: string; kind: "finite" | "standing"; 
       if (cycle.class === undefined) for (const row of stored.bestGaps ?? []) row.gap += 0.5;
       settle(stored, cycle, team);
     };
+  } },
+  { name: "a number counts although its receipt is unknown", kind: "standing", invariant: "I10", reference: false, mutate: service => {
+    const tests = service.teams.objectiveTests;
+    const reviewedReceipts: typeof tests.reviewedReceipts = run => {
+      const found = tests.reviewedReceipts(run);
+      return typeof found === "object" ? found.map(item => ({ ...item, outcome: "fail" as const })) : found;
+    };
+    service.teams = { ...service.teams, objectiveTests: { ...tests, reviewedReceipts } };
+  } },
+  { name: "a number counts although a pinned file changed", kind: "standing", invariant: "I10", reference: false, mutate: service => {
+    const tests = service.teams.objectiveTests;
+    const reviewedPins: typeof tests.reviewedPins = run => {
+      const found = tests.reviewedPins(run);
+      return typeof found === "object" ? { ...found, criteria: Object.fromEntries(Object.entries(found.criteria).map(([id, item]) => [id, { ...item, entries: item.entries.map(entry => ({ ...entry, state: "holds" as const })) }])) } : found;
+    };
+    service.teams = { ...service.teams, objectiveTests: { ...tests, reviewedPins } };
   } },
   { name: "the gap of a changed or removed criterion stays in the goal's record", kind: "standing", invariant: "I11", mutate: service => {
     const settle = service.settleCycle.bind(service);

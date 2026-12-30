@@ -11,18 +11,17 @@ import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { finite, hostFixture, lineup, stubFixture, SWITCHES, until } from "./fixtures/verdict-goals.js";
 
 const HEAD = "b".repeat(40);
-const failed = "Configured checks failed.";
+const failed = "Configured checks failed.", refused = "The issue changed.", stopping = "The failed run is still stopping. The next feature starts after it has stopped.";
+const GOES_ON = ["repair-limit", "repeated-check-failure", "missing-agent-report", "member-stalled"];
 const pass = () => new Promise(resolve => setTimeout(resolve, 1200));
 const act = (goal: ProductGoal) => ({ requestId: randomUUID(), revision: goal.revision });
-const members = (status: "running" | "stopped") => [{ memberId: randomUUID(), role: "implementer", revision: 1, status }] as TeamView["members"];
+const members = (status: "running" | "stopped", role: "implementer" | "delivery" = "implementer") => [{ memberId: randomUUID(), role, revision: 1, status }] as TeamView["members"];
 const fields = (value: object) => value as Partial<TeamView>;
 const unpublished = fields({ headCommit: HEAD, publication: { failure: { commit: HEAD } } });
 
 function fixture(t: TestContext) {
   const f = stubFixture(t);
   f.config.projects.push({ ...structuredClone(f.config.projects[0]!), id: "supervised", autonomy: "supervised" }, { ...structuredClone(f.config.projects[0]!), id: "switched" });
-  const attempts = new Set<string>();
-  Object.assign(f.teams, { hasDeliveryAttempt: (id: string) => attempts.has(id) });
   let goals = f.goals;
   const runs = (id: string) => f.teams.launches.filter(item => item.context.id === id);
   const run = async (id: string, n = 1) => (await until(() => runs(id)[n - 1], Boolean, `run ${n}`))!.request.requestId;
@@ -31,7 +30,7 @@ function fixture(t: TestContext) {
     goals.start();
     return { id: created.id, first: await run(created.id) };
   };
-  const block = (id: string, extra: Partial<TeamView> = {}, count = 1) => f.teams.settle(id, "blocked", { reason: failed, ...extra }, count);
+  const block = (id: string, extra: Partial<TeamView> = {}, count = 1) => f.teams.settle(id, "blocked", { reason: failed, blockCode: "repair-limit", ...extra }, count);
   const restart = async () => {
     await goals.close();
     goals = new GoalService(f.config, f.key, f.teams as unknown as TeamService);
@@ -39,26 +38,29 @@ function fixture(t: TestContext) {
     goals.start();
   };
   const reach = (id: string, accept: (goal: ProductGoal) => boolean, what: string) => until(() => goals.get(id), accept, what);
-  return { ...f, attempts, start, run, runs, block, restart, reach, service: () => goals };
+  return { ...f, start, run, runs, block, restart, reach, service: () => goals };
 }
 
-type Case = { name: string; extra?: Partial<TeamView>; goal?: Partial<CreateGoal>; attempt?: true; status?: string; members?: number; ends?: string };
+type Case = { name: string; extra?: Partial<TeamView>; goal?: Partial<CreateGoal>; status?: string; members?: number; ends?: string; reason?: string };
 const pending = (extra: object) => fields({ pendingOperation: { id: randomUUID(), kind: "check", revision: 1, ...extra } });
 const CASES: readonly Case[] = [
   { name: "the project is supervised", goal: { projectId: "supervised" } },
   { name: "the project left autonomous mode during the run", goal: { projectId: "switched" } },
   { name: "the provider reached its limit", extra: { blockCode: "provider-limit" } },
+  { name: "the run has no block code", extra: { blockCode: undefined } },
+  { name: "an agent reported a blocker", extra: { blockCode: "agent-blocked" } },
+  { name: "the permission recovery needs the owner", extra: { blockCode: "permission-recovery-exhausted" } },
+  { name: "the block code is not known", extra: { blockCode: "code-of-a-later-release" } },
   { name: "the run was cancelled", status: "cancelled" },
   { name: "the run stopped at its deadline", extra: { stopReason: "deadline" } },
   { name: "the run stopped at its member limit", extra: { stopReason: "member-limit" }, ends: "limit-reached" },
   { name: "a crash left a command pending without a failure code", extra: pending({ failed: false }) },
   { name: "a stopped command may still run", extra: pending({ failed: true, failureCode: "command-stop-unconfirmed", processes: "running" }) },
   { name: "an earlier command left a process behind", extra: fields({ leftoverProcesses: { since: "2026-11-14T00:00:00.000Z" } }) },
-  { name: "a delivery was attempted", attempt: true },
-  { name: "a delivery recovery is recorded", extra: fields({ deliveryRecovery: { status: "complete" } }) },
+  { name: "a delivery agent of an earlier revision asked for a repair", extra: { revision: 2, members: [...members("stopped", "delivery"), ...members("stopped")] } },
   { name: "a reported merge is not validated", extra: fields({ deliveryReceipt: { revision: 1 } }) },
   { name: "the head did not reach GitHub", extra: unpublished },
-  { name: "the run's Linear issue changed", extra: fields({ linear: { status: "blocked", reason: "The issue changed." } }) },
+  { name: "the run's Linear issue changed", extra: fields({ linear: { status: "blocked", reason: refused } }), reason: refused },
   { name: "the run's Linear issue changed and then changed back", extra: fields({ blockCode: "linear-issue-changed", linear: { status: "synced" } }) },
   { name: "no run is left", goal: { maxRuns: 1 } },
   { name: "no agent attempt is left", goal: { maxMembers: 4 }, members: 4 },
@@ -66,24 +68,25 @@ const CASES: readonly Case[] = [
 
 test("a failed run ends its goal as before when any item of the allow list does not hold, and only then", async t => {
   const f = fixture(t);
-  const control = await f.start();
+  const controls = await Promise.all(GOES_ON.map(async blockCode => ({ blockCode, ...await f.start() })));
   const started = await Promise.all(CASES.map(async item => ({ item, ...await f.start(item.goal) })));
   f.config.projects.find(project => project.id === "switched")!.autonomy = "supervised";
   for (const { item, first } of started) {
-    if (item.attempt) f.attempts.add(first);
-    f.teams.settle(first, item.status ?? "blocked", { reason: failed, ...item.extra }, item.members ?? 1);
+    f.teams.settle(first, item.status ?? "blocked", { reason: failed, blockCode: "repair-limit", ...item.extra }, item.members ?? 1);
   }
-  f.block(control.first);
-  await f.run(control.id, 2);
+  for (const { blockCode, id, first } of controls) {
+    f.block(first, { blockCode });
+    await f.run(id, 2);
+    assert.equal(f.service().get(id).cycles[0]!.class, "failed", blockCode);
+  }
   await pass();
   for (const { item, id } of started) {
     const goal = f.service().get(id);
     const ends = item.ends ?? (item.extra?.stopReason === "deadline" ? "running" : "blocked");
     assert.equal(goal.status, ends, item.name);
     assert.equal(goal.cycles[0]!.class, undefined, `${item.name}: the run is not a counted failure`);
-    if (ends !== "running") assert.deepEqual([goal.reason, f.runs(id).length], [failed, 1], item.name);
+    if (ends !== "running") assert.deepEqual([goal.reason, f.runs(id).length], [item.reason ?? failed, 1], item.name);
   }
-  assert.equal(f.service().get(control.id).cycles[0]!.class, "failed");
 });
 
 test("three failed runs in a row end a goal that has runs left; a reviewed run breaks the row and stays the parent", async t => {
@@ -104,13 +107,13 @@ test("three failed runs in a row end a goal that has runs left; a reviewed run b
   assert.equal(f.runs(id).length, 5);
 });
 
-type Drain = { name: string; before: Partial<TeamView>; after?: Partial<TeamView>; forget?: true; act?: "pause" | "extend"; continues?: true };
+type Drain = { name: string; shows?: string; ends?: string; before: Partial<TeamView>; after?: Partial<TeamView>; forget?: true; act?: "pause" | "extend"; continues?: true };
 const DRAINS: readonly Drain[] = [
   { name: "a member stops", before: { members: members("running") }, after: { members: members("stopped") }, continues: true },
   { name: "a publication ends", before: { publishing: true }, after: { publishing: false }, continues: true },
   { name: "a publication fails", before: { publishing: true }, after: { publishing: false, ...unpublished } },
-  { name: "Linear confirms the issue", before: fields({ linear: { status: "pending" } }), after: fields({ linear: { status: "synced" } }), continues: true },
-  { name: "Linear refuses the issue", before: fields({ linear: { status: "pending" } }), after: fields({ linear: { status: "blocked" } }) },
+  { name: "Linear confirms the issue", shows: "Linear has not confirmed the issue.", before: fields({ linear: { status: "pending", reason: "Linear has not confirmed the issue." } }), after: fields({ linear: { status: "synced" } }), continues: true },
+  { name: "Linear refuses the issue after an error", shows: "Linear did not answer.", ends: refused, before: fields({ linear: { status: "error", reason: "Linear did not answer." } }), after: fields({ linear: { status: "blocked", reason: refused } }) },
   { name: "the run's record is lost", before: { members: members("running") }, forget: true },
   { name: "a member stops while the goal is paused", act: "pause", before: { members: members("running") }, after: { members: members("stopped") }, continues: true },
   { name: "a publication fails while the goal is paused", act: "pause", before: { publishing: true }, after: { publishing: false, ...unpublished } },
@@ -122,8 +125,8 @@ for (const drain of DRAINS) {
     const f = fixture(t);
     const { id, first } = await f.start();
     f.block(first, drain.before);
-    const held = await f.reach(id, goal => goal.cycles[0]?.class === "failed", "the failure to count");
-    assert.equal(held.status, "running");
+    const held = await f.reach(id, goal => goal.cycles[0]?.class === "failed" && goal.reason !== undefined, "the goal to show why it waits");
+    assert.deepEqual([held.status, held.reason], ["running", drain.shows ?? stopping]);
     if (drain.act === "pause") await f.service().pause(id, act(held));
     if (drain.act === "extend") {
       f.advance(61);
@@ -140,9 +143,12 @@ for (const drain of DRAINS) {
       if (drain.act === "pause") await f.service().resume(id, act(f.service().get(id)));
       else await f.service().extend(id, { ...act(f.service().get(id)), minutes: 60 });
     }
-    if (drain.continues) return void await f.run(id, 2);
+    if (drain.continues) {
+      await f.run(id, 2);
+      return assert.equal((await f.reach(id, goal => goal.cycles.length === 2, "the next run")).reason, undefined, "a started run clears the reason");
+    }
     const ended = await f.reach(id, goal => goal.status === "blocked", "the goal to end");
-    assert.equal(ended.reason, failed);
+    assert.equal(ended.reason, drain.ends ?? failed);
     await pass();
     assert.equal(f.runs(id).length, 1);
   });

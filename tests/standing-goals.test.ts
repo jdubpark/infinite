@@ -11,6 +11,7 @@ import { createTeamSchema, teamGoalContextSchema, type CreateTeam, type TeamGoal
 import type { ProjectSignal, SignalKind, SignalReader } from "../packages/host/src/signals/types.js";
 import type { Project } from "../packages/host/src/types.js";
 import type { CheckObservation } from "../packages/host/src/check-observations.js";
+import { definitionDigest, type ObjectiveReceipt } from "../packages/host/src/objective-receipts.js";
 import type { Criterion, ObjectiveRecord } from "../packages/host/src/objective-types.js";
 import { pinPlans, pinResultOf, type PinResult } from "../packages/host/src/pin-result.js";
 import type { LinearService } from "../packages/host/src/linear.js";
@@ -698,7 +699,7 @@ test("a standing goal waits while a background head publication is in flight, th
   assert.equal(teams.launches.length, 2);
 });
 
-test("a standing goal whose number keeps moving toward its bound does not pause; a flat number, a changed criterion, and unproven pins do not count", async t => {
+test("a standing goal whose number keeps moving toward its bound does not pause; a flat number, a changed criterion, unproven pins, and a receipt that does not vouch for the number do not count", async t => {
   const { teams, goals, advance } = fixture(t);
   const created = await goals.create(standing());
   const stored = (goals as unknown as { records: Map<string, { goal: ProductGoal; objectiveRecord?: unknown; bestGaps?: { gap: number }[] }> }).records.get(created.id)!;
@@ -706,15 +707,18 @@ test("a standing goal whose number keeps moving toward its bound does not pause;
   const define = (atMost: number, name = "p95.ms") => {
     const criterion: Criterion = { id: "m1", origin: "owner", statement: "The bench stays fast", check: { kind: "metric", command, name }, producer: "host", threshold: { kind: "bound", atMost }, pinned, state: "active" };
     stored.objectiveRecord = promotedSeal(base, { criteria: [...base.criteria, criterion] });
-    return pinPlans([criterion]);
+    return criterion;
   };
-  let plans = define(50), n = 0;
-  const observations = new Map<string, CheckObservation[]>(), pins = new Map<string, PinResult | "pending">();
-  Object.assign(teams, { reviewedObservations: (id: string) => observations.get(id), objectiveTests: { reviewedPins: (id: string) => pins.get(id) } });
+  let criterion = define(50), n = 0;
+  const observations = new Map<string, CheckObservation[]>(), pins = new Map<string, PinResult | "pending">(), receipts = new Map<string, ObjectiveReceipt[] | "pending">();
+  Object.assign(teams, { reviewedObservations: (id: string) => observations.get(id), objectiveTests: { reviewedPins: (id: string) => pins.get(id), reviewedReceipts: (id: string) => receipts.get(id) } });
   goals.start();
-  const settle = async (value: number, options: { blob?: string; pins?: "pending"; name?: string } = {}) => {
+  const settle = async (value: number, options: { blob?: string; pins?: "pending"; receipt?: Partial<ObjectiveReceipt> | "pending" } = {}) => {
     const run = (await until(() => teams.launches[n], Boolean)).request.requestId;
-    observations.set(run, [{ command, name: options.name ?? "p95.ms", revision: 1, round: 0, head, at: new Date().toISOString(), state: "value", value }]);
+    observations.set(run, [{ command, name: "p95.ms", revision: 1, round: 0, head, at: new Date().toISOString(), state: "value", value }]);
+    const plans = pinPlans([criterion]), receipt: ObjectiveReceipt = { handle: `receipt:${run}:1:m1`, kind: "metric", subject: "criterion", id: "m1", commit: head, outcome: "fail", at: new Date().toISOString(), digest: definitionDigest(criterion),
+      detail: { kind: "metric", observed: "value", name: "p95.ms", command, bound: { kind: "bound" } } };
+    receipts.set(run, options.receipt === "pending" ? "pending" : [{ ...receipt, ...options.receipt }]);
     pins.set(run, options.pins ?? pinResultOf(head, plans, new Map([[pinned[0]!.path, { state: "regular", mode: "100644", blob: options.blob ?? pinned[0]!.blob }]]), new Map(plans.map(plan => [plan.id, plan.pinDigest]))));
     teams.settle(run, "ready-for-review", { headCommit: head, assessment: assessmentOf(0, 2) }, 1);
     n++;
@@ -725,14 +729,17 @@ test("a standing goal whose number keeps moving toward its bound does not pause;
   assert.deepEqual(await settle(120), [1, "running"], "the first number has nothing to compare with");
   for (const value of [110, 100, 90, 80]) assert.deepEqual(await settle(value), [0, "running"], `${value} is closer to 50`);
   assert.deepEqual(await settle(80), [1, "running"], "a flat number is a failure");
-  plans = define(60);
+  criterion = define(60);
   assert.deepEqual(await settle(70), [2, "running"], "a changed bound starts the comparison again");
   assert.deepEqual(await settle(65), [0, "running"]);
   assert.deepEqual(await settle(62, { blob: "2".repeat(40) }), [1, "running"], "a changed pinned file proves nothing");
   assert.deepEqual(await settle(61, { pins: "pending" }), [2, "running"], "pins the host has not read prove nothing");
   assert.deepEqual(await settle(64), [0, "running"], "an unproven number is no best number either");
   assert.deepEqual(stored.bestGaps?.map(row => row.gap), [4]);
-  await settle(64);
-  await settle(66);
-  assert.deepEqual(await settle(64), [3, "paused"]);
+  assert.deepEqual(await settle(62, { receipt: { outcome: "unknown" } }), [1, "running"], "an unknown receipt vouches for no number");
+  assert.deepEqual(await settle(62, { receipt: { digest: "0".repeat(64) } }), [2, "running"], "a receipt for another definition proves nothing");
+  assert.deepEqual(await settle(63), [0, "running"]);
+  assert.deepEqual(await settle(62, { receipt: { commit: "c".repeat(40) } }), [1, "running"], "a receipt for another head proves nothing");
+  assert.deepEqual(await settle(62, { receipt: "pending" }), [2, "running"], "a pending receipt proves nothing");
+  assert.deepEqual(await settle(63), [3, "paused"]);
 });

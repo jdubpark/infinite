@@ -828,7 +828,7 @@ function renderHelpOverlay(
       rows: [
         ["Ctrl+K / Ctrl+P", "Open fuzzy Command Palette"],
         ["Ctrl+1 .. Ctrl+5", "Switch Board, Decisions, Swarm, Sessions, System"],
-        ["Ctrl+B / Ctrl+O", "Toggle Left Rail / expand tool output or detail"],
+        ["Ctrl+B / Ctrl+O", "Toggle Left Rail / expand tool calls or detail"],
         ["Ctrl+G / Ctrl+Y", "Attach live PTY / open active text in $PAGER"],
         ["Ctrl+C (x2) / q", "Clear overlay or composer / quit cleanly"],
       ],

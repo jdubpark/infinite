@@ -49,6 +49,8 @@ const SESSION_SUB_TABS: readonly SubTabItem[] = [
   { id: "brief", key: "s", label: "Brief", shortLabel: "Brf" },
 ];
 
+const TOOL_CALL_LINES = 24;
+
 function filterSessions(ctx: InspectorRenderContext): SessionSummary[] {
   const { sessions, activeProjectId } = ctx.state;
   return sessions.items.filter(item => {
@@ -465,7 +467,7 @@ function renderSessionChatTab(
     grid,
     cx,
     rect.y,
-    clipSingleLine(` ${sourceDesc} · ${messages.length} messages · Ctrl+O toggle tools`, Math.max(0, rightEdge - cx)),
+    clipSingleLine(` ${sourceDesc} · ${messages.length} messages · Ctrl+O tool calls`, Math.max(0, rightEdge - cx)),
     theme.styles.muted,
     Math.max(0, rightEdge - cx),
   );
@@ -519,7 +521,7 @@ function renderSessionChatTab(
         } else {
           lines.push(makeTextLine(`  ⎿ ${lineCount} ${unit}`, theme.styles.muted));
           const rendered = renderMarkdown(cleanBody, Math.max(4, innerW - 4), theme);
-          for (const rLine of rendered.slice(0, 24)) {
+          for (const rLine of rendered.slice(0, TOOL_CALL_LINES)) {
             const indented: StyledSpan[] = [
               { text: "    ", style: theme.styles.code },
               ...rLine.spans,
@@ -532,6 +534,8 @@ function renderSessionChatTab(
               ),
             );
           }
+          const left = rendered.length - TOOL_CALL_LINES;
+          if (left > 0) lines.push(makeTextLine(`    ${left} more ${left === 1 ? "line is" : "lines are"} not shown.`, theme.styles.needsYou));
         }
         lines.push(makeTextLine("", theme.styles.base, "blank"));
         continue;

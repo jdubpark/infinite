@@ -27,6 +27,8 @@ const MAX_DIRECTORY_LENGTH = 4_096;
 
 const SEPARATORS = new Set([";", "&&", "||", "|", "|&", "&", "\n", "(", ")"]);
 const REDIRECTS = new Set([">", ">>", "<", ">|", "&>", "&>>", "<>", ">&", "<&", "<<<"]);
+const RESERVED = new Set(["{", "!", "if", "then", "elif", "else", "while", "until", "do", "time", "coproc"]);
+const NAMES_FIRST = new Set(["for", "select", "function", "coproc", "time"]);
 const PRIVILEGE = new Set(["sudo", "doas", "su", "pkexec", "run0"]);
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish"]);
 interface Interpreter {
@@ -252,6 +254,7 @@ export function readShell(source: string, cwd?: string, real?: PathResolver, dep
   const reasons = new Set<string>();
   const rawLines: SimpleCommand[][] = [];
   const commands = readLine(source, { path: cwd, unknown: false }, real, depth, reasons, rawLines);
+  readSubstitutions(source, { path: cwd, unknown: false }, real, depth, reasons, rawLines);
   return { commands, rawLines, opaque: reasons.size > 0, opaqueReasons: [...reasons] };
 }
 
@@ -275,6 +278,18 @@ function readRawLines(source: string, start: Directory, real: PathResolver | und
   }
 }
 
+function readSubstitutions(source: string, start: Directory, real: PathResolver | undefined, depth: number, reasons: Set<string>, rawLines: SimpleCommand[][]) {
+  const parts = new Set<string>();
+  for (const text of [source.replace(/\\\n/g, ""), source]) {
+    const from = text.search(/`|[$<>]\(/);
+    if (from >= 0) for (const part of text.slice(from).split(/\n|(?<!\\)\\*`|[$<>]?\(|\)/)) for (const one of [part, part.replace(/^"/, "")]) if (one.trim()) parts.add(one);
+  }
+  for (const part of parts) {
+    if (part.length > RAW_LINE_LIMITS.length || rawLines.length >= RAW_LINE_LIMITS.readings) reasons.add("raw-line-limit");
+    else rawLines.push(readLine(part, start, real, depth, new Set()));
+  }
+}
+
 function readLine(source: string, start: Directory, real: PathResolver | undefined, depth: number, reasons: Set<string>, rawLines?: SimpleCommand[][]): SimpleCommand[] {
   const tokens = lex(source, reasons);
   const unplaced = tokens.some((token, index) => token.kind === "op" && REDIRECTS.has(token.text) && tokens[index + 1]?.kind !== "word");
@@ -287,6 +302,16 @@ function readLine(source: string, start: Directory, real: PathResolver | undefin
   let directory = start;
   let piped = false;
   const flush = () => {
+    const inner = current.slice(reservedWords(current)), reserved = inner.length < current.length;
+    read();
+    if (!reserved) return;
+    const before = directory;
+    current = inner;
+    read();
+    if (directory !== before) reasons.add("unresolved-directory");
+    directory = before;
+  };
+  const read = () => {
     if (!current.length) return;
     const built = build(current, reasons, directory, real, piped);
     current = [];
@@ -309,6 +334,14 @@ function readLine(source: string, start: Directory, real: PathResolver | undefin
   }
   flush();
   return commands;
+}
+
+function reservedWords(tokens: Token[]): number {
+  const word = (index: number) => tokens[index]?.kind === "word" ? tokens[index].text : "";
+  for (let count = 0; ; count++) {
+    if (NAMES_FIRST.has(word(count)) && RESERVED.has(word(count + 2))) count++;
+    else if (!RESERVED.has(word(count)) || (word(count) === "time" && word(count + 1).startsWith("-"))) return count;
+  }
 }
 
 function changeDirectory(command: SimpleCommand, directory: Directory, real: PathResolver | undefined, reasons: Set<string>): Directory {
@@ -355,6 +388,11 @@ function wrapperOptions(words: ReadonlyArray<{ text: string; expands: boolean }>
   return { next: index, found, assignments };
 }
 
+function ansiText(text: string): string {
+  return text.replace(/\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|([0-7]{1,3})|(.))/gs, (_, hex, unicode, long, octal, letter) =>
+    letter === undefined ? String.fromCharCode(octal ? parseInt(octal, 8) & 255 : parseInt(hex ?? unicode ?? long, 16)) : { n: "\n", r: "\r", t: "\t", a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", v: "\v" }[letter as string] ?? ("\\'\"?".includes(letter) ? letter : `\\${letter}`)).split("\0", 1)[0]!;
+}
+
 function lex(source: string, reasons: Set<string>): Token[] {
   const tokens: Token[] = [];
   let word = "", inWord = false, expands = false;
@@ -369,6 +407,16 @@ function lex(source: string, reasons: Set<string>): Token[] {
       if (next !== undefined) { word += next; inWord = true; index++; }
       continue;
     }
+    const processId = char === "$" ? /^\$(?:\\\n)*\$(?!\()/.exec(source.slice(index))?.[0] : undefined;
+    if (processId) { word += "$$"; inWord = true; expands = true; index += processId.length - 1; continue; }
+    if (char === "$" && next === "\"") { reasons.add("dollar-quote"); expands = true; continue; }
+    if (char === "$" && next === "'") {
+      const from = index + 2;
+      for (index = from; index < source.length && source[index] !== "'"; index++) if (source[index] === "\\") index++;
+      reasons.add("dollar-quote");
+      word += ansiText(source.slice(from, index)); inWord = true; expands = true;
+      continue;
+    }
     if (char === "'") {
       const close = source.indexOf("'", index + 1);
       const stop = close < 0 ? source.length : close;
@@ -379,6 +427,7 @@ function lex(source: string, reasons: Set<string>): Token[] {
       inWord = true;
       for (index++; index < source.length && source[index] !== "\""; index++) {
         const inner = source[index];
+        if (inner === "\\" && source[index + 1] === "\n") reasons.add("line-continuation");
         if (inner === "\\" && "\"\\$`\n".includes(source[index + 1] ?? "")) { word += source[++index]; continue; }
         if (inner === "`" || (inner === "$" && source[index + 1] === "(")) reasons.add("command-substitution");
         if (inner === "$") expands = true;

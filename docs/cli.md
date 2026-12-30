@@ -263,11 +263,11 @@ infinite goal extend GOAL_ID MINUTES
 infinite goal outcome GOAL_ID achieved|not-achieved|inconclusive "summary" "evidence"
 ```
 
-`goal start` uses the repository bound to the current directory, or `--project`
-with a checkout ID or a project ID. A project with several repositories needs a
-checkout ID. The first line of the sentence, cut to 100 characters, is the title.
-`--success` states what would show that the goal was achieved, and the sentence
-is used when it is absent.
+`goal start` uses `--project` with a checkout ID or a project ID, then the
+`projectId` of the goal file, then the checkout bound to the current directory. A
+project with several repositories needs a checkout ID. The first line of the
+sentence, cut to 100 characters, is the title. `--success` states what would show
+that the goal was achieved, and the sentence is used when it is absent.
 
 `--every` makes a [standing goal](teams.md#standing-objectives). It starts a
 cycle now, starts another every 30 to 10,080 minutes, and has no cycle limit, so
@@ -284,10 +284,11 @@ host's defaults allow 3 cycles in 60 minutes.
 fields in the file. The file cannot set `standing`, `requestId`, or
 `parallelism`: only `--every` starts work without a cycle limit.
 
-After a start the command prints the daily and the weekly spend ceiling for the
-project and the host, or says that none is set. Set ceilings before you start a
-standing goal, because cycles continue without you. `infinite fuse` shows the
-spend against each ceiling.
+After a start the command prints the goal's ID, its time limit, and the final
+ceiling when the file allows automatic extensions. Then it prints the daily and
+the weekly spend ceiling for the project and the host, or says that none is set.
+Set ceilings before you start a standing goal, because cycles continue without
+you. `infinite fuse` shows the spend against each ceiling.
 
 `goal status` prints the goal's revision, your latest direction, the reason for
 the current state, when the next cycle is due, each cycle with its team, and the
@@ -299,10 +300,11 @@ Each start and control sends one request. If the host does not confirm it, it ma
 still have applied it, so the command prints the `goal status` command to run
 before you send it again.
 
-`goal outcome` records your own judgement after the goal stops. When an agent's
-provisional assessment stopped the goal, your outcome answers that assessment.
-`goal record`, `goal verdicts`, and `goal relay` are described in
-[Goals and agent teams](teams.md) and
+`goal outcome` records your own judgement after the goal stops. It is not linked
+to an agent's assessment. When a provisional assessment stopped the goal, the
+host accepts the outcome and ends that provisional stop. To answer the assessment
+itself, or to continue the goal, use the phone. `goal record`, `goal verdicts`,
+and `goal relay` are described in [Goals and agent teams](teams.md) and
 [Search and goal relays](#search-and-goal-relays).
 
 ## Swarm

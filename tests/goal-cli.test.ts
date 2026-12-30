@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -8,18 +7,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleBoardClientCommand, resolveMissionProject } from "../packages/host/src/board-cli.js";
 import { handleClientCommand, parseClientArgs } from "../packages/host/src/client.js";
-import { HttpError } from "../packages/host/src/client-api.js";
+import { HttpError, NoAnswerError } from "../packages/host/src/client-api.js";
 import { hashToken } from "../packages/host/src/config.js";
 import type { FuseView } from "../packages/host/src/fuse/service.js";
-import { GOAL_USAGE, goalListLines, handleGoalControlCommand, spendCeilingLines } from "../packages/host/src/goal-cli.js";
+import { GOAL_USAGE, goalListLines, handleGoalControlCommand } from "../packages/host/src/goal-cli.js";
 import { goalMetricsRead } from "../packages/host/src/goal-metrics.js";
 import type { GoalCycle, ProductGoal } from "../packages/host/src/goal-types.js";
 import type { Mission } from "../packages/host/src/mission-types.js";
 import { commandDigest } from "../packages/host/src/objective-input.js";
 import type { ProjectGroup, ProjectGroupList } from "../packages/host/src/project-group-types.js";
 import { createRelayServer } from "../packages/host/src/relay.js";
-import type { TeamLineup } from "../packages/host/src/team-types.js";
 import { inProcessHost, waitFor } from "./helpers.js";
+import { git, lineup } from "./mission-harness.js";
 import { listen } from "./remote-fixture.js";
 
 const G = "5f0c2a6e-1b7d-4c3a-9e8f-2d4b6a8c0e12";
@@ -35,7 +34,9 @@ const group = (id: string, repos: { primary: string; other?: string }[]): Projec
 });
 const groups: ProjectGroupList = { groups: [group("shop", [{ primary: "shop-api", other: "shop-api-alt" }]), group("pair", [{ primary: "web" }, { primary: "docs" }])], suggestions: [] };
 const scope = { state: "closed" as const, hour: { launches: 0, limit: 80 } };
-const fuse: FuseView = { authoritative: true, host: scope, projects: [] };
+const reading = { tokens: 1, listUsd: 1, spentUsd: 1, unmeasuredSessions: 0, available: true };
+const fuse: FuseView = { authoritative: true, host: { ...scope, day: { ...reading, tokensLimit: 5000 } },
+  projects: [{ ...scope, projectId: "web", day: { ...reading, listUsdLimit: 20, spentUsdLimit: 5 } }, { ...scope, projectId: "docs", week: { ...reading, tokensLimit: 9 } }] };
 const goal = (extra: Partial<ProductGoal> = {}) => ({
   id: G, projectId: "shop-api", title: "Keep the docs correct", objective: "Keep the docs correct", status: "running", revision: 3, maxRuns: 3,
   deadlineAt: "2026-12-30T01:00:00.000Z", cycles: [], outcomes: [], steering: [], ...extra,
@@ -60,16 +61,13 @@ function fakeHost(answer: (body: unknown, path: string) => unknown = () => goal(
 
 test("goal start turns a sentence into one creation request", async () => {
   const dir = mkdtempSync(join(tmpdir(), "goal-cli-"));
-  const file = join(dir, "goal.json");
-  writeFileSync(file, JSON.stringify({ projectId: "docs", objective: "From the file", successCriteria: "File criteria", allowedPaths: ["docs"], maxMinutes: 90 }));
-  const limited = join(dir, "limited.json");
-  writeFileSync(limited, JSON.stringify({ maxRuns: 2 }));
   const sentence = ["Keep", "the", "docs", "correct"];
   const holding = (name: string, fields: object) => {
     const path = join(dir, `${name}.json`);
     writeFileSync(path, JSON.stringify(fields));
     return path;
   };
+  const file = holding("goal", { projectId: "docs", objective: "From the file", successCriteria: "File criteria", allowedPaths: ["docs"], maxMinutes: 90 });
   const plain = { title: "Keep the docs correct", objective: "Keep the docs correct", successCriteria: "Keep the docs correct" };
   try {
     const cases: { words: string[]; options: Options; bound?: string; expected: object }[] = [
@@ -78,7 +76,7 @@ test("goal start turns a sentence into one creation request", async () => {
       { words: sentence, options: {}, bound: "web", expected: { ...plain, projectId: "web" } },
       { words: sentence, options: { "--project": "web", "--every": "60", "--wake": "owner,ci-failure" },
         expected: { ...plain, projectId: "web", standing: { shape: "objective", cadenceMinutes: 60, wakeOn: ["owner", "ci-failure"] } } },
-      { words: [], options: { "--file": file }, expected: { title: "From the file", projectId: "docs", objective: "From the file", successCriteria: "File criteria", allowedPaths: ["docs"], maxMinutes: 90 } },
+      { words: [], options: { "--file": file }, bound: "web", expected: { title: "From the file", projectId: "docs", objective: "From the file", successCriteria: "File criteria", allowedPaths: ["docs"], maxMinutes: 90 } },
       { words: sentence, options: { "--file": file, "--project": "web", "--success": "Links work" },
         expected: { ...plain, projectId: "web", successCriteria: "Links work", allowedPaths: ["docs"], maxMinutes: 90 } },
       { words: [`${"a".repeat(120)}\nMore detail`], options: { "--project": "web" },
@@ -98,11 +96,12 @@ test("goal start turns a sentence into one creation request", async () => {
       [sentence, { "--minutes": "30" }, /^Error: --minutes does not apply here\. Usage: infinite goal start/],
       [sentence, {}, /No repository project is bound to this directory/],
       [sentence, { "--project": "pair" }, /Choose one of pair with --project: web, docs/],
+      [sentence, {}, /no longer in its project\. Choose one of shop with --project: shop-api$/, "shop"],
       [sentence, { "--project": "web", "--every": "5" }, /nothing was sent\. standing\.cadenceMinutes: /],
       [sentence, { "--project": "web", "--every": "daily" }, /nothing was sent\. standing\.cadenceMinutes: /],
       [sentence, { "--project": "web", "--every": "60", "--wake": "mail" }, /nothing was sent\. standing\.wakeOn\.0: .*ci-failure/],
       [sentence, { "--project": "web", "--wake": "owner" }, /Add --every MINUTES/],
-      [sentence, { "--project": "web", "--every": "60", "--file": limited }, /maxRuns: A standing goal has no cycle limit/],
+      [sentence, { "--project": "web", "--every": "60", "--file": holding("limited", { maxRuns: 2 }) }, /maxRuns: A standing goal has no cycle limit/],
       [sentence, { "--project": "web", "--file": join(dir, "missing.json") }, /The goal file cannot be read/],
       [sentence, { "--project": "web", "--file": "/dev/zero" }, /The goal file is over 64 KiB/],
       [sentence, { "--project": "web", "--file": holding("standing", { standing: { shape: "objective" } }) }, /cannot set standing\. Use --every and --wake\./],
@@ -126,6 +125,7 @@ test("goal start turns a sentence into one creation request", async () => {
 
 test("an unconfirmed request is sent once and names the command that shows whether it was applied", async () => {
   type Case = [argv: string[], path: string, fields: object, check: string];
+  const assessed = goal({ stopReason: "provisional-met", cycles: [{ assessment: { verdictId: G } }] as unknown as GoalCycle[] });
   const wanted = { title: "Keep it", objective: "Keep it", successCriteria: "Keep it", projectId: "web" };
   const cases: Case[] = [
     [["goal", "start", "Keep", "it", "--project", "web"], "/goals", wanted, "goal status ID"],
@@ -140,7 +140,7 @@ test("an unconfirmed request is sent once and names the command that shows wheth
     [["mission", "extend", "m1", "15"], "/missions/m1/extend", { revision: 3, minutes: 15 }, "mission status m1 --json"],
   ];
   for (const [argv, path, fields, check] of cases) {
-    const host = fakeHost(body => { if (body !== undefined) throw new Error("fetch failed"); return goal(); });
+    const host = fakeHost(body => { if (body !== undefined) throw new Error("fetch failed"); return assessed; });
     const { command, args, options } = parseClientArgs(argv);
     let said = "";
     await (command === "goal" ? goalCommand(args, options, host.api)
@@ -157,23 +157,16 @@ test("an unclear answer counts as unconfirmed, and a refusal keeps the host's wo
     [new HttpError(502, "Host returned HTTP 502."), /did not confirm.*HTTP 502/],
     [new HttpError(413, "The reply was too large.", "response-too-large"), /did not confirm.*too large/],
     [new HttpError(409, "The operation could not be completed."), /did not confirm.*could not be completed/],
+    [new HttpError(404, "Session not found"), /did not confirm.*Session not found/],
+    [new NoAnswerError("The connection dropped.", "delivery-unknown"), /did not confirm.*dropped/],
+    [new NoAnswerError("Pair this device again.", "device-refused"), /^Pair this device again\.$/],
+    [new HttpError(404, "This goal does not exist.", "goal-not-found"), /^This goal does not exist\.$/],
     [new HttpError(409, "The project already has work.", "project-busy"), /^The project already has work\.$/],
   ];
   for (const [failure, message] of answers) for (const positional of [["start", "Keep", "it"], ["pause", G]]) {
     const host = fakeHost(body => { if (body !== undefined) throw failure; return goal(); });
     await assert.rejects(goalCommand(positional, positional[0] === "start" ? { "--project": "web" } : {}, host.api), (error: Error) => message.test(error.message));
     assert.equal(host.posted().length, 1);
-  }
-});
-
-test("an outcome answers the assessment that stopped the goal, and no other", async () => {
-  const [older, newest] = [randomUUID(), randomUUID()];
-  const cycles = [{ assessment: { verdictId: older } }, { assessment: { verdictId: newest } }, {}] as unknown as GoalCycle[];
-  for (const [stopReason, expected] of [["provisional-met", { verdictId: newest }], ["deadline", {}]] as const) {
-    const host = fakeHost(() => goal({ stopReason, cycles, status: "ready-for-review" }));
-    await captured(() => goalCommand(["outcome", G, "achieved", "Readers finish it", "Five readers"], {}, host.api));
-    const { requestId: _requestId, ...fields } = host.posted()[0]!.body as { requestId: string };
-    assert.deepEqual(fields, { revision: 3, result: "achieved", summary: "Readers finish it", evidence: "Five readers", ...expected });
   }
 });
 
@@ -223,14 +216,15 @@ test("goal status prints cycles, the next cycle, the reason and each metric's la
   assert.deepEqual(goalListLines([goal({ title: "Red\u001b[31m", reason: "Waiting" })]), [`${G}  running  Red [31m  · project shop-api · 0 of 3 cycles · Waiting`]);
 });
 
-test("a start says for each period whether a spend ceiling is set", () => {
-  const reading = { tokens: 1, listUsd: 1, spentUsd: 1, unmeasuredSessions: 0, available: true };
-  const view: FuseView = { ...fuse, host: { ...scope, day: { ...reading, tokensLimit: 5000 } },
-    projects: [{ ...scope, projectId: "web", day: { ...reading, listUsdLimit: 20, spentUsdLimit: 5 } }, { ...scope, projectId: "docs", week: { ...reading, tokensLimit: 9 } }] };
-  assert.deepEqual(spendCeilingLines(view, "web"), [
-    "Daily spend ceiling: $20.00 at list price for this project, $5.00 metered for this project, 5000 tokens for the host",
-    "Weekly spend ceiling: not set",
-  ]);
+test("a start prints the goal and its time limits, and then reads the spend ceilings", async () => {
+  const order: string[] = [], { log } = console;
+  const host = fakeHost(() => goal({ extendMinutes: 30, ceilingAt: "2026-12-30T04:00:00.000Z" }));
+  const api = { json: <T>(path: string, body?: unknown) => { order.push(path); return host.api.json<T>(path, body); } };
+  console.log = (line: string) => { order.push(line); };
+  try { await goalCommand(["start", "Keep it"], { "--project": "web" }, api); } finally { console.log = log; }
+  assert.deepEqual(order, ["/project-groups", "/goals",
+    `Started goal ${G} in web. It runs at most 3 cycles and stops at 2026-12-30T01:00:00.000Z. While its team is active, the host can extend that to 2026-12-30T04:00:00.000Z.\nFollow it with infinite goal status ${G}`,
+    "/fuse", "Daily spend ceiling: $20.00 at list price for this project, $5.00 metered for this project, 5000 tokens for the host\nWeekly spend ceiling: not set"]);
 });
 
 test("goal options and forms are refused outside their command", async () => {
@@ -256,18 +250,9 @@ test("goal options and forms are refused outside their command", async () => {
   assert.deepEqual(host.posted(), []);
 });
 
-const lineup: TeamLineup = {
-  coordinator: { id: "coordinator", label: "Coordinator", provider: "claude", model: "claude-opus-5-5", effort: "xhigh", tier: "strong" },
-  implementers: [{ id: "light", label: "Light worker", provider: "codex", model: "gpt-6-luna", effort: "high", tier: "light" }],
-  integrator: { id: "integrator", label: "Integrator", provider: "claude", model: "claude-opus-5-5", effort: "high", tier: "strong" },
-  reviewer: { id: "reviewer", label: "Reviewer", provider: "claude", model: "claude-opus-5-5", effort: "xhigh", tier: "strong" },
-  evaluators: [{ id: "evaluator", label: "Evaluator", provider: "codex", model: "gpt-6-astra", effort: "xhigh", tier: "strong" }],
-};
-
 test("every goal and mission time command works on a real host, directly and through the relay", { timeout: 240000 }, async t => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "goal-cli-host-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, stdio: "ignore" });
   const repo = (name: string) => {
     const path = join(root, name);
     mkdirSync(path);
@@ -294,7 +279,8 @@ test("every goal and mission time command works on a real host, directly and thr
       { id: "watched", name: "Watched", path: repo("watched"), autonomy: "supervised", team },
       { id: "docs", name: "Docs", path: repo("docs"), team },
     ];
-    config.teams = { workspaceDir: join(root, "teams"), lineup, publishHeads: false };
+    config.teams = { workspaceDir: join(root, "teams"), publishHeads: false,
+      lineup: { ...lineup, evaluators: [{ id: "evaluator", label: "Evaluator", provider: "codex", model: "gpt-6-astra", effort: "xhigh", tier: "strong" }] } };
     config.autonomy = { fuse: { project: { day: { listUsd: 900 } }, host: { week: { tokens: 900_000_000 } } } };
   } });
   t.after(() => host.stop());

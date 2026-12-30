@@ -200,6 +200,26 @@ test("read-only diagnostics identify the workspace context and safely bound chan
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("a changed file whose full name holds a credential is named by a fixed label", async () => {
+  const { root, base } = repository();
+  const token = `ghp_${"a1B2".repeat(9)}`, sprite = `fm2_${"c3D4".repeat(5)}`, label = "a file with a withheld name";
+  const long = `${"d".repeat(70)}${token}.txt`, inFolder = join(token, "plain.txt");
+  try {
+    mkdirSync(join(root, token));
+    for (const path of [`${token}.txt`, `${sprite}.txt`, long, inFolder, "ordinary.txt"]) writeFileSync(join(root, path), "");
+    const refused = await assertMemberReadOnly(root, base).catch((error: unknown) => error);
+    assert.ok(refused instanceof TeamError && refused.code === "read-only-role-changed-files");
+    assert.equal(refused.message.split(label).length - 1, 4, refused.message);
+    assert.match(refused.message, /Changed paths \(5\):.*"ordinary\.txt"/);
+    for (const path of [`locked/${long}`, `locked/${inFolder}`]) assert.throws(() => assertPathsInScope([path], { frozen: ["locked"] }), error => {
+      assert.ok(error instanceof TeamError && error.code === "task-scope-violation");
+      assert.ok(error.message.startsWith(`An agent changed ${label}, which the owner froze.`), error.message);
+      return !/ghp_|a1B2/.test(error.message);
+    });
+    assert.doesNotMatch(refused.message, /ghp_|fm2_|a1B2|c3D4/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("read-only diagnostics reject a changed HEAD even when the worktree is clean", async () => {
   const { root, base } = repository();
   try {

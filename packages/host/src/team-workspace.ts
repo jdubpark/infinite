@@ -11,6 +11,7 @@ import type { TeamCommand, TeamPublicationCategory, TeamTaskPlan } from "./team-
 import { fetchCategory } from "./project-source.js";
 import { hostEgressEnvironment } from "./egress.js";
 import { teamAnchored } from "./group-supervisor.js";
+import { credentialClass } from "./sprites/guest-credentials.js";
 
 export class TeamError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }
@@ -590,6 +591,7 @@ const MAX_DIAGNOSTIC_PATHS = 8;
 const MAX_DIAGNOSTIC_PATH_LENGTH = 96;
 const CONTROL_OR_BIDI = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
 function quotedDiagnosticPath(path: string) {
+  if (credentialClass({ path })) return "a file with a withheld name";
   const safe = path.replace(CONTROL_OR_BIDI, character => `\\u${character.codePointAt(0)!.toString(16).padStart(4, "0")}`);
   const bounded = [...safe].length > MAX_DIAGNOSTIC_PATH_LENGTH ? `${[...safe].slice(0, MAX_DIAGNOSTIC_PATH_LENGTH - 1).join("")}…` : safe;
   return JSON.stringify(bounded);

@@ -227,7 +227,6 @@ function sampleTeamBundle(): InspectorDataBundle {
       ],
       brief: {
         state: "ready",
-        engine: "jevcode",
         authorRole: "project-manager",
         generatedAt: "2026-12-16T14:20:00Z",
         summary: "Added pure cell-grid inspectors for Team, Mission, Sessions, and System.",
@@ -686,7 +685,6 @@ test("Sessions List obeys Title First Rule and Session Detail renders Chat trans
       },
       brief: {
         state: "ready",
-        engine: "jevcode",
         summary: "Session verified transcript rendering and terminal monitor mode.",
       },
       deliveryReceipt: null,
@@ -710,12 +708,11 @@ test("Sessions List obeys Title First Rule and Session Detail renders Chat trans
     sessionDetail: {
       ...chatDetailBase.sessionDetail!,
       messageSource: "recording",
-      expandAllTools: true,
       deliveryReceipt: { state: "delivered", deliveredAt: "2026-12-16T14:22:09Z" },
     },
   };
   const deliveredChat = renderToVt(110, 32, WARM_PAPER_THEME, (grid, rect) =>
-    renderSessionDetailView(grid, rect, makeContext(detailState, WARM_PAPER_THEME, { inspectorData: deliveredBundle })),
+    renderSessionDetailView(grid, rect, makeContext(reduceWorkbench(detailState, { type: "sessions-toggle-tools" }), WARM_PAPER_THEME, { inspectorData: deliveredBundle })),
   );
   assert.ok(deliveredChat.text.includes("[RECORDING]"));
   assert.ok(deliveredChat.text.includes("PASS all checks"));
@@ -882,10 +879,10 @@ test("System & Governance view renders all 5 sub-tabs across viewports and theme
         ],
       },
       understanding: {
-        workspaces: [{ id: "ws-inf", name: "Infinite", revision: 9, observedAt: "2026-12-16T14:25:00Z", selected: true }],
-        briefs: [{ repositoryId: "infinite", state: "fresh", head: "deadbeef1234", summary: "Core host and TUI workspace", diagramsCount: 3 }],
-        components: [{ id: "comp-tui", name: "Native CLI TUI", repositories: ["infinite"], pinned: true, description: "CellGrid workbench" }],
-        behaviors: [{ id: "beh-freshness", title: "Freshness lockout", status: "passed", passed: 10, total: 10, summary: "All invariants held" }],
+        workspaceName: "Infinite", revision: 9, observedAt: "2026-12-16T14:25:00Z",
+        repositories: [{ id: "infinite", name: "infinite", state: "ready", omitted: false, notes: [], coverage: [], stale: false, fromSession: false, head: "deadbeef1234", summary: "Core host and TUI workspace" }],
+        components: [{ name: "Native CLI TUI", pinned: true, description: "CellGrid workbench" }],
+        behaviors: [{ title: "Freshness lockout", status: "passed" }],
       },
     },
   };
@@ -894,7 +891,7 @@ test("System & Governance view renders all 5 sub-tabs across viewports and theme
   for (const [w, h] of VIEWPORTS) {
     for (const theme of THEMES) {
       for (const tab of tabs) {
-        let state = createInitialWorkbenchState({ initialWorkspace: "system", role: "owner" });
+        let state = createInitialWorkbenchState({ initialWorkspace: "system", role: "owner", activeProjectId: "ws-inf" });
         state = reduceWorkbench(state, { type: "system-set-tab", tab });
         const { text } = renderToVt(w, h, theme, (grid, rect) =>
           renderSystemView(grid, rect, makeContext(state, theme, { inspectorData: systemBundle })),
@@ -923,7 +920,7 @@ test("System & Governance view renders all 5 sub-tabs across viewports and theme
           assert.ok(text.includes("OWNER-ONLY DECISION LOG"));
           if (h >= 24) assert.ok(text.includes("npm run check"));
         } else if (tab === "understanding") {
-          assert.ok(text.includes("Infinite (ws-inf)"));
+          assert.ok(text.includes("Infinite · r9"));
           assert.ok(text.includes("REPOSITORY BRIEFS (1)"));
           if (h >= 24) {
             assert.ok(text.includes("Native CLI TUI"));

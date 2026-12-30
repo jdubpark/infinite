@@ -108,7 +108,7 @@ export type LauncherHost = RelayPermissionHost & Pick<TeamKernel, "records" | "m
   noteLeftover(stored: Stored, result: CommandResult): Promise<void>;
   permissionRecoveryHistory(run: TeamRun): TeamPermissionRecoveryView[];
   prefixFor(run: TeamRun): TeamCommand | undefined;
-  publicationGate(stored: Stored, role: TeamMember["role"]): boolean;
+  publicationGate(stored: Stored, role: TeamMember["role"]): boolean; recordDeliveryLaunch?: <T>(stored: Stored, member: TeamMember, start: () => Promise<T>) => Promise<T | undefined>;
   publishHeadsEnabled(): boolean;
   stallWindowFor(member: TeamMember): number;
   stopped(member: TeamMember): Promise<WorkerState | undefined>;
@@ -908,9 +908,9 @@ export class TeamLauncher {
       ...(delivery && teamDeliveryBranch(stored.run) ? { delivery: { mode: delivery.mode, repository: delivery.repository, headBranch: teamDeliveryBranch(stored.run)!, baseBranch: delivery.baseBranch } } : {}) });
     try {
       const start = async () => {
-        if (!operation && cancelledSearchLaunch(run, member) && !this.host.hasLaunch(member)) return;
-        const header = member.sprite ? await this.spriteLaunch(stored, member, prepared).catch(spriteLaunchFailure) : this.host.replays.header(run);
-        return this.host.manager.createTeamSession(request, assignment(member), member.cwd, member.modelProfile, stored.root, this.host.replays.trusted(run), { ...header, ...(contextPath ? { teamContextPath: contextPath } : {}), ...(preparedProvenance ? { preparedProvenance } : {}) }, github?.base ? await scopeKnownToProxy(this.host.config, github) : github);
+        if (!operation && cancelledSearchLaunch(run, member) && !this.host.hasLaunch(member) || member.role === "delivery" && this.host.options?.audit && !this.host.options.audit.gate.allows("autonomous-release")) return;
+        const launch = async () => { const header = member.sprite ? await this.spriteLaunch(stored, member, prepared).catch(spriteLaunchFailure) : this.host.replays.header(run); return this.host.manager.createTeamSession(request, assignment(member), member.cwd, member.modelProfile, stored.root, this.host.replays.trusted(run), { ...header, ...(contextPath ? { teamContextPath: contextPath } : {}), ...(preparedProvenance ? { preparedProvenance } : {}) }, github?.base ? await scopeKnownToProxy(this.host.config, github) : github); };
+        return member.role === "delivery" && !run.relayApplied && this.host.recordDeliveryLaunch ? this.host.recordDeliveryLaunch(stored, member, launch) : launch();
       };
       result = await this.host.startInProject(run.projectId, () => member.sprite && !this.host.hasLaunch(member)
         ? this.host.manager.withSpriteSlot(member.sessionId, start, spriteOwner(member)) : start());

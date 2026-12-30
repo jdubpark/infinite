@@ -81,6 +81,7 @@ export type StampCheckResult =
 
 export interface VerifyStampOptions {
   allowHalted?: boolean;
+  ignoreHaltEpoch?: boolean;
 }
 
 export interface ScopeRecord extends ScopeKey {

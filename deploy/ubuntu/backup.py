@@ -22,6 +22,8 @@ import stat
 import subprocess
 import tempfile
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 def run(*args, **kwargs):
@@ -49,7 +51,9 @@ def main():
     config = json.loads(config_path.read_text())
     base_keys = {"recipient", "outputDir"}
     brain_keys = {"brainService", "brainDirectory", "brainConfig", "brainUnitFiles", "brainRuntimeFiles"}
-    if set(config) not in (base_keys, base_keys | brain_keys):
+    optional_keys = {"auditClientConfig"}
+    required_keys = set(config) - optional_keys
+    if required_keys not in (base_keys, base_keys | brain_keys):
         raise RuntimeError("Backup configuration must use the base schema or the complete brain schema")
     if not brain_keys <= config.keys():
         assert_no_unconfigured_brain_writer()
@@ -241,6 +245,79 @@ def thaw_services(services):
     if failed:
         raise RuntimeError("An application service did not thaw; the independent watchdog remains armed")
 
+def capture_audit_checkpoint(staging, config):
+    explicit = "auditClientConfig" in config and config["auditClientConfig"] is not None
+    client_path = Path(config.get("auditClientConfig", "/etc/infinite/backup-client.json"))
+    if not client_path.exists():
+        if explicit:
+            raise RuntimeError("Configured backup audit client config is missing")
+        return None
+    if not client_path.is_file() or client_path.is_symlink():
+        raise RuntimeError("Backup audit client config must be a regular file")
+    info = client_path.stat()
+    if info.st_uid != 0 or info.st_mode & 0o077:
+        raise RuntimeError("Backup audit client config must be root-owned with mode 0600")
+    try:
+        client = json.loads(client_path.read_text())
+    except (ValueError, OSError) as error:
+        raise RuntimeError("Backup audit client config could not be read") from error
+    origin = client.get("origin")
+    token = client.get("token")
+    if not isinstance(origin, str) or not isinstance(token, str) or not origin or not token:
+        raise RuntimeError("Backup audit client config requires origin and token")
+    url = origin.rstrip("/") + "/api/audit/checkpoint"
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token, "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as response:
+            if response.status != 200:
+                raise RuntimeError("Audit checkpoint endpoint returned HTTP " + str(response.status))
+            payload = json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as error:
+        raise RuntimeError("Could not fetch audit checkpoint from host") from error
+    if (not isinstance(payload, dict) or set(payload.keys()) != {"checkpoint", "signature", "publicKey"}
+            or not isinstance(payload["checkpoint"], dict)
+            or not isinstance(payload["signature"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", payload["signature"])
+            or not isinstance(payload["publicKey"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", payload["publicKey"])):
+        raise RuntimeError("Audit checkpoint response is malformed")
+    checkpoint = payload["checkpoint"]
+    expected_fields = {
+        "version", "instanceId", "restoreEpoch", "seq", "headHash",
+        "haltRevision", "haltDigest", "haltEpochRevision", "haltEpochDigest",
+        "state", "recordedAt",
+    }
+    if set(checkpoint.keys()) != expected_fields:
+        raise RuntimeError("Audit checkpoint payload is missing required fields")
+    version = checkpoint["version"]
+    instance_id = checkpoint["instanceId"]
+    restore_epoch = checkpoint["restoreEpoch"]
+    seq = checkpoint["seq"]
+    head_hash = checkpoint["headHash"]
+    halt_revision = checkpoint["haltRevision"]
+    halt_digest = checkpoint["haltDigest"]
+    halt_epoch_revision = checkpoint["haltEpochRevision"]
+    halt_epoch_digest = checkpoint["haltEpochDigest"]
+    state = checkpoint["state"]
+    recorded_at = checkpoint["recordedAt"]
+    hex64 = r"[0-9a-f]{64}"
+    lower_uuid = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    audit_time = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z"
+    if (type(version) is not int or version != 1
+            or not isinstance(instance_id, str) or not re.fullmatch(lower_uuid, instance_id)
+            or type(restore_epoch) is not int or restore_epoch < 0
+            or type(seq) is not int or seq < 1
+            or not isinstance(head_hash, str) or not re.fullmatch(hex64, head_hash)
+            or type(halt_revision) is not int or halt_revision < 0
+            or not isinstance(halt_digest, str) or not re.fullmatch(hex64, halt_digest)
+            or type(halt_epoch_revision) is not int or halt_epoch_revision < 0
+            or not isinstance(halt_epoch_digest, str) or not re.fullmatch(hex64, halt_epoch_digest)
+            or state not in ("consistent", "held")
+            or not isinstance(recorded_at, str) or not re.fullmatch(audit_time, recorded_at)):
+        raise RuntimeError("Audit checkpoint payload has invalid field values")
+    target = staging / "audit-checkpoint.json"
+    target.write_text(json.dumps(payload, indent=2) + "\n")
+    target.chmod(0o600)
+    return {"present": True, "file": "audit-checkpoint.json", "instanceId": instance_id, "restoreEpoch": restore_epoch, "seq": seq}
+
 def create_backup(source, output, recipient, config):
     service = "infinite.service"
     services, groups, names, processes, brain = backup_plan(source, config)
@@ -255,6 +332,7 @@ def create_backup(source, output, recipient, config):
     thaw_unit = "infinite-backup-thaw-" + uuid.uuid4().hex
     frozen = False
     try:
+        audit_checkpoint = capture_audit_checkpoint(staging, config) or {"present": False}
         run("systemd-run", "--quiet", "--unit=" + thaw_unit, "--on-active=45s", "/usr/bin/systemctl", "thaw", *services)
         started = time.monotonic()
         try:
@@ -304,6 +382,7 @@ def create_backup(source, output, recipient, config):
                                "runtimeFiles": ["config/brain-runtime/" + ("" if path.name == "profiles.json" else "scripts/") + path.name for path in brain["runtimeFiles"]]} if brain else None),
                     "keyRecovery": "owner-held age identity, vault.key, and storage.key; not included",
                     "offHostCoverage": {"automaticUpload": False, "independentCopy": "owner-download-required"},
+                    "auditCheckpoint": audit_checkpoint,
                     "filesystemMetadata": {"format": "gnu-tar-pax", "posixACLs": True, "numericOwners": True}, "files": {}}
         for path in staging.rglob("*"):
             if path.is_file() and not path.is_symlink():
@@ -322,6 +401,7 @@ def create_backup(source, output, recipient, config):
                     tar.kill(); tar.wait()
         partial.rename(archive)
         receipt = {"archive": archive.name, "bytes": archive.stat().st_size, "sha256": digest(archive), "pauseSeconds": pause_seconds,
+                   "auditCheckpoint": audit_checkpoint,
                    "serviceState": run("systemctl", "show", service, "-p", "FreezerState", "--value"),
                    "serviceStates": {unit: run("systemctl", "show", unit, "-p", "FreezerState", "--value") for unit in services}}
         (output / (stamp + ".json")).write_text(json.dumps(receipt, indent=2) + "\n")

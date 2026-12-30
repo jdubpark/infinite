@@ -35,6 +35,7 @@ import type { Config, Role } from "./types.js";
 
 import { handleClientCommand } from "./client.js";
 import { GOAL_HELP } from "./goal-cli.js";
+import { handleHostAuditCommand } from "./audit/host-cli.js";
 import { handleMachineCommand } from "./machine-cli.js";
 import { handleLocalBehaviorCheckCommand } from "./understanding-cli.js";
 import { handleNanocodeScoutCommand } from "./nanocode-scout-cli.js";
@@ -76,7 +77,7 @@ const codeModeUsage = `infinite code-mode [claude <${codeModeLevelSchema.options
 const argv = process.argv.slice(2);
 const hostCommand = argv[0] === "--config" ? argv[2] : argv[0]?.startsWith("--config=") ? argv[1] : argv[0];
 if (hostCommand === "code-mode" ||
-    (!await handleLocalBehaviorCheckCommand(argv) && !await handleNanocodeScoutCommand(argv) && !await handleMachineCommand(argv) && !await handleClientCommand(argv))) {
+    (!await handleHostAuditCommand(argv) && !await handleLocalBehaviorCheckCommand(argv) && !await handleNanocodeScoutCommand(argv) && !await handleMachineCommand(argv) && !await handleClientCommand(argv))) {
 const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {

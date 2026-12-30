@@ -225,7 +225,9 @@ private record boundary as goal requirements. Unavailable, closed, or changed
 issues block new work. Linear workflow state does not establish local execution
 completion, merge, deployment, or product achievement.
 
-Application records are encrypted with AES-256-GCM. Each record has a fresh 96-bit random nonce and authenticated data containing the format version, session ID, and sequence number. This detects content modification and substitution between records or sessions. It does not detect deletion/rollback of a whole valid suffix without an independently anchored checkpoint.
+Application records are encrypted with AES-256-GCM. Each record has a fresh 96-bit random nonce and authenticated data containing the format version, session ID, and sequence number. This detects content modification and substitution between records or sessions.
+
+For rollback detection across authority state, the host maintains an append-only `audit_chain` table in `evidence/evidence.sqlite3` with length-prefixed TLV SHA-256 commitments and produces Ed25519-signed checkpoints binding the chain head to the digests of `halt.sealed` and `halt-epochs.sealed`. Paired witnesses (phone and CLI; native macOS desktop witness support is tracked as a follow-up) and an optional external anchor store the newest verified checkpoint and alarm on rollback, fork, or unsigned authority changes. The guarantee is bounded to the newest checkpoint a witness or anchor persisted: entries written after that checkpoint and lost in a rollback stay undetected, and an attacker who holds `vault.key` and controls the running host can sign new extensions from that point on.
 
 The 256-bit key is a separate 0600 file outside the data directory, loaded into the API and worker memory. Encrypting a backup of the state directory is useful only if the attacker does not also obtain this key. Back up the key separately through an owner-controlled channel; losing it loses the recording. The local development layout is not a protected production key management system.
 
@@ -1029,10 +1031,7 @@ answer that the host had already handed to a session's worker when the change
 took effect may still be typed after it, while the worker's control lease and
 its checks of the dialog hold; the restart of the host does not cancel it. A
 rollback to exactly the earlier rules and profiles brings their verdicts back,
-as it brings back their replay result. The host does not detect a replayed older copy of its sealed
-state: restoring `halt-epochs.sealed` from an older copy, alone or together with
-`halt.sealed`, can make a verdict reached before a later halt applicable again,
-as restoring an older `halt.sealed` lifts a halt. A dialog that was
+as it brings back their replay result. Startup reconciliation compares `halt.sealed` and `halt-epochs.sealed` against `audit_chain`. A rolled-back or deleted `halt.sealed` causes the host to reinstate the union of active halts and hold permission reuse and autonomous release (`halt-rollback`). A rolled-back `halt-epochs.sealed` causes the host to remint every epoch with strictly higher generations and hold (`epoch-rollback`), retiring every earlier verdict. Restoring `evidence.sqlite3` and both sealed files together to an older consistent backup is detected at startup when an external anchor holds a newer checkpoint (`anchor-regression`) and on the next refresh by any paired witness that verified a newer checkpoint (`seq-regressed` or `head-diverged`). Legitimate disaster recovery uses the owner-acknowledged restore ceremony (`audit declare-restore` or `POST /api/audit/restore/declare` followed by `POST /api/audit/restore/ack`), which advances `restoreEpoch`, engages a host halt, remints every epoch, and records each witness's lost head. A rollback that discards only state written after the newest persisted witness or anchor checkpoint is not detected. A dialog that was
 pending is handed to the agent again after the release and decided from the
 evidence of that time. A host halt, or a halt record that the host cannot
 read, also holds every reviewer launch of a replay. A headless call that

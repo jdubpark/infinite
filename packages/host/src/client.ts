@@ -32,6 +32,8 @@ import { handleRoutingClientCommand } from "./routing-cli.js";
 import { assertPilotOptionScope, handleSearchClientCommand, PILOT_OPTIONS } from "./search-cli.js";
 import { handleSignalClientCommand } from "./signal-cli.js";
 import { handleHaltClientCommand } from "./halt-cli.js";
+import { handleAuditClientCommand, verifyCliWitness } from "./audit-cli.js";
+import type { MeAudit } from "@infinite/remote";
 import { handleEgressClientCommand } from "./egress.js";
 import { handleGoalControlCommand, START_OPTIONS } from "./goal-cli.js";
 import { handleGoalClientCommand } from "./objective-cli.js";
@@ -45,7 +47,7 @@ import { handleUsageInterruptedCommand, handleUsageRepairsCommand } from "./repa
 import { formatFuseLines } from "./fuse/format.js";
 import { handleTuiClientCommand } from "./tui-bridge.js";
 
-type Me = { role: string; capabilities?: { workspaceMirror?: number; mirrorForget?: number }; machine?: { label?: string }; nativeUi?: string[]; execution?: { laptop: boolean; cloudHandoff: boolean }; terminal?: { stream: boolean; raw: boolean; duplex?: boolean; snapshot?: boolean; control?: boolean }; projects: { id: string; name: string }[] };
+type Me = { role: string; audit?: MeAudit; capabilities?: { workspaceMirror?: number; mirrorForget?: number }; machine?: { label?: string }; nativeUi?: string[]; execution?: { laptop: boolean; cloudHandoff: boolean }; terminal?: { stream: boolean; raw: boolean; duplex?: boolean; snapshot?: boolean; control?: boolean }; projects: { id: string; name: string }[] };
 const providers = new Set(["claude", "codex", "grok", "opencode", "antigravity"]);
 const providerNames: Record<string, string> = { claude: "Claude Code", codex: "Codex", grok: "Grok", opencode: "OpenCode", antigravity: "Antigravity" };
 const PROJECT_ID = /^[a-z0-9-]{1,80}$/;
@@ -492,9 +494,9 @@ async function attach(api: ReturnType<typeof createClientApi>, config: ClientCon
     if (process.stdout.isTTY) process.stdout.write("\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l\x1b[?25h\x1b[0m\r\n");
   }
 }
-const CLIENT_COMMANDS = new Set(["pair", "resume", "monitor", "recover", "projects", "start", "mission", "board", "tui", "decisions", "swarm", "open", "understand", "list", "usage", "cost", "evidence", "fuse", "resources", "close", "sync", "pull", "team", "repo", "add", "new", "routine", "autonomy", "routing", "signal", "halt", "egress", "permissions", "goal", "eval", "duels", "search"]);
+const CLIENT_COMMANDS = new Set(["pair", "resume", "monitor", "recover", "projects", "start", "mission", "board", "tui", "decisions", "swarm", "open", "understand", "list", "usage", "cost", "evidence", "fuse", "resources", "close", "sync", "pull", "team", "repo", "add", "new", "routine", "autonomy", "routing", "signal", "halt", "audit", "egress", "permissions", "goal", "eval", "duels", "search"]);
 export interface ParsedClientArgs { command: string; args: string[]; options: Record<string, string | boolean>; includes: string[] }
-const CLIENT_STRING_OPTIONS = new Set(["--client-config", "--project", "--workspace", "--title", "--token-file", "--machine", "--access-id", "--access-secret-file", "--output", "--prd", "--provider", "--setup-json", "--check-json", "--linear-team", "--linear-project", "--handoff", "--request-id", "--pending", "--head", "--processes-stopped", "--identity", "--revision", "--file", "--relationship", "--delivery", "--source", "--repository", "--base-branch", "--merge-method", "--teamwork", "--permissions", "--permission-scope", "--permission-limit", "--role", "--autonomy", "--profile", "--run", "--by", "--sources", "--days", "--judge", "--pairs", "--judge-minutes", "--member", "--issue", "--commit", "--at", "--reason", "--withdraw", "--goal", "--mission", "--kind", "--task", "--since", "--direction", "--note", "--set", "--limit", "--before", "--after", "--version", "--evaluator", "--routing", "--routing-value", "--routing-contributor", "--routing-points", ...PILOT_OPTIONS]);
+const CLIENT_STRING_OPTIONS = new Set(["--client-config", "--project", "--workspace", "--title", "--token-file", "--machine", "--access-id", "--access-secret-file", "--output", "--prd", "--provider", "--setup-json", "--check-json", "--linear-team", "--linear-project", "--handoff", "--request-id", "--pending", "--head", "--processes-stopped", "--identity", "--revision", "--file", "--relationship", "--delivery", "--source", "--repository", "--base-branch", "--merge-method", "--teamwork", "--permissions", "--permission-scope", "--permission-limit", "--role", "--autonomy", "--profile", "--run", "--by", "--sources", "--days", "--judge", "--pairs", "--judge-minutes", "--member", "--issue", "--commit", "--at", "--reason", "--withdraw", "--goal", "--mission", "--kind", "--task", "--since", "--direction", "--note", "--set", "--limit", "--before", "--after", "--version", "--evaluator", "--routing", "--routing-value", "--routing-contributor", "--routing-points", "--restore-id", "--confirm", "--reasons", ...PILOT_OPTIONS]);
 const CLIENT_BOOLEAN_OPTIONS = new Set(["--pilot", "--detach", "--host", "--json", "--local-ui", "--takeover", "--laptop", "--cloud", "--stop", "--status", "--apply", "--force", "--watch", "--yes", "--logs", "--board", "--all", "--clear-direction", "--wrong", "--rejected", "--raised", "--keep-paused", "--no-mouse", "--public"]);
 export function clientCommandCandidate(args: readonly string[]): string | undefined {
   for (let index = 0; index < args.length; index++) {
@@ -784,8 +786,21 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
     const path = resolve(String(options["--client-config"] ?? process.env.INFINITE_CLIENT_CONFIG ?? join(homedir(), ".config/infinite/client.json")));
     if (command === "list" && !existsSync(path) && !options["--client-config"] && !process.env.INFINITE_CLIENT_CONFIG) return false;
     const config = command === "pair" ? await pairingConfig(positional, options) : loadConfig(path);
-    const api = createClientApi(config);
-    transport = api.transport;
+    const rawApi = createClientApi(config);
+    transport = rawApi.transport;
+    const api = command === "audit" ? rawApi : {
+      ...rawApi,
+      json: async <T>(reqPath: string, body?: unknown, signal?: AbortSignal, headers?: Record<string, string>, method?: string, timeoutMs?: number): Promise<T> => {
+        const result = await rawApi.json<T>(reqPath, body, signal, headers, method, timeoutMs);
+        if (reqPath === "/me" && result && typeof result === "object" && "audit" in result) {
+          const meRes = result as unknown as { role?: "owner" | "controller" | "viewer"; audit?: MeAudit };
+          if (meRes.role && meRes.audit) {
+            await verifyCliWitness({ configPath: path, config, api: rawApi, role: meRes.role, audit: meRes.audit }).catch(() => {});
+          }
+        }
+        return result;
+      },
+    };
     if (command === "pair") {
       const me = await api.json<Me>("/me");
       if (!me.terminal?.stream) throw new Error("Upgrade the host before pairing this native CLI");
@@ -813,6 +828,7 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
     if (command === "search") return await handleSearchClientCommand(positional, options, api);
     if (command === "signal") return await handleSignalClientCommand(positional, options, api);
     if (command === "halt") return await handleHaltClientCommand(positional, options, api);
+    if (command === "audit") return await handleAuditClientCommand(positional, options, api, path, config);
     if (command === "egress") return await handleEgressClientCommand(positional, options, api);
     if (command === "goal" && ["record", "verdicts", "relay"].includes(positional[0]!) && !START_OPTIONS.goal.some(name => name in options)) return await handleGoalClientCommand(positional, options, api);
     if (command === "goal") return await handleGoalControlCommand(positional, options, api, (groups, id) => resolveMissionProject(groups, id, process.cwd(), directory => boundTeamProject(config, path, directory)));

@@ -80,6 +80,13 @@ questions. `infinite team status TEAM_ID` prints that team's decisions and
 Jevcode summary, wrapped to the terminal width. Each open decision shows the
 `infinite team answer` command that answers it.
 
+When the team has run a search, `infinite team status TEAM_ID` also prints a
+`SEARCHES` section. For each task it gives the state of the search, then one
+line per attempt with the attempt's profile, its result and the winner. The
+phone's team screen lists the same lines under "Search attempts" on the Tasks
+tab. On the Agents tab, each agent that has started shows "Sprite" or "Host" to
+say where it runs.
+
 In an interactive terminal, `infinite team watch TEAM_ID` opens the team in the
 [native CLI workbench](cli.md#native-cli-workbench), on its board or, with
 `--logs`, on its live agents. The workbench has its own keys, which
@@ -2836,6 +2843,15 @@ A routine cannot start a standing goal, and a standing goal refuses `maxRuns`.
 Every cycle passes the whole objective, so a standing goal's objective must fit
 in 24,000 bytes of UTF-8; a longer one is refused with
 `standing-objective-too-large`. The host never cuts the owner's text.
+
+The owner can also create a standing goal on the phone. The New goal screen has
+a "Keep going" checkbox, which is off by default. When it is on, the form asks
+for the minutes between cycle starts, shows the daily and weekly spending
+limits of the workspace and the host, and warns when neither has one. A new
+standing goal cannot start until the host has reported those limits. The form
+sends `standing` with `cadenceMinutes` and leaves out `maxRuns`. If the project
+is supervised, the form shows the host's refusal. Between cycles, the goal
+screen shows when the next cycle starts, or that it is due.
 
 The first cycle starts when the goal is created. Each later cycle starts at the
 later of two times: the previous cycle's start plus `cadenceMinutes`, and the

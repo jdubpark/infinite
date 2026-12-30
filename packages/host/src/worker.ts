@@ -839,20 +839,20 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
         session.team.memberId !== teamRequest.assignment.memberId || session.team.revision !== teamRequest.assignment.revision ||
         session.team.role !== teamRequest.assignment.role || session.team.taskId !== teamRequest.assignment.taskId))
       throw new Refusal("unsupported");
+    const echoed = beforeEcho && spriteKeyEcho(beforeEcho, screen(), keys[0]);
     if (pty instanceof SpritePty) {
       if (generation === undefined || generation !== pty.answerGeneration || !pty.writesNow) throw new Refusal("prompt-changed");
-      const echoed = beforeEcho && spriteKeyEcho(beforeEcho, screen(), keys[0]);
-      if (reviewedScreen ? !unchanged() && !echoed : screenPrompt()) throw new Refusal("prompt-changed");
-    }
+      if (reviewedScreen && !unchanged() && !echoed) throw new Refusal("prompt-changed");
+    } else if (beforeEcho && screen() !== beforeEcho && !echoed) throw new Refusal("prompt-changed");
     if (teamRequest && reviewedScreen && !showsReviewed(screenPrompt())) throw new Refusal("prompt-changed");
-    if ((teamRequest || provider === "codex") && !reviewedScreen && screenPrompt()) throw new Refusal("prompt-changed");
+    if (!reviewedScreen && screenPrompt()) throw new Refusal("prompt-changed");
   };
   answering = prompt.id;
   try {
     let result: AnswerResult = "still-open";
     if (yesNo) {
       beforeWrite();
-      const beforeEcho = delivery ? screen() : undefined;
+      const beforeEcho = screen();
       write(keys[0], false);
       await sleep(40);
       beforeWrite(true, beforeEcho);
@@ -900,7 +900,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
           for (const until = Math.min(Date.now() + 1000, started + 2700); pty instanceof SpritePty && pty.online && !pty.writesNow && Date.now() < until; ) await sleep(20);
           if (pty instanceof SpritePty && pty.screenCursor !== drawn) throw new Refusal("prompt-changed", "The Sprite screen changed while feedback was waiting.");
           beforeWrite(false);
-          if (plainClaudeNotice && attention.prompt) throw new Refusal("prompt-changed");
+          if (attention.prompt && attention.prompt.id !== prompt.id) throw new Refusal("prompt-changed");
           write((terminal.modes.bracketedPasteMode ? `\x1b[200~${answerText}\x1b[201~` : answerText) + "\r", true);
           typed = true;
         } catch (error) {

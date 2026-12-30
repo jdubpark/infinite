@@ -76,7 +76,7 @@ export const LIST_WAIT_REASONS = 16;
 export type TeamListMember = Pick<ViewMember, "memberId" | "sessionId" | "role" | "revision" | "title" | "status" | "taskId" | "provider"
   | "startedAt" | "reportedAt" | "lastActivityAt" | "spinnerOnlySince" | "pendingLimit" | "stalledAt" | "stoppedReason"> & {
   modelProfile?: Pick<TeamModelProfile, "label" | "provider" | "tier">;
-  usage?: Pick<UsageTotals, "cost">;
+  usage?: Pick<UsageTotals, "cost" | "messages" | "pricing">;
 };
 export type TeamListTask = Pick<ViewTask, "id" | "title" | "status" | "paths" | "dependsOn" | "memberId" | "changedPaths" | "ownerRating">;
 
@@ -103,7 +103,7 @@ function memberRow(member: ViewMember): TeamListMember {
   return {
     memberId, sessionId, role, revision, title, status, taskId, provider, startedAt, reportedAt, lastActivityAt, spinnerOnlySince, pendingLimit, stalledAt, stoppedReason,
     modelProfile: modelProfile && { label: modelProfile.label, provider: modelProfile.provider, tier: modelProfile.tier },
-    usage: usage && { cost: usage.cost },
+    usage: usage && { cost: usage.cost, messages: usage.messages, pricing: usage.pricing },
   };
 }
 

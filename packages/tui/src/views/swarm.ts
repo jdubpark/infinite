@@ -209,7 +209,7 @@ function drawWall(frame: SwarmFrame, rect: Rect, rows: readonly SwarmRow[]): voi
     const inner = insetRect(tile, 1);
     const flags = [...agentFlags([agent]), agent.earlier ? "earlier" : ""].filter(Boolean).join(" ");
     drawSplitRow(grid, inner, inner.y, formatAgentState(agent.state, theme).text, stateStyle(agent.state, frame), flags, tone(theme.styles.needsYou), base);
-    drawSplitRow(grid, inner, inner.y + 1, agent.title, base, agent.costUsd === undefined ? "not measured" : formatMeasuredCost(agent.costUsd), muted, base);
+    drawSplitRow(grid, inner, inner.y + 1, agent.title, base, agent.costUsd === undefined ? "not measured" : formatMeasuredCost(agent.costUsd, agent.unmeasured), muted, base);
     drawSplitRow(grid, inner, inner.y + 2, `tool: ${agent.tool ?? "—"}`, agent.tool ? base : muted, agent.stage ? STAGE_LABEL[agent.stage] : "", muted, base);
   });
 }

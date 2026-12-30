@@ -1,9 +1,9 @@
-import { approvalOwner } from "./approval.js";
+import { approvalOwner, reviewed } from "./approval.js";
 import {
   AGENT_STATES, STAGES,
   type Agent, type AgentState, type Ghost, type Hold, type MissionSwarm, type QuietUnit, type RoleCode, type Stage,
   type Swarm, type SwarmInput, type SwarmMember, type SwarmMission, type SwarmModel, type SwarmSession,
-  type SwarmTeam, type SwarmTask, type TeamSwarm, type Terminal, type TeamStatus, type Unit,
+  type SwarmTeam, type SwarmTask, type SwarmUsage, type TeamSwarm, type Terminal, type TeamStatus, type Unit,
 } from "./types.js";
 
 type Attention = NonNullable<SwarmSession["attention"]>;
@@ -60,6 +60,13 @@ function orderWaitReasons<T extends { kind: string }>(reasons: readonly T[]): T[
 
 const timeOf = (iso: string | undefined) => (iso === undefined ? 0 : Date.parse(iso) || 0);
 const isFault = (attention?: Attention) => attention?.state === "recording-error" || attention?.state === "unavailable";
+const unpriced = (usage?: SwarmUsage) => (usage?.pricing?.unknown ?? 0) > 0;
+const costOf = (usage?: SwarmUsage) => (unpriced(usage) && usage!.pricing!.unknown >= (usage!.messages ?? 0) ? undefined : usage?.cost);
+const unmeasuredIn = (usage: SwarmTeam["usage"], agents: { usage?: SwarmUsage }[]) =>
+  (usage?.unmeasuredMembers ?? 0) + Math.max(agents.filter(agent => unpriced(agent.usage)).length, unpriced(usage?.total) ? 1 : 0);
+
+export const takesAnswers = (mission: SwarmMission): boolean =>
+  mission.canAnswerPaused === true || ["planning", "working", "needs-input"].includes(mission.status);
 
 function memberState(status: string, attention: Attention | undefined, owner: Owner): AgentState {
   const state = attention?.state;
@@ -79,7 +86,7 @@ function coordinatorState(status: "running" | "waiting" | "stopped", session?: S
   if (status === "stopped") return "stopped";
   const attention = session?.attention;
   if (!attention) return status === "running" ? "working" : "waiting";
-  if (attention.state === "needs-you") return "needs-you";
+  if (attention.state === "needs-you") return reviewed(attention.prompt) ? "in-review" : "needs-you";
   if (isFault(attention)) return "fault";
   if (attention.state === "working") return "working";
   return "waiting";
@@ -88,7 +95,7 @@ function coordinatorState(status: "running" | "waiting" | "stopped", session?: S
 function soloState(session: SwarmSession): AgentState {
   if (session.status === "starting") return "queued";
   const attention = session.attention;
-  if (attention?.state === "needs-you") return "needs-you";
+  if (attention?.state === "needs-you") return reviewed(attention.prompt) ? "in-review" : "needs-you";
   if (attention?.state === "working") return "working";
   if (isFault(attention)) return "fault";
   return "waiting";
@@ -112,9 +119,10 @@ const stageIndex = (stage: Stage | undefined) => (stage === undefined ? STAGES.l
 function sessionAgent(args: {
   id: string; swarmId: string; unitId?: string; projectId?: string; role: RoleCode; stage?: Stage; state: AgentState; earlier: boolean;
   session?: SwarmSession; title: string; provider: string; providerCapabilities?: SwarmInput["providerCapabilities"];
-  model?: string; tier?: "light" | "strong"; taskId?: string; costUsd?: number;
+  model?: string; tier?: "light" | "strong"; taskId?: string; usage?: SwarmUsage;
 }): Agent {
   const attention = args.session?.attention;
+  const costUsd = costOf(args.usage);
   return {
     id: args.id,
     sessionId: args.session?.id,
@@ -137,7 +145,8 @@ function sessionAgent(args: {
     tool: attention?.lastTool?.tool,
     lastActivityAt: attention?.lastActivityAt,
     since: attention?.since,
-    costUsd: args.costUsd,
+    costUsd,
+    unmeasured: costUsd === undefined || unpriced(args.usage) ? 1 : 0,
   };
 }
 
@@ -156,7 +165,7 @@ function memberAgent(
     id: member.memberId, swarmId, unitId: team.id, projectId: team.projectId, role: role.code, stage: role.stage,
     state: memberState(member.status, attention, owner), earlier: member.revision !== team.revision, session,
     title: member.title, provider: member.provider ?? team.provider, providerCapabilities, model: member.modelProfile?.label,
-    tier: member.modelProfile?.tier, taskId: member.taskId, costUsd: member.usage?.cost,
+    tier: member.modelProfile?.tier, taskId: member.taskId, usage: member.usage,
   });
   return {
     ...agent,
@@ -231,7 +240,7 @@ function buildUnit(args: {
     dependsOn,
     waiting,
     costUsd: team.usage?.total.cost,
-    unmeasured: team.usage?.unmeasuredMembers ?? 0,
+    unmeasured: unmeasuredIn(team.usage, team.members),
     goalCycle: team.goal?.cycle,
     createdAt: team.createdAt,
     lastActivityAt: lastActivity(team),
@@ -311,7 +320,7 @@ export function buildSwarm(input: SwarmInput): SwarmModel {
         provider: coordinatorSession?.provider ?? mission.lineup?.coordinator.provider ?? "",
         providerCapabilities: input.providerCapabilities,
         model: mission.lineup?.coordinator.label, tier: mission.lineup?.coordinator.tier,
-        costUsd: coordinatorSession?.usage?.cost,
+        usage: coordinatorSession?.usage,
       }),
       sessionId: mission.coordinator.sessionId,
     } : undefined;
@@ -320,16 +329,17 @@ export function buildSwarm(input: SwarmInput): SwarmModel {
       live: (coordinator !== undefined && mission.coordinator?.status !== "stopped") || units.some(unit => unit.live),
       coordinator, units, ghosts,
       waiting: 0, costUsd: mission.usage?.total.cost, createdAt: mission.createdAt,
-      unmeasured: mission.usage?.unmeasuredMembers ?? units.reduce((sum, unit) => sum + unit.unmeasured, 0),
+      unmeasured: mission.usage ? unmeasuredIn(mission.usage, [coordinatorSession ?? {}, ...units.flatMap(unit => teamsById.get(unit.id)?.members ?? [])])
+        : units.reduce((sum, unit) => sum + unit.unmeasured, 0),
     };
-    const openMissionDecisions = mission.decisions.filter(decision => decision.answer === undefined).length;
+    const openMissionDecisions = takesAnswers(mission) ? mission.decisions.filter(decision => decision.answer === undefined).length : 0;
     swarm.waiting = waitingOn(swarm, openMissionDecisions);
     built.push(swarm);
   }
 
   for (const team of input.teams) {
     if (team.missionId !== undefined && missions.has(team.missionId)) continue;
-    const unit = buildUnit({ team, swarmId: team.id, sessions, managed: false, dependsOn: [], providerCapabilities: input.providerCapabilities });
+    const unit = buildUnit({ team, swarmId: team.id, sessions, managed: team.missionId !== undefined, dependsOn: [], providerCapabilities: input.providerCapabilities });
     const swarm: TeamSwarm = {
       id: team.id, kind: "team", title: team.title, live: unit.live, units: [unit],
       waiting: 0, costUsd: team.usage?.total.cost, createdAt: team.createdAt,
@@ -343,14 +353,14 @@ export function buildSwarm(input: SwarmInput): SwarmModel {
     .filter(session => (session.status === "running" || session.status === "starting") && !session.archivedAt && !session.managedBy && !memberSessions.has(session.id))
     .map(session => sessionAgent({
       id: session.id, swarmId: "solo", projectId: session.projectId, role: "SO", state: soloState(session), earlier: false, session,
-      title: session.title, provider: session.provider, providerCapabilities: input.providerCapabilities, costUsd: session.usage?.cost,
+      title: session.title, provider: session.provider, providerCapabilities: input.providerCapabilities, usage: session.usage,
     }));
   if (loose.length > 0) {
     built.push({
       id: "solo", kind: "solo", title: "solo", live: true, loose,
       waiting: loose.filter(agent => agent.state === "needs-you").length,
       costUsd: loose.reduce((sum, agent) => sum + (agent.costUsd ?? 0), 0),
-      unmeasured: loose.filter(agent => agent.costUsd === undefined).length,
+      unmeasured: loose.reduce((sum, agent) => sum + agent.unmeasured, 0),
       createdAt: new Date(input.now).toISOString(),
     });
   }
@@ -363,7 +373,11 @@ export function buildSwarm(input: SwarmInput): SwarmModel {
   const held = input.missions
     .filter(mission => HELD_MISSION_STATUSES.includes(mission.status) && missionSwarms.get(mission.id)?.live === false)
     .sort((a, b) => timeOf(b.createdAt) - timeOf(a.createdAt) || a.id.localeCompare(b.id))
-    .map(({ id, title, status, stopReason, repoProjectIds = [] }) => ({ id, title, status, repoProjectIds, ...(stopReason ? { stopReason } : {}) }));
+    .map(({ id, title, status, stopReason, repoProjectIds = [] }) => {
+      const { waiting, costUsd, unmeasured } = missionSwarms.get(id) as MissionSwarm;
+      return { id, title, status, repoProjectIds, waiting, costUsd, unmeasured, ...(stopReason ? { stopReason } : {}) };
+    });
+  const shown = [...live, ...held];
 
   const cutoff = input.now - QUIET_WINDOW_MS;
   const quietAll = built
@@ -390,13 +404,13 @@ export function buildSwarm(input: SwarmInput): SwarmModel {
     totals: {
       byState,
       agents: agentCount,
-      waitingOnPerson: live.reduce((sum, swarm) => sum + swarm.waiting, 0),
+      waitingOnPerson: shown.reduce((sum, swarm) => sum + swarm.waiting, 0),
       slots: {
         running: units.reduce((sum, unit) => sum + (unit.workers?.running ?? 0), 0),
         limit: units.reduce((sum, unit) => sum + (unit.workers?.limit ?? 0), 0),
       },
-      costUsd: live.reduce((sum, swarm) => sum + (swarm.costUsd ?? 0), 0),
-      unmeasured: live.reduce((sum, swarm) => sum + swarm.unmeasured, 0),
+      costUsd: shown.reduce((sum, swarm) => sum + (swarm.costUsd ?? 0), 0),
+      unmeasured: shown.reduce((sum, swarm) => sum + swarm.unmeasured, 0),
     },
   };
 }

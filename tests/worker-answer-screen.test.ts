@@ -5,15 +5,12 @@ import type { ControlLease, Receipt } from "../packages/host/src/types.js";
 import { waitFor } from "./helpers.js";
 import { fixture } from "./terminal-worker-fixture.js";
 
-const longerPauses = "const start=setTimeout;globalThis.setTimeout=(run,ms,...rest)=>start(run,ms===40?400:ms===150?1500:ms,...rest)";
-process.env.NODE_OPTIONS = `${process.env.NODE_OPTIONS ?? ""} --import=data:text/javascript,${encodeURIComponent(longerPauses)}`;
-
 type Worker = Awaited<ReturnType<typeof fixture>>;
 const phone = { id: "phone", label: "Phone" }, laptop = { id: "laptop", label: "Laptop" };
 const dialog = (command: string) => ["Bash command", command, "", "Do you want to proceed?", "› 1. Yes", "  2. No, and tell Claude what to do differently (esc)"];
 
-async function answerFirst(pages: string[][], choice: { option: number; text?: string }, meanwhile?: (worker: Worker, leaseId: string, promptId: number) => Promise<unknown>) {
-  const worker = await fixture("demo");
+async function answerFirst(pages: string[][], choice: { option: number; text?: string }, meanwhile?: (worker: Worker, leaseId: string, promptId: number) => Promise<unknown>, waits?: Record<number, number>) {
+  const worker = await fixture("demo", "", undefined, { 40: 600, 150: 1200, ...waits });
   try {
     await worker.command(`queue ${JSON.stringify(pages)}`);
     const open = await waitFor(() => worker.call({ op: "state" }), state => Boolean(state.attention.prompt?.hash));
@@ -39,12 +36,23 @@ for (const [name, next] of Object.entries({
     { first: "prompt-changed", retry: ["uncertain", "refused"], typed: "" });
 });
 
+test("a release during the arrow keys stops the next arrow", { timeout: 30_000 }, async () => {
+  const menu = [...dialog("npm run check").slice(0, -1), "  2. Yes, and don't ask again", "  3. No, and tell Claude what to do differently (esc)"];
+  assert.deepEqual(await answerFirst([menu], { option: 2 }, async (worker, leaseId) => {
+    await waitFor(() => worker.call({ op: "state", screen: true }), state => state.screen.includes("QUEUE GOT"));
+    await worker.call({ op: "control", action: "release", actor: phone, leaseId });
+  }), { first: "control-lost", retry: ["uncertain", "refused"], typed: "\x1b[B" });
+});
+
 const text = "Use a dry run";
 const closed = (worker: Worker, promptId: number) => waitFor(async () => worker.events(), events => events.some(event => event.data.kind === "prompt-closed" && event.data.promptId === promptId));
 const held = { first: ["uncertain", "closed"], retry: ["uncertain", "closed"], typed: "" };
 
-test("feedback is held back when another dialog replaces the rejected one", { timeout: 30_000 }, async () => {
-  assert.deepEqual(await answerFirst([dialog("npm run check"), dialog("rm -rf build")], { option: 1, text }), held);
+test("feedback is held back when another dialog is on the screen before attention holds it", { timeout: 30_000 }, async () => {
+  assert.deepEqual(await answerFirst([dialog("npm run check"), dialog("rm -rf build")], { option: 1, text }, async worker => {
+    const kinds = await waitFor(async () => worker.events().map(event => event.data.kind), all => all.includes("answer"));
+    assert.equal(kinds.slice(0, kinds.indexOf("answer")).filter(kind => kind === "prompt-open").length, 1, "attention held the new dialog before the feedback was checked");
+  }, { 1000: 6000 }), held);
 });
 
 test("feedback is held back when a hook announces another request after the dialog closed", { timeout: 30_000 }, async () => {

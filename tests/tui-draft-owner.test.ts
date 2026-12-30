@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { localDraftStore } from "../packages/host/src/client-draft-store.js";
 import { runWorkbenchLoop } from "../packages/tui/src/runtime/runner.js";
+import type { LocalDraftRecord } from "../packages/tui/src/state/composer.js";
 import { decisionTargetKey } from "../packages/tui/src/state/decision-queue.js";
 import type { QueueDecision, WorkbenchState } from "../packages/tui/src/state/types.js";
 import { openPanels, SESSION, team, TEAM_A } from "./fixtures/tui-panels.js";
@@ -174,6 +175,46 @@ test("only a receipt that knows what happened settles a retried answer", async t
   const ids = ui.posts().map(post => post.requestId);
   assert.deepEqual([ids[1], ids[2], ids[3] === ids[0]], [ids[0], ids[0], false]);
   assert.equal(ui.posts()[3]!.text, "Use the staging host, please");
+});
+
+test("Ctrl+X in another session clears the text there and keeps the unconfirmed message of the first session", async t => {
+  const sessions = [SESSION, { ...SESSION, id: "sess-2", title: "Docs worker" }], drafts = new Map<string, LocalDraftRecord>();
+  const ui = await openPanels(t, {
+    view: { kind: "session", sessionId: SESSION.id, tab: "chat" },
+    get: path => path === "/sessions" ? { sessions } : sessions.find(item => path === `/sessions/${item.id}`),
+    post: () => { throw new Error("Connection lost"); },
+    draftStoreFactory: scope => ({
+      restore: () => drafts.get(scope),
+      save: next => { drafts.set(scope, next); return true; },
+      clear: () => { drafts.delete(scope); return true; },
+    }),
+  });
+  const posts = () => ui.requests.filter(request => request.method === "POST").map(request => (request.body as { requestId: string }).requestId);
+  const held = () => Object.values(ui.state().mutations.entries).map(entry => [entry.state, entry.requestId]);
+  const open = async (sessionId: string, key: "j" | "k") => {
+    ui.send(`${escape}\x1b[52;5u`);
+    await waitForCondition(() => ui.state().activeWorkspace === "sessions" && ui.state().sessions.items.length === 2);
+    ui.send(`${key}\r`);
+    await waitForCondition(() => {
+      const top = ui.state().navigationStack.at(-1);
+      return top?.kind === "deep" && top.view.kind === "session" && top.view.sessionId === sessionId;
+    });
+  };
+  ui.send("Run the checks\r");
+  await waitForCondition(() => held()[0]?.[0] === "uncertain");
+  const [requestId] = posts();
+  await open("sess-2", "j");
+  ui.send("iUpdate the docs");
+  await ui.shows("Update the docs", "check its result before sending again");
+  ui.send("\x18");
+  await waitForCondition(() => !ui.screen().includes("Update the docs"));
+  assert.ok(!ui.screen().includes("Ctrl+X in the composer releases it"), ui.screen());
+  ui.send("\x18");
+  assert.deepEqual(held(), [["uncertain", requestId]]);
+  await open(SESSION.id, "k");
+  ui.send("i\r");
+  await waitForCondition(() => posts().length === 2);
+  assert.deepEqual(posts(), [requestId, requestId]);
 });
 
 for (const [key, name] of [["\x18", "discarded"], ["\x12", "marked unsent"]] as const) {

@@ -74,3 +74,17 @@ test("a read, and a request that the host refused before it did anything, is not
     assert.match(reply.body.error, error);
   }
 });
+
+test("launch options that the host cannot use are refused with the reason", { timeout: 60_000 }, async t => {
+  const { host } = await demoSession(t);
+  for (const [options, error] of [
+    [{ provider: "claude", localUi: true }, /available for Codex and OpenCode/],
+    [{ provider: "claude", workspace: { cwd: "/srv/example", roots: ["/srv/example"], token: "a".repeat(64) } }, /requires the Codex native interface/],
+    [{ provider: "codex", localUi: true, nativeArgs: ["--unknown"] }, /Local Codex UI supports/],
+    [{ provider: "opencode", localUi: true, nativeArgs: ["--unknown"] }, /Local OpenCode UI supports/],
+  ] as const) {
+    const reply = await host.fetchApi("/sessions", "owner", { requestId: randomUUID(), projectId: "rehearsal", title: "Release notes", ...options });
+    assert.equal(reply.status, 400, JSON.stringify(reply.body));
+    assert.match(reply.body.error, error);
+  }
+});

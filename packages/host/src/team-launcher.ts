@@ -37,7 +37,7 @@ import type { RepositoryGraphResult } from "./repository-graphs.js";
 import { CommandStopUnconfirmed, TeamError, assertMemberReadOnly, assertMemberScope, memberContextPath, prepareMemberScratch, prepareMemberWorkspace, removeMemberWorkspace, teamOperationCommand, type CommandResult } from "./team-workspace.js";
 import { writeLaunchContext } from "./team-launch-context.js";
 import { hostProcesses, type ProcessTable, type ProcessWitness } from "./process-census.js";
-import { isReadOnlyPinnedScoutProvider, isSharedReadWorkspace, prepareSharedReadWorkspace, sharedReadStagingPath } from "./scout-workspace.js";
+import { isReadOnlyPinnedScoutProvider, isRenamedReadBase, isSharedReadWorkspace, prepareSharedReadWorkspace, sharedReadStagingPath } from "./scout-workspace.js";
 import { LaunchHeldError } from "./host-load.js";
 import { assignment, canReuseMemberPrompt, digest, permissionCoordinatorDecision, teamRunDirectory, timestamp, type TeamKernel } from "./team-kernel.js";
 import { applyLaunchHoldReason, commitProviderLimitSwitch, evaluateLaunchAdmission, evaluateLaunchAdmissionAsync, isDeferredWorkerMember, limitFallbackEligibility, resolveLaunchHoldReason, resolveProviderLimitLaunch, retargetForFallback, roleRoutingOptions } from "./team-diagnostics.js";
@@ -832,7 +832,7 @@ export class TeamLauncher {
       }
       pendingSwitch = gate.pendingSwitch;
       const provider = pendingSwitch?.fallback.provider ?? member.provider ?? run.provider;
-      if (member.role === "scout" && !run.replay && !isReadOnlyPinnedScoutProvider(provider) && isSharedReadWorkspace(run.workspace, member.cwd)) {
+      if (member.role === "scout" && !run.replay && isSharedReadWorkspace(run.workspace, member.cwd) && !(isReadOnlyPinnedScoutProvider(provider) && isRenamedReadBase(member.cwd))) {
         assertTeamExecutionIdentity(this.host.config, run, provider);
         this.host.assertRunPath(stored, run.workspace);
         const isolated = await prepareMemberWorkspace(run.workspace, member.memberId, member.baseCommit, this.host.prefixFor(run), undefined, { readOnly: true });

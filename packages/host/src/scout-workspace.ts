@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, realpathSync, renameSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync, renameSync } from "node:fs";
 import { rm as rmAsync } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import type { TeamCommand } from "./team-types.js";
@@ -26,14 +26,20 @@ export function isSharedReadWorkspace(workspace: string, cwd: string): boolean {
   return dirname(resolve(cwd)) === resolve(workspace, "..", "read-bases");
 }
 
+const renamedReadBases = new Map<string, { dev: number; ino: number }>();
+
+export function isRenamedReadBase(target: string): boolean {
+  const info = lstatSync(target, { throwIfNoEntry: false });
+  if (!info?.isDirectory()) return false;
+  const renamed = renamedReadBases.get(realpathSync(target));
+  return info.dev === renamed?.dev && info.ino === renamed.ino;
+}
+
 async function reuseReadBase(target: string, baseCommit: string, prefix: TeamCommand | undefined, signal: AbortSignal) {
   try {
-    const info = lstatSync(target);
-    if (info.isSymbolicLink() || !info.isDirectory() || !lstatSync(join(target, ".git")).isDirectory()) return undefined;
+    if (!isRenamedReadBase(target) || !lstatSync(join(target, ".git")).isDirectory()) return undefined;
     await assertMemberReadOnly(target, baseCommit, prefix, signal);
-    const current = lstatSync(target);
-    if (current.dev !== info.dev || current.ino !== info.ino) return undefined;
-    return realpathSync(target);
+    return isRenamedReadBase(target) ? realpathSync(target) : undefined;
   } catch (error) {
     signal.throwIfAborted();
     if (error instanceof TeamError && !["workspace-operation-failed", "read-only-role-changed-files"].includes(error.code)) throw error;
@@ -50,12 +56,16 @@ async function prepareReadBase(workspace: string, target: string, baseCommit: st
     await cloneMemberWorkspace(workspace, staging, baseCommit, prefix, signal, { readOnly: true });
     signal.throwIfAborted();
     try {
+      const { dev, ino } = lstatSync(staging);
       renameSync(staging, target);
       cleanup = false;
-      return realpathSync(target);
+      for (const path of renamedReadBases.keys()) if (!existsSync(path)) renamedReadBases.delete(path);
+      const published = realpathSync(target);
+      renamedReadBases.set(published, { dev, ino });
+      return published;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "EEXIST" && code !== "ENOTEMPTY") throw error;
+      if (code !== "EEXIST" && code !== "ENOTEMPTY" && code !== "ENOTDIR") throw error;
     }
   } catch (error) {
     if (error instanceof TeamError && error.code === "workspace-exists") cleanup = false;
@@ -66,7 +76,7 @@ async function prepareReadBase(workspace: string, target: string, baseCommit: st
       else await rmAsync(staging, { recursive: true, force: true }).catch(() => {});
     }
   }
-  return reuseReadBase(target, baseCommit, prefix, signal);
+  return undefined;
 }
 
 type ReadBasePreparation = {

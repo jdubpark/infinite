@@ -8,7 +8,7 @@ import { hostProcesses } from "../packages/host/src/process-census.js";
 import type { ReadOutput } from "../packages/host/src/read-request.js";
 import { isReadOnlyPinnedScoutProvider, prepareSharedReadWorkspace, sharedReadBasePath, sharedReadStagingPath } from "../packages/host/src/scout-workspace.js";
 import type { TeamCommand, TeamMember, TeamReport } from "../packages/host/src/team-types.js";
-import { prepareMemberWorkspace, removeTeamWorkspace, teamGitArgs, teamGitEnvironment, writeTeamContext } from "../packages/host/src/team-workspace.js";
+import { assertMemberReadOnly, prepareMemberWorkspace, removeTeamWorkspace, teamGitArgs, teamGitEnvironment, writeTeamContext } from "../packages/host/src/team-workspace.js";
 import type { Stored, TeamServiceOptions } from "../packages/host/src/teams.js";
 import type { Provider, TeamLaunchScope } from "../packages/host/src/types.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
@@ -62,13 +62,16 @@ function openPool(outputs: ReadOutput[], concurrency: number, provider: Provider
       id: `step-${i}`, title: `Module ${i}`, instructions: `Inspect module ${i} for callers.`, output,
     })),
   }] });
-  const running = (count: number, excluding?: string) => waitFor(async () => {
+  const scouts = async () => {
     await host.tick();
     await host.settle();
-    return host.stored.run.members.filter(member => member.role === "scout" && member.status === "running" && member.memberId !== excluding);
-  }, members => members.length === count, 30000);
+    return host.stored.run.members.filter(member => member.role === "scout");
+  };
+  const running = (count: number, excluding?: string) => waitFor(async () => (await scouts())
+    .filter(member => member.status === "running" && member.memberId !== excluding), members => members.length === count, 30000);
   const stop = async () => { await host.service.close(); await host.service.idle(); };
-  async function restartDuringPreparation(siblings: number, sharedRestoreDirectory: boolean) {
+  const reopen = async () => { await stop(); host = open(); };
+  async function reopenDuringPreparation(siblings: number, sharedRestoreDirectory: boolean) {
     const saved = await waitFor(async () => {
       await host.tick();
       const active = host.stored.run.members.filter(member => member.role === "scout" && member.status === "running");
@@ -103,7 +106,7 @@ function openPool(outputs: ReadOutput[], concurrency: number, provider: Provider
     assert.ok(readers.some(reader => reader.taskId === readClone.taskId), "restore attribution");
     return readers;
   }
-  return { f, workspace, root, commit, base, marker, headers, inspected, running, report, stop, restartDuringPreparation,
+  return { f, workspace, root, commit, base, marker, headers, inspected, running, scouts, report, stop, reopen, reopenDuringPreparation,
     close: async () => { await stop(); f.close(); } };
 }
 
@@ -216,21 +219,98 @@ test("cancelling every waiter drains staging and permits a fresh preparation", a
   assert.deepEqual(entries(parent), [commit]);
 });
 
-for (const dirty of [false, true]) {
-  test(`a competing checkout wins publication and the losing prefix clone is removed (dirty=${dirty})`, async t => {
+for (const competitor of ["checkout", "link"] as const) {
+  test(`a ${competitor} that appears during a preparation is refused and kept, and the prepared clone is removed`, async t => {
     const f = schedulerFixture();
     t.after(() => f.close());
     const { workspace } = f.run, commit = f.run.baseCommit!;
     const parent = join(workspace, "..", "read-bases"), target = join(parent, commit);
-    const winner = await prepareMemberWorkspace(workspace, "winner", commit, undefined, undefined, { readOnly: true });
-    const inode = lstatSync(winner).ino;
-    if (dirty) writeFileSync(join(winner, "unexpected.txt"), "external edit");
+    const other = await prepareMemberWorkspace(workspace, "other", commit, undefined, undefined, { readOnly: true });
     const pending = prepareSharedReadWorkspace(workspace, commit, { command: "env", args: [] });
     assert.equal(existsSync(target), false);
-    renameSync(winner, target);
-    assert.equal(await pending, dirty ? undefined : target);
+    if (competitor === "link") symlinkSync(other, target);
+    else renameSync(other, target);
+    const inode = lstatSync(target).ino;
+    assert.equal(await pending, undefined);
     assert.equal(lstatSync(target).ino, inode);
     assert.deepEqual(entries(parent), [commit]);
+  });
+}
+
+for (const origin of ["planted with a hidden edit", "planted with another worktree", "left by an earlier host process", "swapped after the host published it"] as const) {
+  test(`a shared checkout ${origin} is refused, although Git reports it clean, and stays as it was`, async t => {
+    const f = schedulerFixture();
+    t.after(() => f.close());
+    const { workspace } = f.run, target = (commit: string) => join(workspace, "..", "read-bases", commit);
+    writeFileSync(join(workspace, "source.txt"), "committed\n");
+    git(workspace, "add", "source.txt");
+    git(workspace, "commit", "-m", "Add a source file");
+    const commit = git(workspace, "rev-parse", "HEAD"), base = target(commit);
+    if (origin === "swapped after the host published it") {
+      assert.equal(await prepareSharedReadWorkspace(workspace, commit), base);
+      assert.equal(await prepareSharedReadWorkspace(workspace, commit), base, "the host's own checkout is reused");
+      renameSync(base, join(workspace, "..", "moved"));
+    } else mkdirSync(dirname(base));
+    const copy = await prepareMemberWorkspace(workspace, "copy", commit, undefined, undefined, { readOnly: true });
+    const edited = origin !== "left by an earlier host process";
+    if (edited) {
+      if (origin === "planted with another worktree") git(copy, "config", "core.worktree", workspace);
+      else git(copy, "update-index", "--skip-worktree", "source.txt");
+      writeFileSync(join(copy, "source.txt"), "planted\n");
+    }
+    renameSync(copy, base);
+    const { ino } = lstatSync(base);
+    await assertMemberReadOnly(base, commit);
+    for (const prefix of [undefined, { command: "env", args: [] }]) assert.equal(await prepareSharedReadWorkspace(workspace, commit, prefix), undefined);
+    assert.equal(lstatSync(base).ino, ino);
+    assert.equal(readFileSync(join(base, "source.txt"), "utf8"), edited ? "planted\n" : "committed\n");
+    assert.deepEqual(entries(dirname(base)), [commit]);
+  });
+}
+
+test("scouts launch in fresh isolated checkouts when a member planted the shared one", async t => {
+  const pool = openPool(["findings", "list"], 2);
+  t.after(pool.close);
+  const { workspace, root, base, commit } = pool;
+  mkdirSync(dirname(base));
+  const copy = await prepareMemberWorkspace(workspace, "copy", commit, undefined, undefined, { readOnly: true });
+  writeFileSync(join(copy, "planted.txt"), "planted\n");
+  writeFileSync(join(copy, ".git/info/exclude"), "planted.txt\n");
+  renameSync(copy, base);
+  await assertMemberReadOnly(base, commit);
+  for (const reader of await pool.running(2)) {
+    assert.equal(reader.cwd, join(root, "members", reader.memberId));
+    assert.equal(existsSync(join(reader.cwd, "planted.txt")), false);
+    assert.equal(git(reader.cwd, "rev-parse", "HEAD"), commit);
+  }
+  assert.equal(readFileSync(join(base, "planted.txt"), "utf8"), "planted\n");
+});
+
+for (const state of ["queued", "running"] as const) {
+  test(`a scout ${state} in a shared checkout of another host process ${state === "queued" ? "launches" : "is replaced"} in an isolated copy`, async t => {
+    const pool = openPool(["findings"], 1);
+    t.after(pool.close);
+    const { f, workspace, root, base, commit, headers } = pool;
+    const [first] = await waitFor(pool.scouts, scouts => scouts.some(scout => scout.status === state), 30000);
+    assert.equal(first!.cwd, base);
+    renameSync(base, join(root, "earlier"));
+    const prepare = `import { prepareSharedReadWorkspace } from ${JSON.stringify(new URL("../packages/host/src/scout-workspace.ts", import.meta.url).href)};
+      await prepareSharedReadWorkspace(...process.argv.slice(1));`;
+    execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", prepare, workspace, commit]);
+    await assertMemberReadOnly(base, commit);
+    await pool.reopen();
+    if (state === "running") {
+      f.config.teams!.stallMinutes = 5;
+      const [prior, next] = await waitFor(pool.scouts, scouts => scouts.length === 2, 30000);
+      f.config.teams!.stallMinutes = 60;
+      assert.equal(prior!.cwd, base, "a launched scout keeps its directory");
+      assert.equal(next!.stalledSourceMemberId, first!.memberId);
+    }
+    const [scout] = await pool.running(1, state === "running" ? first!.memberId : undefined);
+    assert.equal(scout!.cwd, join(root, "members", scout!.memberId));
+    assert.equal(git(scout!.cwd, "rev-parse", "HEAD"), commit);
+    assert.equal(headers.get(scout!.memberId), undefined);
+    assert.ok(existsSync(join(scout!.cwd, legacyContext)));
   });
 }
 
@@ -428,7 +508,7 @@ async function simulate(seed: number, fault?: Fault) {
         removed = true;
       } else {
         if (op.kind === "restore") {
-          readers = await pool.restartDuringPreparation(siblings, fault === "sharedRestoreDirectory");
+          readers = await pool.reopenDuringPreparation(siblings, fault === "sharedRestoreDirectory");
           published.set(commit, lstatSync(base).ino);
         } else {
           const prior = readers.at(-1)!;
@@ -448,7 +528,7 @@ async function simulate(seed: number, fault?: Fault) {
   } finally { await pool.close(); }
 }
 
-test("seeded scout checkout races, replacements and restarts reject production-path mutations", async t => {
+test("seeded scout checkout races, replacements and service reopens in one process reject production-path mutations", async t => {
   const seed = Number(process.env.SCOUT_WORKSPACE_SEED ?? 0x51c0);
   t.diagnostic(`SCOUT_WORKSPACE_SEED=${seed} ${JSON.stringify(schedule(seed))}`);
   await simulate(seed);

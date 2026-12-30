@@ -8,8 +8,9 @@ import { commandDigest } from "./objective-input.js";
 import { privateSearchAuthors, searchAuthorVisible } from "./team-search-visibility.js";
 import { pullRequestBranch, recoveryAuthorityGuidance, teamDeliveryBranch, UNREPORTED_ROLES } from "./team-prompts.js";
 import type { LinearService } from "./linear.js";
+import { isAncestorCommit } from "./team-carry.js";
 import { assertMemberReadOnly, prepareRecoveredWorkspace, removeVerificationWorkspace, TeamError, teamHead } from "./team-workspace.js";
-import { activeMember, automaticRecoveryLimit, commitId, deliveredAtRevision, digest, recoveriesUsed, type TeamKernel, teamRunDirectory, terminalPermissionCoordinator, timestamp } from "./team-kernel.js";
+import { activeMember, automaticRecoveryLimit, commitId, deliveredAtRevision, digest, ownerDeliveryRoute, recoveriesUsed, type TeamKernel, teamRunDirectory, terminalPermissionCoordinator, timestamp, unreportedDelivery } from "./team-kernel.js";
 import { runObjectiveNote, steerRunObjective } from "./objective-runs.js";
 import type { SpriteMemberWork } from "./sprites/member-work.js";
 import type { SpritesService } from "./sprites/service.js";
@@ -110,9 +111,11 @@ export function recoverableUnattributedResult(stored: Stored, pending: PendingOp
 }
 const deliverySettleMs = 2 * 60_000;
 export function missingDeliveryReportReason(run: TeamRun) {
-  return `The delivery agent exited without a valid structured report. ${run.goal || run.missionId || run.handoff || run.pullRequest ? "A person must look at the pull request."
-    : `The host does not know what it published. Two minutes after its end, \`infinite team reconcile-delivery ${run.id} "TEXT"\` starts another delivery agent, which inspects the branch and the pull request first.`}`;
+  return `The delivery agent exited without a valid structured report.${ownerDeliveryRoute(run, " The host does not know what it published. Two minutes after its end,") || " A person must look at the pull request."}`;
 }
+const openPullRequestRule = (run: TeamRun, report: TeamReport | undefined) => run.delivery?.mode !== "merge" || report?.kind !== "delivery-reconciliation" ||
+  report.disposition !== "pull-request" || report.baseHeadCommit !== run.baseCommit ? []
+  : [`The prior inspection found pull request ${report.pullRequestUrl} at this exact head. While ${run.delivery.baseBranch} is still at ${run.baseCommit}, do not report the "pull-request" disposition again, even where another instruction here asks for it. Wait for the required checks on that exact head. If they pass and the pinned delivery policy allows the merge, merge that pull request with the pinned method and head guard, and report the "delivery" kind. Otherwise do not merge it, and report blocked with the reason.`];
 export function deliveryBranchMatches(run: TeamRun, branch: string) {
   const recorded = pullRequestBranch(run) ?? (run.delivery?.mode === "merge" ? run.observedPullRequest?.branch : undefined);
   return recorded ? branch === recorded : branch === run.branch || branch === teamDeliveryBranch(run);
@@ -141,13 +144,14 @@ export class TeamRecovery {
       }
       const pending = stored.pending;
       const failedOperation = body.failedOperation;
-      const unavailable = () => new TeamError(409, "delivery-reconciliation-unavailable", "Delivery reconciliation requires a blocked, prepared team with settled delivery evidence and no active halt.");
+      const unavailable = () => new TeamError(409, "delivery-reconciliation-unavailable", "Delivery reconciliation requires a prepared team that is blocked, or paused before its delivery agent reported, with settled delivery evidence and no active halt.");
       if (pending && !failedOperation) throw unavailable();
       if (failedOperation && (!pending || pending.id !== failedOperation.pendingId))
         throw new TeamError(409, "delivery-reconciliation-operation-changed", "The pending operation changed. Refresh the team and inspect its current evidence.");
       if (failedOperation && failedOperation.headCommit !== run.headCommit)
         throw new TeamError(409, "delivery-reconciliation-head-changed", "The attestation must name the current reviewed head.");
-      if (run.status !== "blocked" || !stored.prepared || this.host.commands.has(id) || stored.halt) throw unavailable();
+      const unreported = unreportedDelivery(stored);
+      if (run.status !== "blocked" && (run.status !== "paused" || stored.ownerHalt?.haltId || !unreported) || !stored.prepared || this.host.commands.has(id) || stored.halt) throw unavailable();
       if (run.goal || run.missionId || run.handoff)
         throw new TeamError(409, "delivery-reconciliation-unavailable", "Only standalone teams can reconcile a delivery attempt.");
       if (run.stopReason || run.members.length >= 60)
@@ -173,15 +177,14 @@ export class TeamRecovery {
       if (failedOperation && !failedPendingEligible) throw unavailable();
       if (failedPendingEligible && recoveryAttempts >= automaticRecoveryLimit)
         throw new TeamError(409, "delivery-recovery-exhausted", "The team exhausted its delivery recovery allowance. Its failed operation and remote report remain retained.");
-      const unreported = Boolean(previous?.startedAt && !previous.report);
-      const retainedFailure = unreported || previous?.report?.kind === "blocked" || Boolean(reconciliation && reconciliation.disposition !== "pull-request" &&
+      const retainedFailure = unreported || previous?.report?.kind === "blocked" || Boolean(reconciliation && (reconciliation.disposition !== "pull-request" || run.recovery?.source.code === "delivery-recovery" && run.recovery.source.memberId === previous?.memberId) &&
         reconciliation.repository === run.delivery?.repository && deliveryBranchMatches(run, reconciliation.branch) && reconciliation.headCommit === run.headCommit);
       if (!attempt || !previous || previous.role !== "delivery" || previous.revision !== run.revision || previous.status !== "stopped" ||
           !retainedFailure || attempt.revision !== run.revision || !run.headCommit ||
           attempt.headCommit !== run.headCommit || previous.baseCommit !== run.headCommit || !run.branch)
         throw new TeamError(409, "delivery-reconciliation-unavailable", "The recorded delivery attempt does not identify a stopped delivery agent that reported blocked, or ended without a report, for the current reviewed head.");
-      if (run.deliveryReceipt || run.pullRequest)
-        throw new TeamError(409, "delivery-reconciliation-unavailable", "A recorded pull request or delivery receipt must be reconciled before starting another delivery attempt.");
+      if (run.deliveryReceipt || deliveredAtRevision(run) || run.pullRequest && (!run.pullRequest.branch || await isAncestorCommit(run.workspace, run.pullRequest.headCommit, run.headCommit, this.host.config.teams?.commandPrefix) !== true))
+        throw new TeamError(409, "delivery-reconciliation-unavailable", "A delivery receipt, or a recorded pull request that the reviewed head cannot update, must be reconciled before starting another delivery attempt.");
       if (run.members.some(member => member.status !== "stopped"))
         throw new TeamError(409, "delivery-reconciliation-unavailable", "Every team member must be confirmed stopped before delivery reconciliation.");
       if ((run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering", "uncertain"].includes(decision.status)))
@@ -224,6 +227,7 @@ export class TeamRecovery {
           "The prior no-publication report is historical, not current remote evidence. Before any write or publication, re-inspect the remote branch, any pull request, CI, and the pinned base head, then report a fresh structured result."] :
           ["Before any write or publication action, inspect the current remote branch, pull request, and CI state for this exact head."]),
         "Reuse an existing branch or pull request and report completed work; never create a duplicate pull request.",
+        ...openPullRequestRule(run, priorReport),
         "Keep the pinned delivery policy, repository, branch, base branch, reviewed head, required checks, and review unchanged. Do not bypass a denied action by switching credentials, tools, or routes. If required capability is still missing, stop and report the blocker. The host has not authorized a new credential or a broader permission.",
       ].join("\n\n");
       try {
@@ -623,7 +627,7 @@ export class TeamRecovery {
       run.recovery = { attempts, status: "exhausted", source: { code: "delivery-recovery", memberId: member.memberId, revision: member.revision,
         reportKind: report.kind, reason: "The same no-publication or owned-branch evidence repeated without progress.", at: timestamp() } };
       run.status = "blocked"; run.blockCode = "delivery-reconciliation-required";
-      run.reason = "Delivery inspection found no new remote evidence after the bounded recovery attempts. Review the retained reports before continuing.";
+      run.reason = "Delivery inspection found no new remote evidence after the bounded recovery attempts. Review the retained reports before continuing." + ownerDeliveryRoute(run, " Then");
       stored.halt = "block";
       this.host.event(stored, "Automatic delivery recovery stopped after repeated unchanged remote evidence; no publication was inferred or repeated.");
       this.host.save(stored); this.host.trackBlocked(stored);
@@ -641,6 +645,7 @@ export class TeamRecovery {
       `Prior attempt ${member.memberId} reported ${report.disposition} for exact reviewed head ${report.headCommit}, branch ${report.branch}, repository ${report.repository}, current base head ${report.baseHeadCommit}.`,
       `Its report is agent evidence, not host verification: ${JSON.stringify(report)}`,
       `Before any write or publication, inspect the current remote branch and PR again. Reuse the exact matching branch/PR; do not create a duplicate, rewrite an owned branch, force-push, or change credentials/tools.`,
+      ...openPullRequestRule(run, report),
     ].join("\n\n");
     this.host.prepareMember(stored, "delivery", undefined, feedback, next => {
       stored.deliveryAttempt = { memberId: next.memberId, revision: next.revision, headCommit: report.headCommit };

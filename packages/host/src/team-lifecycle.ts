@@ -6,7 +6,7 @@ import type { LinearService } from "./linear.js";
 import { TeamError } from "./team-workspace.js";
 import { putSealedReceipt, sealedReceiptDigest } from "./operation-receipt-helpers.js";
 import { HALT_CENSUS_MS, stopFenceLifted, type CommandFence, type TakenCensus } from "./team-command-fence.js";
-import { activeMember, commitId, digest, filesystemEntryExists, hasQueuedAnswer, heldStage, teamRunDirectory, timestamp, type TeamKernel } from "./team-kernel.js";
+import { activeMember, commitId, digest, filesystemEntryExists, hasQueuedAnswer, heldStage, ownerDeliveryRoute, teamRunDirectory, timestamp, type TeamKernel, unreportedDelivery } from "./team-kernel.js";
 import { heldWaiting } from "./team-mutations.js";
 import { completedChecks } from "./team-operations.js";
 import type { TeamIntent } from "./team-intent.js";
@@ -135,7 +135,7 @@ export class TeamLifecycle {
       return undefined;
     }
     if ((stored.pending && !verificationRecovery && !stopFenceLifted(stored)) || stored.deliveryAttempt || run.deliveryReceipt)
-      return new TeamError(409, "team-reconciliation-required", "This team requires workspace reconciliation. Inspect its evidence and start a new team rather than replaying uncertain work.");
+      return new TeamError(409, "team-reconciliation-required", !stored.pending && unreportedDelivery(stored) && ownerDeliveryRoute(run, "The delivery agent was stopped before it reported. Two minutes after its end,") || "This team requires workspace reconciliation. Inspect its evidence and start a new team rather than replaying uncertain work.");
     if (run.workspaceRemovedAt) return new TeamError(409, "team-workspace-removed", "This run's workspaces were removed under the retention policy; start a new run.");
     if (!stored.prepared || (run.status === "blocked" && !this.host.canResume(stored, undefined, true)))
       return new TeamError(409, "team-reconciliation-required", "This team requires workspace reconciliation. Inspect its evidence and start a new team rather than replaying uncertain work.");

@@ -488,6 +488,7 @@ test("a usage without a price is not measured, a mixed total is a lower bound, a
       run("mixed", [usage(1.5, 4, 0), usage(0.5, 4, 1), usage(0, 3, 3), undefined], usage(2, 11, 4)),
       run("sub", [usage(1, 4, 0), usage(0, 3, 3)], usage(1, 7, 3), { missionId: "m-1" }),
       run("old-host", [{ cost: 1.5 }, { cost: 0 }], { cost: 1.5 }),
+      run("old-rows", [{ cost: 1.5 }, { cost: 0 }], usage(1.5, 7, 3)),
     ],
     missions: [mission("m-1", { coordinator: { memberId: "c", sessionId: "s-coord", status: "running" }, usage: { total: usage(1, 9, 5), unmeasuredMembers: 0 } })],
   }));
@@ -498,8 +499,9 @@ test("a usage without a price is not measured, a mixed total is a lower bound, a
   assert.deepEqual([swarm("mixed"), agents("mixed")], [[2, 3], [[1.5, 0], [0.5, 1], [undefined, 1], [undefined, 1]]]);
   assert.deepEqual([swarm("m-1"), findUnit(model, "sub")?.unmeasured], [[1, 2], 1], "the mission counts the member of its team and its coordinator");
   assert.deepEqual([swarm("old-host"), agents("old-host")], [[1.5, 0], [[1.5, 0], [0, 0]]], "an older host sends no pricing");
+  assert.deepEqual([swarm("old-rows"), agents("old-rows")], [[1.5, 1], [[1.5, 0], [0, 0]]], "an older host sends the pricing of the total only");
   assert.deepEqual([swarm("solo"), findAgent(model, "s-free")?.costUsd, findAgent(model, "s-unpriced")?.costUsd], [[0, 1], 0, undefined]);
-  assert.deepEqual([model.totals.costUsd, model.totals.unmeasured], [4.5, 2 + 3 + 2 + 1]);
+  assert.deepEqual([model.totals.costUsd, model.totals.unmeasured], [6, 2 + 3 + 2 + 1 + 1]);
 });
 
 test("an evaluator member is drawn with its code in the review stage", () => {

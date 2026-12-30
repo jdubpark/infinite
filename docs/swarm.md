@@ -20,8 +20,11 @@ measured usage has no cost figure.
 - An **agent** is a team member, a mission coordinator, or a solo session.
 
 A unit is **live** while it works, waits for input, is paused, or still has an
-agent that is queued, working, waiting, or holding a prompt. Other runs are
-**quiet**. A quiet run inside a live mission keeps its
+agent that is queued, working, waiting, or holding a prompt. A blocked team
+outside a mission and a goal is also live, and it waits on its owner, even when
+none of its agents runs. It shows the block reason that the host recorded. A
+blocked team of a mission or a goal is shown through its mission or goal. Other
+runs are **quiet**. A quiet run inside a live mission keeps its
 place in that mission. Runs of swarms with nothing live move to a quiet group,
 where each stays for 72 hours after its host-recorded `lastActivityAt`
 timestamp (falling back on legacy hosts to the latest time its agents started,
@@ -47,7 +50,9 @@ group last. The phone and the CLI reorder that list for their own views.
 
 The count of work
 waiting on a person adds open team decisions outside missions and open mission
-decisions, so a run can wait on its owner while no agent holds a prompt.
+decisions, so a run can wait on its owner while no agent holds a prompt. A
+blocked team outside a mission and a goal adds one, unless an open decision or a
+held prompt already counts the same owner action.
 
 No state records completion, approval, or a merge. "Merge reported" is the
 delivery agent's report.

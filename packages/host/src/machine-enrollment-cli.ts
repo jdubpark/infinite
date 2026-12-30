@@ -26,6 +26,7 @@ import {
   isValidEd25519PublicKeyHex,
   remoteSocketUrl,
 } from "@infinite/remote/protocol";
+import { CheckpointSigner } from "./audit/checkpoint.js";
 import { SealedDeviceAuditLog } from "./device-audit.js";
 import { HostDeviceRegistry } from "./device-registry.js";
 import { readHostCliEnrollmentEndpoint } from "./device-routes.js";
@@ -84,6 +85,10 @@ export function runDeviceAddPublicKey(params: {
   if (!isValidEd25519PublicKeyHex(publicKey, nodeRemoteCrypto)) {
     throw new Error("Invalid or small-order Ed25519 public key");
   }
+  const checkpointPublicKey = new CheckpointSigner(params.key).publicKeyHex;
+  if (params.config.remote?.checkpointPublicKey && params.config.remote.checkpointPublicKey !== checkpointPublicKey) {
+    throw new Error("remote.checkpointPublicKey does not match the host audit signing key");
+  }
   const hostKey = params.config.remote?.enabled ? readHostIdentityKey(params.config) : undefined;
   const audit = new SealedDeviceAuditLog(params.config, params.key);
   const registry = new HostDeviceRegistry(params.config, params.key, { audit: event => audit.append(event) });
@@ -101,7 +106,7 @@ export function runDeviceAddPublicKey(params: {
     deviceId: entry.id,
     machineId: params.config.machine!.id,
     ...(hostKey ? { hostPublicKey: hostKey.publicKey } : {}),
-    ...(params.config.remote?.checkpointPublicKey ? { checkpointPublicKey: params.config.remote.checkpointPublicKey } : {}),
+    ...(checkpointPublicKey ? { checkpointPublicKey } : {}),
     role: entry.role,
     label: entry.label,
     minProtocolVersion: 2,

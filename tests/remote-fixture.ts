@@ -164,22 +164,30 @@ export async function startRelayedV2Host(options?: { checkpointPublicKey?: strin
   const ownerId = randomUUID().toLowerCase();
   const controllerId = randomUUID().toLowerCase();
   const viewerId = randomUUID().toLowerCase();
-  const host = await inProcessHost({
-    configure(config) {
-      config.machine = { id: machineId, label: "Relayed v2 machine" };
-      config.remote = {
-        enabled: true,
-        ...(options?.checkpointPublicKey ? { checkpointPublicKey: options.checkpointPublicKey } : {}),
-        relay: { url: relayUrl, tokenFile },
-      };
-      const byRole = Object.fromEntries(config.tokens.map(entry => [entry.role, entry]));
-      config.tokens = [
-        { ...byRole.owner!, id: ownerId },
-        { ...byRole.controller!, id: controllerId },
-        { ...byRole.viewer!, id: viewerId },
-      ];
-    },
-  });
+  let host: Awaited<ReturnType<typeof inProcessHost>>;
+  try {
+    host = await inProcessHost({
+      configure(config) {
+        config.machine = { id: machineId, label: "Relayed v2 machine" };
+        config.remote = {
+          enabled: true,
+          ...(options?.checkpointPublicKey ? { checkpointPublicKey: options.checkpointPublicKey } : {}),
+          relay: { url: relayUrl, tokenFile },
+        };
+        const byRole = Object.fromEntries(config.tokens.map(entry => [entry.role, entry]));
+        config.tokens = [
+          { ...byRole.owner!, id: ownerId },
+          { ...byRole.controller!, id: controllerId },
+          { ...byRole.viewer!, id: viewerId },
+        ];
+      },
+    });
+  } catch (error) {
+    proxy.close();
+    relay.close();
+    rmSync(privateFiles, { recursive: true, force: true });
+    throw error;
+  }
   const hostPublicKey = host.hostKey!.publicKey;
   const upgradeRole = async (role: Role): Promise<RemoteAuthV2> => {
     const deviceId = role === "owner" ? ownerId : role === "controller" ? controllerId : viewerId;

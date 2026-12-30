@@ -5,11 +5,13 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  AUDIT_ACTIONS,
   computeAuditRowHash,
   computeHaltDigest,
   computeHaltEpochDigest,
   encodeAuditPreimage,
   evaluateWitnessCheckpoint,
+  normalizeCheckpointPublicKey,
   verifyCheckpointSignature,
   verifyEd25519,
   verifyProofRows,
@@ -45,6 +47,8 @@ type VectorFile = {
   hashVectors: HashVector[];
   emptyHaltDigest: string;
   checkpointSeedHex: string;
+  auditActions: string[];
+  signedCheckpoint: SignedCheckpoint;
 };
 
 const vectors = JSON.parse(
@@ -52,6 +56,12 @@ const vectors = JSON.parse(
 ) as VectorFile;
 
 test("audit hash v1 test vectors match preimage lengths, remote hashes, and host fast hashes", () => {
+  assert.deepEqual([...AUDIT_ACTIONS], vectors.auditActions);
+  assert.equal(verifyCheckpointSignature(vectors.signedCheckpoint), true);
+  assert.deepEqual(
+    signCheckpointWithSeed(Buffer.from(vectors.checkpointSeedHex, "hex"), vectors.signedCheckpoint.checkpoint),
+    vectors.signedCheckpoint,
+  );
   const scratch = Buffer.allocUnsafe(512);
   for (const v of vectors.hashVectors) {
     const preimage = encodeAuditPreimage({
@@ -776,4 +786,96 @@ test("R3-10: invalid restore prefix pages raise fork alarm without lost-head, wh
   });
   assert.equal(genuine.outcome, "restored");
   assert.deepEqual(genuinePosted, ["lost-head", "ack"]);
+});
+
+test("M2: normalizeCheckpointPublicKey and expectedPublicKey enforce hex/base64url pinning on first and later contacts", async () => {
+  const seedA = Buffer.from(vectors.checkpointSeedHex, "hex");
+  const seedB = Buffer.from("22".repeat(32), "hex");
+  const checkpoint: AuditCheckpoint = {
+    version: 1,
+    instanceId: "00000000-0000-4000-8000-000000000001",
+    restoreEpoch: 0,
+    seq: 1,
+    headHash: vectors.hashVectors[0]!.expectedHash,
+    haltRevision: 0,
+    haltDigest: vectors.emptyHaltDigest,
+    haltEpochRevision: 0,
+    haltEpochDigest: "1".repeat(64),
+    state: "consistent",
+    recordedAt: vectors.hashVectors[0]!.createdAt,
+  };
+  const signedA = signCheckpointWithSeed(seedA, checkpoint);
+  const signedB = signCheckpointWithSeed(seedB, checkpoint);
+  const hexA = Buffer.from(signedA.publicKey, "base64url").toString("hex");
+  const hexB = Buffer.from(signedB.publicKey, "base64url").toString("hex");
+
+  assert.equal(normalizeCheckpointPublicKey(hexA), signedA.publicKey);
+  assert.equal(normalizeCheckpointPublicKey(signedA.publicKey), signedA.publicKey);
+  assert.equal(normalizeCheckpointPublicKey(hexA.toUpperCase()), undefined);
+  assert.equal(normalizeCheckpointPublicKey(`${signedA.publicKey}=`), undefined);
+  assert.equal(normalizeCheckpointPublicKey("01" + "00".repeat(31)), undefined);
+  assert.equal(normalizeCheckpointPublicKey("ff".repeat(31) + "7f"), undefined);
+  assert.equal(normalizeCheckpointPublicKey("not-a-key"), undefined);
+
+  const noopTransport = {
+    fetchProof: async () => ({
+      instanceId: checkpoint.instanceId,
+      restoreEpoch: 0,
+      rows: [],
+      head: { seq: 1, hash: checkpoint.headHash },
+      more: false,
+    }),
+    fetchRestoreCurrent: async () => undefined,
+    postWitness: async () => {},
+    requestId: () => "m2-req",
+  };
+
+  let persistedOnMismatch = false;
+  const mismatchFirst = await evaluateWitnessCheckpoint({
+    connection: "test://m2",
+    stored: undefined,
+    incoming: signedA,
+    role: "owner",
+    expectedPublicKey: hexB,
+    persistRecord: () => { persistedOnMismatch = true; },
+    transport: noopTransport,
+  });
+  assert.equal(mismatchFirst.outcome, "alarm");
+  assert.equal(mismatchFirst.alarm?.code, "identity-changed");
+  assert.equal(mismatchFirst.record, undefined);
+  assert.equal(persistedOnMismatch, false);
+
+  const malformedPin = await evaluateWitnessCheckpoint({
+    connection: "test://m2",
+    stored: undefined,
+    incoming: signedA,
+    role: "owner",
+    expectedPublicKey: "01" + "00".repeat(31),
+    transport: noopTransport,
+  });
+  assert.equal(malformedPin.outcome, "alarm");
+  assert.equal(malformedPin.alarm?.code, "identity-changed");
+  assert.equal(malformedPin.record, undefined);
+
+  const pinned = await evaluateWitnessCheckpoint({
+    connection: "test://m2",
+    stored: undefined,
+    incoming: signedA,
+    role: "owner",
+    expectedPublicKey: hexA,
+    transport: noopTransport,
+  });
+  assert.equal(pinned.outcome, "pinned");
+  assert.equal(pinned.record?.publicKey, signedA.publicKey);
+
+  const storedDisagrees = await evaluateWitnessCheckpoint({
+    connection: "test://m2",
+    stored: pinned.record,
+    incoming: signedB,
+    role: "owner",
+    expectedPublicKey: hexB,
+    transport: noopTransport,
+  });
+  assert.equal(storedDisagrees.outcome, "alarm");
+  assert.equal(storedDisagrees.alarm?.code, "identity-changed");
 });

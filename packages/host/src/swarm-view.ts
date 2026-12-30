@@ -200,7 +200,8 @@ function settle({ agents, ask, decision, waiting, reasons, blocked, quiet }: Con
   }
   const urgency = urgencyOf({ agents, waiting, blocked });
   if (urgency === 0) {
-    const fallback = asking ? `${agentName(asking)} is waiting for you in its session.` : quiet ?? (blocked ? "Blocked." : "Waiting for your input.");
+    const person = role === "owner" ? "you" : "the owner";
+    const fallback = asking ? `${agentName(asking)} is waiting for ${person} in its session.` : quiet ?? (blocked ? "Blocked." : `Waiting on ${person}.`);
     return { urgency, note: reason("owner-decision", "provider-prompt") ?? fallback };
   }
   if (faults.length) return { urgency, note: `Fault: ${agentName(faults[0]!)}${faults.length > 1 ? ` and ${faults.length - 1} more` : ""}` };

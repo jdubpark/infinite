@@ -146,7 +146,7 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
             <Text style={[s.subtitle, s.summaryText]}>
               {totalsLine}{feed.stale && feed.loaded ? " · agents may still be running" : ""}
               {faults ? <Text style={s.hotText}>{` · ${faults} ${faults === 1 ? "fault" : "faults"}`}</Text> : null}
-              {waiting ? <Text style={s.hotText}>{` · ${waiting} ${waiting === 1 ? "needs" : "need"} you`}</Text> : null}
+              {waiting ? <Text style={s.hotText}>{` · ${waiting} waiting on ${model.waitsOn}`}</Text> : null}
             </Text>
             {decisions.available ? <Pressable accessibilityRole="button" accessibilityLabel={queueEntryLabel(decisions.count)}
               onPress={() => router.push({ pathname: "/decisions", params: { machine } })} style={({ pressed }) => [s.queue, pressed && s.pressed]}>

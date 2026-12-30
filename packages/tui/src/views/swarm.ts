@@ -32,6 +32,7 @@ interface SwarmFrame {
   readonly ctx: InspectorRenderContext;
   readonly rows: readonly SwarmRow[] | undefined;
   readonly selected: SwarmRow | undefined;
+  readonly waitsOn: string | undefined;
   readonly tone: (style: Style) => Style;
 }
 
@@ -86,7 +87,7 @@ function drawHeader(frame: SwarmFrame, rect: Rect): void {
   const waiting = rows.reduce((sum, row) => sum + row.waiting, 0);
   const text = truncateWidth([
     `agents ${rows.reduce((sum, row) => sum + row.agents.length, 0)}`,
-    waiting > 0 ? `${waiting} waiting on you` : "",
+    waiting > 0 ? `${waiting} waiting on ${frame.waitsOn}` : "",
     rows.length > 0 ? costWords(
       measured.length > 0 ? measured.reduce((sum, cost) => sum + cost, 0) : undefined,
       tops.reduce((sum, row) => sum + row.unmeasured, 0),
@@ -298,7 +299,7 @@ function drawInspector(frame: SwarmFrame, rect: Rect): void {
   const unit = selected?.unit;
   const facts = selected ? [
     `INSPECT · ${selected.title} (${selected.detail})`,
-    selected.waiting > 0 ? `${selected.waiting} waiting on you` : "",
+    selected.waiting > 0 ? `${selected.waiting} waiting on ${frame.waitsOn}` : "",
     selected.note ?? "",
     unit?.active ? `stage ${STAGE_LABEL[unit.active]}` : unit ? `reached ${STAGE_LABEL[unit.reached]}` : "",
     ...flags,
@@ -322,7 +323,7 @@ export function renderSwarmView(grid: CellGrid, rect: Rect, ctx: InspectorRender
   const tone = (style: Style) => dimStyleIfStale(style, theme, stale);
   const model = ctx.inspectorData?.swarm?.model;
   const rows = model && swarmRows(state, model);
-  const frame: SwarmFrame = { grid, ctx, rows, selected: rows && selectedSwarmRow(state, rows), tone };
+  const frame: SwarmFrame = { grid, ctx, rows, selected: rows && selectedSwarmRow(state, rows), waitsOn: model?.waitsOn, tone };
   const body = drawDetailNotice(grid, rect, ctx);
   const [header, canvas, legend, inspector] = splitVertical(body, [
     { kind: "fixed", value: 1 },

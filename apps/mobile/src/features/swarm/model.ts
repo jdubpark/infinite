@@ -242,7 +242,7 @@ export function stateCounts(model: SwarmModel): StateCount[] {
 
 export function swarmSummary(model: SwarmModel): string {
   const { agents, waitingOnPerson } = model.totals;
-  return [plural(agents, "agent"), waitingOnPerson ? `${waitingOnPerson} waiting on you` : ""].filter(Boolean).join(" · ");
+  return [plural(agents, "agent"), waitingOnPerson ? `${waitingOnPerson} waiting on ${model.waitsOn}` : ""].filter(Boolean).join(" · ");
 }
 
 export const showsTotals = (view: SwarmView): boolean => view === "current" || view === "last-known";
@@ -278,7 +278,7 @@ export type SwarmRow = {
 export function heldRows(model: SwarmModel): SwarmRow[] {
   return model.held.map((mission): SwarmRow => ({
     key: mission.id, kind: "mission", title: mission.title,
-    detail: [missionStatusLabel(mission.status, mission.stopReason), mission.waiting ? `${mission.waiting} waiting on you` : "", costLabel(mission.costUsd, mission.unmeasured)?.spoken].filter(Boolean).join(" · "),
+    detail: [missionStatusLabel(mission.status, mission.stopReason), mission.waiting ? `${mission.waiting} waiting on ${model.waitsOn}` : "", costLabel(mission.costUsd, mission.unmeasured)?.spoken].filter(Boolean).join(" · "),
     tone: "hot", open: { kind: "mission", id: mission.id },
   }));
 }

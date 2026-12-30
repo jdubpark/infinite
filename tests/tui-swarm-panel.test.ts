@@ -552,12 +552,13 @@ test("the page keys reach every code area and every tile, and the view says how 
   await wall.shows("project-manager 1");
 
   for (const [rows, drawn] of [[16, 3], [15, 0]] as const) {
-    const short = await openSwarm(t, answer(fixture), { rows });
+    const short = await openSwarm(t, answer(fixture), { rows, cols: 120 });
     await short.shows("INSPECT · search-index");
     await short.tab("wall");
     await waitForCondition(() => !short.screen().includes("UNIT"));
     assert.deepEqual([tiles(short.screen()).length, hidden(short.screen())], [drawn, [0, 0]], short.screen());
     if (drawn === 0) continue;
+    assert.match(short.screen().split("\n").find(line => line.includes("└"))!, /│ (?:└─+┘ ?){3} *$/, "no text shows between the lower borders of the tiles");
     short.send(page.end);
     await short.shows("note 30 ");
   }

@@ -2327,8 +2327,43 @@ under this rule.
 A reviewed cycle supplies the next cycle's source commit. The host checks that
 the earlier workspace still matches that recorded head before cloning it.
 Unreviewed or failed changes do not become the next cycle's base, and the
-original project checkout remains unchanged. A conflict, missing report, or
+original project checkout remains unchanged. A conflict or an
 unresolved operation blocks progression with its evidence and workspace intact.
+A missing report does the same in a supervised goal.
+
+A run that ends `blocked` ends a supervised goal, which becomes `blocked` with
+the run's reason. A finite goal of an autonomous project can count the failure
+and go on. The host then marks the cycle with `class: "failed"`, adds an event
+with the reason, and starts the next feature from the last reviewed cycle. It
+does so only while all of these hold:
+
+- The goal and its project are autonomous.
+- The run ended because its correction rounds ran out (`repair-limit`), the same
+  check failed again on an unchanged commit (`repeated-check-failure`), an agent
+  ended without a report (`missing-agent-report`), or an agent stalled twice on
+  one assignment (`member-stalled`). Any other block code, or none, ends the goal.
+- The run never had a delivery agent, in any revision.
+- The run has no pending operation, leftover process, or head that failed to
+  publish.
+- The permission coordinator sent none of the run's requests to the owner, and
+  no answer of the coordinator or of the permission agent is unconfirmed. A
+  request that the permission agent sent to the owner does not end the goal.
+- Linear did not refuse the run's issue.
+- Fewer than three runs in a row have failed, this one included.
+- The goal has runs, agent attempts, and time left.
+
+The host checks this list when the run ends and again right before it starts the
+next feature, also after a pause. When an item does not hold, or the run's record
+is gone, the goal becomes `blocked` with the run's reason, or with Linear's reason
+when Linear refused the issue. If the host stopped after it recorded the next
+launch and before it created that run, it withdraws the launch and checks the
+list and the spend fuse again.
+While a member is stopping, a head is publishing, or Linear has not confirmed the
+run's issue, the goal stays `running`, starts nothing, and shows in `reason` what
+it waits for. The reason clears when the next run starts. If the goal's time runs
+out during that wait, it stops as `limit-reached`. A run that stopped at a time
+or attempt limit is not a counted failure, and the limit rules above apply to it.
+A failed run counts toward `maxRuns` and `maxMembers` like any other run.
 
 The coordinator can report that no further change is justified by the evidence.
 The goal then stops as `no-opportunity`, or `ready-for-review` if an earlier cycle
@@ -2716,7 +2751,7 @@ The fact comes from the outcome ledger alone. No delivery report, merge commit, 
 
 - **Finite goal.** A composed `met` on a reviewed cycle stops the goal as `ready-for-review` with `stopReason: "provisional-met"`. Its status is never `achieved`, and its reason reads `An agent assessment, provisional, found every criterion met. Record your assessment: achieved, or not achieved with continue.` Any other result starts the next feature, as before. The goal decides the stop at each step before it starts a feature: it stops when it is `running` with no active team and no pending launch or action, its newest cycle's assessment is a reviewed `met`, and no owner answer names one of that cycle's verdict ids. A `met` that arrived while the goal was paused therefore stops it when it resumes.
 - **Owner answer.** `POST /api/goals/:id/outcome` takes two more optional fields. `verdictId` names the assessment the owner answers. `continue: true` is allowed only with `result: "not-achieved"` and a `verdictId`, on a goal stopped by `provisional-met` whose newest assessment that `verdictId` names, as its current id or as an earlier id. It appends the outcome's `summary` as a steering entry, which the next cycle's objective prints as a user direction, and sets the goal `running`. Roles and relay rules are the outcome route's own. Refusals: `409` `verdict-not-found` (the id names no assessment of this goal, current or earlier), `409` `goal-not-provisional`, `409` `goal-limit-reached` (the deadline, the ceiling, the member allowance, or the feature-run limit is spent), `409` `goal-steering-limit`, and `400` for `continue` without `verdictId` or with another result. A refused answer changes nothing. `achieved` with the same `verdictId` sets the goal `achieved`. Any outcome the owner records on a goal stopped by `provisional-met` ends that stop: the host clears `stopReason` and the reason, whatever the result.
-- **Standing goal.** A `met` is recorded, and the next cycle starts at its cadence. A cycle of class `reviewed` with an assessment fails when its composed result is not `met` and its `progress` is not positive. Three failed cycles in a row pause the goal with `repeated-failures`, as before, and a resume resets the count. A no-change cycle, an excluded cycle, and a cycle with no assessment count as before, whatever their assessment says.
+- **Standing goal.** A `met` is recorded, and the next cycle starts at its cadence. A cycle of class `reviewed` with an assessment fails when its composed result is not `met`, its `progress` is not positive, and no metric criterion's number moved closer to its bound (see [Standing objectives](#standing-objectives)). Three failed cycles in a row pause the goal with `repeated-failures`, as before, and a resume resets the count. A no-change cycle, an excluded cycle, and a cycle with no assessment count as before, whatever their assessment says.
 - **Late receipt.** When the team service composes a run's verdict again after its delivery, the goal copies the new assessment into the cycle, and the cycle keeps the earlier ids in `supersededVerdictIds` (the last four, at the same revision and head). The goal adds one event. A late receipt never starts, restarts, relaunches, resumes, or cancels anything. An idle autonomous finite goal whose newest cycle is now `met` stops for the owner's assessment at its next step, by the finite-goal rule above. The owner's answer is accepted with the current id or with an earlier one. An answer that names an earlier id still shows on its cycle, without `agrees`.
 - **The hold.** A finite autonomous goal in a project that follows GitHub waits before its next launch while its newest cycle is `merged`, its verdict is `inconclusive` with nothing `not-met`, and every `inconclusive` criterion waits for the delivery (or the team is composing a late verdict). The wait ends 10 minutes after the cycle finished. The goal stays `running`, shows the reason `Waiting up to 10 minutes for the host to see this delivery on the base branch before the goal continues.`, and adds one event. A goal at its feature-run limit waits the same way, so a receipt can stop it `provisional-met` before the limit does. When the wait ends or no longer applies, the goal launches by the unchanged path. A supervised goal, a standing goal, a goal without an assessment, and a project without scans never wait.
 
@@ -2752,6 +2787,7 @@ What a late receipt does:
 - A `merged` or `landed` criterion is `inconclusive` (`before-delivery`) until the host sees the delivery. A project without scans never sees it, so a goal whose record holds one never reaches a provisional `met` there: the owner retires or edits that criterion.
 - A goal stopped `provisional-met` keeps its stop after a revert. Only its reason changes, as the table above says.
 - A standing goal keeps the failure count it took when its cycle settled.
+- When a repair changes a run's head without a new revision, the host does not repeat the reviewed register pass at that head. A number measured there does not count as closer for a standing goal.
 - Later cycles' `progress` is not computed again after a late receipt.
 - A squash merge on a moved base never lands, so it never settles.
 - A revert after the ledger's hold writes no signal.
@@ -2793,7 +2829,7 @@ A configured check can report a number by printing one line on stdout:
 infinite-metric NAME NUMBER
 ```
 
-The host keeps those numbers per run and per goal cycle, and the owner reads them as a curve per goal. Nothing else reads them: no verdict, criterion, decision, prompt, or view.
+The host keeps those numbers per run and per goal cycle, and the owner reads them as a curve per goal. Three parts of the host also read them: the reviewed register pass, for a `metric` criterion; the goal relay, for its evidence; and a standing goal, to decide whether a cycle failed (see [Standing objectives](#standing-objectives)). No prompt and no other view holds them.
 
 **The line.** `NAME` matches `[a-z][a-z0-9_.-]{0,39}`. `NUMBER` is a decimal such as `412`, `-3.5`, or `1e6`, at most 1e15 in magnitude. The line is exactly the marker, one space, the name, one space, and the number, at most 200 bytes, ended by LF, CRLF, or the end of the output. The scanner strips no terminal escapes: a line that starts with one is not a marker line.
 
@@ -2810,6 +2846,7 @@ The host keeps those numbers per run and per goal cycle, and the owner reads the
 - An entry keeps 16 values, in byte order of command digest, then name. It counts the rest in `more`.
 - Every write of the goal prunes first. It removes the entry of a cycle the goal no longer holds, for example after a standing goal folds old cycles, and keeps the newest 50 entries in cycle order. Each entry it removes counts once in `dropped`. An entry that a settlement removed is not counted.
 - An entry holds the command digest, never the command text.
+- A standing goal's holder also keeps `bestGaps`, apart from these entries. It has one row per active metric criterion with a proven number: the criterion, the digest of its definition, and the smallest distance to its bound so far. A changed or retired criterion loses its row when the next reviewed cycle settles. The limits above do not apply to these rows, and no route returns them.
 
 **The curve.** `GET /api/goals/:id/metrics` returns:
 
@@ -2829,9 +2866,9 @@ The roles are owner, controller, and viewer, as for the objective record and ver
 
 When the goal settles a cycle at a reviewed head, it also copies at most 8 bounds (8 is the most active criteria a record can hold, so no bound is dropped), one per metric receipt of that run's reviewed pass, into the cycle's entry: `criterion`, `digest`, `command`, `name`, and the bound's `atMost`, `atLeast` and `unit`. A cycle whose reviewed pass is still pending stores none, and a later poll of the same run replaces the entry with the bounds once the pass is done. A goal that has released the run before the pass finished gets them on a later poll: each poll gives the entry of the goal's newest cycle that has one, if it has no bounds, the bounds of the run's done reviewed pass at the entry's own head, and never changes its values. Three cases keep none: the run's record is gone, the pass never finishes or its head is no longer the reviewed head, and a cycle whose pass finishes after a newer cycle already has an entry. A cycle without a reviewed pass stores none. The curve attaches to each point the bounds of its own cycle for that series, as `bounds` entries keyed by `criterion` and `digest` (the command and name are the series'). Two criteria with different bounds on one series both show. Retiring a criterion stops new overlays, and its old cycles keep theirs. Later edits do not change a stored overlay.
 
-**What a number means.** The host observed that a configured check ran at the head, passed, and printed the line. It does not establish that the quantity was measured or that the name means what it says. The check runs on the head the team wrote, so the team's code decides what it prints. Read a curve as what the checks reported, not as evidence of an outcome.
+**What a number means.** The host observed that a configured check ran at the head, passed, and printed the line. It does not establish that the quantity was measured or that the name means what it says. The check runs on the head the team wrote, so the team's code decides what it prints. Read a curve as what the checks reported, not as evidence of an outcome. A closer number only keeps a standing goal from counting a failure. It never makes a criterion `met` or a goal `achieved`.
 
-**Rollback.** An older host loads both holders without a schema and writes them back whole, so it keeps the two fields and ignores them. Its clients have no curve route. In the other direction, this version reads `checkObservations` and `metrics` only in the exact shape it writes. A value of any other shape, such as a later release's, is left as stored: a passed check records no numbers over it, the goal neither prunes nor replaces it, and the curve reads empty. That keeps the later release's history across a rollback to this one, with two limits. A run whose stored numbers this version cannot read counts as a run without numbers, so a goal that settles it again removes its entry for that run. A value in this version's shape is treated as its own, also when it holds more than this version keeps: the run's numbers are cut to 64 and the goal's entries to 50.
+**Rollback.** An older host loads both holders without a schema and writes them back whole, so it keeps the two fields and ignores them. Its clients have no curve route. In the other direction, this version reads `checkObservations` and `metrics` only in the exact shape it writes. A value of any other shape, such as a later release's, is left as stored: a passed check records no numbers over it, the goal neither prunes nor replaces it, and the curve reads empty. That keeps the later release's history across a rollback to this one, with two limits. A run whose stored numbers this version cannot read counts as a run without numbers, so a goal that settles it again removes its entry for that run. A value in this version's shape is treated as its own, also when it holds more than this version keeps: the run's numbers are cut to 64 and the goal's entries to 50. An older host also keeps and ignores `bestGaps`. It does not repeat the check of a failed run before the next launch. Before a rollback, pause each running finite goal whose newest cycle has `class: "failed"`, and inspect that cycle's run before you resume the goal.
 
 ### Standing objectives
 
@@ -2852,6 +2889,14 @@ standing goal cannot start until the host has reported those limits. The form
 sends `standing` with `cadenceMinutes` and leaves out `maxRuns`. If the project
 is supervised, the form shows the host's refusal. Between cycles, the goal
 screen shows when the next cycle starts, or that it is due.
+
+From the terminal, `infinite goal start "SENTENCE" --every MINUTES` creates a
+standing goal in the repository bound to the current directory, or in the one
+that `--project` names. `--wake KIND,...` sets `wakeOn`. The command prints the
+host's reason when the project is supervised, and after a start it prints the
+daily and weekly spend ceilings or says that none is set. `infinite goal status`,
+`steer`, `pause`, `resume`, `cancel`, `extend` and `outcome` control the goal over
+the relay and on a direct connection. See [Goals](cli.md#goals).
 
 The first cycle starts when the goal is created. Each later cycle starts at the
 later of two times: the previous cycle's start plus `cadenceMinutes`, and the
@@ -2900,8 +2945,15 @@ A standing goal never stops as `ready-for-review`, `no-opportunity`, or
   redo work that already landed.
 - Three cycles in a row fail. The goal becomes `paused` with
   `reasonCode: "repeated-failures"`. With `objective.evaluator` on, a cycle that
-  has a verdict also fails when its composed result is not `met` and its progress
-  is not positive (see [Verdicts](#verdicts)). A `reviewed` or `no-change` cycle without
+  has a verdict also fails when its composed result is not `met`, its progress is
+  not positive (see [Verdicts](#verdicts)), and no metric criterion's number moved
+  closer to its bound. A number counts only when it is closer than the best
+  earlier one for the same command, name, bound, and pinned files. The reviewed
+  register pass must have confirmed the pinned files at the reviewed head and hold
+  a metric receipt for that definition there. The receipt must agree with the
+  number: `pass` for a number inside the bound, `fail` for one outside it. An equal
+  number, a first number, and the first number after the criterion changed do not
+  count. A `reviewed` or `no-change` cycle without
   a failing verdict ends the run of failures, and an `excluded` cycle leaves it as it is. A resume resets
   the count.
 - The Linear issue blocks it, or the host lineup no longer has a strong
@@ -3315,6 +3367,8 @@ approval again. An unset key keeps every stored digest valid.
 
 The list protects only the paths it names. If `package.json` decides which tests
 a check runs, freeze it too or configure the check to run the tests directly.
+Work through `/api/swarms` is outside `team.frozen`, because an external program
+does that work and the host integrates none of it.
 
 ### Blocked reports and lessons
 
@@ -4950,7 +5004,9 @@ adds `reasonCode` (`supervised-mode`, `repeated-failures`, or
 `foldedMembers`, `signalCursor`, `pendingWake`, and, between cycles, the
 computed `nextCycleAt`. A paused goal, also one the owner's halt paused, has no
 `nextCycleAt` until it resumes. Its cycles add `class`, `settledAt`, `lineup`,
-`deadlineStop`, and `wake`.
+`deadlineStop`, and `wake`. A finite goal's cycle has `class: "failed"`,
+without `settledAt`, when the host counted its failure and the goal went on. Its
+other cycles have no `class`.
 The host also limits the combined creation request to 40,000 bytes of JSON. On a mapped
 project, optional `linearIssueId` accepts an existing issue UUID or identifier
 (up to 100 characters); omitting it creates a new parent issue.

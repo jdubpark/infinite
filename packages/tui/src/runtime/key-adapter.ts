@@ -387,6 +387,7 @@ function adaptSubTabShortcut(state: WorkbenchState, event: KeyEvent): AdaptedRun
   if (deep?.kind === "team") {
     if (event.name === "b") return [{ kind: "store", action: { type: "team-set-tab", tab: "board" } }];
     if (event.name === "c") return [{ kind: "store", action: { type: "team-set-tab", tab: "checks" } }];
+    if (event.name === "s") return [{ kind: "store", action: { type: "team-set-tab", tab: "brief" } }];
     if (event.name === "r" && state.teamView.tab === "brief") return [{ kind: "brief-refresh" }];
     if (event.name === "tab") {
       return [{ kind: "store", action: { type: "team-set-tab", tab: cycleItem(TEAM_SUB_TABS, state.teamView.tab, 1) } }];
@@ -399,6 +400,7 @@ function adaptSubTabShortcut(state: WorkbenchState, event: KeyEvent): AdaptedRun
     if (event.name === "t" && state.sessions.activeTab !== "terminal") {
       return [{ kind: "store", action: { type: "sessions-set-tab", tab: "terminal" } }];
     }
+    if (event.name === "s") return [{ kind: "store", action: { type: "sessions-set-tab", tab: "brief" } }];
     if (event.name === "r" && state.sessions.activeTab === "brief") return [{ kind: "brief-refresh" }];
     if (event.name === "tab") {
       return [{ kind: "store", action: { type: "sessions-set-tab", tab: cycleItem(SESSION_SUB_TABS, state.sessions.activeTab, 1) } }];

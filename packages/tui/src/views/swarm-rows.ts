@@ -1,5 +1,5 @@
 import type { Agent, Swarm, SwarmModel, Unit } from "@infinite/attention/swarm";
-import type { WorkbenchState } from "../state/types.js";
+import type { SelectedTarget, WorkbenchState } from "../state/types.js";
 
 export interface SwarmTouches {
   readonly sessionId: string;
@@ -19,6 +19,7 @@ export interface SwarmViewData {
 
 export interface SwarmRow {
   readonly key: string;
+  readonly target: SelectedTarget;
   readonly parent?: string;
   readonly title: string;
   readonly detail: string;
@@ -34,7 +35,7 @@ const words = (status: string) => status.replaceAll("-", " ");
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
 const needsYou = (agents: readonly Agent[]) => agents.filter(agent => agent.state === "needs-you").length;
 
-function projectScope(state: WorkbenchState) {
+export function projectScope(state: WorkbenchState) {
   const filterId = state.board.projectFilterId;
   const repositories = state.projects.find(project => project.id === filterId)?.repoProjectIds ?? [filterId];
   const missions = new Set(state.board.snapshot.items.flatMap(item => item.kind === "mission" && item.groupId === filterId ? [item.id] : []));
@@ -59,7 +60,7 @@ export function shownSwarms(state: WorkbenchState, model: SwarmModel): Swarm[] {
 function unitRow(unit: Unit, parent?: string): SwarmRow {
   const agents = [...unit.agents, ...unit.side];
   return {
-    key: `team:${unit.id}`, parent, title: unit.title, detail: words(unit.terminal ?? unit.status), agents, unit,
+    key: `team:${unit.id}`, target: { kind: "team", ids: [unit.id] }, parent, title: unit.title, detail: words(unit.terminal ?? unit.status), agents, unit,
     waiting: unit.waiting + needsYou(agents), note: unit.waitReasons[0]?.summary ?? unit.blockReason,
     costUsd: unit.costUsd, unmeasured: unit.unmeasured,
   };
@@ -70,7 +71,7 @@ function rowsOf(swarm: Swarm): SwarmRow[] {
   if (swarm.kind === "solo") {
     const measured = swarm.loose.flatMap(agent => agent.costUsd ?? []);
     return [{
-      key: "solo", title: "Solo sessions", detail: plural(swarm.loose.length, "session"), agents: swarm.loose, waiting: needsYou(swarm.loose),
+      key: "solo", target: { kind: "session", ids: swarm.loose.map(agent => agent.id) }, title: "Solo sessions", detail: plural(swarm.loose.length, "session"), agents: swarm.loose, waiting: needsYou(swarm.loose),
       costUsd: measured.length > 0 ? measured.reduce((sum, cost) => sum + cost, 0) : undefined, unmeasured: swarm.loose.length - measured.length,
     }];
   }
@@ -78,7 +79,7 @@ function rowsOf(swarm: Swarm): SwarmRow[] {
   const units = swarm.units.map(unit => unitRow(unit, key));
   const queued = swarm.ghosts.map(ghost => `${ghost.title} (${ghost.status}${ghost.after.length > 0 ? ` after ${ghost.after.join(", ")}` : ""})`);
   return [{
-    key, title: swarm.title, detail: `mission, ${plural(units.length, "team")}`, agents: swarm.coordinator ? [swarm.coordinator] : [],
+    key, target: { kind: "mission", ids: [swarm.id] }, title: swarm.title, detail: `mission, ${plural(units.length, "team")}`, agents: swarm.coordinator ? [swarm.coordinator] : [],
     waiting: swarm.waiting - units.reduce((sum, unit) => sum + unit.waiting, 0), note: queued.length > 0 ? `next: ${queued.join(", ")}` : undefined,
     costUsd: swarm.costUsd, unmeasured: swarm.unmeasured,
   }, ...units];
@@ -87,7 +88,7 @@ function rowsOf(swarm: Swarm): SwarmRow[] {
 export function swarmRows(state: WorkbenchState, model: SwarmModel): SwarmRow[] {
   const scope = projectScope(state);
   const held = model.held.filter(mission => scope.mission(mission.id)).map((mission): SwarmRow => ({
-    key: `mission:${mission.id}`, title: mission.title, detail: `mission, ${mission.stopReason === "deadline" ? "stopped at time limit" : words(mission.status)}`,
+    key: `mission:${mission.id}`, target: { kind: "mission", ids: [mission.id] }, title: mission.title, detail: `mission, ${mission.stopReason === "deadline" ? "stopped at time limit" : words(mission.status)}`,
     agents: [], waiting: 0, unmeasured: 0,
   }));
   const rows = [...shownSwarms(state, model).flatMap(rowsOf), ...held];

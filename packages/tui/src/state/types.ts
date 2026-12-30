@@ -47,6 +47,11 @@ export type DeepView =
   | { kind: "mission"; missionId: string }
   | { kind: "session"; sessionId: string; tab: SessionSubTab };
 
+export interface SelectedTarget {
+  readonly kind: "team" | "mission" | "session";
+  readonly ids: readonly string[];
+}
+
 export type NavigationEntry =
   | { kind: "workspace"; workspace: WorkspaceId }
   | { kind: "deep"; view: DeepView };

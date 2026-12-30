@@ -16,7 +16,8 @@ import {
   type StyledSpan,
 } from "../render/markdown.js";
 import { currentDeepView } from "../state/store.js";
-import type { SessionSubTab, SessionSummary } from "../state/types.js";
+import type { SessionSubTab, SessionSummary, WorkbenchState } from "../state/types.js";
+import { projectScope } from "./swarm-rows.js";
 import {
   applyStaleDim,
   clipSingleLine,
@@ -51,10 +52,10 @@ const SESSION_SUB_TABS: readonly SubTabItem[] = [
 
 const TOOL_CALL_LINES = 24;
 
-function filterSessions(ctx: InspectorRenderContext): SessionSummary[] {
-  const { sessions, activeProjectId } = ctx.state;
+export function shownSessions(state: WorkbenchState): SessionSummary[] {
+  const { sessions } = state, scope = projectScope(state);
   return sessions.items.filter(item => {
-    if (activeProjectId && item.projectId !== activeProjectId) return false;
+    if (!scope.project(item.projectId)) return false;
     if (sessions.providerFilter && item.provider !== sessions.providerFilter) return false;
     if (sessions.statusFilter && item.status !== sessions.statusFilter) return false;
     if (sessions.locationFilter && (item.executionLocation ?? "cloud") !== sessions.locationFilter) {
@@ -62,6 +63,11 @@ function filterSessions(ctx: InspectorRenderContext): SessionSummary[] {
     }
     return true;
   });
+}
+
+export function selectedSession(state: WorkbenchState): SessionSummary | undefined {
+  const shown = shownSessions(state);
+  return shown.find(item => item.id === state.sessions.selectedSessionId) ?? shown[0];
 }
 
 function formatLocationText(
@@ -168,7 +174,7 @@ export function renderSessionsView(grid: CellGrid, rect: Rect, ctx: InspectorRen
 
   const stale = ctx.state.freshness.visuallyStale;
   const innerW = Math.max(1, rect.width - 2);
-  const filtered = filterSessions(ctx);
+  const filtered = shownSessions(ctx.state);
   const total = ctx.state.sessions.items.length;
   const { providerFilter, statusFilter, locationFilter } = ctx.state.sessions;
 
@@ -222,8 +228,7 @@ export function renderSessionsView(grid: CellGrid, rect: Rect, ctx: InspectorRen
     );
   }
 
-  const selectedId = ctx.state.sessions.selectedSessionId ?? filtered[0]?.id ?? null;
-  const selected = filtered.find(item => item.id === selectedId) ?? filtered[0];
+  const selected = selectedSession(ctx.state);
   const metaMap = ctx.inspectorData?.sessionMetaById;
 
   const listInnerW = Math.max(1, listRect.width - 2);

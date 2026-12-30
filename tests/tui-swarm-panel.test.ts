@@ -67,7 +67,7 @@ async function openSwarm(t: Parameters<typeof openPanels>[0], get: Handler, opti
   };
   const back = async () => {
     ui.send("\x1b[51;5u");
-    await waitForCondition(() => ui.state().navigationStack.length === 1 && ui.state().activeWorkspace === "swarm");
+    await waitForCondition(() => ui.screen().includes("INSPECT · ") && !ui.screen().includes("INSPECT · Loading…"));
   };
   return { ...ui, tab, select, enter, back };
 }

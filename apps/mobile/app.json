@@ -50,7 +50,7 @@
         }
       ]
     ],
-    "scheme": "infinite",
+    "scheme": ["infinite", "infinitepair"],
     "extra": {
       "router": {}
     }

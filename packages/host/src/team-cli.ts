@@ -284,7 +284,7 @@ export function nearestDirectoryDefault(path: string, directory: string) {
   return undefined;
 }
 const clientStateDir = (config: ClientConfig, configPath: string) =>
-  join(dirname(configPath), "team-cli", createHash("sha256").update(`${new URL(config.origin).origin}\n${config.token}`).digest("hex"));
+  join(dirname(configPath), "team-cli", createHash("sha256").update(`${new URL(config.origin).origin}\n${config.token ?? config.auth?.publicKey ?? ""}`).digest("hex"));
 export function bindTeamProject(config: ClientConfig, configPath: string, root: string, projectId: string): void {
   const file = join(clientStateDir(config, configPath), "repo-mappings.json");
   const mappings = readPrivateJson(file, {}) as Record<string, unknown>;

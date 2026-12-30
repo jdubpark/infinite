@@ -4,16 +4,17 @@ import { Redirect, useLocalSearchParams, useRouter } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { connectionKey, type Connection } from "../api/client";
 import { Pair } from "../features/pair/Pair";
-import { loadConnections } from "../store/connection";
+import { loadConnections, loadPendingEnrollments, usePendingEnrollments } from "../store/connection";
 import { theme } from "../theme";
 
 export default function Home() {
   const router = useRouter();
-  const { machine, pair } = useLocalSearchParams<{ machine?: string; pair?: string }>();
+  const { machine, pair, qr } = useLocalSearchParams<{ machine?: string; pair?: string; qr?: string }>();
   const [profiles, setProfiles] = useState<Connection[]>([]);
   const [active, setActive] = useState("");
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
+  const pendingEnrollments = usePendingEnrollments();
   const connection = profiles.find(profile => connectionKey(profile) === active) ?? null;
   async function reload(preferred?: string) {
     const saved = await loadConnections();
@@ -22,7 +23,7 @@ export default function Home() {
   }
   useEffect(() => {
     let live = true;
-    loadConnections().then(saved => {
+    Promise.all([loadConnections(), loadPendingEnrollments().catch(() => [])]).then(([saved]) => {
       if (!live) return;
       setProfiles(saved.profiles);
       setActive(saved.profiles.some(profile => connectionKey(profile) === machine) ? machine! : saved.active);
@@ -36,9 +37,17 @@ export default function Home() {
     router.replace({ pathname: "/(tabs)", params: { machine: connectionKey(next) } });
   }
   if (!loaded) return <SafeAreaView style={s.safe}><ActivityIndicator style={s.loading} color={theme.colors.forest} /></SafeAreaView>;
-  if (connection && pair !== "true") return <Redirect href={{ pathname: "/(tabs)", params: { machine: active } }} />;
+  if (connection && pair !== "true" && pendingEnrollments.length === 0) return <Redirect href={{ pathname: "/(tabs)", params: { machine: active } }} />;
   return <SafeAreaView style={s.safe}>
-    <Pair initialError={error} onCancel={profiles.length ? () => router.back() : undefined} onPaired={next => void paired(next)} />
+    <Pair
+      initialError={error}
+      initialQrUri={typeof qr === "string" ? qr : undefined}
+      onCancel={profiles.length ? () => {
+        if (connection) router.replace({ pathname: "/(tabs)", params: { machine: active } });
+        else router.back();
+      } : undefined}
+      onPaired={next => void paired(next)}
+    />
   </SafeAreaView>;
 }
 

@@ -3,11 +3,26 @@ import { hkdf } from "@noble/hashes/hkdf.js";
 import { hmac } from "@noble/hashes/hmac.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
+import {
+  createRefusalV2,
+  equalBytes,
+  MAX_FRAME_BYTES,
+  MAX_RESPONSE_BYTES,
+  object,
+  parseRefusal,
+  REMOTE_VERSION_V1,
+  systemRandomBytes,
+  type CipherChannel,
+  type CipherChannelOptions,
+  type RandomBytes,
+  type RefusalReason,
+  type RefusalV2,
+  type RemoteMethod,
+  type TerminalInput,
+} from "./protocol-v2.js";
 
-export const REMOTE_VERSION = 1;
-export const MAX_REQUEST_BYTES = 96 * 1024;
-export const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
-export const MAX_FRAME_BYTES = MAX_RESPONSE_BYTES * 2 + 4096;
+export * from "./protocol-v2.js";
+
 export const MAX_PENDING_REQUESTS = 8;
 export const MAX_TERMINAL_STREAMS = 4;
 export const MAX_TERMINAL_BUFFERED_BYTES = 256 * 1024;
@@ -17,23 +32,14 @@ export const MAX_EVENTS_EVENT_BYTES = 128 * 1024;
 export const HANDSHAKE_TIMEOUT_MS = 10000;
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export type RandomBytes = (length: number) => Uint8Array;
-export type RemoteMethod = "GET" | "POST" | "PUT" | "DELETE";
 export interface ClientHello { type: "hello"; version: 1; machineId: string; nonce: string; proof: string }
 export interface ServerHello { type: "welcome"; version: 1; machineId: string; nonce: string; proof: string }
 export interface Refusal { type: "refused"; version: 1 }
-export interface CipherFrame { type: "ciphertext"; seq: number; data: string }
 export interface RemoteRequest {
   type: "request"; id: string; token: string; method: RemoteMethod; path: string;
   headers?: Record<string, string>; body?: unknown;
 }
 export interface RemoteResponse { type: "response"; id: string; status: number; body: unknown }
-export type TerminalInput =
-  | { op: "raw"; requestId: string; text: string; leaseId?: string }
-  | { op: "input"; requestId: string; text: string; submit: false; leaseId?: string }
-  | { op: "resize"; cols: number; rows: number; leaseId?: string }
-  | { op: "control"; requestId: string; action: "claim"; leaseId?: string; takeover?: boolean }
-  | { op: "control"; requestId: string; action: "renew" | "release"; leaseId?: string; takeover?: false };
 export type RemoteTerminalCommand =
   | { type: "terminal-open"; id: string; token: string; sessionId: string; clientId: string; after: number; snapshot: boolean }
   | { type: "terminal-send"; id: string; token: string; streamId: string; message: TerminalInput }
@@ -88,14 +94,6 @@ export type RemoteEventsEvent =
   | { type: "events-resync"; streamId: string; topic: string; reason: LiveResyncReason; cursor?: LiveTopicCursor }
   | { type: "events-heartbeat"; streamId: string }
   | { type: "events-closed"; streamId: string; code: number; reason?: string };
-export interface CipherAead {
-  encrypt(key: Uint8Array, nonce: Uint8Array, plaintext: Uint8Array, aad: Uint8Array): Uint8Array;
-  decrypt(key: Uint8Array, nonce: Uint8Array, ciphertext: Uint8Array, aad: Uint8Array): Uint8Array;
-  toHex?(bytes: Uint8Array): string;
-  fromHex?(hex: string): Uint8Array;
-}
-export interface CipherChannelOptions { aead?: CipherAead }
-export interface CipherChannel { seal(value: unknown): CipherFrame; open(frame: unknown): unknown; destroy(): void }
 export type RelayEnvelope = { type: "open"; id: string } | { type: "close"; id: string } | { type: "data"; id: string; data: string };
 
 const encode = utf8ToBytes;
@@ -167,16 +165,6 @@ export function isValidLiveCursor(topic: LiveTopicV2, cursor: unknown): cursor i
   return false;
 }
 
-export function systemRandomBytes(length: number): Uint8Array {
-  if (!globalThis.crypto?.getRandomValues) throw new Error("Secure random bytes are unavailable on this device");
-  return globalThis.crypto.getRandomValues(new Uint8Array(length));
-}
-
-export function object(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid remote message");
-  return value as Record<string, unknown>;
-}
-
 export function tokenKey(token: string): Uint8Array {
   if (!tokenPattern.test(token)) throw new Error("Use a high-entropy paired device key");
   return sha256(encode(token));
@@ -185,13 +173,6 @@ export function tokenKey(token: string): Uint8Array {
 export function keyFromHash(hash: string): Uint8Array {
   if (!noncePattern.test(hash)) throw new Error("Invalid paired device key hash");
   return hexToBytes(hash);
-}
-
-export function equalBytes(first: Uint8Array, second: Uint8Array): boolean {
-  if (first.length !== second.length) return false;
-  let difference = 0;
-  for (let i = 0; i < first.length; i++) difference |= first[i] ^ second[i];
-  return difference === 0;
 }
 
 function randomNonce(random: RandomBytes): string {
@@ -206,13 +187,13 @@ function clientProof(key: Uint8Array, hello: Pick<ClientHello, "machineId" | "no
 
 export function createClientHello(key: Uint8Array, machineId: string, random: RandomBytes = systemRandomBytes): ClientHello {
   if (machineId !== "" && !UUID.test(machineId)) throw new Error("Invalid machine identifier");
-  const hello = { type: "hello" as const, version: REMOTE_VERSION as 1, machineId, nonce: randomNonce(random) };
+  const hello = { type: "hello" as const, version: REMOTE_VERSION_V1, machineId, nonce: randomNonce(random) };
   return { ...hello, proof: clientProof(key, hello) };
 }
 
 export function parseClientHello(value: unknown): ClientHello {
   const frame = object(value);
-  if (frame.type !== "hello" || frame.version !== REMOTE_VERSION || typeof frame.machineId !== "string" ||
+  if (frame.type !== "hello" || frame.version !== REMOTE_VERSION_V1 || typeof frame.machineId !== "string" ||
       (frame.machineId !== "" && !UUID.test(frame.machineId)) || typeof frame.nonce !== "string" || !noncePattern.test(frame.nonce) ||
       typeof frame.proof !== "string" || !noncePattern.test(frame.proof) || Object.keys(frame).length !== 5) throw new Error("Invalid remote handshake");
   return frame as unknown as ClientHello;
@@ -226,24 +207,26 @@ function transcript(client: ClientHello, server: Pick<ServerHello, "machineId" |
   return encode(JSON.stringify([domain, client.machineId, server.machineId, client.nonce, server.nonce, client.proof]));
 }
 
-export function createRefusal(): Refusal {
-  return { type: "refused", version: REMOTE_VERSION };
+export function createRefusal(): Refusal;
+export function createRefusal(reason: RefusalReason): RefusalV2;
+export function createRefusal(reason?: RefusalReason): Refusal | RefusalV2 {
+  if (reason !== undefined) return createRefusalV2(reason);
+  return { type: "refused", version: REMOTE_VERSION_V1 };
 }
 
-export function isRefusal(value: unknown): value is Refusal {
-  const frame = object(value);
-  return frame.type === "refused" && frame.version === REMOTE_VERSION && Object.keys(frame).length === 2;
+export function isRefusal(value: unknown): value is RefusalV2 {
+  return parseRefusal(value) !== undefined;
 }
 
 export function createServerHello(key: Uint8Array, client: ClientHello, machineId: string, random: RandomBytes = systemRandomBytes): ServerHello {
   if (!UUID.test(machineId) || (client.machineId !== "" && client.machineId !== machineId) || !matchesClientHello(key, client)) throw new Error("Remote authentication failed");
-  const hello = { type: "welcome" as const, version: REMOTE_VERSION as 1, machineId, nonce: randomNonce(random) };
+  const hello = { type: "welcome" as const, version: REMOTE_VERSION_V1, machineId, nonce: randomNonce(random) };
   return { ...hello, proof: bytesToHex(hmac(sha256, key, encode(JSON.stringify([domain, "server", bytesToHex(transcript(client, hello))])))) };
 }
 
 export function acceptServerHello(key: Uint8Array, client: ClientHello, value: unknown): ServerHello {
   const frame = object(value);
-  if (frame.type !== "welcome" || frame.version !== REMOTE_VERSION || typeof frame.machineId !== "string" || !UUID.test(frame.machineId) ||
+  if (frame.type !== "welcome" || frame.version !== REMOTE_VERSION_V1 || typeof frame.machineId !== "string" || !UUID.test(frame.machineId) ||
       (client.machineId !== "" && client.machineId !== frame.machineId) || typeof frame.nonce !== "string" || !noncePattern.test(frame.nonce) ||
       typeof frame.proof !== "string" || !noncePattern.test(frame.proof) || Object.keys(frame).length !== 5) throw new Error("Invalid remote handshake");
   const hello = frame as unknown as ServerHello;

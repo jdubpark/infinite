@@ -64,6 +64,12 @@ export class ControlRefusal extends Error {
   constructor(message: string, readonly code: string) { super(message); }
 }
 
+export function connectionCredentialKey(connection: { token?: string; auth?: { deviceId: string; publicKey: string; hostPublicKey: string } }) {
+  return connection.auth
+    ? `v2:${connection.auth.deviceId}:${connection.auth.publicKey}:${connection.auth.hostPublicKey}`
+    : (connection.token ?? "");
+}
+
 export async function api<T>(): Promise<T> {
   throw new Error("unexpected API request");
 }

@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "positive": [
+    {
+      "name": "enroll-v1-sas-transcript-proof-commit-golden",
+      "ticketId": "7b9e1a44-3c12-4e89-a5d0-81c2b3a4e5f6",
+      "machineId": "4f8c2e10-9a3b-4d7e-8c12-5f6a7b8c9d0e",
+      "deviceId": "d290f1ee-6c54-4b01-90e6-d701748f0851",
+      "role": "controller",
+      "label": "Field phone",
+      "expiresAt": "2026-12-29T00:02:00.000Z",
+      "hostPrivateKeySeed": "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30",
+      "hostPublicKey": "ed54a59fb1ac3a51239351362941b868e85a60e3d7b2485d828821dc7a69c279",
+      "devicePrivateKeySeed": "3132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f50",
+      "devicePublicKey": "6c28fd058c18c88c6cce2af981d2d11c851b123ed5b69b7876773ed099ea3f83",
+      "sessionSecret": "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2",
+      "authorizerEphemeralPriv": "102030405060708090a0b0c0d0e0f000112233445566778899aabbccddeeff01",
+      "authorizerEphemeralPub": "9e561235afe72d85b648882c922f335f37fa4df5abd7db3b5bbbee3ca8097428",
+      "targetEphemeralPriv": "2030405060708090a0b0c0d0e0f000012233445566778899aabbccddeeff0002",
+      "targetEphemeralPub": "162083b24e7d84abdab6a2355744bff3060291727e3f41641893ebc9a0ac3e30",
+      "enrollShared": "526861b2d0985596493e8e117c94ef6d6ab82181b8ba3a9632e00164f9e58255",
+      "sessionId": "09924cd4c7cbeea835561310e03d700d87cec5303eff2accfa964951c5dfacd6",
+      "sasInput": "68e6df3460eb2629a8224734ae67fb8196c12b3c0e746962c3efcd246560d7ab",
+      "sasCode": "960884",
+      "enrollPairKey": "bc202871c069bddb68ab45f9819196d5b1312f37503e11cc5b08f4af002b8821",
+      "enrollTranscriptHash": "272c0bafda89e912a211342a97987423036ad5cdef107993755a7f896b1420be",
+      "deviceProofSig": "7cc9359199574529ce5bd041135d2237dd32b1a2deda6fa84badc1e1ef5bb0055e0a7babdc08f0d8fde8411f4ee71b0f759e20f10a684755ad565fa50399c10b",
+      "targetCommitSig": "efc7a0cf195947bbd59e19074083b3c641dc746d8a370b12a97fd610fe32868b631b03433ba852144975b656531833ebc0888342ed891bb22cce38435c451008",
+      "qrUri": "infinitepair://9e561235afe72d85b648882c922f335f37fa4df5abd7db3b5bbbee3ca8097428?secret=a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2&url=https%3A%2F%2Frelay.example.com&machine=4f8c2e10-9a3b-4d7e-8c12-5f6a7b8c9d0e&relayed=1&v=1"
+    }
+  ],
+  "negativeQrUris": [
+    {
+      "id": "neg-qr-future-version",
+      "uri": "infinitepair://9e561235afe72d85b648882c922f335f37fa4df5abd7db3b5bbbee3ca8097428?secret=a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2&url=https%3A%2F%2Frelay.example.com&machine=4f8c2e10-9a3b-4d7e-8c12-5f6a7b8c9d0e&v=2",
+      "expectedMessage": "This pairing QR code requires a newer version of Infinite."
+    },
+    {
+      "id": "neg-qr-all-zero-secret",
+      "uri": "infinitepair://9e561235afe72d85b648882c922f335f37fa4df5abd7db3b5bbbee3ca8097428?secret=0000000000000000000000000000000000000000000000000000000000000000&url=https%3A%2F%2Frelay.example.com&machine=4f8c2e10-9a3b-4d7e-8c12-5f6a7b8c9d0e&v=1"
+    },
+    {
+      "id": "neg-qr-all-zero-pubkey",
+      "uri": "infinitepair://0000000000000000000000000000000000000000000000000000000000000000?secret=a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2&url=https%3A%2F%2Frelay.example.com&machine=4f8c2e10-9a3b-4d7e-8c12-5f6a7b8c9d0e&v=1"
+    },
+    {
+      "id": "neg-qr-non-https-remote",
+      "uri": "infinitepair://9e561235afe72d85b648882c922f335f37fa4df5abd7db3b5bbbee3ca8097428?secret=a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2&url=http%3A%2F%2Frelay.example.com&machine=4f8c2e10-9a3b-4d7e-8c12-5f6a7b8c9d0e&v=1"
+    },
+    {
+      "id": "neg-qr-url-with-path",
+      "uri": "infinitepair://9e561235afe72d85b648882c922f335f37fa4df5abd7db3b5bbbee3ca8097428?secret=a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2&url=https%3A%2F%2Frelay.example.com%2Fextra&machine=4f8c2e10-9a3b-4d7e-8c12-5f6a7b8c9d0e&v=1"
+    },
+    {
+      "id": "neg-qr-duplicate-secret",
+      "uri": "infinitepair://9e561235afe72d85b648882c922f335f37fa4df5abd7db3b5bbbee3ca8097428?secret=a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2&secret=a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2&url=https%3A%2F%2Frelay.example.com&machine=4f8c2e10-9a3b-4d7e-8c12-5f6a7b8c9d0e&v=1"
+    },
+    {
+      "id": "neg-qr-uppercase-machine",
+      "uri": "infinitepair://9e561235afe72d85b648882c922f335f37fa4df5abd7db3b5bbbee3ca8097428?secret=a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2&url=https%3A%2F%2Frelay.example.com&machine=4F8c2e10-9a3b-4d7e-8c12-5f6a7b8c9d0e&v=1"
+    }
+  ]
+}

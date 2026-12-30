@@ -53,9 +53,9 @@ export class PushStore {
   private readonly key: Buffer;
   private readonly lifetimeMs: number;
   private readonly now: () => number;
-  private readonly devices?: ReadonlySet<string>;
+  private readonly devices?: ReadonlySet<string> | (() => ReadonlySet<string> | undefined);
   private high = 0;
-  constructor(stateDir: string, key: Buffer, options: { lifetimeDays?: number; now?: () => number; devices?: ReadonlySet<string> } = {}) {
+  constructor(stateDir: string, key: Buffer, options: { lifetimeDays?: number; now?: () => number; devices?: ReadonlySet<string> | (() => ReadonlySet<string> | undefined) } = {}) {
     this.file = join(stateDir, "push-devices.sealed");
     this.key = key;
     this.lifetimeMs = (options.lifetimeDays ?? DEFAULT_PUSH_REGISTRATION_DAYS) * DAY_MS;
@@ -69,7 +69,9 @@ export class PushStore {
   }
   targets(): PushTarget[] {
     const at = this.now();
-    return this.list().filter((row) => Date.parse(row.expiresAt) > at && (!this.devices || this.devices.has(row.deviceId))).map(target);
+    const allowed = typeof this.devices === "function" ? this.devices() : this.devices;
+    if (this.devices && !allowed) return [];
+    return this.list().filter((row) => Date.parse(row.expiresAt) > at && (!allowed || allowed.has(row.deviceId))).map(target);
   }
   add(deviceId: string, token: string, platform: "android" | "ios"): PushDevice {
     const at = this.now();
@@ -86,9 +88,9 @@ export class PushStore {
     this.save(kept);
     return true;
   }
-  removeForDevice(deviceId: string, token: string): boolean {
+  removeForDevice(deviceId: string, token?: string): boolean {
     const rows = this.list();
-    const kept = rows.filter((row) => !(row.deviceId === deviceId && row.token === token));
+    const kept = rows.filter((row) => !(row.deviceId === deviceId && (token === undefined || row.token === token)));
     if (kept.length === rows.length) return false;
     this.save(kept);
     return true;
@@ -136,6 +138,7 @@ export class PushStore {
     const at = this.now();
     writeSealed(this.file, this.key, "push-devices", devices.filter((row) => Date.parse(row.expiresAt) > at));
   }
+  remove(token: string) { this.save(this.list().filter((d) => d.token !== token)); }
 }
 
 export const isExpoToken = (token: string) => /^Expo(nent)?PushToken\[[A-Za-z0-9_-]{10,}\]$/.test(token);

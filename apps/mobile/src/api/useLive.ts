@@ -8,7 +8,7 @@ import {
   type LiveTopicCursor,
   type LiveTopicV2,
 } from "@infinite/remote/protocol";
-import { connectionKey, getLiveEventsVersion, openEvents, watchConnectionClose, watchHostCapabilities, type Connection } from "./client";
+import { connectionCredentialKey, connectionKey, getLiveEventsVersion, openEvents, watchConnectionClose, watchHostCapabilities, type Connection } from "./client";
 import { APP_BACKGROUND_GRACE_MS, inForeground, onForegroundChange } from "./foreground";
 import { ConnectionLiveMultiplexer, type MultiplexerConsumer } from "./liveMultiplexer";
 import { canUseLiveFallback, invalidatesLiveLoad, isLiveOnline, LIVE_STALE_DELAY_MS, shouldMarkLiveStale, shouldRetryEmptyLiveLoad } from "./liveStatus";
@@ -37,7 +37,7 @@ const multiplexers = new Map<string, ConnectionLiveMultiplexer>();
 let consumerSeq = 0;
 
 function multiplexerKey(connection: Connection): string {
-  return `${connectionKey(connection)}/${connection.url}/${connection.relay?.machineId ?? "direct"}/${connection.token}`;
+  return `${connectionKey(connection)}/${connection.url}/${connection.relay?.machineId ?? "direct"}/${connectionCredentialKey(connection)}`;
 }
 
 watchConnectionClose(connection => {

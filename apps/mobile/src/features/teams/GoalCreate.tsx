@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { StyleSheet, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
 import * as Crypto from "expo-crypto";
-import { creationCriteria, draftNeedsPromotion, draftOfInput, objectiveRefusal } from "@infinite/attention";
+import { creationCriteria, CYCLE_MEMBERS, cycleMembers, draftNeedsPromotion, draftOfInput, objectiveRefusal } from "@infinite/attention";
 import { api, ApiError, connectionKey, type Connection, type Me, type ProjectGroupList } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import { checkoutsOf, groupContaining, preferredCheckout, visibleGroups } from "../projects/model";
@@ -12,14 +12,22 @@ import { goalCreations } from "../../store/requests";
 import { theme } from "../../theme";
 import { FormScrollView, MicButton } from "../../dictation/DictationControls";
 import { useDictation, type Dictation } from "../../dictation/useDictation";
-import { lines, teamReady, type ProductGoal } from "./model";
+import type { FuseView } from "../halt/FuseBanner";
+import { every, lines, teamReady, type ProductGoal } from "./model";
 import { ChoicePicker, Disclosure, EvaluatorOverlapNotice, LineupView, t } from "./parts";
-import { CreateCriteria } from "./GoalCriterionFields";
+import { CheckRow, CreateCriteria } from "./GoalCriterionFields";
 import type { GoalCreationWithCriteria } from "./goal-criteria-requests";
 import { criterionNumberError, draftForCheckout, polledCheckout, type CheckoutDraft } from "./goal-criteria-view";
-import { LIMITS, limitNumber, raiseCeiling, type LimitKey } from "./goal-limits";
+import { CADENCE, inRange, LIMITS, limitNumber, raiseCeiling, READERS_NOTE, runFields, spendLimitLines, type LimitKey } from "./goal-limits";
 
 const inFlight = new Set<string>();
+
+function SpendingLimit({ limits, unavailable }: { limits: string[] | undefined; unavailable: boolean }) {
+  if (!limits) return <Text style={unavailable ? t.warning : t.note}>{unavailable ? "The host did not report its current spending limits. A new goal that keeps going can start once it does." : "Reading the spending limits…"}</Text>;
+  if (!limits.length) return <Text style={t.warning}>No daily or weekly spending limit is set for this workspace or the host.</Text>;
+  return <Text style={t.note}>{`Spending limits\n${limits.join("\n")}`}</Text>;
+}
+
 export function GoalCreate({ connection }: { connection: Connection }) {
   const router = useRouter();
   const machine = connectionKey(connection);
@@ -36,6 +44,10 @@ export function GoalCreate({ connection }: { connection: Connection }) {
   const [nonGoals, setNonGoals] = useState(pending?.nonGoals.join("\n") ?? "");
   const [evidence, setEvidence] = useState(pending?.evidence.join("\n") ?? "");
   const [limits, setLimits] = useState<Record<LimitKey, string>>(() => Object.fromEntries(LIMITS.map(limit => [limit.key, String(pending?.[limit.key] ?? (limit.key === "maxTotalMinutes" ? pending?.maxMinutes : undefined) ?? limit.initial)])) as Record<LimitKey, string>);
+  const [keepGoing, setKeepGoing] = useState(Boolean(pending?.standing));
+  const readsSpending = keepGoing && me?.role === "owner";
+  const spending = usePoll(() => readsSpending ? api<FuseView>(connection, "/fuse") : Promise.resolve(null), 10000, [connection, readsSpending]);
+  const [cadence, setCadence] = useState(String(pending?.standing?.cadenceMinutes ?? CADENCE.initial));
   const [checkout, setCheckout] = useState<CheckoutDraft>(() => ({
     projectId: pending?.projectId, fixed: Boolean(pending), linearIssueId: pending?.linearIssueId ?? "",
     criteria: pending?.criteria?.map(draftOfInput) ?? [], promote: pending?.promote === true,
@@ -68,12 +80,13 @@ export function GoalCreate({ connection }: { connection: Connection }) {
     if (!current.fixed) updateCheckout({});
   }
   const selectedProject = projects.find(value => value.id === projectId);
+  const spendLimits = spending.online && spending.data ? spendLimitLines(spending.data, projectId) : undefined;
   const workspaceGroup = groups ? groupContaining(groups, projectId ?? "") : undefined;
   const checkouts = workspaceGroup ? checkoutsOf(workspaceGroup) : [];
   const locked = busy || Boolean(pending) || me?.role !== "owner";
   const ready = Boolean(me?.goals?.enabled && me.teams?.lineup && teamReady(selectedProject));
   const complete = Boolean(objective.trim() && successCriteria.trim() && allowedPaths.trim());
-  const allowed = online && me?.role === "owner" && (Boolean(pending) || (Boolean(projectId) && ready && complete));
+  const allowed = online && me?.role === "owner" && (Boolean(pending) || (Boolean(projectId) && ready && complete && (!keepGoing || spendLimits)));
   const dictation = useDictation({ connection, value: objective, onChange: value => { markEdited(); setObjective(value); }, maxLength: 12000, disabled: locked });
   async function submit() {
     if (busy || !allowed) return;
@@ -82,10 +95,8 @@ export function GoalCreate({ connection }: { connection: Connection }) {
     setRetrying(Boolean(pending));
     if (!request) {
       if (!projectId) return;
-      const values = Object.fromEntries(LIMITS.map(limit => [limit.key, limitNumber(limits[limit.key])])) as Record<LimitKey, number>;
-      const outside = LIMITS.find(limit => !Number.isInteger(values[limit.key]) || values[limit.key] < limit.min || values[limit.key] > limit.max);
-      if (outside) return setError(`${outside.label} must be a whole number from ${outside.min} to ${outside.max}.`);
-      if (values.maxTotalMinutes < values.maxMinutes) return setError("The total time ceiling cannot be shorter than the time limit.");
+      const run = runFields(limits, keepGoing ? cadence : undefined);
+      if (run.error !== undefined) return setError(run.error);
       const nonGoalEntries = lines(nonGoals), pathEntries = lines(allowedPaths), evidenceEntries = lines(evidence);
       if (nonGoalEntries.length > 20 || evidenceEntries.length > 20 || pathEntries.length > 32 || nonGoalEntries.some(value => value.length > 1000) || pathEntries.some(value => value.length > 300) || evidenceEntries.some(value => value.length > 2000))
         return setError("Use up to 20 non-goals (1,000 characters each), 20 evidence entries (2,000 each), and 32 paths (300 each).");
@@ -98,7 +109,7 @@ export function GoalCreate({ connection }: { connection: Connection }) {
       const next: GoalCreationWithCriteria = {
         requestId: Crypto.randomUUID(), projectId, title: title.trim() || objective.trim().split("\n")[0].slice(0, 100),
         ...(selectedProject?.linear?.enabled && linearIssueId.trim() ? { linearIssueId: linearIssueId.trim() } : {}),
-        objective: objective.trim(), successCriteria: successCriteria.trim(), nonGoals: nonGoalEntries, allowedPaths: pathEntries, evidence: evidenceEntries, ...values,
+        objective: objective.trim(), successCriteria: successCriteria.trim(), nonGoals: nonGoalEntries, allowedPaths: pathEntries, evidence: evidenceEntries, ...run.value,
         ...objectiveCriteria.value,
       };
       request = goalCreations.begin(machine, next);
@@ -124,6 +135,13 @@ export function GoalCreate({ connection }: { connection: Connection }) {
       placeholder={options.placeholder} placeholderTextColor={theme.colors.placeholder} style={[t.input, options.multiline && t.multiline]} />
     {options.note ? <Text style={t.note}>{options.note}</Text> : null}
   </>;
+  const limitRow = (limit: { label: string; min: number; max: number }, value: string, change: (text: string) => void) => <View key={limit.label} style={s.limit}>
+    <Text style={[t.body, s.fill]}>{limit.label} <Text style={t.note}>{limit.min}–{limit.max}</Text></Text>
+    <TextInput accessibilityLabel={limit.label} value={value} onChangeText={text => { markEdited(); change(text); }}
+      editable={!locked} keyboardType="number-pad" style={[t.input, s.number]} />
+  </View>;
+  const cadenceMinutes = limitNumber(cadence);
+  const memberLimit = limitNumber(limits.maxMembers);
   return <View style={s.fill}>
     <TopBar backLabel="Goals" onBack={() => router.canGoBack() ? router.back() : router.replace({ pathname: "/(tabs)/sessions", params: { machine, view: "goals" } })} right={<Text style={t.note} numberOfLines={1}>{connection.label || "Selected machine"}</Text>} />
     <FormScrollView dictation={dictation} contentContainerStyle={s.body}
@@ -154,6 +172,14 @@ export function GoalCreate({ connection }: { connection: Connection }) {
       {selectedProject?.linear?.enabled ? <Text style={t.note}>
         {linearIssueId.trim() ? `Use Linear issue ${linearIssueId.trim()}.` : "The host will create a Linear issue unless you choose an existing one below."} Each cycle gets a child issue.
       </Text> : null}
+      <View style={s.section}>
+        <CheckRow label="Keep going" checked={keepGoing} disabled={locked} onChange={value => { markEdited(); setKeepGoing(value); }} />
+        {keepGoing ? <>
+          <Text style={t.note}>A new cycle starts {inRange(cadenceMinutes, CADENCE) ? every(cadenceMinutes) : "on this schedule"} until you pause or cancel the goal. The workspace must be autonomous.</Text>
+          {limitRow(CADENCE, cadence, setCadence)}
+          {readsSpending ? <SpendingLimit limits={spendLimits} unavailable={spending.stale} /> : null}
+        </> : <Text style={t.note}>The goal stops at its cycle limit. Turn this on to repeat cycles on a schedule.</Text>}
+      </View>
       <Disclosure title={[selectedProject?.linear?.enabled ? "Name, Linear issue and context" : "Name and context", title].filter(Boolean).join(" · ")}>
         {field("Goal name (optional)", title, setTitle, { maxLength: 100, placeholder: "Uses the first line of the outcome" })}
         {selectedProject?.linear?.enabled ? field("Existing Linear issue (optional)", linearIssueId, value => updateCheckout({ linearIssueId: value }), { maxLength: 100, literal: true, placeholder: "Issue identifier or UUID" }) : null}
@@ -164,13 +190,10 @@ export function GoalCreate({ connection }: { connection: Connection }) {
         <CreateCriteria drafts={criteria} checks={selectedProject?.team?.checks ?? []} promote={promote} pending={pending} disabled={locked || !projectId}
           change={value => updateCheckout({ criteria: value })} changePromote={value => updateCheckout({ promote: value })} />
       </Disclosure>
-      <Disclosure title={`Work limits · ${limits.maxRuns} cycles · ${limits.maxMinutes} min · ${limits.maxMembers} agents`}>
-        {LIMITS.map(limit => <View key={limit.key} style={s.limit}>
-          <Text style={[t.body, s.fill]}>{limit.label} <Text style={t.note}>{limit.min}–{limit.max}</Text></Text>
-          <TextInput accessibilityLabel={limit.label} value={limits[limit.key]} onChangeText={value => { markEdited(); setLimits(previous => raiseCeiling(previous, limit.key, value)); }}
-            editable={!locked} keyboardType="number-pad" style={[t.input, s.number]} />
-        </View>)}
-        <Text style={t.note}>Limits cover the whole goal. The deadline starts when the host accepts it; pausing does not extend it. An extension applies only while an agent is active, and the total ceiling caps every extension. Use 0 to disable extensions.</Text>
+      <Disclosure title={`Work limits · ${keepGoing ? "each cycle" : `${limits.maxRuns} cycles`} · ${limits.maxMinutes} min · ${keepGoing && memberLimit ? cycleMembers(memberLimit) : limits.maxMembers} agents`}>
+        {LIMITS.filter(limit => !keepGoing || limit.key !== "maxRuns").map(limit => limitRow(limit, limits[limit.key], value => setLimits(previous => raiseCeiling(previous, limit.key, value))))}
+        <Text style={t.note}>{keepGoing ? `Limits apply to each cycle, and a cycle never gets more than ${CYCLE_MEMBERS} agents. The goal has no cycle limit and no deadline.` : "Limits cover the whole goal. The deadline starts when the host accepts it; pausing does not extend it."} An extension applies only while an agent is active, and the total ceiling caps every extension. Use 0 to disable extensions.</Text>
+        <Text style={t.note}>{READERS_NOTE}</Text>
       </Disclosure>
       {me?.teams?.lineup ? <EvaluatorOverlapNotice ids={me.teams.evaluatorOverlaps} /> : null}
       {me?.teams?.lineup ? <Disclosure title="Configured agents and data use">

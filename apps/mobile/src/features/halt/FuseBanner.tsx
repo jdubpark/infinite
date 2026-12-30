@@ -5,6 +5,7 @@ import { usePoll } from "../../api/usePoll";
 import { Button } from "../../components/Button";
 import { Glyph } from "../../components/Icon";
 import { theme } from "../../theme";
+import { formatMoney } from "./model";
 
 export type FuseCause = "launch-rate" | "tokens" | "list-usd" | "spent-usd" | "unmeasurable";
 export type FuseWindow = "hour" | "day" | "week";
@@ -51,10 +52,6 @@ function causeLabel(scope: FuseScopeView): string {
   if (trip.cause === "list-usd") return `${period} list-price spend ceiling reached`;
   if (trip.cause === "spent-usd") return `${period} metered spend ceiling reached`;
   return trip.ownerClose ? "hourly launch limit reached (owner must close)" : "hourly launch limit reached";
-}
-
-function formatMoney(usd: number): string {
-  return usd >= 0.01 || usd === 0 ? usd.toFixed(2) : usd.toFixed(4);
 }
 
 function periodLine(label: string, reading: FusePeriodReading): string {

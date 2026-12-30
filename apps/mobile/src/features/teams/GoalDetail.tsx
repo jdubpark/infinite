@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ActivityIndicator, Alert, Pressable, RefreshControl, StyleSheet, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
+import { cycleMembers } from "@infinite/attention";
 import { api, connectionKey, type Connection, type GoalAssessment, type GoalMetricsView, type Me } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import { Button } from "../../components/Button";
@@ -14,7 +15,7 @@ import { useDockLayout } from "../../components/keyboard";
 import { FormScrollView } from "../../dictation/DictationControls";
 import { useDictation } from "../../dictation/useDictation";
 import {
-  GOAL_LABELS, goalControls, goalExtendable, goalKind, goalStopped, newer, openDecisions, OUTCOME_LABELS, shortDate, TEAM_LABELS, teamKind, teamTone, workerStatus,
+  every, GOAL_LABELS, goalControls, goalCounts, goalExtendable, goalKind, goalStopped, newer, nextCycleText, openDecisions, OUTCOME_LABELS, shortDate, TEAM_LABELS, teamKind, teamTone, workerStatus,
   type GoalResult, type ProductGoal, type TeamStatus, type TeamView,
 } from "./model";
 import { Choices, Clamp, Disclosure, LinearChip, LineupView, RunDock, RunPill, Section, SteerBox, t } from "./parts";
@@ -26,6 +27,7 @@ import { TeamUsageCard } from "./TeamUsage";
 import { ASSESSMENT_LABEL, awaitsProvisionalAnswer, countsText, newestVerdictId, outcomeParts, ownerOutcomeLabel, resultText, type AssessedGoal } from "./goal-verdicts";
 import { CycleCriteria, GoalCriteriaPanel } from "./GoalCriteriaPanel";
 import { missionExtendChoices } from "../board/model";
+import { READERS_NOTE } from "./goal-limits";
 
 export function GoalDetail({ connection, id }: { connection: Connection; id: string }) {
   const router = useRouter();
@@ -89,9 +91,9 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
         </View>
         <View style={s.metaRow}>
           {goal.maxRuns !== undefined ? <ProgressBar done={goal.cycles.length} total={goal.maxRuns} width={theme.size.progressShort} /> : null}
-          <Text style={t.note}>{goal.maxRuns !== undefined ? `${goal.cycles.length}/${goal.maxRuns} cycles` : `${goal.cycles.length} cycles · standing`} · {goal.memberCount}/{goal.maxMembers} agents</Text>
+          <Text style={t.note}>{goalCounts(goal)}</Text>
         </View>
-        <Text style={t.note}>{goal.standing ? `Every ${goal.standing.cadenceMinutes}m` : `Due ${shortDate(goal.deadlineAt)}`}</Text>
+        <Text style={t.note}>{goal.standing ? [`Repeats ${every(goal.standing.cadenceMinutes)}`, nextCycleText(goal, poll.data?.receivedAt ?? 0)].filter(Boolean).join(" · ") : `Due ${shortDate(goal.deadlineAt)}`}</Text>
         {goal.linear?.reason ? <Text style={t.warning}>{goal.linear.reason}</Text> : null}
         <HaltBanner connection={connection} place={{ projectIds: [goal.projectId] }} role={me?.role} online={fresh} names={projectId => me?.projects?.find(value => value.id === projectId)?.name} />
         <FuseBanner connection={connection} projectId={goal.projectId} role={me?.role} online={fresh} names={projectId => me?.projects?.find(value => value.id === projectId)?.name} />
@@ -156,8 +158,9 @@ export function GoalDetail({ connection, id }: { connection: Connection; id: str
       <GoalCriteriaPanel connection={connection} goalId={id} stamp={goal.updatedAt} checks={me?.projects?.find(value => value.id === goal.projectId)?.team?.checks ?? []} canEdit={fresh && me?.role === "owner"} />
 
       <Disclosure title="Work limits">
-        <Text style={t.body}>{goal.maxRuns !== undefined ? `${goal.cycles.length}/${goal.maxRuns} cycles` : `${goal.cycles.length} cycles (standing)`} · {goal.memberCount}/{goal.maxMembers} agents · Workers {goal.activeTeamId ? workerStatus(activeTeam ?? { parallelism: goal.parallelism }) : "Agent-managed"}</Text>
-        <Text style={t.note}>{goal.standing ? `Standing goal · repeats every ${goal.standing.cadenceMinutes} minutes.` : `Deadline ${shortDate(goal.deadlineAt)}: ${goal.maxMinutes} minutes from creation${goal.ceilingAt ? ` · ceiling ${shortDate(goal.ceilingAt)}` : ""}. Pausing does not extend it.`}</Text>
+        <Text style={t.body}>{goalCounts(goal)} · Workers {goal.activeTeamId ? workerStatus(activeTeam ?? { parallelism: goal.parallelism }) : "Agent-managed"}</Text>
+        <Text style={t.note}>{goal.standing ? `Each cycle gets ${goal.maxMinutes} minutes and at most ${cycleMembers(goal.maxMembers)} agents. The goal has no cycle limit.` : `Deadline ${shortDate(goal.deadlineAt)}: ${goal.maxMinutes} minutes from creation${goal.ceilingAt ? ` · ceiling ${shortDate(goal.ceilingAt)}` : ""}. Pausing does not extend it.`}</Text>
+        <Text style={t.note}>{READERS_NOTE}</Text>
       </Disclosure>
 
       <Disclosure title="Reported numbers">

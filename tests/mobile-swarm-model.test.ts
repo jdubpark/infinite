@@ -258,12 +258,12 @@ test("goal rows leave closed goals out and put goals that need the owner first",
   const goals = goalRows([
     goal("older", "running", "2026-11-01T00:00:00.000Z"),
     goal("done", "achieved", "2026-11-05T00:00:00.000Z"),
-    goal("standing", "running", "2026-11-03T00:00:00.000Z", { standing: { shape: "objective", cadenceMinutes: 360 }, cycles: [{}, {}, {}] as ProductGoal["cycles"] }),
+    goal("standing", "running", "2026-11-03T00:00:00.000Z", { standing: { shape: "objective", cadenceMinutes: 360 }, cycles: [{ cycle: 1 }, { cycle: 51 }, { cycle: 52 }] as ProductGoal["cycles"] }),
     goal("stuck", "blocked", "2026-10-20T00:00:00.000Z"),
     goal("dropped", "cancelled", "2026-11-06T00:00:00.000Z"),
   ]);
   assert.deepEqual(goals.map(row => [row.key, row.tone]), [["stuck", "hot"], ["standing", "live"], ["older", "live"]]);
-  assert.equal(goals[1]!.detail, "Standing · every 6 h · Working · 3 cycles");
+  assert.equal(goals[1]!.detail, "Standing · every 6 h · Working · 52 cycles", "the host folds old cycles, so the last number is the lifetime count");
   assert.deepEqual(goals[0]!.open, { kind: "goal", id: "stuck" });
 });
 

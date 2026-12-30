@@ -238,6 +238,7 @@ describe("mobile workspace navigation", () => {
     const original = (await first).postDataJSON();
     assert.ok(original.requestId);
     await button("Edit component").click();
+    await button("Cancel").waitFor();
     await page.clock.fastForward(12010);
     await button("Cancel").click();
     const retry = page.waitForRequest(endpoint);

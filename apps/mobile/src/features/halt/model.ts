@@ -6,6 +6,10 @@ export type HaltView = {
   projects: ProjectHalt[];
 };
 
+export function formatMoney(usd: number): string {
+  return usd >= 0.01 || usd === 0 ? usd.toFixed(2) : usd.toFixed(4);
+}
+
 export type HaltPlace = "overview" | "screen" | { projectIds: readonly string[] };
 
 export type HaltNotice =

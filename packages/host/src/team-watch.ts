@@ -1,3 +1,4 @@
+import { searchAttempts } from "@infinite/attention";
 import { recommendationLine, type QuestionRecommendation } from "./question-recommendation.js";
 import { orderTeamWaitReasons } from "./team-wait-reasons.js";
 
@@ -212,6 +213,7 @@ export function teamSummaryText(team: any, rows: { sessionId: string; status: Te
   if (team?.reason) lines.push(`Reason: ${short(team.reason, 400)}`);
   waitReasonLines(lines, team);
   decisionLines(lines, team);
+  section(lines, "SEARCHES", searchAttempts(team).map(search => [`${search.title}: ${search.state}`, ...search.attempts]));
   const coordinator = summaryMember(team);
   const chosen = chooseTeamBrief(rows, coordinator?.sessionId);
   const member = orderedTeamMembers(team).find(item => item?.sessionId === chosen?.sessionId) ?? coordinator;

@@ -184,18 +184,22 @@ test("a completed merge report invokes the source refresh callback once", { time
   } finally { await h.f.close(); }
 });
 
-test("delivery rejects foreign targets, stale heads, changed files, and invalid merged baselines", { timeout: 120000 }, async () => {
-  for (const [scenario, reason] of [["delivery-foreign", /configured repository/], ["delivery-stale", /reviewed commit/], ["delivery-dirty", /read-only member workspace/], ["delivery-baseline-changed", /beyond the reviewed tree/], ["delivery-baseline-tree", /must identify a commit/]] as const) {
-    const f = await fixture(scenario, independentDeliveryLineup);
-    try {
-      const created = await f.host.fetchApi("/teams", "owner", f.create());
-      const blocked = await f.settled(created.body.id);
-      assert.equal(blocked.status, "blocked", JSON.stringify(blocked));
-      assert.match(blocked.reason ?? "", reason);
-      if (scenario.startsWith("delivery-baseline-")) assert.ok(blocked.deliveryReceipt, "A merge claim survives blocked baseline reconciliation");
-      else assert.equal(blocked.deliveryReceipt, undefined);
-    } finally { await f.close(); }
-  }
+for (const [fault, scenario, reason] of [
+  ["a foreign target", "delivery-foreign", /configured repository/],
+  ["a stale head", "delivery-stale", /reviewed commit/],
+  ["changed files in its read-only workspace", "delivery-dirty", /read-only member workspace/],
+  ["a merged baseline with other changes", "delivery-baseline-changed", /beyond the reviewed tree/],
+  ["a merged baseline that is not a commit", "delivery-baseline-tree", /must identify a commit/],
+] as const) test(`delivery rejects ${fault}`, { timeout: 90000 }, async () => {
+  const f = await fixture(scenario, independentDeliveryLineup);
+  try {
+    const created = await f.host.fetchApi("/teams", "owner", f.create());
+    const blocked = await f.settled(created.body.id);
+    assert.equal(blocked.status, "blocked", JSON.stringify(blocked));
+    assert.match(blocked.reason ?? "", reason);
+    if (scenario.startsWith("delivery-baseline-")) assert.ok(blocked.deliveryReceipt, "A merge claim survives blocked baseline reconciliation");
+    else assert.equal(blocked.deliveryReceipt, undefined);
+  } finally { await f.close(); }
 });
 
 test("delivery repairs repeat checks and independent review before a new delivery attempt", { timeout: 90000 }, async () => {

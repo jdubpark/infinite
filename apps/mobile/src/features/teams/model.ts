@@ -1,3 +1,4 @@
+import type { SearchRecord } from "@infinite/attention";
 import type { StatusKind } from "../../status";
 import type { OwnerRating, Rubric, TaskUsage } from "../cost/model";
 
@@ -56,6 +57,7 @@ export type TeamMember = {
   startedAt?: string; reportedAt?: string; lastActivityAt?: string; spinnerOnlySince?: string; pendingLimit?: boolean; stalledAt?: string;
   replacesMemberId?: string;
   replaces?: { memberId: string; cause?: string };
+  sprite?: object;
 };
 export type TeamWaitReasonKind =
   | "worker-slot"
@@ -104,6 +106,7 @@ export type TeamView = {
   permissions?: { mode: "coordinator"; scope: string; maxDecisions: number };
   permissionsRevokedAt?: string;
   permissionDecisions?: PermissionDecision[];
+  searches?: SearchRecord[];
 };
 export type TeamListItem = Pick<TeamView, "id" | "projectId" | "provider" | "title" | "parallelism" | "workers" | "waitReasons" | "revision" | "status" | "createdAt" | "updatedAt"
   | "workspace" | "branch" | "baseCommit" | "headCommit" | "decisions" | "events" | "reason" | "linear" | "goal" | "missionId" | "resumable" | "continuable" | "permissionsRevokedAt"> & {
@@ -148,7 +151,7 @@ export type GoalStanding = { shape: "objective"; cadenceMinutes: number };
 export type ProductGoal = {
   id: string; projectId: string; title: string; objective: string; successCriteria: string;
   nonGoals: string[]; allowedPaths: string[]; evidence: string[];
-  maxRuns?: number; standing?: GoalStanding; maxMinutes: number; maxMembers: number; parallelism: number;
+  maxRuns?: number; standing?: GoalStanding; nextCycleAt?: string; pendingWake?: object; maxMinutes: number; maxMembers: number; parallelism: number;
   revision: number; status: GoalStatus; reason?: string; createdAt: string; updatedAt: string; deadlineAt: string;
   ceilingAt?: string; stopReason?: "deadline" | "member-limit" | "provisional-met";
   usage?: unknown;
@@ -267,7 +270,11 @@ export function taskGroups(tasks: TeamTask[]) {
   return TASK_ORDER.map(status => ({ status, title: TASK_LABELS[status], tasks: tasks.filter(task => task.status === status) })).filter(group => group.tasks.length);
 }
 
-export const MEMBER_LABELS: Record<string, string> = { queued: "Queued", running: "Working", waiting: "Waiting", reported: "Reported", stopped: "Stopped", unavailable: "Unreachable" };
+export function memberPlace(member: Pick<TeamMember, "sprite" | "startedAt">): "Sprite" | "Host" | undefined {
+  if (member.sprite) return "Sprite";
+  return member.startedAt ? "Host" : undefined;
+}
+
 export function memberKind(status: string): StatusKind {
   switch (status) {
     case "running": return "progress";
@@ -335,6 +342,31 @@ export function teamControls(team: TeamView, role: DeviceRole | undefined, fresh
     resume: owns && (team.status === "paused" || team.resumable === true) && !deliveryReported && !canContinueBlockedTeam(team, "owner"),
     cancel: owns || orphanBlocked,
   };
+}
+
+export function every(minutes: number): string {
+  if (minutes % 1440 === 0) return `every ${minutes / 1440} d`;
+  if (minutes % 60 === 0) return `every ${minutes / 60} h`;
+  return `every ${minutes} min`;
+}
+
+export function cyclesRun(goal: Pick<ProductGoal, "standing" | "cycles">): number {
+  return goal.standing ? goal.cycles.at(-1)?.cycle ?? 0 : goal.cycles.length;
+}
+
+export function cycleCount(goal: Pick<ProductGoal, "maxRuns" | "standing" | "cycles">): string {
+  const count = cyclesRun(goal);
+  return goal.maxRuns !== undefined ? `${count}/${goal.maxRuns} cycles` : `${count} cycle${count === 1 ? "" : "s"} · standing`;
+}
+
+export function goalCounts(goal: ProductGoal): string {
+  return `${cycleCount(goal)} · ${goal.maxRuns !== undefined ? `${goal.memberCount}/${goal.maxMembers} agents` : `${goal.memberCount} agent attempts, readers not counted`}`;
+}
+
+export function nextCycleText(goal: Pick<ProductGoal, "nextCycleAt" | "pendingWake">, now: number): string | undefined {
+  if (!goal.nextCycleAt) return undefined;
+  if (Date.parse(goal.nextCycleAt) <= now) return "Next cycle is due";
+  return `Next cycle scheduled ${shortDate(goal.nextCycleAt)}${goal.pendingWake ? " · New input pending" : ""}`;
 }
 
 export function goalStopped(goal: ProductGoal) {

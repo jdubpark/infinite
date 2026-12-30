@@ -14,7 +14,7 @@ import type { recordedTeamReportEnvelopeSchema, TeamAssignment, TeamModelProfile
 import { TeamService, type TeamServiceOptions } from "../../packages/host/src/teams.js";
 import { Journal, readEvents, unseal, writeSealed } from "../../packages/host/src/vault.js";
 
-export function schedulerFixture() {
+export function schedulerFixture(options: { activeLaunches?: true } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "infinite-scheduler-")));
   const key = randomBytes(32), id = randomUUID(), sessionId = randomUUID();
   const workspaceDir = join(root, "teams"), workspace = join(workspaceDir, id, "integration");
@@ -77,7 +77,7 @@ export function schedulerFixture() {
       const session = { assignment: structuredClone(assignment), cwd, provider: request.provider, title: request.title };
       sessions.set(request.requestId, session);
       journals.set(request.requestId, new Journal(join(config.stateDir, "events", request.requestId), key, request.requestId));
-      states.set(request.requestId, { status: "running", seq: 0, screen: "", attention: initialAttention(quietAt, true) });
+      states.set(request.requestId, { status: "running", seq: 0, screen: "", attention: initialAttention(options.activeLaunches ? new Date().toISOString() : quietAt, true) });
       return { status: "running" };
     },
     answerTeamPermission: async () => { permissionAnswers++; return { state: "delivered", result: "closed" }; },

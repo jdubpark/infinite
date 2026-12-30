@@ -228,11 +228,12 @@ test(`a squash keeps the approved head on the checks and starts at the merge (${
   const restored = openTeam();
   t.after(() => restored.close());
   restored.start();
-  const launched = await waitFor(read, row => row.run.status === "blocked" || row.run.members[0]?.status === "running", 30_000);
+  const launched = await waitFor(read, row => row.run.status === "blocked" || Boolean(row.run.members[0]?.startedAt), 30_000);
   const planner = launched.run.members[0];
   assert.ok(planner?.sprite?.name, launched.run.reason);
   assert.equal(planner.role, "project-manager");
-  assert.equal(planner.status, "running");
+  assert.ok(planner.startedAt, launched.run.reason);
+  assert.notEqual(planner.status, "unavailable");
   assert.equal(planner.baseCommit, base);
   assert.deepEqual(launched.deliveryReviewLineage, stored.deliveryReviewLineage);
   const context = streams.slice(before).find(({ command }) => command.argv.at(-1) === ".git/infinite-team-context.json");

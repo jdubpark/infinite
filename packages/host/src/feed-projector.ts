@@ -1,11 +1,32 @@
-import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { PROVIDER_NAMES, matchDestructive } from "@infinite/attention";
+import { matchDestructive } from "@infinite/attention";
 import {
-  FEED_MAX_POST_LENGTH, FEED_OWNER_PROFILE_ID, avatarInitials, sanitizeHandle,
-  type FeedAgentStatus, type FeedControlTarget, type FeedDecisionAttachment, type FeedLinkedEntity,
+  FEED_OWNER_PROFILE_ID,
+  type FeedControlTarget, type FeedDecisionAttachment,
   type FeedPost, type FeedPostAuthority, type FeedProfile,
 } from "@infinite/attention/feed";
+import {
+  digest,
+  displayText,
+  feedEntityId,
+  hostProfile,
+  initialFields,
+  recent,
+  statusOf,
+  type FeedProjectorEntity as Entity,
+  type HostProfileInput as HostProfile,
+} from "./feed-projector-helpers.js";
+import type { AuthorityCoordinator } from "./authority/coordinator.js";
+import type { EffectGate, EffectPermit } from "./authority/effect-gate.js";
+import { buildEntityEgressFlow } from "./authority/egress-provenance.js";
+import type { AuthorityLedger } from "./authority/ledger.js";
+import {
+  ProvenanceFlowState,
+  compareBeforeSink,
+  type PersistedProvenanceState,
+  type ProvenanceSnapshot,
+} from "./authority/provenance.js";
+import type { ScopeKey } from "./authority/types.js";
 import { readDecisionQueue } from "./decision-queue-read.js";
 import type { QueueDecision } from "./decision-queue.js";
 import type { Blackboard } from "./evidence/blackboard.js";
@@ -24,6 +45,12 @@ import { TeamError } from "./team-workspace.js";
 import type { TeamService } from "./teams.js";
 import { TURN_INTERRUPTED_MESSAGE, isEvalSession } from "./types.js";
 
+export type FeedAuthorityDeps = {
+  coordinator: AuthorityCoordinator;
+  effectGate?: EffectGate;
+  ledger?: AuthorityLedger;
+};
+
 export type FeedHost = Parameters<typeof readDecisionQueue>[0] & {
   manager: Pick<Manager, "meta" | "metaRevision">;
   teams: (Pick<TeamService, "listItems" | "get"> | Pick<TeamService, "list">) & Partial<Pick<TeamService, "readRunForEntries">>;
@@ -31,10 +58,11 @@ export type FeedHost = Parameters<typeof readDecisionQueue>[0] & {
   goals: Pick<GoalService, "list">;
   blackboard: Pick<Blackboard, "list" | "get"> & Partial<Pick<Blackboard, "activeEntryIds" | "allEntryIds" | "syncRun">>;
   missionManagedSession(id: string): boolean;
+  authority?: FeedAuthorityDeps;
 };
 
 type SessionRow = Awaited<ReturnType<FeedHost["manager"]["list"]>>[number];
-type Entity = Exclude<FeedLinkedEntity, { kind: "project" }>;
+export { feedEntityId };
 
 export interface FeedPostOffer {
   authorId: string;
@@ -46,6 +74,7 @@ export interface FeedPostOffer {
   draft: FeedPostDraft;
   withhold?: boolean;
   entry?: { runId: string; id: string };
+  provenanceSnapshot?: ProvenanceSnapshot;
 }
 
 export type FeedPublisher = (offer: FeedPostOffer) => "created" | "queued";
@@ -58,78 +87,11 @@ export function feedPostFrom(offer: FeedPostOffer, picks?: readonly number[]) {
   return { authorId, linkedEntity, sourceKey, createdAt, body, authority, kind: "post", stance: "neutral" } as const;
 }
 type ProfileControl = { target: FeedControlTarget; paused: boolean };
-type HostProfile = Pick<FeedProfile, "role" | "badge" | "status" | "joinedAt" | "lastActiveAt" | "provider" | "model"> & {
-  entity: Entity;
-  memberId?: string;
-  title?: string;
-};
 
 const owner = FEED_OWNER_PROFILE_ID;
 const absent = "No longer in host decision queue";
-const completed = new Set(["ready-for-review", "merged", "no-change", "achieved", "no-opportunity", "limit-reached", "cancelled", "exited"]);
 const REPORT_PREFIX = /^([a-z]+(?:-[a-z]+)*):\s*/;
 const DIRECTION_PREFIX = /^owner (?:steering|answer):\s*/;
-
-function digest(...parts: unknown[]): string {
-  return createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32);
-}
-
-export function feedEntityId(entity: Entity, memberId?: string) {
-  return digest("entity", entity.kind, entity.id, memberId);
-}
-
-function displayText(raw: string, limit = FEED_MAX_POST_LENGTH): string {
-  if (sensitiveFeedText(raw)) return "Sensitive text withheld";
-  const text = raw.trim().replace(/\s+/g, " ");
-  return text.length <= limit ? text : text.slice(0, limit - 1).trimEnd() + "…";
-}
-
-function initialFields(at: string, name: string) {
-  return {
-    joinedAt: at, lastActiveAt: at, avatarInitials: avatarInitials(name),
-    paused: false, mutedByOwner: false, followedByOwner: false,
-    followerCount: 0, followingCount: 0, postCount: 0, heatScore: 0,
-  };
-}
-
-function profileBio(role: string, provider: string | undefined, label: string): string {
-  const name = provider && Object.hasOwn(PROVIDER_NAMES, provider) ? PROVIDER_NAMES[provider as keyof typeof PROVIDER_NAMES] : provider;
-  if (role === "session") return `Solo ${name ? `${name} ` : ""}session on ${label}`;
-  const words = role === "goal" || role === "team" || role === "mission" ? `${role} coordinator` : role.replaceAll("-", " ");
-  return `${words.charAt(0).toUpperCase()}${words.slice(1)} on ${label}`;
-}
-
-function hostProfile({ entity, memberId, title, role, badge, status, joinedAt, lastActiveAt, provider, model }: HostProfile): FeedProfile {
-  const id = feedEntityId(entity, memberId);
-  const handle = sanitizeHandle(role).slice(0, 13) + "_" + id.slice(0, 10);
-  const displayName = displayText(title || entity.label || role, 80);
-  const palette = feedPersonas[Number.parseInt(id.slice(0, 2), 16) % feedPersonas.length];
-  return {
-    ...initialFields(joinedAt, displayName),
-    id, handle, displayName, role, badge, status, paused: status === "paused", lastActiveAt, provider, model,
-    tier: badge === "lead" ? "top" : "swarm", origin: "host-entity",
-    bio: displayText(profileBio(role, provider, entity.label || `this ${entity.kind}`), 160),
-    accentColor: palette.accentColor, bannerColor: palette.bannerColor, linkedEntity: entity,
-  };
-}
-
-function statusOf(status: string, pending: boolean): FeedAgentStatus {
-  if (status === "paused") return "paused";
-  if (completed.has(status) || status === "stopped") return "stopped";
-  if (pending) return "needs-you";
-  switch (status) {
-    case "unavailable": case "recording-error": case "blocked": return "fault";
-    case "queued": case "waiting": case "needs-input": case "needs-you": return "waiting";
-    case "turn-finished": case "idle": case "reported": return "idle";
-    default: return "working";
-  }
-}
-
-function recent<T extends { status: string }>(rows: T[], time: (row: T) => string): T[] {
-  let finished = 0;
-  return rows.slice().sort((a, b) => time(b).localeCompare(time(a)))
-    .filter(row => !completed.has(row.status) || finished++ < 12).reverse();
-}
 
 function projectionTeams(service: FeedHost["teams"]) {
   if ("listItems" in service) {
@@ -204,6 +166,192 @@ export class FeedProjector {
 
   hasLaunch(kind: "team" | "goal", requestId: string) {
     return this.currentSources.has(`${kind}:${requestId}`);
+  }
+
+  private buildFeedFlow(
+    entity: Entity,
+    extra?: { teamIds?: readonly string[]; sessionIds?: readonly string[] },
+  ) {
+    const authority = this.deps.authority!;
+    const ledger = authority.ledger ?? authority.coordinator.ledger;
+    const directStates: Array<PersistedProvenanceState | undefined> = [];
+    let teamIds = extra?.teamIds ? [...extra.teamIds] : undefined;
+    let sessionIds = extra?.sessionIds ? [...extra.sessionIds] : undefined;
+    if (entity.kind === "session") {
+      try {
+        const session = this.deps.manager.meta(entity.id).session;
+        if (session.provenance) directStates.push(session.provenance);
+      } catch {}
+      sessionIds = sessionIds ?? [entity.id];
+    } else if (entity.kind === "mission") {
+      const mission = this.deps.missions.list().find(item => item.id === entity.id);
+      if (mission) {
+        if (!teamIds) {
+          teamIds = mission.subtasks.map(item => item.teamId).filter((v): v is string => Boolean(v));
+        }
+        if (!sessionIds && mission.coordinator?.sessionId) {
+          sessionIds = [mission.coordinator.sessionId];
+        }
+      }
+    } else if (entity.kind === "goal") {
+      const goal = this.deps.goals.list().find(item => item.id === entity.id);
+      if (goal?.activeTeamId && !teamIds) {
+        teamIds = [goal.activeTeamId];
+      }
+    } else if (entity.kind === "team") {
+      teamIds = [entity.id];
+    }
+    return buildEntityEgressFlow(ledger, {
+      goalId: entity.kind === "goal" ? entity.id : undefined,
+      missionId: entity.kind === "mission" ? entity.id : undefined,
+      teamIds,
+      sessionIds,
+      directStates,
+      requireRecordedProvenance: true,
+    });
+  }
+
+  private buildCombinedFeedFlow(entities: readonly Entity[]): ProvenanceFlowState {
+    const combined = new ProvenanceFlowState();
+    for (const entity of entities) {
+      const part = this.buildFeedFlow(entity);
+      if (part.unresolvedInput) combined.markUnknown();
+      if (part.carriedRetiredLink) combined.markCarriedRetiredLink();
+      for (const entry of part.entries()) combined.observe(entry);
+    }
+    return combined;
+  }
+
+  provenanceAllows(
+    entity: Entity,
+    extra?: {
+      teamIds?: readonly string[];
+      sessionIds?: readonly string[];
+      preCheckSnapshot?: ProvenanceSnapshot;
+      allowHalted?: boolean;
+    },
+  ): { ok: true; snapshot?: ProvenanceSnapshot } | { ok: false } {
+    if (!this.deps.authority) return { ok: true };
+    const allowHalted = extra?.allowHalted === true;
+    const flow = this.buildFeedFlow(entity, extra);
+    const targetProjectId = "projectId" in entity ? entity.projectId : undefined;
+    try {
+      const snap = extra?.preCheckSnapshot ?? flow.snapshot(
+        this.deps.authority.coordinator,
+        targetProjectId ? [{ kind: "enrollment", scopeId: targetProjectId }] : [],
+        { allowHalted },
+      );
+      const verdict = compareBeforeSink(
+        flow,
+        snap,
+        { kind: "feed-projection", ...(targetProjectId ? { targetProjectId } : {}), automatic: true },
+        this.deps.authority.coordinator,
+        undefined,
+        { allowHalted },
+      );
+      return verdict.ok ? { ok: true, snapshot: snap } : { ok: false };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  acquireFeedEffect(
+    entity: Entity,
+    preCheckSnapshot?: ProvenanceSnapshot,
+    options?: { allowHalted?: boolean },
+  ): { ok: true; permit?: EffectPermit } | { ok: false } {
+    if (!this.deps.authority) return { ok: true };
+    const allowHalted = options?.allowHalted === true;
+    const checked = this.provenanceAllows(entity, {
+      ...(preCheckSnapshot ? { preCheckSnapshot } : {}),
+      allowHalted,
+    });
+    if (!checked.ok || !checked.snapshot) return { ok: false };
+    const gate = this.deps.authority.effectGate ?? this.deps.authority.coordinator.effectGate;
+    const acquired = gate.tryAcquireEffectSync(
+      checked.snapshot.capturedStamp,
+      (stamp, opts) => this.deps.authority!.coordinator.verifyStamp(stamp, { ...opts, allowHalted }),
+      { allowHalted },
+    );
+    if (!acquired.ok) return { ok: false };
+    let transferred = false;
+    try {
+      const rechecked = this.provenanceAllows(entity, { preCheckSnapshot: checked.snapshot, allowHalted });
+      if (!rechecked.ok) return { ok: false };
+      transferred = true;
+      return { ok: true, permit: acquired.permit };
+    } finally {
+      if (!transferred) acquired.permit.release();
+    }
+  }
+
+  async acquireModelEffect(
+    entities: readonly Entity[],
+    options?: { extraProjectIds?: readonly string[] },
+  ): Promise<
+    | { ok: true; permit?: EffectPermit; snapshot?: ProvenanceSnapshot; revalidate: () => boolean }
+    | { ok: false }
+  > {
+    if (!this.deps.authority) return { ok: true, revalidate: () => true };
+    const authority = this.deps.authority;
+    const extraScopes: ScopeKey[] = [];
+    const seenProjects = new Set<string>();
+    const addProject = (projectId: string | undefined) => {
+      if (!projectId || seenProjects.has(projectId)) return;
+      seenProjects.add(projectId);
+      extraScopes.push({ kind: "enrollment", scopeId: projectId }, { kind: "project-halt", scopeId: projectId });
+    };
+    for (const id of options?.extraProjectIds ?? []) addProject(id);
+    for (const entity of entities) {
+      if ("projectId" in entity) addProject(entity.projectId);
+    }
+    let snapshot: ProvenanceSnapshot;
+    try {
+      const initialFlow = this.buildCombinedFeedFlow(entities);
+      snapshot = initialFlow.snapshot(authority.coordinator, extraScopes, { allowHalted: false });
+      const initialCheck = compareBeforeSink(
+        initialFlow,
+        snapshot,
+        { kind: "feed-projection", automatic: true },
+        authority.coordinator,
+        undefined,
+        { allowHalted: false },
+      );
+      if (!initialCheck.ok) return { ok: false };
+    } catch {
+      return { ok: false };
+    }
+    const gate = authority.effectGate ?? authority.coordinator.effectGate;
+    const acquired = await gate.acquireEffect(
+      snapshot.capturedStamp,
+      (stamp, opts) => authority.coordinator.verifyStamp(stamp, { ...opts, allowHalted: false }),
+      { allowHalted: false },
+    );
+    if (!acquired.ok) return { ok: false };
+    const revalidate = (): boolean => {
+      if (acquired.permit.signal.aborted) return false;
+      try {
+        const liveFlow = this.buildCombinedFeedFlow(entities);
+        return compareBeforeSink(
+          liveFlow,
+          snapshot,
+          { kind: "feed-projection", automatic: true },
+          authority.coordinator,
+          undefined,
+          { allowHalted: false },
+        ).ok;
+      } catch {
+        return false;
+      }
+    };
+    let transferred = false;
+    try {
+      if (!revalidate()) return { ok: false };
+      transferred = true;
+      return { ok: true, permit: acquired.permit, snapshot, revalidate };
+    } finally {
+      if (!transferred) acquired.permit.release();
+    }
   }
 
   private activeEntries(teamId: string, revision: number): Set<string> {
@@ -470,7 +618,7 @@ export class FeedProjector {
       const projection = new HostProjection(this.store, decisions, controls, publish ?? (offer => {
         this.store.createPost(feedPostFrom(offer));
         return "created";
-      }), this.holdsKey);
+      }), this.holdsKey, (entity, extra) => this.provenanceAllows(entity, { ...extra, allowHalted: true }));
       for (const team of teams) projection.projectTeam(team, entries.get(team.id) ?? []);
       const stale = new Set<string>();
       const removedByTeam = new Map<string, Set<string>>();
@@ -622,11 +770,16 @@ class HostProjection {
 
   constructor(private readonly store: FeedStore, private readonly decisions: QueueDecision[],
     private readonly controls: ReadonlyMap<string, ProfileControl>, private readonly publish: FeedPublisher,
-    private readonly holdsKey?: FeedKeyCheck) {
+    private readonly holdsKey?: FeedKeyCheck,
+    private readonly checkProvenance?: (entity: Entity, extra?: { teamIds?: readonly string[]; sessionIds?: readonly string[] }) => { ok: true; snapshot?: ProvenanceSnapshot } | { ok: false }) {
     for (const profile of store.listProfiles()) {
       if (profile.origin === "host-entity") this.previous.set(profile.id, profile);
     }
     for (const item of decisions) this.pending.add(`${item.kind}:${item.origin.id}`);
+  }
+
+  private provenanceAllowsFeed(entity: Entity, extra?: { teamIds?: readonly string[]; sessionIds?: readonly string[] }): { ok: true; snapshot?: ProvenanceSnapshot } | { ok: false } {
+    return this.checkProvenance ? this.checkProvenance(entity, extra) : { ok: true };
   }
 
   private actor(fields: HostProfile): string {
@@ -653,11 +806,17 @@ class HostProjection {
   }
 
   private post(authorId: string, entity: Entity, sourceKey: string, at: string, draft: FeedPostDraft,
-    authority: FeedPostAuthority = "host-receipt", entry?: FeedPostOffer["entry"]): boolean {
+    authority: FeedPostAuthority = "host-receipt", entry?: FeedPostOffer["entry"],
+    provenanceExtra?: { teamIds?: readonly string[]; sessionIds?: readonly string[] }): boolean {
     if (this.feedPaused.has(authorId) || this.store.postBySourceKey(sourceKey)) return false;
+    const checked = this.provenanceAllowsFeed(entity, provenanceExtra);
+    if (!checked.ok) return false;
     const role = this.roles.get(authorId) ?? "agent";
     const withhold = this.withheld(draft);
-    return this.publish({ authorId, role, linkedEntity: entity, sourceKey, createdAt: at, draft, authority, withhold, entry }) === "queued";
+    return this.publish({
+      authorId, role, linkedEntity: entity, sourceKey, createdAt: at, draft, authority, withhold, entry,
+      ...(checked.snapshot ? { provenanceSnapshot: checked.snapshot } : {}),
+    }) === "queued";
   }
 
   private withheld(draft: FeedPostDraft): boolean {
@@ -676,10 +835,13 @@ class HostProjection {
       status: statusOf(plan.status, this.pending.has(`${kind}:${plan.id}`)),
     });
     if ("coordinator" in plan && plan.coordinator) this.actors.set(`session:${plan.coordinator.sessionId}`, id);
-    this.post(id, entity, digest(kind, plan.id, plan.revision, plan.status), plan.updatedAt, { kind: "plan", status: plan.status });
+    const missionTeams = "subtasks" in plan ? plan.subtasks.map(item => item.teamId).filter((v): v is string => Boolean(v)) : undefined;
+    const missionSessions = "coordinator" in plan && plan.coordinator ? [plan.coordinator.sessionId] : undefined;
+    const provExtra = missionTeams || missionSessions ? { teamIds: missionTeams, sessionIds: missionSessions } : undefined;
+    this.post(id, entity, digest(kind, plan.id, plan.revision, plan.status), plan.updatedAt, { kind: "plan", status: plan.status }, "host-receipt", undefined, provExtra);
     if ("result" in plan && plan.result?.revision === plan.revision) {
       this.post(id, entity, digest("mission-result", plan.id, plan.revision, plan.result.at), plan.result.at,
-        { kind: "plan-result", said: plan.result.summary }, "agent-claim");
+        { kind: "plan-result", said: plan.result.summary }, "agent-claim", undefined, provExtra);
     }
   }
 
@@ -772,6 +934,11 @@ class HostProjection {
         decision.options = [];
         decision.requiresOwner = true;
       }
+      const label = displayText(item.origin.title, 100);
+      const linkedEntity: Entity = { kind: item.kind, id: item.origin.id, label,
+        ...(item.kind !== "mission" ? { projectId: item.origin.projectId } : {}),
+        ...(item.kind !== "session" ? { revision: item.revision } : {}) };
+      if (!this.provenanceAllowsFeed(linkedEntity).ok) continue;
       live.add(sourceKey);
       const post = this.store.postBySourceKey(sourceKey);
       if (post) {
@@ -781,10 +948,6 @@ class HostProjection {
         }
         continue;
       }
-      const label = displayText(item.origin.title, 100);
-      const linkedEntity: Entity = { kind: item.kind, id: item.origin.id, label,
-        ...(item.kind !== "mission" ? { projectId: item.origin.projectId } : {}),
-        ...(item.kind !== "session" ? { revision: item.revision } : {}) };
       const authorId = this.actors.get(`${item.kind}:${item.origin.id}`) ?? this.actor({
         entity: linkedEntity, role: item.kind, badge: item.kind === "session" ? "worker" : "lead",
         status: "needs-you", joinedAt: item.since, lastActiveAt: item.since,

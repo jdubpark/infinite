@@ -12,7 +12,19 @@ import type { ConnectorSource } from "./mcp-types.js";
 import { reportName } from "./config.js";
 import type { Config } from "./types.js";
 import { ROUTE_INPUT_LIMIT, decideRoute, explicitRoute, type RouteReading } from "./intake-route.js";
-import { intakeRecordAudienceIdentityMatches, slackAudienceIdentity } from "./intake-audience.js";
+import { intakeRecordAudienceAllowed, intakeRecordAudienceIdentityMatches, slackAudienceIdentity } from "./intake-audience.js";
+import {
+  acquireIntakeEffect,
+  captureIntakeSlackStamp,
+  createIntakeDispatchGuard,
+  ensureIntakeRecordStamp,
+  isRetirableIntakeFailure,
+  prepareIntakeEgress,
+  retireIntakeRecord,
+  verifyIntakeRecordStamp,
+  type IntakeAuthorityDeps,
+} from "./authority/intake-fence.js";
+import type { MissionAuthorize } from "./missions.js";
 
 const objectiveLimit = 24000, descriptionLimit = 12000, threadUnreadableMs = 60 * 60 * 1000;
 const omissionReserve = 40;
@@ -234,9 +246,20 @@ export class IntakeService {
   }
 
   private recordAudienceAllowed(record: IntakeRecord, check = this.options.audience?.recordAllowed): boolean {
+    if (record.retiredReason) return false;
     if (!intakeRecordAudienceIdentityMatches(this.config, record)) return false;
-    if (!this.config.intake?.slack) return true;
-    return check?.(record, record.missionId ? this.missions.peek(record.missionId) : undefined) ?? false;
+    const baseAllowed = !this.config.intake?.slack
+      ? true
+      : (check?.(record, record.missionId ? this.missions.peek(record.missionId) : undefined) ?? false);
+    if (!baseAllowed) return false;
+    if (this.authority && record.state !== "skipped") {
+      const eligibleCapture = !record.external
+        ? () => captureIntakeSlackStamp(this.config, this.authority!.coordinator)
+        : undefined;
+      const verified = verifyIntakeRecordStamp(this.authority, this.store, record, eligibleCapture);
+      if (!verified.ok) return false;
+    }
+    return true;
   }
 
   private requireRecordAudience(record: IntakeRecord): void {
@@ -254,24 +277,80 @@ export class IntakeService {
   }
 
   private externalAdmission?: (record: IntakeRecord) => ConnectorSource;
+  private externalMigration?: (record: IntakeRecord) => { ok: true; source: ConnectorSource } | { ok: false; retryable: boolean; code: string; reason: string };
+  private authority?: IntakeAuthorityDeps;
 
   constructor(
     private readonly config: Config,
     private readonly store: IntakeStore,
     private readonly missions: MissionService,
     private readonly linear: IntakeLinear,
-    private readonly options: { threads?: IntakeThreadReader; pollMs?: number; create?: (request: CreateMission, origin: MissionOrigin, authorize?: () => void) => Promise<Mission>; log?: (line: string, error: unknown) => void;
+    private readonly options: { threads?: IntakeThreadReader; pollMs?: number; create?: (request: CreateMission, origin: MissionOrigin, authorize?: MissionAuthorize) => Promise<Mission>; log?: (line: string, error: unknown) => void;
       router?: (text: string) => Promise<RouteReading | undefined>; routeWaitMs?: number;
+      authority?: IntakeAuthorityDeps;
       audience?: { recordAllowed(record: IntakeRecord, mission?: Mission): boolean;
         snapshotRecordAllowed?: () => (record: IntakeRecord, mission?: Mission) => boolean } } = {},
   ) {
     this.pollMs = options.pollMs ?? 30000;
     this.log = options.log ?? ((line, error) => console.warn(line, error));
+    this.authority = options.authority;
+  }
+
+  useAuthority(authority: IntakeAuthorityDeps): void {
+    this.authority = authority;
+  }
+
+  migrateLegacyRecord(record: IntakeRecord): "migrated" | "retired" | "deferred" {
+    if (!this.authority || record.authorityStamp || record.retiredReason || record.state === "skipped") return "deferred";
+    if (record.external) {
+      if (!this.externalMigration) return "deferred";
+      let outcome: { ok: true; source: ConnectorSource } | { ok: false; retryable: boolean; code: string; reason: string };
+      try {
+        outcome = this.externalMigration(record);
+      } catch {
+        return "deferred";
+      }
+      if (!outcome.ok) {
+        if (!isRetirableIntakeFailure(outcome.code, outcome.retryable)) return "deferred";
+        retireIntakeRecord(this.store, record.issueId, outcome.code || "authority-unverifiable");
+        return "retired";
+      }
+      return this.store.get(record.issueId)?.authorityStamp ? "migrated" : "deferred";
+    }
+    let eligible = false;
+    try {
+      eligible = this.recordAudienceAllowedBase(record);
+    } catch {
+      return "deferred";
+    }
+    if (!eligible) {
+      retireIntakeRecord(this.store, record.issueId, "authority-unverifiable");
+      return "retired";
+    }
+    const ensured = ensureIntakeRecordStamp(
+      this.store,
+      record,
+      () => captureIntakeSlackStamp(this.config, this.authority!.coordinator),
+    );
+    if (ensured.ok) return "migrated";
+    return isRetirableIntakeFailure(ensured.code, ensured.retryable) ? "retired" : "deferred";
+  }
+
+  private recordAudienceAllowedBase(record: IntakeRecord, check?: (record: IntakeRecord, mission?: Mission) => boolean): boolean {
+    if (record.retiredReason) return false;
+    const mission = record.missionId ? this.missions.peek(record.missionId) : undefined;
+    return check ? check(record, mission) : (this.options.audience?.recordAllowed(record, mission) ?? intakeRecordAudienceAllowed(this.config, record, mission));
   }
 
   enabled(): boolean { return this.config.intake !== undefined; }
 
   useExternalAdmission(admit: (record: IntakeRecord) => ConnectorSource): void { this.externalAdmission = admit; }
+
+  useExternalMigration(
+    admit: (record: IntakeRecord) => { ok: true; source: ConnectorSource } | { ok: false; retryable: boolean; code: string; reason: string },
+  ): void {
+    this.externalMigration = admit;
+  }
 
   private admitExternal(record: IntakeRecord): ConnectorSource {
     if (!this.externalAdmission) throw new Error("External admission is unavailable.");
@@ -316,8 +395,14 @@ export class IntakeService {
     const mention = `${input.thread.channelId}|${input.ts}`;
     const issueId = this.pendingMentions.get(mention) ?? randomUUID();
     this.pendingMentions.set(mention, issueId);
+    const stampResult = this.authority ? captureIntakeSlackStamp(this.config, this.authority.coordinator) : undefined;
+    if (stampResult && !stampResult.ok) {
+      this.pendingMentions.delete(mention);
+      return "duplicate";
+    }
+    const authorityStamp = stampResult?.ok ? stampResult.stamp : undefined;
     this.store.create({
-      issueId, identifier: "", url: "", slackAudienceId, title: (firstLine ?? "Request from a Slack thread").slice(0, 120),
+      issueId, identifier: "", url: "", slackAudienceId, ...(authorityStamp ? { authorityStamp } : {}), title: (firstLine ?? "Request from a Slack thread").slice(0, 120),
       description: text.trim().slice(0, descriptionLimit), issueCreatedAt: now, issueUpdatedAt: now,
       state: "queued", thread: input.thread,
       direct: { eventId: input.eventId, ts: input.ts, text, ...(input.entrypoint ? { entrypoint: input.entrypoint } : {}), ...(slack?.answerQuestions ? { routable: true as const } : {}), ...(explicit ? { route: { kind: explicit.route, by: "owner" as const, at: now } } : {}) },
@@ -356,6 +441,7 @@ export class IntakeService {
   }
 
   private async cycle(): Promise<void> {
+    this.authority?.coordinator.reconcileLiveConfig(["audience-slack", "connector"]);
     await this.attempt("admit", () => this.admit());
     await this.attempt("route", () => this.route());
     await this.attempt("file", () => this.file());
@@ -498,9 +584,31 @@ export class IntakeService {
     this.admitExternal(record);
     const intake = this.config.intake!;
     const teamId = intake.linear.teamIds[0];
-    const issue = await this.linear.createIssue({ id: record.issueId, teamId,
-      title: outboundText(this.config, record.title), description: "Delegated request received through an authenticated connector.", label: intake.linear.label },
-      () => { this.admitExternal(this.store.get(record.issueId)!); });
+    const issue = await this.linear.createIssue(
+      {
+        id: record.issueId,
+        teamId,
+        title: outboundText(this.config, record.title),
+        description: "Delegated request received through an authenticated connector.",
+        label: intake.linear.label,
+      },
+      async () => {
+        const latest = this.store.get(record.issueId)!;
+        this.admitExternal(latest);
+        const fenced = await acquireIntakeEffect(this.authority, this.store, latest);
+        if (!fenced.ok) throw new SlackError("organization_scope_denied", fenced.retryable);
+        return {
+          signal: fenced.permit?.signal,
+          assertLive: fenced.permit ? () => fenced.permit!.assertLive() : undefined,
+          revalidate: () => {
+            const current = this.store.get(record.issueId)!;
+            this.requireRecordAudience(current);
+            this.admitExternal(current);
+          },
+          release: () => { fenced.permit?.release(); },
+        };
+      },
+    );
     if (issue.creatorId !== intake.linear.creatorId || issue.teamId !== teamId) throw new OwnerMismatch();
     this.store.update(record.issueId, next => {
       if (next.state !== "queued") return;
@@ -526,8 +634,29 @@ export class IntakeService {
     } catch {}
     await this.requireOrganizationSource(thread);
     const teamId = intake.linear.teamIds[0];
-    const issue = await this.linear.createIssue({ id: record.issueId, teamId, title: record.title, description, label: intake.linear.label },
-      () => this.requireOrganizationSource(thread));
+    const issue = await this.linear.createIssue(
+      { id: record.issueId, teamId, title: record.title, description, label: intake.linear.label },
+      async () => {
+        await this.requireOrganizationSource(thread);
+        const latest = this.store.get(record.issueId)!;
+        const fenced = await acquireIntakeEffect(this.authority, this.store, latest, {
+          eligibleCapture: this.authority && this.recordAudienceAllowedBase(latest)
+            ? () => captureIntakeSlackStamp(this.config, this.authority!.coordinator)
+            : undefined,
+        });
+        if (!fenced.ok) throw new SlackError("organization_scope_denied", fenced.retryable);
+        return {
+          signal: fenced.permit?.signal,
+          assertLive: fenced.permit ? () => fenced.permit!.assertLive() : undefined,
+          revalidate: async () => {
+            await this.requireOrganizationSource(thread);
+            const current = this.store.get(record.issueId)!;
+            this.requireRecordAudience(current);
+          },
+          release: () => { fenced.permit?.release(); },
+        };
+      },
+    );
     if (issue.creatorId !== intake.linear.creatorId || issue.teamId !== teamId) throw new OwnerMismatch();
     const request: CreateMission = {
       requestId: missionRequestId(record.issueId),
@@ -594,8 +723,16 @@ export class IntakeService {
       maxSubtasks: intake.mission.maxSubtasks,
       maxMinutes: intake.mission.maxMinutes,
     };
+    const stampResult = this.authority ? captureIntakeSlackStamp(this.config, this.authority.coordinator) : undefined;
+    if (stampResult && !stampResult.ok) {
+      if (stampResult.retryable || stampResult.code === "halt-active") {
+        throw new TeamError(503, stampResult.code, stampResult.reason);
+      }
+      throw new SlackError("organization_scope_denied", false);
+    }
+    const authorityStamp = stampResult?.ok ? stampResult.stamp : undefined;
     this.store.create({
-      ...this.facts(issue), ...(slackAudienceId ? { slackAudienceId } : {}), state: "queued", rule, ...(thread ? { thread } : {}), request,
+      ...this.facts(issue), ...(slackAudienceId ? { slackAudienceId } : {}), ...(authorityStamp ? { authorityStamp } : {}), state: "queued", rule, ...(thread ? { thread } : {}), request,
       comments: {}, messages: [], questions: [], inbound: [], createdAt: now, updatedAt: now,
     });
   }
@@ -640,7 +777,19 @@ export class IntakeService {
         await this.requireOrganizationSource(record.thread);
         const source = record.external ? this.admitExternal(record) : undefined;
         const origin: MissionOrigin = { kind: "intake", issueId: record.issueId, identifier: record.identifier, url: record.url, rule: record.rule, ...(source ? { source } : {}) };
-        const mission = await this.createMission(record.request, origin, record.external ? () => { this.admitExternal(this.store.get(record.issueId)!); } : undefined);
+        const mission = await this.createMission(record.request, origin, async () => {
+          const latest = this.store.get(record.issueId);
+          if (!latest) throw new TeamError(409, "authority-retired", "The intake record no longer exists.");
+          if (latest.external) this.admitExternal(latest);
+          else this.requireRecordAudience(latest);
+          const fenced = await acquireIntakeEffect(this.authority, this.store, latest, {
+            eligibleCapture: !latest.external && this.authority && this.recordAudienceAllowedBase(latest)
+              ? () => captureIntakeSlackStamp(this.config, this.authority!.coordinator)
+              : undefined,
+          });
+          if (!fenced.ok) throw new TeamError(fenced.retryable ? 503 : 409, fenced.code, fenced.reason);
+          return () => fenced.permit?.release();
+        });
         if (!answer) slots -= 1;
         this.store.update(record.issueId, next => {
           if (next.state !== "queued" || !next.rule) return next;
@@ -667,7 +816,7 @@ export class IntakeService {
     }
   }
 
-  private createMission(request: CreateMission, origin: MissionOrigin, authorize?: () => void): Promise<Mission> {
+  private createMission(request: CreateMission, origin: MissionOrigin, authorize?: MissionAuthorize): Promise<Mission> {
     return this.options.create ? this.options.create(request, origin, authorize) : this.missions.create(request, undefined, origin, authorize);
   }
 
@@ -777,13 +926,52 @@ export class IntakeService {
         if (!pending || pending.delivered) continue;
         if (!this.recordAudienceAllowed(record)) break;
         try {
+          const mission = record.missionId ? this.missions.peek(record.missionId) : undefined;
+          const destination = {
+            kind: "intake-linear-egress" as const,
+            ...(record.thread && this.config.intake!.slack ? { audienceScope: "slack" as const } : {}),
+            automatic: true,
+          };
+          const preparedEgress = this.authority && record.authorityStamp
+            ? prepareIntakeEgress(this.authority, record, {
+                destination,
+                mission,
+                textForDigest: pending.body,
+              })
+            : undefined;
           if (record.thread && this.config.intake!.slack) {
             if (!await this.organizationSourceAllowed(record.thread)) continue;
             const current = (await this.linear.states([record.issueId])).get(record.issueId);
             if (!current || current === "deleted" || !this.config.intake!.linear.teamIds.includes(current.teamId)) continue;
             if (!await this.organizationSourceAllowed(record.thread)) continue;
           }
-          await this.linear.comment(record.issueId, { id: pending.id, body: pending.body });
+          const latest = this.store.get(record.issueId);
+          if (!latest) break;
+          const eligibleCapture = !latest.external && this.authority && this.recordAudienceAllowedBase(latest)
+            ? () => captureIntakeSlackStamp(this.config, this.authority!.coordinator)
+            : undefined;
+          const fenced = await acquireIntakeEffect(this.authority, this.store, latest, {
+            preparedEgress,
+            mission,
+            textForDigest: pending.body,
+            eligibleCapture,
+          });
+          if (!fenced.ok) break;
+          const guard = createIntakeDispatchGuard({
+            deps: this.authority,
+            store: this.store,
+            issueId: record.issueId,
+            destination,
+            initialPermit: fenced.permit,
+            initialSnapshot: fenced.snapshot,
+            getMission: id => this.missions.peek(id),
+            textForDigest: pending.body,
+            eligibleCapture,
+          });
+          try {
+            guard.assertLive();
+            await this.linear.comment(record.issueId, { id: pending.id, body: pending.body }, guard.initialSignal, () => guard.beforeSend());
+          } finally { guard.release(); }
         } catch (error) {
           const message = error instanceof TeamError ? error.message : failureSummary(error);
           this.fail("deliver", error, record.identifier);

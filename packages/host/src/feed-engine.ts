@@ -44,7 +44,8 @@ export interface FeedControls extends FeedHost {
 
 interface FeedDependencies {
   store: FeedStore;
-  projector: Pick<FeedProjector, "sync"> & Partial<Pick<FeedProjector, "currentOpportunitySource" | "hasLaunch" | "isPostSourceVisible">>;
+  projector: Pick<FeedProjector, "sync">
+    & Partial<Pick<FeedProjector, "currentOpportunitySource" | "hasLaunch" | "isPostSourceVisible" | "provenanceAllows" | "acquireFeedEffect" | "acquireModelEffect">>;
   runner: FeedAgentTurnRunner;
   halt: Pick<HaltService, "check">;
   fuse: Pick<FuseService, "check">;
@@ -324,26 +325,73 @@ export class FeedEngine {
   private async write(write: PostWrite) {
     const { offer, input, projectIds, revision } = write;
     const { runner } = this.deps;
-    let picks: number[] | undefined;
-    const current = () => {
+    const baseCurrent = () => {
       if (this.stopped || revision !== this.store.retentionRevision) return false;
       if (!this.sourcePresent(offer.linkedEntity) || !this.entryActive(offer)) return false;
       const author = this.store.getProfile(offer.authorId);
       return !author.paused || Boolean(author.controlTarget);
     };
-    if (!current()) return;
-    if (runner.writePost && !this.fence(write)) {
-      this.store.recordModelTurn(projectIds[0]);
-      try {
-        picks = await runner.writePost(input, this.shutdown.signal);
-      } catch {
-        picks = undefined;
+    const provenanceOk = (allowHalted: boolean) => {
+      if (!this.deps.projector.provenanceAllows) return true;
+      return this.deps.projector.provenanceAllows(offer.linkedEntity, {
+        ...(allowHalted && offer.provenanceSnapshot ? { preCheckSnapshot: offer.provenanceSnapshot } : {}),
+        allowHalted,
+      }).ok;
+    };
+    if (!baseCurrent() || !provenanceOk(true)) return;
+    let committed = false;
+    if (runner.writePost && !this.fence(write) && provenanceOk(false)) {
+      const modelEffect = this.deps.projector.acquireModelEffect
+        ? await this.deps.projector.acquireModelEffect([offer.linkedEntity], { extraProjectIds: projectIds })
+        : { ok: true as const, revalidate: () => true };
+      if (modelEffect.ok) {
+        try {
+          const ready = modelEffect.permit
+            ? (baseCurrent() && provenanceOk(false) && !this.fence(write) && modelEffect.revalidate())
+            : (!this.fence(write) && modelEffect.revalidate());
+          if (ready) {
+            const signal = modelEffect.permit
+              ? AbortSignal.any([this.shutdown.signal, modelEffect.permit.signal])
+              : this.shutdown.signal;
+            this.store.recordModelTurn(projectIds[0]);
+            let picks: number[] | undefined;
+            try {
+              modelEffect.permit?.assertLive();
+              picks = await runner.writePost(input, signal);
+              modelEffect.permit?.assertLive();
+            } catch {
+              picks = undefined;
+            }
+            if (picks && baseCurrent() && provenanceOk(false) && !this.fence(write, -1) && modelEffect.revalidate()) {
+              this.store.runAtomic(() => {
+                if (this.store.postBySourceKey(offer.sourceKey)) { committed = true; return; }
+                if (!modelEffect.revalidate()) return;
+                modelEffect.permit?.assertLive();
+                this.store.createPost(feedPostFrom(offer, picks));
+                committed = true;
+              });
+            }
+          }
+        } catch {}
+        finally {
+          modelEffect.permit?.release();
+        }
       }
     }
-    if (!current()) return;
-    if (picks && this.fence(write, -1)) picks = undefined;
+    if (committed || !baseCurrent() || !provenanceOk(true)) return;
     this.store.runAtomic(() => {
-      if (!this.store.postBySourceKey(offer.sourceKey)) this.store.createPost(feedPostFrom(offer, picks));
+      if (this.store.postBySourceKey(offer.sourceKey)) return;
+      if (this.deps.projector.acquireFeedEffect) {
+        const fenced = this.deps.projector.acquireFeedEffect(offer.linkedEntity, offer.provenanceSnapshot, { allowHalted: true });
+        if (!fenced.ok) return;
+        try {
+          this.store.createPost(feedPostFrom(offer));
+        } finally {
+          fenced.permit?.release();
+        }
+        return;
+      }
+      this.store.createPost(feedPostFrom(offer));
     });
   }
 
@@ -508,39 +556,72 @@ export class FeedEngine {
     const input: FeedAgentTurnInput = { actor, thread, stance, topic, signal: this.shutdown.signal,
       purpose: suggest ? "suggestion" : "debate" };
     this.deps.runner.validateInput?.(input);
-    const projectIds = this.projectIds(thread.at(-1)?.linkedEntity);
-    if (!projectIds || projectIds.some(id => !this.deps.config.projects.some(project => project.id === id))) return;
+    const allPosts = source ? [...thread, source] : thread;
+    const lastProjectIds = this.projectIds(thread.at(-1)?.linkedEntity);
+    if (!lastProjectIds) return;
+    const projectIds: string[] = [...lastProjectIds];
+    const seenProjects = new Set<string>(lastProjectIds);
+    const contributingEntities: Exclude<FeedLinkedEntity, { kind: "project" }>[] = [];
+    const seenEntities = new Set<string>();
+    for (const post of allPosts) {
+      const ids = this.projectIds(post.linkedEntity);
+      if (!ids) return;
+      for (const id of ids) {
+        if (!seenProjects.has(id)) { seenProjects.add(id); projectIds.push(id); }
+      }
+      const link = post.linkedEntity;
+      if (link && link.kind !== "project") {
+        const key = `${link.kind}:${link.id}`;
+        if (!seenEntities.has(key)) { seenEntities.add(key); contributingEntities.push(link); }
+      }
+    }
+    if (projectIds.some(id => !this.deps.config.projects.some(project => project.id === id))) return;
     this.lastProjectIds = projectIds;
     const manual = sourceKey?.startsWith("burst:") === true;
     if (!this.allowed(manual) || !currentActor(this.store.getProfile(actor.id))) return;
-    if (this.deps.runner.runtime === "llm") this.store.recordModelTurn(projectIds[0]);
-    const revision = this.store.retentionRevision;
-    const result = await this.deps.runner.run(input);
-    if (revision !== this.store.retentionRevision || !this.sourcesPresent(thread, source)) return;
-    if (this.stopped || !manual && this.speed === "paused" || this.haltReason(projectIds) ||
-        !currentActor(this.store.getProfile(actor.id))) return;
-    const body = result.body.trim().slice(0, FEED_MAX_POST_LENGTH);
-    if (!body || this.deps.runner.runtime === "reactor" && thread.some(p => p.body === body)) return;
-    return this.store.runAtomic(() => {
-      if (!this.sourcesPresent(thread, source)) return;
-      for (const post of thread) {
-        if (post.authorId === actor.id) continue;
-        this.store.setEngagement(post.id, actor.id, "view", true);
-        if (result.likes.includes(post.id)) this.store.setEngagement(post.id, actor.id, "like", true);
-        if (result.follows.includes(post.authorId)) this.store.setFollow(actor.id, post.authorId, true);
-      }
-      if (suggest && source && result.opportunity && this.deps.projector.currentOpportunitySource?.(source)
-          && !Object.values(result.opportunity).some(unsafeOpportunityText)) {
-        this.store.saveOpportunityDraft(source.id, result.opportunity);
-      }
-      const quote = target && thread.find(p => p.id === result.quotePostId);
-      const fight = target && (opposing(result.stance) || opposing(target.stance));
-      return this.store.createPost({
-        authorId: actor.id, kind: !target ? "post" : quote ? "quote" : fight ? "fight" : "reply",
-        body, authority: "swarm-debate", stance: result.stance, heated: Boolean(fight),
-        sourceKey, parentId: target?.id, quotePostId: quote?.id, linkedEntity: thread.at(-1)?.linkedEntity,
+    const modelEffect = this.deps.projector.acquireModelEffect
+      ? await this.deps.projector.acquireModelEffect(contributingEntities, { extraProjectIds: projectIds })
+      : { ok: true as const, revalidate: () => true };
+    if (!modelEffect.ok) return;
+    try {
+      if (!this.allowed(manual) || !currentActor(this.store.getProfile(actor.id)) || !modelEffect.revalidate()) return;
+      const signal = modelEffect.permit
+        ? AbortSignal.any([this.shutdown.signal, modelEffect.permit.signal])
+        : this.shutdown.signal;
+      if (this.deps.runner.runtime === "llm") this.store.recordModelTurn(projectIds[0]);
+      const revision = this.store.retentionRevision;
+      modelEffect.permit?.assertLive();
+      const result = await this.deps.runner.run({ ...input, signal });
+      modelEffect.permit?.assertLive();
+      if (revision !== this.store.retentionRevision || !this.sourcesPresent(thread, source) || !modelEffect.revalidate()) return;
+      if (this.stopped || !manual && this.speed === "paused" || this.haltReason(projectIds) ||
+          !currentActor(this.store.getProfile(actor.id))) return;
+      const body = result.body.trim().slice(0, FEED_MAX_POST_LENGTH);
+      if (!body || this.deps.runner.runtime === "reactor" && thread.some(p => p.body === body)) return;
+      return this.store.runAtomic(() => {
+        if (!this.sourcesPresent(thread, source) || !modelEffect.revalidate()) return undefined;
+        modelEffect.permit?.assertLive();
+        for (const post of thread) {
+          if (post.authorId === actor.id) continue;
+          this.store.setEngagement(post.id, actor.id, "view", true);
+          if (result.likes.includes(post.id)) this.store.setEngagement(post.id, actor.id, "like", true);
+          if (result.follows.includes(post.authorId)) this.store.setFollow(actor.id, post.authorId, true);
+        }
+        if (suggest && source && result.opportunity && this.deps.projector.currentOpportunitySource?.(source)
+            && !Object.values(result.opportunity).some(unsafeOpportunityText)) {
+          this.store.saveOpportunityDraft(source.id, result.opportunity);
+        }
+        const quote = target && thread.find(p => p.id === result.quotePostId);
+        const fight = target && (opposing(result.stance) || opposing(target.stance));
+        return this.store.createPost({
+          authorId: actor.id, kind: !target ? "post" : quote ? "quote" : fight ? "fight" : "reply",
+          body, authority: "swarm-debate", stance: result.stance, heated: Boolean(fight),
+          sourceKey, parentId: target?.id, quotePostId: quote?.id, linkedEntity: thread.at(-1)?.linkedEntity,
+        });
       });
-    });
+    } finally {
+      modelEffect.permit?.release();
+    }
   }
 
   private proposals() {

@@ -56,27 +56,42 @@ export async function forkMember(
   if (sprite.autoIdle === true) throw new SpriteSetupError("The member Sprite has auto idle enabled");
 }
 
-export async function writeLaunch(api: Pick<SpritesApi, "exec">, op: PendingLaunch): Promise<void> {
+export interface LaunchDispatchGuard {
+  readonly signal?: AbortSignal;
+  assertLive?(): void;
+}
+
+export async function writeLaunch(api: Pick<SpritesApi, "exec">, op: PendingLaunch, guard?: LaunchDispatchGuard): Promise<void> {
   const dir = runnerDirectory(op.owner.memberId);
   const spec = op.spec.scratch === SPRITE_SCRATCH ? { ...op.spec, scratch: SPRITE_TMP } : op.spec;
   async function run(input: SpriteExecInput) {
-    const result = await retrySprite(() => api.exec(op.name, input));
+    guard?.assertLive?.();
+    const result = await retrySprite(() => {
+      guard?.assertLive?.();
+      return api.exec(op.name, guard?.signal ? { ...input, signal: guard.signal } : input);
+    }, false, guard?.signal);
     if (result.exitStatus !== 0) throw new SpriteSetupError("Could not write Sprite launch files");
   }
   await run({ user: "root", argv: ["install", "-d", "-m", "0755", "-o", "root", "-g", "root", "/var/lib/infinite-runner"] });
   await run({ user: "root", argv: ["install", "-d", "-m", "0700", dir] });
   await run({ user: "agent", cwd: SPRITE_WORK, argv: ["install", "-d", "-m", "0700", SPRITE_SCRATCH, spec.scratch] });
   if (op.seed.baseCommit !== op.goldenCommit) await run({ user: "agent", cwd: SPRITE_WORK, argv: syncNpmShell() });
-  const shell = await retrySprite(() => api.exec(op.name, {
-    user: "agent", cwd: SPRITE_WORK, argv: ["/usr/bin/test", "-x", SPRITE_SCRIPT_SHELL],
-  }));
+  const shell = await retrySprite(() => {
+    guard?.assertLive?.();
+    return api.exec(op.name, {
+      user: "agent", cwd: SPRITE_WORK, argv: ["/usr/bin/test", "-x", SPRITE_SCRIPT_SHELL],
+      ...(guard?.signal ? { signal: guard.signal } : {}),
+    });
+  }, false, guard?.signal);
   if (shell.exitStatus !== 0 && shell.exitStatus !== 1) throw new SpriteSetupError("Could not check the Sprite npm shell");
   const env = { ...spec.env, npm_config_script_shell: shell.exitStatus === 0 ? SPRITE_SCRIPT_SHELL : undefined };
+  guard?.assertLive?.();
   await run({
     user: "agent", cwd: SPRITE_WORK,
     argv: ["/bin/sh", "-c", 'umask 077 && cat > "$1.tmp" && mv -f -- "$1.tmp" "$1"', "sh", ".git/infinite-team-context.json"],
     stdin: JSON.stringify(op.context) + "\n",
   });
+  guard?.assertLive?.();
   await run({
     user: "root", argv: ["install", "-m", "0600", "/dev/stdin", dir + "/launch.json"],
     stdin: JSON.stringify({ ...spec, env }) + "\n",
@@ -102,37 +117,61 @@ function readStarted(text: string): StartResult | undefined {
 }
 
 export async function startMember(api: SpritesApi, op: PendingLaunch, timeoutMs: number,
-  beforeStart?: BeforeStart): Promise<StartResult | undefined> {
+  beforeStart?: BeforeStart, guard?: LaunchDispatchGuard): Promise<StartResult | undefined> {
   const dir = runnerDirectory(op.owner.memberId);
   await retrySprite(async () => {
-    if (await api.getService(op.name, MEMBER_SERVICE)) return;
+    guard?.assertLive?.();
+    if (await api.getService(op.name, MEMBER_SERVICE, guard?.signal)) return;
+    guard?.assertLive?.();
     beforeStart?.(op.owner, op.name, op.spec.provider);
+    guard?.assertLive?.();
     try {
       await api.putService(op.name, MEMBER_SERVICE, {
         process: { argv: ["/usr/bin/sudo", "-n", "/usr/local/bin/node", RUNNER, "serve", "--dir", dir] },
         restart: "always",
-      });
+      }, guard?.signal);
     } catch (error) {
-      if (!await api.getService(op.name, MEMBER_SERVICE)) throw error;
+      if (guard?.signal?.aborted) {
+        guard.assertLive?.();
+        throw error;
+      }
+      if (!await api.getService(op.name, MEMBER_SERVICE, guard?.signal)) throw error;
     }
-  });
+  }, false, guard?.signal);
   const deadline = performance.now() + timeoutMs;
-  const signal = AbortSignal.timeout(timeoutMs);
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = guard?.signal ? AbortSignal.any([timeoutSignal, guard.signal]) : timeoutSignal;
   while (performance.now() < deadline) {
+    if (guard?.signal?.aborted) {
+      guard.assertLive?.();
+      throw new SpriteSetupError("Sprite launch permit was revoked.");
+    }
     try {
       const result = await retrySprite(() => api.exec(op.name, {
         user: "root", argv: ["head", "-c", "65536", dir + "/out.jsonl"],
         maxOutputBytes: 65536, timeoutMs: Math.max(1, Math.min(5000, Math.ceil(deadline - performance.now()))), signal,
-      }));
+      }), false, signal);
       if (!result.exitStatus) {
         const started = readStarted(result.stdout);
         if (started) return started;
       }
     } catch (error) {
+      if (guard?.signal?.aborted) {
+        guard.assertLive?.();
+        throw new SpriteSetupError("Sprite launch permit was revoked.");
+      }
       if (signal.aborted) break;
       if (error instanceof SpritesHttpError) throw error;
     }
-    await delay(Math.max(0, Math.min(250, deadline - performance.now())));
+    try {
+      await delay(Math.max(0, Math.min(250, deadline - performance.now())), undefined, { signal });
+    } catch {
+      if (guard?.signal?.aborted) {
+        guard.assertLive?.();
+        throw new SpriteSetupError("Sprite launch permit was revoked.");
+      }
+      break;
+    }
   }
   return undefined;
 }

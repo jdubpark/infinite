@@ -1,4 +1,9 @@
 import type { TeamMember, TeamRole, TeamRun } from "../team-types.js";
+import { compareBeforeSink, type PersistedProvenanceState, type ProvenanceAuthorityView, type SinkCheckResult } from "../authority/provenance.js";
+import { accumulateProvenance } from "../authority/egress-provenance.js";
+import type { EffectGate } from "../authority/effect-gate.js";
+import type { AuthorityLedger } from "../authority/ledger.js";
+import { sha256Canonical } from "../authority/types.js";
 import { canonicalJson } from "./crypto.js";
 import { ENTRY_KINDS, type EntryHead, type EntryKind, type HostEntry, type HostEntryKind } from "./entry-types.js";
 import { ENTRY_NOTICE, addressedHeads, entryDigest, type EntryDigest } from "./entry-reads.js";
@@ -430,6 +435,101 @@ export class Blackboard {
         more: rows.length > limit,
       };
     });
+  }
+
+  listForCrossProjectSink(
+    runId: string,
+    sourceProjectId: string,
+    targetProjectId: string,
+    authority: ProvenanceAuthorityView & { ledger?: AuthorityLedger; effectGate?: EffectGate },
+    query: EntryQuery = {},
+    options: { upstreamStates?: ReadonlyArray<PersistedProvenanceState | undefined>; requireRecordedProvenance?: boolean } = {},
+  ): { ok: true; page: EntryPage } | { ok: false; resync: true; reason: "visibility-changed"; check: Extract<SinkCheckResult, { ok: false }> } {
+    const requireRecorded = options.requireRecordedProvenance !== false;
+    const ledgerState = authority.ledger?.ready()
+      ? authority.ledger.readProvenanceState("team-run", runId)
+      : undefined;
+    const upstreamList: Array<PersistedProvenanceState | undefined> = [...(options.upstreamStates ?? [])];
+    if (ledgerState) upstreamList.push(ledgerState);
+    else if (requireRecorded && upstreamList.length === 0) upstreamList.push(undefined);
+    const flow = accumulateProvenance(upstreamList, {
+      treatMissingAsUnknown: requireRecorded,
+    });
+    const page = this.list(runId, query);
+    const enrollment = authority.resolveScope({ kind: "enrollment", scopeId: sourceProjectId });
+    const enrollmentGen = enrollment.ok && enrollment.record.active ? enrollment.record.generation : 0;
+    const capturedAt = authority.nowIso();
+    for (const entry of page.entries) {
+      flow.observe({
+        sourceKind: "blackboard-entry",
+        projectId: sourceProjectId,
+        enrollmentGen,
+        contextGen: 0,
+        contentDigest: sha256Canonical({ entryId: entry.entryId, seq: entry.seq, summary: entry.summary }),
+        sourceRef: entry.entryId,
+        capturedAt,
+      });
+    }
+    const extraScopes = sourceProjectId === targetProjectId
+      ? [{ kind: "enrollment" as const, scopeId: sourceProjectId }]
+      : [
+          { kind: "enrollment" as const, scopeId: sourceProjectId },
+          { kind: "enrollment" as const, scopeId: targetProjectId },
+          { kind: "context-link" as const, scopeId: `${sourceProjectId}->${targetProjectId}` },
+        ];
+    let snap;
+    try {
+      snap = flow.snapshot(authority, extraScopes);
+    } catch {
+      return {
+        ok: false,
+        resync: true,
+        reason: "visibility-changed",
+        check: {
+          ok: false,
+          code: "destination-widens-audience",
+          retryable: false,
+          reason: `Cross-project Blackboard read from ${sourceProjectId} to ${targetProjectId} is not authorized.`,
+        },
+      };
+    }
+    let permit;
+    if (authority.effectGate) {
+      const acquired = authority.effectGate.tryAcquireEffectSync(
+        snap.capturedStamp,
+        (stamp, opts) => authority.verifyStamp(stamp, opts),
+      );
+      if (!acquired.ok) {
+        return {
+          ok: false,
+          resync: true,
+          reason: "visibility-changed",
+          check: {
+            ok: false,
+            code: acquired.code === "authority-unavailable" || acquired.code === "authority-draining"
+              ? "authority-unavailable"
+              : acquired.code === "halt-active" ? "halt-active" : "enrollment-retired",
+            retryable: acquired.retryable,
+            reason: acquired.reason,
+          },
+        };
+      }
+      permit = acquired.permit;
+    }
+    try {
+      const verdict = compareBeforeSink(
+        flow,
+        snap,
+        { kind: "blackboard-cross-project", targetProjectId, automatic: true },
+        authority,
+      );
+      if (!verdict.ok) {
+        return { ok: false, resync: true, reason: "visibility-changed", check: verdict };
+      }
+      return { ok: true, page };
+    } finally {
+      permit?.release();
+    }
   }
 
   count(

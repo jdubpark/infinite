@@ -3,12 +3,14 @@ import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, resolve } from "node:path";
 import { z } from "zod";
+import { ProvenanceFlowState, type PersistedProvenanceState } from "../authority/provenance.js";
+import type { AuthorityStamp } from "../authority/types.js";
 import { codeModeEnabled } from "../code-mode.js";
 import { DEFAULT_HOOKS } from "../config.js";
 import { assertFreshAntigravityProfile } from "../context-continuation.js";
 import { assignmentEnvironment, buildLaunch, composeLaunchPrompt, headlessLaunch, scoutCodeModeEnabled, scoutLaunch, sessionAgentProfile, teamModelLaunch } from "../launch.js";
 import type { HeadlessPermissionChannel } from "../permission-headless.js";
-import type { ProjectContexts } from "../project-context.js";
+import type { ContextSnapshotWithProvenance, ProjectContexts } from "../project-context.js";
 import { teamCommandSchema } from "../schema-primitives.js";
 import { sudoShape } from "../sudo-profile.js";
 import {
@@ -160,7 +162,7 @@ export function spriteProfile(config: Config, provider: Provider, model?: TeamMe
 export function spritePlan(
   config: Config, run: Pick<TeamRun, "provider" | "projectId" | "workspace" | "relayApplied" | "replay"> & Partial<Pick<TeamRun, "baseCommit">> & { members?: Pick<TeamMember, "cwd" | "scratchDirectory">[] },
   member: Pick<TeamMember, "provider" | "modelProfile" | "prompt" | "cwd" | "scratchDirectory"> & Partial<Pick<TeamMember, "baseCommit">>, team: TeamAssignment,
-  context: ReturnType<ProjectContexts["snapshot"]>, teamContext: object, channel?: Pick<HeadlessPermissionChannel, "admit">,
+  context: ReturnType<ProjectContexts["snapshot"]> | ContextSnapshotWithProvenance, teamContext: object, channel?: Pick<HeadlessPermissionChannel, "admit">,
 ) {
   const { provider, profile } = spriteProfile(config, member.provider ?? run.provider, member.modelProfile);
   if (provider === "codex" || team.role === "delivery") {
@@ -230,8 +232,16 @@ export function spritePlan(
   }).parse(guestContext);
   if (provider === "codex")
     launchProfile.args.push(...codexViewerArgs(run.baseCommit, member.baseCommit, guestContext));
+  const authorityStamp: AuthorityStamp | undefined = "authorityStamp" in context ? context.authorityStamp : undefined;
+  let provenance: PersistedProvenanceState | undefined;
+  if ("provenanceEntries" in context && Array.isArray(context.provenanceEntries)) {
+    const flow = new ProvenanceFlowState();
+    for (const entry of context.provenanceEntries) flow.observe(entry);
+    provenance = flow.toPersisted();
+  }
   return { provider, profile: launchProfile, context, headless, codeMode, hooks, team, projectId: run.projectId,
-    guestContext, setup: guest.setup ?? configuredProject?.setup, prompt: guestPrompt };
+    guestContext, setup: guest.setup ?? configuredProject?.setup, prompt: guestPrompt,
+    ...(authorityStamp ? { authorityStamp } : {}), ...(provenance ? { provenance } : {}) };
 }
 
 export type SpritePlan = NonNullable<ReturnType<typeof spritePlan>>;

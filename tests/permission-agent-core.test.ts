@@ -1,11 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve, normalize } from "node:path";
 import { readConfig } from "../packages/host/src/config.js";
-import { classify, classRulesDigest, EMBEDDED_COMMAND_LIMITS, raise } from "../packages/host/src/permission-classes.js";
+import { classify, classRulesDigest, EMBEDDED_COMMAND_LIMITS, PERMISSION_CLASS_LISTS, raise } from "../packages/host/src/permission-classes.js";
 import { detectPrompt, truncateInput, type Prompt } from "@infinite/attention";
+import { canonicalJson } from "../packages/host/src/evidence/crypto.js";
 import { familyOf } from "../packages/host/src/permission-families.js";
 import { readShell, realHostPath } from "../packages/host/src/permission-shell.js";
 import { INTERRUPT_CLASSES, PERMISSION_POLICY_TEXT } from "../packages/host/src/permission-policy.js";
@@ -890,6 +892,12 @@ test("readiness needs a current replay result under the threshold; a policy, cla
   assert.notEqual(bindingDigest({ ...parts, policy: `${PERMISSION_POLICY_TEXT} ` }), binding);
   assert.notEqual(bindingDigest({ ...parts, classes: CLASSES.slice(1) }), binding);
   assert.notEqual(permissionBinding(settings(), { protectedPaths: ["/srv/agent-host/state"] }), binding);
+
+  current = settings();
+  const version8 = createHash("sha256").update(canonicalJson({ version: 8, lists: PERMISSION_CLASS_LISTS, protectedPaths: [], releaseCommands: [] })).digest("hex");
+  results.clear();
+  results.set(bindingDigest({ ...parts, classRules: version8 }), { ...summary(150, 0.03), binding: bindingDigest({ ...parts, classRules: version8 }) });
+  assert.match(reasons(), /No replay result exists/, "a replay of rules version 8 does not cover the present rules");
 
   current = settings({ light: undefined, strong: [strongClaude, { ...strongClaude, id: "strong-claude-2", model: "sonnet" }] });
   assert.match(reasons(), /No light profile is configured/);

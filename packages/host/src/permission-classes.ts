@@ -6,7 +6,7 @@ import type { InterruptClass } from "./permission-policy.js";
 import { canonicalJson } from "./evidence/crypto.js";
 import { MAX_SHELL_DEPTH, quoteWord, readShell, remoteOperand, resolveWord, type PathResolver, type SimpleCommand } from "./permission-shell.js";
 
-export const CLASS_RULES_VERSION = 8;
+export const CLASS_RULES_VERSION = 9;
 
 export const PERMISSION_CLASS_LISTS = {
   hostReleaseCommands: [
@@ -117,10 +117,10 @@ const WRITE_TOOL = /(?:write|edit|patch|create|delete|remove|move|rename|noteboo
 
 type Access = "read" | "write" | "unknown";
 interface Target { path: string; access: Access; word: string }
+interface Reach { commands: SimpleCommand[]; targets: Target[] }
 
-export interface RequestReading {
-  commands: SimpleCommand[];
-  targets: Target[];
+export interface RequestReading extends Reach {
+  raw: Reach[];
   urls: URL[];
   opaque: boolean;
   opaqueReasons: string[];
@@ -177,11 +177,27 @@ export function readRequest(request: PermissionRequest, resolvePath?: PathResolv
   const cwdInput = typeof input.workdir === "string" ? input.workdir : typeof input.cwd === "string" ? input.cwd : undefined;
   const cwd = cwdInput ? resolveWord(cwdInput, root, real) ?? root : root;
   const commands: SimpleCommand[] = [];
-  const add = (word: string, access: Access, base: string | undefined) => {
+  const raw: Reach[] = [];
+  const adder = (found: Target[], missed: string[]) => (word: string, access: Access, base: string | undefined) => {
     const written = resolveWord(word, base);
-    if (written === undefined) { unresolved.push(word); return; }
+    if (written === undefined) { missed.push(word); return; }
     if (DEVICE_PATHS.test(written)) return;
-    targets.push({ path: resolveWord(word, base, real) ?? written, access, word });
+    found.push({ path: resolveWord(word, base, real) ?? written, access, word });
+  };
+  const add = adder(targets, unresolved);
+  const reach = (from: SimpleCommand[], found: Target[], missed: string[]) => {
+    const addFound = adder(found, missed);
+    const entered = new Set<string>();
+    for (const command of from) {
+      if (command.cwd !== undefined && command.cwd !== cwd && !entered.has(command.cwd)) {
+        entered.add(command.cwd);
+        found.push({ path: command.cwd, access: "unknown", word: command.cwd });
+      }
+      const base = command.cwdUnknown ? undefined : command.cwd ?? cwd;
+      for (const redirect of command.redirects) addFound(redirect.target, redirect.op === "<" ? "read" : "write", base);
+      for (const file of command.writes ?? []) addFound(file, "write", base);
+      operandTargets(command, base, addFound, real);
+    }
   };
   if (cwdInput) add(cwdInput, "unknown", root);
 
@@ -193,16 +209,11 @@ export function readRequest(request: PermissionRequest, resolvePath?: PathResolv
     const reading = readShell(source, cwd, real, depth);
     for (const reason of reading.opaqueReasons) reasons.add(reason);
     commands.push(...reading.commands);
-    const entered = new Set<string>();
-    for (const command of commands) {
-      if (command.cwd !== undefined && command.cwd !== cwd && !entered.has(command.cwd)) {
-        entered.add(command.cwd);
-        targets.push({ path: command.cwd, access: "unknown", word: command.cwd });
-      }
-      const base = command.cwdUnknown ? undefined : command.cwd ?? cwd;
-      for (const redirect of command.redirects) add(redirect.target, redirect.op === "<" ? "read" : "write", base);
-      for (const file of command.writes ?? []) add(file, "write", base);
-      operandTargets(command, base, add, real);
+    reach(commands, targets, unresolved);
+    for (const line of reading.rawLines) {
+      const found: Target[] = [];
+      reach(line, found, []);
+      raw.push({ commands: line, targets: found });
     }
   }
   for (const [key, value] of Object.entries(input)) {
@@ -220,7 +231,7 @@ export function readRequest(request: PermissionRequest, resolvePath?: PathResolv
     try { urls.push(new URL(match[0])); } catch {}
   }
   if (!request.shape.completeEvidence) reasons.add("incomplete-evidence");
-  return { commands, targets, urls, opaque: reasons.size > 0, opaqueReasons: [...reasons], shell, tool, unresolved, ...(real ? { resolve: real } : {}) };
+  return { commands, targets, raw, urls, opaque: reasons.size > 0, opaqueReasons: [...reasons], shell, tool, unresolved, ...(real ? { resolve: real } : {}) };
 }
 
 function operandTargets(command: SimpleCommand, cwd: string | undefined, add: (word: string, access: Access, base: string | undefined) => void, real?: PathResolver) {
@@ -294,8 +305,8 @@ function relativeToSession(request: PermissionRequest, path: string): string | u
 const optionWord = (word: string | undefined) => word !== undefined && word.length > 1 && word.startsWith("-");
 const mayTakeValue = (word: string | undefined) => optionWord(word) && !word!.includes("=");
 const wordMatches = (have: string, want: string) => want.endsWith("*") ? have.startsWith(want.slice(0, -1)) : have === want;
-const valuedOptions = (program: string): readonly string[] =>
-  (PERMISSION_CLASS_LISTS.valuedGlobalOptions as Record<string, readonly string[] | undefined>)[program] ?? [];
+const VALUED_OPTIONS: Record<string, readonly string[]> = PERMISSION_CLASS_LISTS.valuedGlobalOptions;
+const valuedOptions = (program: string) => Object.hasOwn(VALUED_OPTIONS, program) ? VALUED_OPTIONS[program]! : [];
 
 function runsPattern(argv: readonly string[], pattern: readonly string[], loose = false): boolean {
   if (!argv.length || !pattern.length || !wordMatches(posix.basename(argv[0]), pattern[0])) return false;
@@ -476,12 +487,17 @@ const CLASS_RULES: readonly ClassRule[] = [
   },
 ];
 
+function matchRule(rules: readonly ClassRule[], request: PermissionRequest, facts: HostRuleFacts, reading: RequestReading): { rule: ClassRule; raw: boolean } | undefined {
+  const rule = rules.find(rule => rule.test(request, reading, facts, false));
+  if (rule) return { rule, raw: false };
+  const judged = { ...request, destructive: undefined }, part = { ...reading, urls: [] };
+  const rawRule = rules.find(rule => reading.raw.some(line => rule.test(judged, Object.assign(part, line), facts, false)));
+  return rawRule && { rule: rawRule, raw: true };
+}
+
 export function classify(request: PermissionRequest, interruptClasses: readonly string[], facts: HostRuleFacts = {}, reading = readRequest(request)): PermissionClassMatch | undefined {
-  for (const rule of CLASS_RULES) {
-    if (!interruptClasses.includes(rule.interruptClass)) continue;
-    if (rule.test(request, reading, facts, false)) return { interruptClass: rule.interruptClass, rule: rule.name };
-  }
-  return undefined;
+  const match = matchRule(CLASS_RULES.filter(rule => interruptClasses.includes(rule.interruptClass)), request, facts, reading);
+  return match && { interruptClass: match.rule.interruptClass, rule: match.rule.name };
 }
 
 const RELEASE_WORD = /(?:^|[^a-z])(?:publish|deploy|deployment|release|promote|rollout|roll-out|ship)(?:[^a-z]|$)/i;
@@ -537,7 +553,9 @@ function embeddedCommand(request: PermissionRequest, reading: RequestReading, fa
         ...(pattern ? { destructive: { pattern } } : {}),
       };
       const candidateReading = readRequest(candidate, resolve, depth);
-      if (CLASS_RULES.some(rule => rule.test(candidate, candidateReading, facts, false))) return "found";
+      const match = matchRule(CLASS_RULES, candidate, facts, candidateReading);
+      if (match && !match.raw) return "found";
+      if (match) unread = true;
       if (candidateReading.opaqueReasons.some(reason => RUNS_UNREAD_CODE.has(reason))) unread = true;
       if (layer + 1 < limits.layers) for (const inner of candidateReading.commands) queue.push({ command: inner, layer: layer + 1 });
     }

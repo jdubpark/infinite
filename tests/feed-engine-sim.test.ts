@@ -221,7 +221,7 @@ async function simulate(seed: number, counts: Counts, mutant?: Mutant) {
         return store.createPost({ authorId: OWNER, kind: "post", authority: "owner-direction", stance: "neutral", body }).id;
       });
       try {
-        if (conflict) await assert.rejects(deliver, { code: "request-id-conflict", status: 409 });
+        if (conflict) await assert.rejects(deliver, { code: "request-conflict", status: 409 });
         else assert.equal(await deliver(), request.postId);
         assert.equal(executions, 0, "a replay ran the write again");
       } catch (cause) {

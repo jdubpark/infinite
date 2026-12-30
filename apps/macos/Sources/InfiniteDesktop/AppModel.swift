@@ -132,8 +132,8 @@ enum HostConnectionState: Equatable {
     }
     private var sessionList = SessionList()
     @Published var resources: JSON = .null
-    @Published var selectedID: String? { didSet { if selectedID != oldValue { mount(selectedID) } } }
-    @Published var secondaryID: String? { didSet { if secondaryID != oldValue { mount(secondaryID) } } }
+    @Published var selectedID: String? { didSet { if selectedID != oldValue { mount(selectedID); syncLiveSubscription() } } }
+    @Published var secondaryID: String? { didSet { if secondaryID != oldValue { mount(secondaryID); syncLiveSubscription() } } }
     @Published private(set) var mounted: [String] = []
     @Published private(set) var connectionState: HostConnectionState = .disconnected()
     @Published private(set) var displayVisible = false
@@ -155,6 +155,7 @@ enum HostConnectionState: Equatable {
             if case .swarm(let id) = route { lastSwarmID = id }
             if let oldTeam = oldValue.teamID { pruneTeamModel(oldTeam) }
             if case .mission(let oldMission) = oldValue { pruneMissionModel(oldMission) }
+            syncLiveSubscription()
         }
     }
     @Published var understandingWorkspaceID: String?
@@ -190,12 +191,15 @@ enum HostConnectionState: Equatable {
     private var draftEpochs: [String: Int] = [:]
     private let draftQueue = DraftKeyQueue()
     private let deps: AppModelDependencies
+    let liveCoordinator = DesktopLiveCoordinator()
     var client: RemoteClient?
     var terminals: [String: SessionModel] = [:]
     private var pollTask: Task<Void, Never>?
     private var connectionGeneration = UUID()
     private var displayGeneration = UUID()
     private var pollGeneration = UUID()
+    private var sessionsSnapshotVersion: UInt64 = 0
+    private var teamsSnapshotVersion: UInt64 = 0
     private lazy var sessionFreshness = DisplayFreshness { [weak self] in self?.sessionsDisplayStale = $0 }
     private lazy var teamFreshness = DisplayFreshness { [weak self] in self?.teamsDisplayStale = $0 }
 
@@ -235,7 +239,21 @@ enum HostConnectionState: Equatable {
     var teamProviders: [String] { let all = me["providers"].array.map(\.string); return all.contains("claude") ? ["claude"] + all.filter { $0 != "claude" } : all }
     func teamWorkspaceReady(_ id: String) -> Bool { !(projects.first { $0["id"].string == id }?["team"]["checks"].array.isEmpty ?? true) }
     var defaultTeamWorkspace: String { (projects.first { !$0["team"]["checks"].array.isEmpty } ?? projects.first)?["id"].string ?? "" }
-    init(deps: AppModelDependencies = .live) { self.deps = deps; (profiles, activeID) = deps.loadProfiles() }
+    private var transportOperationCorrelation: Bool?
+    var liveEventsVersion: Int { me["capabilities"]["liveEvents"].int >= 2 ? 2 : 1 }
+    var supportsOperationCorrelation: Bool { transportOperationCorrelation ?? (me["capabilities"]["operationCorrelation"].int == 1) }
+
+    private func syncOperationCorrelation(_ supported: Bool) {
+        transportOperationCorrelation = supported
+        for model in teamModels.values { model.supportsOperationCorrelation = supported }
+        for model in missionModels.values { model.supportsOperationCorrelation = supported }
+        for terminal in terminals.values { terminal.supportsOperationCorrelation = supported }
+    }
+    init(deps: AppModelDependencies = .live) {
+        self.deps = deps
+        (profiles, activeID) = deps.loadProfiles()
+        wireLiveCoordinator()
+    }
     func start() { if active != nil { Task { await connect() } } }
     func setDisplayVisible(_ visible: Bool) {
         guard displayVisible != visible else { return }
@@ -246,7 +264,146 @@ enum HostConnectionState: Equatable {
         for model in missionModels.values { model.setDisplayVisible(visible) }
         cost?.setDisplayVisible(visible)
         cmux.setDisplayVisible(visible)
+        syncLiveSubscription()
         if visible { startPolling() } else { stopPolling() }
+    }
+
+    private func wireLiveCoordinator() {
+        liveCoordinator.onEvent = { [weak self] topic, data, _ in
+            self?.handleLiveEvent(topic: topic, data: data)
+        }
+        liveCoordinator.onResync = { [weak self] topic, _ in
+            self?.handleLiveResync(topic: topic)
+        }
+        liveCoordinator.onLiveStateChange = { [weak self] in
+            self?.handleLiveStateChanged()
+        }
+    }
+
+    private func handleLiveStateChanged() {
+        guard displayVisible, client != nil, me != .null else { return }
+        let liveActive = liveCoordinator.isLive(topic: "sessions")
+            && (!teamsEnabled || liveCoordinator.isLive(topic: "teams"))
+        if !liveActive {
+            stopPolling()
+            startPolling()
+        }
+        for model in teamModels.values { model.liveStateChanged() }
+        for model in missionModels.values { model.liveStateChanged() }
+        for terminal in terminals.values { terminal.liveStateChanged() }
+    }
+
+    private func syncLiveSubscription() {
+        guard displayVisible, let client, me != .null else {
+            liveCoordinator.stop()
+            return
+        }
+        var topics = ["sessions", "teams", "goals", "missions"]
+        for id in visibleIDs where UUID(uuidString: id) != nil {
+            topics.append("session/\(id.lowercased())")
+        }
+        if let teamID = selectedTeamID, UUID(uuidString: teamID) != nil {
+            topics.append("blackboard/\(teamID.lowercased())")
+        }
+        if let missionID = selectedMissionID, UUID(uuidString: missionID) != nil {
+            topics.append("mission/\(missionID.lowercased())/progress")
+        }
+        liveCoordinator.configure(
+            client: client,
+            liveEventsVersion: liveEventsVersion,
+            displayVisible: displayVisible,
+            topics: topics
+        )
+    }
+
+    private func handleLiveEvent(topic: String, data: JSON) {
+        guard displayVisible else { return }
+        if topic == "sessions" {
+            let incoming = data["sessions"].array.map(AgentSession.init).sorted {
+                if $0.needsYou != $1.needsYou { return $0.needsYou }
+                if $0.running != $1.running { return $0.running }
+                return $0.value["createdAt"].string > $1.value["createdAt"].string
+            }
+            if !incoming.isEmpty || data["sessions"] != .null {
+                sessionsSnapshotVersion &+= 1
+                if incoming != sessions { sessions = incoming }
+                sessionsLoaded = true
+                sessionFreshness.recovered()
+                for session in sessions { terminals[session.id]?.observe(session.value) }
+            }
+            return
+        }
+        if topic == "teams" {
+            let next = TeamRun.blockedFirst(data["teams"].array.map(TeamRun.init).sorted {
+                if $0.needsYou != $1.needsYou { return $0.needsYou }
+                if $0.finished != $1.finished { return $1.finished }
+                return $0.createdAt > $1.createdAt
+            })
+            teamsSnapshotVersion &+= 1
+            if next != teams { teams = next }
+            teamsLoaded = true
+            for team in next { teamModels[team.id]?.observeListRow(team) }
+            if !teamsFresh { teamsFresh = true }
+            teamFreshness.recovered()
+            return
+        }
+        if topic == "missions" {
+            for item in data["missions"].array {
+                let mission = Mission(item)
+                if !mission.id.isEmpty { missionModels[mission.id]?.observe(mission) }
+            }
+            Task { [weak self] in
+                guard let self else { return }
+                await self.refreshBoard(self.connectionGeneration, self.displayGeneration)
+            }
+            return
+        }
+        if topic == "goals" {
+            Task { [weak self] in
+                guard let self else { return }
+                await self.refreshBoard(self.connectionGeneration, self.displayGeneration)
+            }
+            return
+        }
+        if topic.hasPrefix("session/") {
+            let id = String(topic.dropFirst("session/".count))
+            if data["state"] != .null { terminals[id]?.observe(data["state"]) }
+            terminals[id]?.wakeChat()
+            return
+        }
+        if topic.hasPrefix("blackboard/") {
+            let id = String(topic.dropFirst("blackboard/".count))
+            if let model = teamModels[id] { Task { await model.poll() } }
+            return
+        }
+        if topic.hasPrefix("mission/"), topic.hasSuffix("/progress") {
+            let trimmed = String(topic.dropFirst("mission/".count).dropLast("/progress".count))
+            if let model = missionModels[trimmed] { Task { await model.poll() } }
+            return
+        }
+        if topic == "refetch" {
+            handleLiveResync(topic: data["topic"].string.lowercased())
+        }
+    }
+
+    private func handleLiveResync(topic: String) {
+        guard displayVisible else { return }
+        if topic.hasPrefix("blackboard/") {
+            let id = String(topic.dropFirst("blackboard/".count))
+            if let model = teamModels[id] { Task { await model.poll() } }
+            return
+        }
+        if topic.hasPrefix("mission/"), topic.hasSuffix("/progress") {
+            let id = String(topic.dropFirst("mission/".count).dropLast("/progress".count))
+            if let model = missionModels[id] { Task { await model.poll() } }
+            return
+        }
+        if topic.hasPrefix("session/") {
+            let id = String(topic.dropFirst("session/".count))
+            terminals[id]?.wakeChat()
+            return
+        }
+        Task { [weak self] in await self?.refresh(includeResources: false) }
     }
 
     private func startPolling() {
@@ -259,7 +416,10 @@ enum HostConnectionState: Equatable {
                 guard let self, self.pollGeneration == run, self.connectionGeneration == connection, self.displayVisible else { break }
                 await self.refresh(includeResources: self.resourceWatchers > 0 && count % 3 == 0)
                 count += 1
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                let liveActive = self.liveCoordinator.isLive(topic: "sessions")
+                    && (!self.teamsEnabled || self.liveCoordinator.isLive(topic: "teams"))
+                let intervalNs: UInt64 = liveActive ? 15_000_000_000 : 2_000_000_000
+                try? await Task.sleep(nanoseconds: intervalNs)
             }
             guard let self, self.pollGeneration == run else { return }
             self.pollTask = nil
@@ -309,12 +469,13 @@ enum HostConnectionState: Equatable {
     func connect() async {
         if connectionState.connectingProfileID == activeID { return }
         let profile = active
+        liveCoordinator.stop()
         stopPolling(); connectionGeneration = UUID(); let generation = connectionGeneration
         let previousTerminals = Array(terminals.values); terminals.removeAll()
         for model in teamModels.values { model.stopPolling() }; for model in missionModels.values { model.stopPolling() }
         let previousClient = client; client = nil; connectedProfileID = nil; let supersededClient = takeConnectingClient()
         connectionState = .connecting(profileID: activeID)
-        sessions = []; sessionList = SessionList(); resources = .null; me = .null
+        sessions = []; sessionList = SessionList(); resources = .null; me = .null; transportOperationCorrelation = nil
         pendingCreation = DraftRecord(); pendingTeamCreation = DraftRecord(); pendingMissionCreation = DraftRecord()
         teams = []; projectFilter = nil; route = .home; teamModels.removeAll(); teamResumeFailures = [:]; teamsFresh = false
         lastSwarmID = nil
@@ -331,7 +492,15 @@ enum HostConnectionState: Equatable {
         guard let profile else { connectionState = .disconnected(); return }
         do {
             let next = RemoteClient(profile: profile, token: try deps.readToken(profile.id)); connectingClient = (generation, next)
+            await next.setOnCapabilitiesChanged { [weak self] supported in
+                Task { @MainActor in
+                    guard let self, self.connectionGeneration == generation else { return }
+                    self.syncOperationCorrelation(supported)
+                }
+            }
             let identity = try await deps.fetchIdentity(next)
+            let correlated = identity["capabilities"]["operationCorrelation"].int == 1
+            await next.setOperationCorrelationSupported(correlated)
             guard generation == connectionGeneration, activeID == profile.id else {
                 if generation == connectionGeneration { connectionState = .disconnected() }
                 if let stale = takeConnectingClient(for: generation) { await deps.closeClient(stale) }
@@ -344,9 +513,9 @@ enum HostConnectionState: Equatable {
                 return
             }
             _ = takeConnectingClient(for: generation)
-            client = next; connectedProfileID = profile.id; me = identity
+            client = next; connectedProfileID = profile.id; me = identity; transportOperationCorrelation = correlated
             pendingCreation = createDraft; pendingTeamCreation = teamDraft; pendingMissionCreation = missionDraft
-            connectionState = .connected; persistProfiles(); startPolling()
+            connectionState = .connected; persistProfiles(); syncLiveSubscription(); startPolling()
         } catch {
             if let stale = takeConnectingClient(for: generation) { await deps.closeClient(stale) }
             guard generation == connectionGeneration else { return }
@@ -369,6 +538,7 @@ enum HostConnectionState: Equatable {
     func refresh(includeResources: Bool = true) async {
         guard displayVisible, let client else { return }
         let generation = connectionGeneration, visibility = displayGeneration
+        let startedSessionsVersion = sessionsSnapshotVersion
         do {
             let read = sessionList.begin()
             let answer = try await client.request(read.path)
@@ -379,7 +549,7 @@ enum HostConnectionState: Equatable {
                 guard generation == connectionGeneration, visibility == displayGeneration, displayVisible else { return }
                 outcome = sessionList.acceptPlain(plain, to: read)
             }
-            if outcome == .replaced {
+            if outcome == .replaced && sessionsSnapshotVersion == startedSessionsVersion {
                 let next = sessionList.rows.map(AgentSession.init).sorted {
                     if $0.needsYou != $1.needsYou { return $0.needsYou }
                     if $0.running != $1.running { return $0.running }
@@ -425,9 +595,11 @@ enum HostConnectionState: Equatable {
     }
     private func refreshTeams(_ generation: UUID, _ visibility: UUID) async {
         guard displayVisible, generation == connectionGeneration, visibility == displayGeneration, let client else { return }
+        let startedTeamsVersion = teamsSnapshotVersion
         do {
             let response = try await client.request("/teams?view=list")
             guard generation == connectionGeneration, visibility == displayGeneration, displayVisible else { return }
+            guard teamsSnapshotVersion == startedTeamsVersion else { return }
             let next = TeamRun.blockedFirst(response["teams"].array.map(TeamRun.init).sorted {
                 if $0.needsYou != $1.needsYou { return $0.needsYou }
                 if $0.finished != $1.finished { return $1.finished }
@@ -507,6 +679,11 @@ enum HostConnectionState: Equatable {
         guard let client else { return nil }
         let row = board.items.first { $0.kind == .mission && $0.id == id } ?? board.items.first { $0.id == id }
         let model = MissionModel(seed: MissionSeed(id: id, row: row), client: client, role: me["role"].string)
+        model.supportsOperationCorrelation = supportsOperationCorrelation
+        model.isLiveTopicActive = { [weak self] in
+            guard let self else { return false }
+            return self.liveCoordinator.isLive(topic: "missions") || self.liveCoordinator.isLive(topic: "mission/\(id.lowercased())/progress")
+        }
         model.setDisplayVisible(displayVisible)
         missionModels[id] = model; return model
     }
@@ -521,11 +698,46 @@ enum HostConnectionState: Equatable {
             catch { self.message = error.localizedDescription }
         }
     }
+    private func reconcilePendingCreate(
+        client: RemoteClient,
+        path: String,
+        prepared: PreparedOperation,
+        reconcileRead: @Sendable (RemoteClient, String) async throws -> JSON
+    ) async -> OperationReconciliationOutcome {
+        if supportsOperationCorrelation {
+            do {
+                let lookup = try await reconcileRead(client, prepared.lookupPath())
+                return prepared.evaluateLookup(lookup)
+            } catch let error as DesktopError where error.status != 404 {
+                return .heldUncertain(error.message)
+            } catch {
+            }
+        }
+        do {
+            let existing = try await reconcileRead(client, "\(path)/\(prepared.operationID)")
+            guard case .object = existing else {
+                return .heldUncertain("malformed entity response")
+            }
+            let existingID = existing["id"].string.isEmpty ? existing[prepared.target.kind]["id"].string : existing["id"].string
+            if existingID.lowercased() == prepared.operationID {
+                return .settled(existing)
+            }
+            return .heldUncertain("mismatched entity response")
+        } catch let error as DesktopError where error.status == 410 {
+            return .superseded("The target was deleted.")
+        } catch let error as DesktopError where error.status == 404 {
+            return .replayable
+        } catch {
+            return .heldUncertain(error.localizedDescription)
+        }
+    }
+
     private func submitPendingCreate(kind: String, path: String, current: DraftRecord, currentID: @escaping @MainActor (AppModel) -> String?, setPending: (DraftRecord) -> Void, buildBody: (String) throws -> JSON) async throws -> JSON {
         guard connected, let client, connectedProfileID == activeID else { throw DesktopError("Connect to a server first.") }
         let profileID = activeID, generation = connectionGeneration, key = "\(generation):\(kind)", draftKey = "\(profileID):\(kind)"
         guard !creatingKinds.contains(key) else { throw DesktopError("A request is already in progress.") }
         creatingKinds.insert(key); defer { creatingKinds.remove(key) }
+        let isRetry = current.pending != nil
         var activeRecord = current
         if activeRecord.pending == nil {
             let requestID = UUID().uuidString.lowercased()
@@ -536,10 +748,61 @@ enum HostConnectionState: Equatable {
         }
         guard generation == connectionGeneration && activeID == profileID else { throw DesktopError("Profile changed before sending the request.") }
         guard let activePending = activeRecord.pending else { throw DesktopError("Review the pending request before starting another.") }
-        let result = try await deps.sendRequest(client, path, JSON.parse(Data(activePending.text.utf8)))
-        try await draftQueue.run(draftKey) { try await self.deps.clearDraftIfMatching(activePending.id, draftKey) }; draftEpochs[draftKey, default: 0] += 1
-        if activeID == profileID && currentID(self) == activePending.id { setPending(DraftRecord()) }
-        return result
+        let body = try JSON.parse(Data(activePending.text.utf8))
+        let targetKind = path == "/teams" ? "team" : path == "/missions" ? "mission" : "session"
+        let prepared = try PreparedOperation(
+            operationID: activePending.id,
+            action: "create",
+            method: "POST",
+            path: path,
+            target: OperationTarget(kind: targetKind, id: activePending.id),
+            body: body
+        )
+        func clearPendingRecord() async throws -> Bool {
+            try await self.draftQueue.run(draftKey) { try await self.deps.clearDraftIfMatching(activePending.id, draftKey) }
+            self.draftEpochs[draftKey, default: 0] += 1
+            return self.activeID == profileID && currentID(self) == activePending.id
+        }
+        if isRetry {
+            let reconcileRead = deps.reconcileRequest
+            let outcome = await reconcilePendingCreate(client: client, path: path, prepared: prepared, reconcileRead: reconcileRead)
+            guard generation == connectionGeneration && activeID == profileID else {
+                throw DesktopError("Profile changed while reconciling the request.")
+            }
+            switch outcome {
+            case .settled(let latest):
+                let resolved: JSON
+                if let latest {
+                    resolved = latest
+                } else if let fetched = try? await reconcileRead(client, "\(path)/\(activePending.id)") {
+                    resolved = fetched
+                } else {
+                    resolved = .object(["id": .string(activePending.id)])
+                }
+                if try await clearPendingRecord() { setPending(DraftRecord()) }
+                return resolved
+            case .superseded(let reason):
+                if try await clearPendingRecord() { setPending(DraftRecord()) }
+                throw DesktopError(reason, code: "request-conflict", status: 409)
+            case .heldUncertain(let reason):
+                throw DesktopError("Creation is still unconfirmed (\(reason)). Reconcile again when connected.", code: "delivery-unknown")
+            case .replayable:
+                break
+            }
+        }
+        do {
+            let result = try await deps.sendRequest(client, path, body)
+            if case .indeterminate(_, let reason) = prepared.validateResponse(result, legacyHost: !supportsOperationCorrelation) {
+                throw DesktopError(reason, code: "delivery-unknown")
+            }
+            if try await clearPendingRecord() { setPending(DraftRecord()) }
+            return result
+        } catch {
+            if case .failed = PreparedOperation.classifyError(error) {
+                if (try? await clearPendingRecord()) == true { setPending(DraftRecord()) }
+            }
+            throw error
+        }
     }
     func createMission(groupID: String, objective: String) async throws {
         let generation = connectionGeneration
@@ -585,6 +848,11 @@ enum HostConnectionState: Equatable {
             model = TeamModel(run: team, client: client, role: me["role"].string)
         } else {
             model = TeamModel(seed: teamSeed(for: id, fromMission: missionID), client: client, role: me["role"].string)
+        }
+        model.supportsOperationCorrelation = supportsOperationCorrelation
+        model.isLiveTopicActive = { [weak self] in
+            guard let self else { return false }
+            return self.liveCoordinator.isLive(topic: "teams") || self.liveCoordinator.isLive(topic: "blackboard/\(id.lowercased())")
         }
         model.setDisplayVisible(displayVisible)
         teamModels[id] = model; return model
@@ -654,6 +922,10 @@ enum HostConnectionState: Equatable {
         if let existing = terminals[id] { return existing }
         guard let session = sessions.first(where: { $0.id == id }), let client else { return nil }
         let model = SessionModel(session: session, client: client, profileID: activeID, role: me["role"].string, supportsStream: me["capabilities"]["remoteTerminal"].int == 1, summaryModel: summaryModel)
+        model.supportsOperationCorrelation = supportsOperationCorrelation
+        model.isLiveTopicActive = { [weak self] in
+            self?.liveCoordinator.isLive(topic: "session/\(id.lowercased())") ?? false
+        }
         model.setDisplayVisible(displayVisible); terminals[id] = model; return model
     }
     func create(provider: String, project: String, title: String) async throws {
@@ -674,6 +946,7 @@ enum HostConnectionState: Equatable {
     func end(_ id: String) async { guard let model = model(for: id) else { return }; await model.end(); await refresh() }
     func forget() async {
         guard let active else { return }
+        liveCoordinator.stop()
         stopPolling(); for terminal in terminals.values { await terminal.detach() }; if let client { await client.close() }
         do { try DeviceKeychain.remove(active.id) } catch { message = error.localizedDescription; return }
         profiles.removeAll { $0.id == active.id }; activeID = profiles.first?.id ?? ""; persistProfiles(); await connect()

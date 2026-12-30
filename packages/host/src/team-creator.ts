@@ -27,6 +27,7 @@ import { deliveryReviewLineageAtBase, inheritDeliveryReviewLineage } from "./del
 import { mergeEntityProjectProvenance, recordInitialEntityProvenance } from "./authority/egress-provenance.js";
 import type { SessionAuthorityDeps } from "./authority/session-provenance.js";
 import type { ProjectContexts } from "./project-context.js";
+import { putSealedReceipt } from "./operation-receipt-helpers.js";
 import type { MissionReservationLookup, StartInProject, Stored, TeamServiceOptions } from "./teams.js";
 
 export type CreatorHost = RelayPermissionHost & Pick<TeamKernel, "records" | "config" | "closed" | "save" | "event" | "record" | "enqueue" | "operation" | "assertRunPath" | "assertBudget"> & {
@@ -236,6 +237,7 @@ export class TeamCreator {
           ensureHostDirectory(anchor, root, 0o750);
         } else ensureDefaultTeamRoot(root, true);
         const stored: Stored = { run, fingerprint, receipts: {}, prepared: false, root, retention: { status: run.status, statusAt: at, integratedAt: {}, removalErrors: {} }, ...(anchor ? { anchor } : {}), source, ...(internal?.handoffPolicy ? { handoffPolicy: structuredClone(internal.handoffPolicy) } : {}) };
+        putSealedReceipt(stored.receipts, run.id, { digest: fingerprint, action: "create", revision: 1, at, pinned: true });
         if (binding) stored.relayAuthorityDigest = binding.ready ? binding.digest : null;
         if (relay?.profileDigest) stored.relayProfileDigest = relay.profileDigest;
         if (run.relayApplied) stored.relayIsolationDigest = relay?.isolationDigest;

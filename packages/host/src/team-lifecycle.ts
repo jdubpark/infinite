@@ -4,6 +4,7 @@ import { pauseWithPendingCreates, type PendingCreates } from "./keyed-queue.js";
 import { HALT_PAUSED_TEAM, KEPT_PAUSED, LEFT_AS_IS, STILL_HALTED, pauseFailure, releaseRefusal, type HaltCovers, type HaltHeldBy, type HaltMark, type HaltOutcome } from "./halt/rules.js";
 import type { LinearService } from "./linear.js";
 import { TeamError } from "./team-workspace.js";
+import { putSealedReceipt, sealedReceiptDigest } from "./operation-receipt-helpers.js";
 import { HALT_CENSUS_MS, stopFenceLifted, type CommandFence, type TakenCensus } from "./team-command-fence.js";
 import { activeMember, commitId, digest, filesystemEntryExists, hasQueuedAnswer, heldStage, teamRunDirectory, timestamp, type TeamKernel } from "./team-kernel.js";
 import { heldWaiting } from "./team-mutations.js";
@@ -42,7 +43,7 @@ export type LifecycleHost = Pick<TeamKernel, "records" | "commands" | "config" |
   invalidatePermissionDecisions(stored: Stored, reason: string, fenceAgent?: boolean): Promise<boolean>;
   replay(stored: Stored, operation: string, body: Action): boolean;
   admit(stored: Stored, operation: string, body: Action): string | undefined;
-  recordReceipt(stored: Stored, requestId: string, fingerprint: string): void;
+  recordReceipt(stored: Stored, requestId: string, fingerprint: string, action?: string): void;
   resumeVerificationRecovery(stored: Stored, body: Action & { source?: ConnectorSource }, recovery: NonNullable<Stored["verificationRecovery"]>): Promise<TeamView>;
   canResume(stored: Stored, linearStatus?: NonNullable<TeamRun["linear"]>["status"], allowRemovedWorkspace?: boolean): boolean;
   emit(stored: Stored, kind: string, keyParts: readonly (string | number)[], ids: { memberId?: string; taskId?: string; revision?: number }, data: Record<string, unknown>): void;
@@ -58,13 +59,13 @@ export class TeamLifecycle {
   cancel(id: string, input: Action, source?: ConnectorSource) { return this.action(id, "cancel", { ...teamActionSchema.parse(input), ...(source ? { source } : {}) }); }
   processesEnded(id: string, input: TeamProcessesEnded) {
     const body = teamProcessesEndedSchema.parse(input), fingerprint = receiptDigest({ operation: "processes-ended", ...body });
-    const existing = this.host.records.get(id), priorBefore = existing?.receipts[body.requestId];
+    const existing = this.host.records.get(id), priorBefore = sealedReceiptDigest(existing?.receipts[body.requestId]);
     if (priorBefore && priorBefore !== fingerprint) return Promise.reject(new TeamError(409, "request-conflict", "This request ID belongs to a different team action."));
     if (!priorBefore && existing && missingRunExecutionIdentity(this.host.config, existing.run))
       return Promise.reject(new TeamError(409, "team-execution-identity-required", teamExecutionIdentityRequiredReason));
     const replayed = priorBefore === fingerprint;
     return (replayed ? Promise.resolve(undefined) : this.host.fence.take(id, true, true)).then(taken => this.host.enqueue(id, async () => {
-      const stored = this.host.record(id), pending = stored.pending, prior = stored.receipts[body.requestId];
+      const stored = this.host.record(id), pending = stored.pending, prior = sealedReceiptDigest(stored.receipts[body.requestId]);
       if (prior) {
         if (prior !== fingerprint) throw new TeamError(409, "request-conflict", "This request ID belongs to a different team action.");
         return this.host.view(stored);
@@ -76,7 +77,7 @@ export class TeamLifecycle {
       if (state === undefined) throw new TeamError(409, "team-operation-running", "The run's operation is running, or changed during the host's census. Retry the statement after it settles.");
       if (state === "running" || state === "in-use") throw this.host.fence.busy(stored);
       if (state === "unknown") this.host.fence.state(stored, body.requestId);
-      stored.receipts[body.requestId] = fingerprint;
+      putSealedReceipt(stored.receipts, body.requestId, { digest: fingerprint, action: "processes-ended", revision: stored.run.revision, at: timestamp() });
       this.host.save(stored);
       this.host.trackBlocked(stored);
       return this.host.view(stored);
@@ -112,7 +113,7 @@ export class TeamLifecycle {
       const inPlace = heldStage(stored, member => this.unlaunchedMember(member)), inPlaceWaited = inPlace === "needs-input";
       const receipt = this.host.admit(stored, action, body);
       if (!receipt) return this.host.view(stored);
-      const record = () => this.host.recordReceipt(stored, body.requestId, receipt);
+      const record = () => this.host.recordReceipt(stored, body.requestId, receipt, action);
       if (action === "resume") {
         if (run.status !== "paused" && !this.host.canResume(stored)) { record(); this.host.save(stored); return this.host.view(stored); }
         this.host.fence.lift(stored);

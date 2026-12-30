@@ -503,7 +503,7 @@ export function verifyV2Migration(where: string, seed: number, mutant: MutantKin
       const schemaRow = migrated.read(db => db.get<{ version: number; read_version: number }>(
         "SELECT version, read_version FROM schema_modules WHERE name='blackboard'",
       ));
-      assert.deepEqual({ ...schemaRow }, { version: 3, read_version: 2 }, `${where}: B8: schema version mismatch`);
+      assert.deepEqual({ ...schemaRow }, { version: 4, read_version: 2 }, `${where}: B8: schema version mismatch`);
       const backfilled = migrated.read(db => db.all<{ entry_id: string; op: string }>(
         "SELECT entry_id, op FROM entry_changes ORDER BY change_seq ASC",
       ));

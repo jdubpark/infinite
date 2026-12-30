@@ -32,6 +32,31 @@ struct AppModelDependencies: Sendable {
     var clearDraftIfMatching: @Sendable (String, String) async throws -> Void
     var sendRequest: @Sendable (RemoteClient, String, JSON) async throws -> JSON
     var closeClient: @Sendable (RemoteClient) async -> Void
+    var reconcileRequest: @Sendable (RemoteClient, String) async throws -> JSON
+
+    init(
+        loadProfiles: @escaping @Sendable () -> ([HostProfile], String),
+        saveProfiles: @escaping @Sendable ([HostProfile], String) -> Void,
+        readToken: @escaping @Sendable (String) throws -> String,
+        fetchIdentity: @escaping @Sendable (RemoteClient) async throws -> JSON,
+        readDraft: @escaping @Sendable (String) async throws -> DraftRecord,
+        saveDraft: @escaping @Sendable (DraftRecord, String) async throws -> Void,
+        clearDraftIfMatching: @escaping @Sendable (String, String) async throws -> Void,
+        sendRequest: @escaping @Sendable (RemoteClient, String, JSON) async throws -> JSON,
+        closeClient: @escaping @Sendable (RemoteClient) async -> Void,
+        reconcileRequest: @escaping @Sendable (RemoteClient, String) async throws -> JSON
+    ) {
+        self.loadProfiles = loadProfiles
+        self.saveProfiles = saveProfiles
+        self.readToken = readToken
+        self.fetchIdentity = fetchIdentity
+        self.readDraft = readDraft
+        self.saveDraft = saveDraft
+        self.clearDraftIfMatching = clearDraftIfMatching
+        self.sendRequest = sendRequest
+        self.closeClient = closeClient
+        self.reconcileRequest = reconcileRequest
+    }
 
     static let live = AppModelDependencies(
         loadProfiles: {
@@ -50,8 +75,12 @@ struct AppModelDependencies: Sendable {
         readDraft: { try await DraftStore.shared().read($0) },
         saveDraft: { try await DraftStore.shared().save($0, identity: $1) },
         clearDraftIfMatching: { try await DraftStore.shared().clearIfMatching(requestID: $0, identity: $1) },
-        sendRequest: { try await $0.request($1, body: $2) },
-        closeClient: { await $0.close() }
+        sendRequest: {
+            let opID = $2["requestId"].string
+            return try await $0.request($1, body: $2, operationID: opID.isEmpty ? nil : opID)
+        },
+        closeClient: { await $0.close() },
+        reconcileRequest: { try await $0.request($1) }
     )
 }
 
@@ -70,7 +99,10 @@ struct SessionModelDependencies: Sendable {
         saveDraft: { try await DraftStore.shared().save($0, identity: $1) },
         acquireMutation: { try await DraftStore.shared().readOrCreatePending(identity: $0, text: $1) },
         clearDraftIfMatching: { try await DraftStore.shared().clearIfMatching(requestID: $0, identity: $1) },
-        sendRequest: { try await $0.request($1, body: $2, controlID: $3) },
+        sendRequest: {
+            let opID = $2?["requestId"].string
+            return try await $0.request($1, body: $2, controlID: $3, operationID: opID?.isEmpty == false ? opID : nil)
+        },
         openTerminal: { try await $0.openTerminal(sessionID: $1, handler: $2) },
         closeTerminal: { await $0.closeTerminal($1) },
         sendTerminal: { try await $0.sendTerminal($1, message: $2) }

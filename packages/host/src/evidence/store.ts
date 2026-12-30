@@ -15,6 +15,7 @@ import {
 } from "./crypto.js";
 import {
   EvidenceError,
+  type EffectTelemetryData,
   type EvidenceDb,
   type EvidenceDescription,
   type EvidenceErrorCode,
@@ -128,6 +129,7 @@ export class EvidenceStore {
   private readonly openOverride?: () => DatabaseSync;
   private readonly modules = new Map<string, RegisteredModule>();
   private readonly commitListeners = new Set<() => void>();
+  private readonly telemetryProviders = new Set<() => EffectTelemetryData>();
   private readonly loggedFailures = new Set<string>();
   private sqlite: SqliteModule | undefined;
   private db: DatabaseSync | undefined;
@@ -153,26 +155,18 @@ export class EvidenceStore {
     }
   }
 
+  get path(): string { return this.databasePath; }
+
   tryReopen(vaultKey: Buffer): boolean {
-    if (this.db) {
-      for (const entry of this.modules.values()) if (entry.state !== "ready" && !entry.permanentFailure) this.migrateModule(entry);
-      return true;
-    }
+    if (this.db) { for (const entry of this.modules.values()) if (entry.state !== "ready" && !entry.permanentFailure) this.migrateModule(entry); return true; }
     if (this.reason === "closed" || !Buffer.isBuffer(vaultKey) || vaultKey.length !== 32) return false;
-    this.rowKey = deriveEvidenceKey(vaultKey, "row-encryption");
-    this.indexKey = deriveEvidenceKey(vaultKey, "blind-index");
-    this.eventKey = deriveEvidenceKey(vaultKey, "event-key");
-    this.syncTokenKey = deriveEvidenceKey(vaultKey, "sync-token");
+    this.rowKey = deriveEvidenceKey(vaultKey, "row-encryption"); this.indexKey = deriveEvidenceKey(vaultKey, "blind-index");
+    this.eventKey = deriveEvidenceKey(vaultKey, "event-key"); this.syncTokenKey = deriveEvidenceKey(vaultKey, "sync-token");
     try {
-      this.db = this.open();
-      this.reason = undefined;
+      this.db = this.open(); this.reason = undefined;
       for (const entry of this.modules.values()) if (entry.state !== "ready" && !entry.permanentFailure) this.migrateModule(entry);
       return true;
-    } catch (error) {
-      this.reason = error instanceof OpenFailure ? error.reason : "open-failed";
-      this.wipeKeys();
-      return false;
-    }
+    } catch (error) { this.reason = error instanceof OpenFailure ? error.reason : "open-failed"; this.wipeKeys(); return false; }
   }
 
   status(): EvidenceStatus {
@@ -232,7 +226,8 @@ export class EvidenceStore {
     if (this.activeTx) {
       throw new EvidenceError("nested-write", "An evidence write cannot start inside another write.");
     }
-    let active = true;
+    let active = true, committed = false;
+    const postCommit: (() => void)[] = [];
     const guard = () => {
       if (!active || this.db !== db) throw new EvidenceError("unavailable", "The evidence transaction has ended.");
       assertTransactionOpen(db);
@@ -250,10 +245,8 @@ export class EvidenceStore {
         db.exec(checkedSql(sql));
         assertTransactionOpen(db);
       },
-      seal: (table, rowId, value) => {
-        guard();
-        return sealRow(this.rowKey, table, rowId, value);
-      },
+      seal: (table, rowId, value) => { guard(); return sealRow(this.rowKey, table, rowId, value); },
+      afterCommit: cb => { guard(); postCommit.push(cb); },
     };
     this.activeTx = tx;
     try {
@@ -267,8 +260,7 @@ export class EvidenceStore {
         guard();
         assertTransactionOpen(db);
         commit(db);
-        active = false; this.activeTx = undefined;
-        for (const listener of this.commitListeners) { try { listener(); } catch {} }
+        committed = true;
         return result;
       } catch (error) {
         rollback(db);
@@ -277,6 +269,10 @@ export class EvidenceStore {
     } finally {
       active = false;
       this.activeTx = undefined;
+      if (committed) {
+        for (const cb of postCommit) try { cb(); } catch {}
+        for (const listener of this.commitListeners) try { listener(); } catch {}
+      }
     }
   }
 
@@ -383,6 +379,15 @@ export class EvidenceStore {
     return removed;
   }
 
+  hasActiveTx(): boolean {
+    return this.activeTx !== undefined;
+  }
+
+  registerTelemetry(provider: () => EffectTelemetryData): () => void {
+    this.telemetryProviders.add(provider);
+    return () => { this.telemetryProviders.delete(provider); };
+  }
+
   describe(): EvidenceDescription {
     let status = this.status();
     let events = 0;
@@ -406,13 +411,29 @@ export class EvidenceStore {
         status = { state: "unavailable", reason, modules };
       }
     }
+    const effects = this.collectEffectsTelemetry();
     return {
       ...status,
       fileBytes: fileSize(this.databasePath),
       walBytes: fileSize(`${this.databasePath}-wal`),
       events,
       counts,
+      ...(effects ? { effects } : {}),
     };
+  }
+
+  private collectEffectsTelemetry(): EffectTelemetryData | undefined {
+    if (this.telemetryProviders.size === 0) return undefined;
+    const itemsTotal: Record<string, Record<string, number>> = {};
+    const ageSeconds: Record<string, EffectTelemetryData["ageSeconds"][string]> = {};
+    for (const provider of this.telemetryProviders) {
+      try {
+        const snapshot = provider();
+        for (const [kind, counters] of Object.entries(snapshot.itemsTotal)) itemsTotal[kind] = { ...counters };
+        for (const [kind, stats] of Object.entries(snapshot.ageSeconds)) ageSeconds[kind] = stats;
+      } catch {}
+    }
+    return { itemsTotal, ageSeconds };
   }
 
   close(): void {
@@ -913,52 +934,24 @@ export function assertEvidenceStoreVersion(database: DatabaseSync): void {
 
 function narrowModes(path: string): void {
   chmodSync(path, 0o600);
-  for (const suffix of ["-wal", "-shm"]) {
-    try {
-      chmodSync(`${path}${suffix}`, 0o600);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-  }
+  for (const suffix of ["-wal", "-shm"]) { try { chmodSync(`${path}${suffix}`, 0o600); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; } }
 }
-
 function fileExists(path: string): boolean {
-  try {
-    lstatSync(path);
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw error;
-  }
+  try { lstatSync(path); return true; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
 }
-
 function removeStaleTemps(path: string): void {
-  const directory = dirname(path);
-  const prefix = `${basename(path)}${TEMP_INFIX}`;
+  const directory = dirname(path), prefix = `${basename(path)}${TEMP_INFIX}`;
   let names: string[];
-  try {
-    names = readdirSync(directory);
-  } catch {
-    return;
-  }
+  try { names = readdirSync(directory); } catch { return; }
   for (const name of names) {
     const match = name.startsWith(prefix) ? TEMP_SUFFIX.exec(name.slice(prefix.length)) : null;
     if (!match || processRuns(Number(match[1]))) continue;
-    try {
-      rmSync(join(directory, name), { force: true });
-    } catch {
-    }
+    try { rmSync(join(directory, name), { force: true }); } catch {}
   }
 }
-
 function processRuns(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) return true;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== "ESRCH";
-  }
+  try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
 }
 
 function fileSize(path: string): number { try { return statSync(path).size; } catch { return 0; } }

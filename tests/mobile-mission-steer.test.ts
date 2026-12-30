@@ -34,6 +34,7 @@ function loadMissionDetailEnv() {
         specifier === "react-native" ||
         specifier === "expo-router" ||
         specifier === "../../api/client" ||
+        (specifier === "./client" && _context.parentURL?.endsWith("/apps/mobile/src/api/operations.ts")) ||
         specifier === "../../api/usePoll" ||
         specifier === "../teams/parts" ||
         specifier === "../../components/FloatingNotice" ||

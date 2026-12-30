@@ -4,7 +4,9 @@ import { Modal } from "../../components/Modal";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Crypto from "expo-crypto";
 import * as SecureStore from "expo-secure-store";
-import { api, ApiError, connectionKey, type BoardItem, type Connection, type Mission, type ProjectGroup, type ProjectGroupSuggestion } from "../../api/client";
+import { prepareOperation } from "@infinite/remote";
+import { api, connectionKey, dispatchPreparedOperation, type BoardItem, type Connection, type Mission, type ProjectGroup, type ProjectGroupSuggestion } from "../../api/client";
+import { reconcileEntityCreate } from "../../api/operations";
 import { Button } from "../../components/Button";
 import { GlassButton, SheetRow } from "../../components/Glass";
 import { SearchField } from "../../components/SearchField";
@@ -81,16 +83,44 @@ export function Composer({ connection, project, groups, items, suggestions, owne
     void SecureStore.setItemAsync(LAST_PROJECT_KEY, group.id).catch(() => {});
   }
 
-  async function transmit(request: MissionCreationRequest) {
-    try {
-      const mission = await api<Mission>(connection, "/missions", { method: "POST", body: request });
+  async function transmit(request: MissionCreationRequest, isRetry: boolean) {
+    const prepared = prepareOperation({
+      operationId: request.requestId,
+      action: "create",
+      method: "POST",
+      path: "/missions",
+      target: { kind: "mission", id: request.requestId },
+      body: request,
+    });
+    if (isRetry) {
+      const reconciled = await reconcileEntityCreate<Mission>(connection, "/missions", prepared);
+      if (reconciled.outcome === "settled") {
+        let mission = reconciled.entity;
+        if (!mission) {
+          try { mission = await api<Mission>(connection, `/missions/${encodeURIComponent(request.requestId)}`); } catch {}
+        }
+        const settled = missionCreations.complete(machine, request.requestId, { id: mission?.id ?? request.requestId });
+        if (settled && mounted.current && mission) latest.current(mission);
+        return;
+      }
+      if (reconciled.outcome === "superseded") {
+        missionCreations.fail(machine, request.requestId, `${reconciled.reason} Review the project and request before sending again.`, true);
+        return;
+      }
+      if (reconciled.outcome === "held") {
+        missionCreations.fail(machine, request.requestId, reconciled.reason, false);
+        return;
+      }
+    }
+    const disposition = await dispatchPreparedOperation<Mission>(connection, prepared);
+    if (disposition.status === "succeeded") {
+      const mission = disposition.data;
       const settled = missionCreations.complete(machine, request.requestId, { id: mission.id });
       if (settled && mounted.current) latest.current(mission);
-    } catch (error) {
-      const refused = error instanceof ApiError && error.status >= 400 && error.status < 500;
-      missionCreations.fail(machine, request.requestId, refused
-        ? `${(error as Error).message} Review the project and request before sending again.`
-        : `${(error as Error).message} Delivery is unconfirmed. Retry sends this exact request.`, refused);
+    } else if (disposition.status === "failed") {
+      missionCreations.fail(machine, request.requestId, `${disposition.message} Review the project and request before sending again.`, true);
+    } else {
+      missionCreations.fail(machine, request.requestId, `${disposition.message} Delivery is unconfirmed. Retry sends this exact request.`, false);
     }
   }
 
@@ -98,13 +128,13 @@ export function Composer({ connection, project, groups, items, suggestions, owne
     if (busy || missionCreations.read(machine) !== state) return;
     if (pending) {
       missionCreations.clearMessage(machine);
-      void transmit(pending);
+      void transmit(pending, true);
       return;
     }
     if (!selected || !objective.trim()) return;
     void transmit(missionCreations.begin(machine, {
       requestId: Crypto.randomUUID(), groupId: selected.id, objective: objective.trim(),
-    }));
+    }), false);
   }
 
   function close() {

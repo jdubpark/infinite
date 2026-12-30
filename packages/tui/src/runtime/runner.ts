@@ -228,15 +228,16 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   let escapeTimer: ReturnType<typeof setTimeout> | undefined;
   const loopAbort = new AbortController();
   const dispatchedAttempts = new Map<string, string>();
-  const composerRequestTargets = new Map<string, string>();
+  const submittedDrafts = new Map<string, { targetKey: string; scopeKey: string }>();
   const xtermPanes = new Map<string, XtermPane>();
   const previewState: { sessionId: string | null; abort: AbortController | null } = { sessionId: null, abort: null };
   const previewSource = options.previewSource ?? createStreamXtermPreviewSource(options.api);
   const paneScroller = new PaneScroller();
   const details = new DetailLoader(options.api, () => scheduler.requestFrame());
 
+  const openComposer = (scopeKey: string) => new ComposerController({ store: options.draftStoreFactory?.(scopeKey), generateRequestId: generateId });
   let composerScopeKey = activeComposerScopeKey(state);
-  let composer = new ComposerController({ store: options.draftStoreFactory?.(composerScopeKey), generateRequestId: generateId });
+  let composer = openComposer(composerScopeKey);
 
   const currentCols = () => Math.max(20, Math.trunc(stdout.columns || 80));
   const currentRows = () => Math.max(6, Math.trunc(stdout.rows || 24));
@@ -380,7 +381,16 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     if (nextScope === composerScopeKey) return;
     composer.dispose();
     composerScopeKey = nextScope;
-    composer = new ComposerController({ store: options.draftStoreFactory?.(nextScope), generateRequestId: generateId });
+    composer = openComposer(nextScope);
+  };
+
+  const settleDraft = (requestId: string, outcome: "confirmDelivered" | "confirmRefused") => {
+    const sent = submittedDrafts.get(requestId);
+    if (!sent) return;
+    submittedDrafts.delete(requestId);
+    const owner = sent.scopeKey === composerScopeKey ? composer : openComposer(sent.scopeKey);
+    owner[outcome](requestId);
+    if (owner !== composer) owner.dispose();
   };
 
   const syncXtermPreviewSubscription = () => {
@@ -422,7 +432,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         if (unsettled) throw Object.assign(new Error(unsettled), { status: 409 });
       }
       dispatchedAttempts.delete(entry.targetKey);
-      if (composerRequestTargets.delete(entry.requestId)) composer.confirmDelivered(entry.requestId);
+      settleDraft(entry.requestId, "confirmDelivered");
       dispatch({ type: "mutation-resolve", targetKey: entry.targetKey, requestId: entry.requestId, now: now(), result });
       details.clear();
       const problems = entry.kind === "halt" ? haltProblems(result).length : 0;
@@ -443,7 +453,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
       if (exited || loopAbort.signal.aborted) return;
       const status = readHttpErrorStatus(error);
       dispatch({ type: "mutation-fail", targetKey: entry.targetKey, requestId: entry.requestId, now: now(), message: readErrorText(error), ...(status !== undefined ? { status } : {}) });
-      if (status !== undefined && status >= 400 && status < 500 && composerRequestTargets.delete(entry.requestId)) composer.confirmRefused(entry.requestId);
+      if (status !== undefined && status >= 400 && status < 500) settleDraft(entry.requestId, "confirmRefused");
       scheduler.requestFrame();
     });
   };
@@ -592,12 +602,9 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
       setStatus(planned.ok ? DECISION_DRIFT_NOTICE : planned.message);
       return;
     }
-    composerRequestTargets.set(submitted.requestId, planned.mutation.targetKey);
+    submittedDrafts.set(submitted.requestId, { targetKey: planned.mutation.targetKey, scopeKey: composerScopeKey });
     const releaseUnstartedSubmit = (targetKey: string, requestId: string) => {
-      if (state.mutations.entries[targetKey]?.requestId !== requestId) {
-        composerRequestTargets.delete(requestId);
-        composer.confirmRefused(requestId);
-      }
+      if (state.mutations.entries[targetKey]?.requestId !== requestId) settleDraft(requestId, "confirmRefused");
     };
     if (planned.needsRevision) {
       void resolveMissingRevision(options.api, planned.needsRevision.targetKind, planned.needsRevision.id, loopAbort.signal).then(
@@ -608,8 +615,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         },
         err => {
           if (exited) return;
-          composerRequestTargets.delete(submitted.requestId);
-          composer.confirmRefused(submitted.requestId);
+          settleDraft(submitted.requestId, "confirmRefused");
           setStatus(readErrorText(err));
         },
       );
@@ -691,8 +697,8 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
           const reqId = composer.getState().uncertainRequestId;
           if (effect.action.type === "composer.mark-unsent") composer.markUnsentAfterReview(); else composer.discard();
           if (reqId) {
-            const targetKey = composerRequestTargets.get(reqId);
-            composerRequestTargets.delete(reqId);
+            const targetKey = submittedDrafts.get(reqId)?.targetKey;
+            submittedDrafts.delete(reqId);
             if (targetKey) dispatch({ type: "mutation-discard", targetKey });
           }
           syncComposerTriggerOverlay();

@@ -129,7 +129,7 @@ test("blind indexes separate classes", () => {
   assert.match(blindIndex(key, "task", "a"), /^[0-9a-f]{64}$/);
   const classes = ["project", "task", "area", "goal", "mission", "feature-map", "eval-set"] as const;
   assert.equal(new Set(classes.map(cls => blindIndex(key, cls, "a"))).size, classes.length);
-  assert.throws(() => blindIndex(key, "run" as EvidenceIndexClass, "a"), TypeError);
+  assert.throws(() => blindIndex(key, "unknown-class" as EvidenceIndexClass, "a"), TypeError);
 });
 
 test("a module migrates once and records its version", () => {

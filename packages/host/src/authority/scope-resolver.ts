@@ -629,9 +629,12 @@ export function collectFailedScopesForStamp(
     const hostState = deps.halt.currentEpochs();
     if (hostState.readable) {
       if (
-        hostState.epochs.hostGen !== stamp.hostHaltGen
-        || hostState.epochs.host !== stamp.hostHaltUuid
-        || deps.isRollbackLatched({ kind: "host-halt", scopeId: "host" })
+        !options.ignoreHaltEpoch
+        && (
+          hostState.epochs.hostGen !== stamp.hostHaltGen
+          || hostState.epochs.host !== stamp.hostHaltUuid
+          || deps.isRollbackLatched({ kind: "host-halt", scopeId: "host" })
+        )
       ) {
         add({ kind: "host-halt", scopeId: "host" });
       }

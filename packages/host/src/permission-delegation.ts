@@ -6,6 +6,9 @@ import { INTERRUPT_CLASSES, interruptClassesInForce, PERMISSION_POLICY_VERSION }
 import type { ProjectGroupService } from "./project-groups.js";
 import type { Config, Project } from "./types.js";
 import { unseal, writeSealed } from "./vault.js";
+import { canonicalJson } from "./evidence/crypto.js";
+import type { EvidenceStore } from "./evidence/store.js";
+import type { AuditChain } from "./evidence/audit-chain.js";
 import {
   permissionDelegationActorSchema,
   permissionDelegationBatchIdentitySchema,
@@ -51,17 +54,22 @@ export type DelegationScopeView = {
 };
 type StateWriter = (file: string, key: Buffer, scope: string, value: unknown) => void;
 type Groups = Pick<ProjectGroupService, "list" | "containing" | "ownerMoveMark" | "storedHolder">;
+type DelegationAudit = { store: EvidenceStore; chain: AuditChain; noteChainLag?: () => void };
 type Options = {
   now?: () => number;
   writeState?: StateWriter;
   policyVersion?: number;
   onAuthorityChanged?: (changes: DelegationGenerationChange[]) => void;
+  audit?: DelegationAudit;
 };
 
 const SCOPE = "permission-delegations";
 const emptyState = (): Stored => ({ entries: {}, optOuts: {}, knownProjectIds: [], receipts: {}, generations: {} });
 const own = <T>(map: Record<string, T>, key: string): T | undefined => Object.hasOwn(map, key) ? map[key] : undefined;
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const delegationStateDigest = (state: Stored) => createHash("sha256")
+  .update(canonicalJson({ entries: state.entries, optOuts: state.optOuts, knownProjectIds: state.knownProjectIds }))
+  .digest("hex");
 const conflict = (message: string) => new TeamError(409, "request-conflict", message);
 const notFound = () => new TeamError(404, "project-group-not-found", "This project group does not exist.");
 const projectIds = (group: PermissionDelegationGroup): string[] =>
@@ -80,6 +88,7 @@ export class PermissionDelegationService {
   private readonly clock: () => number;
   private readonly policyVersion: number;
   private onAuthorityChanged?: (changes: DelegationGenerationChange[]) => void;
+  private readonly audit: DelegationAudit | undefined;
   private state: Stored;
   private storageState: "missing" | "loaded" | "unreadable" = "missing";
   private pendingRecoveryCheck = false;
@@ -97,12 +106,18 @@ export class PermissionDelegationService {
     this.clock = options.now ?? Date.now;
     this.policyVersion = options.policyVersion ?? PERMISSION_POLICY_VERSION;
     this.onAuthorityChanged = options.onAuthorityChanged;
+    this.audit = options.audit;
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     this.state = this.load();
   }
 
   useAuthorityHook(onAuthorityChanged: (changes: DelegationGenerationChange[]) => void): void {
     this.onAuthorityChanged = onAuthorityChanged;
+  }
+
+  stateDigest(): string {
+    this.settle();
+    return delegationStateDigest(this.state);
   }
 
   checkDisk(): { ok: true; recovered: boolean } | { ok: false } {
@@ -350,9 +365,54 @@ export class PermissionDelegationService {
     return structuredClone(receipt.result) as T;
   }
 
-  private record<T>(candidate: Stored, requestId: string, fingerprint: string, result: T): T {
+  private record<T>(
+    candidate: Stored,
+    requestId: string,
+    fingerprint: string,
+    result: T,
+    meta?: { act: string; projectIds: string[]; actorId: string },
+  ): T {
     candidate.receipts[requestId] = { fingerprint, result: structuredClone(result) };
+    const fromDigest = delegationStateDigest(this.state);
+    const toDigest = delegationStateDigest(candidate);
+    const detail = {
+      v: 1,
+      requestId,
+      projectIds: meta?.projectIds ?? [],
+      act: meta?.act ?? "mutate",
+      fromDigest,
+      toDigest,
+    };
+    const actor = meta?.actorId ? { kind: "device" as const, id: meta.actorId } : { kind: "host" as const, id: "host" };
+    if (this.audit) {
+      try {
+        this.audit.store.write(tx => {
+          this.audit!.chain.appendInTx(tx, {
+            action: "permission.delegation.intent",
+            actor,
+            object: { kind: "delegation", id: requestId },
+            detail,
+          });
+        });
+      } catch {
+        throw new TeamError(503, "audit-unavailable", "The host could not record the permission delegation intent. Nothing changed.");
+      }
+    }
     this.persist(candidate);
+    if (this.audit) {
+      try {
+        this.audit.store.write(tx => {
+          this.audit!.chain.appendInTx(tx, {
+            action: "permission.delegation.applied",
+            actor,
+            object: { kind: "delegation", id: requestId },
+            detail,
+          });
+        });
+      } catch {
+        this.audit.noteChainLag?.();
+      }
+    }
     return structuredClone(result);
   }
 
@@ -491,7 +551,7 @@ export class PermissionDelegationService {
     return this.record(candidate, request.requestId, fingerprint, {
       view: this.view(group, candidate),
       replacedOptOuts: replacedOptOuts.sort(),
-    });
+    }, { act: "delegate", projectIds: this.members(group), actorId: actor.deviceId });
   }
 
   delegateBatch<M>(
@@ -555,7 +615,7 @@ export class PermissionDelegationService {
     return this.record(candidate, request.requestId, fingerprint, {
       views: groups.map(group => this.view(group, candidate)),
       replacedOptOuts: [...new Set(replacedOptOuts)].sort(),
-    });
+    }, { act: "delegateAll", projectIds: Object.keys(candidate.entries).sort(), actorId: actor.deviceId });
   }
 
   coverProject(
@@ -580,7 +640,8 @@ export class PermissionDelegationService {
       const { generation } = this.allocateGrant(candidate, projectId);
       candidate.entries[projectId] = this.newEntry(project, "onboarding", holder.id, actor, this.timestamp(), generation);
     }
-    return this.record(candidate, request.requestId, fingerprint, this.coverageFrom(projectId, candidate));
+    return this.record(candidate, request.requestId, fingerprint, this.coverageFrom(projectId, candidate),
+      { act: "coverProject", projectIds: [projectId], actorId: actor.deviceId });
   }
 
   optOut(projectId: string, input: { requestId: string }, actorInput: { deviceId: string }): CoverageResult {
@@ -597,7 +658,8 @@ export class PermissionDelegationService {
     this.remember(candidate, [projectId]);
     this.allocateRetire(candidate, projectId);
     candidate.optOuts[projectId] = { projectId, by: actor.deviceId, at: this.timestamp() };
-    return this.record(candidate, request.requestId, fingerprint, this.coverageFrom(projectId, candidate));
+    return this.record(candidate, request.requestId, fingerprint, this.coverageFrom(projectId, candidate),
+      { act: "optOut", projectIds: [projectId], actorId: actor.deviceId });
   }
 
   revoke(workspaceId: string, input: { requestId: string }, actorInput: { deviceId: string }): WorkspaceDelegationView {
@@ -614,13 +676,15 @@ export class PermissionDelegationService {
     if (found.length === 0) {
       if (absent.length === 0) throw notFound();
       return this.record<WorkspaceDelegationView>(candidate, request.requestId, fingerprint,
-        { workspaceId, name: workspaceId, state: "not-delegated", projects: [] });
+        { workspaceId, name: workspaceId, state: "not-delegated", projects: [] },
+        { act: "revoke", projectIds: absent, actorId: actor.deviceId });
     }
     const group = { ...found[0]!, repos: found.flatMap(workspace => workspace.repos) };
     const memberIds = this.members(group);
     this.remember(candidate, memberIds);
     this.endEntries(candidate, memberIds);
-    return this.record(candidate, request.requestId, fingerprint, this.view(group, candidate));
+    return this.record(candidate, request.requestId, fingerprint, this.view(group, candidate),
+      { act: "revoke", projectIds: [...new Set([...memberIds, ...absent])].sort(), actorId: actor.deviceId });
   }
 
   coverage(projectId: string): CoverageResult {

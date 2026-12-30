@@ -16,6 +16,9 @@ import type { AuthorityCoordinator } from "./authority/coordinator.js";
 import type { EffectGate, EffectPermit } from "./authority/effect-gate.js";
 import type { AuthorityStamp } from "./authority/types.js";
 import type { PermissionDelivery } from "./evidence/permission-journal.js";
+import type { EvidenceStore } from "./evidence/store.js";
+import type { AuditChainPort, PermissionAuditAction } from "./evidence/audit-chain.js";
+import type { AuditGate } from "./audit/types.js";
 import type { AgentProfile, Event, PermissionChannelView, Provider, Session } from "./types.js";
 
 export const CHANNEL_SOCKET = "permission-channel.sock";
@@ -164,6 +167,7 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
   private servers: Server[] = [];
   private closed = false;
   private authority?: { coordinator: AuthorityCoordinator; effectGate: EffectGate };
+  private listenGeneration = 0;
   constructor(private readonly options: {
     key: Buffer;
     runDir?: string;
@@ -177,6 +181,8 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
     publication?: (session: Session, action: RelayPublisherOperation) => Promise<RelayPublication>;
     teamTask?: (session: Pick<Session, "team">) => { title: string; text: string } | undefined;
     authority?: { coordinator: AuthorityCoordinator; effectGate: EffectGate };
+    auditGate?: AuditGate;
+    audit?: { store: EvidenceStore; port: AuditChainPort };
   }) {
     this.authority = options.authority;
   }
@@ -359,15 +365,16 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
   }
 
   async listen(): Promise<void> {
-    this.closed = false;
+    if (this.closed) return;
+    const gen = ++this.listenGeneration;
     const primary = this.primarySocketPath();
     const paths = [primary, ...this.migrationSocketPaths(primary)];
     const bound: Server[] = [];
     try {
       for (const path of paths) {
-        if (this.closed) break;
+        if (this.closed || gen !== this.listenGeneration) break;
         const server = await this.bindSocket(path);
-        if (this.closed) {
+        if (this.closed || gen !== this.listenGeneration) {
           server.close();
           break;
         }
@@ -383,6 +390,7 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
 
   close() {
     this.closed = true;
+    this.listenGeneration += 1;
     for (const server of this.servers) server.close();
     this.servers = [];
   }
@@ -411,7 +419,29 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
     if (request.op === "delivery") {
       if (!this.bound(session.id, request.decisionId, request.deliveryKey) || !["intent", "receipt", "refusal", "uncertain", "stale"].includes(request.kind))
         throw new Error("unbound");
-      this.pipeline()?.recordDelivery(request.decisionId, request.kind, request.detail === undefined ? undefined : bounded(request.detail, 500));
+      const pipeline = this.pipeline();
+      const audit = this.options.audit;
+      const appendAudit = audit
+        ? (tx: import("./evidence/types.js").EvidenceTx) => {
+            audit.port.appendInTx(tx, {
+              action: `permission.delivery.${request.kind}` as PermissionAuditAction,
+              actor: "host:permission-headless",
+              objectId: request.decisionId,
+              ...(session.team?.runId ? { runId: session.team.runId } : {}),
+              detail: { decisionId: request.decisionId, sessionId: session.id, channel: "headless", kind: request.kind },
+            });
+          }
+        : undefined;
+      if (pipeline) {
+        pipeline.recordDelivery(
+          request.decisionId,
+          request.kind,
+          request.detail === undefined ? undefined : bounded(request.detail, 500),
+          appendAudit,
+        );
+      } else if (audit && appendAudit) {
+        audit.store.write(appendAudit);
+      }
       return { reply: { result: "recorded" } };
     }
     const pipeline = this.pipeline(), served = pipeline?.serves(session.projectId);
@@ -512,9 +542,35 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
         pipeline.recordDelivery(outcome.decisionId, "stale", "Headless: the decision no longer applies; the call was left to the provider, which denies it.");
         return { reply: { result: "not-served" } };
       }
+      if (this.options.auditGate && !this.options.auditGate.allows("permission-reuse")) {
+        permit?.release();
+        pipeline.recordDelivery(outcome.decisionId, "refusal", "Headless: the audit gate holds permission reuse.");
+        return { reply: { result: "deny", code: "unavailable", notice: requesterNotice("unavailable") } };
+      }
+      const audit = this.options.audit;
       if (outcome.kind === "reject") {
         const code = (REJECT_CODES as readonly string[]).includes(outcome.code) ? outcome.code : "unavailable";
-        pipeline.recordDelivery(outcome.decisionId, "intent", "Headless deny returned to the session's hook.");
+        try {
+          pipeline.recordDelivery(
+            outcome.decisionId,
+            "intent",
+            "Headless deny returned to the session's hook.",
+            audit
+              ? tx => {
+                  audit.port.appendInTx(tx, {
+                    action: "permission.delivery.intent",
+                    actor: "host:permission-headless",
+                    objectId: outcome.decisionId,
+                    ...(session.team?.runId ? { runId: session.team.runId } : {}),
+                    detail: { decisionId: outcome.decisionId, requestId: request.requestId, sessionId: session.id, channel: "headless", kind: "intent", choice: "reject", rejectCode: code },
+                  });
+                }
+              : undefined,
+          );
+        } catch {
+          permit?.release();
+          return { reply: { result: "deny", code: "unavailable", notice: requesterNotice("unavailable") } };
+        }
         return { reply: { result: "deny", code, notice: requesterNotice(code), ...issued }, permit };
       }
       if (built.destructive && !outcome.strongTier) {
@@ -522,7 +578,27 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
         pipeline.recordDelivery(outcome.decisionId, "refusal", "Headless: a destructive call needs a strong verdict; it was denied.");
         return { reply: { result: "deny", code: "uncertain", notice: requesterNotice("uncertain"), ...issued } };
       }
-      pipeline.recordDelivery(outcome.decisionId, "intent", "Headless allow returned to the session's hook.");
+      try {
+        pipeline.recordDelivery(
+          outcome.decisionId,
+          "intent",
+          "Headless allow returned to the session's hook.",
+          audit
+            ? tx => {
+                audit.port.appendInTx(tx, {
+                  action: "permission.delivery.intent",
+                  actor: "host:permission-headless",
+                  objectId: outcome.decisionId,
+                  ...(session.team?.runId ? { runId: session.team.runId } : {}),
+                  detail: { decisionId: outcome.decisionId, requestId: request.requestId, sessionId: session.id, channel: "headless", kind: "intent", choice: "accept" },
+                });
+              }
+            : undefined,
+        );
+      } catch {
+        permit?.release();
+        return { reply: { result: "deny", code: "unavailable", notice: requesterNotice("unavailable") } };
+      }
       return { reply: { result: "allow", ...issued, ...(this.options.requiresReceipt?.(session) && { acknowledge: true }) }, permit };
     } catch (error) {
       permit?.release();

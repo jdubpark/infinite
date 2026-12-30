@@ -393,7 +393,7 @@ async function mountPhoneFeed(t: TestContext) {
     ` },
     bundle: true, write: false, format: "iife", jsx: "automatic", define: { "process.env.NODE_ENV": '"production"' },
     plugins: [{ name: "mobile-feed", setup(builder) {
-      builder.onResolve({ filter: /^(react-native|expo-router|expo-crypto|expo-speech|expo-secure-store|@infinite\/remote|react-native-safe-area-context|react-native-svg)$/ },
+      builder.onResolve({ filter: /^(react-native|expo-router|expo-crypto|expo-notifications|expo-speech|expo-secure-store|@infinite\/remote|react-native-safe-area-context|react-native-svg)$/ },
         () => ({ path: native }));
     } }],
   });

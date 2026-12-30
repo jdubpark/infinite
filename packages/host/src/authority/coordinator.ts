@@ -718,7 +718,7 @@ export class AuthorityCoordinator implements ProvenanceAuthorityView {
         throw new AuthorityFenceError("authority-unavailable", "Authority ledger unavailable to verify recovered halt epochs.", true);
       }
     }
-    if (this.rollbackLatched.has("host-halt:host")) {
+    if (!options.ignoreHaltEpoch && this.rollbackLatched.has("host-halt:host")) {
       throw new AuthorityFenceError("authority-rollback-detected", "Host halt scope rolled back; restore ceremony required.");
     }
 
@@ -803,7 +803,7 @@ export class AuthorityCoordinator implements ProvenanceAuthorityView {
         reason: "Authority ledger unavailable to verify recovered halt epochs.",
       };
     }
-    if (this.rollbackLatched.has("host-halt:host")) {
+    if (!options.ignoreHaltEpoch && this.rollbackLatched.has("host-halt:host")) {
       return {
         ok: false,
         code: "authority-rollback-detected",
@@ -874,7 +874,7 @@ export class AuthorityCoordinator implements ProvenanceAuthorityView {
       }
     }
 
-    if (hostState.epochs.hostGen !== stamp.hostHaltGen || hostState.epochs.host !== stamp.hostHaltUuid) {
+    if (!options.ignoreHaltEpoch && (hostState.epochs.hostGen !== stamp.hostHaltGen || hostState.epochs.host !== stamp.hostHaltUuid)) {
       return {
         ok: false,
         code: "authority-retired",

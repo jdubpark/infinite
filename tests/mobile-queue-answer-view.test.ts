@@ -20,7 +20,7 @@ const standIns: Plugin = {
   name: "mobile-queue-answer-native",
   setup(builder) {
     builder.onResolve({ filter: /^react-native-svg$/ }, () => ({ path: svgPath }));
-    builder.onResolve({ filter: /^(react-native|expo-router|expo-crypto|expo-secure-store|@infinite\/remote)$/ }, () => ({ path: nativePath }));
+    builder.onResolve({ filter: /^(react-native|expo-router|expo-crypto|expo-notifications|expo-secure-store|@infinite\/remote)$/ }, () => ({ path: nativePath }));
     builder.onResolve({ filter: /\/(?:parts|Glass|useDictation|Context|Conversation|Files|HaltBanner|Lifecycle)$/ }, () => ({ path: nativePath }));
   },
 };

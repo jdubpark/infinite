@@ -3,6 +3,7 @@ import { Stack, useSegments } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import "../features/understanding/WorkspaceAccess";
+import { AuditAlarmBanner } from "../components/AuditAlarmBanner";
 import { useFeedTheme } from "../features/feed/theme";
 import { theme } from "../theme";
 import {
@@ -22,6 +23,7 @@ export default function Layout() {
       <KeyboardAvoidingView style={{ flex: 1 }} behavior="padding">
         <View style={{ flex: 1, ...theme.frame.reading }}>
           <StatusBar style={inFeed && feedTheme.scheme === "dark" ? "light" : "dark"} />
+          <AuditAlarmBanner />
           <Stack
             screenOptions={{
               headerShown: false,

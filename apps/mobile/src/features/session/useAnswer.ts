@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Alert } from "react-native";
 import { useIsFocused } from "expo-router";
 import * as Crypto from "expo-crypto";
 import { terminalOnlyPrompt, type Prompt } from "@infinite/attention";
@@ -11,6 +12,7 @@ import {
   type Me,
   type SessionDetail,
 } from "../../api/client";
+import { isConnectionAlarmed, observeMeAudit } from "../../api/witness";
 import { inForeground, onForegroundChange } from "../../api/foreground";
 import type { DecisionStatus } from "../../components/DecisionCard";
 import { ownerPrompt } from "../queue/model";
@@ -197,6 +199,7 @@ export function useAnswer(
       const [fresh, me] = await Promise.all([
         api<SessionDetail>(connection, `/sessions/${id}`), api<Me>(connection, "/me"),
       ]);
+      if (me.audit) await observeMeAudit(connection, me.role, me.audit);
       if (!current()) return;
       const live = fresh.attention.state === "needs-you" ? fresh.attention.prompt : undefined;
       if (fresh.id !== id || fresh.status !== "running" || !live || !samePrompt(request.prompt, live) || terminalOnlyPrompt(live, fresh.backend)) {
@@ -211,6 +214,20 @@ export function useAnswer(
       if ((fresh.capabilities?.inputControl === 1 && !fresh.managedBy) !== requiresControl ||
           (requiresControl && (!held || held !== fresh.control?.id || held !== control.leaseId()))) {
         return refuse("Control changed.");
+      }
+      if (isConnectionAlarmed(connection)) {
+        const confirmed = await new Promise<boolean>(resolve => {
+          Alert.alert(
+            "Host audit alarm active",
+            "This host failed an audit checkpoint check. Confirm that you still want to send this answer.",
+            [
+              { text: "Cancel", style: "cancel", onPress: () => resolve(false) },
+              { text: "Send answer", style: "destructive", onPress: () => resolve(true) },
+            ],
+            { cancelable: true, onDismiss: () => resolve(false) },
+          );
+        });
+        if (!confirmed || !current()) return;
       }
       setChecking(false);
       await deliver(request, retrying, held);
@@ -233,7 +250,8 @@ export function useAnswer(
       ...(option !== undefined ? { option } : {}),
       ...(text ? { text } : {}),
     };
-    return submit({ prompt, body }, false);
+    const request = { prompt, body };
+    return submit(request, false);
   }
 
   function retry() {

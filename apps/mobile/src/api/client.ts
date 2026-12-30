@@ -1,5 +1,5 @@
 import type { Attention, Provider } from "@infinite/attention";
-import { createRemoteClient, RemoteError, sessionListReader, type RemoteAccessToken, type RemoteEvents, type RemoteRequestOptions } from "@infinite/remote";
+import { createRemoteClient, RemoteError, sessionListReader, type MeAudit, type RemoteAccessToken, type RemoteEvents, type RemoteRequestOptions } from "@infinite/remote";
 import { MAX_PENDING_REQUESTS } from "@infinite/remote/protocol";
 import * as Crypto from "expo-crypto";
 import { loadClientId } from "../store/connection";
@@ -103,6 +103,12 @@ export function watchRefusals(listener: (connection: Connection) => void) {
   refusalListeners.add(listener);
   return () => { refusalListeners.delete(listener); };
 }
+type MeAuditObserver = (connection: Connection, role: "owner" | "controller" | "viewer", audit: MeAudit) => void;
+const meAuditObservers = new Set<MeAuditObserver>();
+export function registerMeAuditObserver(observer: MeAuditObserver): () => void {
+  meAuditObservers.add(observer);
+  return () => { meAuditObservers.delete(observer); };
+}
 export function deviceRefused(error: unknown) {
   return (error instanceof ApiError || error instanceof RemoteError) && (error.status === 401 || error.code === "device-refused");
 }
@@ -158,6 +164,12 @@ export async function api<T>(
         answer = await call<T>(saved, path, request);
       }
       restoreAccess(connection, refusal);
+      if (path === "/me" && answer && typeof answer === "object" && "audit" in answer) {
+        const me = answer as unknown as Me;
+        if (me.audit && me.role) {
+          for (const observer of meAuditObservers) observer(connection, me.role, me.audit);
+        }
+      }
       return answer;
     } catch (error) {
       if (error instanceof RemoteError) {
@@ -251,6 +263,7 @@ export type AnswerReceipt = {
 export type Me = {
   role: "owner" | "controller" | "viewer";
   environment: string;
+  audit?: MeAudit;
   machine?: { id: string; label: string; environment: string };
   backends?: ("infinite" | "cmux")[];
   providers?: Provider[];

@@ -69,7 +69,7 @@ function rowsOf(swarm: Swarm): SwarmRow[] {
     const measured = swarm.loose.flatMap(agent => agent.costUsd ?? []);
     return [{
       key: swarm.loose.length === 1 ? `session:${swarm.loose[0]!.id}` : "solo", target: { kind: "session", ids: swarm.loose.map(agent => agent.id) }, title: "Solo sessions", detail: plural(swarm.loose.length, "session"), agents: swarm.loose, waiting: needsYou(swarm.loose),
-      costUsd: measured.length > 0 ? measured.reduce((sum, cost) => sum + cost, 0) : undefined, unmeasured: swarm.loose.length - measured.length,
+      costUsd: measured.length > 0 ? measured.reduce((sum, cost) => sum + cost, 0) : undefined, unmeasured: swarm.loose.reduce((sum, agent) => sum + agent.unmeasured, 0),
     }];
   }
   const key = `mission:${swarm.id}`;
@@ -87,12 +87,12 @@ export function swarmRows(state: WorkbenchState, model: SwarmModel): SwarmRow[] 
   const live = shownSwarms(state, model).map(rowsOf).map(rows => ({
     rows, urgency: Math.min(...rows.map(({ agents, waiting, unit }) => urgencyOf({ agents, waiting, blocked: unit?.hold === "blocked" }))),
   }));
-  const held = model.held.filter(mission => inProject(...mission.repoProjectIds)).map(({ id, title, status, stopReason }) => ({
+  const held = model.held.filter(mission => inProject(...mission.repoProjectIds)).map(({ id, title, status, stopReason, waiting, costUsd, unmeasured }) => ({
     rows: [{
       key: `mission:${id}`, target: { kind: "mission", ids: [id] }, title, detail: `mission, ${stopReason === "deadline" ? "stopped at time limit" : words(status)}`,
-      agents: [], waiting: 0, unmeasured: 0,
+      agents: [], waiting, costUsd, unmeasured,
     } satisfies SwarmRow],
-    urgency: urgencyOf({ agents: [], waiting: status === "needs-input" ? 1 : 0, blocked: status === "blocked" }),
+    urgency: urgencyOf({ agents: [], waiting: status === "needs-input" ? 1 : waiting, blocked: status === "blocked" }),
   }));
   return [...live, ...held].sort((a, b) => a.urgency - b.urgency).flatMap(({ rows }) => rows);
 }

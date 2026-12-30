@@ -1,5 +1,5 @@
 import {
-  ROLE_NAME, STATE_LABEL, findUnit, urgencyOf,
+  ROLE_NAME, STATE_LABEL, findUnit, takesAnswers, urgencyOf,
   type Agent, type Ghost, type Hold, type MonkeyKind, type SwarmMission, type SwarmModel, type SwarmTask, type SwarmTeam, type SwarmWaitReason,
   type Terminal, type Unit,
 } from "@infinite/attention/swarm";
@@ -233,7 +233,7 @@ export function swarmHome(snapshot: SwarmSnapshot, now: number, role = "owner"):
   for (const team of snapshot.teams) team.members.forEach((member, index) => order.set(member.memberId, index));
   const asks = asksOf(snapshot);
   const missionStop = (id: string, title: string, concern: Omit<Concern, "ask" | "decision" | "reasons">): SwarmStop => {
-    const open = missions.get(id)?.decisions.find(decision => !decision.answer);
+    const mission = missions.get(id), open = mission && takesAnswers(mission) ? mission.decisions.find(decision => !decision.answer) : undefined;
     return {
       key: `mission:${id}`, kind: "mission", id, title: clean(title), open: { kind: "mission", id },
       ...settle({ ...concern, ask: open && clean(open.question), decision: asks("mission", id), reasons: [] }, role),
@@ -258,9 +258,9 @@ export function swarmHome(snapshot: SwarmSnapshot, now: number, role = "owner"):
   });
   for (const held of model.held) {
     trees.push({
-      kind: "mission", branches: [], ghosts: [], cost: "", facts: [held.stopReason === "deadline" ? "stopped at time limit" : words(held.status)],
+      kind: "mission", branches: [], ghosts: [], cost: money(held.costUsd, held.unmeasured), facts: [held.stopReason === "deadline" ? "stopped at time limit" : words(held.status)],
       stop: missionStop(held.id, held.title, {
-        agents: [], waiting: held.status === "needs-input" ? 1 : 0, blocked: held.status === "blocked", quiet: clean(missions.get(held.id)?.reason) || undefined,
+        agents: [], waiting: held.status === "needs-input" ? 1 : held.waiting, blocked: held.status === "blocked", quiet: clean(missions.get(held.id)?.reason) || undefined,
       }),
     });
   }

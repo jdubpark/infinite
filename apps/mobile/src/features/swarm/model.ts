@@ -107,7 +107,7 @@ export function monkeyFacts(monkey: Monkey): Fact[] {
     { label: "Status", value: [monkey.status, ...flags].join(" · ") },
     { label: "Title", value: agent.title },
     { label: "Model", value: [agent.model, agent.provider].filter(Boolean).join(" · ") },
-    { label: "Cost", value: agent.costUsd === undefined ? "not measured" : money({ usd: agent.costUsd, unpriced: 0 }).text },
+    { label: "Cost", value: agent.costUsd === undefined ? "not measured" : costLabel(agent.costUsd, agent.unmeasured)?.text ?? "" },
     { label: "Last activity", value: monkey.seen },
   ].filter(fact => fact.value);
 }
@@ -277,7 +277,8 @@ export type SwarmRow = {
 
 export function heldRows(model: SwarmModel): SwarmRow[] {
   return model.held.map((mission): SwarmRow => ({
-    key: mission.id, kind: "mission", title: mission.title, detail: missionStatusLabel(mission.status, mission.stopReason),
+    key: mission.id, kind: "mission", title: mission.title,
+    detail: [missionStatusLabel(mission.status, mission.stopReason), mission.waiting ? `${mission.waiting} waiting on you` : "", costLabel(mission.costUsd, mission.unmeasured)?.spoken].filter(Boolean).join(" · "),
     tone: "hot", open: { kind: "mission", id: mission.id },
   }));
 }

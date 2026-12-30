@@ -1,7 +1,7 @@
 import type { Attention } from "../types.js";
 
 export type MissionStatus = "planning" | "working" | "needs-input" | "paused" | "blocked" | "ready-for-review" | "cancelled";
-export type SwarmUsage = { cost: number };
+export type SwarmUsage = { cost: number; messages?: number; pricing?: { unknown: number } };
 export type SwarmModelProfile = { label: string; tier?: "light" | "strong"; provider?: string };
 export type ProviderCapabilities = { observesToolInputs?: boolean };
 export type SwarmSession = {
@@ -54,6 +54,7 @@ export type SwarmMission = {
   coordinator?: { memberId: string; sessionId: string; status: "running" | "waiting" | "stopped" };
   subtasks: { id: string; repoProjectId: string; title: string; dependsOn: string[]; status: "queued" | "running" | "done" | "cancelled" | "blocked"; teamId?: string }[];
   decisions: { id: string; answer?: string }[];
+  canAnswerPaused?: boolean;
   lineup?: { coordinator: SwarmModelProfile };
   usage?: { total: SwarmUsage; unmeasuredMembers?: number };
 };
@@ -108,6 +109,7 @@ export interface Agent {
   lastActivityAt?: string;
   since?: string;
   costUsd?: number;
+  unmeasured: 0 | 1;
 }
 
 type UnitBase = {
@@ -196,7 +198,7 @@ export interface SwarmTotals {
 }
 export interface SwarmModel {
   live: Swarm[];
-  held: { id: string; title: string; status: MissionStatus; stopReason?: "deadline"; repoProjectIds: string[] }[];
+  held: (Pick<MissionSwarm, "id" | "title" | "repoProjectIds" | "waiting" | "costUsd" | "unmeasured"> & { status: MissionStatus; stopReason?: "deadline" })[];
   quiet: QuietUnit[];
   quietOlder: number;
   totals: SwarmTotals;

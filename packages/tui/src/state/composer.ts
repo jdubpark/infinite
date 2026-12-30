@@ -614,10 +614,8 @@ export class ComposerController {
     return { ok: true, text, requestId };
   }
 
-  confirmDelivered(requestId?: string): boolean {
-    if (requestId && this.uncertainRequestId && requestId !== this.uncertainRequestId) {
-      return false;
-    }
+  confirmDelivered(requestId: string): boolean {
+    if (requestId !== this.uncertainRequestId) return false;
     this.cancelScheduledSave();
     this.buffer = "";
     this.cursorOffset = 0;
@@ -633,11 +631,8 @@ export class ComposerController {
     return true;
   }
 
-  confirmRefused(requestId?: string): boolean {
-    if (this.lock !== "uncertain") return false;
-    if (requestId && this.uncertainRequestId && requestId !== this.uncertainRequestId) {
-      return false;
-    }
+  confirmRefused(requestId: string): boolean {
+    if (requestId !== this.uncertainRequestId) return false;
     this.lock = "editable";
     this.uncertainRequestId = undefined;
     this.flushDraft();

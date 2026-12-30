@@ -76,6 +76,8 @@ function allowedPath(method: RemoteMethod, path: string): boolean {
     );
   }
   if (method === "GET" && rawPathname === "/api/me") return true;
+  if (method === "GET" && ["/api/audit/checkpoint", "/api/audit/proof", "/api/audit/status", "/api/audit/restore/current"].includes(rawPathname)) return true;
+  if (method === "POST" && ["/api/audit/witness", "/api/audit/restore/declare", "/api/audit/restore/ack", "/api/audit/holds/resolve"].includes(rawPathname)) return true;
   if (method === "GET" && rawPathname === "/api/machine/resources") return true;
   if (method === "GET" && ["/api/permissions/log", "/api/permissions/candidates", "/api/permissions/status"].includes(rawPathname)) return true;
   if (method === "GET" && raw.length === 4 && raw[1] === "permissions" && raw[2] === "decisions" && DECISION_ID.test(decoded[3])) return true;
@@ -460,7 +462,7 @@ export function connectRemoteAccess(
             }
             let stamp: AuthorityStamp;
             try {
-              stamp = authority.coordinator.captureStamp([{ kind: "device-auth", scopeId: matchedDevice.id }], { allowHalted: true });
+              stamp = authority.coordinator.captureStamp([{ kind: "device-auth", scopeId: matchedDevice.id }], { allowHalted: true, ignoreHaltEpoch: true });
             } catch {
               refused = true;
               if (send(JSON.stringify(createRefusal()))) setTimeout(close, REFUSAL_LINGER_MS).unref();
@@ -473,6 +475,7 @@ export function connectRemoteAccess(
               kind: "remote-events",
               stamp,
               allowHalted: true,
+              ignoreHaltEpoch: true,
               close: () => close(),
             });
           }
@@ -485,7 +488,7 @@ export function connectRemoteAccess(
         const value = object(channel.open(frame));
         const request = value.type === "request" ? parseRequest(value) : value.type === "events-open" || value.type === "events-close" ? parseEventsCommand(value) : parseTerminalCommand(value);
         const suppliedKey = tokenKey(request.token);
-        const stampOk = !authority || (peerStamp !== undefined && authority.coordinator.verifyStamp(peerStamp, { allowHalted: true }).ok);
+        const stampOk = !authority || (peerStamp !== undefined && authority.coordinator.verifyStamp(peerStamp, { allowHalted: true, ignoreHaltEpoch: true }).ok);
         const matches = !!authenticatedKey && equalBytes(suppliedKey, authenticatedKey) && authorized() && stampOk;
         suppliedKey.fill(0);
         if (!matches || Number(request.id) <= lastId) throw new Error("Device revoked or request replayed");

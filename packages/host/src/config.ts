@@ -22,6 +22,7 @@ import { MirroredProjects } from "./mirrored-projects.js";
 import { spritesConfigSchema } from "./sprites/config.js";
 import { memberTraceSettingsSchema } from "./member-traces.js";
 import { ciSignalsSchema } from "./signals/ci-config.js";
+import { auditConfigSchema } from "./audit/types.js";
 
 declare module "./types.js" {
   interface Config {
@@ -118,6 +119,7 @@ const configSchema = z
     codeMode: z.object({ claude: codeModeLevelSchema }).strict().optional(),
     teams: z.object({ workspaceDir: z.string().refine(isAbsolute), commandPrefix: teamCommandSchema.optional(), splitIdentity: z.boolean().optional(), lineup: teamLineupSchema.optional(), trustWorkspaces: z.boolean().optional(), publishHeads: z.boolean().default(true), stallMinutes: z.number().int().min(5).max(1440).optional(), checkMinutes: z.number().positive().max(240).optional(), retention: teamRetentionSchema.optional(), storageFloor: storageFloorSchema.optional(), outcomes: outcomeSettingsSchema.optional(), blackboard: z.object({ tools: z.boolean().optional() }).strict().optional(), memberTraces: memberTraceSettingsSchema.optional(), warmRepair: z.boolean().optional() }).strict().optional(),
     machine: z.object({ id: z.uuid(), label: machineLabelSchema }).strict().optional(),
+    audit: auditConfigSchema.optional(),
     permissionAgent: permissionAgentConfigSchema.optional(),
     autonomy: z.object({ defaultMode: autonomyModeSchema.optional(), fuse: fuseConfigSchema.optional(), continuity: continuityConfigSchema.optional(), boundary: z.object({ egress: egressConfigSchema.optional(), github: githubBoundarySchema.optional() }).strict().optional() }).strict().optional(),
     cmux: z.object({ enabled: z.boolean(), command: z.string().min(1).optional(), hooksDir: z.string().refine(isAbsolute).optional() }).strict().optional(),

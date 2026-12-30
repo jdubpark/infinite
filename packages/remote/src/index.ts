@@ -16,6 +16,10 @@ export type * from "./understanding-behavior.js";
 export type * from "./understanding-work.js";
 export * from "./diagram-layout.js";
 export { sessionListReader } from "./session-list.js";
+export * from "./ed25519.js";
+export * from "./audit-types.js";
+export * from "./audit-hash.js";
+export * from "./audit-witness.js";
 
 export interface RemoteAccessToken { clientId: string; clientSecret: string }
 export interface RemoteConnection { url: string; token: string; relay?: { machineId: string }; access?: RemoteAccessToken }

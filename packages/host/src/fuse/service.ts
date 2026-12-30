@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { FuseConfig } from "../config.js";
 import type { EvidenceStore } from "../evidence/store.js";
 import type { EvidenceModule, EvidenceTx } from "../evidence/types.js";
+import type { AuditChain } from "../evidence/audit-chain.js";
 import type { Config } from "../types.js";
 import { BASELINE_FILE, type FuseBaseline, mergeBaselines, pruneBaseline, readBaseline, writeBaseline } from "./baseline.js";
 import { DEFAULT_LAUNCHES_PER_HOUR, EXEMPT_ROLES, HOUR_MS, projectLimit, rollingCount, scopeState, utcDay } from "./rules.js";
@@ -31,6 +32,7 @@ export type FuseServiceOptions = {
   store: EvidenceStore;
   sessionExists(sessionId: string): boolean;
   spend?: FuseSpendReader;
+  audit?: AuditChain;
   now?: () => number;
 };
 
@@ -159,6 +161,7 @@ export class FuseService implements FuseGate {
   private readonly spendLimits: ReturnType<typeof spendLimitsOf>;
   private readonly config: Config;
   private readonly spend?: FuseSpendReader;
+  private readonly audit?: AuditChain;
   private readonly sessionExistsOf: (sessionId: string) => boolean;
   private launches = new Map<string, FuseLaunchRecord>();
   private trips = new Map<string, FuseTripRecord>();
@@ -182,6 +185,7 @@ export class FuseService implements FuseGate {
     this.spendLimits = spendLimitsOf(config.autonomy?.fuse);
     this.config = options.config;
     this.spend = options.spend;
+    this.audit = options.audit;
     this.sessionExistsOf = (sessionId) => {
       try {
         return options.sessionExists(sessionId);
@@ -362,7 +366,18 @@ export class FuseService implements FuseGate {
     const moved = [...this.launches.values()]
       .filter(launch => launch.admittedAt > now && (scope === "host" || launch.projectId === projectId))
       .map((launch): FuseLaunchRecord => ({ ...launch, admittedAt: now, seq }));
-    return this.persist(seq, moved, closing, operation) ? "closed" : "write-failed";
+    const closedTripIds = closing.map(trip => trip.tripId);
+    const onTx = this.audit
+      ? (tx: EvidenceTx) => {
+          this.audit!.appendInTx(tx, {
+            action: "fuse.close",
+            actor: { kind: "device", id: "owner" },
+            object: { kind: "fuse-scope", id: projectId ?? "host" },
+            detail: { v: 1, scope, ...(projectId ? { projectId } : {}), closedTripIds },
+          });
+        }
+      : undefined;
+    return this.persist(seq, moved, closing, operation, onTx) ? "closed" : "write-failed";
   }
 
   view(): FuseView {
@@ -521,12 +536,22 @@ export class FuseService implements FuseGate {
     return [...changed.values()];
   }
 
-  private persist(seq: number, launches: FuseLaunchRecord[], trips: FuseTripRecord[], operation = this.operation()): boolean {
+  private persist(seq: number, launches: FuseLaunchRecord[], trips: FuseTripRecord[], operation = this.operation(), onTx?: (tx: EvidenceTx) => void): boolean {
     const launchMap = new Map(this.launches);
     for (const launch of launches) launchMap.set(launch.launchId, launch);
     const tripMap = new Map(this.trips);
     for (const trip of trips) tripMap.set(trip.tripId, trip);
     const next = this.pruneForSpend({ version: 1, seq, launches: [...launchMap.values()], trips: [...tripMap.values()] }, operation);
+    if (onTx) {
+      if (!this.mirror(launches, trips, onTx)) {
+        this.writeFailedAt = this.now();
+        return false;
+      }
+      const wroteBaseline = writeBaseline(this.file, this.key, next);
+      this.writeFailedAt = wroteBaseline ? undefined : this.now();
+      this.adopt(next);
+      return true;
+    }
     if (!writeBaseline(this.file, this.key, next)) {
       this.writeFailedAt = this.now();
       return false;
@@ -661,9 +686,9 @@ export class FuseService implements FuseGate {
     }
   }
 
-  private mirror(launches: FuseLaunchRecord[], trips: FuseTripRecord[]): void {
-    if (launches.length === 0 && trips.length === 0) return;
-    this.store.tryWrite(tx => {
+  private mirror(launches: FuseLaunchRecord[], trips: FuseTripRecord[], onTx?: (tx: EvidenceTx) => void): boolean {
+    if (launches.length === 0 && trips.length === 0 && !onTx) return true;
+    return this.store.tryWrite(tx => {
       for (const launch of launches) {
         tx.run(
           LAUNCH_UPSERT,
@@ -701,6 +726,7 @@ export class FuseService implements FuseGate {
           } satisfies TripPayload),
         );
       }
+      onTx?.(tx);
     });
   }
 

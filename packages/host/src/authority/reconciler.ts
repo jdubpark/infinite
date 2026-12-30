@@ -19,6 +19,7 @@ export interface ManagedAuthorityHandle {
   readonly kind: "live-feed" | "sse" | "remote-events" | "intake-slack" | "headless-permission" | "custom";
   readonly stamp: AuthorityStamp;
   readonly allowHalted?: boolean;
+  readonly ignoreHaltEpoch?: boolean;
   close(reason: string, check: Extract<StampCheckResult, { ok: false }>): void;
 }
 
@@ -131,7 +132,10 @@ export class AuthorityReconciler {
     const handlesClosed: string[] = [];
     const snapshot = [...this.handles.values()];
     for (const handle of snapshot) {
-      const checked = this.coordinator.failedScopesForStamp(handle.stamp, { allowHalted: handle.allowHalted });
+      const checked = this.coordinator.failedScopesForStamp(handle.stamp, {
+        allowHalted: handle.allowHalted,
+        ignoreHaltEpoch: handle.ignoreHaltEpoch,
+      });
       if (checked.ok) continue;
       const { verdict, failedScopes } = checked;
       if (verdict.code === "authority-unavailable") continue;

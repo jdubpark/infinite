@@ -18,6 +18,7 @@
     "host": "node packages/host/dist/cli.js",
     "check:size": "sh scripts/cloud-npm.sh 'node scripts/check-file-size.mjs'",
     "check:comments": "sh scripts/cloud-npm.sh 'node scripts/check-comments.mjs'",
+    "bench:audit-verify": "sh scripts/cloud-npm.sh 'tsx scripts/bench-audit-verify.ts'",
     "check": "sh scripts/cloud-npm.sh 'node scripts/check-build.mjs && node scripts/run-tests.mjs || exit $?; :'",
     "desktop:build": "sh scripts/cloud-npm.sh 'node scripts/build-macos.mjs'",
     "desktop:install": "node scripts/build-macos.mjs --install",

@@ -4,6 +4,10 @@ import { join, resolve } from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import { endSessionWorkers, waitFor } from "./helpers.js";
 import { unseal } from "../packages/host/src/vault.js";
+import { openAuthorityLedger, type ProvenanceEntityKind } from "../packages/host/src/authority/ledger.js";
+import { ProvenanceFlowState } from "../packages/host/src/authority/provenance.js";
+import { sha256Utf8 } from "../packages/host/src/authority/types.js";
+import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
 import { Manager } from "../packages/host/src/manager.js";
 import { captureIdentity, readGit } from "../packages/host/src/checkout-identity.js";
 import { createIntakeAudienceGuard } from "../packages/host/src/intake-audience.js";
@@ -21,6 +25,34 @@ import { emptyRollup, type UsageRollup } from "../packages/host/src/team-usage.j
 import { applySignal, initialAttention, screenDecision, type Attention, type Signal, type SignalEvent } from "@infinite/attention";
 
 export const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+
+export function seedFixtureProvenance(
+  config: Config,
+  entityKind: ProvenanceEntityKind,
+  entityId: string,
+  projectIds: readonly string[],
+): void {
+  const key = readFileSync(config.keyFile);
+  const evidence = new EvidenceStore({ databasePath: evidenceDatabasePath(config.stateDir), vaultKey: key });
+  try {
+    const ledger = openAuthorityLedger(evidence);
+    const flow = new ProvenanceFlowState();
+    const capturedAt = new Date().toISOString();
+    for (const projectId of projectIds) {
+      flow.observe({
+        sourceKind: "project-context",
+        projectId,
+        enrollmentGen: 1,
+        contextGen: 1,
+        contentDigest: sha256Utf8(""),
+        capturedAt,
+      });
+    }
+    ledger?.saveProvenance(entityKind, entityId, flow.toPersisted());
+  } finally {
+    evidence.close();
+  }
+}
 export const lineup: MissionLineup = {
   coordinator: { id: "coordinator", label: "Coordinator", provider: "claude", model: "claude-opus-5-5", effort: "xhigh", tier: "strong" },
   implementers: [{ id: "light", label: "Light worker", provider: "codex", model: "gpt-6-luna", effort: "high", tier: "light" }],

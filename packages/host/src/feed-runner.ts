@@ -436,6 +436,7 @@ export class HttpFeedRunner implements FeedAgentTurnRunner {
     };
     const suggest = turnInput.purpose === "suggestion";
     const value = await this.respond(prompts[turnInput.purpose], input, suggest ? suggestionFormat : format, 600, signal);
+    signal.throwIfAborted();
     const proposal = suggest ? suggestedTurn.safeParse(value).data : undefined;
     const turn = proposal ?? responseSchema.parse(value);
     const others = posts.filter(post => post.authorId !== actor.id);
@@ -466,6 +467,7 @@ export class HttpFeedRunner implements FeedAgentTurnRunner {
     const sentences = input.sentences.map((text, index) => ({ number: index + 1, text }));
     const reply = postSchema.parse(await this.respond(feedPostInstructions(input.voice),
       { role: input.role.slice(0, 40), state: input.state.slice(0, 40), limit: input.budget, sentences }, postFormat, 300, signal));
+    signal.throwIfAborted();
     const picks = feedPicks(reply.sentences, sentences.length, input.budget);
     if (!picks) throw new Error("Invalid feed response");
     return picks;

@@ -51,7 +51,20 @@ export interface PermissionCoverageEntry {
   path: string;
   moveMark: string;
   direction?: string;
+  delegationGen?: number;
 }
+
+export interface PermissionScopeGeneration {
+  generation: number;
+  active: boolean;
+  retiredThrough: number;
+}
+
+export const permissionScopeGenerationSchema = z.object({
+  generation: z.number().int().min(1),
+  active: z.boolean(),
+  retiredThrough: z.number().int().min(0),
+}).strict();
 
 export const permissionCoverageEntrySchema = z.object({
   projectId: permissionProjectIdSchema,
@@ -64,6 +77,7 @@ export const permissionCoverageEntrySchema = z.object({
   path: z.string().min(1).max(4096),
   moveMark: z.string().min(1).max(200),
   direction: z.string().max(4000).optional(),
+  delegationGen: z.number().int().min(1).optional(),
 }).strict();
 
 export interface PermissionOptOut {
@@ -91,6 +105,7 @@ export const permissionDelegationStoredStateSchema = z.object({
   optOuts: z.record(permissionProjectIdSchema, permissionOptOutSchema),
   knownProjectIds: permissionKnownProjectIdsSchema,
   receipts: z.record(z.uuid(), permissionReceiptSchema),
+  generations: z.record(permissionProjectIdSchema, permissionScopeGenerationSchema).optional(),
 }).strict().superRefine((state, context) => {
   const known = new Set(state.knownProjectIds);
   for (const [projectId, entry] of Object.entries(state.entries)) {

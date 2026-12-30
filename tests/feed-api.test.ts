@@ -35,7 +35,7 @@ import type { Config } from "../packages/host/src/types.js";
 import { writeSealed } from "../packages/host/src/vault.js";
 import { feedProvider } from "./fixtures/feed-provider.js";
 import { inProcessHost, waitFor, type Host } from "./helpers.js";
-import { lineup } from "./mission-harness.js";
+import { lineup, seedFixtureProvenance } from "./mission-harness.js";
 import { httpRunner } from "./remote-fixture.js";
 import { fixture as teamFixture } from "./team-fixture.js";
 
@@ -100,6 +100,7 @@ function saveMission(config: Config, id: string, decisionId: string) {
     mission, fingerprint: "fixture", receipts: {}, folder: config.projects[0]!.path, repos: [], attempts: [],
     inbox: [], notes: [], notified: [], launches: {}, ops: [], refusals: 0,
   });
+  seedFixtureProvenance(config, "mission", id, mission.repoProjectIds);
 }
 
 test("Feed enforces device roles and delivers an owner's answer to the projected mission exactly once", { timeout: 45_000 }, async () => {
@@ -211,6 +212,7 @@ async function missionWithChild() {
     writeSealed(join(directory, `${teamId}.sealed`), readFileSync(config.keyFile), `team:${teamId}`, {
       run, prepared: true, fingerprint: "fixture", receipts: {},
     });
+    seedFixtureProvenance(config, "team-run", teamId, [run.projectId]);
   } });
   return { host, teamId, missionId };
 }

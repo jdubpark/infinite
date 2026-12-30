@@ -248,6 +248,7 @@ test("delegate applies explicit direction text to every covered entry", () => {
           path: join(f.root, "projects", id),
           moveMark: f.groups.ownerMoveMark(id),
           direction: "Only allow routine project work.",
+          delegationGen: 1,
         });
       }
     }
@@ -320,7 +321,7 @@ test("omitted direction refuses mixed existing text and asks for an explicit dir
   } finally { f.cleanup(); }
 });
 
-test("authorityHash changes when policy version, classes, direction, or time changes", () => {
+test("authorityHash changes when policy version, classes, direction, or delegationGen changes", () => {
   const f = fixture(["alpha"]);
   try {
     const service = f.service();
@@ -338,7 +339,7 @@ test("authorityHash changes when policy version, classes, direction, or time cha
       { policyVersion: base.policyVersion + 1 },
       { interruptClasses: [...base.interruptClasses, "additional-pinned-class"] },
       { direction: "A new boundary." },
-      { at: "2026-11-14T12:00:01.000Z" },
+      { delegationGen: (base.delegationGen ?? 1) + 1 },
     ];
     for (const change of changes) {
       writeSealed(file, f.key, "permission-delegations", {
@@ -348,6 +349,20 @@ test("authorityHash changes when policy version, classes, direction, or time cha
       const changed = f.service().coverage("alpha");
       assert.equal(changed.covered, true);
       if (changed.covered) assert.notEqual(changed.authorityHash, original.authorityHash);
+    }
+
+    const fixedClock = f.service({ now: () => Date.parse("2026-11-14T12:00:00.000Z") });
+    fixedClock.delegate("workspace-one", request(), actor);
+    const first = fixedClock.coverage("alpha");
+    fixedClock.revoke("workspace-one", request(), actor);
+    fixedClock.delegate("workspace-one", request(), actor);
+    const second = fixedClock.coverage("alpha");
+    assert.equal(first.covered, true);
+    assert.equal(second.covered, true);
+    if (first.covered && second.covered) {
+      assert.equal(first.coverage.at, second.coverage.at);
+      assert.notEqual(second.coverage.delegationGen, first.coverage.delegationGen);
+      assert.notEqual(second.authorityHash, first.authorityHash);
     }
   } finally { f.cleanup(); }
 });

@@ -241,6 +241,8 @@ export interface Session {
   runtime?: SessionRuntime;
   workspace?: LaptopWorkspace;
   headless?: SessionHeadless;
+  authorityStamp?: import("./authority/types.js").AuthorityStamp;
+  provenance?: import("./authority/provenance.js").PersistedProvenanceState;
 }
 export interface PermissionChannelWaiting {
   interruptClass: string;
@@ -499,6 +501,7 @@ export interface TeamLaunchScope {
   teamContextPath?: string;
   sprite?: SpriteSessionPlacement & { dir: string };
   spritePlan?: import("./sprites/member-source.js").SpriteWorkerPlan;
+  preparedProvenance?: import("./authority/session-provenance.js").PreparedSessionProvenance;
   haltScope?: readonly string[];
   missionReadPaths?: readonly string[];
 }

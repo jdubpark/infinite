@@ -116,7 +116,11 @@ import { createPermissionAgentCore } from "./permission-core.js";
 import { realHostPath } from "./permission-shell.js";
 import type { PermissionTurnGate } from "./permission-reviewer.js";
 import { PermissionReplayJobs } from "./permission-replay.js";
-import { permissionWriteFence, type PermissionFence } from "./permission-write-fence.js";
+import { authorityWriteFence, type AuthorityFence } from "./permission-write-fence.js";
+import { attachEntityProvenanceHooks, createAuthorityRuntime } from "./authority/runtime.js";
+import { registerAuthorityRoutes } from "./authority/routes.js";
+import { acquireSpriteDispatchPermit } from "./authority/team-launch-fence.js";
+import { AuthorityFenceError, type ScopeKey } from "./authority/types.js";
 import { PERMISSION_REPLAY_PATH, permissionAgentStatus, registerPermissionAgentRoutes } from "./permission-agent-routes.js";
 import { DecisionMonitor } from "./permission-decision-monitor.js";
 import { LinearService } from "./linear.js";
@@ -215,6 +219,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   const mirroredProjects = runtimeSecurity(config.deployment).tenancy === "single-tenant" ? new MirroredProjects(config, key) : undefined;
   const enrollment = new RepoEnrollmentService(config, key, { isBusy: async projectId =>
     projectSync.applying(projectId) || projectSource.refreshing(projectId) || await projectRunning(projectId, true) });
+  if (mirroredProjects) for (const pending of enrollment.listPendingRetirements()) { mirroredProjects.ensureForgotten(pending.projectId); enrollment.completeRetire(pending.projectId); }
   validateMcpConfig(config);
   validateReviewerDirectory(config);
   validateSpritesTokenPath(config);
@@ -379,7 +384,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   const permissionDelivery = new InteractivePermissionDelivery({ pipeline: () => permissionAgent.pipeline, store: permissionDeliveryStore });
   permissionAgent.delivery = permissionDelivery;
   teams.usePermissionAgent(permissionAgent);
-  const settlePermissionAuthority = async (): Promise<PermissionFence> => {
+  const settlePermissionAuthority = async (): Promise<AuthorityFence> => {
     let confirmed = await teams.permissionAuthorityChanged().catch(() => false);
     try { if (!await permissionDelivery.fenceRetired()) confirmed = false; } catch { confirmed = false; }
     return confirmed ? {} : { deliveryFence: "uncertain" };
@@ -449,7 +454,8 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   const intakeStore = config.intake ? new IntakeStore(config, key) : undefined;
   const intakeSlackClient = config.intake?.slack ? new SlackClient({ botTokenFile: config.intake.slack.botTokenFile, appTokenFile: config.intake.slack.appTokenFile, endpoint: config.intake.slack.endpoint, teamId: config.intake.slack.teamId, organizationScope: config.intake.slack.organizationScope, workspaceAllowed: intakeAudience.workspacesAllowed }) : undefined;
   const intake = config.intake && intakeStore ? new IntakeService(config, intakeStore, missions, new IntakeLinear(linear), { create: createMission, threads: intakeSlackClient, audience: intakeAudience, ...(config.intake.slack?.classify ? { router: text => readings.requestRoute(text) } : {}) }) : undefined;
-  const mcp = config.mcp && intakeStore && intake ? createMcpServer(config, new McpRequestService(config, intakeStore, intake, missions, projectGroups)) : undefined;
+  const mcpService = config.mcp && intakeStore && intake ? new McpRequestService(config, intakeStore, intake, missions, projectGroups) : undefined;
+  const mcp = mcpService ? createMcpServer(config, mcpService) : undefined;
   const intakeSlack = intakeStore && intakeSlackClient && intake ? new IntakeSlackSurface(config, intakeStore, missions, teams, intakeSlackClient, { audience: intakeAudience, direct: input => intake.requestFromSlack(input) }) : undefined;
   const resumable = (session: { status: string; provider: string; runtime?: Session["runtime"]; workspace?: unknown; team?: unknown; nativeSession?: unknown; resumeNativeSession?: unknown }) =>
     session.status === "exited" && session.runtime?.transport !== "headless" && !session.workspace && !session.team && Boolean(session.nativeSession || (session.provider !== "antigravity" && session.resumeNativeSession)) && ["claude", "codex", "opencode", "antigravity"].includes(session.provider);
@@ -539,6 +545,27 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     },
   });
   const halt = new HaltService({ config, key });
+  const authority = createAuthorityRuntime({
+    config, key, evidence, halt, enrollment, mirroredProjects, delegation: permissionDelegation,
+    projectContexts: manager.projectContexts, groups: projectGroups, audienceGuard: intakeAudience,
+    intakeStore, intake, intakeSlack, migrateLegacyIntake: (_store, record) => intake?.migrateLegacyRecord(record) ?? "deferred",
+    skipInitialReconcile: true,
+  });
+  const authorityDeps = { coordinator: authority.coordinator, effectGate: authority.effectGate, ledger: authority.ledger };
+  manager.useAuthority(authorityDeps);
+  cmux?.useAuthority(authorityDeps);
+  sprites?.operations.useBeforeDispatch(op => acquireSpriteDispatchPermit(authorityDeps, op, op.spec.env.INFINITE_PROJECT_ID));
+  permissionAgent.pipeline?.useEnrollmentEpoch?.(projectId => {
+    const resolved = authority.coordinator.resolveScope({ kind: "enrollment", scopeId: projectId });
+    return resolved.ok && resolved.record.active ? `${resolved.record.generation}:${resolved.record.bindingDigest}` : undefined;
+  });
+  permissionDelivery.useAuthority(authorityDeps);
+  headlessChannel.useAuthority(authorityDeps);
+  mcpService?.useAuthority(authorityDeps);
+  intake?.useAuthority(authorityDeps);
+  intakeSlack?.useAuthority(authorityDeps);
+  attachEntityProvenanceHooks({ authority: authorityDeps, projectContexts: manager.projectContexts, missions, goals });
+  authority.startReconciliation();
   permissionTurnGate.hold = () => { const view = halt.view(); return view.readable && !view.host; };
   halt.useServices({ routines, goals, missions, teams }, teamId => goals.ownsActiveTeam(teamId) || missions.ownsActiveSubteam(teamId));
   const gate = halt.gate(fuse);
@@ -649,7 +676,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     res.locals.leaseId = id.optional().parse(req.get("X-Infinite-Control"));
     next();
   });
-  app.use("/api", permissionWriteFence(settlePermissionAuthority));
+  app.use("/api", authorityWriteFence(context => authority.settleWriteFence(settlePermissionAuthority, context)));
   const requireRole =
     (roles: Role[]): express.RequestHandler =>
     (_req, res, next) =>
@@ -811,6 +838,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
         !halt.view().projects.some(project => project.projectId === target.projectId)) throw projectMissing();
     res.json(await halt.release(target, { requestId: body.requestId, ...(body.keepPaused === undefined ? {} : { keepPaused: body.keepPaused }) }, haltActor(res)));
   });
+  registerAuthorityRoutes(app, { requireRole, coordinator: authority.coordinator, actorId: res => String(res.locals.deviceId) });
   const sessionCost: CostLookup = sessionId => sessionCostOf(usage.session(sessionId));
   const profileLabels = (): ((profileId: string) => string | undefined) => {
     const labels = new Map<string, string>();
@@ -1142,7 +1170,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   app.post("/api/goals/:id/extend", requireRole(["owner"]), async (req, res) => res.json(await goals.extend(id.parse(req.params.id), goalExtendSchema.parse(req.body))));
   registerMissionReadRoutes(app, { missions, teams, manager, blackboard, config, enrollment, projectContexts: manager.projectContexts });
   app.get("/api/intake", (_req, res) => res.json({ records: intake?.list() ?? [], ...intake?.status(), ...(intakeSlack ? { slack: intakeSlack.status() } : {}) }));
-  app.get("/api/intake/workspace-scope", requireRole(["owner"]), (_req, res) => res.json({ state: !config.intake?.slack ? "unconfigured" : intakeAudience.workspacesAllowed() ? "verified" : "blocked" }));
+  app.get("/api/intake/workspace-scope", requireRole(["owner"]), (_req, res) => { authority.coordinator.reconcileLiveConfig(["audience-slack"]); res.json({ state: !config.intake?.slack ? "unconfigured" : intakeAudience.workspacesAllowed() ? "verified" : "blocked" }); });
   app.post("/api/missions", requireRole(["owner"]), async (req, res) => res.json(await createMission(createMissionSchema.parse(req.body))));
   app.post("/api/missions/:id/steer", requireRole(["owner"]), async (req, res) => res.json(await missions.steer(id.parse(req.params.id), missionTextSchema.parse(req.body))));
   app.post("/api/missions/:id/answer/:decisionId", requireRole(["owner"]), async (req, res) =>
@@ -1157,7 +1185,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   app.get("/api/decision-queue", async (_req, res) => res.json(await readDecisionQueue({ manager, cmux, permissions: sessionPermissions, teams, goals, missions })));
   const answers = { manager, inputAuthority, missionManagedSession };
   const feedSubsystem = feedStore && createFeedSubsystem({ ...answers, app, config, cmux, permissions: sessionPermissions,
-    teams, goals, missions, blackboard, store: feedStore, halt, fuse, requireRole, startInProject, assertNoHandoff });
+    teams, goals, missions, blackboard, store: feedStore, halt, fuse, requireRole, startInProject, assertNoHandoff, authority: authorityDeps });
   if (!feedSubsystem) app.use("/api/feed", (_req, res) =>
     res.status(503).json({ error: "Feed is disabled on this host.", code: "feed-disabled" }));
   registerDigestRoute(app, { teams, goals, missions, fuse, halt });
@@ -1286,7 +1314,18 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
       if (goals.list().some(goal => goal.projectId === projectId && ["running", "needs-input", "paused"].includes(goal.status)))
         throw new TeamError(409, "project-goal-active", "A goal for this project is still active. Finish or cancel it before forgetting the mirror.");
       if (await projectRunning(projectId, true)) throw new TeamError(409, "session-running", "A session is running or starting in this project. Stop it before forgetting the mirror.");
-      res.json(mirroredProjects.forget(projectId));
+      const forgotten = await authority.effectGate.withExclusiveBarrier([{ kind: "enrollment", scopeId: projectId }], {
+        mutate: () => {
+          const targetProject = config.projects.find(item => item.id === projectId);
+          const resolvedPath = targetProject ? (() => { try { return realpathSync(targetProject.path); } catch { return targetProject.path; } })() : undefined;
+          enrollment.beginRetire(projectId, resolvedPath);
+          const removed = mirroredProjects.forget(projectId);
+          enrollment.completeRetire(projectId);
+          return removed;
+        },
+        teardown: () => { authority.coordinator.publishChangedHint([{ kind: "enrollment", scopeId: projectId }]); },
+      });
+      res.json(forgotten);
     } finally { projectConfigChanges.delete(projectId); }
   });
   app.get("/api/projects/:id/team", requireRole(["owner"]), (req, res) => {
@@ -1381,7 +1420,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     res.json({ ok: true });
   });
   app.get("/api/sessions", (req, res) => sendSessionList(req, res, () => listSessions()));
-  app.get("/api/events", (req, res) => {
+  app.get("/api/events", async (req, res) => {
     const topicValues = z.array(z.union([z.literal("sessions"), z.literal("teams"), z.string().regex(/^session\/[0-9a-f-]{36}$/i)])).min(1).max(16)
       .parse(z.string().min(1).max(4096).parse(req.query.topics).split(","));
     const topics = topicValues.map(value => value === "sessions" || value === "teams" ? value : `session/${id.parse(value.slice(8))}`) as LiveTopic[];
@@ -1390,6 +1429,24 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     const credentialHash = res.locals.authCredentialHash as string;
     const initial = authenticateRequest(req);
     if (!initial || initial.hash !== credentialHash) return void res.status(401).json({ error: "Connect with a device key" });
+    authority.coordinator.reconcileLiveConfig(["device-auth"]);
+    const sseScopes: ScopeKey[] = [{ kind: "device-auth", scopeId: initial.id }];
+    for (const topic of topics) {
+      if (!topic.startsWith("session/")) continue;
+      const sid = topic.slice(8);
+      if (cmux && !existsSync(join(config.stateDir, "sessions", sid, "meta.sealed"))) {
+        const external = await cmux.get(sid);
+        sseScopes.push({ kind: "enrollment", scopeId: external.projectId });
+      } else {
+        try {
+          sseScopes.push({ kind: "enrollment", scopeId: manager.meta(sid).session.projectId });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return void res.status(404).json({ error: "Session not found" });
+          throw new AuthorityFenceError("authority-unavailable", "Session metadata could not be read for stream admission.", true);
+        }
+      }
+    }
+    const sseStamp = authority.coordinator.captureStamp(sseScopes, { allowHalted: true });
     const streamCounts = eventStreamCounts;
     const active = streamCounts.get(credentialHash) ?? 0;
     if (active >= MAX_EVENTS_STREAMS) return void res.status(429).json({ code: "busy", error: "Too many live event streams for this device" });
@@ -1410,19 +1467,20 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
       const current = authenticateRequest(req);
       return Boolean(current && current.hash === credentialHash && current.id === initial.id && current.role === initial.role);
     };
-    const terminate = (reason: "auth-revoked" | "buffer-limit") => {
+    const terminate = (reason: "auth-revoked" | "buffer-limit" | "authority-revoked") => {
       close();
-      if (reason === "buffer-limit") {
-        const frame = `event: close\ndata: {"reason":"buffer-limit"}\n\n`;
+      if (reason === "buffer-limit" || reason === "authority-revoked") {
+        const frame = `event: close\ndata: {"reason":"${reason}"}\n\n`;
         if (res.writableLength + Buffer.byteLength(frame) <= MAX_EVENTS_BUFFERED_BYTES) return void res.end(frame);
         res.once("error", () => {});
-        return void res.destroy(new Error("HTTP events buffer limit exceeded"));
+        return void res.destroy(new Error(`HTTP events ${reason}`));
       }
       res.end();
     };
     const writeFrame = (frame: string) => {
       if (closed || res.destroyed || res.writableEnded) return false;
       if (!stillAuthenticated()) { terminate("auth-revoked"); return false; }
+      if (!authority.coordinator.verifyStamp(sseStamp, { allowHalted: true }).ok) { terminate("authority-revoked"); return false; }
       if (res.writableLength + Buffer.byteLength(frame) > MAX_EVENTS_BUFFERED_BYTES) { terminate("buffer-limit"); return false; }
       res.write(frame);
       return true;
@@ -1432,6 +1490,13 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     if (!writeFrame(": connected\n\n")) return;
     const unsubscribe = live.subscribe(topics, after, (_update, json) => {
       writeFrame(`event: update\ndata: ${json}\n\n`);
+    }, {
+      stamp: sseStamp,
+      verify: candidate => authority.coordinator.verifyStamp(candidate, { allowHalted: true }),
+      effectGate: authority.effectGate,
+      reconciler: authority.reconciler,
+      allowHalted: true,
+      onRevoked: () => terminate(stillAuthenticated() ? "authority-revoked" : "auth-revoked"),
     });
     if (closed) unsubscribe(); else stop = unsubscribe;
     if (!closed) {
@@ -1937,6 +2002,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Browser sign-in disabled</title><main><h1>Browser sign-in is disabled</h1><p>Do not enter a device key here. Connect with a paired CLI or native app.</p></main></html>",
   ));
   app.use((error: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+      if (error instanceof AuthorityFenceError) return res.status(error.status).json({ code: error.code, error: error.message, retryable: error.retryable });
       if (error instanceof TeamError) return res.status(error.status).json({ code: error.code, error: error.message });
       if (error instanceof CatalogError) return res.status(error.statusCode).json({ code: "understanding-catalog", error: error.message });
       if (error instanceof BehaviorError) return res.status(error.statusCode).json({ code: "understanding-behavior", error: error.message });
@@ -2014,6 +2080,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     advanceOutbox();
     outboxTimer = setInterval(advanceOutbox, 60 * 1000).unref();
     evalHost.start();
+    authority.reconciler.start();
     void halt.start().catch(() => {});
     void mainCheck?.start().catch(() => {});
   });
@@ -2040,14 +2107,15 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     handoffs.close();
     readings.stop();
     projectSource.stop(); void projectSync.close();
+    authority.reconciler.stop();
     halt.stop();
     void mainCheck?.close();
   });
   const closeTerminals = connectTerminals(server, manager, authenticate, missionManagedSession);
   const closeNative = connectNativeFrontends(server, manager, authenticate, missionManagedSession);
-  const closeRemote = connectRemoteAccess(server, config);
-  const closeConnections = () => { const feedClosed = stopFeed(); const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); live.close(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); halt.stop(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([swarms.close(), feedClosed, teamsClosed, mainCheckClosed, sprites?.close(), projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
-  return { app, manager, projectSync, feed: feedSubsystem?.feed, teams, swarms, goals, routines, missions, readings, sessions: { list: listSessions }, pushStore, server, mcpServer: mcp?.server, closeConnections, fuse, halt, mainCheck, sprites,
+  const closeRemote = connectRemoteAccess(server, config, { coordinator: authority.coordinator, reconciler: authority.reconciler });
+  const closeConnections = () => { const feedClosed = stopFeed(); const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); live.close(); authority.reconciler.stop(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); halt.stop(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([swarms.close(), feedClosed, teamsClosed, mainCheckClosed, sprites?.close(), projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
+  return { app, manager, projectSync, feed: feedSubsystem?.feed, teams, swarms, goals, routines, missions, readings, sessions: { list: listSessions }, pushStore, server, mcpServer: mcp?.server, closeConnections, fuse, halt, authority, mainCheck, sprites,
     permissions: { holder: (sessionId: string, promptId: number) => sessionPermissions.holder(sessionId, promptId),
       ownerClass: (sessionId: string, promptId: number) => permissionDelivery.ownerClass(sessionId, promptId) }, permissionAgent };
 }

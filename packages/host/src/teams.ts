@@ -493,7 +493,7 @@ export class TeamService {
   private creatorHost(): CreatorHost {
     const service = this;
     return {
-      get records() { return service.records; }, get relayPermissions() { return service.permissions; }, get config() { return service.config; }, get closed() { return service.closed; },
+      get records() { return service.records; }, get relayPermissions() { return service.permissions; }, get config() { return service.config; }, get closed() { return service.closed; }, get manager() { return service.manager; },
       save: stored => service.save(stored), event: (stored, text) => service.event(stored, text),
       record: id => service.record(id), enqueue: (runId, task) => service.enqueue(runId, task),
       operation: (stored, kind, perform, complete, sourceMember, sourceWorkspace) => service.operation(stored, kind, perform, complete, sourceMember, sourceWorkspace),

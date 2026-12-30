@@ -1,3 +1,4 @@
+import { AuthorityFenceError } from "../authority/types.js";
 import type { ConformanceTracer } from "../conformance/trace.js";
 import { retrySprite, SpritesHttpError } from "./api.js";
 import { GoldenBuildError } from "./golden-recipe.js";
@@ -13,10 +14,23 @@ import type { SpriteHost } from "./service.js";
 import { assertSpriteOwner, SpriteOwnershipError } from "./sweep.js";
 import { SpriteExecError, type SpriteHoldCause } from "./types.js";
 
+export interface SpriteDispatchPermit {
+  readonly signal?: AbortSignal;
+  assertLive?(): void;
+  release(): void;
+}
+
+function normalizeDispatchPermit(value: SpriteDispatchPermit | (() => void) | void): SpriteDispatchPermit | undefined {
+  if (!value) return undefined;
+  if (typeof value === "function") return { release: value };
+  return value;
+}
+
 export interface LaunchOptions {
   assertRuntime?: (source: string) => Promise<void>;
   openSeed?: OpenSeed;
   beforeStart?: BeforeStart;
+  beforeDispatch?: (op: PendingLaunch, phase: "forked" | "seeded" | "written") => Promise<SpriteDispatchPermit | (() => void) | void>;
   onReserved?: (owner: LaunchOwner, name: string) => Promise<void>;
   onLockdownFailure?: (owner: LaunchOwner, name: string) => void;
   startedTimeoutMs?: number;
@@ -39,12 +53,19 @@ export class SpriteLaunches {
   private recovery?: Promise<void>;
   private retry?: NodeJS.Timeout;
   private monitoring = false;
+  private beforeDispatch?: LaunchOptions["beforeDispatch"];
 
   constructor(
     private readonly host: SpriteHost,
     readonly store: SpriteLaunchStore,
     private readonly options: LaunchOptions = {},
-  ) {}
+  ) {
+    this.beforeDispatch = options.beforeDispatch;
+  }
+
+  useBeforeDispatch(hook: LaunchOptions["beforeDispatch"]): void {
+    this.beforeDispatch = hook;
+  }
 
   start() {
     if (this.monitoring) return;
@@ -140,7 +161,8 @@ export class SpriteLaunches {
           if (current.phase === "written" && error instanceof SpriteConnectorHeld) return { status: "held", cause: "connector", reason: error.reason };
           const service = current.phase === "written";
           const safe = error instanceof SpritesHttpError || error instanceof SpriteOwnershipError || error instanceof SpriteLockdownError
-            || error instanceof SpriteSetupError || error instanceof SpriteExecError || error instanceof GoldenBuildError;
+            || error instanceof SpriteSetupError || error instanceof SpriteExecError || error instanceof GoldenBuildError
+            || error instanceof AuthorityFenceError;
           const reason = safe ? error.message : service ? await runnerFailure(this.host.api, name)
             : "Sprite launch failed during " + current.phase;
           operation = failed(current, reason, service ? "service" : "retire");
@@ -186,19 +208,43 @@ export class SpriteLaunches {
           return failed(op, "Sprite reservation could not be marked live", "delete");
         }
         return { ...op, phase: "forked" };
-      case "forked":
-        await unlockFork(api, name, op.spec.user);
-        await seedRepository(memberCommands(api, name, op.spec.user), name, owner, op.goldenCommit, op.seed, this.options.openSeed);
-        return { ...op, phase: "seeded" };
-      case "seeded":
-        await unlockFork(api, name, op.spec.user);
-        await writeLaunch(memberCommands(api, name, op.spec.user), op);
-        return { ...op, phase: "written" };
+      case "forked": {
+        const permit = normalizeDispatchPermit(await this.beforeDispatch?.(op, "forked"));
+        try {
+          permit?.assertLive?.();
+          await unlockFork(api, name, op.spec.user, permit?.signal);
+          permit?.assertLive?.();
+          await seedRepository(memberCommands(api, name, op.spec.user), name, owner, op.goldenCommit, op.seed, this.options.openSeed, permit?.signal);
+          permit?.assertLive?.();
+          return { ...op, phase: "seeded" };
+        } finally {
+          permit?.release();
+        }
+      }
+      case "seeded": {
+        const permit = normalizeDispatchPermit(await this.beforeDispatch?.(op, "seeded"));
+        try {
+          permit?.assertLive?.();
+          await unlockFork(api, name, op.spec.user, permit?.signal);
+          permit?.assertLive?.();
+          await writeLaunch(memberCommands(api, name, op.spec.user), op, permit);
+          permit?.assertLive?.();
+          return { ...op, phase: "written" };
+        } finally {
+          permit?.release();
+        }
+      }
       case "written": {
-        const started = await startMember(api, op, this.options.startedTimeoutMs ?? 60_000, this.options.beforeStart);
-        if (!started) return failed(op, await runnerFailure(api, name), "service");
-        if (started.k === "failed") return failed(op, started.reason, "service");
-        return { phase: "started", owner, name, record: started };
+        const permit = normalizeDispatchPermit(await this.beforeDispatch?.(op, "written"));
+        try {
+          permit?.assertLive?.();
+          const started = await startMember(api, op, this.options.startedTimeoutMs ?? 60_000, this.options.beforeStart, permit);
+          if (!started) return failed(op, await runnerFailure(api, name), "service");
+          if (started.k === "failed") return failed(op, started.reason, "service");
+          return { phase: "started", owner, name, record: started };
+        } finally {
+          permit?.release();
+        }
       }
     }
   }

@@ -1,3 +1,6 @@
+import type { AuthorityCoordinator } from "./authority/coordinator.js";
+import type { EffectGate, EffectPermit } from "./authority/effect-gate.js";
+import type { AuthorityStamp } from "./authority/types.js";
 import { armSeam, NOOP_TRACER, type ConformanceTracer } from "./conformance/trace.js";
 import type {
   PermissionDeliveryService,
@@ -65,10 +68,12 @@ export interface PermissionDeliverySource {
   claims(sessionId: string, promptId: number): boolean;
 }
 
+export type PermissionDeliveryAuthorityDeps = { coordinator: AuthorityCoordinator; effectGate: EffectGate };
 type Options = {
   pipeline: () => PermissionPipeline | undefined;
   store?: PermissionDeliveryStore | undefined;
   ledger?: PermissionDeliveryLedger | undefined;
+  authority?: PermissionDeliveryAuthorityDeps | undefined;
   tracer?: ConformanceTracer | undefined;
   auditGate?: PermissionAuditGatePort | undefined;
   acquirePermit?: AcquirePermissionPermit | undefined;
@@ -123,12 +128,18 @@ export class InteractivePermissionDelivery implements PermissionDeliveryService 
   private readonly store: PermissionDeliveryStore | undefined;
   private readonly tracer: ConformanceTracer;
   private readonly now: () => number;
+  private authority?: PermissionDeliveryAuthorityDeps;
 
   constructor(options: Options) {
     this.options = options;
     this.now = options.now ?? Date.now;
     this.tracer = options.tracer ?? NOOP_TRACER;
     this.store = options.store ?? (options.ledger ? legacyLedgerStoreAdapter(options.ledger, () => options.pipeline()) : undefined);
+    this.authority = options.authority;
+  }
+
+  useAuthority(authority: PermissionDeliveryAuthorityDeps): void {
+    this.authority = authority;
   }
 
   active(): boolean { return Boolean(this.options.pipeline() && this.store); }
@@ -253,6 +264,24 @@ export class InteractivePermissionDelivery implements PermissionDeliveryService 
           : this.early(tracer, id, "before-not-ok", { handled: false, reason: before.reason });
       }
 
+      let capturedStamp: AuthorityStamp | undefined;
+      if (this.authority) {
+        const projectId = request.requester.projectId;
+        try {
+          capturedStamp = this.authority.coordinator.captureStamp([
+            { kind: "project-halt", scopeId: projectId },
+            { kind: "delegation", scopeId: projectId },
+            { kind: "enrollment", scopeId: projectId },
+          ]);
+        } catch (error) {
+          const code = (error as { code?: string })?.code;
+          if (code === "halt-active") {
+            return this.early(tracer, id, "held", { handled: false, reason: "An owner halt holds permission decisions for this project.", held: true });
+          }
+          return this.early(tracer, id, "not-served", { handled: false, reason: "Authority could not be established for this project." });
+        }
+      }
+
       this.setHolder(target, "agent");
       let outcome: PermissionOutcome;
       try { outcome = await pipeline.decide(request, { ...(target.signal ? { signal: target.signal } : {}), ...(target.collect ? { collect: target.collect } : {}) }); }
@@ -271,8 +300,8 @@ export class InteractivePermissionDelivery implements PermissionDeliveryService 
         case "held": return this.early(tracer, id, "held", { handled: false, reason: "An owner halt holds permission decisions for this project.", held: true });
         case "owner": return this.early(tracer, id, "owner", { handled: true, result: "owner", decisionId: outcome.decisionId, interruptClass: outcome.interruptClass }, outcome.decisionId);
         case "undeliverable": return this.early(tracer, id, "undeliverable", { handled: true, result: "undeliverable" });
-        case "allow": return await this.deliver(tracer, target, pipeline, store, outcome.decisionId, { choice: "accept", strongTier: outcome.strongTier });
-        case "reject": return await this.deliver(tracer, target, pipeline, store, outcome.decisionId, { choice: "reject", code: outcome.code, notice: outcome.notice });
+        case "allow": return await this.deliver(tracer, target, pipeline, store, outcome.decisionId, { choice: "accept", strongTier: outcome.strongTier }, capturedStamp);
+        case "reject": return await this.deliver(tracer, target, pipeline, store, outcome.decisionId, { choice: "reject", code: outcome.code, notice: outcome.notice }, capturedStamp);
       }
     } finally {
       seam.close();
@@ -293,7 +322,7 @@ export class InteractivePermissionDelivery implements PermissionDeliveryService 
   }
 
   private async deliver(tracer: ConformanceTracer, target: PermissionInteractiveTarget, pipeline: PermissionPipeline, store: PermissionDeliveryStore,
-    decisionId: string, action: Action): Promise<PermissionHandled> {
+    decisionId: string, action: Action, capturedStamp?: AuthorityStamp): Promise<PermissionHandled> {
     const { request } = target, id = request.id;
     const rejectCode = action.choice === "reject" ? { code: action.code } : {};
     const base: Base = {
@@ -339,12 +368,13 @@ export class InteractivePermissionDelivery implements PermissionDeliveryService 
         return { handled: false, reason: NOT_APPLICABLE };
       }
     }
-    try { return await this.send(tracer, target, pipeline, store, action, base, live, refuse); }
+    try { return await this.send(tracer, target, pipeline, store, action, base, live, refuse, capturedStamp); }
     finally { permit?.release(); }
   }
 
   private async send(tracer: ConformanceTracer, target: PermissionInteractiveTarget, pipeline: PermissionPipeline, store: PermissionDeliveryStore, action: Action,
-    base: Base, live: Extract<Live, { ok: true }>, refuse: (kind: "refusal" | "stale", detail: string, reason: DeliverPreIntentReason) => boolean): Promise<PermissionHandled> {
+    base: Base, live: Extract<Live, { ok: true }>, refuse: (kind: "refusal" | "stale", detail: string, reason: DeliverPreIntentReason) => boolean,
+    capturedStamp?: AuthorityStamp): Promise<PermissionHandled> {
     const { request } = target, id = request.id, { decisionId } = base;
     const rejectCode = action.choice === "reject" ? { code: action.code } : {};
     const refused = (recorded: boolean) => recorded ? { delivery: "refusal" as const } : {};
@@ -372,85 +402,106 @@ export class InteractivePermissionDelivery implements PermissionDeliveryService 
       return { handled: true, result: "undeliverable", decisionId, ...refused(recorded), ...rejectCode };
     }
 
-    let intent: CommitIntentResult;
-    try { intent = store.commitIntent(base); }
-    catch {
-      if (tracer.enabled) tracer.record(MACHINE, id, "perm.commit1-failed", { decisionId });
-      let recorded = false;
-      try { recorded = store.recordPreIntent({ ...base, kind: "refusal", detail: INTENT_UNRECORDED }); } catch { recorded = false; }
-      return { handled: true, result: "undeliverable", decisionId, ...refused(recorded), ...rejectCode };
+    let authorityPermit: EffectPermit | undefined;
+    if (this.authority) {
+      if (!capturedStamp) {
+        refuse("refusal", "Authority stamp was not captured before review.", "not-applicable");
+        return { handled: false, reason: NOT_APPLICABLE };
+      }
+      const acquired = await this.authority.effectGate.acquireEffect(
+        capturedStamp,
+        (candidate, opts) => this.authority!.coordinator.verifyStamp(candidate, opts),
+      );
+      if (!acquired.ok) {
+        refuse("refusal", acquired.reason, "not-applicable");
+        return { handled: false, reason: acquired.reason };
+      }
+      authorityPermit = acquired.permit;
     }
-    if (intent.status === "fenced") return await this.recoverWith(tracer, target, intent.prior, rejectCode);
-    const { attempt } = intent;
-    if (tracer.enabled) {
-      tracer.record(MACHINE, id, "perm.commit1", {
-        decisionId,
-        authorityHash: authorityOf(pipeline, decisionId).recorded ?? "none",
-        ledger: "intent",
-        journal: "intent",
-        audit: intent.audited,
-      });
-    }
-    this.unknown.add(id);
-    const current = () => {
-      let ok = false;
-      try { ok = pipeline.applicable(decisionId, request) && this.gateAllows(); } catch { ok = false; }
+    try {
+      let intent: CommitIntentResult;
+      try { intent = store.commitIntent(base); }
+      catch {
+        if (tracer.enabled) tracer.record(MACHINE, id, "perm.commit1-failed", { decisionId });
+        let recorded = false;
+        try { recorded = store.recordPreIntent({ ...base, kind: "refusal", detail: INTENT_UNRECORDED }); } catch { recorded = false; }
+        return { handled: true, result: "undeliverable", decisionId, ...refused(recorded), ...rejectCode };
+      }
+      if (intent.status === "fenced") return await this.recoverWith(tracer, target, intent.prior, rejectCode);
+      const { attempt } = intent;
       if (tracer.enabled) {
-        tracer.record(MACHINE, id, "perm.applicable", {
+        tracer.record(MACHINE, id, "perm.commit1", {
           decisionId,
           authorityHash: authorityOf(pipeline, decisionId).recorded ?? "none",
-          applicable: ok,
-          site: "answer",
+          ledger: "intent",
+          journal: "intent",
+          audit: intent.audited,
         });
       }
-      return ok;
-    };
-    this.delivering.set(id, { decisionId, target });
-    this.changed();
-    if (tracer.enabled) {
-      tracer.record(MACHINE, id, "perm.send", {
-        decisionId,
-        authorityHash: authorityOf(pipeline, decisionId).recorded ?? "none",
-        choice: action.choice,
-      });
-    }
-
-    let answered: "delivered" | "refused" | "uncertain";
-    try { answered = await target.answer(option, decisionId, action.choice === "reject" ? action.notice : undefined, current); }
-    catch { answered = "uncertain"; }
-    finally { this.delivering.delete(id); }
-    if (tracer.enabled) tracer.record(MACHINE, id, "perm.answer", { decisionId, answered, refusedBeforeSend: false });
-
-    const kind = answered === "delivered" ? "receipt" as const : answered === "refused" ? "refusal" as const : "uncertain" as const;
-    let audited: boolean;
-    try { audited = store.commitTerminal({ ...base, attempt, kind }).audited; }
-    catch (error) {
-      if (tracer.enabled) tracer.record(MACHINE, id, "perm.commit2-failed", { decisionId, cause: classifyStoreError(error) });
-      const after = await this.check(tracer, target, "after");
-      return { handled: true, result: settled(after.ok), decisionId, delivery: "uncertain", ...rejectCode };
-    }
-    if (tracer.enabled) tracer.record(MACHINE, id, "perm.commit2", { decisionId, ledger: kind, journal: kind, audit: audited });
-    this.unknown.delete(id);
-    if (tracer.enabled) tracer.record(MACHINE, id, "perm.unknown-cleared", { decisionId });
-    this.changed();
-
-    if (answered === "delivered") {
-      return action.choice === "accept"
-        ? { handled: true, result: "allowed", decisionId, delivery: "receipt" }
-        : { handled: true, result: "rejected", decisionId, code: action.code, delivery: "receipt" };
-    }
-    const after = await this.check(tracer, target, "after");
-    if (answered === "refused") {
-      if (after.ok) return { handled: true, result: "undeliverable", decisionId, delivery: "refusal", ...rejectCode };
-      if (after.stale) {
-        const marked = store.markRefusalStale({ ...base, attempt, detail: after.reason });
-        if (marked) {
-          if (tracer.enabled) tracer.record(MACHINE, id, "perm.stale-recorded", { decisionId });
+      this.unknown.add(id);
+      const current = () => {
+        if (authorityPermit?.signal.aborted) return false;
+        let ok = false;
+        try { ok = pipeline.applicable(decisionId, request) && this.gateAllows(); } catch { ok = false; }
+        if (tracer.enabled) {
+          tracer.record(MACHINE, id, "perm.applicable", {
+            decisionId,
+            authorityHash: authorityOf(pipeline, decisionId).recorded ?? "none",
+            applicable: ok,
+            site: "answer",
+          });
         }
-        return { handled: true, result: "stale", decisionId, delivery: "refusal", ...rejectCode };
+        return ok;
+      };
+      this.delivering.set(id, { decisionId, target });
+      this.changed();
+      if (tracer.enabled) {
+        tracer.record(MACHINE, id, "perm.send", {
+          decisionId,
+          authorityHash: authorityOf(pipeline, decisionId).recorded ?? "none",
+          choice: action.choice,
+        });
       }
-      return { handled: false, reason: after.reason };
+
+      let answered: "delivered" | "refused" | "uncertain";
+      try { answered = await target.answer(option, decisionId, action.choice === "reject" ? action.notice : undefined, current); }
+      catch { answered = "uncertain"; }
+      finally { this.delivering.delete(id); }
+      if (tracer.enabled) tracer.record(MACHINE, id, "perm.answer", { decisionId, answered, refusedBeforeSend: false });
+
+      const kind = answered === "delivered" ? "receipt" as const : answered === "refused" ? "refusal" as const : "uncertain" as const;
+      let audited: boolean;
+      try { audited = store.commitTerminal({ ...base, attempt, kind }).audited; }
+      catch (error) {
+        if (tracer.enabled) tracer.record(MACHINE, id, "perm.commit2-failed", { decisionId, cause: classifyStoreError(error) });
+        const after = await this.check(tracer, target, "after");
+        return { handled: true, result: settled(after.ok), decisionId, delivery: "uncertain", ...rejectCode };
+      }
+      if (tracer.enabled) tracer.record(MACHINE, id, "perm.commit2", { decisionId, ledger: kind, journal: kind, audit: audited });
+      this.unknown.delete(id);
+      if (tracer.enabled) tracer.record(MACHINE, id, "perm.unknown-cleared", { decisionId });
+      this.changed();
+
+      if (answered === "delivered") {
+        return action.choice === "accept"
+          ? { handled: true, result: "allowed", decisionId, delivery: "receipt" }
+          : { handled: true, result: "rejected", decisionId, code: action.code, delivery: "receipt" };
+      }
+      const after = await this.check(tracer, target, "after");
+      if (answered === "refused") {
+        if (after.ok) return { handled: true, result: "undeliverable", decisionId, delivery: "refusal", ...rejectCode };
+        if (after.stale) {
+          const marked = store.markRefusalStale({ ...base, attempt, detail: after.reason });
+          if (marked) {
+            if (tracer.enabled) tracer.record(MACHINE, id, "perm.stale-recorded", { decisionId });
+          }
+          return { handled: true, result: "stale", decisionId, delivery: "refusal", ...rejectCode };
+        }
+        return { handled: false, reason: after.reason };
+      }
+      return { handled: true, result: settled(after.ok), decisionId, delivery: "uncertain", ...rejectCode };
+    } finally {
+      authorityPermit?.release();
     }
-    return { handled: true, result: settled(after.ok), decisionId, delivery: "uncertain", ...rejectCode };
   }
 }

@@ -13,6 +13,7 @@ import { failureSummary, isAnswerRecord, outboundText, slackMessageAfter } from 
 import { explicitRoute } from "./intake-route.js";
 import { formatThreadStatus } from "./slack-thread-status.js";
 import { intakeRecordAudienceAllowed, intakeRecordAudienceIdentityMatches } from "./intake-audience.js";
+import { acquireIntakeEffect, captureIntakeSlackStamp, createIntakeDispatchGuard, prepareIntakeEgress, verifyIntakeRecordStamp, type IntakeAuthorityDeps } from "./authority/intake-fence.js";
 
 const IDENTITY_RETRY_MS = 30_000;
 const RETRY_DELAYS_MS = [5_000, 30_000, 120_000];
@@ -160,15 +161,24 @@ export class IntakeSlackSurface {
   private readonly log: (line: string, error: unknown) => void;
   private readonly direct?: DirectRequest;
   private readonly audience?: { recordAllowed(record: IntakeRecord, mission?: Mission): boolean };
+  private authority?: IntakeAuthorityDeps;
 
   constructor(private readonly config: Config, private readonly store: IntakeStore, private readonly missions: MissionService,
     private readonly teams: Pick<TeamService, "get">, private readonly client: SlackClient,
-    options: { log?: (line: string, error: unknown) => void; direct?: DirectRequest;
+    options: { log?: (line: string, error: unknown) => void; direct?: DirectRequest; authority?: IntakeAuthorityDeps;
       audience?: { recordAllowed(record: IntakeRecord, mission?: Mission): boolean } } = {}) {
     this.slack = config.intake?.slack;
     this.direct = options.direct;
     this.audience = options.audience;
+    this.authority = options.authority;
     this.log = options.log ?? ((line, error) => console.warn(line, error));
+  }
+
+  useAuthority(authority: IntakeAuthorityDeps): void { this.authority = authority; }
+  cancelIssueTimers(issueId: string): void {
+    clearTimeout(this.timers.get(issueId)); this.timers.delete(issueId);
+    clearTimeout(this.drainTimers.get(issueId)); this.drainTimers.delete(issueId);
+    const retry = this.composeRetries.get(issueId); if (retry) { clearTimeout(retry.timer); this.composeRetries.delete(issueId); }
   }
 
   async start(): Promise<void> {
@@ -264,11 +274,13 @@ export class IntakeSlackSurface {
   }
 
   private recordAudienceAllowed(record: IntakeRecord): boolean {
-    if (record.external) return false;
+    if (record.external || record.retiredReason) return false;
     if (!intakeRecordAudienceIdentityMatches(this.config, record)) return false;
     const mission = record.missionId ? this.missions.peek(record.missionId) : undefined;
-    if (this.slack) return this.audience?.recordAllowed(record, mission) ?? false;
-    return intakeRecordAudienceAllowed(this.config, record, mission);
+    const baseAllowed = this.slack ? (this.audience?.recordAllowed(record, mission) ?? false) : intakeRecordAudienceAllowed(this.config, record, mission);
+    if (!baseAllowed) return false;
+    if (this.authority && !verifyIntakeRecordStamp(this.authority, this.store, record, () => captureIntakeSlackStamp(this.config, this.authority!.coordinator)).ok) return false;
+    return true;
   }
 
   private requireRecordAudience(record: IntakeRecord): void {
@@ -504,21 +516,26 @@ export class IntakeSlackSurface {
         return true;
       }
     }
+    const mission = record.missionId ? this.missions.peek(record.missionId) : undefined;
+    const destination = { kind: "intake-slack-egress" as const, audienceScope: "slack" as const, automatic: true };
+    const eligibleCapture = this.authority ? () => captureIntakeSlackStamp(this.config, this.authority!.coordinator) : undefined;
+    const preparedEgress = this.authority && record.authorityStamp ? prepareIntakeEgress(this.authority, record, { destination, mission, textForDigest: message.text }) : undefined;
     try {
       if (!await this.organizationChannelAllowed(thread.channelId)) { this.wake(issueId, Date.now() + RETRY_EVERY_MS); return false; }
-    } catch (error) {
-      this.noteFailure(issueId, "scope", error);
-      this.wake(issueId, Date.now() + RETRY_EVERY_MS);
-      return false;
-    }
-    this.patch(issueId, key, item => ({ ...messageBase(item), attempts: item.attempts + 1, status: "pending", uncertain: true }));
+    } catch (error) { this.noteFailure(issueId, "scope", error); this.wake(issueId, Date.now() + RETRY_EVERY_MS); return false; }
+    const latest = this.store.get(issueId);
+    if (!latest || !sameThread(latest.thread, thread) || !this.recordAudienceAllowed(latest)) return false;
+    const fenced = await acquireIntakeEffect(this.authority, this.store, latest, { checkSlackSink: true, preparedEgress, mission, textForDigest: message.text, eligibleCapture });
+    if (!fenced.ok) { if (fenced.retryable) this.wake(issueId, Date.now() + RETRY_EVERY_MS); return false; }
+    const guard = createIntakeDispatchGuard({ deps: this.authority, store: this.store, issueId, destination, initialPermit: fenced.permit, initialSnapshot: fenced.snapshot, getMission: id => this.missions.peek(id), textForDigest: message.text, eligibleCapture, formatError: f => new SlackError("organization_scope_denied", f.retryable) });
     try {
+      guard.assertLive();
+      this.patch(issueId, key, item => ({ ...messageBase(item), attempts: item.attempts + 1, status: "pending", uncertain: true }));
       const blocks = message.blocks ? [{ type: "markdown", text: message.text }, ...message.blocks] : undefined;
-      const { ts } = await this.client.post(thread, message.text, transport, blocks);
+      const { ts } = await this.client.post(thread, message.text, transport, blocks, guard.initialSignal, () => guard.beforeSend());
       this.patch(issueId, key, item => ({ ...messageBase(item), status: "sent", ts }));
-    } catch (error) {
-      this.failed(issueId, key, error);
-    }
+    } catch (error) { this.failed(issueId, key, error); }
+    finally { guard.release(); }
     return true;
   }
 

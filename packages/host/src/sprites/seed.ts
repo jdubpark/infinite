@@ -62,9 +62,10 @@ type Guest = Pick<SpritesApi, "exec">;
 
 async function execute(api: Guest, name: string, argv: string[], stdin?: Readable, signal?: AbortSignal) {
   try {
+    signal?.throwIfAborted();
     const result = await retrySprite(() => api.exec(name, {
       user: "agent", cwd: SPRITE_WORK, argv: ["flock", ".git/infinite-seed.lock", ...argv], stdin, signal, timeoutMs: 600_000,
-    }));
+    }), false, signal);
     return result.exitStatus;
   } finally {
     stdin?.destroy();
@@ -104,30 +105,33 @@ const overlay = [
 
 export async function seedRepository(
   api: Guest, name: string, owner: Extract<SpriteOwner, { kind: "team-member" }>,
-  goldenCommit: string, seed: SpriteSeed, open?: OpenSeed,
+  goldenCommit: string, seed: SpriteSeed, open?: OpenSeed, signal?: AbortSignal,
 ): Promise<void> {
+  signal?.throwIfAborted();
   const { baseCommit, changes } = seed;
   if (goldenCommit !== baseCommit) {
     const status = await execute(api, name, [
       "/bin/sh", "-eu", "-c", 'git cat-file -e "$1^{commit}" || exit 44; git checkout --force --detach "$1"',
       "seed-probe", commitId.parse(baseCommit),
-    ]);
+    ], undefined, signal);
     if (status === 44) {
       if (!open) throw new Error("Sprite repository source unavailable");
+      signal?.throwIfAborted();
       const bundle = Readable.from((async function* () {
         yield* await open({ owner, goldenCommit, baseCommit });
       })());
-      await fetchBundle(api, name, baseCommit, bundle);
+      await fetchBundle(api, name, baseCommit, bundle, signal);
     } else if (status !== 0) throw new SpriteExecError("repository checkout", status);
   }
   if (changes) {
     if (!open) throw new Error("Sprite repository source unavailable");
+    signal?.throwIfAborted();
     const { snapshot } = changes;
     if ("ref" in changes) {
       const bundle = await open({ owner, goldenCommit, baseCommit, snapshot });
       const status = await execute(api, name, [
         "/bin/sh", "-eu", "-c", restoreCollect, "seed", baseCommit, snapshot, collectRef,
-      ], bundle);
+      ], bundle, signal);
       if (status !== 0) throw new SpriteExecError("repository collect", status);
       return;
     }
@@ -136,7 +140,7 @@ export async function seedRepository(
       yield JSON.stringify(deleted) + "\n";
       yield* await open({ owner, goldenCommit, baseCommit, snapshot });
     })());
-    const status = await execute(api, name, ["python3", "-I", "-c", overlay], input);
+    const status = await execute(api, name, ["python3", "-I", "-c", overlay], input, signal);
     if (status !== 0) throw new SpriteExecError("repository overlay", status);
   }
 }

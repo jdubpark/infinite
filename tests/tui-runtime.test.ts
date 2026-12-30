@@ -774,12 +774,12 @@ test("composer unlocks cleanly when pre-send revision lookup fails or mutation-b
     async onGet(path) {
       if (path === "/teams/team-9") {
         getTeamCalls += 1;
-        if (getTeamCalls === 1) {
+        if (getTeamCalls <= 2) {
           const err = new Error("Host busy") as Error & { status?: number };
           err.status = 503;
           throw err;
         }
-        if (getTeamCalls === 2) {
+        if (getTeamCalls === 3) {
           await new Promise<void>(resolve => { releaseDelayedGet = resolve; });
           return { revision: 3 };
         }
@@ -798,15 +798,15 @@ test("composer unlocks cleanly when pre-send revision lookup fails or mutation-b
     onStateChange: next => { latestState = next; },
   });
   try {
-    await waitForCondition(() => Boolean(latestState?.freshness.mutationsAllowed));
+    await waitForCondition(() => Boolean(latestState?.freshness.mutationsAllowed) && getTeamCalls === 1);
     stdin.send("i");
     stdin.send("Focus");
     stdin.send("\r");
-    await waitForCondition(() => getTeamCalls === 1 && latestState?.statusMessage?.includes("Host busy") === true);
+    await waitForCondition(() => getTeamCalls === 2 && latestState?.statusMessage?.includes("Host busy") === true);
     assert.equal(requests.some(r => r.path === "/teams/team-9/steer"), false);
     stdin.send(" tests");
     stdin.send("\r");
-    await waitForCondition(() => getTeamCalls === 2);
+    await waitForCondition(() => getTeamCalls === 3);
     stdin.send("\x1b[O");
     await waitForCondition(() => latestState?.freshness.mutationsAllowed === false);
     releaseDelayedGet();

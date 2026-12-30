@@ -19,16 +19,20 @@ import {
   authorityBadge,
   clipSingleLine,
   drawBriefWithHonestyFooter,
+  drawDetailNotice,
   drawLinkText,
   drawScrollablePane,
+  drawScrolledPane,
   drawSubTabBar,
   formatClock,
   formatCompactCount,
   formatHonestMoney,
+  formatMeasuredSpend,
   formatRoleLabel,
   formatStatusBadge,
   makeSpanLine,
   makeTextLine,
+  pendingText,
   sanitizeControlChars,
   sanitizeMultiline,
   type InspectorRenderContext,
@@ -52,6 +56,7 @@ const WAIT_REASON_PRIORITY: Readonly<Record<string, number>> = {
   "linear-sync": 8,
 };
 
+export const TEAM_BOARD_SPLIT_WIDTH = 110;
 const TEAM_STAGES: readonly { readonly short: string; readonly label: string }[] = [
   { short: "P", label: "PLAN" },
   { short: "S", label: "SCOUT" },
@@ -137,7 +142,7 @@ function resolveTeamData(ctx: InspectorRenderContext): TeamInspectorData {
   return {
     id: teamId,
     title: fromBoard?.title ?? `Team ${teamId.slice(0, 8)}`,
-    status: fromBoard?.status ?? "working",
+    status: "",
     revision: 1,
     projectId: fromBoard?.projectName,
   };
@@ -168,13 +173,13 @@ function drawTeamHeaderBand(grid: CellGrid, rect: Rect, team: TeamInspectorData,
 
   if (y < maxY) {
     const idText = rect.width < 90 ? team.id.slice(0, 8) : team.id;
-    const statusBadge = formatStatusBadge(team.status, theme);
+    const statusBadge = team.status ? formatStatusBadge(team.status, theme) : { text: "status unknown", style: theme.styles.muted };
     let cx = rect.x + 1;
     const rightEdge = rect.x + rect.width - 1;
     cx += drawText(grid, cx, y, `TEAM ${sanitizeControlChars(idText)}`, applyStaleDim(theme.styles.heading, stale), rightEdge - cx);
     cx += drawText(grid, cx, y, " · ", muted, rightEdge - cx);
     cx += drawText(grid, cx, y, statusBadge.text, applyStaleDim(statusBadge.style, stale), rightEdge - cx);
-    cx += drawText(grid, cx, y, ` · r${team.revision}`, muted, rightEdge - cx);
+    if (ctx.inspectorData?.team) cx += drawText(grid, cx, y, ` · r${team.revision}`, muted, rightEdge - cx);
     if (team.branch) cx += drawText(grid, cx, y, ` · ${clipSingleLine(team.branch, 28)}`, muted, rightEdge - cx);
     if (team.linearUrl && rightEdge - cx >= 6) {
       cx += drawText(grid, cx, y, " · ", muted, rightEdge - cx);
@@ -184,7 +189,7 @@ function drawTeamHeaderBand(grid: CellGrid, rect: Rect, team: TeamInspectorData,
   }
 
   if (y < maxY) {
-    const stageStr = formatSevenStages(team.status, rect.width < 104);
+    const stageStr = team.status ? formatSevenStages(team.status, rect.width < 104) : "";
     const stageW = stringWidth(stageStr);
     const titleBudget = Math.max(8, innerW - stageW - 3);
     const title = clipSingleLine(team.title || team.objective || "Team run", titleBudget);
@@ -230,6 +235,19 @@ function drawTeamHeaderBand(grid: CellGrid, rect: Rect, team: TeamInspectorData,
   return y - rect.y;
 }
 
+function entryFieldLines(name: string, value: unknown, width: number, theme: ThemeTokens, indent: string): StyledLine[] {
+  const label = `${indent}${sanitizeControlChars(name)}`;
+  const { command, args } = (value ?? {}) as { command?: unknown; args?: unknown };
+  const shown = Array.isArray(args) ? [command, ...args].map(part => /^[^\s"'\p{C}]+$/u.test(String(part)) ? part : JSON.stringify(part)).join(" ") : value;
+  if (typeof shown === "object" && shown !== null) {
+    const fields = Array.isArray(shown) ? shown.map((item, index) => [`${index + 1}.`, item]) : Object.entries(shown).map(([key, item]) => [`${key}:`, item]);
+    const nested = fields.flatMap(([key, item]) => entryFieldLines(key, item, width, theme, `${indent}  `));
+    return nested.length > 0 ? [makeTextLine(label, theme.styles.heading, "heading"), ...nested] : [];
+  }
+  const text = sanitizeMultiline(shown).trim();
+  return text ? wrapWidth(`${label} ${text}`, width).map(line => makeTextLine(line, theme.styles.base)) : [];
+}
+
 function renderEntryDetailLines(
   entry: EntryHead,
   allEntries: readonly EntryHead[],
@@ -272,100 +290,9 @@ function renderEntryDetailLines(
     lines.push(makeTextLine(clipSingleLine(chain.join(" · "), safeW), theme.styles.needsYou));
   }
 
-  lines.push(makeTextLine("", theme.styles.base, "blank"));
-
-  const body =
-    typeof detailBody === "object" && detailBody !== null && !Array.isArray(detailBody)
-      ? (detailBody as Record<string, unknown>)
-      : null;
-
-  if (!body) {
-    lines.push(...renderMarkdown(sanitizeMultiline(detailBody !== undefined && detailBody !== null ? String(detailBody) : entry.summary), safeW, theme));
-  } else {
-    let cmdText = "";
-    if (typeof body.command === "object" && body.command !== null) {
-      const cmd = body.command as { command?: unknown; args?: unknown[] };
-      cmdText = [sanitizeControlChars(cmd.command), ...(Array.isArray(cmd.args) ? cmd.args.map(arg => sanitizeControlChars(arg)) : [])].filter(Boolean).join(" ");
-    } else if (typeof body.command === "string") {
-      cmdText = sanitizeControlChars(body.command);
-    }
-    if (cmdText) {
-      lines.push(makeSpanLine([{ text: "Command: ", style: theme.styles.muted }, { text: clipSingleLine(cmdText, Math.max(4, safeW - 9)), style: theme.styles.code }], "code", theme.colors.codeSurface));
-    }
-
-    if (typeof body.status === "string" || body.exitCode !== undefined || body.round !== undefined) {
-      const parts = [
-        typeof body.status === "string" ? `Status: ${sanitizeControlChars(body.status)}` : "",
-        body.exitCode !== undefined && body.exitCode !== null ? `exit ${String(body.exitCode)}` : "",
-        body.round !== undefined ? `round ${String(body.round)}` : "",
-      ].filter(Boolean);
-      const statusStyle =
-        body.exitCode === 0 || body.status === "passed"
-          ? theme.styles.working
-          : body.exitCode !== undefined && body.exitCode !== 0
-            ? theme.styles.fault
-            : theme.styles.base;
-      lines.push(makeTextLine(clipSingleLine(parts.join(" · "), safeW), statusStyle));
-    }
-
-    const report = typeof body.report === "object" && body.report !== null ? (body.report as Record<string, unknown>) : null;
-    if (report) {
-      if (typeof report.verdict === "string") {
-        lines.push(makeTextLine(`Verdict: ${sanitizeControlChars(report.verdict)}`, report.verdict === "approved" ? theme.styles.working : theme.styles.needsYou));
-      }
-      if (typeof report.summary === "string") lines.push(...renderMarkdown(sanitizeMultiline(report.summary), safeW, theme));
-      if (typeof report.uiEvidence === "string") lines.push(makeTextLine(clipSingleLine(`UI evidence: ${report.uiEvidence}`, safeW), theme.styles.muted));
-      if (Array.isArray(report.acceptance) && report.acceptance.length > 0) {
-        lines.push(makeTextLine("Acceptance Criteria", theme.styles.heading, "heading"));
-        for (const item of report.acceptance) {
-          const row = item as { criterion?: unknown; verdict?: unknown; evidence?: unknown };
-          const verdict = sanitizeControlChars(row.verdict || "unknown");
-          const verdictStyle =
-            verdict === "pass" || verdict === "met"
-              ? theme.styles.working
-              : verdict === "fail" || verdict === "unmet"
-                ? theme.styles.fault
-                : theme.styles.needsYou;
-          lines.push(
-            makeSpanLine(
-              [
-                { text: `#${sanitizeControlChars(row.criterion ?? "?")} `, style: theme.styles.muted },
-                { text: `[${verdict.toUpperCase()}] `, style: verdictStyle },
-                { text: sanitizeControlChars(row.evidence), style: theme.styles.base },
-              ],
-              "list",
-            ),
-          );
-        }
-      }
-    } else if (typeof body.summary === "string") {
-      lines.push(...renderMarkdown(sanitizeMultiline(body.summary), safeW, theme));
-    }
-
-    if (typeof body.text === "string") lines.push(...renderMarkdown(sanitizeMultiline(body.text), safeW, theme));
-    if (typeof body.question === "string") lines.push(makeTextLine(clipSingleLine(`Question: ${body.question}`, safeW), theme.styles.needsYou));
-
-    const changedPathsRaw =
-      typeof body.changedPaths === "object" && body.changedPaths !== null
-        ? (body.changedPaths as { paths?: unknown[] }).paths
-        : undefined;
-    const paths = (Array.isArray(changedPathsRaw) && changedPathsRaw.length > 0 ? changedPathsRaw : entry.paths)
-      .map(p => sanitizeControlChars(p))
-      .filter(Boolean);
-    if (paths.length > 0) {
-      lines.push(makeTextLine(`Changed Paths (${paths.length})`, theme.styles.heading, "heading"));
-      for (const p of paths.slice(0, 12)) {
-        lines.push(makeTextLine(clipSingleLine(`  ${p}`, safeW), theme.styles.code, "code", theme.colors.codeSurface));
-      }
-    }
-
-    if (typeof body.output === "string" && body.output.trim().length > 0) {
-      lines.push(makeTextLine("Command / Check Output", theme.styles.heading, "heading"));
-      for (const outLine of sanitizeMultiline(body.output).trim().split("\n").slice(-16)) {
-        lines.push(makeTextLine(clipSingleLine(outLine, safeW), theme.styles.code, "code", theme.colors.codeSurface));
-      }
-    }
-  }
+  lines.push(makeTextLine("", theme.styles.base, "blank"), ...renderMarkdown(sanitizeMultiline(entry.summary), safeW, theme));
+  const fields = [...Object.entries(detailBody ?? {}), ["paths", entry.paths]].flatMap(([name, value]) => entryFieldLines(`${name}:`, value, safeW, theme, ""));
+  for (const line of fields) lines.push(line);
 
   lines.push(makeTextLine("", theme.styles.base, "blank"));
   const withdrawHint = role === "owner" ? "[w] Withdraw entry" : "Withdraw (owner only)";
@@ -397,7 +324,7 @@ function renderTeamBoardTab(grid: CellGrid, rect: Rect, team: TeamInspectorData,
   let tableRect: Rect = contentRect;
   let detailRect: Rect | null = null;
 
-  if (contentRect.width >= 110) {
+  if (contentRect.width >= TEAM_BOARD_SPLIT_WIDTH) {
     const [left, right] = splitHorizontal(contentRect, [{ kind: "ratio", value: 0.48, min: 30 }, { kind: "ratio", value: 0.52, min: 30 }], 1);
     tableRect = left;
     detailRect = right;
@@ -452,9 +379,9 @@ function renderTeamBoardTab(grid: CellGrid, rect: Rect, team: TeamInspectorData,
   if (detailRect && detailRect.width > 0 && detailRect.height > 0) {
     const innerW = Math.max(1, detailRect.width - 2);
     const detailLines = selected
-      ? renderEntryDetailLines(selected, entries, team.entryDetails?.[selected.entryId]?.body, innerW, theme, ctx.state.role)
+      ? renderEntryDetailLines(selected, entries, team.entryDetails?.[selected.entryId]?.body, innerW - 1, theme, ctx.state.role)
       : [makeTextLine("Select a blackboard entry to inspect details.", theme.styles.muted)];
-    drawScrollablePane(grid, { x: detailRect.x + 1, y: detailRect.y, width: innerW, height: detailRect.height }, detailLines, team.detailScrollOffset ?? 0, theme);
+    drawScrolledPane(grid, { x: detailRect.x + 1, y: detailRect.y, width: innerW, height: detailRect.height }, detailLines, ctx);
   }
 }
 
@@ -594,7 +521,7 @@ function renderTeamOverviewTab(grid: CellGrid, rect: Rect, team: TeamInspectorDa
     }
   }
 
-  drawScrollablePane(grid, { x: rect.x + 1, y: rect.y, width: innerW, height: rect.height }, lines, team.scrollOffset ?? 0, theme);
+  drawScrolledPane(grid, { x: rect.x + 1, y: rect.y, width: innerW, height: rect.height }, lines, ctx);
 }
 
 function renderTeamLiveAgentsTab(grid: CellGrid, rect: Rect, team: TeamInspectorData, ctx: InspectorRenderContext): void {
@@ -663,14 +590,11 @@ function renderTeamLiveAgentsTab(grid: CellGrid, rect: Rect, team: TeamInspector
     const ruleY = y + screenHeight;
     drawRule(grid, rect.x, ruleY, rect.width, theme.styles.rule, "horizontal");
     const eventsY = ruleY + 1;
-    drawText(grid, rect.x + 1, eventsY, "RECENT CONTROL EVENTS", theme.styles.heading, innerW);
-    const events =
-      (selected.sessionId ? team.memberEvents?.[selected.sessionId] : undefined) ??
-      team.memberEvents?.[selected.memberId] ??
-      [];
+    drawText(grid, rect.x + 1, eventsY, "RECENT RUN EVENTS", theme.styles.heading, innerW);
+    const events = team.events ?? [];
     const evRows: StyledLine[] =
       events.length === 0
-        ? [makeTextLine("  No recent control events.", theme.styles.muted)]
+        ? [makeTextLine("  No recent run events.", theme.styles.muted)]
         : events.slice(-(eventsHeight - 1)).map(ev => makeTextLine(clipSingleLine(`  ${formatClock(ev.at)}  ${ev.text}`, innerW), theme.styles.muted));
     drawScrollablePane(grid, { x: rect.x + 1, y: eventsY + 1, width: innerW, height: Math.max(0, eventsHeight - 1) }, evRows, 0, theme, false);
   }
@@ -716,7 +640,7 @@ function renderTeamChecksTab(grid: CellGrid, rect: Rect, team: TeamInspectorData
 
   lines.push(makeTextLine("", theme.styles.base, "blank"), makeTextLine("PER-MEMBER USAGE", theme.styles.heading, "heading"));
   const totalSummary = team.usageTotal
-    ? `Total: ${formatCompactCount(team.usageTotal.tokens)} tok · ${formatHonestMoney(team.usageTotal)}${team.usageTotal.unmeasuredMembers ? ` (${team.usageTotal.unmeasuredMembers} unmeasured)` : ""}`
+    ? `Total: ${formatCompactCount(team.usageTotal.tokens)} tok · ${formatMeasuredSpend({ ...team.usageTotal, unmeasured: team.usageTotal.unmeasuredMembers, partial: team.usageTotal.partialMembers }, "agent")}`
     : "Measured usage per agent (unmeasured shown as —)";
   lines.push(makeTextLine(clipSingleLine(`  ${totalSummary}`, innerW), theme.styles.muted));
 
@@ -725,13 +649,14 @@ function renderTeamChecksTab(grid: CellGrid, rect: Rect, team: TeamInspectorData
   } else {
     for (const m of members) {
       const tok = formatCompactCount(m.usage?.tokens);
-      const cost = m.usage?.measured === false ? "—" : formatHonestMoney(m.usage);
+      const spend = m.usage?.measured === false ? "—" : formatHonestMoney({ usd: m.usage?.usd, unpriced: m.usage?.unpriced || Number(m.usage?.partial ?? false) });
+      const cost = `${spend}${m.usage?.partial ? " · partly measured" : ""}`;
       const model = m.modelLabel ? ` (${sanitizeControlChars(m.modelLabel)})` : "";
       lines.push(makeTextLine(clipSingleLine(`  ${formatRoleLabel(m.role)}${model} · ${sanitizeControlChars(m.title)} · ${tok} tok · ${cost}`, innerW), theme.styles.base));
     }
   }
 
-  drawScrollablePane(grid, { x: rect.x + 1, y: rect.y, width: innerW, height: rect.height }, lines, team.scrollOffset ?? 0, theme);
+  drawScrolledPane(grid, { x: rect.x + 1, y: rect.y, width: innerW, height: rect.height }, lines, ctx);
 }
 
 export function renderTeamView(grid: CellGrid, rect: Rect, ctx: InspectorRenderContext): void {
@@ -739,11 +664,12 @@ export function renderTeamView(grid: CellGrid, rect: Rect, ctx: InspectorRenderC
   fillRect(grid, rect, ctx.theme.styles.base);
   const team = resolveTeamData(ctx);
   const headerRows = drawTeamHeaderBand(grid, rect, team, ctx);
-  const bodyRect: Rect = { x: rect.x, y: rect.y + headerRows, width: rect.width, height: Math.max(0, rect.height - headerRows) };
+  const bodyRect = drawDetailNotice(grid, { x: rect.x, y: rect.y + headerRows, width: rect.width, height: Math.max(0, rect.height - headerRows) }, ctx);
   if (bodyRect.height <= 0) return;
 
   const tab: TeamSubTab = ctx.state.teamView.tab;
   if (tab === "board") renderTeamBoardTab(grid, bodyRect, team, ctx);
+  else if (!ctx.inspectorData?.team && tab !== "brief") drawText(grid, bodyRect.x + 1, bodyRect.y, pendingText(ctx), ctx.theme.styles.muted, bodyRect.width - 2);
   else if (tab === "overview") renderTeamOverviewTab(grid, bodyRect, team, ctx);
   else if (tab === "live") renderTeamLiveAgentsTab(grid, bodyRect, team, ctx);
   else if (tab === "brief") {

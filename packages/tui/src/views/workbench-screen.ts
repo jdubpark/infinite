@@ -74,6 +74,7 @@ export function createWorkbenchScreenRenderer(
       nowMs: ctx.nowMs,
       ...(ctx.xtermPanes ? { xtermPanes: ctx.xtermPanes } : {}),
       ...(inspectorData ? { inspectorData } : {}),
+      ...(ctx.scroll ? { scroll: ctx.scroll } : {}),
     };
 
     const deep = currentDeepView(ctx.state);

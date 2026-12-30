@@ -72,9 +72,9 @@ export function makeMockApi(options: {
   delayMs?: number;
   onGet?: (path: string) => Promise<unknown> | unknown;
   onPost?: (path: string, body: unknown, attempt: number) => Promise<unknown> | unknown;
-} = {}): { api: WorkbenchApi; requests: RecordedRequest[]; refetch: () => void } {
+} = {}): { api: WorkbenchApi; requests: RecordedRequest[]; emit: (update: object) => void; refetch: () => void } {
   const requests: RecordedRequest[] = [];
-  let refetch: () => void = () => { throw new Error("No active event stream"); };
+  let emit: (update: object) => void = () => { throw new Error("No active event stream"); };
   const postAttempts = new Map<string, number>();
   const wait = async (ms: number, signal?: AbortSignal) => {
     if (ms <= 0) return;
@@ -97,7 +97,7 @@ export function makeMockApi(options: {
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
             controller.enqueue(encoder.encode(": keepalive\n\n"));
-            refetch = () => controller.enqueue(encoder.encode('data: {"topic":"refetch"}\n\n'));
+            emit = update => controller.enqueue(encoder.encode(`data: ${JSON.stringify(update)}\n\n`));
             const close = () => { try { controller.close(); } catch { return; } };
             if (signal?.aborted) close();
             else signal?.addEventListener("abort", close, { once: true });
@@ -130,7 +130,7 @@ export function makeMockApi(options: {
       return {} as T;
     },
   };
-  return { api, requests, refetch: () => refetch() };
+  return { api, requests, emit: update => emit(update), refetch: () => emit({ topic: "refetch" }) };
 }
 
 export function makeDestructiveDecision(): QueueDecision {

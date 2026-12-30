@@ -11,18 +11,23 @@ import type { ResourcesSnapshot, SystemSubTab } from "../state/types.js";
 import {
   applyStaleDim,
   clipSingleLine,
+  drawDetailNotice,
   drawScrollablePane,
+  drawScrolledPane,
   drawSubTabBar,
   formatBalance,
   formatBytes,
   formatClock,
   formatCompactCount,
   formatHonestMoney,
+  formatMeasuredSpend,
   formatPercent,
   formatStatusBadge,
   formatUsdAmount,
+  haltProblems,
   makeSpanLine,
   makeTextLine,
+  pendingText,
   renderProgressBar,
   renderSparkline,
   sanitizeControlChars,
@@ -319,13 +324,7 @@ function renderResourcesTab(
     }
   }
 
-  drawScrollablePane(
-    grid,
-    { x: rect.x + 1, y: rect.y, width: innerW, height: rect.height },
-    lines,
-    ctx.inspectorData?.system?.scrollOffset ?? 0,
-    theme,
-  );
+  drawScrolledPane(grid, { x: rect.x + 1, y: rect.y, width: innerW, height: rect.height }, lines, ctx);
 }
 
 function renderUsageTab(
@@ -339,7 +338,7 @@ function renderUsageTab(
   const lines: StyledLine[] = [];
 
   if (!data) {
-    lines.push(makeTextLine("No usage data loaded yet (/api/usage).", theme.styles.muted));
+    lines.push(makeTextLine(pendingText(ctx), theme.styles.muted));
     drawScrollablePane(
       grid,
       { x: rect.x + 1, y: rect.y, width: innerW, height: rect.height },
@@ -351,7 +350,7 @@ function renderUsageTab(
   }
 
   lines.push(makeTextLine("MONTH TOTALS & HONEST COST", theme.styles.heading, "heading"));
-  const monthText = formatHonestMoney(data.monthSpent);
+  const monthText = formatMeasuredSpend({ ...data.monthSpent, unmeasured: data.unmeasuredSessions, partial: data.partialSessions }, "session");
   const prevText = formatHonestMoney(data.previousSpent);
   const plansText = data.plansUsd !== undefined ? `$${formatUsdAmount(data.plansUsd)}` : "—";
   lines.push(
@@ -361,14 +360,6 @@ function renderUsageTab(
       { text: ` · previous ${prevText} · plans ${plansText}`, style: theme.styles.muted },
     ]),
   );
-  if (data.unmeasuredSessions !== undefined) {
-    lines.push(
-      makeTextLine(
-        `  Unmeasured sessions: ${data.unmeasuredSessions} (omitted, never counted as $0.00)`,
-        theme.styles.muted,
-      ),
-    );
-  }
 
   const accounts = data.accounts ?? [];
   if (accounts.length > 0) {
@@ -377,7 +368,7 @@ function renderUsageTab(
     for (const acct of accounts) {
       const spend =
         acct.kind === "subscription"
-          ? `plan $${formatUsdAmount(acct.planUsd ?? 0)}`
+          ? acct.planUsd === undefined ? "plan price unknown" : `plan $${formatUsdAmount(acct.planUsd)}`
           : formatHonestMoney(acct.month);
       const bal = formatBalance(acct.balance);
       lines.push(
@@ -455,11 +446,11 @@ function renderUsageTab(
 
   if (data.projects && data.projects.length > 0) {
     lines.push(makeTextLine("", theme.styles.base, "blank"));
-    lines.push(makeTextLine("PROJECTS", theme.styles.heading, "heading"));
-    for (const proj of data.projects.slice(0, 6)) {
+    lines.push(makeTextLine("PROJECTS THIS MONTH", theme.styles.heading, "heading"));
+    for (const proj of data.projects) {
       lines.push(
         makeTextLine(
-          clipSingleLine(`  ${sanitizeControlChars(proj.name).padEnd(20)} ${formatHonestMoney(proj)}`, innerW),
+          clipSingleLine(`  ${sanitizeControlChars(proj.name).padEnd(20)} ${formatMeasuredSpend(proj, "session")}`, innerW),
           theme.styles.base,
         ),
       );
@@ -479,13 +470,7 @@ function renderUsageTab(
     }
   }
 
-  drawScrollablePane(
-    grid,
-    { x: rect.x + 1, y: rect.y, width: innerW, height: rect.height },
-    lines,
-    ctx.inspectorData?.system?.scrollOffset ?? 0,
-    theme,
-  );
+  drawScrolledPane(grid, { x: rect.x + 1, y: rect.y, width: innerW, height: rect.height }, lines, ctx);
 }
 
 function formatFusePeriodText(
@@ -522,8 +507,10 @@ function renderFuseHaltTab(
 
   lines.push(makeTextLine("SPEND FUSE CEILINGS", theme.styles.heading, "heading"));
   const scopes = data?.fuseScopes ?? [];
-  if (scopes.length === 0) {
-    lines.push(makeTextLine("  No spend-fuse data loaded (/api/fuse).", theme.styles.muted));
+  if (data?.fuseReadable === false) {
+    lines.push(makeTextLine("  ◆ Fuse record unreadable: launch counts and project states are unknown.", theme.styles.fault));
+  } else if (scopes.length === 0) {
+    lines.push(makeTextLine(`  ${pendingText(ctx)}`, theme.styles.muted));
   } else {
     const barW = Math.min(14, Math.max(6, Math.floor(innerW / 6)));
     for (const scope of scopes) {
@@ -546,7 +533,8 @@ function renderFuseHaltTab(
         lines.push(makeTextLine(clipSingleLine(`    ${formatFusePeriodText("week", scope.week)}`, innerW), theme.styles.muted));
       }
       if (open && scope.tripCause) {
-        const who = scope.ownerClose ? "owner must close" : "auto-closes when window clears";
+        const who = scope.ownerClose ? "owner must close"
+          : scope.tripCause.endsWith("unmeasurable") ? "closes when the host can measure spend again" : "auto-closes when window clears";
         lines.push(
           makeTextLine(
             clipSingleLine(`    Cause: ${scope.tripCause} (${who})`, innerW),
@@ -556,6 +544,9 @@ function renderFuseHaltTab(
       }
     }
   }
+  if (data?.quietFuseProjects) {
+    lines.push(makeTextLine(`  Other projects closed with no launches this hour: ${data.quietFuseProjects}`, theme.styles.muted));
+  }
   if (data?.fuseWriteFailedAt) {
     lines.push(
       makeTextLine(
@@ -564,7 +555,7 @@ function renderFuseHaltTab(
       ),
     );
   }
-  lines.push(
+  if (data?.fuseReadable !== false) lines.push(
     makeTextLine(
       isOwner
         ? "  Owner action: [c] Close tripped fuse (confirmation required)"
@@ -582,8 +573,10 @@ function renderFuseHaltTab(
         theme.styles.fault,
       ),
     );
+  } else if (!data?.haltScopes) {
+    lines.push(makeTextLine(`  ${pendingText(ctx)}`, theme.styles.muted));
   } else {
-    const halts = data?.haltScopes ?? [];
+    const halts = data.haltScopes;
     if (halts.length === 0) {
       lines.push(makeTextLine("  Host: not halted · no halted projects.", theme.styles.working));
     } else {
@@ -608,6 +601,10 @@ function renderFuseHaltTab(
       }
     }
   }
+  const { lastReceipt } = ctx.state.mutations;
+  for (const problem of lastReceipt?.kind === "halt" ? haltProblems(lastReceipt.result) : []) {
+    lines.push(makeTextLine(clipSingleLine(`  ${problem}`, innerW), theme.styles.fault));
+  }
   lines.push(
     makeTextLine(
       isOwner
@@ -617,13 +614,7 @@ function renderFuseHaltTab(
     ),
   );
 
-  drawScrollablePane(
-    grid,
-    { x: rect.x + 1, y: rect.y, width: innerW, height: rect.height },
-    lines,
-    ctx.inspectorData?.system?.scrollOffset ?? 0,
-    theme,
-  );
+  drawScrolledPane(grid, { x: rect.x + 1, y: rect.y, width: innerW, height: rect.height }, lines, ctx);
 }
 
 function filterPermissionLog(
@@ -631,11 +622,7 @@ function filterPermissionLog(
   filter: "all" | "rejected" | "raised",
 ): SystemPermissionLogEntryView[] {
   if (filter === "rejected") return entries.filter(e => e.verdict === "reject");
-  if (filter === "raised") {
-    return entries.filter(
-      e => e.verdict === "owner" || Boolean(e.rateFlagged) || Boolean(e.interruptClass),
-    );
-  }
+  if (filter === "raised") return entries.filter(e => e.raised);
   return [...entries];
 }
 
@@ -652,8 +639,8 @@ function renderPermissionsTab(
   const lines: StyledLine[] = [];
 
   lines.push(makeTextLine("PERMISSION AGENT READINESS", theme.styles.heading, "heading"));
-  if (!data) {
-    lines.push(makeTextLine("  No permissions status loaded (/api/permissions/status).", theme.styles.muted));
+  if (data?.ready === undefined) {
+    lines.push(makeTextLine(`  ${ctx.state.role === "viewer" ? "Needs an owner or controller device." : pendingText(ctx)}`, theme.styles.muted));
   } else {
     const readyBadge = data.ready ? "● READY" : "◆ NOT READY";
     const readyStyle = data.ready ? theme.styles.working : theme.styles.fault;
@@ -712,11 +699,12 @@ function renderPermissionsTab(
         theme.styles.needsYou,
       ),
     );
+  } else if (!data?.log) {
+    lines.push(makeTextLine(`  ${pendingText(ctx)}`, theme.styles.muted));
   } else {
-    const allEntries = data?.log ?? [];
-    const shown = filterPermissionLog(allEntries, filter);
+    const shown = filterPermissionLog(data.log, filter);
     if (shown.length === 0) {
-      lines.push(makeTextLine(`  No permission log entries match filter "${filter}".`, theme.styles.muted));
+      lines.push(makeTextLine(`  None of the latest ${data.log.length} decisions match filter "${filter}".`, theme.styles.muted));
     } else {
       for (const entry of shown) {
         const verdictLabel =
@@ -768,13 +756,7 @@ function renderPermissionsTab(
     }
   }
 
-  drawScrollablePane(
-    grid,
-    { x: rect.x + 1, y: rect.y, width: innerW, height: rect.height },
-    lines,
-    ctx.inspectorData?.system?.scrollOffset ?? 0,
-    theme,
-  );
+  drawScrolledPane(grid, { x: rect.x + 1, y: rect.y, width: innerW, height: rect.height }, lines, ctx);
 }
 
 function renderUnderstandingTab(
@@ -928,12 +910,7 @@ export function renderSystemView(grid: CellGrid, rect: Rect, ctx: InspectorRende
     y += 1;
   }
 
-  const bodyRect: Rect = {
-    x: rect.x,
-    y,
-    width: rect.width,
-    height: Math.max(0, maxY - y),
-  };
+  const bodyRect = drawDetailNotice(grid, { x: rect.x, y, width: rect.width, height: Math.max(0, maxY - y) }, ctx);
   if (bodyRect.height <= 0) return;
 
   switch (activeTab) {

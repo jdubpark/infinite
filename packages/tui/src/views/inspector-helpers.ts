@@ -16,7 +16,7 @@ import {
 import { drawStyledLines, type StyledLine, type StyledLineKind, type StyledSpan } from "../render/markdown.js";
 import type { XtermPane } from "../render/xterm-pane.js";
 import type { ComposerState } from "../state/composer.js";
-import type { EntryHead, WorkbenchState } from "../state/types.js";
+import type { EntryHead, SessionSummary, WorkbenchState } from "../state/types.js";
 import { formatAgentState, type AgentState, type Theme } from "../theme/tokens.js";
 
 export type ThemeTokens = Theme;
@@ -69,7 +69,7 @@ export type TeamMemberView = {
   readonly stalledAt?: string; readonly spinnerOnlySince?: string; readonly pendingLimit?: boolean;
   readonly exitConfirmedAt?: string; readonly stoppedReason?: string;
   readonly replacedByMemberId?: string; readonly replacesMemberId?: string;
-  readonly usage?: { readonly tokens?: number | null; readonly usd?: number | null; readonly unpriced?: number; readonly measured?: boolean };
+  readonly usage?: { readonly tokens?: number | null; readonly usd?: number | null; readonly unpriced?: number; readonly measured?: boolean; readonly partial?: boolean };
 };
 
 export type TeamEntryDetailView = { readonly entryId: string; readonly body: unknown };
@@ -93,16 +93,15 @@ export interface TeamInspectorData {
   readonly members?: readonly TeamMemberView[];
   readonly entryDetails?: Readonly<Record<string, TeamEntryDetailView>>;
   readonly memberScreens?: Readonly<Record<string, string>>;
-  readonly memberEvents?: Readonly<Record<string, readonly TeamControlEventView[]>>;
+  readonly events?: readonly TeamControlEventView[];
   readonly brief?: RepositoryBriefData;
   readonly collapsedBriefSections?: ReadonlySet<string>;
   readonly checks?: readonly TeamCheckRoundView[];
   readonly usageTotal?: {
     readonly tokens?: number | null; readonly usd?: number | null; readonly unpriced?: number;
-    readonly measuredMembers?: number; readonly unmeasuredMembers?: number;
+    readonly unmeasuredMembers?: number; readonly partialMembers?: number;
   };
   readonly scrollOffset?: number;
-  readonly detailScrollOffset?: number;
 }
 
 export type MissionSubtaskMetaView = {
@@ -130,7 +129,7 @@ export type SessionChatMessageView = {
   readonly toolName?: string; readonly toolInputSummary?: string; readonly ts?: string; readonly seq?: number;
 };
 
-export type SessionFileNodeView = { readonly path: string; readonly kind: "file" | "dir"; readonly size?: number };
+export type SessionFileNodeView = { readonly path: string; readonly kind: "file" | "directory" | "symlink" | "other"; readonly size?: number };
 export type SessionFilePreviewView = {
   readonly path: string; readonly size?: number; readonly modifiedAt?: string;
   readonly mimeType?: string; readonly text?: string; readonly error?: string;
@@ -148,6 +147,7 @@ export type SessionMetaExtraView = {
 
 export interface SessionDetailData {
   readonly sessionId: string;
+  readonly session?: SessionSummary;
   readonly meta?: SessionMetaExtraView;
   readonly messageSource?: "transcript" | "recording";
   readonly messages?: readonly SessionChatMessageView[];
@@ -155,6 +155,7 @@ export interface SessionDetailData {
   readonly expandAllTools?: boolean;
   readonly terminalFallback?: string;
   readonly files?: readonly SessionFileNodeView[];
+  readonly fileTotal?: number;
   readonly selectedFilePath?: string | null;
   readonly filePreview?: SessionFilePreviewView | null;
   readonly brief?: RepositoryBriefData;
@@ -195,13 +196,15 @@ export type SystemUsageAccountView = {
   readonly balance?: { readonly amount: number; readonly currency: string; readonly asOf?: string; readonly stale?: boolean } | null;
 };
 
+export type MeasuredSpend = { readonly usd?: number | null; readonly unpriced?: number; readonly unmeasured?: number; readonly partial?: number };
+
 export interface SystemUsageData {
   readonly monthSpent?: { readonly usd: number; readonly unpriced: number };
   readonly previousSpent?: { readonly usd: number; readonly unpriced: number };
-  readonly plansUsd?: number; readonly unmeasuredSessions?: number;
+  readonly plansUsd?: number; readonly unmeasuredSessions?: number; readonly partialSessions?: number;
   readonly accounts?: readonly SystemUsageAccountView[];
   readonly daily?: readonly { readonly date: string; readonly usd: number }[];
-  readonly projects?: readonly { readonly name: string; readonly usd: number; readonly unpriced: number }[];
+  readonly projects?: readonly (MeasuredSpend & { readonly name: string })[];
   readonly models?: readonly { readonly name: string; readonly usd: number; readonly unpriced: number }[];
   readonly repairLoops?: {
     readonly total: number; readonly measured: number; readonly unmeasured: number;
@@ -231,7 +234,9 @@ export type SystemHaltScopeView = {
 };
 
 export interface SystemFuseHaltData {
+  readonly fuseReadable?: boolean;
   readonly fuseScopes?: readonly SystemFuseScopeView[];
+  readonly quietFuseProjects?: number;
   readonly fuseWriteFailedAt?: string;
   readonly haltReadable?: boolean;
   readonly haltScopes?: readonly SystemHaltScopeView[];
@@ -241,7 +246,7 @@ export type SystemPermissionLogEntryView = {
   readonly id: string; readonly at: string; readonly workspace: string; readonly project?: string;
   readonly verdict: "allow" | "reject" | "owner"; readonly code?: string; readonly interruptClass?: string;
   readonly tool: string; readonly summary: string; readonly sessionId: string; readonly provider?: string;
-  readonly rejectState?: string; readonly rateFlagged?: boolean;
+  readonly raised: boolean; readonly rejectState?: string; readonly rateFlagged?: boolean;
   readonly durationMs?: number | null; readonly markedWrong?: boolean;
 };
 
@@ -288,7 +293,10 @@ export interface InspectorDataBundle {
   readonly sessionMetaById?: Readonly<Record<string, SessionMetaExtraView>>;
   readonly sessionDetail?: SessionDetailData;
   readonly system?: SystemInspectorData;
+  readonly notice?: string;
 }
+
+export type PaneScroll = { offset: number; maxOffset: number; rows: number };
 
 export interface InspectorRenderContext {
   state: WorkbenchState;
@@ -297,6 +305,7 @@ export interface InspectorRenderContext {
   nowMs: number;
   xtermPanes?: ReadonlyMap<string, XtermPane>;
   inspectorData?: InspectorDataBundle;
+  scroll?: PaneScroll;
 }
 
 export type SubTabItem = {
@@ -395,6 +404,13 @@ export function formatHonestMoney(
 ): string {
   if (!value || value.usd === null || value.usd === undefined || !Number.isFinite(value.usd)) return "—";
   return `${value.unpriced && value.unpriced > 0 ? "≥ " : ""}$${formatUsdAmount(value.usd)}`;
+}
+
+export function formatMeasuredSpend({ usd, unpriced, unmeasured, partial }: MeasuredSpend, unit: "session" | "agent"): string {
+  const count = (items: number, state: string) => `${items} ${unit}${items === 1 ? "" : "s"} ${state}`;
+  const gaps = [...(unmeasured ? [count(unmeasured, "unmeasured")] : []), ...(partial ? [count(partial, "partly measured")] : [])];
+  const nothingMeasured = gaps.length > 0 && !usd && !unpriced;
+  return [formatHonestMoney({ usd: nothingMeasured ? null : usd, unpriced: unpriced || gaps.length }), ...gaps].join(" · ");
 }
 
 export function formatBalance(
@@ -588,6 +604,31 @@ export function drawScrollablePane(
   }
 
   return { maxOffset, clampedOffset };
+}
+
+export function haltProblems(result: unknown): string[] {
+  const answer = (result ?? {}) as Partial<Record<"failed" | "notResumed", { kind: string; title: string; reason?: string; result?: string }[]>>;
+  const say = (items: typeof answer.failed, verb: string) => (items ?? []).map(({ kind, title, reason }) => `Not ${verb}: ${kind} ${title}.${reason ? ` ${reason}` : ""}`);
+  return [...say(answer.failed, "paused"), ...say(answer.notResumed?.filter(item => item.result ? item.result !== "kept" : !item.reason?.includes("kept this paused")), "resumed")];
+}
+
+export function drawScrolledPane(grid: CellGrid, rect: Rect, lines: readonly StyledLine[], ctx: InspectorRenderContext): void {
+  const { maxOffset, clampedOffset } = drawScrollablePane(grid, rect, lines, ctx.scroll?.offset ?? 0, ctx.theme);
+  if (ctx.scroll) Object.assign(ctx.scroll, { offset: clampedOffset, maxOffset, rows: rect.height });
+}
+
+export function pendingText(ctx: InspectorRenderContext): string {
+  return ctx.inspectorData?.notice ? "Not loaded." : "Loading…";
+}
+
+export function drawDetailNotice(grid: CellGrid, rect: Rect, ctx: InspectorRenderContext): Rect {
+  const notice = ctx.inspectorData?.notice;
+  if (!notice || rect.height < 2) return rect;
+  const width = Math.max(1, rect.width - 2);
+  const rows = wrapWidth(sanitizeControlChars(notice), width).slice(0, Math.min(3, rect.height - 1));
+  fillRect(grid, { ...rect, height: rows.length }, ctx.theme.styles.needsYou);
+  rows.forEach((row, index) => drawText(grid, rect.x + 1, rect.y + index, row, ctx.theme.styles.needsYou, width));
+  return { ...rect, y: rect.y + rows.length, height: rect.height - rows.length };
 }
 
 export function renderBriefSectionsToLines(

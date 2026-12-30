@@ -3,6 +3,7 @@ import { createInputDecoder } from "../input/decoder.js";
 import type { InputEvent } from "../input/types.js";
 import type { CellGrid } from "../render/cell.js";
 import { DoubleBuffer, FrameScheduler, type CursorDirective, type EmitColorDepth } from "../render/diff.js";
+import { workbenchFrameLayout } from "../render/layout.js";
 import { XtermPane } from "../render/xterm-pane.js";
 import { ComposerController, type ComposerState, type DraftStoreAdapter } from "../state/composer.js";
 import { activeQueueDecision, answerRevision, DECISION_DRIFT_NOTICE, decisionTargetKey } from "../state/decision-queue.js";
@@ -25,13 +26,17 @@ import {
 } from "../terminal/probe.js";
 import { resolveTheme, type Theme, type ThemePreference } from "../theme/tokens.js";
 import type { FrameRenderOutput } from "../views/frame.js";
-import type { InspectorDataBundle, TeamInspectorData } from "../views/inspector-helpers.js";
+import { haltProblems, type InspectorDataBundle, type PaneScroll } from "../views/inspector-helpers.js";
+import { TEAM_BOARD_SPLIT_WIDTH } from "../views/team.js";
 import type { BoardItemMeta, HostStatusSummary, SwarmRenderData, ViewRenderContext } from "../views/view-types.js";
 import { createWorkbenchScreenRenderer } from "../views/workbench-screen.js";
 import { DecisionFrames, resolveUncertainReceipt, type DecisionFrame, type DrawnDecision } from "./decision-frames.js";
+import { DetailLoader } from "./detail-loader.js";
+import { mapSession } from "./detail-mapping.js";
 import {
   adaptInputEvent, selectedBoardItem, type AdaptedRuntimeEffect,
 } from "./key-adapter.js";
+import { PaneScroller } from "./pane-scroll.js";
 import {
   activeComposerScopeKey,
   defaultOpenPager,
@@ -39,7 +44,6 @@ import {
   extractPagerDocument,
   formatExitReceipt,
   formatRunnerClock,
-  mapRawTeamToInspectorData,
   parseThemeEnv,
   readErrorText,
   readHttpErrorStatus,
@@ -73,6 +77,7 @@ export interface WorkbenchRenderContext {
   xtermPanes?: ReadonlyMap<string, XtermPane>;
   host?: HostStatusSummary;
   inspectorData?: InspectorDataBundle;
+  scroll?: PaneScroll;
   boardMeta?: ReadonlyMap<string, BoardItemMeta>;
   boardPreviewOpen?: boolean;
   swarmData?: SwarmRenderData;
@@ -104,7 +109,6 @@ export interface WorkbenchRunnerOptions {
   activeProjectId?: string | null;
   projects?: ProjectGroupSummary[];
   hostLabel?: string;
-  inspectorData?: InspectorDataBundle;
   themePreference?: ThemePreference;
   mouse?: boolean;
   renderer?: WorkbenchScreenRenderer;
@@ -228,11 +232,8 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   const xtermPanes = new Map<string, XtermPane>();
   const previewState: { sessionId: string | null; abort: AbortController | null } = { sessionId: null, abort: null };
   const previewSource = options.previewSource ?? createStreamXtermPreviewSource(options.api);
-  const teamDetailCache = new Map<string, TeamInspectorData>();
-  const teamDetailInFlight = new Set<string>();
-  if (options.inspectorData?.team) {
-    teamDetailCache.set(options.inspectorData.team.id, options.inspectorData.team);
-  }
+  const paneScroller = new PaneScroller();
+  const details = new DetailLoader(options.api, () => scheduler.requestFrame());
 
   let composerScopeKey = activeComposerScopeKey(state);
   let composer = new ComposerController({ store: options.draftStoreFactory?.(composerScopeKey), generateRequestId: generateId });
@@ -241,23 +242,8 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   const currentRows = () => Math.max(6, Math.trunc(stdout.rows || 24));
   const buffer = new DoubleBuffer(currentCols(), currentRows());
 
-  const activeTeamDetail = (): TeamInspectorData | undefined => {
-    const deep = currentDeepView(state);
-    if (deep?.kind !== "team") return options.inspectorData?.team;
-    return teamDetailCache.get(deep.teamId)
-      ?? (options.inspectorData?.team?.id === deep.teamId ? options.inspectorData.team : undefined);
-  };
-
-  const buildInspectorData = (): InspectorDataBundle | undefined => {
-    const team = activeTeamDetail();
-    if (!team && !options.inspectorData) return undefined;
-    if (!team) return options.inspectorData;
-    return { ...options.inspectorData, team };
-  };
-
   const buildCurrentRenderContext = (): WorkbenchRenderContext => {
     const composerState = composer.getState();
-    const inspectorData = buildInspectorData();
     return {
       state,
       needsDecisionNotice: decisionFrames.needsNotice,
@@ -266,7 +252,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
       nowMs: now(),
       xtermPanes,
       ...(options.hostLabel ? { host: { hostName: options.hostLabel } } : {}),
-      ...(inspectorData ? { inspectorData } : {}),
+      inspectorData: details.data(state),
     };
   };
 
@@ -274,7 +260,10 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     if (exited || suspended) return;
     const w = currentCols(), h = currentRows();
     if (buffer.width !== w || buffer.height !== h) buffer.resize(w, h);
-    const ctx = buildCurrentRenderContext();
+    const { body } = workbenchFrameLayout({ width: w, height: h }, { railOpen: state.railVisible });
+    if (syncEngine) details.show(state, state.teamView.detailOpen || body.width >= TEAM_BOARD_SPLIT_WIDTH);
+    syncXtermPreviewSubscription();
+    const ctx = { ...buildCurrentRenderContext(), scroll: paneScroller.forFrame(state) };
     const rendered = renderer(buffer.back, ctx);
     const cursor: CursorDirective = rendered.cursor
       ? { x: rendered.cursor.x, y: rendered.cursor.y, visible: true }
@@ -366,24 +355,8 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     if (options.syncEnabled === false) return;
     try {
       const result = await options.api.json<{ sessions?: SessionSummary[] }>("/sessions", undefined, loopAbort.signal);
-      if (!exited && Array.isArray(result?.sessions)) dispatch({ type: "sessions-snapshot", items: result.sessions });
+      if (!exited && Array.isArray(result?.sessions)) dispatch({ type: "sessions-snapshot", items: result.sessions.map(mapSession) });
     } catch { return; }
-  };
-
-  const ensureTeamDetailLoaded = (teamId: string) => {
-    if (options.syncEnabled === false || teamDetailCache.has(teamId) || teamDetailInFlight.has(teamId)) return;
-    teamDetailInFlight.add(teamId);
-    void options.api.json<unknown>(`/teams/${encodeURIComponent(teamId)}`, undefined, loopAbort.signal).then((raw) => {
-      if (exited) return;
-      const mapped = mapRawTeamToInspectorData(raw, teamId);
-      if (mapped) {
-        teamDetailCache.set(teamId, mapped);
-        syncXtermPreviewSubscription();
-        scheduler.requestFrame();
-      }
-    }).catch(() => {}).finally(() => {
-      teamDetailInFlight.delete(teamId);
-    });
   };
 
   let lastSyncContextSig = JSON.stringify(deriveSyncContext(state));
@@ -398,7 +371,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
       onMissionProgress: (_missionId, page) => dispatch({ type: "mission-progress-received", page }),
       onTeamEntries: (teamId, cache) => dispatch({ type: "team-entries-synced", teamId, entries: cache.entries, cursor: cache.cursor, ticks: cache.ticks }),
       onResources: resources => dispatch({ type: "system-resources-snapshot", resources }),
-      onSseUpdate: update => { if (update.topic === "sessions") void refreshSessions(); scheduler.requestFrame(); },
+      onSseUpdate: update => { if (update.topic === "sessions") void refreshSessions(); details.live(update); scheduler.requestFrame(); },
     },
   });
 
@@ -416,9 +389,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     if (deep?.kind === "session" && state.sessions.activeTab === "terminal") {
       desired = deep.sessionId;
     } else if (deep?.kind === "team" && state.teamView.tab === "live") {
-      const teamDetail = activeTeamDetail();
-      if (!teamDetail) ensureTeamDetailLoaded(deep.teamId);
-      desired = resolveTeamMemberSessionId(teamDetail, state.teamView.selectedMemberId);
+      desired = resolveTeamMemberSessionId(details.data(state).team, state.teamView.selectedMemberId);
     }
     if (desired === previewState.sessionId) return;
     previewState.abort?.abort();
@@ -445,11 +416,16 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
       if (entry.path.startsWith("/sessions/")) {
         const receipt = result as { state?: unknown; result?: unknown } | undefined;
         if (receipt?.state === "uncertain") throw new Error("Delivery is uncertain. Check the terminal before you answer again.");
-        if (receipt?.result === "changed") throw Object.assign(new Error("The request changed before your answer landed. Nothing was selected."), { status: 409 });
+        const unsettled = receipt?.result === "changed" ? "The request changed before your answer landed. Nothing was selected."
+          : receipt?.result === "still-open" ? "The request is still open. Check the terminal."
+          : receipt?.result === "refused" ? "The agent did not accept the answer. Check the terminal." : null;
+        if (unsettled) throw Object.assign(new Error(unsettled), { status: 409 });
       }
       dispatchedAttempts.delete(entry.targetKey);
       if (composerRequestTargets.delete(entry.requestId)) composer.confirmDelivered(entry.requestId);
       dispatch({ type: "mutation-resolve", targetKey: entry.targetKey, requestId: entry.requestId, now: now(), result });
+      details.clear();
+      const problems = entry.kind === "halt" ? haltProblems(result).length : 0;
       if (entry.kind === "decision-answer" || entry.kind === "session-answer") {
         if (entry.targetKey.startsWith("decision:")) {
           const decisionKey = entry.targetKey.slice(9);
@@ -461,7 +437,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
           }
         }
         setStatus(entry.path.endsWith("/input") ? `Delivered to terminal ${formatRunnerClock(now())} · agent execution unconfirmed` : "Answer submitted.");
-      } else setStatus(`Confirmed (${entry.requestId.slice(0, 8)}).`);
+      } else setStatus(`Confirmed (${entry.requestId.slice(0, 8)}).${problems ? ` ${problems} did not follow the halt change. System, Fuse & Halt lists them.` : ""}`);
       scheduler.requestFrame();
     }).catch((error) => {
       if (exited || loopAbort.signal.aborted) return;
@@ -496,7 +472,6 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         syncEngine.setContext(nextSyncContext);
       }
     }
-    syncXtermPreviewSubscription();
     for (const entry of Object.values(state.mutations.entries)) {
       if (entry.state === "in-flight") dispatchMutationNetwork(entry);
     }
@@ -652,7 +627,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
       const gate = canPerformMutation(state, "fuse");
       if (!gate.allowed) { setStatus(gate.reason ?? "Fuse close blocked."); return; }
       const body = payload.scope === "project" && typeof payload.projectId === "string" ? { scope: "project", projectId: payload.projectId } : { scope: "host" };
-      void options.api.json("/fuse/close", body, loopAbort.signal, undefined, "POST").then(() => setStatus("Spend fuse close requested."), err => setStatus(readErrorText(err)));
+      void options.api.json("/fuse/close", body, loopAbort.signal, undefined, "POST").then(() => { details.clear(); setStatus("Spend fuse close requested."); }, err => setStatus(readErrorText(err)));
       return;
     }
     if (overlay.actionTag === "halt-engage" || overlay.actionTag === "halt-release") {
@@ -811,9 +786,12 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         dispatch({ type: "push-overlay", overlay: { kind: "confirm", id: `withdraw:${deep.teamId}:${state.teamView.selectedEntryId}`, title: "Withdraw Blackboard Entry", message: `Withdraw entry ${state.teamView.selectedEntryId.slice(0, 8)}? Press Enter to confirm or Esc to cancel.`, typedPhrase: "", actionTag: "entry-withdraw", payload: { teamId: deep.teamId, entryId: state.teamView.selectedEntryId } } });
         return;
       }
+      case "pane-scroll":
+        if (!paneScroller.move(state, effect.direction, effect.step) && effect.otherwise) dispatch(effect.otherwise);
+        return;
       case "brief-refresh": runSlashInput("/brief refresh"); return;
       case "team-member-step": {
-        const loadedMembers = activeTeamDetail()?.members?.map(m => m.memberId) ?? [];
+        const loadedMembers = details.data(state).team?.members?.map(m => m.memberId) ?? [];
         const members = loadedMembers.length > 0
           ? loadedMembers
           : [...new Set(state.teamView.entries.map(e => e.authorMemberId).filter((v): v is string => Boolean(v)))];
@@ -839,7 +817,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
       case "handoff-pty": {
         const deep = currentDeepView(state);
         const teamSessionId = deep?.kind === "team"
-          ? resolveTeamMemberSessionId(activeTeamDetail(), state.teamView.selectedMemberId)
+          ? resolveTeamMemberSessionId(details.data(state).team, state.teamView.selectedMemberId)
           : null;
         const req = effect.request
           ?? (deep?.kind === "session" ? { sessionId: deep.sessionId, reason: "attach" as const }
@@ -897,7 +875,6 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   if (state.activeWorkspace === "sessions" || initialDeep?.kind === "session") {
     void refreshSessions();
   }
-  syncXtermPreviewSubscription();
   scheduler.requestFrame();
   scheduler.flushNow();
 
@@ -907,6 +884,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     clearEscapeTimer();
     options.signal?.removeEventListener("abort", onExternalAbort);
     syncEngine?.stop();
+    details.clear();
     previewState.abort?.abort();
     previewState.abort = null;
     for (const pane of xtermPanes.values()) pane.dispose();

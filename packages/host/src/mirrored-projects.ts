@@ -170,4 +170,30 @@ export class MirroredProjects {
     this.config.projects.splice(this.config.projects.indexOf(project), 1);
     return { id: project.id, name: project.name, path: project.path };
   }
+
+  ensureForgotten(id: string): boolean {
+    const entry = this.entries.find(value => value.id === id);
+    const projectIndex = this.config.projects.findIndex(value => value.id === id);
+    if (!entry && projectIndex < 0) return false;
+    if (projectIndex >= 0) {
+      const project = this.config.projects[projectIndex]!;
+      if (this.config.sync?.sharedGroup) {
+        try {
+          const info = lstatSync(project.path);
+          if (info.isDirectory() && !info.isSymbolicLink()) chmodDirectoryNoFollow(project.path, 0o2750);
+        } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      }
+    }
+    let changed = false;
+    if (entry && !entry.forgotten) {
+      entry.forgotten = true;
+      try { this.persist(); } catch (error) { delete entry.forgotten; throw error; }
+      changed = true;
+    }
+    if (projectIndex >= 0) {
+      this.config.projects.splice(projectIndex, 1);
+      changed = true;
+    }
+    return changed;
+  }
 }

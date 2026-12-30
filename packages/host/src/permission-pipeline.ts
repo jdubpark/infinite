@@ -155,6 +155,7 @@ export interface HostPermissionPipelineOptions {
   halted?: (projectId: string) => boolean;
   haltEpoch?: (projectId: string) => string | undefined;
   audit?: AuditChainPort | undefined;
+  enrollmentEpoch?: (projectId: string) => string | undefined;
   now?: () => number;
 }
 
@@ -166,6 +167,7 @@ export class HostPermissionPipeline implements PermissionPipeline {
   private readonly state: PermissionPipelineState;
   private readonly haltedOf: ((projectId: string) => boolean) | undefined;
   private readonly haltEpochOf: ((projectId: string) => string | undefined) | undefined;
+  private enrollmentEpochOf: ((projectId: string) => string | undefined) | undefined;
   private readonly clock: () => number;
   private readonly audit: AuditChainPort | undefined;
   private readonly inFlight = new Map<string, { taskId: string; work: Promise<PermissionOutcome> }>();
@@ -178,14 +180,23 @@ export class HostPermissionPipeline implements PermissionPipeline {
     this.state = options.state;
     this.haltedOf = options.halted;
     this.haltEpochOf = options.haltEpoch;
+    this.enrollmentEpochOf = options.enrollmentEpoch;
     this.clock = options.now ?? Date.now;
     this.audit = options.audit;
+  }
+
+  useEnrollmentEpoch(fn: (projectId: string) => string | undefined): void {
+    this.enrollmentEpochOf = fn;
   }
 
   private inForce(coverage: Covered): Covered | undefined {
     const epoch = this.haltEpochOf ? this.haltEpochOf(coverage.projectId) : null;
     if (epoch === undefined) return undefined;
-    return { ...coverage, authorityHash: sha256(["permission-authority", coverage.authorityHash, this.core.binding(), epoch]) };
+    const enrollmentEpoch = this.enrollmentEpochOf ? this.enrollmentEpochOf(coverage.projectId) : null;
+    if (enrollmentEpoch === undefined) return undefined;
+    const parts: unknown[] = ["permission-authority", coverage.authorityHash, this.core.binding(), epoch];
+    if (enrollmentEpoch !== null) parts.push(enrollmentEpoch);
+    return { ...coverage, authorityHash: sha256(parts) };
   }
 
   private read(request: PermissionRequest, coverage: Covered): Reading {

@@ -33,6 +33,7 @@ import { MissionReview, type MissionReviewRecord, type ReviewDirection, type Rev
 import { CoordinatorContextReadTracker, readSessionPromptContext, sameRealPath, reconcileDeliveredUnapplied, returnConsumedMessages, selectCoordinatorContinuation, settleCoordinatorReport, settleUnappliedConsumed, type DeliveredUnappliedBatch } from "./mission-coordinator.js";
 
 export type ProjectGroupLookup = { get(id: string): ProjectGroup };
+export type MissionAuthorize = () => void | (() => void) | Promise<void | (() => void)>;
 
 type Action = { requestId: string; revision: number };
 type Attempt = { memberId: string; sessionId: string; revision: number; prompt: string; cursor: number; stopRequestId: string; status: "queued" | "running" | "reported" | "stopped"; report?: RecordedMissionReport; startedAt?: string;
@@ -286,11 +287,19 @@ export class MissionService {
       return ids;
     } catch { return undefined; }
   }
-  create(input: CreateMission, originalInput?: CreateMission, origin?: MissionOrigin, authorize?: () => void) {
+  private async withAuth<T>(authorize: MissionAuthorize | undefined, run: () => T | Promise<T>): Promise<T> { const release = await authorize?.(); try { return await run(); } finally { if (typeof release === "function") release(); } }
+  private withActionAuth<T>(stored: Stored, action: string, body: Action & object, authorize: MissionAuthorize | undefined, run: () => T): Promise<T | Mission> {
+    return this.withAuth(authorize, () => {
+      const prior = stored.receipts[body.requestId];
+      if (!prior) return run();
+      if (prior !== receiptDigest({ action, ...body })) throw new TeamError(409, "request-conflict", "This request ID belongs to a different mission action.");
+      return this.view(stored);
+    });
+  }
+  create(input: CreateMission, originalInput?: CreateMission, origin?: MissionOrigin, authorize?: MissionAuthorize) {
     const request = createMissionSchema.parse(input);
     const originalFingerprint = originalInput && digest(createMissionSchema.parse(originalInput));
-    return this.pendingCreates.track(request.requestId, () => this.pendingProjectIds(request), this.enqueue(request.requestId, () => {
-      authorize?.();
+    return this.pendingCreates.track(request.requestId, () => this.pendingProjectIds(request), this.enqueue(request.requestId, () => this.withAuth(authorize, () => {
       const replayed = this.replayCreate(request);
       if (replayed) return replayed;
       const fingerprint = digest(request);
@@ -338,7 +347,7 @@ export class MissionService {
       this.records.set(stored.mission.id, stored);
       try { this.save(stored); } catch (error) { if (!(error instanceof SealedDirectorySyncError)) { this.records.delete(stored.mission.id); this.saved.delete(stored.mission.id); } throw error; }
       return this.view(stored);
-    }));
+    })));
   }
   private missionFolder(id: string, repos: MissionPromptRepo[]) {
     const workspaceDir = this.config.teams!.workspaceDir;
@@ -352,29 +361,21 @@ export class MissionService {
     return folder;
   }
 
-  private authorizeAndCheckReplay(stored: Stored, action: string, body: Action & object, authorize?: () => void) {
-    authorize?.();
-    const prior = stored.receipts[body.requestId];
-    if (!prior) return false;
-    if (prior !== receiptDigest({ action, ...body })) throw new TeamError(409, "request-conflict", "This request ID belongs to a different mission action.");
-    return true;
-  }
   private admit(stored: Stored, action: string, body: Action & object) {
     if (body.revision !== stored.mission.revision) throw new TeamError(409, "stale-mission-revision", "The mission changed. Refresh it before sending this action.");
     stored.receipts[body.requestId] = receiptDigest({ action, ...body });
     stored.mission.revision++;
   }
-  pause(id: string, input: Action, reason?: string, source?: MissionInputSource, authorize?: () => void) {
+  pause(id: string, input: Action, reason?: string, source?: MissionInputSource, authorize?: MissionAuthorize) {
     const body = { ...missionActionSchema.parse(input), ...(reason === undefined ? {} : { reason }), ...(source === undefined ? {} : { source }) };
     return this.action(id, "pause", body, authorize);
   }
-  resume(id: string, input: Action, source?: MissionInputSource, authorize?: () => void) { return this.action(id, "resume", { ...missionActionSchema.parse(input), ...(source === undefined ? {} : { source }) }, authorize); }
-  cancel(id: string, input: Action, source?: MissionInputSource, authorize?: () => void) { return this.action(id, "cancel", { ...missionActionSchema.parse(input), ...(source === undefined ? {} : { source }) }, authorize); }
-  extend(id: string, input: { requestId: string; revision: number; minutes: number }, authorize?: () => void): ReturnType<MissionService["resume"]> {
+  resume(id: string, input: Action, source?: MissionInputSource, authorize?: MissionAuthorize) { return this.action(id, "resume", { ...missionActionSchema.parse(input), ...(source === undefined ? {} : { source }) }, authorize); }
+  cancel(id: string, input: Action, source?: MissionInputSource, authorize?: MissionAuthorize) { return this.action(id, "cancel", { ...missionActionSchema.parse(input), ...(source === undefined ? {} : { source }) }, authorize); }
+  extend(id: string, input: { requestId: string; revision: number; minutes: number }, authorize?: MissionAuthorize): ReturnType<MissionService["resume"]> {
     const body = missionExtendSchema.parse(input);
-    return this.enqueue(id, () => {
+    return this.enqueue(id, () => this.withActionAuth(this.record(id), "extend", body, authorize, () => {
       const stored = this.record(id), mission = stored.mission;
-      if (this.authorizeAndCheckReplay(stored, "extend", body, authorize)) return this.view(stored);
       const deadlineBlocked = mission.status === "blocked" && mission.stopReason === "deadline";
       if (!(live.has(mission.status) || mission.status === "paused" || deadlineBlocked))
         throw new TeamError(409, "mission-not-extendable", "Only a running mission, or one stopped by its time limit, can be extended.");
@@ -397,13 +398,12 @@ export class MissionService {
       }
       this.event(stored, `The owner extended the time limit by ${body.minutes} minutes; the mission now stops at ${utcMinute(mission.deadlineAt)}.`);
       this.save(stored); return this.view(stored);
-    });
+    }));
   }
-  private action(id: string, action: "pause" | "resume" | "cancel", body: Action & { reason?: string; source?: MissionInputSource }, authorize?: () => void) {
+  private action(id: string, action: "pause" | "resume" | "cancel", body: Action & { reason?: string; source?: MissionInputSource }, authorize?: MissionAuthorize) {
     const reason = body.reason;
-    return this.enqueue(id, () => {
+    return this.enqueue(id, () => this.withActionAuth(this.record(id), action, body, authorize, () => {
       const stored = this.record(id), mission = stored.mission;
-      if (this.authorizeAndCheckReplay(stored, action, body, authorize)) return this.view(stored);
       if (action === "pause" && !live.has(mission.status)) throw new TeamError(409, "mission-not-running", "Only a running mission can be paused.");
       if (action === "resume" && mission.status !== "paused") throw new TeamError(409, "mission-not-paused", "Only a paused mission can resume.");
       if (action === "resume" && typeof body.source === "object" && (stored.ownerHalt || this.fuse?.held?.(mission.repoProjectIds)))
@@ -428,7 +428,7 @@ export class MissionService {
       }
       this.event(stored, action === "pause" && reason ? `Mission paused: ${reason}` : `Mission ${action === "pause" ? "paused" : action === "resume" ? "resumed" : "cancelled"}${body.source ? ` by ${inputSourceLabel(body.source)}` : ""}.`);
       this.save(stored); return this.view(stored);
-    });
+    }));
   }
   haltPause(mark: HaltMark, covers: HaltCovers): Promise<HaltOutcome[]> {
     const task: Promise<HaltOutcome[]> = pauseWithPendingCreates<HaltOutcome>(this.pendingCreates, this.records, covers, id => this.enqueue(id, () => {
@@ -500,11 +500,10 @@ export class MissionService {
     })));
     return outcomes.filter((item): item is HaltOutcome => item !== undefined);
   }
-  steer(id: string, input: Action & { text: string }, source?: MissionInputSource, authorize?: () => void) {
+  steer(id: string, input: Action & { text: string }, source?: MissionInputSource, authorize?: MissionAuthorize) {
     const body = { ...missionTextSchema.parse(input), ...(source === undefined ? {} : { source }) };
-    return this.enqueue(id, () => {
+    return this.enqueue(id, () => this.withActionAuth(this.record(id), "steer", body, authorize, () => {
       const stored = this.record(id), mission = stored.mission;
-      if (this.authorizeAndCheckReplay(stored, "steer", body, authorize)) return this.view(stored);
       if (!live.has(mission.status)) throw new TeamError(409, "mission-not-running", "Resume the mission before sending direction, or start a new mission if it has stopped.");
       if (steeringFull(mission, body.text))
         throw new TeamError(409, "mission-steering-limit", "Start a new mission with consolidated directions.");
@@ -516,14 +515,13 @@ export class MissionService {
         ? "Owner direction recorded from Slack for the coordinator. Subtasks started later include it; the coordinator decides whether to forward it to running ones."
         : "Owner direction recorded for the coordinator. Subtasks started later include it; the coordinator decides whether to forward it to running ones.");
       this.save(stored); return this.view(stored);
-    });
+    }));
   }
   reviewDirection(id: string, direction: ReviewDirection) { return this.review.direct(id, direction); }
-  answer(id: string, decisionId: string, input: Action & { text: string }, source?: MissionInputSource, authorize?: () => void) {
+  answer(id: string, decisionId: string, input: Action & { text: string }, source?: MissionInputSource, authorize?: MissionAuthorize) {
     const body = { ...missionTextSchema.parse(input), ...(source === undefined ? {} : { source }) };
-    return this.enqueue(id, () => {
+    return this.enqueue(id, () => this.withActionAuth(this.record(id), `answer:${decisionId}`, body, authorize, () => {
       const stored = this.record(id), mission = stored.mission;
-      if (this.authorizeAndCheckReplay(stored, `answer:${decisionId}`, body, authorize)) return this.view(stored);
       const decision = mission.decisions.find(item => item.id === decisionId);
       if (!decision) throw new TeamError(404, "decision-not-found", "This decision does not exist.");
       if (decision.answer) throw new TeamError(409, "decision-answered", "This decision already has an answer.");
@@ -548,7 +546,7 @@ export class MissionService {
       }
       this.settle(stored);
       this.save(stored); return this.view(stored);
-    });
+    }));
   }
 
   start() {

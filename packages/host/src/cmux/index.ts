@@ -1,4 +1,5 @@
 import { ProjectContexts } from "../project-context.js";
+import { acquireAndVerifyLaunchSink, persistSessionProvenanceToLedger, prepareSessionProvenance, type PreparedSessionProvenance, type SessionAuthorityDeps } from "../authority/session-provenance.js";
 import { assertFreshNativeContext } from "../context-continuation.js";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync } from "node:fs";
@@ -66,6 +67,7 @@ function parseStoredCmux(raw: unknown): Stored {
 export class CmuxSessions {
   private readonly client: CmuxClient;
   private readonly projectContexts: ProjectContexts;
+  private authority?: SessionAuthorityDeps;
   private readonly directory: string;
   private readonly records = new Map<string, Stored>();
   private readonly journals = new Map<string, Journal>();
@@ -94,6 +96,10 @@ export class CmuxSessions {
         catch { stored.recordingError = true; }
       } catch { this.unreadable.add(id); }
     }
+  }
+
+  useAuthority(authority: SessionAuthorityDeps): void {
+    this.authority = authority;
   }
 
   private serialize<T>(operation: () => Promise<T> | T, observation?: string): Promise<T> {
@@ -502,27 +508,53 @@ export class CmuxSessions {
       if (!this.available) throw new CmuxError("cmux-unavailable");
       if ([...this.records.values()].filter((row) => ["running", "starting"].includes(row.session.status)).length >= this.config.maxSessions) throw new CmuxError("session-limit");
       if (request.nativeArgs) assertFreshNativeContext(request.provider, request.nativeArgs);
-      const context = this.projectContexts.snapshot(project.id);
-      const record = this.newRecord(request.provider as CmuxProvider, projectCwd(project.path, request.cwd), request.title, request.requestId);
-      if (!record) throw new CmuxError("unknown-project");
-      record.session.initialPrompt = request.prompt;
-      record.session.projectId = project.id;
-      record.session.projectRoot = context.root;
-      record.session.contextVersion = context.version;
-      record.session.contextSources = context.sources;
-      record.session.contextLinksVersion = context.linksVersion;
-      record.session.context = context.text;
-      record.session.nativeArgs = request.nativeArgs;
-      record.creation = { digest: fingerprint, state: "uncertain" };
-      record.launchId = randomUUID();
-      record.launchedAt = Date.now();
-      const prompt = request.nativeArgs !== undefined ? "" : [record.session.context ? `Shared project context (version ${record.session.contextVersion}, provided by the owner):\n${record.session.context}` : "", request.prompt].filter(Boolean).join("\n\n");
-      const argv = [...profile.args, ...(request.nativeArgs ?? []), ...(prompt ? [prompt.startsWith("-") ? ` ${prompt}` : prompt] : [])];
-      await this.launch(record, profile.command, argv);
-      record.creation.state = "delivered";
-      this.save(record);
-      await this.refresh(record.session.id);
-      return { ...record.session, ...this.state(record) };
+      let preparedProvenance: PreparedSessionProvenance | undefined;
+      let context;
+      if (this.authority) {
+        const built = prepareSessionProvenance({
+          authority: this.authority,
+          projectContexts: this.projectContexts,
+          projectId: project.id,
+          automatic: false,
+          kind: "session-launch",
+        });
+        context = built.context;
+        preparedProvenance = built.prepared;
+      } else {
+        context = this.projectContexts.snapshot(project.id);
+      }
+      const permit = this.authority && preparedProvenance
+        ? await acquireAndVerifyLaunchSink(this.authority, preparedProvenance)
+        : undefined;
+      try {
+        const record = this.newRecord(request.provider as CmuxProvider, projectCwd(project.path, request.cwd), request.title, request.requestId);
+        if (!record) throw new CmuxError("unknown-project");
+        record.session.initialPrompt = request.prompt;
+        record.session.projectId = project.id;
+        record.session.projectRoot = context.root;
+        record.session.contextVersion = context.version;
+        record.session.contextSources = context.sources;
+        record.session.contextLinksVersion = context.linksVersion;
+        record.session.context = context.text;
+        record.session.nativeArgs = request.nativeArgs;
+        if (preparedProvenance) {
+          record.session.authorityStamp = preparedProvenance.authorityStamp;
+          record.session.provenance = preparedProvenance.persisted;
+        }
+        record.creation = { digest: fingerprint, state: "uncertain" };
+        record.launchId = randomUUID();
+        record.launchedAt = Date.now();
+        const prompt = request.nativeArgs !== undefined ? "" : [record.session.context ? `Shared project context (version ${record.session.contextVersion}, provided by the owner):\n${record.session.context}` : "", request.prompt].filter(Boolean).join("\n\n");
+        const argv = [...profile.args, ...(request.nativeArgs ?? []), ...(prompt ? [prompt.startsWith("-") ? ` ${prompt}` : prompt] : [])];
+        await this.launch(record, profile.command, argv);
+        record.creation.state = "delivered";
+        this.save(record);
+        persistSessionProvenanceToLedger(this.authority, "session", record.session.id, record.session.provenance);
+        await this.refresh(record.session.id);
+        return { ...record.session, ...this.state(record) };
+      } finally {
+        permit?.release();
+      }
     });
   }
 

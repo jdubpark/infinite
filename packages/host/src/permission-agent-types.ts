@@ -130,6 +130,7 @@ export interface PermissionDecideOptions {
 
 export interface PermissionPipeline {
   serves(projectId: string): PermissionServed;
+  useEnrollmentEpoch?(fn: (projectId: string) => string | undefined): void;
   relayHistoryClean?(previous: readonly string[]): boolean;
   relayPublicationClear?(projectId: string, taskId: string): boolean;
   relayAuthority?(projectId: string, previous: readonly string[]): string | undefined;

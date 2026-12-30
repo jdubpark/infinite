@@ -1,3 +1,4 @@
+import { AuthorityFenceError } from "./authority/types.js";
 import { inputSourceLabel, decisionAnswerLabel, decisionAuthorityQuestion } from "./team-types.js";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync } from "node:fs";
@@ -612,27 +613,48 @@ export class LinearService {
     const result = z.object({ success: z.literal(true), comment: commentSchema }).parse(data.commentCreate);
     verify(result.comment);
   }
-  request(operationName: string, query: string, variables: unknown): Promise<Record<string, unknown>> {
-    return this.graphql(operationName, query, variables);
+  request(
+    operationName: string,
+    query: string,
+    variables: unknown,
+    signal?: AbortSignal,
+    beforeSend?: () => AbortSignal | undefined | Promise<AbortSignal | undefined>,
+  ): Promise<Record<string, unknown>> {
+    return this.graphql(operationName, query, variables, true, undefined, signal, beforeSend);
   }
-  private async graphql(operationName: string, query: string, variables: unknown, shared = true, delivery?: { sent: boolean; answered: boolean }): Promise<Record<string, unknown>> {
-    if (this.closed) throw new LinearFailure();
+  private async graphql(
+    operationName: string,
+    query: string,
+    variables: unknown,
+    shared = true,
+    delivery?: { sent: boolean; answered: boolean },
+    externalSignal?: AbortSignal,
+    beforeSend?: () => AbortSignal | undefined | Promise<AbortSignal | undefined>,
+  ): Promise<Record<string, unknown>> {
+    if (this.closed || externalSignal?.aborted) throw new LinearFailure();
     const remaining = this.retryUntil - Date.now();
     if (remaining > 0) throw new LinearFailure(remaining, this.retryUntil);
     const api = this.config.linear;
     if (!api) throw new LinearFailure();
     const url = new URL(api.endpoint ?? endpoint);
     if (url.href !== endpoint && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) throw new LinearFailure();
-    let token: string;
-    try { token = readFileSync(api.apiKeyFile, "utf8").trim(); } catch { throw new LinearFailure(); }
-    if (!token || token.length > 8192 || /\s/.test(token)) throw new LinearFailure();
-    const admission = await this.admit(shared);
-    const controller = new AbortController(); this.requests.add(controller);
-    const timeout = setTimeout(() => controller.abort(), 10000); timeout.unref();
+    const admission = await this.admit(shared, externalSignal);
+    let controller: AbortController | undefined;
+    let timeout: NodeJS.Timeout | undefined;
     try {
+      if (this.closed || externalSignal?.aborted) throw new LinearFailure();
+      const sendSignal = (await beforeSend?.()) ?? externalSignal;
+      if (this.closed || sendSignal?.aborted) throw new LinearFailure();
+      let token: string;
+      try { token = readFileSync(api.apiKeyFile, "utf8").trim(); } catch { throw new LinearFailure(); }
+      if (!token || token.length > 8192 || /\s/.test(token)) throw new LinearFailure();
+      if (this.closed || sendSignal?.aborted) throw new LinearFailure();
+      controller = new AbortController(); this.requests.add(controller);
+      timeout = setTimeout(() => controller!.abort(), 10000); timeout.unref();
+      const signal = sendSignal ? AbortSignal.any([controller.signal, sendSignal]) : controller.signal;
       if (delivery) delivery.sent = true;
       this.tally(1, 0);
-      const response = await fetch(url, { method: "POST", redirect: "error", signal: controller.signal,
+      const response = await fetch(url, { method: "POST", redirect: "error", signal,
         headers: { Authorization: token, "Content-Type": "application/json" }, body: JSON.stringify({ operationName, query, variables }) });
       const seen = this.observe(response, operationName);
       const reader = response.body?.getReader();
@@ -664,12 +686,15 @@ export class LinearService {
       }
       this.answered(admission.probe);
       return body.data;
-    } catch (error) { throw error instanceof LinearFailure ? error : new LinearFailure(); }
-    finally { clearTimeout(timeout); this.requests.delete(controller); admission.release(); }
+    } catch (error) {
+      if (error instanceof AuthorityFenceError) throw error;
+      throw error instanceof LinearFailure ? error : new LinearFailure();
+    }
+    finally { if (timeout) clearTimeout(timeout); if (controller) this.requests.delete(controller); admission.release(); }
   }
-  private async admit(shared: boolean): Promise<{ probe: boolean; release: () => void }> {
+  private async admit(shared: boolean, externalSignal?: AbortSignal): Promise<{ probe: boolean; release: () => void }> {
     for (;;) {
-      if (this.closed) throw new LinearFailure();
+      if (this.closed || externalSignal?.aborted) throw new LinearFailure();
       const remaining = this.retryUntil - Date.now();
       if (remaining > 0) throw new LinearFailure(remaining, this.retryUntil);
       if (!this.recovering) return { probe: false, release: () => {} };
@@ -677,9 +702,30 @@ export class LinearService {
       if (!this.probe) {
         let done!: () => void;
         this.probe = new Promise<void>(resolve => { done = resolve; });
-        return { probe: true, release: () => { this.probe = undefined; done(); } };
+        let released = false;
+        return {
+          probe: true,
+          release: () => {
+            if (released) return;
+            released = true;
+            this.probe = undefined;
+            done();
+          },
+        };
       }
-      await this.probe;
+      if (!externalSignal) {
+        await this.probe;
+      } else {
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => reject(new LinearFailure());
+          if (externalSignal.aborted) { reject(new LinearFailure()); return; }
+          externalSignal.addEventListener("abort", onAbort, { once: true });
+          void this.probe!.then(() => {
+            externalSignal.removeEventListener("abort", onAbort);
+            resolve();
+          });
+        });
+      }
     }
   }
   private answered(probe: boolean) {

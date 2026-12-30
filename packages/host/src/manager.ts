@@ -4,6 +4,17 @@ import { SpriteWorkerStarts } from "./sprites/worker-resume-state.js";
 import type { LaunchOwner } from "./sprites/launch-store.js";
 import type { SpritesService } from "./sprites/service.js";
 import { ProjectContexts } from "./project-context.js";
+import {
+  acquireAndVerifyLaunchSink,
+  assertResumeEnrollmentValid,
+  bindLaunchDigest,
+  persistLaunchSessionProvenance,
+  prepareProvenanceFromPlan,
+  prepareSessionProvenance,
+  type PreparedSessionProvenance,
+  type SessionAuthorityDeps,
+} from "./authority/session-provenance.js";
+import type { PersistedProvenanceState } from "./authority/provenance.js";
 import { prepareAntigravityMissionMcp } from "./antigravity-launch.js";
 import { assertFreshAntigravityProfile, assertFreshNativeContext, launchModel, nativeResumeArgs } from "./context-continuation.js";
 import { handoffNativePrompt, handoffPathsOverlap } from "./handoff-types.js";
@@ -147,7 +158,9 @@ export class Manager {
   private fuse?: FuseGate;
   useFuse(fuse: FuseGate) { this.fuse = fuse; }
   headlessChannel?: Pick<HeadlessPermissionChannel, "admit"> & Partial<Pick<HeadlessPermissionChannel, "primarySocketPath">>;
+  authority?: SessionAuthorityDeps;
   useHeadlessChannel(channel: Pick<HeadlessPermissionChannel, "admit">) { this.headlessChannel = channel; }
+  useAuthority(authority: SessionAuthorityDeps) { this.authority = authority; }
   reserveHandoff(projectId: string) {
     const project = this.config.projects.find(project => project.id === projectId);
     if (!project) throw new ContentError("Handoff project is unavailable");
@@ -791,6 +804,7 @@ export class Manager {
     const project = this.config.projects.find(project => project.id === session.projectId);
     if (!project || (session.projectRoot ? realpathSync(project.path) !== session.projectRoot : session.cwd !== realpathSync(project.path)))
       throw new ContentError("The recorded conversation belongs to a different codebase binding. Start a new session.", 409);
+    if (this.authority) assertResumeEnrollmentValid(this.authority, session);
     const existingReceiptId = this.resumptionReceiptEntry(requestId);
     const receiptFile = join(this.config.stateDir, "resumptions", `${existingReceiptId ?? requestId}.sealed`);
     if (existingReceiptId !== undefined) {
@@ -830,7 +844,7 @@ export class Manager {
     return this.serializeConversation(`${session.provider}:${native.id}`, async () => {
       const existingTarget = this.index.lookup(requestId).existing;
       if (existingTarget && existsSync(join(this.config.stateDir, "sessions", existingTarget, "meta.sealed")))
-        return remember(await this.createOnce(request, false, github));
+        return remember(await this.createOnce(request, false, github, undefined, session.provenance));
       const ids = readdirSync(join(this.config.stateDir, "sessions")).filter(id => /^[a-f0-9-]{36}$/i.test(id) && id.toLowerCase() !== sessionId.toLowerCase());
       const continuations = await Promise.all(ids.map(async id => {
         let candidate: Session;
@@ -849,18 +863,18 @@ export class Manager {
       const live = continuations.filter((candidate): candidate is Session & WorkerState => candidate !== undefined);
       if (live.length > 1) throw new ContentError("Multiple continuations are active. Open an existing session before resuming.");
       if (live[0]) return remember(live[0]);
-      return remember(await this.createOnce(request, false, github));
+      return remember(await this.createOnce(request, false, github, undefined, session.provenance));
     });
   }
-  private async createOnce(request: LaunchRequest, workspaceTrusted = false, github?: SessionGithubOrigin, scope?: TeamLaunchScope) {
+  private async createOnce(request: LaunchRequest, workspaceTrusted = false, github?: SessionGithubOrigin, scope?: TeamLaunchScope, parentProvenance?: PersistedProvenanceState) {
     const reservation = { owned: Boolean(request.team) };
-    try { return await this.createRecorded(request, reservation, workspaceTrusted, github, scope); }
+    try { return await this.createRecorded(request, reservation, workspaceTrusted, github, scope, parentProvenance); }
     catch (error) {
       if (reservation.owned) try { this.fuse?.release(request.requestId); } catch { }
       throw error;
     }
   }
-  private async createRecorded(request: LaunchRequest, reservation: { owned: boolean }, workspaceTrusted: boolean, github?: SessionGithubOrigin, scope?: TeamLaunchScope) {
+  private async createRecorded(request: LaunchRequest, reservation: { owned: boolean }, workspaceTrusted: boolean, github?: SessionGithubOrigin, scope?: TeamLaunchScope, parentProvenance?: PersistedProvenanceState) {
     const sprite = scope?.sprite, plan = scope?.spritePlan;
     if (request.protocol !== undefined && request.transport !== "headless")
       throw new ContentError("Headless protocol requires headless transport", 400);
@@ -938,7 +952,37 @@ export class Manager {
       if (request.team?.role === "mission-coordinator") profile = missionCoordinatorLaunch(parseMissionCoordinatorProvider(request.provider), profile, scope?.missionReadPaths, request.teamCwd);
       if (!plan && scout) profile = scoutLaunch(request.provider, profile, { entryTools: request.team?.entryTools, codeMode: scoutCodeMode });
       if (request.continuation) profile = withNativeContinuation(profile, request.continuation);
-      const context = plan?.context ?? withoutSharedContext(this.projectContexts.snapshot(request.projectId), executionIdentity);
+      let preparedProvenance: PreparedSessionProvenance | undefined;
+      let context;
+      if (plan?.context) {
+        context = plan.context;
+        if (this.authority && executionIdentity === "production") {
+          preparedProvenance = prepareProvenanceFromPlan(this.authority, {
+            projectId: request.projectId,
+            automatic: Boolean(request.team),
+            kind: request.team ? "team-member-launch" : "session-launch",
+            authorityStamp: plan.authorityStamp,
+            provenance: plan.provenance,
+          });
+        }
+      } else if (scope?.preparedProvenance && this.authority && executionIdentity === "production") {
+        preparedProvenance = scope.preparedProvenance;
+        context = withoutSharedContext(this.projectContexts.snapshot(request.projectId), executionIdentity);
+      } else if (this.authority && executionIdentity === "production") {
+        const built = prepareSessionProvenance({
+          authority: this.authority,
+          projectContexts: this.projectContexts,
+          projectId: request.projectId,
+          automatic: Boolean(request.team),
+          kind: request.resumedFrom ? "session-continuation" : request.team ? "team-member-launch" : "session-launch",
+          parentProvenance,
+          isContinuation: Boolean(request.resumedFrom),
+        });
+        context = built.context;
+        preparedProvenance = built.prepared;
+      } else {
+        context = withoutSharedContext(this.projectContexts.snapshot(request.projectId), executionIdentity);
+      }
       const session: Session = {
         id,
         ...(request.team ? { team: request.team } : {}),
@@ -970,6 +1014,7 @@ export class Manager {
           : { id: randomUUID(), location: this.config.environment, transport: "pty", ...(request.localUi ? { nativeUi: request.provider as "codex" | "opencode" } : {}) },
         ...(request.nativeArgs !== undefined ? { nativeArgs: request.nativeArgs } : {}),
         ...(request.workspace ? { workspace: { cwd: request.workspace.cwd, roots: request.workspace.roots } } : {}),
+        ...(preparedProvenance ? { authorityStamp: preparedProvenance.authorityStamp, provenance: preparedProvenance.persisted } : {}),
       };
       if (!request.team) {
         const userRequest = request.nativeArgs === undefined ? request.prompt : handoffNativePrompt(request.provider, request.nativeArgs);
@@ -995,6 +1040,7 @@ export class Manager {
       if (request.recordedCodeMode && !session.codeMode)
         throw new ContentError("The host asked for Code Mode when this conversation started. Claude Code resumes a Code Mode conversation only with Code Mode on, and a headless resume on this host cannot ask for it. Start a new session instead of resuming it.", 409);
       const prompt = request.nativeArgs !== undefined ? "" : plan?.prompt ?? composeLaunchPrompt(context, request.prompt, request.provider, Boolean(request.team), session.codeMode);
+      if (preparedProvenance) bindLaunchDigest(preparedProvenance, { projectId: request.projectId, contextText: context.text, prompt, sources: context.sources });
       const remote = sprite ? await this.sprites!.workerBootstrap(sprite, request.team) : undefined;
       if (request.team?.role === "mission-coordinator" && request.provider === "antigravity") prepareAntigravityMissionMcp(session.cwd, scope?.missionReadPaths);
       if (openCode?.major === 2 && openCodeLaunch)
@@ -1011,17 +1057,15 @@ export class Manager {
         ...(githubGrant ? { github: githubGrant } : {}), ...(codexTraceRoot ? { codexTraceRoot } : {}),
       };
       const start = async () => {
-        const publish = () => {
-          this.index.changed(id, "created");
-          writeSealed(join(dir, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint });
-        };
-        if ((request.team || request.transport === "headless") && !sprite) {
-          await this.startWorker(input, publish);
-          try { this.fuse?.started(id); } catch {}
-        } else {
-          publish();
-          await this.startWorker(input);
-        }
+        const permit = this.authority && preparedProvenance ? await acquireAndVerifyLaunchSink(this.authority, preparedProvenance) : undefined;
+        try {
+          persistLaunchSessionProvenance(this.authority, id, request.team, session.provenance);
+          const publish = () => { this.index.changed(id, "created"); writeSealed(join(dir, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint }); };
+          if ((request.team || request.transport === "headless") && !sprite) {
+            await this.startWorker(input, publish);
+            try { this.fuse?.started(id); } catch {}
+          } else { publish(); await this.startWorker(input); }
+        } finally { permit?.release(); }
       };
       if (remote) await new SpriteWorkerStarts(dir, this.key, id).launch(input, start);
       else await start();

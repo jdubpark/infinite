@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
+import { isValidPersistedProvenance, type PersistedProvenanceState } from "../authority/provenance.js";
+import { isValidAuthorityStamp, type AuthorityStamp } from "../authority/types.js";
 import { unseal, writeSealed } from "../vault.js";
 import { spriteLaunchSpecSchema, spriteStartedSchema } from "./launch-spec.js";
 import type { SpriteLedger } from "./ledger.js";
@@ -13,8 +15,13 @@ const owner = z.strictObject({
 });
 const name = z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/);
 const identity = { name, owner };
+const authorityStampSchema: z.ZodType<AuthorityStamp> = z.custom<AuthorityStamp>(isValidAuthorityStamp);
+const provenanceSchema: z.ZodType<PersistedProvenanceState> = z.custom<PersistedProvenanceState>(isValidPersistedProvenance);
+
 export const launchRequestSchema = z.strictObject({
   owner, source: name, seed: seedSchema, spec: spriteLaunchSpecSchema, context: z.json(),
+  authorityStamp: authorityStampSchema.optional(),
+  provenance: provenanceSchema.optional(),
 });
 const pending = launchRequestSchema.extend({
   name, phase: z.enum(["reserved", "forked", "seeded", "written"]),

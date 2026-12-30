@@ -1024,6 +1024,20 @@ Limits that remain:
   relative module/library search paths or `GIT_DIR` values are exempt. These
   exemptions never apply to appends: the concatenated value is unknown. Node
   `data:` loader values and Perl `-M` values with a code suffix are inline code.
+- The host does not work out where a here-document ends. When the text of a
+  command holds `<<`, also inside quotes, or a redirection operator with no word
+  after it, the command is raised, and the host also reads each line of the raw
+  text on its own, once for each quote that can be open at the start of the line
+  and once without quotes. A class rule that matches one line sends the request
+  to the owner. These readings only add classes; they change no directory and no
+  target of the ordinary reading. Each line starts in the directory of the
+  command, so a `cd` on an earlier line is not applied to it. A line inside a
+  here-document that reads as an owner command also goes to the owner, and so
+  does a quoted owner command at the end of a line, such as `echo "npm login"`
+  in a document. The host reads about 8,000 lines this way and none that is
+  longer than 2,000 characters. The rest of a larger text is only raised. An
+  owner command with quotes of its own inside a nested shell command can also be
+  raised without reaching the owner, when an earlier quote misleads the reader.
 - Paths are resolved through symbolic links when the request is read. A link
   that changes between the review and the command's own execution is not
   seen. A path that the host cannot read is raised. The evidence collector

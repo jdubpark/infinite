@@ -15,6 +15,7 @@ export interface SimpleCommand {
 
 export interface ShellReading {
   commands: SimpleCommand[];
+  rawLines: SimpleCommand[][];
   opaque: boolean;
   opaqueReasons: string[];
 }
@@ -248,12 +249,38 @@ type Directory = { path?: string; unknown: boolean };
 
 export function readShell(source: string, cwd?: string, real?: PathResolver, depth = 0): ShellReading {
   const reasons = new Set<string>();
-  const commands = readLine(source, { path: cwd, unknown: false }, real, depth, reasons);
-  return { commands, opaque: reasons.size > 0, opaqueReasons: [...reasons] };
+  const rawLines: SimpleCommand[][] = [];
+  const commands = readLine(source, { path: cwd, unknown: false }, real, depth, reasons, rawLines);
+  return { commands, rawLines, opaque: reasons.size > 0, opaqueReasons: [...reasons] };
 }
 
-function readLine(source: string, start: Directory, real: PathResolver | undefined, depth: number, reasons: Set<string>): SimpleCommand[] {
+export const RAW_LINE_LIMITS = { readings: 8_000, length: 2_000 } as const;
+
+function readRawLines(source: string, start: Directory, real: PathResolver | undefined, depth: number, reasons: Set<string>, rawLines: SimpleCommand[][]) {
+  const seen = new Set<string>();
+  const read = (line: string) => {
+    if (seen.has(line)) return;
+    seen.add(line);
+    rawLines.push(readLine(line, start, real, depth, new Set()));
+  };
+  for (const text of [source.replace(/\\\n/g, ""), source]) for (const raw of text.split("\n")) {
+    if (raw.length > RAW_LINE_LIMITS.length || rawLines.length >= RAW_LINE_LIMITS.readings) { reasons.add("raw-line-limit"); continue; }
+    const line = raw.replace(/\\*`/g, " ; ");
+    read(line);
+    if (!/["'\\]/.test(line)) continue;
+    read(line.slice(line.indexOf("'") + 1));
+    read(line.replace(/^(?:[^"\\]|\\.)*"/s, ""));
+    read(line.replace(/["'\\#]/g, "").replace(/\s-(?:\w*c|-command)[\s=]/g, " ; "));
+  }
+}
+
+function readLine(source: string, start: Directory, real: PathResolver | undefined, depth: number, reasons: Set<string>, rawLines?: SimpleCommand[][]): SimpleCommand[] {
   const tokens = lex(source, reasons);
+  const unplaced = tokens.some((token, index) => token.kind === "op" && REDIRECTS.has(token.text) && tokens[index + 1]?.kind !== "word");
+  const hereDocument = rawLines !== undefined && /(?<!<)<<(?!<)/.test(source.replace(/\\+\n?/g, ""));
+  if (unplaced) reasons.add("unplaced-operator");
+  if (hereDocument) reasons.add("here-document");
+  if (rawLines && (unplaced || hereDocument)) readRawLines(source, start, real, depth, reasons, rawLines);
   const commands: SimpleCommand[] = [];
   let current: Token[] = [];
   let directory = start;
@@ -267,7 +294,7 @@ function readLine(source: string, start: Directory, real: PathResolver | undefin
     const command: SimpleCommand = { ...rest, depth };
     if (body !== undefined) {
       if (depth >= MAX_SHELL_DEPTH) { reasons.add("shell-depth"); commands.push(command); return; }
-      const inner = readLine(body, { path: command.cwd, unknown: Boolean(command.cwdUnknown) }, real, depth + 1, reasons);
+      const inner = readLine(body, { path: command.cwd, unknown: Boolean(command.cwdUnknown) }, real, depth + 1, reasons, rawLines);
       for (const nested of inner) commands.push(command.privileged ? { ...nested, privileged: true } : nested);
       if (command.redirects.length || command.writes?.length) commands.push({ ...command, argv: [], name: "", words: [] });
       return;
@@ -433,7 +460,7 @@ function build(tokens: Token[], reasons: Set<string>, directory: Directory, real
     if (!head) break;
     const name = posix.basename(head.text);
     if (name === "su") { privileged = true; reasons.add("inline-shell"); wrapperAt = start; start = words.length; break; }
-    const wrapper = WRAPPERS[name];
+    const wrapper = Object.hasOwn(WRAPPERS, name) ? WRAPPERS[name] : undefined;
     if (!wrapper) break;
     if (PRIVILEGE.has(name)) privileged = true;
     wrapperAt = start;

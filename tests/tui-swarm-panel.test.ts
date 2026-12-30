@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { STAGE_LABEL, STAGES, STATE_LABEL, STATE_MARK, type Agent, type SwarmModel } from "@infinite/attention/swarm";
 import { createClientApi } from "../packages/host/src/client-api.js";
 import { readSwarm } from "../packages/host/src/swarm-cli.js";
@@ -15,8 +16,8 @@ import { hostEntryRun } from "./fixtures/host-entry-run.js";
 import { swarmFixture, type SwarmFixture } from "./fixtures/swarm-data";
 import { openPanels, type Handler } from "./fixtures/tui-panels.js";
 import { makeMockApi, waitForCondition } from "./fixtures/tui-runtime.js";
-import { inProcessHost } from "./helpers.js";
-import { entriesOf, hostApi, hostReply, teamOf } from "./swarm-harness.js";
+import { inProcessHost, waitFor } from "./helpers.js";
+import { entriesOf, hostApi, hostReply, teamOf, withoutPrompt } from "./swarm-harness.js";
 
 const refused = Object.assign(new Error("Host returned HTTP 503. The host is busy."), { status: 503 });
 const LIST = "/teams?view=list";
@@ -51,6 +52,7 @@ async function openSwarm(t: Parameters<typeof openPanels>[0], get: Handler, opti
     }
   };
   const select = async (key: string, title: string) => {
+    ui.send("k".repeat(30));
     while (ui.state().swarm.selectedUnitKey !== key) {
       const before = ui.state().swarm.selectedUnitKey;
       ui.send("j");
@@ -209,6 +211,47 @@ test("a selected run stays selected when a refresh moves it, and Enter opens the
   assert.deepEqual(await ui.enter(), { kind: "mission", missionId: fixture.missions[0]!.id });
 });
 
+test("the rows have the order of infinite swarm, and a new order keeps the selection for Enter", async t => {
+  const fixture = withoutPrompt(swarmFixture(Date.now())), login = teamOf(fixture, "fix-login"), asked = { status: login.status, decisions: login.decisions };
+  Object.assign(login, { status: "implementing", decisions: [] });
+  fixture.missions.push(heldMission("held-paused"), { ...heldMission("held-blocked"), status: "blocked" }, { ...heldMission("held-input"), status: "needs-input" });
+  const ui = await openSwarm(t, answer(fixture), { rows: 100, cols: 160 });
+  const order = async () => {
+    const now = Date.now(), { trees } = swarmHome(await readSwarm(hostApi(fixture).api, { role: "owner" } as never), now);
+    return trees.flatMap(tree => tree.kind === "mission" ? [tree.stop.title, ...tree.branches.map(branch => branch.title)] : [tree.kind === "team" ? tree.branch.title : tree.stop.title]);
+  };
+  const drawn = (titles: string[]) => {
+    const lines = ui.screen().split("\n"), from = lines.findIndex(line => line.includes("UNIT"));
+    return lines.slice(from + 1).flatMap(line => titles.find(title => line.split("│").at(-1)!.replace(/[▸>]/g, " ").trim().startsWith(`${title} `)) ?? []).slice(0, titles.length);
+  };
+  const before = await order();
+  assert.deepEqual([before[0], before.at(-1)], ["held-input", "held-paused"]);
+  await ui.shows("INSPECT · held-input", "held-paused");
+  assert.deepEqual(drawn(before), before, ui.screen());
+
+  Object.assign(login, asked);
+  const after = await order();
+  assert.deepEqual(after.slice(0, 2), ["fix-login", "held-input"]);
+  await waitForCondition(() => drawn(after)[0] === "fix-login", 5000);
+  assert.deepEqual(drawn(after), after, ui.screen());
+  await ui.shows("▸ held-input", "INSPECT · held-input");
+  assert.deepEqual(await ui.enter(), { kind: "mission", missionId: fixture.missions.at(-1)!.id });
+});
+
+test("Enter opens nothing when the selected row is gone and no frame has shown the next selection", async t => {
+  const fixture = swarmFixture(Date.now()), login = teamOf(fixture, "fix-login");
+  const ui = await openSwarm(t, answer(fixture), { frameIntervalMs: 600_000 });
+  const repaint = (text: string) => waitForCondition(() => { ui.send("z"); return ui.screen().includes(text); }, 5000);
+  await repaint("INSPECT · search-index");
+  fixture.teams = fixture.teams.filter(team => team.title !== "search-index");
+  const reads = ui.reads(LIST);
+  await waitForCondition(() => ui.reads(LIST) >= reads + 2, 8000);
+  assert.ok(ui.screen().includes("▸ search-index"), "the last frame still shows the row that is gone");
+  assert.equal(await ui.enter(), "swarm");
+  assert.ok(ui.screen().includes("▸ fix-login"), ui.screen());
+  assert.deepEqual(await ui.enter(), { kind: "team", teamId: login.id, tab: "board" });
+});
+
 test("Enter opens the selected Swarm row, whatever the Board has selected, and the strip names what it opens", async t => {
   const fixture = swarmFixture(Date.now()), held = heldMission(), login = teamOf(fixture, "fix-login"), search = teamOf(fixture, "search-index");
   const [mission] = fixture.missions;
@@ -308,8 +351,9 @@ test("the project filter hides the runs, missions and sessions of other projects
   fixture.teams.push(other);
   fixture.missions = [heldMission("other-rollout"), heldMission("held-rollout", "repo-1"), planning("other-mission", "shop-api", 1), planning("new-mission", "repo-1", 0)];
   const ui = await openSwarm(t, answer(fixture), { project: "proj-1" });
-  await ui.shows("INSPECT · new-mission", "billing-export", "held-rollout", "agents 5");
+  await ui.shows("INSPECT · billing-export", "new-mission", "held-rollout", "agents 5");
   assert.ok(!/search-index|Solo sessions|other-/.test(ui.screen()), ui.screen());
+  await ui.select(`mission:${fixture.missions[3]!.id}`, "new-mission");
   assert.deepEqual(await ui.enter(), { kind: "mission", missionId: fixture.missions[3]!.id });
   await ui.back();
   ui.send("/board all\r");
@@ -326,8 +370,8 @@ test("Areas shows the paths that the plan, the recorded tool calls and Git name,
   const ui = await openSwarm(t, get, { rows: 100, cols: 160 });
   await ui.shows("search-index");
   await ui.tab("areas");
-  await ui.shows("reads and edits: Loading…", "shop-api › src/search ", "planned:    IM implementer 2 (search-index), IM implementer 4 (search-index)");
-  assert.ok(!/read: |edit: /.test(ui.screen()), ui.screen());
+  await ui.shows("not fully read: ", "shop-api › src/search ", "planned:    IM implementer 2 (search-index), IM implementer 4 (search-index)");
+  assert.ok(!/ read: | edit: |no signal|No planned/.test(ui.screen()), ui.screen());
   context = path => answer(fixture)(path);
   const loaded = await openSwarm(t, get, { rows: 100, cols: 160 });
   await loaded.tab("areas");
@@ -336,39 +380,114 @@ test("Areas shows the paths that the plan, the recorded tool calls and Git name,
     "integrated: IM implementer 2 (search-index)", "no signal:", "IM implementer 4 (search-index)", "shop-web › app/checkout", "SO review notes",
   );
   assert.match(loaded.screen(), /shop-api › src\/domain\/cart\s/);
+  assert.ok(!/not fully read|Could not/.test(loaded.screen()), loaded.screen());
 
   const notes = fixture.sessions.find(session => session.title === "review notes")!, agents = agentsOf((await modelOf(fixture)).model).length;
   fixture.sessions.push({ ...notes, id: randomUUID(), title: "late helper" });
-  await loaded.shows(`agents ${agents + 1}`, "reads and edits: Loading…");
-  assert.ok(!loaded.screen().includes("late helper"), "an agent whose activity was not read yet is not an agent without a signal");
+  await loaded.shows(`agents ${agents + 1}`, "not fully read: 1 · SO late helper");
 });
 
-test("Areas counts two sessions with one title as two, and says how many lines it leaves out", async t => {
-  const fixture = swarmFixture(Date.now()), notes = fixture.sessions.find(session => session.title === "review notes")!, twin = { ...notes, id: randomUUID() };
-  const gone = { ...notes, id: randomUUID(), title: "older host" };
-  Object.assign(fixture, { teams: [], missions: [], sessions: [notes, twin, gone] });
-  fixture.sessionTouches[twin.id] = { ...fixture.sessionTouches[notes.id]!, sessionId: twin.id };
+test("Areas tells an agent without a signal from one that was not fully read, and a failed read does not stop the others", async t => {
+  const fixture = swarmFixture(Date.now()), notes = fixture.sessions.find(session => session.title === "review notes")!, seen = fixture.sessionTouches[notes.id]!;
+  const add = (title: string, touches: Partial<typeof seen> = {}) => {
+    const session = { ...notes, id: randomUUID(), title };
+    fixture.sessionTouches[session.id] = { ...seen, sessionId: session.id, ...touches };
+    return session;
+  };
+  const busy = add("busy"), denied = add("denied"), partial = add("partial", { observable: false, complete: false, files: [] });
+  const silent = add("silent", { observable: false, files: [] }), twin = add(notes.title);
+  Object.assign(fixture, { teams: [], missions: [], sessions: [busy, denied, partial, silent, notes, twin] });
   const ui = await openSwarm(t, path => {
-    if (path.includes(gone.id)) throw Object.assign(new Error("Host returned HTTP 404."), { status: 404 });
+    if (path.includes(busy.id)) throw refused;
+    if (path.includes(denied.id)) throw Object.assign(new Error("Host returned HTTP 403."), { status: 403 });
     return answer(fixture)(path);
   });
   await ui.tab("areas");
-  await ui.shows("no signal: 1 · SO older host", "shop-web › app/checkout", "read:       SO review notes, SO review notes");
-  assert.ok(!/more lines|reads and edits:/.test(ui.screen()), ui.screen());
+  await ui.shows(
+    "Could not read every source: Host returned HTTP 503. The host is busy.", "not fully read: 3 · SO busy, SO denied, SO partial", "no signal: 1 · SO silent",
+    "shop-web › app/checkout", "read:       SO review notes, SO review notes",
+  );
 
-  Object.assign(fixture, { sessions: [notes, twin], maps: {} });
-  fixture.sessionTouches[notes.id]!.files = Array.from({ length: 40 }, (_, index) => ({ path: `area-${index}/file.ts`, reads: 1, edits: 0, lastAt: notes.createdAt }));
-  fixture.sessionTouches[twin.id]!.complete = false;
-  const long = await openSwarm(t, answer(fixture));
-  await long.tab("areas");
-  await long.shows("… ", " more lines", "reads and edits: Loading…");
-  const shown = long.screen().match(/shop-web › /g)!.length + long.screen().match(/read: /g)!.length;
-  assert.ok(long.screen().includes(`… ${82 - shown} more lines`), long.screen());
+  const none = "No planned or observed file activity yet.", again = async () => { await ui.tab("lanes"); await ui.tab("areas"); };
+  fixture.sessions = [partial];
+  await ui.shows("agents 1");
+  await again();
+  await ui.shows("not fully read: 1 · SO partial");
+  assert.ok(!ui.screen().includes(none), ui.screen());
+  Object.assign(fixture.sessionTouches[partial.id]!, { observable: true, complete: true });
+  await again();
+  await ui.shows(none);
+  assert.ok(!/not fully read|no signal|Could not/.test(ui.screen()), ui.screen());
+});
+
+test("Areas reads at most four sources at a time, and no coordinator without a project", async t => {
+  const fixture = swarmFixture(Date.now()), notes = fixture.sessions.find(session => session.title === "review notes")!, [mission] = fixture.missions;
+  fixture.teams = [];
+  fixture.sessions = [fixture.sessions.find(session => session.id === mission!.coordinator!.sessionId)!, ...Array.from({ length: 9 }, () => ({ ...notes, id: randomUUID() }))];
+  const asked: string[] = [], release: (() => void)[] = [];
+  const ui = await openSwarm(t, path => {
+    if (!/\/(?:graph\/map|context)$/.test(path)) return answer(fixture)(path);
+    asked.push(path);
+    return new Promise(resolve => release.push(() => resolve(answer(fixture)(path))));
+  });
+  await ui.shows("agents 10");
+  await ui.tab("areas");
+  await waitForCondition(() => asked.length >= 4);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(asked.length, 4);
+  for (let released = 1; released <= 10; released += 1) {
+    release.shift()!();
+    await waitForCondition(() => asked.length === Math.min(10, 4 + released));
+  }
+  assert.equal(new Set(asked).size, 10, "one code map and nine sessions");
+  assert.ok(!asked.some(path => path.includes(mission!.coordinator!.sessionId)), asked.join("\n"));
+});
+
+test("the page keys reach every code area and every tile, and the view says how much is out of sight", async t => {
+  const fixture = smallSwarm(), solo = fixture.sessions.at(-1)!;
+  const files = Array.from({ length: 40 }, (_, index) => ({ path: `area-${index}/file.ts`, reads: 1, edits: 0, lastAt: solo.createdAt }));
+  const many = { ...fixture, teams: [], maps: {}, sessions: [solo], sessionTouches: { [solo.id]: { ...fixture.sessionTouches[solo.id]!, files } } };
+  const page = { up: "\x1b[5~", down: "\x1b[6~", home: "\x1b[H", end: "\x1b[F" };
+  const hidden = (screen: string) => ["above", "below"].map(side => Number(new RegExp(`(\\d+) \\w+ ${side}`).exec(screen)?.[1] ?? 0)) as [number, number];
+
+  const areas = await openSwarm(t, answer(many));
+  await areas.tab("areas");
+  await areas.shows("› area-0 ", " lines below");
+  const all = () => { const [above, below] = hidden(areas.screen()); return above + areas.screen().match(/› area-|· read: {2}/g)!.length + below; };
+  assert.deepEqual([hidden(areas.screen())[0], all()], [0, 80], areas.screen());
+  areas.send(page.down);
+  await areas.shows(" lines above");
+  assert.equal(all(), 80, areas.screen());
+  areas.send(page.end);
+  await areas.shows("› area-9 ");
+  assert.deepEqual([hidden(areas.screen())[1], all()], [0, 80], areas.screen());
+  areas.send(page.home);
+  await areas.shows("› area-0 ");
+
+  fixture.sessions.push(...Array.from({ length: 29 }, (_, index) => ({ ...solo, id: randomUUID(), title: `note ${index + 2}` })));
+  const wall = await openSwarm(t, answer(fixture));
+  await wall.shows("agents 34");
+  await wall.tab("wall");
+  const total = () => { const [above, below] = hidden(wall.screen()); return above + tiles(wall.screen()).length + below; };
+  await wall.shows("project-manager 1", " agents below");
+  assert.equal(total(), 34, wall.screen());
+  await wall.select("solo", "Solo sessions");
+  await wall.shows("▸SO");
+  assert.equal(total(), 34, wall.screen());
+  wall.send(page.end);
+  await wall.shows("note 30 ");
+  assert.deepEqual([hidden(wall.screen())[1], total()], [0, 34], wall.screen());
+  wall.send(page.up);
+  await wall.shows(" agents below");
+  wall.send("k");
+  await wall.shows("project-manager 1");
 });
 
 test("the Swarm view shows what a real host answers, and its blocked run waits on the owner", { timeout: 120_000 }, async t => {
   const host = await inProcessHost({
     configure: config => {
+      config.agents.claude = { command: process.execPath, args: [fileURLToPath(new URL("./fixtures/touch-agent.mjs", import.meta.url))] };
+      config.attention = { idleAfterMs: 3000, hooks: { claude: true, codex: true } };
       const run = hostEntryRun(), at = new Date().toISOString();
       Object.assign(run, { projectId: "rehearsal", status: "blocked", reason: "The base branch is protected.", createdAt: at, updatedAt: at });
       for (const member of run.members) Object.assign(member, { revision: run.revision, ...(member.status === "running" ? { status: "stopped" } : {}) });
@@ -378,15 +497,18 @@ test("the Swarm view shows what a real host answers, and its blocked run waits o
   });
   t.after(() => host.stop());
   await host.fetchApi("/sessions", "owner", { requestId: randomUUID(), provider: "demo", projectId: "rehearsal", title: "Release notes", prompt: "Initial request" });
+  const editor = randomUUID();
+  await host.fetchApi("/sessions", "owner", { requestId: editor, provider: "claude", projectId: "rehearsal", title: "Editor", prompt: "touch" });
+  await waitFor(async () => (await host.fetchApi(`/sessions/${editor}/context`)).body as { graphQueries?: number }, seen => seen.graphQueries === 1, 20_000);
   const client = createClientApi({ origin: host.origin, token: host.tokens.owner });
   const ui = await openSwarm(t, () => undefined, { api: adaptClientApiToWorkbenchApi(client), rows: 60 });
   await ui.shows("Host entry run", "INSPECT · Host entry run (blocked) · 1 waiting on you · The base branch is protected.", "Solo sessions");
   await ui.tab("wall");
   await ui.shows("SO · demo");
   const { model } = await readSwarm(client, client.json("/me"));
-  assert.deepEqual(agentsOf(model).map(agent => agent.role).sort(), ["IM", "IM", "PM", "PR", "RV", "SO"]);
+  assert.deepEqual(agentsOf(model).map(agent => agent.role).sort(), ["IM", "IM", "PM", "PR", "RV", "SO", "SO"]);
   assert.deepEqual(tiles(ui.screen()).map(([name, , title]) => [name, title]), agentsOf(model).map(agent => [tileOf(agent)[0], tileOf(agent)[2]]));
   await ui.tab("areas");
-  await waitForCondition(() => ui.screen().includes("no signal:") && !ui.screen().includes("reads and edits:"), 5000);
-  assert.ok(!ui.screen().includes("Could not"), ui.screen());
+  await ui.shows("rehearsal › src/lib ", "edit:       SO Editor", "read:       SO Editor", "no signal:", "SO Release notes");
+  assert.ok(!/not fully read|Could not/.test(ui.screen()), ui.screen());
 });

@@ -373,7 +373,7 @@ class StandingSim extends Sim {
     for (const command of COMMANDS) for (const name of NAMES) {
       const roll = this.r.next(), up = this.metrics.some(item => item.command === command && item.name === name && item.up);
       if (roll < 0.1) continue;
-      values.set(`${command} ${name}`, { head: roll < 0.15 ? OTHER : HEAD, ...(roll < 0.2 ? {} : { value: up ? 40 - this.distance : 41 + this.distance }) });
+      values.set(`${command} ${name}`, { head: roll < 0.15 ? OTHER : HEAD, ...(roll < 0.2 ? {} : { value: roll >= 0.96 ? up ? 45 : 36 : up ? 40 - this.distance : 41 + this.distance }) });
     }
     this.w.observations.set(run, [...values].map(([key, item]) => ({ command: key.split(" ")[0]!, name: key.split(" ")[1]!, revision: 1, round: 0, head: item.head, at: new Date().toISOString(),
       state: item.value === undefined ? "invalid" : "value", ...(item.value === undefined ? {} : { value: item.value }) })));
@@ -399,7 +399,7 @@ class StandingSim extends Sim {
       const found = values.get(`${metric.command} ${metric.name}`), fault = this.r.next(), criterion = this.criterion(metric), value = found?.head === HEAD ? found.value : undefined;
       if (fault < 0.03) continue;
       const commit = fault < 0.06 ? OTHER : HEAD, digest = fault >= 0.06 && fault < 0.1 ? "0".repeat(64) : definitionDigest(criterion), configured = fault < 0.1 || fault >= 0.2;
-      const holds = value !== undefined && (metric.up ? value >= metric.limit : value <= metric.limit), older = fault >= 0.2 && fault < 0.27;
+      const holds = value !== undefined && (metric.up ? value >= metric.limit : value <= metric.limit), older = fault >= 0.2 && fault < (holds ? 0.7 : 0.27);
       const outcome = value === undefined || !configured ? "unknown" : holds !== older ? "pass" : "fail";
       if (older && value !== undefined) bump(this.counts, `receipt:older-${outcome}`);
       if (fault >= 0.1 && outcome !== "unknown" && !older) known.add(metric.id);

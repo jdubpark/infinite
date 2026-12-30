@@ -34,12 +34,12 @@ const sleep = (ms: number) => new Promise(resolveSleep => setTimeout(resolveSlee
 
 type Mode = "autonomous" | "supervised";
 
-export async function hostFixture(options: { objective: Record<string, string>; mode: Mode }) {
+export async function hostFixture(options: { objective: Record<string, string>; mode: Mode; scenario?: "failed-check"; completed?: number }) {
   const root = realpathSync(mkdtempSync("/tmp/inf-verdict-goal-"));
   const source = join(root, "source"), receipts = join(root, "receipts");
   mkdirSync(join(source, "features"), { recursive: true });
   mkdirSync(receipts, { mode: 0o700 });
-  writeFileSync(join(source, "features/progress.json"), '{"completed":0}\n');
+  writeFileSync(join(source, "features/progress.json"), `{"completed":${options.completed ?? 0}}\n`);
   writeFileSync(join(source, "check.mjs"), [
     'import assert from "node:assert/strict";',
     'import { readFileSync } from "node:fs";',
@@ -50,11 +50,12 @@ export async function hostFixture(options: { objective: Record<string, string>; 
   git(source, "init", "--initial-branch=main");
   git(source, "add", "features", "check.mjs");
   git(source, "-c", "user.name=Example Developer", "-c", "user.email=dev@example.invalid", "-c", "core.hooksPath=/dev/null", "commit", "-m", "Initial goal fixture");
+  const agent = (provider: string) => ({ command: process.execPath, args: [resolve("tests/fixtures/goal-agent.mjs"), options.scenario ?? "plain", receipts, provider] });
   let started: Host | undefined;
   try {
     started = await startHost({ agents: {
-      claude: { command: process.execPath, args: [resolve("tests/fixtures/goal-agent.mjs"), "plain", receipts, "claude"] },
-      codex: { command: process.execPath, args: [resolve("tests/fixtures/goal-agent.mjs"), "plain", receipts, "codex"] },
+      claude: agent("claude"),
+      codex: agent("codex"),
     }, config: {
       teams: { workspaceDir: join(root, "teams"), lineup, publishHeads: false },
       projects: [{ id: "rehearsal", name: "Rehearsal", path: source, team: { checks: [{ command: process.execPath, args: ["check.mjs"] }] } as Project["team"] }],

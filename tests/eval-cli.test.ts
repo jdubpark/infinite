@@ -127,11 +127,11 @@ test("run sends the file and the request id", async () => {
 
     const large = join(dir, "large.json");
     writeFileSync(large, JSON.stringify({ kind: "validate", pad: "x".repeat(65 * 1024) }));
-    await refused({ "--file": large, "--request-id": REQUEST_ID }, "a 65 KiB file", /larger than 64 KiB/);
+    await refused({ "--file": large, "--request-id": REQUEST_ID }, "a 65 KiB file", /The job file is over 64 KiB/);
 
     const notJson = join(dir, "bad.json");
     writeFileSync(notJson, "{ not json");
-    await refused({ "--file": notJson, "--request-id": REQUEST_ID }, "a file that is not JSON", /not valid JSON/);
+    await refused({ "--file": notJson, "--request-id": REQUEST_ID }, "a file that is not JSON", /The job file is not JSON/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

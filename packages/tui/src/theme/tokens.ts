@@ -1,3 +1,4 @@
+import { STATE_LABEL, STATE_MARK, type AgentState } from "@infinite/attention/swarm";
 import {
   Attr,
   DEFAULT_COLOR,
@@ -347,117 +348,22 @@ export function resolveTheme(
   return options?.appearance === "light" ? WARM_PAPER_THEME : FOREST_DARK_THEME;
 }
 
-export type AgentState =
-  | "working"
-  | "waiting"
-  | "needs-you"
-  | "in-review"
-  | "queued"
-  | "reported"
-  | "stopped"
-  | "fault";
+export type { AgentState };
 
-export type AgentStateColorRole = "working" | "mutedInk" | "needsYou" | "inReview" | "ink" | "fault";
+const STATE_STYLE: Readonly<Record<AgentState, keyof Theme["styles"]>> = {
+  "needs-you": "needsYou",
+  "in-review": "inReview",
+  working: "working",
+  waiting: "muted",
+  queued: "muted",
+  reported: "base",
+  stopped: "muted",
+  fault: "fault",
+};
 
-export interface AgentStateMark {
-  readonly state: AgentState;
-  readonly glyph: string;
-  readonly label: string;
-  readonly noColorTag: string;
-  readonly colorRole: AgentStateColorRole;
-}
-
-export const AGENT_STATE_MARKS: Readonly<Record<AgentState, AgentStateMark>> = Object.freeze({
-  working: Object.freeze({
-    state: "working",
-    glyph: "●",
-    label: "working",
-    noColorTag: "[WORKING]",
-    colorRole: "working",
-  }),
-  waiting: Object.freeze({
-    state: "waiting",
-    glyph: "◐",
-    label: "waiting",
-    noColorTag: "[WAITING]",
-    colorRole: "mutedInk",
-  }),
-  "needs-you": Object.freeze({
-    state: "needs-you",
-    glyph: "◉",
-    label: "needs you",
-    noColorTag: "[NEEDS YOU]",
-    colorRole: "needsYou",
-  }),
-  "in-review": Object.freeze({
-    state: "in-review",
-    glyph: "◎",
-    label: "in review",
-    noColorTag: "[IN REVIEW]",
-    colorRole: "inReview",
-  }),
-  queued: Object.freeze({
-    state: "queued",
-    glyph: "◌",
-    label: "queued",
-    noColorTag: "[QUEUED]",
-    colorRole: "mutedInk",
-  }),
-  reported: Object.freeze({
-    state: "reported",
-    glyph: "○",
-    label: "reported",
-    noColorTag: "[REPORTED]",
-    colorRole: "ink",
-  }),
-  stopped: Object.freeze({
-    state: "stopped",
-    glyph: "▪",
-    label: "stopped",
-    noColorTag: "[STOPPED]",
-    colorRole: "mutedInk",
-  }),
-  fault: Object.freeze({
-    state: "fault",
-    glyph: "◆",
-    label: "fault",
-    noColorTag: "[FAULT]",
-    colorRole: "fault",
-  }),
-});
-
-export function formatAgentState(
-  state: AgentState,
-  theme: Theme,
-): { readonly text: string; readonly style: Style; readonly mark: AgentStateMark } {
-  const mark = AGENT_STATE_MARKS[state];
-  const text = theme.colorEnabled
-    ? `${mark.glyph} ${mark.label}`
-    : `${mark.glyph} ${mark.noColorTag}`;
-
-  let style: Style;
-  switch (mark.colorRole) {
-    case "working":
-      style = theme.styles.working;
-      break;
-    case "needsYou":
-      style = theme.styles.needsYou;
-      break;
-    case "inReview":
-      style = theme.styles.inReview;
-      break;
-    case "fault":
-      style = theme.styles.fault;
-      break;
-    case "ink":
-      style = theme.styles.base;
-      break;
-    case "mutedInk":
-      style = theme.styles.muted;
-      break;
-  }
-
-  return { text, style, mark };
+export function formatAgentState(state: AgentState, theme: Theme): { readonly text: string; readonly style: Style; readonly glyph: string } {
+  const glyph = STATE_MARK[state].mark, label = STATE_LABEL[state];
+  return { text: `${glyph} ${theme.colorEnabled ? label : `[${label.toUpperCase()}]`}`, style: theme.styles[STATE_STYLE[state]], glyph };
 }
 
 export { Attr, DEFAULT_COLOR, ansi16, hexToRgb, type Color, type Style } from "../render/cell.js";

@@ -8,8 +8,8 @@ import { XtermPane } from "../render/xterm-pane.js";
 import { ComposerController, type ComposerState, type DraftStoreAdapter } from "../state/composer.js";
 import { activeQueueDecision, answerRevision, DECISION_DRIFT_NOTICE, decisionTargetKey } from "../state/decision-queue.js";
 import {
-  boardItemIdentity, canPerformMutation, createInitialWorkbenchState, currentDeepView,
-  deriveSyncContext, orderedBoardItems, reduceWorkbench, topOverlay,
+  canPerformMutation, createInitialWorkbenchState, currentDeepView,
+  deriveSyncContext, reduceWorkbench, topOverlay,
 } from "../state/store.js";
 import { LiveSyncEngine } from "../state/sync.js";
 import type {
@@ -27,11 +27,12 @@ import {
 import { resolveTheme, type Theme, type ThemePreference } from "../theme/tokens.js";
 import type { FrameRenderOutput } from "../views/frame.js";
 import { haltProblems, type InspectorDataBundle, type PaneScroll } from "../views/inspector-helpers.js";
+import { selectedSwarmRow, swarmRows } from "../views/swarm-rows.js";
 import { TEAM_BOARD_SPLIT_WIDTH } from "../views/team.js";
-import type { BoardItemMeta, HostStatusSummary, SwarmRenderData, ViewRenderContext } from "../views/view-types.js";
+import type { BoardItemMeta, HostStatusSummary, ViewRenderContext } from "../views/view-types.js";
 import { createWorkbenchScreenRenderer } from "../views/workbench-screen.js";
 import { DecisionFrames, resolveUncertainReceipt, type DecisionFrame, type DrawnDecision } from "./decision-frames.js";
-import { DetailLoader, type TeamBriefRules } from "./detail-loader.js";
+import { DetailLoader, type SwarmReader, type TeamBriefRules } from "./detail-loader.js";
 import { mapSession } from "./detail-mapping.js";
 import {
   adaptInputEvent, selectedBoardItem, type AdaptedRuntimeEffect,
@@ -80,7 +81,6 @@ export interface WorkbenchRenderContext {
   scroll?: PaneScroll;
   boardMeta?: ReadonlyMap<string, BoardItemMeta>;
   boardPreviewOpen?: boolean;
-  swarmData?: SwarmRenderData;
   mentionFiles?: readonly string[];
   receiptText?: string | null;
 }
@@ -118,6 +118,7 @@ export interface WorkbenchRunnerOptions {
   processHooks?: TerminalProcessHooks;
   draftStoreFactory?: (scopeKey: string) => DraftStoreAdapter | undefined;
   teamBriefs?: TeamBriefRules;
+  readSwarm?: SwarmReader;
   onPtyHandoff?: (request: PtyHandoffRequest) => Promise<void>;
   onOpenPager?: (content: { title: string; text: string }) => Promise<void>;
   onTeamPull?: (teamId: string) => Promise<string | void>;
@@ -235,7 +236,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   const previewState: { sessionId: string | null; abort: AbortController | null } = { sessionId: null, abort: null };
   const previewSource = options.previewSource ?? createStreamXtermPreviewSource(options.api);
   const paneScroller = new PaneScroller();
-  const details = new DetailLoader(options.api, () => scheduler.requestFrame(), options.teamBriefs);
+  const details = new DetailLoader(options.api, () => scheduler.requestFrame(), options.teamBriefs, options.readSwarm);
 
   const openComposer = (scopeKey: string) => new ComposerController({ store: options.draftStoreFactory?.(scopeKey), generateRequestId: generateId });
   let composerScopeKey = activeComposerScopeKey(state);
@@ -820,10 +821,8 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         return;
       }
       case "swarm-move": {
-        const units = orderedBoardItems(state.board.snapshot, { showEnded: false }).map(item => boardItemIdentity(item)).filter((v): v is string => Boolean(v));
-        if (!units.length) return;
-        const idx = state.swarm.selectedUnitKey ? units.indexOf(state.swarm.selectedUnitKey) : 0;
-        dispatch({ type: "swarm-select-unit", unitKey: units[Math.max(0, Math.min(units.length - 1, (idx < 0 ? 0 : idx) + effect.offset))]! });
+        const model = details.data(state).swarm?.model, rows = model ? swarmRows(state, model) : [], selected = selectedSwarmRow(state, rows);
+        if (selected) dispatch({ type: "swarm-select-unit", unitKey: rows[Math.max(0, Math.min(rows.length - 1, rows.indexOf(selected) + effect.offset))]!.key });
         return;
       }
       case "handoff-pty": {

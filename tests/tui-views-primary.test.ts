@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { AGENT_STATES, buildSwarm, STATE_LABEL, STATE_MARK } from "@infinite/attention/swarm";
 import {
   Attr,
   CellGrid,
@@ -40,15 +41,16 @@ import {
   filterPaletteEntries,
   renderOverlay,
 } from "../packages/tui/src/views/palette.js";
-import { renderSparkline, renderSwarmView } from "../packages/tui/src/views/swarm.js";
+import { renderSwarmView } from "../packages/tui/src/views/swarm.js";
+import type { SwarmViewData } from "../packages/tui/src/views/swarm-rows.js";
 import { createWorkbenchScreenRenderer } from "../packages/tui/src/views/workbench-screen.js";
 import {
   formatClockHHMM,
   formatClockHHMMSS,
   type BoardItemMeta,
-  type SwarmRenderData,
   type ViewRenderContext,
 } from "../packages/tui/src/views/view-types.js";
+import { swarmFixture } from "./fixtures/swarm-data";
 
 const BASE_NOW_MS = Date.UTC(2026, 11, 16, 14, 22, 9);
 
@@ -244,125 +246,24 @@ function makeSampleBoard(): BoardSnapshot {
   };
 }
 
-function makeSampleSwarmData(): SwarmRenderData {
+function makeSwarm(): SwarmViewData {
+  const { sessions, teams, missions, now, maps, touches, sessionTouches } = swarmFixture(BASE_NOW_MS);
+  const at = new Date(BASE_NOW_MS - 60_000).toISOString();
+  const run = teams.find(team => team.title === "search-index")!;
+  Object.assign(run.members[3]!, { stalledAt: at, spinnerOnlySince: at, pendingLimit: { provider: "opencode" } });
+  Object.assign(run.usage!, { unmeasuredMembers: 1 });
+  Object.assign(run.tasks[0]!, { changedPaths: { paths: ["src/search/indexer/build.ts"], truncated: false } });
   return {
-    units: [
-      {
-        key: "team:team-1",
-        kind: "team",
-        id: "team-1",
-        title: "Native CLI TUI foundation",
-        projectName: "infinite",
-        status: "implementing",
-        revision: 3,
-        activeStage: "build",
-        reachedStage: "build",
-        live: true,
-        costUsd: 1.42,
-        unmeasured: 1,
-        waitingCount: 2,
-        waitReasons: [
-          { kind: "owner-decision", summary: "Keep dual-read for one release?" },
-          { kind: "worker-slot", summary: "1 scout queued for worker slot" },
-        ],
-        agents: [
-          {
-            id: "a-pm",
-            unitKey: "team:team-1",
-            role: "PM",
-            stage: "plan",
-            state: "reported",
-            title: "Lead planner",
-            provider: "claude",
-            model: "Opus 4.6",
-            observable: true,
-            costUsd: 0.42,
-            sparklineBuckets: [1, 2, 4, 3, 2, 1, 0, 0, 0, 0],
-          },
-          {
-            id: "a-im",
-            unitKey: "team:team-1",
-            role: "IM",
-            stage: "build",
-            state: "working",
-            title: "Views author",
-            provider: "codex",
-            model: "Codex 5",
-            tool: "Bash(npm run check)",
-            observable: true,
-            costUsd: 1.0,
-            sparklineBuckets: [0, 1, 2, 5, 7, 6, 8, 9, 7, 8],
-          },
-          {
-            id: "a-rv",
-            unitKey: "team:team-1",
-            role: "RV",
-            stage: "review",
-            state: "needs-you",
-            title: "Verifier",
-            provider: "grok",
-            model: "Grok",
-            stalled: true,
-            spinnerOnly: true,
-            limited: true,
-            observable: false,
-            unmeasured: true,
-            sparklineBuckets: [0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
-          },
-        ],
-      },
-      {
-        key: "team:team-2",
-        kind: "team",
-        id: "team-2",
-        title: "Unmeasured scout run",
-        projectName: "infinite",
-        status: "discovering",
-        revision: 1,
-        activeStage: "scout",
-        live: true,
-        unmeasured: 1,
-        waitReasons: [],
-        agents: [
-          {
-            id: "a-sc",
-            unitKey: "team:team-2",
-            role: "SC",
-            stage: "scout",
-            state: "waiting",
-            title: "Code scout",
-            provider: "opencode",
-            observable: false,
-            unmeasured: true,
-          },
-        ],
-      },
-      {
-        key: "team:team-old",
-        kind: "team",
-        id: "team-old",
-        title: "Settled cleanup",
-        status: "merged",
-        live: false,
-        waitReasons: [],
-        agents: [],
-      },
-    ],
-    areas: [
-      {
-        id: "packages/tui/src/views",
-        projectName: "infinite",
-        files: 6,
-        links: [
-          { agentId: "a-pm", agentRole: "PM", unitTitle: "Native CLI TUI", kind: "planned", observable: true },
-          { agentId: "a-im", agentRole: "IM", unitTitle: "Native CLI TUI", kind: "read", observable: true },
-          { agentId: "a-im", agentRole: "IM", unitTitle: "Native CLI TUI", kind: "edit", observable: true },
-          { agentId: "a-rv", agentRole: "RV", unitTitle: "Native CLI TUI", kind: "integrated", observable: false },
-        ],
-      },
-    ],
+    model: buildSwarm({ sessions, teams, missions, now }),
+    context: {
+      areas: Object.fromEntries(Object.entries(maps).map(([id, map]) => [id, new Set(map.state === "ready" ? map.areas.map(area => area.id) : [])])),
+      touches: { ...sessionTouches, ...Object.fromEntries(Object.values(touches).flatMap(team => team.members.map(member => [member.sessionId, member]))) },
+    },
   };
 }
+
+const swarm = makeSwarm();
+const renderSwarm = (grid: CellGrid, rect: Rect, ctx: ViewRenderContext) => renderSwarmView(grid, rect, { ...ctx, inspectorData: { swarm } });
 
 function makeRichState(workspace: WorkbenchState["activeWorkspace"] = "board"): WorkbenchState {
   let state = createInitialWorkbenchState({
@@ -370,7 +271,7 @@ function makeRichState(workspace: WorkbenchState["activeWorkspace"] = "board"): 
     role: "owner",
     activeProjectId: "proj-inf",
     projects: [
-      { id: "proj-inf", name: "infinite" },
+      { id: "proj-inf", name: "infinite", repoProjectIds: ["shop-api", "shop-web"] },
       { id: "proj-docs", name: "docs" },
     ],
   });
@@ -434,7 +335,6 @@ function makeContext(
       permsLabel: "ready",
     },
     boardMeta,
-    swarmData: makeSampleSwarmData(),
     mentionFiles: ["packages/tui/src/views/frame.ts", "packages/tui/src/views/swarm.ts"],
     ...extra,
   };
@@ -466,7 +366,7 @@ test("frame + primary views render cleanly across all 4 viewports and 4 themes w
   }[] = [
     { id: "board", render: renderBoardView },
     { id: "decisions", render: renderDecisionsView },
-    { id: "swarm", render: renderSwarmView },
+    { id: "swarm", render: renderSwarm },
   ];
 
   for (const theme of Object.values(THEMES)) {
@@ -792,55 +692,34 @@ test("decisions view enforces two-step select vs submit, destructive guard, term
   assert.equal((dimmedCell.attrs & Attr.Dim) !== 0, true, "stale decision card text must be dimmed");
 });
 
-test("swarm renders lanes, wall sparklines, separated code areas with no signal, State With Words legend, and fixed inspector strip", () => {
-  assert.equal(renderSparkline([0, 1, 4, 8], 6), "▁▁▁▂▅█");
-
+test("swarm renders lanes, wall tiles, separated code areas with no signal, the state legend, and a fixed inspector strip", () => {
   const lanesState = makeRichState("swarm");
-  const lanesRun = renderToVirtualTerminal(160, 48, makeContext(lanesState, FOREST_DARK_THEME), renderSwarmView);
+  const lanesRun = renderToVirtualTerminal(160, 48, makeContext(lanesState, FOREST_DARK_THEME), renderSwarm);
   const lanesText = lanesRun.vt.text();
-  for (const col of ["PLAN", "SCOUT", "BUILD", "INTEG", "CHECK", "REV", "SHIP"]) {
-    assert.ok(lanesText.includes(col), `missing lane column ${col}`);
+  for (const text of ["PLAN", "SCOUT", "BUILD", "INTEG", "CHECK", "REVIEW", "SHIP", "1 wait ", "stall spin lim", "INSPECT · search-index"]) {
+    assert.ok(lanesText.includes(text), `missing ${text}\n${lanesText}`);
   }
-  assert.ok(lanesText.includes("2 waits"));
-  assert.ok(lanesText.includes("stall"));
-  assert.ok(lanesText.includes("spin"));
-  assert.ok(lanesText.includes("lim"));
-  assert.ok(lanesText.includes("$1.42+"));
-  assert.ok(lanesText.includes("—"));
-  assert.ok(lanesText.includes("◉ needs you"));
-  assert.ok(lanesText.includes("● working"));
-  assert.ok(lanesText.includes("INSPECT · Native CLI TUI foundation"));
+  assert.match(lanesText, /search-index.*\$\d+\.\d\d\+/);
+  assert.match(lanesText, /Solo sessions.*—/);
+  for (const state of AGENT_STATES) assert.ok(lanesText.includes(`${STATE_MARK[state].mark} ${STATE_LABEL[state]}`), `missing legend for ${state}`);
 
   const wallState = reduceWorkbench(lanesState, { type: "swarm-set-subview", subView: "wall" });
-  const wallRun = renderToVirtualTerminal(160, 48, makeContext(wallState, WARM_PAPER_THEME), renderSwarmView);
+  const wallRun = renderToVirtualTerminal(160, 48, makeContext(wallState, WARM_PAPER_THEME), renderSwarm);
   const wallText = wallRun.vt.text();
-  assert.ok(wallText.includes("Bash(npm run check)"));
+  assert.ok(wallText.includes("tool: Edit"));
   assert.ok(wallText.includes("● working"));
-  assert.ok(/[▁▂▃▄▅▆▇█]{6,}/.test(wallText));
 
   const areasState = reduceWorkbench(lanesState, { type: "swarm-set-subview", subView: "areas" });
-  const areasRun = renderToVirtualTerminal(160, 48, makeContext(areasState, NO_COLOR_THEME), renderSwarmView);
-  const areasText = areasRun.vt.text();
-  assert.ok(areasText.includes("packages/tui/src/views"));
-  assert.ok(areasText.includes("╌ planned:"));
-  assert.ok(areasText.includes("· read:"));
-  assert.ok(areasText.includes("─ edit:"));
-  assert.ok(areasText.includes("━ integrated:"));
-  assert.ok(areasText.includes("no signal"));
+  const areasRun = renderToVirtualTerminal(160, 100, makeContext(areasState, NO_COLOR_THEME), renderSwarm);
+  for (const text of ["shop-api › src/search/indexer", "╌ planned:", "· read:", "─ edit:", "━ integrated:", "no signal"]) {
+    assert.ok(areasRun.vt.text().includes(text), `missing ${text}\n${areasRun.vt.text()}`);
+  }
 
-  const lanesInspectRow = lanesRun.vt.lines().findIndex(line => line.includes("INSPECT ·"));
-  const wallInspectRow = wallRun.vt.lines().findIndex(line => line.includes("INSPECT ·"));
-  const areasInspectRow = areasRun.vt.lines().findIndex(line => line.includes("INSPECT ·"));
-  assert.ok(lanesInspectRow > 0);
-  assert.equal(wallInspectRow, lanesInspectRow, "inspector strip shifted between Lanes and Wall");
-  assert.equal(areasInspectRow, lanesInspectRow, "inspector strip shifted between Lanes and Areas");
-
-  const fallbackCtx = makeContext(lanesState, ANSI_16_THEME, new ComposerController(), {
-    swarmData: undefined,
-  });
-  const fallbackRun = renderToVirtualTerminal(160, 48, fallbackCtx, renderSwarmView);
-  assert.ok(fallbackRun.vt.text().includes("Native CLI TUI foundation"));
-  assert.ok(fallbackRun.vt.text().includes("solo sessions"));
+  const inspectRow = (state: WorkbenchState) => renderToVirtualTerminal(160, 48, makeContext(state, FOREST_DARK_THEME), renderSwarm).vt.lines()
+    .findIndex(line => line.includes("INSPECT ·"));
+  assert.ok(inspectRow(lanesState) > 0);
+  assert.equal(inspectRow(wallState), inspectRow(lanesState), "inspector strip shifted between Lanes and Wall");
+  assert.equal(inspectRow(areasState), inspectRow(lanesState), "inspector strip shifted between Lanes and Areas");
 });
 
 test("decisions submitted badge uses exact and numbered-line matching without substring collisions", () => {

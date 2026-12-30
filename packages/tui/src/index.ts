@@ -51,10 +51,6 @@ export {
 export type {
   BoardItemMeta,
   HostStatusSummary,
-  SwarmAgentView,
-  SwarmCodeAreaView,
-  SwarmRenderData,
-  SwarmUnitView,
   ViewRenderContext,
 } from "./views/view-types.js";
 export {

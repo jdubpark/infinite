@@ -97,7 +97,6 @@ export function createWorkbenchScreenRenderer(
         : options?.boardPreviewOpen !== undefined
           ? { boardPreviewOpen: options.boardPreviewOpen }
           : {}),
-      ...(ctx.swarmData ? { swarmData: ctx.swarmData } : {}),
       ...(ctx.mentionFiles ? { mentionFiles: ctx.mentionFiles } : {}),
       ...(receiptText !== undefined ? { receiptText } : {}),
     };
@@ -122,7 +121,7 @@ export function createWorkbenchScreenRenderer(
         case "decisions":
           return renderDecisionsView(targetGrid, bodyRect, frameCtx);
         case "swarm":
-          renderSwarmView(targetGrid, bodyRect, frameCtx);
+          renderSwarmView(targetGrid, bodyRect, inspectorCtx);
           break;
         case "sessions":
           renderSessionsView(targetGrid, bodyRect, inspectorCtx);

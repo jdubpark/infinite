@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { AGENT_STATES, STATE_LABEL, STATE_MARK } from "@infinite/attention/swarm";
 import {
   Attr,
   CellGrid,
@@ -32,7 +33,6 @@ import {
 import { drawStyledLines, renderMarkdown } from "../packages/tui/src/render/markdown.js";
 import { XtermPane } from "../packages/tui/src/render/xterm-pane.js";
 import {
-  AGENT_STATE_MARKS,
   ANSI_16_THEME,
   FOREST_DARK_HEX,
   FOREST_DARK_THEME,
@@ -42,7 +42,6 @@ import {
   WARM_PAPER_THEME,
   formatAgentState,
   resolveTheme,
-  type AgentState,
 } from "../packages/tui/src/theme/tokens.js";
 import { VirtualTerminal } from "../packages/tui/src/testing/virtual-terminal.js";
 
@@ -167,32 +166,17 @@ test("all four themes preserve DESIGN.md tokens, degradation bounds, and State W
   assert.equal(resolveTheme("auto", { colorDepth: "16" }), ANSI_16_THEME);
   assert.equal(resolveTheme("paper", { noColor: true }), NO_COLOR_THEME);
 
-  const states: readonly AgentState[] = [
-    "working",
-    "waiting",
-    "needs-you",
-    "in-review",
-    "queued",
-    "reported",
-    "stopped",
-    "fault",
-  ];
-  const seenGlyphs = new Set<string>();
-  for (const state of states) {
-    const mark = AGENT_STATE_MARKS[state];
-    assert.equal(graphemeWidth(mark.glyph), 1);
-    assert.equal(seenGlyphs.has(mark.glyph), false, `duplicate glyph for ${state}`);
-    seenGlyphs.add(mark.glyph);
-    assert.ok(mark.label.length >= 4);
-  }
+  const glyphs = AGENT_STATES.map(state => STATE_MARK[state].mark);
+  for (const glyph of glyphs) assert.equal(graphemeWidth(glyph), 1);
+  assert.equal(new Set(glyphs).size, AGENT_STATES.length, "two states share a glyph");
 
   for (const theme of Object.values(THEMES)) {
     const grid = new CellGrid(48, 12, theme.styles.base);
-    states.forEach((state, idx) => {
+    AGENT_STATES.forEach((state, idx) => {
       const formatted = formatAgentState(state, theme);
-      assert.ok(formatted.text.includes(formatted.mark.glyph));
+      assert.ok(formatted.text.includes(STATE_MARK[state].mark));
       assert.ok(
-        formatted.text.toLowerCase().includes(formatted.mark.label),
+        formatted.text.toLowerCase().includes(STATE_LABEL[state]),
         `missing readable word for ${state} in ${theme.name}`,
       );
       drawText(grid, 1, idx, formatted.text, formatted.style, 46);
@@ -205,8 +189,8 @@ test("all four themes preserve DESIGN.md tokens, degradation bounds, and State W
 
     if (theme.name === "no-color") {
       assert.equal(/\x1b\[[0-9;]*(?:3[0-8]|4[0-8]|9[0-7]|10[0-7])(?:;|m)/.test(ansi), false);
-      assert.ok(vt.line(2).includes("[NEEDS YOU]"));
-      assert.ok(vt.line(3).includes("[IN REVIEW]"));
+      assert.ok(vt.line(0).includes("[NEEDS YOU]"));
+      assert.ok(vt.line(1).includes("[IN REVIEW]"));
       assert.ok(vt.line(7).includes("[FAULT]"));
       assert.equal((vt.getCell(1, 9)!.attrs & Attr.Inverse) !== 0, true);
       assert.deepEqual(vt.diffAgainstGrid(grid, { ignoreColors: true }), []);

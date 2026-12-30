@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { NOOP_TRACER, type ConformanceTracer } from "../conformance/trace.js";
 import { LaunchHeldError } from "../host-load.js";
 import { retrySprite, SpritesHttpError } from "./api.js";
 import { SPRITE_SCRIPT_SHELL, SPRITE_TMP, SPRITE_WORK, type SpriteStarted } from "./launch-spec.js";
@@ -8,7 +9,7 @@ import { outRecordSchema } from "./link-protocol.js";
 import { syncNpmShell } from "./seed.js";
 import type { SpriteHost } from "./service.js";
 import { assertSpriteOwner } from "./sweep.js";
-import type { SpriteExecInput, SpritesApi } from "./types.js";
+import type { SpriteExecInput, SpriteIdlePolicy, SpritesApi, SpriteSummary } from "./types.js";
 
 export const MEMBER_SERVICE = "member-runner";
 export const RUNNER = "/opt/infinite/packages/host/dist/sprites/runner.js";
@@ -25,11 +26,26 @@ export function runnerDirectory(memberId: string): string {
   return "/var/lib/infinite-runner/" + memberId;
 }
 
+export function assertSpriteIdlePolicy(sprite: SpriteSummary, policy: SpriteIdlePolicy): void {
+  if (policy.mode === "off") {
+    if (sprite.autoIdle === true) throw new SpriteSetupError("The member Sprite has auto idle enabled");
+    return;
+  }
+  if (sprite.idleConfig?.autoIdle !== "suspend" || sprite.idleConfig.idleTimeoutMs !== policy.idleTimeoutMs) {
+    throw new SpriteSetupError("The member Sprite did not confirm substrate idle suspend configuration");
+  }
+}
+
 export async function forkMember(
-  host: SpriteHost, op: Pick<PendingLaunch, "name" | "source" | "checkpoint">, role: "infinite-member" | "infinite-check" = "infinite-member",
+  host: SpriteHost,
+  op: Pick<PendingLaunch, "name" | "source" | "checkpoint" | "idlePolicy">,
+  role: "infinite-member" | "infinite-check" = "infinite-member",
+  tracer: ConformanceTracer = NOOP_TRACER,
+  verifyIdlePolicy: typeof assertSpriteIdlePolicy = assertSpriteIdlePolicy,
 ): Promise<void> {
   const { api, ledger, ownerLabel } = host;
   const { name, source, checkpoint } = op;
+  const policy: SpriteIdlePolicy = op.idlePolicy ?? { mode: "off" };
   const labels = [ownerLabel, role];
   if (host.smoke) labels.push("infinite-smoke");
   let inherit = false;
@@ -53,7 +69,30 @@ export async function forkMember(
     }
   }, true);
   assertSpriteOwner(sprite, ownerLabel);
-  if (sprite.autoIdle === true) throw new SpriteSetupError("The member Sprite has auto idle enabled");
+  if (policy.mode === "suspend") {
+    await retrySprite(() => api.updateSprite(name, {
+      config: { auto_idle: "suspend", idle_timeout_ms: policy.idleTimeoutMs },
+    }));
+    const verified = await retrySprite(() => api.getSprite(name));
+    if (!verified) throw new SpriteSetupError("Missing member Sprite after idle configuration");
+    assertSpriteOwner(verified, ownerLabel);
+    verifyIdlePolicy(verified, policy);
+    if (tracer.enabled) {
+      tracer.record("sprite-substrate", name, "substrate.idle-configured", {
+        spriteName: name,
+        mode: "suspend",
+        idleTimeoutMs: policy.idleTimeoutMs,
+      });
+    }
+    return;
+  }
+  verifyIdlePolicy(sprite, policy);
+  if (tracer.enabled) {
+    tracer.record("sprite-substrate", name, "substrate.idle-configured", {
+      spriteName: name,
+      mode: "off",
+    });
+  }
 }
 
 export interface LaunchDispatchGuard {
@@ -116,28 +155,13 @@ function readStarted(text: string): StartResult | undefined {
   return undefined;
 }
 
-export async function startMember(api: SpritesApi, op: PendingLaunch, timeoutMs: number,
-  beforeStart?: BeforeStart, guard?: LaunchDispatchGuard): Promise<StartResult | undefined> {
-  const dir = runnerDirectory(op.owner.memberId);
-  await retrySprite(async () => {
-    guard?.assertLive?.();
-    if (await api.getService(op.name, MEMBER_SERVICE, guard?.signal)) return;
-    guard?.assertLive?.();
-    beforeStart?.(op.owner, op.name, op.spec.provider);
-    guard?.assertLive?.();
-    try {
-      await api.putService(op.name, MEMBER_SERVICE, {
-        process: { argv: ["/usr/bin/sudo", "-n", "/usr/local/bin/node", RUNNER, "serve", "--dir", dir] },
-        restart: "always",
-      }, guard?.signal);
-    } catch (error) {
-      if (guard?.signal?.aborted) {
-        guard.assertLive?.();
-        throw error;
-      }
-      if (!await api.getService(op.name, MEMBER_SERVICE, guard?.signal)) throw error;
-    }
-  }, false, guard?.signal);
+export async function probeStarted(
+  api: Pick<SpritesApi, "exec">,
+  name: string,
+  dir: string,
+  timeoutMs: number,
+  guard?: LaunchDispatchGuard,
+): Promise<StartResult | undefined> {
   const deadline = performance.now() + timeoutMs;
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const signal = guard?.signal ? AbortSignal.any([timeoutSignal, guard.signal]) : timeoutSignal;
@@ -147,7 +171,7 @@ export async function startMember(api: SpritesApi, op: PendingLaunch, timeoutMs:
       throw new SpriteSetupError("Sprite launch permit was revoked.");
     }
     try {
-      const result = await retrySprite(() => api.exec(op.name, {
+      const result = await retrySprite(() => api.exec(name, {
         user: "root", argv: ["head", "-c", "65536", dir + "/out.jsonl"],
         maxOutputBytes: 65536, timeoutMs: Math.max(1, Math.min(5000, Math.ceil(deadline - performance.now()))), signal,
       }), false, signal);
@@ -174,6 +198,31 @@ export async function startMember(api: SpritesApi, op: PendingLaunch, timeoutMs:
     }
   }
   return undefined;
+}
+
+export async function startMember(api: SpritesApi, op: PendingLaunch, timeoutMs: number,
+  beforeStart?: BeforeStart, guard?: LaunchDispatchGuard): Promise<StartResult | undefined> {
+  const dir = runnerDirectory(op.owner.memberId);
+  await retrySprite(async () => {
+    guard?.assertLive?.();
+    if (await api.getService(op.name, MEMBER_SERVICE, guard?.signal)) return;
+    guard?.assertLive?.();
+    beforeStart?.(op.owner, op.name, op.spec.provider);
+    guard?.assertLive?.();
+    try {
+      await api.putService(op.name, MEMBER_SERVICE, {
+        process: { argv: ["/usr/bin/sudo", "-n", "/usr/local/bin/node", RUNNER, "serve", "--dir", dir] },
+        restart: "always",
+      }, guard?.signal);
+    } catch (error) {
+      if (guard?.signal?.aborted) {
+        guard.assertLive?.();
+        throw error;
+      }
+      if (!await api.getService(op.name, MEMBER_SERVICE, guard?.signal)) throw error;
+    }
+  }, false, guard?.signal);
+  return probeStarted(api, op.name, dir, timeoutMs, guard);
 }
 
 export async function runnerFailure(api: SpritesApi, name: string): Promise<string> {

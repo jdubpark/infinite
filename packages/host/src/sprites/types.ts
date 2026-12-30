@@ -1,4 +1,3 @@
-
 import type { Readable, Writable } from "node:stream";
 import type { SpriteUser } from "./launch-spec.js";
 
@@ -8,6 +7,90 @@ export type SpriteOwner =
   | { kind: "golden"; key: string };
 
 export type SpriteLedgerState = "creating" | "live" | "retiring" | "deleted";
+
+export type SpriteIdlePolicy =
+  | { mode: "off" }
+  | { mode: "suspend"; idleTimeoutMs: number };
+
+export interface SpriteIdleConfig {
+  autoIdle?: boolean | "warm" | "suspend";
+  idleTimeoutMs?: number;
+}
+
+export type SpriteWatchdogPhase =
+  | "unsupported"
+  | "active"
+  | "disconnected"
+  | "lease-expired-unconfirmed"
+  | "expired-confirmed";
+
+export interface SpriteWatchdogState {
+  phase: SpriteWatchdogPhase;
+  attempt: number;
+  guestBoot?: string;
+  grantSeq: number;
+  disconnectBudgetMs?: number;
+  inactivityBudgetMs?: number;
+  lastTransportAt?: string;
+  disconnectedAt?: string;
+  advisoryExpiryAt?: string;
+  expiredCause?: "disconnect" | "inactivity";
+  expiredElapsedMs?: number;
+  confirmedAt?: string;
+}
+
+export function isColdStoppedSpriteStatus(status: string): boolean {
+  return status === "stopped" || status === "cold";
+}
+
+export function isSuspendedSpriteStatus(status: string): boolean {
+  return status === "suspended" || status === "warm_stopped" || status === "warm";
+}
+
+export function isStoppedOrSuspendedSpriteStatus(status: string): boolean {
+  return isColdStoppedSpriteStatus(status) || isSuspendedSpriteStatus(status);
+}
+
+export function advanceOfflineWatchdog(
+  watchdog: SpriteWatchdogState,
+  offlineSinceIso: string | undefined,
+  nowMs: number,
+  prior?: SpriteWatchdogState,
+): { watchdog: SpriteWatchdogState; enteredUnconfirmed: boolean } {
+  const previousPhase = prior?.phase ?? watchdog.phase;
+  if (watchdog.phase === "expired-confirmed" || watchdog.phase === "unsupported") {
+    return { watchdog: { ...watchdog }, enteredUnconfirmed: false };
+  }
+  const sameAttempt = prior !== undefined && prior.attempt === watchdog.attempt && prior.grantSeq >= watchdog.grantSeq;
+  const disconnectedAt =
+    watchdog.disconnectedAt
+    ?? (sameAttempt ? prior.disconnectedAt : undefined)
+    ?? watchdog.lastTransportAt
+    ?? (sameAttempt ? prior.lastTransportAt : undefined)
+    ?? offlineSinceIso
+    ?? new Date(nowMs).toISOString();
+  const disconnectBudgetMs = watchdog.disconnectBudgetMs ?? (sameAttempt ? prior.disconnectBudgetMs : undefined);
+  const parsedDisconnectedMs = Date.parse(disconnectedAt);
+  const advisoryExpiryAt =
+    watchdog.advisoryExpiryAt
+    ?? (sameAttempt ? prior.advisoryExpiryAt : undefined)
+    ?? (disconnectBudgetMs !== undefined && Number.isFinite(parsedDisconnectedMs)
+      ? new Date(parsedDisconnectedMs + disconnectBudgetMs).toISOString()
+      : undefined);
+  const advisoryMs = advisoryExpiryAt !== undefined ? Date.parse(advisoryExpiryAt) : NaN;
+  const expired = Number.isFinite(advisoryMs) && nowMs >= advisoryMs;
+  const phase: SpriteWatchdogPhase = expired ? "lease-expired-unconfirmed" : "disconnected";
+  return {
+    watchdog: {
+      ...watchdog,
+      phase,
+      disconnectedAt,
+      ...(disconnectBudgetMs !== undefined ? { disconnectBudgetMs } : {}),
+      ...(advisoryExpiryAt !== undefined ? { advisoryExpiryAt } : {}),
+    },
+    enteredUnconfirmed: phase === "lease-expired-unconfirmed" && previousPhase !== "lease-expired-unconfirmed",
+  };
+}
 
 export interface GoldenIdentity {
   projectId: string;
@@ -26,6 +109,8 @@ export interface SpriteRecord {
   deletedAt?: string;
   golden?: { commit: string; checkpoint: string; user: SpriteUser; identity?: GoldenIdentity; superseded?: boolean };
   source?: string;
+  idlePolicy?: SpriteIdlePolicy;
+  watchdog?: SpriteWatchdogState;
 }
 
 export interface SpriteSummary {
@@ -33,6 +118,7 @@ export interface SpriteSummary {
   status: string;
   labels: string[];
   autoIdle?: boolean;
+  idleConfig?: SpriteIdleConfig;
   createdAt?: string;
 }
 
@@ -108,14 +194,20 @@ export interface SpriteUsageReport {
 }
 
 export class SpritesHttpError extends Error {
-  constructor(operation: string, readonly status: number) {
+  readonly status: number;
+
+  constructor(operation: string, status: number) {
     super(`Sprites API ${operation} returned HTTP ${status}`);
+    this.status = status;
   }
 }
 
 export class SpriteExecError extends Error {
-  constructor(step: string, readonly exitStatus: number) {
+  readonly exitStatus: number;
+
+  constructor(step: string, exitStatus: number) {
     super(`Sprite ${step} failed with exit status ${exitStatus}`);
+    this.exitStatus = exitStatus;
   }
 }
 
@@ -142,14 +234,18 @@ export interface SpritesApi {
   usage(input: { start: string; end?: string; groupBySprite?: boolean }): Promise<SpriteUsageReport>;
 }
 
-export type SpriteHoldCause = "count" | "budget" | "unmeasured";
+export type SpriteHoldCause = "count" | "budget" | "unmeasured" | "idle-policy";
 
 export type SpriteAdmission =
   | { admitted: true }
   | { admitted: false; cause: SpriteHoldCause; detail: string };
 
+export interface SpriteAdmissionOptions {
+  substrateIdle?: boolean;
+}
+
 export interface SpriteGate {
-  admit(owner: SpriteOwner): SpriteAdmission;
+  admit(owner: SpriteOwner, options?: SpriteAdmissionOptions): SpriteAdmission;
 }
 
 export interface SpriteHoldAlert {

@@ -762,21 +762,23 @@ export class TeamLauncher {
     if (existing?.phase === "started") {
       result = { status: "started", name: existing.name, record: existing.record };
     } else if (existing) {
-      const { source, seed, spec, context } = existing;
+      const { source, seed, spec, context, idlePolicy } = existing;
       if (run.relayApplied && existing.phase === "written") requireSpriteConnector(sprites, spec.provider);
-      result = await sprites.operations.launch({ owner, source, seed, spec, context });
+      result = await sprites.operations.launch({ owner, source, seed, spec, context, ...(idlePolicy ? { idlePolicy } : {}) });
     } else {
       if (this.host.hasLaunch(member)) throw new Error("Missing Sprite operation for an existing session");
       if (!prepared) throw new Error("The Sprite launch has no plan or golden image");
       const { launch, image } = prepared;
       requireSpriteConnector(sprites, launch.provider);
-      const spec = memberSpec(launch, image.user, sprites.config.connectors);
+      const spec = memberSpec(launch, image.user, sprites.config.connectors, sprites.config.costContainment);
       const prior = predecessor(run, member);
       const seed = prior ? await memberSeed(member, this.host.prefixFor(run), prior.sprite) : { baseCommit: member.baseCommit };
       if (member.sprite.seed) this.host.save(stored);
       sprites.plans.save(owner, member.sessionId, launch);
       plan = launch;
-      result = await sprites.operations.launch({ owner, source: image.name, seed, ...spec, ...(launch.authorityStamp ? { authorityStamp: launch.authorityStamp } : {}), ...(launch.provenance ? { provenance: launch.provenance } : {}) });
+      const idlePolicy = typeof sprites.idlePolicyFor === "function" ? sprites.idlePolicyFor(run.projectId) : { mode: "off" as const };
+      member.sprite.idlePolicy = idlePolicy;
+      result = await sprites.operations.launch({ owner, source: image.name, seed, idlePolicy, ...spec, ...(launch.authorityStamp ? { authorityStamp: launch.authorityStamp } : {}), ...(launch.provenance ? { provenance: launch.provenance } : {}) });
     }
     if (result.status === "failed" || result.status === "held" && result.cause !== "connector") sprites.plans.remove(owner);
     if (result.status === "held") throw new LaunchHeldError(result.reason);

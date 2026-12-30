@@ -124,6 +124,8 @@ let stream: HeadlessProcessRuntime | undefined;
 let streamStopped = false;
 let spriteOfflineAt = session.runtime?.transport === "sprite" ? Date.now() : undefined;
 let resumingSprite = Boolean(recovery);
+let haltRequested = Boolean(recovery?.state.spriteHaltRequested || inputs.hasStop());
+let haltDetachTimer: NodeJS.Timeout | undefined;
 let native: Awaited<ReturnType<typeof startNativeCodex>> | Awaited<ReturnType<typeof startNativeOpenCode>> | undefined;
 let nativeRestartHold = false, heldExit: { pty: NonNullable<typeof child>; exitCode: number } | undefined, flushHeldExit: (() => void) | undefined;
 let executor: ExecutorTunnel | undefined;
@@ -615,11 +617,32 @@ function stopStream(graceMs?: number) {
   void stream?.stop(graceMs);
 }
 
+function armSpriteHalt(pty: SpritePty) {
+  haltRequested = true;
+  if (!state.spriteHaltRequested) {
+    state = { ...state, spriteHaltRequested: true };
+    persist();
+  }
+  pty.haltWatchdog();
+  if (!haltDetachTimer) {
+    const stopGraceMs = config.sprite?.watchdog?.stopGraceMs ?? 15_000;
+    haltDetachTimer = setTimeout(() => {
+      haltDetachTimer = undefined;
+      if (state.status === "running" && child instanceof SpritePty) child.detachForHalt();
+    }, stopGraceMs);
+    haltDetachTimer.unref?.();
+  }
+}
+
 function deliver(request: DeliveryRequest, generation?: number): InputReply {
   const reqId = request.requestId.toLowerCase();
   const digest = requestDigest(request);
   const previous = lookupExistingReceipt(receipts, request, digest, id => inputs.retryStop(id));
-  if (previous) return publicReceipt(previous);
+  if (previous) {
+    if (request.op === "stop" && child instanceof SpritePty) armSpriteHalt(child);
+    return publicReceipt(previous);
+  }
+  if (request.op === "stop" && child instanceof SpritePty && receipts.has(reqId)) armSpriteHalt(child);
   checkControl(request);
   if (handoffReceipt && request.op !== "stop") throw new Error("This session yielded to a team; further input is disabled");
   if (permissionChannel?.waiting() && request.op !== "stop") throw new Refusal("prompt-open");
@@ -672,7 +695,9 @@ function deliver(request: DeliveryRequest, generation?: number): InputReply {
     transcriptWatch.stopRequested();
     endFencedNative = true;
   } else {
+    haltRequested = true;
     transcriptWatch.stopRequested();
+    if (target instanceof SpritePty) armSpriteHalt(target);
     stop();
   }
   if (!delivery) finish("delivered");
@@ -1146,8 +1171,15 @@ const server = createServer((socket) => {
       if (request.op === "state") {
         currentControl();
         const sizeIndexCoveredSeq = sizeIndex.coveredSeq(journal.seq);
+        const spriteWatchdog = state.spriteWatchdog && spriteOfflineAt !== undefined
+          && state.spriteWatchdog.phase === "disconnected"
+          && state.spriteWatchdog.advisoryExpiryAt
+          && Date.now() >= Date.parse(state.spriteWatchdog.advisoryExpiryAt)
+          ? { ...state.spriteWatchdog, phase: "lease-expired-unconfirmed" as const }
+          : state.spriteWatchdog;
         result = {
           ...state,
+          ...(spriteWatchdog ? { spriteWatchdog } : {}),
           ...(spriteOfflineAt !== undefined && state.status === "running" ? { status: "unavailable" } : {}),
           ...(sizeIndexCoveredSeq !== undefined ? { sizeIndexCoveredSeq } : {}),
           attention,
@@ -1341,6 +1373,8 @@ const hookServer = wantsHooks
     }).catch(() => null)
   : null;
 async function exitWorker(code: number) {
+  clearTimeout(haltDetachTimer);
+  haltDetachTimer = undefined;
   if (child instanceof SpritePty) child.close();
   native?.stop();
   const workspaceClosing = hybrid?.close();
@@ -1517,6 +1551,8 @@ server.listen(workerSocket, async () => {
     };
     const exited = (exitCode: number, forced = false, remoteExit?: SpriteExit, processExit?: HeadlessExit) => {
       if (state.status === "exited" || (state.status === "recording-error" && state.exitCode !== undefined)) return;
+      clearTimeout(haltDetachTimer);
+      haltDetachTimer = undefined;
       try {
         if (streamStopped && state.status !== "recording-error") permissionChannel?.retire("stopped");
         if (state.status !== "recording-error" && permissionChannel?.exited(exitCode)) return;
@@ -1528,7 +1564,11 @@ server.listen(workerSocket, async () => {
           ?? (processExit?.outputTailIncomplete || remoteExit?.lost || remoteExit?.tailComplete === false ? { outputTailIncomplete: true as const } : {});
         state = { ...state, status: workerLifecycle.transition(state.status, "exited"), exitCode, control: null, ...tail };
         publish(applyLifecycle(attention, "exited", new Date().toISOString()));
-        if (!recovery?.recordedExit) append("lifecycle", { status: "exited", ...tail, ...(remoteExit ?? { exitCode }), ...(processExit ? { signal: processExit.signal, oversizedLines: stream?.oversizedLines } : {}) });
+        if (!recovery?.recordedExit) append("lifecycle", {
+          status: "exited", ...tail, ...(remoteExit ?? { exitCode }),
+          ...(remoteExit?.watchdog ? { watchdogExpired: true } : {}),
+          ...(processExit ? { signal: processExit.signal, oversizedLines: stream?.oversizedLines } : {}),
+        });
         signalIndex?.checkpoint(journal.seq);
         persist();
       } catch {
@@ -1588,6 +1628,7 @@ server.listen(workerSocket, async () => {
     const sprite = remote ? await attachSprite(config, {
       dir, journal, inputs, hooks: hooks!, channelRun: () => permissionChannel?.run, recovery, terminal, terminalBarrier,
       state: () => state, append, flush, checkScreen, persist, recordingFailure, publish, exit: exitWorker,
+      isHalted: () => haltRequested,
       checkpoint: () => { spriteJournalSeq = journal.seq; },
       offline: at => { spriteOfflineAt = at; if (at === undefined) resumingSprite = false; },
     }) : undefined;
@@ -1595,13 +1636,18 @@ server.listen(workerSocket, async () => {
       cwd: session.cwd, env, cols: terminal.cols, rows: terminal.rows, name: "xterm-256color",
     });
     const identity = sprite ? { spriteEpoch: config.sprite!.epoch, spriteOutSeq: config.sprite!.outFrom ?? 0 } : { pid: child.pid };
-    state = { ...state, status: workerLifecycle.transition(state.status, "running"), ...identity, terminalSize: { cols: terminal.cols, rows: terminal.rows } };
+    state = {
+      ...state, status: workerLifecycle.transition(state.status, "running"), ...identity,
+      ...(haltRequested && sprite ? { spriteHaltRequested: true as const } : {}),
+      terminalSize: { cols: terminal.cols, rows: terminal.rows },
+    };
     publish(attention);
     if (!recovery?.recordedRunning) {
       const runningEvent = journal.append("lifecycle", { status: "running", ...identity, cols: terminal.cols, rows: terminal.rows });
       sizeIndex.append(runningEvent.seq, { cols: terminal.cols, rows: terminal.rows });
     }
     persist();
+    if (haltRequested && child instanceof SpritePty) armSpriteHalt(child);
     const onData = (data: string) => terminalBarrier.dispatch(() => output(data), Buffer.byteLength(data, "utf8"));
     child.onData(onData);
     tails = child instanceof SpritePty ? undefined : ptyTails(child, onData);
@@ -1613,22 +1659,24 @@ server.listen(workerSocket, async () => {
     };
     if (child instanceof SpritePty) child.onExit(exit => terminalBarrier.dispatch(() => exited(exit.exitCode, false, exit)));
     else child.onExit(bindExit(child));
-    restartNativeObserver = restoredThreadId => {
-      if (!native) return;
-      const nextStatus = workerLifecycle.transition(state.status, "running");
+    const swapLocalPty = (command: string, args: string[], nextStatus: typeof state.status, lifecycleExtra: Record<string, unknown>, killPrevious = false) => {
       const previous = child;
-      const args = [...profile.args, "--remote", native.url, "--remote-auth-token-env", "INFINITE_NATIVE_TOKEN",
-        ...nativeCodexObserverArgs(session.nativeArgs ?? [], config.prompt, Boolean(session.workspace), restoredThreadId)];
-      const pty = spawnPty(profile.command, args, { cwd: session.cwd, env, cols: terminal.cols, rows: terminal.rows, name: "xterm-256color" });
+      const pty = spawnPty(command, args, { cwd: session.cwd, env, cols: terminal.cols, rows: terminal.rows, name: "xterm-256color" });
       child = pty; heldExit = undefined;
-      previous?.kill("SIGTERM");
+      if (killPrevious) previous?.kill("SIGTERM");
       state = { ...state, status: nextStatus, pid: pty.pid };
-      const restartedEvent = append("lifecycle", { status: "running", pid: pty.pid, cols: terminal.cols, rows: terminal.rows, providerRestarted: true });
-      sizeIndex.append(restartedEvent.seq, { cols: terminal.cols, rows: terminal.rows });
+      const ev = append("lifecycle", { status: "running", pid: pty.pid, cols: terminal.cols, rows: terminal.rows, ...lifecycleExtra });
+      sizeIndex.append(ev.seq, { cols: terminal.cols, rows: terminal.rows });
       persist();
       pty.onData(onData);
       tails?.track(pty);
       pty.onExit(bindExit(pty));
+    };
+    restartNativeObserver = restoredThreadId => {
+      if (!native) return;
+      const args = [...profile.args, "--remote", native.url, "--remote-auth-token-env", "INFINITE_NATIVE_TOKEN",
+        ...nativeCodexObserverArgs(session.nativeArgs ?? [], config.prompt, Boolean(session.workspace), restoredThreadId)];
+      swapLocalPty(profile.command, args, workerLifecycle.transition(state.status, "running"), { providerRestarted: true }, true);
     };
     resumeProvider = nativeSessionId => {
       const nextStatus = workerLifecycle.transition(state.status, "running");
@@ -1642,15 +1690,7 @@ server.listen(workerSocket, async () => {
         return;
       }
       const next = localLaunch(resume, "");
-      const pty = spawnPty(next.command, next.args, { cwd: session.cwd, env, cols: terminal.cols, rows: terminal.rows, name: "xterm-256color" });
-      child = pty; heldExit = undefined;
-      state = { ...state, status: nextStatus, pid: pty.pid };
-      const resumedEvent = append("lifecycle", { status: "running", pid: pty.pid, cols: terminal.cols, rows: terminal.rows, permissionChannel: { event: "resumed" } });
-      sizeIndex.append(resumedEvent.seq, { cols: terminal.cols, rows: terminal.rows });
-      persist();
-      pty.onData(onData);
-      tails?.track(pty);
-      pty.onExit(bindExit(pty));
+      swapLocalPty(next.command, next.args, nextStatus, { permissionChannel: { event: "resumed" } });
     };
     endSession = () => { nativeRestartHold = false; terminalBarrier.dispatch(() => exited(0, true)); };
   } catch (error) {

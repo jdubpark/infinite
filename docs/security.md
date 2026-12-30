@@ -56,8 +56,19 @@ configured contributor use without changing provider terms or retention. See
 
 Only Claude and Codex scouts with host-enforced read-only launch settings
 may share a checkout on the host. Within a run, scouts at the same commit
-share `read-bases/<commit>`. The host checks the commit and working tree
-before reuse. If the checkout is dirty, the new scout gets an isolated copy.
+share `read-bases/<commit>`. The host clones that checkout under a temporary
+name, renames it into place, and records the directory's device and inode.
+It reuses only a directory with that identity, and only after it checks the
+commit and working tree. The identity is needed because Git reports a
+planted copy as clean when its edited files are marked `--skip-worktree` or
+its `core.worktree` names another checkout. If the checkout is dirty or its
+identity differs, the host leaves it as it is and gives the new scout an
+isolated copy. The host keeps the identity in memory. After a restart it
+trusts no earlier shared checkout: launched scouts keep theirs. A scout that
+it launches later at that commit gets an isolated copy, also when the scout
+was queued before the restart or replaces a stalled one. The agent account
+owns the shared checkout, so the identity does not reveal a process of that
+account that edits the checkout in place.
 Each scout in a shared checkout reads its assignment from
 `.git/infinite-team-context-<memberId>.json`. Separate filenames prevent
 concurrent launches from overwriting each other's context. Sprite scouts and

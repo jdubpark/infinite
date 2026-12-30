@@ -75,7 +75,7 @@ export async function readSwarmModel(api: Api, who: Me | Promise<Me>, signal?: A
     api.json<{ teams: SwarmTeamRecord[] }>("/teams?view=list", undefined, signal).then(value => value.teams),
     api.json<{ missions: SwarmMissionRecord[] }>("/missions", undefined, signal).then(value => value.missions),
   ]);
-  return { model: buildSwarm({ sessions, teams, missions, providerCapabilities: me.providerCapabilities, now }), teams, missions };
+  return { model: buildSwarm({ sessions, teams, missions, providerCapabilities: me.providerCapabilities, role: me.role, now }), teams, missions };
 }
 
 export async function readSwarm(api: Api, who: Me | Promise<Me>, signal?: AbortSignal, now = Date.now(), decisions = false): Promise<SwarmSnapshot> {

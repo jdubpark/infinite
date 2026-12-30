@@ -66,10 +66,10 @@ export function useSwarm(connection: Connection) {
     const shownTeams = loaded ? teamList ?? NO_TEAMS : NO_TEAMS;
     const input = missionInput(missionList ?? NO_MISSIONS, shownTeams, missionsFresh);
     return {
-      model: buildSwarm({ sessions: loaded ? swarmSessions(sessions ?? []) : [], teams: shownTeams, missions: input.missions, providerCapabilities: capabilities, now: at }),
+      model: buildSwarm({ sessions: loaded ? swarmSessions(sessions ?? []) : [], teams: shownTeams, missions: input.missions, providerCapabilities: capabilities, role: me?.role, now: at }),
       unread: input.unread,
     };
-  }, [loaded, sessions, teamList, missionList, missionsFresh, capabilities, at]);
+  }, [loaded, sessions, teamList, missionList, missionsFresh, capabilities, me?.role, at]);
 
   const agents: FeedSource = { key: "agents", shown: true, online: host.online, stale: host.stale, held: sessions !== undefined };
   const grouping: FeedSource[] = [

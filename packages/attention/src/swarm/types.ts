@@ -64,6 +64,7 @@ export type SwarmInput = {
   teams: SwarmTeam[];
   missions: SwarmMission[];
   providerCapabilities?: Record<string, ProviderCapabilities>;
+  role?: string;
   now: number;
 };
 
@@ -203,5 +204,6 @@ export interface SwarmModel {
   quiet: QuietUnit[];
   quietOlder: number;
   totals: SwarmTotals;
+  waitsOn: "you" | "the owner";
 }
 

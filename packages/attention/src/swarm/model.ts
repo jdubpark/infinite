@@ -401,6 +401,7 @@ export function buildSwarm(input: SwarmInput): SwarmModel {
     held,
     quiet,
     quietOlder: quietAll.length - quiet.length,
+    waitsOn: input.role === undefined || input.role === "owner" ? "you" : "the owner",
     totals: {
       byState,
       agents: agentCount,

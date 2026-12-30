@@ -254,7 +254,7 @@ function homeHeader(canvas: Canvas, snapshot: SwarmSnapshot, frame: Frame, now: 
     ...(totals.unmeasured > 0 ? [{ text: ` (${totals.unmeasured} not measured)`, dim: true }] : []),
   ];
   ruler(canvas, flow(canvas, x, 1, [
-    ...(totals.waitingOnPerson > 0 ? [[{ text: `${totals.waitingOnPerson} waiting on you`, fg: ROSE, bold: true }]] : []),
+    ...(totals.waitingOnPerson > 0 ? [[{ text: `${totals.waitingOnPerson} waiting on ${snapshot.model.waitsOn}`, fg: ROSE, bold: true }]] : []),
     ...AGENT_STATES.filter(state => totals.byState[state] > 0).map((state): Span[] => [
       { text: STATE_MARK[state].mark, fg: STATE_MARK[state].color }, { text: ` ${totals.byState[state]} ${STATE_LABEL[state]}` },
     ]),

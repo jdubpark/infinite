@@ -19,7 +19,7 @@ import { createGoalSchema, type ProductGoal } from "../packages/host/src/goal-ty
 import type { Config } from "../packages/host/src/types.js";
 import { writeSealed } from "../packages/host/src/vault.js";
 import { inProcessHost, startHost, waitFor } from "./helpers.js";
-import { httpRunner, listen, wireProxy } from "./remote-fixture.js";
+import { httpRunner, listen, runEnrollmentOverSocket, startRelayedV2Host, wireProxy } from "./remote-fixture.js";
 
 test("encrypted relay creates and steers real sessions while retaining roles and device control", { timeout: 45000 }, async () => {
   const privateFiles = mkdtempSync(join(tmpdir(), "infinite-remote-"));
@@ -873,5 +873,113 @@ test("the relay carries understanding work brief reads and refreshes, enforces r
     runnerClient?.close();
     runner?.close();
     await host.stop();
+  }
+});
+
+test("infinite-remote-v2 runs HTTP RPC, terminals, live events, loopback checks, upgrade latch, and live revocation over relay", { timeout: 45000 }, async () => {
+  const checkpointKey = Buffer.from("ed54a59fb1ac3a51239351362941b868e85a60e3d7b2485d828821dc7a69c279", "hex").toString("hex");
+  const env = await startRelayedV2Host({ checkpointPublicKey: checkpointKey });
+  const clients: RemoteClient[] = [];
+  let live: { close(): void } | undefined;
+  try {
+    const ownerAuth = await env.upgradeRole("owner");
+    const controllerAuth = await env.upgradeRole("controller");
+    assert.equal(ownerAuth.checkpointPublicKey, checkpointKey);
+    const owner = createRemoteClient({ url: env.proxy.url, auth: ownerAuth, relay: { machineId: env.machineId } });
+    const controller = createRemoteClient({ url: env.proxy.url, auth: controllerAuth, relay: { machineId: env.machineId } });
+    clients.push(owner, controller);
+    const me = await owner.request<{ role: string; deviceId: string; machine: { id: string } }>("/me");
+    assert.equal(me.role, "owner");
+    assert.equal(me.deviceId, env.ids.owner);
+    assert.equal(me.machine.id, env.machineId);
+
+    const legacyDowngrade = createRemoteClient({ url: env.proxy.url, token: env.host.tokens.owner, relay: { machineId: env.machineId } });
+    clients.push(legacyDowngrade);
+    await assert.rejects(legacyDowngrade.request("/me"), (error: RemoteError) => error.code === "downgrade-refused");
+
+    const title = "V2 forward secret sentinel";
+    const session = await owner.request<{ id: string }>("/sessions", {
+      body: { requestId: randomUUID(), provider: "demo", projectId: "rehearsal", title, prompt: "v2 relay rehearsal" },
+    });
+    const lists: { sessions: { id: string }[] }[] = [];
+    live = await owner.openEvents({ topics: ["sessions"], onEvent: event => lists.push(event.data as { sessions: { id: string }[] }), onClose: () => {} });
+    await waitFor(async () => lists, values => values.some(v => v.sessions.some(s => s.id === session.id)));
+
+    const clientId = randomUUID();
+    const control = await owner.request<{ control: { id: string } }>(`/sessions/${session.id}/control`, {
+      body: { action: "claim" }, headers: { "X-Infinite-Client": clientId },
+    });
+    const termPages: Array<{ events?: { data: { text?: string } }[]; receipt?: { requestId: string; state: string } }> = [];
+    const termClosed: number[] = [];
+    const terminal = await owner.openTerminal(session.id, {
+      clientId, snapshot: false, onMessage: page => termPages.push(page as typeof termPages[number]), onClose: event => termClosed.push(event.code),
+    });
+    await waitFor(async () => termPages, pages => pages.some(p => p.events?.some(e => e.data.text?.includes("local continuity rehearsal"))));
+    const inputReqId = randomUUID();
+    terminal.send({ op: "raw", requestId: inputReqId, text: "v2-term-sentinel\r", leaseId: control.control.id });
+    await waitFor(async () => termPages.find(p => p.receipt?.requestId === inputReqId), p => p?.receipt?.state === "delivered");
+
+    const transportFrames = env.proxy.frames.join("\n");
+    for (const secret of [title, "v2-term-sentinel", env.host.tokens.owner, ownerAuth.publicKey, session.id, "/api/sessions", env.registration]) {
+      assert.equal(transportFrames.includes(secret), false, `v2 transport capture must hide ${secret.slice(0, 16)}`);
+    }
+    env.proxy.clearFrames();
+
+    const enrolled = await runEnrollmentOverSocket({
+      authorizerClient: owner, socketBaseUrl: env.proxy.url, machineId: env.machineId, relayed: true, role: "viewer", label: "Enrolled Phone",
+    });
+    assert.equal(enrolled.auth.checkpointPublicKey, checkpointKey);
+    const enrollmentFrames = env.proxy.frames.join("\n");
+    for (const secret of [enrolled.sessionSecret, enrolled.sasCode, enrolled.auth.publicKey, enrolled.auth.privateKeySeed, enrolled.ticket.deviceId, "Enrolled Phone", "viewer"]) {
+      assert.equal(enrollmentFrames.includes(secret), false, `enrollment capture must hide ${secret.slice(0, 16)}`);
+    }
+
+    const enrolledClient = createRemoteClient({ url: env.proxy.url, auth: enrolled.auth, relay: { machineId: env.machineId } });
+    clients.push(enrolledClient);
+    assert.equal((await enrolledClient.request<{ role: string }>("/me")).role, "viewer");
+    assert.equal((await owner.request<{ state: string }>(`/devices/enrollments/${enrolled.ticket.ticketId}`)).state, "committed");
+    await assert.rejects(
+      owner.request(`/devices/enrollments/${enrolled.ticket.ticketId}/commit`, {
+        method: "POST", body: { ...enrolled.commitPayload, devicePublicKey: ownerAuth.publicKey },
+      }),
+      (error: RemoteError) => error.status === 409,
+    );
+
+    const lostComplete = await runEnrollmentOverSocket({
+      authorizerClient: owner, socketBaseUrl: env.proxy.url, machineId: env.machineId, relayed: true, role: "controller", label: "Lost Ack Phone", dropComplete: true,
+    });
+    const reconciled = createRemoteClient({ url: env.proxy.url, auth: lostComplete.auth, relay: { machineId: env.machineId } });
+    clients.push(reconciled);
+    assert.equal((await reconciled.request<{ role: string }>("/me")).role, "controller");
+
+    const cap = env.host.remoteBridge.openSession(env.ids.owner, 2);
+    try {
+      assert.equal((await fetch(`${env.host.origin}/api/me`, { headers: { Authorization: `InfiniteRemote ${cap}`, Origin: env.host.origin } })).status, 401);
+      assert.equal(env.host.remoteBridge.authenticateLoopbackHeader({ headers: { authorization: `InfiniteRemote ${cap}` }, socket: { remoteAddress: "192.0.2.10" } } as never), undefined);
+      assert.equal((await fetch(`${env.host.origin}/api/me`, { headers: { Authorization: `Bearer ${env.host.tokens.viewer}` } })).status, 200);
+    } finally {
+      env.host.remoteBridge.revokeSession(cap);
+    }
+
+    const ctrlClosed: number[] = [];
+    const ctrlEvents = await controller.openEvents({ topics: ["sessions"], onEvent: () => {}, onClose: event => ctrlClosed.push(event.code) });
+    env.host.deviceRegistry.revokeDevice(env.ids.controller, env.ids.owner);
+    await waitFor(async () => ctrlClosed, codes => codes.length === 1, 2500);
+    ctrlEvents.close();
+    await assert.rejects(controller.request("/me"), (error: RemoteError) => error.code === "device-refused");
+
+    const audits = env.host.deviceAudit.list();
+    const auditActions = new Set(audits.map(entry => entry.action));
+    for (const action of ["device.upgraded-v2", "device.protocol-latched", "device.enrollment-minted", "device.enrolled", "device.revoked"]) {
+      assert.ok(auditActions.has(action as typeof audits[number]["action"]), `persisted audit must contain ${action}`);
+    }
+    const serializedAudits = JSON.stringify(audits);
+    for (const secret of [env.host.tokens.owner, ownerAuth.privateKeySeed, enrolled.auth.privateKeySeed, enrolled.sessionSecret]) {
+      assert.equal(serializedAudits.includes(secret), false, "persisted device audit must never contain secret material");
+    }
+  } finally {
+    live?.close();
+    for (const client of clients) client.close();
+    await env.stop();
   }
 });

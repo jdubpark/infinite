@@ -17,6 +17,7 @@ import {
 } from "../permission-write-fence.js";
 import type { Config } from "../types.js";
 import { AuthorityCoordinator, isPermissionScope } from "./coordinator.js";
+import type { AuthorityDeviceAuthSource } from "./scope-resolver.js";
 import { EffectGate } from "./effect-gate.js";
 import { mergeSessionIntoEntityProvenance, recordInitialEntityProvenance } from "./egress-provenance.js";
 import { openAuthorityLedger, type AuthorityLedger } from "./ledger.js";
@@ -92,6 +93,7 @@ export function createAuthorityRuntime(options: {
   key: Buffer;
   evidence: EvidenceStore;
   halt: HaltService;
+  deviceAuth?: AuthorityDeviceAuthSource;
   enrollment: RepoEnrollmentService;
   mirroredProjects?: MirroredProjects;
   delegation?: PermissionDelegationService;
@@ -119,6 +121,7 @@ export function createAuthorityRuntime(options: {
     config: options.config,
     key: options.key,
     halt: options.halt,
+    deviceAuth: options.deviceAuth,
     enrollment: options.enrollment,
     mirroredProjects: options.mirroredProjects,
     delegation: options.delegation,

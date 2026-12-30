@@ -77,6 +77,7 @@ struct ChatView: View {
 struct PromptCard: View {
     @ObservedObject var model: SessionModel
     let prompt: JSON
+    var openScreen: (() -> Void)? = nil
     @State private var reply = ""
     @State private var showsAll = false
     private var options: [JSON] { prompt["options"].array }
@@ -91,7 +92,9 @@ struct PromptCard: View {
                 Image(systemName: "hand.raised").foregroundStyle(Palette.attention)
                 Text(prompt["title"].string.isEmpty ? "The agent needs you" : prompt["title"].string).font(.system(size: 13, weight: .semibold))
                 Spacer()
-                Button("Open screen") { model.showScreen() }.controlSize(.small)
+                Button("Open screen") {
+                    if let openScreen { openScreen() } else { model.showScreen() }
+                }.controlSize(.small)
             }
             if !prompt["detail"].string.isEmpty {
                 let detail = Text(prompt["detail"].string).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)

@@ -74,6 +74,40 @@ a report. The host records checks separately. **In review** identifies an
 open prompt with a recorded permission review in progress. The monitor
 never answers a provider prompt.
 
+## Plan work in City
+
+Choose **City** in the sidebar or press ⌘7. The separate window shows the
+active server. Select a project building to enter its district. Drag the map
+to pan, scroll to zoom and press 0 to fit. The project directory and search
+also open buildings. Choose **Refresh projects** in the directory to pick up
+new checkouts. A district uses the server's code map when available.
+Otherwise it can show top-level folders without dependency links.
+
+Select a crew member to read recorded file activity or open **Chat**.
+**Requests** lists items that need your input. Select a team site to check
+the current revision, reviewer verdict and reported paths. **Open team**
+opens the full run in the main window.
+
+As the owner, choose **Build** and click a vacant plot. Name the feature,
+choose a target, and enter the objective and acceptance checks. **Review
+blueprint** shows the request with the selected briefs. Only **Start agent**
+or **Start team** sends it. A single agent works in the selected checkout.
+A team uses isolated workspaces and requires configured project checks.
+Unsent blueprints last for the current window and connection. Moving a
+checkout closes its district. If the host doesn't confirm a start, choose
+**Review request** and check the list before retrying the saved request.
+
+**Library** stores briefs in the encrypted draft store on this Mac. Each
+library belongs to one connection, owner credential, server and checkout.
+Link a file such as `src/search.ts:24` or a folder such as `src/`. The
+link opens a read-only preview. The request includes the brief and path.
+File contents stay out of the request unless you copy them into the brief.
+
+**Ask an agent to review** requests a read-only review under the provider's
+existing permissions. Open **Review brief proposals** on the agent to compare
+the reply with the saved version. **Accept update** checks the recorded reply
+and revision before saving.
+
 ## Layout
 
 The main window is a sidebar beside one page. An active host or project halt
@@ -95,7 +129,7 @@ names the connected server with its state in words, switches or adds servers,
 and opens Connections. A session shows its title, provider, state, and working
 directory above its content, with the prompt editor below. The toolbar holds a
 **New** menu (mission, single-repository team with options, session) and a menu
-for Resources, Files & Sync, and cmux Workspaces, which open in their own
+for City, Resources, Files & Sync, and cmux Workspaces, which open in their own
 windows; ⌘1 returns to Home.
 
 The app follows Apple's Liquid Glass guidance: content (rows, records,

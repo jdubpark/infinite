@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>City</title>
+    <link rel="stylesheet" href="city.css">
+    <script defer src="art.js"></script>
+    <script defer src="landscape.js"></script>
+    <script defer src="world.js"></script>
+    <script defer src="ui.js"></script>
+    <script defer src="city.js"></script>
+</head>
+<body>
+    <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <symbol id="i-city" viewBox="0 0 24 24"><path d="M2 21h20M4 20V9h6V4l7-2v10h4v8M7 12v1m0 3v1m6-10v1m0 3v1m0 3v1m5-1v1"/></symbol>
+        <symbol id="i-find" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.7"/><path d="m15 15 6 6"/></symbol>
+        <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
+        <symbol id="i-next" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+        <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+        <symbol id="i-alert" viewBox="0 0 24 24"><path d="M5 16v-6a7 7 0 0 1 14 0v6l2 2H3l2-2Zm5 5c1 1.5 3 1.5 4 0"/></symbol>
+        <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 5h12M9 12h12M9 19h12M3 5h1m-1 7h1m-1 7h1"/></symbol>
+        <symbol id="i-build" viewBox="0 0 24 24"><path d="M3 21h18M6 21V3m4 18V3M3 6l5-4 13 4H3v3h18V6m-3 3v6m-2-1a2 2 0 1 0 2-2M6 10l4 4-4 4"/></symbol>
+        <symbol id="i-agent" viewBox="0 0 24 24"><path d="M3 10h18M5 10a7 7 0 0 1 14 0M10 6V2h4v4M6 10v2a6 6 0 0 0 12 0v-2M9 13v.4m6-.4v.4M4 22c1-3 4-4 5-4m6 0c1 0 4 1 5 4"/></symbol>
+        <symbol id="i-library" viewBox="0 0 24 24"><path d="M3 5h4v15H3zm5-2h4v17H8zm6 3 4-1 4 14-4 1zM3 9h4m1 7h4m4-5 3-1"/></symbol>
+        <symbol id="i-layers" viewBox="0 0 24 24"><path d="m2 8 10-5 10 5-10 5zM2 12l10 5 10-5M2 16l10 5 10-5"/></symbol>
+        <symbol id="i-focus" viewBox="0 0 24 24"><path d="M9 3H4v5m11-5h5v5M4 16v5h5m6 0h5v-5"/><circle cx="12" cy="12" r="3"/></symbol>
+        <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+        <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+        <symbol id="i-chat" viewBox="0 0 24 24"><path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9l-5 4v-4H3V6a2 2 0 0 1 2-2Z"/></symbol>
+        <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M4 10a8 8 0 0 1 15-3l1 2m0-6v6h-6M20 14a8 8 0 0 1-15 3l-1-2m0 6v-6h6"/></symbol>
+        <symbol id="i-file" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5ZM14 3v6h5M9 13h6m-6 4h4"/></symbol>
+        <symbol id="i-link" viewBox="0 0 24 24"><path d="M8 8 5 8a4 4 0 0 0 0 8h4m6 0h4a4 4 0 0 0 0-8h-4M7 12h10"/></symbol>
+    </svg>
+    <header>
+        <div class="crumbs">
+            <button id="city" title="All projects"><svg><use href="#i-city"/></svg><span id="host">All projects</span></button>
+            <div id="pages" hidden>
+                <button id="prev-map" aria-label="Previous map"><svg><use href="#i-back"/></svg></button>
+                <span id="page-number"></span>
+                <button id="next-map" aria-label="Next map"><svg><use href="#i-next"/></svg></button>
+            </div>
+            <div id="current" hidden><svg><use href="#i-next"/></svg><button id="project"></button></div>
+        </div>
+        <label class="search"><svg><use href="#i-find"/></svg><input id="search" type="search" placeholder="Find a project or agent" aria-label="Find a project, agent, team or code area" autocomplete="off" spellcheck="false"></label>
+        <button id="attention" title="Requests for your input"><svg><use href="#i-alert"/></svg><span id="request-count">Requests</span></button>
+        <button id="directory" aria-label="Project directory" title="Project directory"><svg><use href="#i-list"/></svg></button>
+    </header>
+    <main>
+        <section id="stage" aria-label="City map">
+            <canvas id="world" tabindex="0" role="img" aria-label="Isometric city. Use the directory and agent list to inspect sites. Arrow keys pan, plus and minus zoom, zero fits the map."></canvas>
+            <div id="notice" role="status" hidden></div>
+            <div id="hint" hidden></div>
+            <div id="empty" hidden></div>
+            <canvas id="mini" width="156" height="100" title="Move on the minimap" aria-hidden="true"></canvas>
+            <nav id="tools" aria-label="City tools">
+                <button id="build" title="Place a blueprint (B)"><svg><use href="#i-build"/></svg><span>Build</span></button>
+                <button id="agents" title="Inspect agents (A)"><svg><use href="#i-agent"/></svg><span>Agents</span></button>
+                <button id="library" title="Context library (L)"><svg><use href="#i-library"/></svg><span>Library</span></button>
+                <button id="layers" title="Map layers (M)"><svg><use href="#i-layers"/></svg><span>Layers</span></button>
+            </nav>
+            <nav id="zoom" aria-label="Camera">
+                <button id="in" title="Zoom in (+)" aria-label="Zoom in"><svg><use href="#i-plus"/></svg></button>
+                <button id="fit" title="Fit map (0)" aria-label="Fit map"><svg><use href="#i-focus"/></svg></button>
+                <button id="out" title="Zoom out (-)" aria-label="Zoom out"><svg><use href="#i-minus"/></svg></button>
+            </nav>
+        </section>
+        <aside id="panel" hidden aria-labelledby="heading">
+            <div class="top">
+                <button id="back" title="Back" aria-label="Back"><svg><use href="#i-back"/></svg></button>
+                <h1 id="heading" tabindex="-1"></h1>
+                <button id="close" title="Close (Esc)" aria-label="Close panel"><svg><use href="#i-x"/></svg></button>
+            </div>
+            <div id="details"></div>
+        </aside>
+    </main>
+    <div id="toast" role="status" hidden></div>
+</body>
+</html>

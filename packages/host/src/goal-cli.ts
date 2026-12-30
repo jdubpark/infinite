@@ -17,7 +17,7 @@ type Options = Record<string, string | boolean>;
 export type ProjectResolver = (groups: ProjectGroupList, projectId: string | undefined) => MissionProjectTarget;
 
 const USAGE = {
-  start: 'infinite goal start "SENTENCE" [--project ID] [--success TEXT] [--every MINUTES] [--wake KIND,...] [--file FILE] [--json]',
+  start: 'infinite goal start "SENTENCE" [--project ID] [--success TEXT] [--every MINUTES] [--wake KIND,...] [--base latest|best] [--file FILE] [--json]',
   list: "infinite goal list [--json]",
   status: "infinite goal status ID [--json]",
   steer: 'infinite goal steer ID "TEXT" [--json]',
@@ -31,12 +31,13 @@ type Verb = keyof typeof USAGE;
 export const GOAL_USAGE = `Usage: ${[...Object.values(USAGE), "infinite goal record|verdicts|relay ID"].join("\n       ")}`;
 export const GOAL_HELP = `${USAGE.start}
                                           --every makes a standing goal that starts cycles until you stop it
+                                          --base best starts each cycle from the best measured commit
 infinite goal list [--json] | status ID [--json] | steer ID TEXT | pause|resume|cancel ID | extend ID MINUTES
 infinite goal outcome ID achieved|not-achieved|inconclusive "SUMMARY" "EVIDENCE"
 infinite goal relay ID [--json]             Inspect recorded optimization relay decisions (owner, direct connection)
 infinite goal relay ID --evaluator PATH [--json]  Inspect observed calibration evidence`;
 
-export const START_OPTIONS: Record<string, string[]> = { goal: ["--success", "--every", "--wake"], start: ["--minutes"] };
+export const START_OPTIONS: Record<string, string[]> = { goal: ["--success", "--every", "--wake", "--base"], start: ["--minutes"] };
 export function assertOnlyOptions(options: Options, accepted: string[], usage: string): void {
   const extra = Object.keys(options).find(option => option !== "--client-config" && !accepted.includes(option));
   if (extra) throw new Error(`${extra} does not apply here. ${usage}`);
@@ -97,6 +98,7 @@ function goalStatusLines(goal: ProductGoal, metrics: GoalMetricsView | undefined
     ...(direction ? [`Latest of ${goal.steering.length} ${goal.steering.length === 1 ? "direction" : "directions"}: ${direction.text}`] : []),
     ...(goal.reason ? [`Reason: ${goal.reason}`] : []),
     ...(goal.nextCycleAt ? [`Next cycle due ${goal.nextCycleAt}`] : []),
+    ...(goal.nextBase ? [`Next cycle starts from cycle ${goal.nextBase.cycle}. ${goal.nextBase.reason}`] : []),
     ...(goal.activeTeamId || !goal.standing ? [`Time limit ${goal.deadlineAt}`] : []),
     ...(outcome ? [`Recorded outcome: ${outcome.result} · ${outcome.summary}`] : []),
     goal.cycles.length ? "Cycles:" : "No cycle has started.",
@@ -124,7 +126,7 @@ function goalProject({ group, checkout }: MissionProjectTarget, named: boolean):
   throw new Error(`${named ? "A goal works in one repository." : "The checkout bound to this directory is no longer in its project."} Choose one of ${clean(group.name)} with --project: ${group.repos.map(repo => repo.projectId).join(", ")}`);
 }
 
-const outsideFile: Record<string, string> = { standing: "Use --every and --wake.", requestId: "The command chooses it.", parallelism: "The host sets it." };
+const outsideFile: Record<string, string> = { standing: "Use --every, --wake and --base.", requestId: "The command chooses it.", parallelism: "The host sets it." };
 
 async function startGoal(words: string[], options: Options, api: GoalApi, resolve: ProjectResolver): Promise<void> {
   const file = options["--file"] === undefined ? {} : readJsonFile(String(options["--file"]), "goal");
@@ -134,8 +136,9 @@ async function startGoal(words: string[], options: Options, api: GoalApi, resolv
   if (outside) throw new Error(`The goal file cannot set ${outside}. ${outsideFile[outside]} Nothing was sent.`);
   const objective = words.length ? words.join(" ").trim() : fields.objective;
   if (typeof objective !== "string" || !objective) throw new Error(`Usage: ${USAGE.start}`);
-  const every = options["--every"], wake = options["--wake"];
-  if (wake !== undefined && every === undefined) throw new Error("--wake applies to a standing goal. Add --every MINUTES.");
+  const every = options["--every"], wake = options["--wake"], base = options["--base"];
+  const standingOnly = ["--wake", "--base"].find(name => options[name] !== undefined);
+  if (standingOnly && every === undefined) throw new Error(`${standingOnly} applies to a standing goal. Add --every MINUTES.`);
   const wanted = options["--project"] === undefined ? fields.projectId : options["--project"];
   if (wanted !== undefined && typeof wanted !== "string") throw new Error("The goal file needs projectId as text. Nothing was sent.");
   const projectId = goalProject(resolve(await api.json<ProjectGroupList>("/project-groups"), wanted), wanted !== undefined), id = randomUUID();
@@ -145,7 +148,7 @@ async function startGoal(words: string[], options: Options, api: GoalApi, resolv
     ...fields,
     requestId: id, projectId, objective,
     ...(options["--success"] === undefined ? {} : { successCriteria: options["--success"] }),
-    ...(every === undefined ? {} : { standing: { shape: "objective", cadenceMinutes: Number(every), ...(wake === undefined ? {} : { wakeOn: String(wake).split(",") }) } }),
+    ...(every === undefined ? {} : { standing: { shape: "objective", cadenceMinutes: Number(every), ...(wake === undefined ? {} : { wakeOn: String(wake).split(",") }), ...(base === undefined ? {} : { base }) } }),
   };
   checked(() => parseGoalCreateBody(body));
   const goal = await confirmed(api.json<ProductGoal>("/goals", body), `infinite goal status ${id}`);
@@ -170,7 +173,7 @@ export async function handleGoalControlCommand(positional: string[], options: Op
   const [name, ...args] = positional;
   if (name === undefined || !Object.hasOwn(USAGE, name)) throw new Error(GOAL_USAGE);
   const verb = name as Verb, usage = `Usage: ${USAGE[verb]}`;
-  assertOnlyOptions(options, ["--json", ...(verb === "start" ? ["--project", "--success", "--every", "--wake", "--file"] : [])], usage);
+  assertOnlyOptions(options, ["--json", ...(verb === "start" ? ["--project", "--success", "--every", "--wake", "--base", "--file"] : [])], usage);
   const print = (value: unknown, lines: () => string[]) => {
     if (options["--json"]) console.log(JSON.stringify(value, null, 2));
     else for (const line of lines()) console.log(line);

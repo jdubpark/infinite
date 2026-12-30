@@ -20,7 +20,7 @@ import { SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
 import { RunnerStore, type RunnerActions } from "../packages/host/src/sprites/runner-store.js";
 import type { TeamAssignment, TeamMember, TeamRun } from "../packages/host/src/team-types.js";
 import type { Stored } from "../packages/host/src/teams.js";
-import type { Config, Event, Receipt, WorkerRequest, WorkerState } from "../packages/host/src/types.js";
+import type { Config, ControlLease, Event, Receipt, WorkerRequest, WorkerState } from "../packages/host/src/types.js";
 import { unseal, writeSealed } from "../packages/host/src/vault.js";
 import { openRecoveryHost, recoveryManager } from "./fixtures/sprite-recovery-host.js";
 import { processes, waitFor, WORKER_ENTRY } from "./helpers.js";
@@ -802,12 +802,14 @@ async function waitForFeedbackPoll({ output, saved, events }: Member) {
   }
 }
 
-test("feedback is refused when output arrives while it waits for a blocked Sprite stream, and nothing is typed onto the new screen", { timeout: 90_000 }, t => withMember(t, async env => {
-  const { peer, saved, output, send } = env;
+for (const taken of [false, true]) test(`feedback is refused when ${taken ? "another device takes control and output" : "output"} arrives while it waits for a blocked Sprite stream, and nothing is typed onto the new screen`, { timeout: 90_000 }, t => withMember(t, async env => {
+  const { peer, saved, output, send, manager, sessionId } = env;
   const { call, pending, closedAt, replies } = await blockAfterOptionKey(t, env, "first line\nsecond line");
   let returned = false;
   void pending.then(() => { returned = true; }, () => {});
   await waitForFeedbackPoll(env);
+  const actor = { id: "laptop", label: "Laptop" };
+  const lease = taken ? await workerCall<ControlLease>(manager.socketTarget, sessionId, { op: "control", action: "claim", actor, takeover: true }) : undefined;
   const changed = output("\x1b[?2004l\x1b[2J\x1b[H> ");
   await waitFor(async () => saved().spriteOutSeq, cursor => cursor === changed, 20_000);
   assert.deepEqual(peer.inputs, ["\r"]);
@@ -816,11 +818,11 @@ test("feedback is refused when output arrives while it waits for a blocked Sprit
   peer.resume(true);
   const refused = await pending;
   t.diagnostic("stream released " + (released - closedAt) + " ms after the dialog closed, answer returned " + (Date.now() - released) + " ms later");
-  assert.deepEqual([refused.state, refused.result], ["refused", "prompt-changed"],
+  assert.deepEqual([refused.state, refused.result], ["refused", taken ? "control-lost" : "prompt-changed"],
     "the worker typed " + JSON.stringify(peer.inputs.slice(1)) + " onto a screen that changed while it waited");
-  assert.equal("message" in refused && refused.message, "The Sprite screen changed while feedback was waiting.");
+  assert.equal("message" in refused && refused.message, taken ? "control-lost" : "The Sprite screen changed while feedback was waiting.");
   assert.equal(peer.hellos.length, 1, "the link reconnected, so the refusal does not show output that arrived during the wait");
-  const key = { op: "key", key: "tab", requestId: randomUUID() } as const;
+  const key = { op: "key", key: "tab", requestId: randomUUID(), ...(lease ? { actor, leaseId: lease.id } : {}) } as const;
   await waitFor(() => send(key), receipt => receipt.state === "delivered", 20_000);
   assert.deepEqual(peer.inputs, ["\r", "\t"], "a keystroke of the refused answer followed its option key");
   assert.equal(peer.replies.length, replies);

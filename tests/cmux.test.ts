@@ -43,7 +43,7 @@ else if(method==='feed.list') {
   if(state.feedChanges){state.feed=state.feedChanges;delete state.feedChanges;writeFileSync(file,JSON.stringify(state));}
   reply({items:state.feed});
 }
-else if(method==='surface.read_text') { if(state.resizeAfterRead){state.columns=state.resizeAfterRead.columns;state.rows=state.resizeAfterRead.rows;delete state.resizeAfterRead;writeFileSync(file,JSON.stringify(state));} reply({text:state.screen??'> '}); }
+else if(method==='surface.read_text') { if(state.nextScreens?.length){state.screen=state.nextScreens.shift();writeFileSync(file,JSON.stringify(state));} if(state.resizeAfterRead){state.columns=state.resizeAfterRead.columns;state.rows=state.resizeAfterRead.rows;delete state.resizeAfterRead;writeFileSync(file,JSON.stringify(state));} reply({text:state.screen??'> '}); }
 else if(method==='terminal.replay') { if(state.replayOffline) process.exit(2); reply({...(state.omitReplaySize?{}:{columns:state.columns??80,rows:state.rows??24}),...(state.renderGrid?{render_grid:state.renderGrid}:{})}); }
 else {
   appendFileSync(join(root,'mutations.jsonl'),JSON.stringify({method,params})+'\n');
@@ -58,6 +58,8 @@ else {
   } else if(method==='surface.close'){
     state.workspaces=state.workspaces.map(w=>({...w,panes:w.panes.map(p=>({...p,surfaces:p.surfaces.filter(s=>s.id!==params.surface_id)}))}));
     writeFileSync(file,JSON.stringify(state));reply({});
+  } else if(method==='surface.send_key'&&state.screensAfterKey){
+    state.nextScreens=state.screensAfterKey;delete state.screensAfterKey;writeFileSync(file,JSON.stringify(state));reply({});
   } else reply({});
 }
 `;
@@ -294,6 +296,20 @@ test("cmux answers only a fresh explicit native approval and never approves on d
   assert.equal((await f.sessions.call<Receipt>(f.id, { op: "stop", requestId: randomUUID(), ...control })).state, "delivered");
   assert.equal((await f.sessions.get(f.id)).status, "exited");
   assert.equal(f.mutations().some(row => row.method === "workspace.close"), false, "ending one agent must preserve adjacent terminals");
+});
+
+test("cmux sends no Enter when the highlight moves off the chosen option before the last read", { timeout: 20000 }, async (t) => {
+  const f = await fixture(t);
+  const menu = (selected: number) => ["Do you want to proceed?", ...["Yes", "No"].map((label, index) => `${index === selected ? "❯" : " "} ${index + 1}. ${label}`)].join("\n");
+  const control = await f.claim();
+  const reject = async (screensAfterKey: string[]) => {
+    f.setState({ screen: menu(0), nextScreens: [], screensAfterKey });
+    const open = await f.sessions.get(f.id), typed = f.mutations().length;
+    const { state, result } = await f.sessions.call<Receipt & { result: string }>(f.id, { op: "answer", requestId: randomUUID(), promptId: open.attention.prompt!.id, option: 1, ...control });
+    return [state, result, f.mutations().slice(typed).map(row => row.params.key)];
+  };
+  assert.deepEqual(await reject([menu(1), menu(0)]), ["delivered", "changed", ["down"]]);
+  assert.deepEqual(await reject([menu(1), menu(1), "> "]), ["delivered", "closed", ["down", "enter"]]);
 });
 
 test("an unanswered Feed approval remains guarded through repeated Feed outages and restart", { timeout: 20000 }, async (t) => {

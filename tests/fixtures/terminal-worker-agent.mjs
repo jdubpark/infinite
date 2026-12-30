@@ -14,11 +14,15 @@ const drawFeedback = () => process.stdout.write("\x1b[2J\x1b[HBash command\r\nnp
 let queued;
 let queueMarker = 0;
 const drawQueued = () => process.stdout.write("\x1b[2J\x1b[H" + queued[0].map(row => /^[› ] \d\. /.test(row) ? (row[2] === String(queueMarker + 1) ? "›" : " ") + row.slice(1) : row).join("\r\n") + "\r\n");
+process.on("SIGUSR2", () => fetch(process.env.INFINITE_HOOK_URL + "/claude", {
+  method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + process.env.INFINITE_HOOK_TOKEN },
+  body: JSON.stringify({ hook_event_name: "PermissionRequest", session_id: "fixture-native-session", tool_name: "Bash", tool_input: { command: "rm -rf build" } }),
+}));
 process.stdin.on("data", data => {
   if (queued) {
     if (queued.length === 1) process.stdout.write("QUEUE GOT " + JSON.stringify(data) + "\r\n");
     else if (data === "\x1b[B") { queueMarker = 1; drawQueued(); }
-    else if (data === "\r") { queued.shift(); queueMarker = 0; drawQueued(); }
+    else if (data === "\r" || data === "y") { queued.shift(); queueMarker = 0; drawQueued(); }
     return;
   }
   if (feedbackText !== undefined) {

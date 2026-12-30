@@ -259,7 +259,7 @@ export function useAnswer(
       const [fresh, me] = await Promise.all([
         api<SessionDetail>(connection, `/sessions/${id}`), api<Me>(connection, "/me"),
       ]);
-      if (me.audit) await observeMeAudit(connection, me.role, me.audit);
+      await observeMeAudit(connection, me.role, me.audit);
       if (!current()) return;
       const live = fresh.attention.state === "needs-you" ? fresh.attention.prompt : undefined;
       if (fresh.id !== id || fresh.status !== "running" || !live || !samePrompt(request.prompt, live) || terminalOnlyPrompt(live, fresh.backend)) {

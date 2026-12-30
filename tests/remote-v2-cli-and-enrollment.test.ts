@@ -18,6 +18,7 @@ import {
   signEnrollmentDeviceProof,
   signEnrollmentTargetCommit,
   verifyEnrollmentHostGrant,
+  type MeAudit,
 } from "@infinite/remote";
 import {
   equalBytes,
@@ -25,6 +26,8 @@ import {
   generateX25519KeyPair,
   remoteSocketUrl,
 } from "@infinite/remote/protocol";
+import { verifyCliWitness } from "../packages/host/src/audit-cli.js";
+import { CheckpointSigner } from "../packages/host/src/audit/checkpoint.js";
 import { createClientApi, upgradeCliRelayConfigToV2, validateClientConfig, type ClientConfig } from "../packages/host/src/client-api.js";
 import { localDraftStore } from "../packages/host/src/client-draft-store.js";
 import { hashToken, readConfig } from "../packages/host/src/config.js";
@@ -334,6 +337,7 @@ test("interactive host CLI enrollment advertises public relay origin, renders va
     const openedConfirm = openEnrollmentFrame({ enrollPairKey: derived.enrollPairKey, frame: JSON.parse(await confirmPromise), crypto: nodeRemoteCrypto });
     assert.equal(openedConfirm.message.type, "sas-confirm");
     assert.ok(equalBytes(Buffer.from(openedConfirm.message.transcriptHash, "hex"), Buffer.from(transcriptHash, "hex")));
+    assert.equal(openedConfirm.message.grant.checkpointPublicKey, env.host.audit.publicKeyHex());
     assert.equal(verifyEnrollmentHostGrant({
       hostPublicKey: openedConfirm.message.grant.hostPublicKey,
       ticketId: openedConfirm.message.grant.ticketId,
@@ -344,6 +348,9 @@ test("interactive host CLI enrollment advertises public relay origin, renders va
       sessionId,
       authorizerEphemeralPub: parsedQr.authorizerEphemeralPub,
       expiresAt: openedConfirm.message.grant.expiresAt,
+      ...(openedConfirm.message.grant.checkpointPublicKey
+        ? { checkpointPublicKey: openedConfirm.message.grant.checkpointPublicKey }
+        : {}),
       hostGrantSig: openedConfirm.message.grant.hostGrantSig,
       crypto: nodeRemoteCrypto,
     }), true);
@@ -633,6 +640,185 @@ test("v2-only enrolled device passes authority fencing, LiveFeed v2, push target
   } finally {
     eventsStream?.close();
     enrolledClient?.close();
+    await env.stop();
+  }
+});
+
+test("M2: host advertises audit checkpointPublicKey by default and CLI witness enforces hex pinning", async () => {
+  const env = await startRelayedV2Host();
+  const root = mkdtempSync(join(tmpdir(), "infinite-m2-cli-"));
+  let currentApi: ReturnType<typeof createClientApi> | undefined;
+  try {
+    const configPath = join(root, "client.json");
+    const v1Config: ClientConfig = {
+      origin: env.proxy.url,
+      token: env.host.tokens.owner,
+      relay: { machineId: env.machineId },
+    };
+    writeFileSync(configPath, JSON.stringify(v1Config, null, 2), { mode: 0o600 });
+    currentApi = createClientApi(v1Config);
+    const me = await currentApi.json<{
+      deviceId: string;
+      role: "owner" | "controller" | "viewer";
+      machine?: { id?: string };
+      capabilities?: { remoteProtocolV2?: number };
+      audit?: MeAudit;
+    }>("/me");
+    assert.ok(me.audit?.signed);
+    const expectedHex = env.host.audit.publicKeyHex();
+    assert.equal(Buffer.from(me.audit.signed.publicKey, "base64url").toString("hex"), expectedHex);
+
+    const migrated = await upgradeCliRelayConfigToV2({
+      configPath,
+      config: v1Config,
+      api: currentApi,
+      me,
+      persist: next => writeFileSync(configPath, JSON.stringify(next, null, 2), { mode: 0o600 }),
+    });
+    currentApi = migrated.api;
+    assert.equal(migrated.config.auth?.checkpointPublicKey, expectedHex);
+
+    const validated = validateClientConfig(JSON.parse(readFileSync(configPath, "utf8")));
+    assert.equal(validated.auth?.checkpointPublicKey, expectedHex);
+    assert.throws(
+      () => validateClientConfig({
+        ...validated,
+        auth: { ...validated.auth!, checkpointPublicKey: "NOT_HEX" },
+      }),
+      /Invalid v2 device credentials/,
+    );
+
+    const errs: string[] = [];
+    const okWitness = await verifyCliWitness({
+      configPath,
+      config: validated,
+      api: currentApi,
+      role: me.role,
+      audit: me.audit,
+      stderr: line => errs.push(line),
+    });
+    assert.equal(okWitness.alarm, undefined);
+    assert.equal(okWitness.record?.publicKey, me.audit.signed.publicKey);
+    assert.equal(errs.length, 0);
+
+    const otherKey = generateEd25519KeyPair(n => randomBytes(n), nodeRemoteCrypto).publicKey;
+    const tamperedConfigPath = join(root, "tampered", "client.json");
+    const tamperedConfig: ClientConfig = {
+      ...validated,
+      auth: { ...validated.auth!, checkpointPublicKey: otherKey },
+    };
+    const alarmErrs: string[] = [];
+    const badWitness = await verifyCliWitness({
+      configPath: tamperedConfigPath,
+      config: tamperedConfig,
+      api: currentApi,
+      role: me.role,
+      audit: me.audit,
+      stderr: line => alarmErrs.push(line),
+    });
+    assert.equal(badWitness.alarm?.code, "identity-changed");
+    assert.equal(badWitness.record, undefined);
+    assert.ok(alarmErrs.some(line => line.includes("identity-changed")));
+
+    const emptyPinErrs: string[] = [];
+    const emptyPinWitness = await verifyCliWitness({
+      configPath: join(root, "empty-pin", "client.json"),
+      config: { ...validated, auth: { ...validated.auth!, checkpointPublicKey: "" } },
+      api: currentApi,
+      role: me.role,
+      audit: me.audit,
+      stderr: line => emptyPinErrs.push(line),
+    });
+    assert.equal(emptyPinWitness.alarm?.code, "identity-changed");
+    assert.ok(emptyPinErrs.some(line => line.includes("identity-changed")));
+
+    const missingPinnedErrs: string[] = [];
+    const missingPinned = await verifyCliWitness({
+      configPath: join(root, "missing-pinned", "client.json"),
+      config: validated,
+      api: currentApi,
+      role: me.role,
+      audit: undefined,
+      stderr: line => missingPinnedErrs.push(line),
+    });
+    assert.equal(missingPinned.verificationFailed, true);
+    assert.ok(missingPinnedErrs.some(line => line.includes("checkpoint-missing")));
+
+    const missingStoredErrs: string[] = [];
+    const missingStored = await verifyCliWitness({
+      configPath,
+      config: validated,
+      api: currentApi,
+      role: me.role,
+      audit: { version: 1, status: "reconciling", holdReasons: [] },
+      stderr: line => missingStoredErrs.push(line),
+    });
+    assert.equal(missingStored.verificationFailed, true);
+    assert.equal(missingStored.record?.publicKey, me.audit.signed.publicKey);
+    assert.ok(missingStoredErrs.some(line => line.includes("checkpoint-missing")));
+
+    const advancedCheckpoint = new CheckpointSigner(readFileSync(env.host.config.keyFile)).sign({
+      ...me.audit.signed.checkpoint,
+      seq: me.audit.signed.checkpoint.seq + 1,
+    });
+    const proofFailErrs: string[] = [];
+    const failingProofApi: typeof currentApi = {
+      ...currentApi,
+      json: async <T>(path: string, ...rest: unknown[]): Promise<T> => {
+        if (path.startsWith("/audit/proof")) throw new Error("proof-network-error");
+        return (currentApi!.json as (...args: unknown[]) => Promise<T>)(path, ...rest);
+      },
+    };
+    const proofFailed = await verifyCliWitness({
+      configPath,
+      config: validated,
+      api: failingProofApi,
+      role: me.role,
+      audit: { ...me.audit, signed: advancedCheckpoint },
+      stderr: line => proofFailErrs.push(line),
+    });
+    assert.equal(proofFailed.verificationFailed, true);
+    assert.equal(proofFailed.record?.signed.checkpoint.seq, me.audit.signed.checkpoint.seq);
+    assert.ok(proofFailErrs.some(line => line.includes("verification-failed")));
+
+    await assert.rejects(
+      startRelayedV2Host({ checkpointPublicKey: otherKey }),
+      /remote\.checkpointPublicKey does not match/,
+    );
+
+    const keyDir = mkdtempSync(join(root, "add-pub-"));
+    const pubFile = join(keyDir, "dev.pub");
+    const devPair = generateEd25519KeyPair(n => randomBytes(n), nodeRemoteCrypto);
+    writeFileSync(pubFile, `${devPair.publicKey}\n`, { mode: 0o600 });
+    assert.throws(
+      () => runDeviceAddPublicKey({
+        config: { ...env.host.config, remote: { ...env.host.config.remote!, checkpointPublicKey: otherKey } },
+        key: readFileSync(env.host.config.keyFile),
+        role: "viewer",
+        label: "Mismatched Viewer",
+        publicKeyFile: pubFile,
+      }),
+      /remote\.checkpointPublicKey does not match/,
+    );
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => { logs.push(args.map(String).join(" ")); };
+    try {
+      runDeviceAddPublicKey({
+        config: env.host.config,
+        key: readFileSync(env.host.config.keyFile),
+        role: "viewer",
+        label: "CLI Viewer",
+        publicKeyFile: pubFile,
+      });
+    } finally {
+      console.log = origLog;
+    }
+    const added = JSON.parse(logs.join("\n")) as { checkpointPublicKey?: string };
+    assert.equal(added.checkpointPublicKey, new CheckpointSigner(readFileSync(env.host.config.keyFile)).publicKeyHex);
+  } finally {
+    if (currentApi?.transport.kind === "relay") currentApi.transport.remote.close();
+    rmSync(root, { recursive: true, force: true });
     await env.stop();
   }
 });

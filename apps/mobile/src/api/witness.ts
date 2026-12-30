@@ -22,6 +22,7 @@ export type MobileWitnessState = {
   record?: WitnessRecord;
   alarm?: WitnessAlarm;
   storageError?: string;
+  verificationFailed?: boolean;
   restorePrompt?: { summary: RestoreCurrentSummary; lostRows: number; observed: SignedCheckpoint };
   restoreNotice?: { summary: RestoreCurrentSummary; lostRows: number };
 };
@@ -98,7 +99,7 @@ export function getWitnessState(connection: Connection | null | undefined): Mobi
 
 export function isConnectionAlarmed(connection: Connection | null | undefined): boolean {
   const current = getWitnessState(connection);
-  return Boolean(current?.alarm || current?.record?.alarm || current?.storageError);
+  return Boolean(current?.alarm || current?.record?.alarm || current?.storageError || current?.verificationFailed);
 }
 
 export function dismissRestoreNotice(connection: Connection): void {
@@ -158,12 +159,15 @@ function hydrateWitness(connection: Connection): Promise<void> {
 export function observeMeAudit(
   connection: Connection,
   role: "owner" | "controller" | "viewer",
-  audit: MeAudit,
+  audit: MeAudit | undefined,
 ): Promise<void> {
-  const shared = auditPromises.get(audit);
-  if (shared) return shared;
+  if (audit) {
+    const shared = auditPromises.get(audit);
+    if (shared) return shared;
+  }
   const key = connectionKey(connection);
   const previous = inFlight.get(key) ?? Promise.resolve();
+  let writeFailedMessage: string | undefined;
   const run = previous.catch(() => {}).then(async () => {
     const loaded = await loadRecord(key);
     if (loaded.status === "unreadable") {
@@ -172,32 +176,50 @@ export function observeMeAudit(
       return;
     }
     const stored = loaded.record;
-    if (!audit.signed) {
-      if (stored && !states.has(key)) {
+    const expectedPublicKey = connection.auth?.checkpointPublicKey;
+    if (!audit?.signed) {
+      if (stored || expectedPublicKey !== undefined) {
         states.set(key, {
-          record: stored,
-          ...(stored.alarm ? { alarm: stored.alarm } : {}),
-          ...(stored.restoreNotice ? { restoreNotice: stored.restoreNotice } : {}),
+          ...(stored ? { record: stored } : {}),
+          ...(stored?.alarm ? { alarm: stored.alarm } : {}),
+          ...(stored?.restoreNotice ? { restoreNotice: stored.restoreNotice } : {}),
+          verificationFailed: true,
         });
         notify();
+      } else {
+        const prev = states.get(key);
+        if (prev?.verificationFailed) {
+          const { verificationFailed: _cleared, ...rest } = prev;
+          states.set(key, rest);
+          notify();
+        }
       }
       return;
     }
     const prevNotice = states.get(key)?.restoreNotice ?? stored?.restoreNotice;
-    const hadAlarm = Boolean(stored?.alarm);
+    const hadAlarm = Boolean(states.get(key)?.alarm || stored?.alarm);
     let latestPersisted: WitnessRecord | undefined = stored;
+    const persistSafe = async (record: WitnessRecord) => {
+      try {
+        await saveRecord(key, record);
+      } catch (error) {
+        writeFailedMessage = error instanceof Error ? error.message : "SecureStore write failed";
+        throw error;
+      }
+    };
     const result = await evaluateWitnessCheckpoint({
       connection: key,
       stored,
       incoming: audit.signed,
       role,
       holdReasons: audit.holdReasons,
+      ...(expectedPublicKey !== undefined ? { expectedPublicKey } : {}),
       maxProofRowsPerRefresh: MAX_PHONE_PROOF_ROWS,
       persistRecord: async record => {
-        await saveRecord(key, record);
+        await persistSafe(record);
         latestPersisted = record;
-        const prev = states.get(key);
-        const notice = record.restoreNotice ?? prev?.restoreNotice ?? prevNotice;
+        const { verificationFailed: _cleared, ...prev } = states.get(key) ?? {};
+        const notice = record.restoreNotice ?? prev.restoreNotice ?? prevNotice;
         states.set(key, {
           ...prev,
           record,
@@ -224,11 +246,11 @@ export function observeMeAudit(
     if (durableRecord) {
       if (nextNotice && durableRecord.restoreNotice !== nextNotice) {
         syncedRecord = { ...durableRecord, restoreNotice: nextNotice };
-        await saveRecord(key, syncedRecord);
+        await persistSafe(syncedRecord);
       } else if (!nextNotice && durableRecord.restoreNotice !== undefined) {
         const { restoreNotice: _removed, ...cleaned } = durableRecord;
         syncedRecord = cleaned;
-        await saveRecord(key, syncedRecord);
+        await persistSafe(syncedRecord);
       }
     }
     const nextState: MobileWitnessState = {
@@ -242,13 +264,13 @@ export function observeMeAudit(
     if (result.alarm && !hadAlarm) {
       await notifyAlarm(connection, result.alarm);
     }
-  }).catch(error => {
+  }).catch(() => {
     const prev = states.get(key);
     states.set(key, {
       ...(prev?.record ? { record: prev.record } : {}),
       ...(prev?.alarm ? { alarm: prev.alarm } : {}),
       ...(prev?.restoreNotice ? { restoreNotice: prev.restoreNotice } : {}),
-      storageError: error instanceof Error ? error.message : "Witness verification failed",
+      ...(writeFailedMessage !== undefined ? { storageError: writeFailedMessage } : { verificationFailed: true }),
     });
     notify();
   });
@@ -256,7 +278,7 @@ export function observeMeAudit(
     if (inFlight.get(key) === tracked) inFlight.delete(key);
   });
   inFlight.set(key, tracked);
-  auditPromises.set(audit, tracked);
+  if (audit) auditPromises.set(audit, tracked);
   return tracked;
 }
 
@@ -267,7 +289,7 @@ registerMeAuditObserver((connection, role, audit) => {
 export async function refreshWitness(connection: Connection): Promise<void> {
   try {
     const me = await api<Me>(connection, "/me");
-    if (me.audit) await observeMeAudit(connection, me.role, me.audit);
+    await observeMeAudit(connection, me.role, me.audit);
   } catch {
   }
 }

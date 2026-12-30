@@ -75,16 +75,56 @@ struct ChatView: View {
 }
 
 struct PromptCard: View {
+    private struct Answer {
+        let session: ObjectIdentifier
+        let prompt: JSON
+        let option: Int?
+        let text: String?
+    }
+
     @ObservedObject var model: SessionModel
     let prompt: JSON
     @State private var reply = ""
     @State private var showsAll = false
+    @State private var pendingAnswer: Answer?
+    @State private var confirmationStatus = SessionModelDependencies.AuditStatus.clear
     private var options: [JSON] { prompt["options"].array }
     private var longDetail: Bool { let text = prompt["detail"].string; return text.count > 320 || text.split(separator: "\n", omittingEmptySubsequences: false).count > 8 }
     private var screenOnly: Bool { prompt["multiSelect"].bool || prompt["hash"].string.isEmpty || options.isEmpty }
     private var acceptsText: Bool { prompt["acceptsText"].bool && prompt["kind"].string != "yes-no" }
     private var canAnswer: Bool { model.canAnswerPrompt }
-    private var revision: String? { if case .string(let value) = prompt["revision"] { return value }; return nil }
+    private func submit(option: Int? = nil, text: String? = nil) {
+        send(Answer(session: ObjectIdentifier(model), prompt: prompt, option: option, text: text))
+    }
+
+    private func readyToSend(_ answer: Answer, confirmed: SessionModelDependencies.AuditStatus) -> Bool {
+        guard answer.session == ObjectIdentifier(model), model.prompt == answer.prompt, canAnswer else { return false }
+        let status = model.deps.auditStatus()
+        guard status != .stale else { return false }
+        if status != .clear, status != confirmed, answer.prompt["kind"].string == "permission" {
+            confirmationStatus = status
+            pendingAnswer = answer
+            return false
+        }
+        return true
+    }
+
+    private func send(_ answer: Answer, confirmed: SessionModelDependencies.AuditStatus = .clear) {
+        Task { @MainActor in
+            guard readyToSend(answer, confirmed: confirmed) else { return }
+            if answer.prompt["kind"].string == "permission", !model.managed, !model.hasControl {
+                guard await model.ensureControl(), readyToSend(answer, confirmed: confirmed) else { return }
+            }
+            let revision: String?
+            if case .string(let seen) = answer.prompt["revision"] { revision = seen } else { revision = nil }
+            if let text = answer.text, reply == text { reply = "" }
+            let delivered = await model.answer(
+                promptID: answer.prompt["id"].int, revision: revision, option: answer.option, text: answer.text
+            )
+            if !delivered, let text = answer.text, reply.isEmpty { reply = text }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -112,18 +152,32 @@ struct PromptCard: View {
             } else {
                 HStack(spacing: 8) {
                     ForEach(Array(options.enumerated()), id: \.offset) { _, option in
-                        Button(option["label"].string) { let id = prompt["id"].int, seen = revision, index = option["index"].int; Task { await model.answer(promptID: id, revision: seen, option: index) } }
+                        Button(option["label"].string) { submit(option: option["index"].int) }
                             .controlSize(.regular).disabled(!canAnswer)
                     }
                 }
                 if acceptsText {
                     HStack {
                         TextField("Reply instead…", text: $reply).textFieldStyle(.roundedBorder).disabled(!canAnswer)
-                        Button("Send reply") { let text = reply, id = prompt["id"].int, seen = revision; reply = ""; Task { let delivered = await model.answer(promptID: id, revision: seen, text: text); if !delivered && reply.isEmpty { reply = text } } }.disabled(!canAnswer || reply.trimmingCharacters(in: .whitespaces).isEmpty)
+                        Button("Send reply") { submit(text: reply) }
+                            .disabled(!canAnswer || reply.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                 }
             }
             if model.role == "viewer" { Text("View only: this device cannot answer.").font(.caption).foregroundStyle(.secondary) }
         }.padding(12).background(Palette.attention.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+        .alert(confirmationStatus == .checking ? "Verifying host audit history" : "Host audit alarm active", isPresented: Binding(
+            get: { pendingAnswer != nil },
+            set: { if !$0 { pendingAnswer = nil } }
+        ), presenting: pendingAnswer) { answer in
+            Button("Cancel", role: .cancel) {}
+            Button("Send answer", role: .destructive) { send(answer, confirmed: confirmationStatus) }
+        } message: { _ in
+            if confirmationStatus == .checking {
+                Text("Infinite is still checking this host's audit history. Send your permission answer now?")
+            } else {
+                Text("Infinite could not verify this host's audit history. Send your permission answer anyway?")
+            }
+        }
     }
 }

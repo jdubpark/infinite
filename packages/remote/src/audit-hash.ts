@@ -1,7 +1,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js";
 import { AUDIT_ACTIONS, type AuditCheckpoint, type AuditProofRow, type SignedCheckpoint } from "./audit-types.js";
-import { base64UrlDecode, verifyEd25519Fast } from "./ed25519.js";
+import { base64UrlDecode, base64UrlEncode, isValidEd25519PublicKeyBytes, verifyEd25519Fast } from "./ed25519.js";
 
 export const AUDIT_HASH_PREFIX = utf8ToBytes("infinite:audit:v1\0");
 export const HALT_DIGEST_PREFIX = "infinite:halt-digest:v1\0";
@@ -203,6 +203,20 @@ export function isValidCheckpointShape(value: unknown): value is AuditCheckpoint
 
 export function checkpointSigningMessage(checkpoint: AuditCheckpoint): Uint8Array {
   return utf8ToBytes(CHECKPOINT_SIGNING_PREFIX + canonicalJson(checkpoint));
+}
+
+export function normalizeCheckpointPublicKey(key: string): string | undefined {
+  if (typeof key !== "string" || key.length === 0) return undefined;
+  let bytes: Uint8Array | undefined;
+  if (HEX_64_RE.test(key)) {
+    bytes = hexToBytes(key);
+  } else {
+    const decoded = base64UrlDecode(key);
+    if (!decoded || decoded.length !== 32 || base64UrlEncode(decoded) !== key) return undefined;
+    bytes = decoded;
+  }
+  if (!isValidEd25519PublicKeyBytes(bytes)) return undefined;
+  return base64UrlEncode(bytes);
 }
 
 export function verifyCheckpointSignature(signed: SignedCheckpoint): boolean {

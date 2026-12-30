@@ -22,7 +22,7 @@ import type { AgentProfile, Bootstrap, Config, Provider } from "../types.js";
 import { addProjectIdToLaunchEnv } from "../worker-env.js";
 import { codexMember, codexViewerArgs, requireReviewModel } from "./codex-profile.js";
 import { viewerScript } from "./codex-viewer-protocol.js";
-import type { SpritesConfig } from "./config.js";
+import { resolveLaunchWatchdog, type SpritesConfig } from "./config.js";
 import { assertGuestPaths, checkCredentials, pathDelimiter } from "./guest-input.js";
 import { SPRITE_TMP, SPRITE_WORK, spriteLaunchSpecSchema, type SpriteLaunchSpec, type SpriteUser } from "./launch-spec.js";
 import { SPRITE_MEMBER_PROVIDERS, SPRITE_MEMBER_ROLES, SPRITE_SCRATCH } from "./member-types.js";
@@ -246,7 +246,12 @@ export function spritePlan(
 
 export type SpritePlan = NonNullable<ReturnType<typeof spritePlan>>;
 
-export function memberSpec(plan: SpritePlan, user: SpriteUser, connectors: SpritesConfig["connectors"]) {
+export function memberSpec(
+  plan: SpritePlan,
+  user: SpriteUser,
+  connectors: SpritesConfig["connectors"],
+  costContainment?: SpritesConfig["costContainment"],
+) {
   const { provider, profile, hooks, team, codeMode, prompt, guestContext: context } = plan;
   const argv = provider === "codex" ? [profile.command, ...profile.args]
     : spriteArgv(provider, profile, prompt, team, hooks, plan.headless?.record.channel ? 1 : false, codeMode);
@@ -267,9 +272,11 @@ export function memberSpec(plan: SpritePlan, user: SpriteUser, connectors: Sprit
   }
   for (const path of [SPRITE_WORK, SPRITE_TMP, SPRITE_SCRATCH, ...Object.values(env)]) if (path) assertGuestPaths(path);
   checkCredentials({ argv, env });
+  const watchdog = resolveLaunchWatchdog(costContainment, provider);
   const spec = spriteLaunchSpecSchema.parse({
     argv, cwd: SPRITE_WORK, scratch: SPRITE_TMP, provider, env, gateways,
     ...DEFAULT_TERMINAL_SIZE, user, hookToken: randomBytes(32).toString("base64url"),
+    watchdog,
   });
   return { spec, context };
 }

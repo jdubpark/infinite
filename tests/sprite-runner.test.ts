@@ -15,6 +15,7 @@ import test, { type TestContext } from "node:test";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { SpriteLinkClient, type SpriteLinkOptions } from "../packages/host/src/sprites/link-client.js";
 import type { HostFrame, OutRecord } from "../packages/host/src/sprites/link-protocol.js";
+import { projectRecordForVersion } from "../packages/host/src/sprites/runner-link.js";
 
 const fakeProvider = String.raw`
 import { existsSync } from "node:fs";
@@ -256,7 +257,7 @@ test("a killed attachment replays the missing PTY bytes exactly once and resumes
   assert.deepEqual(link.text().trim().split("\n"), [
     "ready=initial 93x27", ...Array.from({ length: 50 }, (_, i) => "part=" + i), "done", "received=after",
   ]);
-  assert.deepEqual(link.delivered, f.records());
+  assert.deepEqual(link.delivered, f.records().map(record => projectRecordForVersion(record, 2)));
   assert.deepEqual(link.delivered.map(record => record.n), link.delivered.map((_, i) => i + 1));
 });
 
@@ -335,7 +336,7 @@ test("a rejected async record callback leaves the cursor on its last successful 
   });
   await link.seen("ready=initial 93x27\n");
   assert.deepEqual(attempts.slice(0, 3), [1, 2, 2]);
-  assert.deepEqual(link.delivered, f.records());
+  assert.deepEqual(link.delivered, f.records().map(record => projectRecordForVersion(record, 2)));
 });
 
 test("the client retries unacknowledged input and the runner ignores duplicates and gaps", timeout, async t => {
@@ -599,7 +600,7 @@ test("resize survives exit and recovery of a relaunch intent trims a torn line w
   const checkpoint = join(f.dir, "in.json");
   const saved = JSON.parse(readFileSync(checkpoint, "utf8"));
   assert.match(saved.instance, /^[0-9a-f-]{36}$/);
-  assert.deepEqual(saved, { epoch: 1, instance: saved.instance, lastApplied: 5, size: { cols: 124, rows: 37 } });
+  assert.deepEqual(saved, { attempt: 2, epoch: 1, instance: saved.instance, lastApplied: 5, size: { cols: 124, rows: 37 } });
   writeFileSync(checkpoint, JSON.stringify({ ...saved, lastApplied: 4, relaunchAfter }));
   const torn = checkpoint + "." + randomUUID();
   writeFileSync(torn, '{"lastApplied":', { mode: 0o600 });
@@ -764,7 +765,7 @@ test("a newer host displaces the first and rejects stale epochs and incompatible
   await reject(7, 2, "epoch");
   await reject(8, 2, "epoch");
   await reject(9, 1, "version");
-  await reject(9, 3, "version");
+  await reject(9, 4, "version");
   await reject(9, undefined, "version");
   second.send(input(1, "attached"));
   assert.deepEqual(await second.next(), { ack: 1 });

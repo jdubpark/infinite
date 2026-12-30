@@ -35,28 +35,30 @@ const BRIEF = {
 export function prepareGoalPlanFixture(fixture: GoalPlanFixture): void {
   fixture.run.headCommit = fixture.run.baseCommit;
   fixture.run.goal = teamGoalContextSchema.parse({
-    id: randomUUID(), revision: 1, cycle: 1, successCriteria: "The owner's output is useful.", nonGoals: [], allowedPaths: ["."], evidence: [],
+    id: randomUUID(), revision: 1, cycle: 1, successCriteria: "The owner's output is useful.", nonGoals: [], allowedPaths: ["src"], evidence: [],
     previousWork: [], deadlineAt: "2100-01-01T00:00:00.000Z", maxMembers: 10, record: GOAL_RECORD,
   });
   fixture.config.projects[0]!.team = { checks: [{ command: "npm", args: ["test"] }] };
   fixture.writeTeam();
 }
 
-export function goalPlan(criterionRefs?: TeamTaskPlan["criterionRefs"]) {
+export function goalPlan(criterionRefs?: TeamTaskPlan["criterionRefs"], task: Partial<TeamTaskPlan> = {}) {
   return {
     kind: "plan" as const, summary: "Create and check the output.", brief: BRIEF,
     tasks: [{ id: "output", title: "Write the output", instructions: "Create the output for the goal.", paths: ["src/output.ts"], dependsOn: [],
-      ...(criterionRefs ? { criterionRefs } : {}) }],
+      ...(criterionRefs ? { criterionRefs } : {}), ...task }],
   };
 }
 
-type InvalidKind = "missing" | "invented" | "wrong-version";
+type InvalidKind = "missing" | "invented" | "wrong-version" | "out-of-scope" | "absent-dependency";
 type FollowUp = "valid" | "invalid";
 type Script = { first: InvalidKind; second: InvalidKind; followUp: FollowUp; restartAfterPin: boolean; restartAfterCorrection: boolean; restartAfterOutcome: boolean };
-const INVALIDS: readonly InvalidKind[] = ["missing", "invented", "wrong-version"];
+const INVALIDS: readonly InvalidKind[] = ["missing", "invented", "wrong-version", "out-of-scope", "absent-dependency"];
+const BLOCK_CODES: Record<InvalidKind, string> = { missing: "goal-task-criteria-invalid", invented: "goal-task-criteria-invalid",
+  "wrong-version": "goal-task-criteria-invalid", "out-of-scope": "goal-scope-violation", "absent-dependency": "invalid-plan" };
 function scriptFor(seed: number): Script {
   const r = rand(seed * 7919);
-  return { first: r.pick(INVALIDS), second: r.pick(INVALIDS), followUp: seed % 2 === 1 ? "valid" : "invalid",
+  return { first: INVALIDS[seed % INVALIDS.length]!, second: r.pick(INVALIDS), followUp: seed % 2 === 1 ? "valid" : "invalid",
     restartAfterPin: r.chance(0.5), restartAfterCorrection: r.chance(0.85), restartAfterOutcome: r.chance(0.5) };
 }
 function describeScript(seed: number): string {
@@ -75,7 +77,7 @@ async function waitFor(check: () => boolean, message: string) {
   assert.fail(message);
 }
 
-type GoalPlanModel = { pinned: boolean; corrections: number; accepted?: TeamTaskPlan["criterionRefs"]; outcome?: "blocked" };
+type GoalPlanModel = { pinned: boolean; corrections: number; accepted?: TeamTaskPlan["criterionRefs"]; blocked?: string };
 
 class Simulator {
   private teams: TeamService;
@@ -165,9 +167,9 @@ class Simulator {
       this.require("I3", saved.run.tasks.length === 0, "an unaccepted plan created task work");
       this.require("I3", saved.run.assessment === undefined, "a plan claim created an assessment before acceptance");
     }
-    if (this.model.outcome === "blocked") {
-      this.require("I2", saved.run.status === "blocked" && saved.run.blockCode === "goal-task-criteria-invalid",
-        `repeated bad refs did not block (${saved.run.status}/${saved.run.blockCode ?? "no code"})`);
+    if (this.model.blocked) {
+      this.require("I2", saved.run.status === "blocked" && saved.run.blockCode === this.model.blocked,
+        `a repeated bad plan did not block with ${this.model.blocked} (${saved.run.status}/${saved.run.blockCode ?? "no code"})`);
       this.require("I2", saved.run.tasks.length === 0, "a repeated bad report created tasks");
     }
   }
@@ -193,6 +195,9 @@ class Simulator {
   private report(kind: InvalidKind | "valid"): ReturnType<typeof teamReportSchema.parse> {
     if (kind === "valid") return teamReportSchema.parse(goalPlan({ objectiveVersion: GOAL_RECORD.version, criteria: ["c2"] }));
     if (kind === "missing") return teamReportSchema.parse(goalPlan());
+    const valid = { objectiveVersion: GOAL_RECORD.version, criteria: ["c2"] };
+    if (kind === "out-of-scope") return teamReportSchema.parse(goalPlan(valid, { paths: ["docs/output.md"] }));
+    if (kind === "absent-dependency") return teamReportSchema.parse(goalPlan(valid, { dependsOn: ["absent"] }));
     if (kind === "invented") return teamReportSchema.parse(goalPlan({ objectiveVersion: GOAL_RECORD.version, criteria: ["c99"] }));
     return teamReportSchema.parse(goalPlan({ objectiveVersion: GOAL_RECORD.version - 1, criteria: ["c2"] }));
   }
@@ -211,7 +216,7 @@ class Simulator {
     await this.settle(this.stored.run.members.length + 1);
     this.model.corrections = 1;
     this.check("one correction saved");
-    bump(this.counts, "correction:first");
+    bump(this.counts, `correction:${script.first}`);
 
     if (script.restartAfterCorrection) await this.reopen();
     const corrected = this.stored.run.members.at(-1)!;
@@ -231,10 +236,10 @@ class Simulator {
       let error: unknown;
       try { this.process(corrected, this.report(script.second)); }
       catch (caught) { error = caught; }
-      this.require("I2", error instanceof TeamError && error.code === "goal-task-criteria-invalid",
-        "the repeated bad report was not rejected by the host's real criterion validator");
+      this.require("I2", error instanceof TeamError && error.code === BLOCK_CODES[script.second],
+        `the repeated ${script.second} report was not rejected by the host's real plan validator`);
       this.scheduler.block(this.stored, error, corrected);
-      this.model.outcome = "blocked";
+      this.model.blocked = BLOCK_CODES[script.second];
       this.check("repeated invalid plan blocked");
       bump(this.counts, "plan:blocked-repeat");
       if (script.restartAfterOutcome) await this.reopen();
@@ -268,6 +273,7 @@ export function registerGoalPlanSimulator(register: typeof test): void {
     for (const seed of seeds) await simulateGoalPlan(seed, counts);
     context.diagnostic(`goal plan scripts ${seeds.map(describeScript).join(" ")} (GOAL_PLAN_SIM_SEED or TEAM_SIM_SEED replays one); ${JSON.stringify(counts)}`);
     if (defaultCorpus) {
+      for (const kind of INVALIDS) assert.ok((counts[`correction:${kind}`] ?? 0) > 0, `the corpus must correct a ${kind} plan`);
       assert.ok((counts["plan:accepted-subset"] ?? 0) > 0, "the corpus must accept a valid subset plan");
       assert.ok((counts["plan:blocked-repeat"] ?? 0) > 0, "the corpus must block a repeated bad plan");
       assert.ok((counts.restart ?? 0) > 0, "the corpus must reopen saved goal-plan state");

@@ -107,6 +107,7 @@ const digestSettings: [setting: string, effect: "keeps" | "revokes", change: Dig
   ["the stall limit", "revokes", (_config, _team, teams) => { teams.stallMinutes = 30; }],
   ["workspace trust", "revokes", (_config, _team, teams) => { teams.trustWorkspaces = false; }],
   ["blackboard tools", "revokes", (_config, _team, teams) => { teams.blackboard = { tools: true }; }],
+  ["the frozen paths", "revokes", (_config, team) => { team.frozen = ["src"]; }],
   ["the feature map", "revokes", (_config, team) => { team.features = { areas: [{ id: "host", paths: ["src"] }] }; }],
   ["objective prompts", "revokes", (_config, team) => { team.objective = { prompts: "off" }; }],
   ["the intent check", "revokes", (_config, team) => { team.objective = { intentCheck: "off" }; }],

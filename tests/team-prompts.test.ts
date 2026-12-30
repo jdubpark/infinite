@@ -714,6 +714,17 @@ const GOAL_PLAN_CRITERIA_INSTRUCTIONS = `Task criterion references for this goal
 const withoutGoalPlanCriteriaInstructions = (prompt: string) => prompt.split("\n\n")
   .filter(paragraph => !paragraph.startsWith("Task criterion references for this goal plan:")).join("\n\n");
 
+test("frozen paths add one paragraph for the roles that plan or edit and change no other prompt text", () => {
+  for (const role of PIN_ROLES) {
+    const prompt = (project: Parameters<typeof teamPrompt>[6]) => teamPrompt(goalRun(), role, undefined, undefined, "claude", ENTRY_PROFILE, project, [], true);
+    const paragraphs = prompt({ checks: PIN_CHECKS, frozen: ["check.mjs", "tests/pinned"] }).split("\n\n");
+    const added = paragraphs.filter(text => text.startsWith("Frozen paths:"));
+    assert.equal(added.length, ["project-manager", "implementer", "integrator"].includes(role) ? 1 : 0, role);
+    if (added[0]) assert.ok(added[0].includes('["check.mjs","tests/pinned"]'), role);
+    assert.equal(paragraphs.filter(text => !added.includes(text)).join("\n\n"), prompt({ checks: PIN_CHECKS }), role);
+  }
+});
+
 test("the record digest replaces the success text and nothing else", () => {
   const { successCriteria, ...goalWithoutText } = PIN_GOAL;
   const withRecord = goalRun({ goal: { ...PIN_GOAL, record: PIN_RECORD } as TeamRun["goal"] });

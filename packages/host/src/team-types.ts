@@ -223,6 +223,7 @@ export const teamProjectSchema = z.object({
   objective: z.strictObject({ prompts: z.enum(["on", "off"]).optional(), intentCheck: z.enum(["on", "off"]).optional(), register: z.enum(["on", "off"]).optional(), evaluator: z.enum(["on", "off"]).optional() }).optional(),
   mainCheck: z.strictObject({ minutes: z.number().int().min(1).max(240).optional() }).optional(),
   warmRepair: z.boolean().optional(),
+  frozen: z.array(ownedPathSchema).min(1).max(SHARED_INPUT_LIMITS.allowedPaths).optional(),
   search: teamSearchSchema.optional(),
   optimizationRelay: optimizationRelaySchema.optional(),
 }).strict().superRefine((project, context) => {

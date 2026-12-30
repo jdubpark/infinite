@@ -429,7 +429,7 @@ test("goal scope and required UI evidence block plans or approvals at their real
       assert.equal(run.review, undefined);
       if (scenario === "scope") {
         assert.match(run.reason ?? "", /outside the approved goal scope/);
-        assert.equal(run.members.length, 1); assert.equal(run.tasks.length, 0); assert.equal(run.checks.length, 0);
+        assert.deepEqual(run.members.map(member => member.role), ["project-manager", "project-manager"]); assert.equal(run.tasks.length, 0); assert.equal(run.checks.length, 0);
       } else {
         assert.match(run.reason ?? "", /Approval of UI changes requires/);
         assert.equal(run.brief?.uiChanges, true);

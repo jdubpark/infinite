@@ -477,6 +477,21 @@ test("a failed challenger leaves integration untouched until the engine selects 
   assert.deepEqual(copies(), []);
 });
 
+test("a challenger that edits a frozen path is refused by name and never becomes a candidate", async t => {
+  const { f, run, workspace, search, bad, runtime, receive, integrations, notices } = await fixture(t, "live", true);
+  search().state = "wide";
+  f.config.projects[0]!.team!.frozen = ["value"];
+  const before = integrationState(workspace), result = receive("capture");
+  runtime.onMemberResult(f, bad);
+  const [receipt] = await result;
+  assert.deepEqual({ scope: receipt.scope, commit: receipt.commit }, { scope: "violation", commit: "" });
+  assert.equal(search().contestants[1]!.gate?.result, "fail-scope");
+  assert.match(notices.at(-1)!, /"value"/);
+  assert.equal(integrations.length, 0);
+  assert.deepEqual(integrationState(workspace), before);
+  assert.equal(run.headCommit, before.head);
+});
+
 test("the host checks captured member commits before integration and removes settled verification copies", async t => {
   const { workspace, baseCommit, good, bad, gate, capture, executions, copies } = await fixture(t);
   const before = integrationState(workspace);

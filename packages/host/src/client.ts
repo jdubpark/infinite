@@ -538,7 +538,7 @@ export function parseClientArgs(argv: string[]): ParsedClientArgs {
   if (options["--yes"] && command !== "close" && command !== "new") throw new Error("--yes applies to infinite close and infinite new");
   if (options["--public"] && command !== "new") throw new Error("--public applies to infinite new");
   if (options["--logs"] && command !== "team") throw new Error("--logs applies to infinite team status or infinite team watch");
-  if (options["--logs"] && options["--json"]) throw new Error("Use either --logs or --json"); if (options["--board"] && (command !== "team" || options["--logs"] || options["--json"])) throw new Error(command !== "team" ? "--board applies to infinite team watch" : options["--logs"] ? "Use either --board or --logs" : "Use either --board or --json");
+  if (options["--logs"] && options["--json"]) throw new Error("Use either --logs or --json"); if (options["--board"] && !((command === "team" && !options["--logs"] && !options["--json"]) || (command === "mission" && positional[0] === "watch"))) throw new Error(command === "team" ? (options["--logs"] ? "Use either --board or --logs" : "Use either --board or --json") : "--board applies to infinite team watch or infinite mission watch");
   if (command === "resources" && positional.length) throw new Error("infinite resources takes no arguments");
   if (command === "close" && positional.length !== 1) throw new Error("Usage: infinite close SESSION_ID [--yes] [--takeover]");
   assertPilotOptionScope(command, positional[0], options);

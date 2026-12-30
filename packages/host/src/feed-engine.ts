@@ -44,7 +44,7 @@ export interface FeedControls extends FeedHost {
 
 interface FeedDependencies {
   store: FeedStore;
-  projector: Pick<FeedProjector, "sync"> & Partial<Pick<FeedProjector, "currentOpportunitySource" | "hasLaunch">>;
+  projector: Pick<FeedProjector, "sync"> & Partial<Pick<FeedProjector, "currentOpportunitySource" | "hasLaunch" | "isPostSourceVisible">>;
   runner: FeedAgentTurnRunner;
   halt: Pick<HaltService, "check">;
   fuse: Pick<FuseService, "check">;
@@ -165,14 +165,21 @@ export class FeedEngine {
     const { host } = this.deps;
     if (!host || !entry) return true;
     try {
-      return host.blackboard.get(entry.runId, entry.id)?.head.state === "active";
+      const run = host.teams.readRunForEntries?.(entry.runId);
+      return host.blackboard.get(run ?? entry.runId, entry.id, { kind: "feed-projector" })?.head.state === "active";
     } catch {
       return false;
     }
   }
 
-  private sourcesPresent(thread: FeedPostView[]): boolean {
-    return thread.every(post => this.sourcePresent(post.linkedEntity));
+  private sourcesPresent(thread: FeedPostView[], source?: FeedPost): boolean {
+    const checkPost = (post: Pick<FeedPost, "id" | "linkedEntity">) => {
+      if (!this.sourcePresent(post.linkedEntity)) return false;
+      const info = this.store.postSourceInfo(post.id);
+      if (!info) return false;
+      return this.deps.projector.isPostSourceVisible?.(info) !== false;
+    };
+    return thread.every(checkPost) && (!source || checkPost(source));
   }
 
   private haltReason(projectIds: readonly string[] = []) {
@@ -344,7 +351,12 @@ export class FeedEngine {
     const staged = new Map<string, PostWrite>();
     this.staged = staged;
     try {
-      await this.deps.projector.sync(this.shutdown.signal, this.publish);
+      await this.deps.projector.sync(this.shutdown.signal, this.publish, sourceKeys => {
+        for (const key of sourceKeys) {
+          staged.delete(key);
+          this.writes.delete(key);
+        }
+      });
     } finally {
       this.staged = undefined;
     }
@@ -486,7 +498,7 @@ export class FeedEngine {
     if (this.stopped) return;
     const prior = sourceKey && this.store.postBySourceKey(sourceKey);
     if (prior) return this.store.getPost(prior.id);
-    if (!this.sourcesPresent(thread)) return;
+    if (!this.sourcesPresent(thread, source)) return;
     refuseSensitiveContext(thread, topic);
     const author = thread[0]?.author;
     const suggest = Boolean(source && source.id === thread[0]?.id && source.kind === "post" &&
@@ -504,12 +516,13 @@ export class FeedEngine {
     if (this.deps.runner.runtime === "llm") this.store.recordModelTurn(projectIds[0]);
     const revision = this.store.retentionRevision;
     const result = await this.deps.runner.run(input);
-    if (revision !== this.store.retentionRevision || !this.sourcesPresent(thread)) return;
+    if (revision !== this.store.retentionRevision || !this.sourcesPresent(thread, source)) return;
     if (this.stopped || !manual && this.speed === "paused" || this.haltReason(projectIds) ||
         !currentActor(this.store.getProfile(actor.id))) return;
     const body = result.body.trim().slice(0, FEED_MAX_POST_LENGTH);
     if (!body || this.deps.runner.runtime === "reactor" && thread.some(p => p.body === body)) return;
     return this.store.runAtomic(() => {
+      if (!this.sourcesPresent(thread, source)) return;
       for (const post of thread) {
         if (post.authorId === actor.id) continue;
         this.store.setEngagement(post.id, actor.id, "view", true);

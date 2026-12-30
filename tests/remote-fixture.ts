@@ -90,9 +90,19 @@ export async function httpRunner(answer?: (request: { path: string; body: unknow
           held(() => res.end(response));
         } else res.end(response);
       };
-      const answered = answer?.(request);
-      if (answered instanceof Promise) void answered.then(reply);
-      else reply(answered);
+      const replyError = (error: unknown) => {
+        const status = typeof (error as { status?: unknown })?.status === "number" ? (error as { status: number }).status : 500;
+        const message = error instanceof Error ? error.message : String(error);
+        res.statusCode = status;
+        res.end(JSON.stringify({ error: message }));
+      };
+      try {
+        const answered = answer?.(request);
+        if (answered instanceof Promise) void answered.then(reply, replyError);
+        else reply(answered);
+      } catch (error) {
+        replyError(error);
+      }
     });
   });
   const config = {

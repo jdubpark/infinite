@@ -1,6 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { EntryHead } from "./evidence/entry-types.js";
-import type { EntryPage } from "./evidence/blackboard.js";
 import type {
   MissionProgressLinkedChild,
   MissionProgressMember,
@@ -12,8 +11,18 @@ import type {
 import type { Mission } from "./mission-types.js";
 import { recommendationLine } from "./question-recommendation.js";
 import { teamWatchFrame, teamWatchScreen } from "./team-watch.js";
+import { createBoardEntryCache, isTeamNotFoundError, syncBoardEntryCache, type BoardInFlightSync } from "./team-watch-board.js";
+import {
+  createMissionBoardEntryCache,
+  missionBoardLines,
+  syncMissionEntryCache,
+  type MissionBoardEntryCache,
+  type MissionInFlightSync,
+} from "./mission-watch-sync.js";
 import type { ClientConfig } from "./client-api.js";
 import { tryLaunchMissionWatchTui } from "./tui-bridge.js";
+
+export { createMissionBoardEntryCache, syncMissionEntryCache, type MissionBoardEntryCache, type MissionInFlightSync };
 
 export type MissionWatchApi = {
   json<T>(path: string, body?: unknown, signal?: AbortSignal, headers?: Record<string, string>, method?: string): Promise<T>;
@@ -23,6 +32,7 @@ export type MissionWatchCommand =
   | "nextSubtask"
   | "prevSubtask"
   | "toggleEntries"
+  | "toggleMissionBoard"
   | "toggleDetail"
   | "toggleFollow"
   | "pageUp"
@@ -36,6 +46,12 @@ export type MissionWatchEntryCache = {
   entries: EntryHead[];
   cursor: number;
   more: boolean;
+  checkpoint?: string | null;
+  legacyTicks?: number;
+  syncSupported?: boolean;
+  inFlight?: BoardInFlightSync;
+  deleted?: boolean;
+  syncPending?: boolean;
   error?: string;
   selectedEntry?: { head: EntryHead; body: unknown };
   detailError?: string;
@@ -47,11 +63,13 @@ export type MissionWatchState = {
   selectedSubtaskId?: string;
   showEntries: boolean;
   showDetail: boolean;
+  showMissionBoard?: boolean;
   follow: boolean;
   lastResyncReason?: MissionProgressResyncReason | null;
   resyncCount?: number;
   observations?: MissionProgressObservation[];
   entriesByTeam?: Record<string, MissionWatchEntryCache>;
+  missionBoard?: MissionBoardEntryCache;
 };
 
 export type MissionWatchOptions = {
@@ -84,8 +102,7 @@ export type ResolvedWatchChild =
 
 const MAX_RETAINED_OBSERVATIONS = 40;
 const MAX_RETAINED_ENTRIES = 200;
-const REFRESH_WINDOW_ENTRIES = 50;
-const MAX_ENTRY_PAGES = 10;
+
 const clean = (value: unknown) => String(value ?? "").replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
 const short = (value: unknown, max: number) => {
   const text = clean(value).trim();
@@ -114,6 +131,7 @@ const keyMap: Record<string, MissionWatchCommand> = {
   j: "nextSubtask",
   k: "prevSubtask",
   e: "toggleEntries",
+  m: "toggleMissionBoard",
   "\r": "toggleDetail",
   "\n": "toggleDetail",
   f: "toggleFollow",
@@ -175,6 +193,9 @@ export function applyMissionWatchCommand(
   }
   if (command === "toggleEntries") {
     return { ...state, showEntries: !state.showEntries };
+  }
+  if (command === "toggleMissionBoard") {
+    return { ...state, showMissionBoard: !state.showMissionBoard };
   }
   if (command === "toggleDetail") {
     return { ...state, showDetail: !state.showDetail };
@@ -435,6 +456,8 @@ export function missionWatchText(
           lines.push("  Loading child blackboard entries...");
         } else if (cache.error) {
           lines.push(`  Error: ${short(cache.error, 200)}`);
+        } else if (cache.syncPending) {
+          lines.push("  Resyncing child blackboard after visibility change...");
         } else if (!cache.entries.length) {
           lines.push("  No blackboard entries recorded for this subteam.");
         } else {
@@ -459,6 +482,10 @@ export function missionWatchText(
     }
   }
 
+  if (state.showMissionBoard) {
+    lines.push(...missionBoardLines(state.missionBoard));
+  }
+
   const observations = state.observations?.length ? state.observations : (progress?.observations ?? []);
   if (observations.length) {
     lines.push("", `PROGRESS OBSERVATIONS (${observations.length})`);
@@ -471,7 +498,7 @@ export function missionWatchText(
   }
 
   const controls = interactive
-    ? `j/k ↑↓ subtask · e entries · enter detail · f follow(${state.follow ? "on" : "off"}) · q quit`
+    ? `j/k ↑↓ subtask · e entries · m mission board · enter detail · f follow(${state.follow ? "on" : "off"}) · q quit`
     : `infinite mission progress ${clean(mission.id)}`;
   lines.push("", options.checkedAt ? `${clean(options.checkedAt)} · ${controls}` : controls);
   return lines.join("\n");
@@ -534,10 +561,18 @@ export async function runMissionWatch(
       const selected = mission.subtasks[state.selectedSubtaskIndex];
       const resolved = selected ? resolveWatchChild(mission, selected, progress?.snapshot ?? null) : null;
       const verifiedTeamId = resolved?.kind === "linked" ? resolved.verifiedTeamId : undefined;
+      const entryCache = verifiedTeamId ? state.entriesByTeam?.[verifiedTeamId] : undefined;
+      const safeEntries = entryCache && (entryCache.syncPending || entryCache.inFlight?.invalidated)
+        ? { ...entryCache, entries: [], checkpoint: null, selectedEntry: undefined }
+        : entryCache;
+      const safeMissionBoard = state.missionBoard && (state.missionBoard.syncPending || state.missionBoard.inFlight?.invalidated)
+        ? { ...state.missionBoard, entries: [], checkpoint: null }
+        : state.missionBoard;
       const payload = JSON.stringify({
         mission,
         progress,
-        ...(verifiedTeamId && state.entriesByTeam?.[verifiedTeamId] ? { entries: state.entriesByTeam[verifiedTeamId] } : {}),
+        ...(safeEntries ? { entries: safeEntries } : {}),
+        ...(state.showMissionBoard && safeMissionBoard ? { missionBoard: safeMissionBoard } : {}),
       });
       if (payload !== previous) {
         if (options.onFrame) options.onFrame(payload);
@@ -596,7 +631,7 @@ export async function runMissionWatch(
       offset = 0;
     }
     renderCurrent(tty ? new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "");
-    if (command === "toggleEntries" || command === "toggleDetail" || command === "nextSubtask" || command === "prevSubtask") {
+    if (command === "toggleEntries" || command === "toggleMissionBoard" || command === "toggleDetail" || command === "nextSubtask" || command === "prevSubtask") {
       wake.abort();
     }
   };
@@ -672,52 +707,57 @@ export async function runMissionWatch(
         }
         activeEntriesTeamId = verifiedTeamId;
 
-        if (state.showEntries && verifiedTeamId && (state.follow || !state.entriesByTeam?.[verifiedTeamId])) {
+        if (state.showMissionBoard && (state.follow || !state.missionBoard || state.missionBoard.inFlight || state.missionBoard.syncPending || state.missionBoard.error)) {
+          const priorMissionBoard = state.missionBoard ?? createMissionBoardEntryCache();
+          try {
+            const nextMissionBoard = await syncMissionEntryCache(api, missionId, priorMissionBoard, abort.signal);
+            state = { ...state, missionBoard: nextMissionBoard };
+          } catch (error) {
+            if (abort.signal.aborted) throw error;
+            const invalidated = Boolean(priorMissionBoard.inFlight?.invalidated || priorMissionBoard.syncPending);
+            state = {
+              ...state,
+              missionBoard: invalidated
+                ? { entries: [], withheldSubtasks: [], checkpoint: null, error: clean((error as Error).message) }
+                : { ...priorMissionBoard, error: clean((error as Error).message) },
+            };
+          }
+        }
+
+        if (
+          state.showEntries
+          && verifiedTeamId
+          && (
+            state.follow
+            || !state.entriesByTeam?.[verifiedTeamId]
+            || state.entriesByTeam[verifiedTeamId]?.inFlight
+            || state.entriesByTeam[verifiedTeamId]?.syncPending
+            || state.entriesByTeam[verifiedTeamId]?.error
+          )
+        ) {
           const priorCache = state.entriesByTeam?.[verifiedTeamId];
           try {
-            const mergedById = new Map<string, EntryHead>();
-            for (const existing of priorCache?.entries ?? []) mergedById.set(existing.entryId, existing);
-            const startCursor = priorCache?.cursor ?? 0;
-            let nextSince: number | undefined = startCursor > 0 ? startCursor : undefined;
-            let finalCursor = startCursor;
-            let hasMore = false;
-            for (let pageIndex = 0; pageIndex < MAX_ENTRY_PAGES; pageIndex += 1) {
-              const entryQuery = nextSince !== undefined ? `?since=${nextSince}` : "";
-              const page = await api.json<EntryPage>(`/teams/${encodeURIComponent(verifiedTeamId)}/entries${entryQuery}`, undefined, abort.signal);
-              for (const head of page.entries) {
-                mergedById.set(head.entryId, head);
-              }
-              if (page.cursor > finalCursor) finalCursor = page.cursor;
-              hasMore = page.more;
-              if (!page.more || page.entries.length === 0 || page.cursor <= (nextSince ?? 0)) break;
-              nextSince = page.cursor;
-            }
-            if (startCursor > 0 && !hasMore) {
-              const refreshWindow = [...mergedById.values()]
-                .sort((a, b) => a.seq - b.seq)
-                .slice(-REFRESH_WINDOW_ENTRIES);
-              if (refreshWindow.some(entry => entry.seq <= startCursor)) {
-                const refreshSince = Math.max(0, refreshWindow[0]!.seq - 1);
-                const refreshQuery = refreshSince > 0 ? `?since=${refreshSince}` : "";
-                const refreshed = await api.json<EntryPage>(
-                  `/teams/${encodeURIComponent(verifiedTeamId)}/entries${refreshQuery}`,
-                  undefined,
-                  abort.signal,
-                );
-                for (const head of refreshed.entries) {
-                  mergedById.set(head.entryId, head);
-                }
-                if (refreshed.cursor > finalCursor) finalCursor = refreshed.cursor;
-              }
-            }
-            const mergedEntries = [...mergedById.values()]
-              .sort((a, b) => a.seq - b.seq)
-              .slice(-MAX_RETAINED_ENTRIES);
-            const syncedSelectedEntry = priorCache?.selectedEntry
+            const priorBoard = priorCache
               ? {
-                  ...priorCache.selectedEntry,
-                  head: mergedById.get(priorCache.selectedEntry.head.entryId) ?? priorCache.selectedEntry.head,
+                  entries: priorCache.entries,
+                  checkpoint: priorCache.checkpoint ?? null,
+                  legacyCursor: priorCache.cursor,
+                  legacyTicks: priorCache.legacyTicks,
+                  syncSupported: priorCache.syncSupported ?? true,
+                  ...(priorCache.inFlight ? { inFlight: priorCache.inFlight } : {}),
+                  ...(priorCache.syncPending ? { syncPending: true } : {}),
                 }
+              : createBoardEntryCache();
+            const synced = await syncBoardEntryCache(api, verifiedTeamId, priorBoard, abort.signal, { legacyIncludeLimit: false });
+            const mergedEntries = synced.entries.slice(-MAX_RETAINED_ENTRIES);
+            const mergedById = new Map(mergedEntries.map(entry => [entry.entryId, entry]));
+            const syncedSelectedEntry = priorCache?.selectedEntry && !synced.deleted && !synced.error && !synced.syncPending
+              ? mergedById.has(priorCache.selectedEntry.head.entryId)
+                ? {
+                    ...priorCache.selectedEntry,
+                    head: mergedById.get(priorCache.selectedEntry.head.entryId)!,
+                  }
+                : undefined
               : undefined;
             state = {
               ...state,
@@ -726,8 +766,15 @@ export async function runMissionWatch(
                 [verifiedTeamId]: {
                   teamId: verifiedTeamId,
                   entries: mergedEntries,
-                  cursor: finalCursor,
-                  more: hasMore,
+                  cursor: synced.legacyCursor,
+                  more: Boolean(synced.inFlight),
+                  checkpoint: synced.checkpoint,
+                  legacyTicks: synced.legacyTicks,
+                  syncSupported: synced.syncSupported,
+                  ...(synced.inFlight ? { inFlight: synced.inFlight } : {}),
+                  ...(synced.deleted ? { deleted: true } : {}),
+                  ...(synced.syncPending ? { syncPending: true } : {}),
+                  ...(synced.error ? { error: synced.error } : {}),
                   selectedEntry: syncedSelectedEntry,
                   detailError: priorCache?.detailError,
                 },
@@ -735,21 +782,61 @@ export async function runMissionWatch(
             };
           } catch (error) {
             if (abort.signal.aborted) throw error;
-            state = {
-              ...state,
-              entriesByTeam: {
-                ...state.entriesByTeam,
-                [verifiedTeamId]: {
-                  teamId: verifiedTeamId,
-                  entries: priorCache?.entries ?? [],
-                  cursor: priorCache?.cursor ?? 0,
-                  more: priorCache?.more ?? false,
-                  selectedEntry: priorCache?.selectedEntry,
-                  detailError: priorCache?.detailError,
-                  error: clean((error as Error).message),
+            if (isTeamNotFoundError(error)) {
+              state = {
+                ...state,
+                entriesByTeam: {
+                  ...state.entriesByTeam,
+                  [verifiedTeamId]: {
+                    teamId: verifiedTeamId,
+                    entries: [],
+                    cursor: 0,
+                    more: false,
+                    checkpoint: null,
+                    syncSupported: true,
+                    deleted: true,
+                    error: clean((error as Error).message),
+                  },
                 },
-              },
-            };
+              };
+            } else if (priorCache?.inFlight?.invalidated || priorCache?.syncPending) {
+              state = {
+                ...state,
+                entriesByTeam: {
+                  ...state.entriesByTeam,
+                  [verifiedTeamId]: {
+                    teamId: verifiedTeamId,
+                    entries: [],
+                    cursor: 0,
+                    more: false,
+                    checkpoint: null,
+                    syncSupported: true,
+                    error: clean((error as Error).message),
+                  },
+                },
+              };
+            } else {
+              state = {
+                ...state,
+                entriesByTeam: {
+                  ...state.entriesByTeam,
+                  [verifiedTeamId]: {
+                    teamId: verifiedTeamId,
+                    entries: priorCache?.entries ?? [],
+                    cursor: priorCache?.cursor ?? 0,
+                    more: priorCache?.more ?? false,
+                    checkpoint: priorCache?.checkpoint ?? null,
+                    legacyTicks: priorCache?.legacyTicks,
+                    syncSupported: priorCache?.syncSupported ?? true,
+                    ...(priorCache?.inFlight ? { inFlight: priorCache.inFlight } : {}),
+                    ...(priorCache?.syncPending ? { syncPending: true } : {}),
+                    selectedEntry: priorCache?.selectedEntry,
+                    detailError: priorCache?.detailError,
+                    error: clean((error as Error).message),
+                  },
+                },
+              };
+            }
           }
         }
 

@@ -125,7 +125,7 @@ export type Stored = {
   halt?: "pause" | "cancel" | "steer" | "block";
   ownerHalt?: { haltId?: string; reason: string; waiting?: true; resumeStage?: TeamRun["status"] };
   unfencedAnswers?: string[];
-  answersMarked?: true;
+  answersMarked?: true; unresolvedSupersedeWarned?: true;
   deliveryAttempt?: DeliveryAttempt;
   continuationHead?: { revision: number; headCommit: string };
   checkHead?: string;
@@ -251,6 +251,7 @@ export class TeamService {
     return fuse.wait;
   }
   hasRecordFile(id: string) { return this.restore.hasRecordFile(id); }
+  readRunForEntries(id: string): TeamRun | undefined { if (!this.hasRecordFile(id)) return undefined; const run = this.records.get(id)?.run ?? this.sealedRun(id); return run && !run.replay && run.id === id ? run : undefined; }
   private currentDate() { return new Date(this.options?.now?.() ?? Date.now()); }
   diagnostics(): TeamDiagnosticsSnapshot { return this.diag.snapshot(); }
   providerLimits() { return this.limits.active(this.currentDate()); } providerLimitHistory() { return this.limits.history(this.currentDate()); } onLimitsChanged(listener: () => void) { this.limits.onChanged(listener); }
@@ -386,10 +387,7 @@ export class TeamService {
     return run.parallelism;
   }
   get(id: string): TeamView { return this.view(this.visible(id)); }
-  missionProgressChild(teamId: string, missionId: string, projectId: string): MissionProgressChild {
-    const run = this.records.get(teamId)?.run;
-    return run && !run.replay && run.id === teamId ? projectMissionChild(run, missionId, projectId) : { kind: "missing" };
-  }
+  missionProgressChild(teamId: string, missionId: string, projectId: string): MissionProgressChild { const run = this.records.get(teamId)?.run; return run && !run.replay && run.id === teamId ? projectMissionChild(run, missionId, projectId) : { kind: "missing" }; }
   objectiveRecord(id: string, version?: number) { return runObjectiveView(this.visible(id), version); }
   private visible(id: string) { const stored = this.record(id); if (stored.run.replay) throw new TeamError(404, "team-not-found", "This team does not exist."); return stored; }
   private prefixFor(run: TeamRun) { return this.replays.prefixFor(run, this.config.teams?.commandPrefix); }

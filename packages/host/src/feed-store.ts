@@ -10,7 +10,7 @@ import {
   type FeedTimelineResponse, type FeedTrend,
 } from "@infinite/attention/feed";
 import { discoveryReason, ownerInterests, rankedWindow, suggestAgents } from "./feed-discovery.js";
-import { feedRunIds, removeFeedMaterial, type Deletion } from "./feed-retention.js";
+import { feedRunIds, liveTeamPostKeysSince, readPostSourceInfo, removeFeedMaterial, removeFeedPostsBySourceKeys, teamEntryKeyTeams, type Deletion } from "./feed-retention.js";
 export { feedGoalKey } from "./feed-retention.js";
 import { feedEntityId } from "./feed-projector.js";
 import { canonicalJson } from "./evidence/crypto.js";
@@ -456,39 +456,34 @@ export class FeedStore {
     catch { this.retentionFailed = true; }
   }
 
-  available(): boolean {
-    return !this.retentionFailed && this.evidence.status().modules.feed === "ready";
-  }
-
-  private ready(): void {
-    if (!this.available()) throw new FeedError("feed-unavailable", "The feed store is unavailable.", 503);
-  }
-
-  private read<T>(fn: (db: EvidenceDb) => T): T {
-    if (this.transaction) return fn(this.transaction);
-    this.ready();
-    return this.evidence.read(fn);
-  }
-
+  available(): boolean { return !this.retentionFailed && this.evidence.status().modules.feed === "ready"; }
+  private ready(): void { if (!this.available()) throw new FeedError("feed-unavailable", "The feed store is unavailable.", 503); }
+  private read<T>(fn: (db: EvidenceDb) => T): T { if (this.transaction) return fn(this.transaction); this.ready(); return this.evidence.read(fn); }
   private write<T>(fn: (tx: EvidenceTx) => T): T {
     if (this.transaction) return fn(this.transaction);
     this.ready();
-    return this.evidence.write(tx => {
-      this.transaction = tx;
-      try {
-        return fn(tx);
-      } finally {
-        this.transaction = undefined;
-      }
+    return this.evidence.write(tx => { this.transaction = tx; try { return fn(tx); } finally { this.transaction = undefined; } });
+  }
+  async drainRequests(): Promise<void> { await Promise.allSettled([...this.inFlight.values()].map(request => request.done)); }
+  runAtomic<T>(fn: () => T): T { return this.write(() => fn()); }
+  teamEntryKeys(teamId: string): Record<string, string> { return this.read(db => meta<Record<string, string>>(db, `team-entry-keys:${teamId}`) ?? {}); }
+  saveTeamEntryKeys(teamId: string, entries: Record<string, string>): void {
+    this.write(tx => Object.keys(entries).length ? setMeta(tx, `team-entry-keys:${teamId}`, entries) : tx.run("DELETE FROM feed_meta WHERE meta_key=?", `team-entry-keys:${teamId}`));
+  }
+  hasPost(id: string): boolean { return this.read(db => Boolean(db.get("SELECT 1 FROM feed_posts WHERE post_id=?", id))); }
+  postSourceInfo(id: string) { return this.read(db => readPostSourceInfo(db, id)); }
+  liveTeamPostKeysSince(afterSeq = 0) { return this.read(db => liveTeamPostKeysSince(db, afterSeq)); }
+  teamEntryKeyTeams() { return this.read(teamEntryKeyTeams); }
+  removePostsBySourceKeys(sourceKeys: readonly string[]): Set<string> {
+    if (!sourceKeys.length) return new Set();
+    return this.write(tx => {
+      const before = latest(tx);
+      const removed = removeFeedPostsBySourceKeys(tx, new Set(sourceKeys.map(key => tx.index("feed-source", key))));
+      if (!removed.size) return removed;
+      setMeta(tx, "deleted-seq", before);
+      setMeta(tx, "open-decisions", pending(tx).filter(id => !removed.has(id)));
+      return removed;
     });
-  }
-
-  async drainRequests(): Promise<void> {
-    await Promise.allSettled([...this.inFlight.values()].map(request => request.done));
-  }
-
-  runAtomic<T>(fn: () => T): T {
-    return this.write(() => fn());
   }
 
   prepareRequest<T>(requestId: string, payload: unknown, prepare: () => T): T {

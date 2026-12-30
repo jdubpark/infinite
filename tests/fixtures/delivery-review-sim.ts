@@ -432,7 +432,7 @@ for (const [fault, invariant, seedValue, force] of [
 const ENDS = ["before-push", "after-push", "after-pull-request", "after-merge"] as const;
 type End = typeof ENDS[number] | "blocked" | "report" | "inspection" | "unlaunched" | "unconfirmed";
 type Stop = "pause" | "halt";
-type EndFault = "blocked-report" | "forget-end-time" | "refuse-uncertain-answer" | "require-start" | "refuse-pull-request" | "refuse-inspection" | "refuse-paused"
+type EndFault = "none" | "blocked-report" | "forget-end-time" | "refuse-uncertain-answer" | "require-start" | "refuse-pull-request" | "refuse-inspection" | "refuse-paused"
   | "forget-halt-mark" | "forget-report" | "trust-unconfirmed-stop" | "forget-delivered-revision" | "forget-foreign-head" | "forget-refused-inspection";
 const endCounts: Record<string, number> = {};
 const endFloors = [...(["merge", "pr"] as const).flatMap(mode => [...ENDS.map(end => `end:${mode}:${end}`), `found:${mode}:open`, `found:${mode}:merged`]),
@@ -554,7 +554,7 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
         const own = work(member, worked++), report = own ?? (fault === "blocked-report" ? { kind: "blocked" as const, summary: "The session ended." } : undefined);
         silent = !own;
         if (report) f.report(launch.requestId, { requestId: randomUUID(), runId: id, memberId: member.memberId, revision, report });
-        const stop = fault ? scriptedStop : (silent && random.chance(0.4) || own?.kind === "blocked" && random.chance(0.35)) && random.pick(["pause", "halt"] as const);
+        const stop = fault ? scriptedStop : random.chance(silent ? 0.4 : own!.kind === "blocked" ? 0.35 : 0.1) && random.pick(["pause", "halt"] as const);
         if (!stop) { f.exitWithoutNativeSession(launch.requestId); continue; }
         count(`stop:${stop}`);
         if (stop === "pause") await service.pause(id, { requestId: randomUUID(), revision });
@@ -577,6 +577,7 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
       if (paused && !silent) {
         if (fault === "forget-report") delete last.report;
         assert.ok(await ask(121_000), message("reported-pause"));
+        await assert.rejects(service.resume(id, { requestId: randomUUID(), revision }), /This team requires workspace reconciliation/);
         count("closed:reported-pause");
         return;
       }
@@ -651,6 +652,7 @@ for (const [fault, invariant, seedValue, script, stop] of [
   ["forget-report", "reported-pause", 1, ["blocked"], "pause"],
 ] as const satisfies readonly (readonly [EndFault, string, number, readonly End[], Stop?])[]) {
   test(`delivery end simulator catches ${fault} through ${invariant}`, { timeout: 60000, skip: process.env.TEAM_SIM_SEED !== undefined }, async () => {
+    await simulateEnds(seedValue, "none", script, stop);
     await assert.rejects(simulateEnds(seedValue, fault, script, stop), new RegExp(`seed=${seedValue} step=\\d+ invariant=${invariant}`));
   });
 }

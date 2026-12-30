@@ -11,6 +11,7 @@ import { boardFrame } from "../packages/host/src/swarm-render.js";
 import { swarmBoard, swarmHome } from "../packages/host/src/swarm-view.js";
 import { adaptClientApiToWorkbenchApi } from "../packages/host/src/tui-bridge.js";
 import { writeSealed } from "../packages/host/src/vault.js";
+import { extractCopyableText } from "../packages/tui/src/runtime/runner-helpers.js";
 import type { QueueDecision } from "../packages/tui/src/state/types.js";
 import { hostEntryRun } from "./fixtures/host-entry-run.js";
 import { swarmFixture, type SwarmFixture } from "./fixtures/swarm-data";
@@ -256,6 +257,27 @@ test("Enter opens nothing when the selected row is gone and no frame has shown t
   assert.deepEqual(await ui.enter(), { kind: "team", teamId: login.id, tab: "board" });
 });
 
+test("Enter and the answer key do nothing when the drawn solo session was replaced, or when its group became one session", async t => {
+  const results = await Promise.all([1, 2].flatMap(size => ["\r", "a"].map(async key => {
+    const fixture = smallSwarm(), solo = fixture.sessions.at(-1)!;
+    const notes = ["first note", "second note"].map(title => ({ ...solo, id: randomUUID(), title }));
+    const decisions = [openDecision("session", notes[1]!)], drawn = `INSPECT · Solo sessions (${size} session`;
+    Object.assign(fixture, { teams: [], sessions: notes.slice(0, size) });
+    const ui = await openSwarm(t, path => path === "/decision-queue" ? { decisions } : answer(fixture)(path), { frameIntervalMs: 600_000 });
+    await waitForCondition(() => { ui.send("z"); return ui.screen().includes(drawn); }, 5000);
+    await waitForCondition(() => ui.state().decisions.decisions.length === 1);
+    fixture.sessions = [notes[1]!];
+    const reads = ui.reads(LIST), stack = ui.state().navigationStack;
+    await waitForCondition(() => ui.reads(LIST) >= reads + 2, 8000);
+    assert.ok(ui.screen().includes(drawn), "the last frame still shows the earlier sessions");
+    ui.send(key);
+    ui.send("?");
+    await waitForCondition(() => ui.state().overlays.at(-1)?.kind === "help").catch(() => {});
+    return [size, key, ui.state().navigationStack === stack ? "stayed" : "opened a session", ...ui.state().overlays.map(overlay => overlay.kind)];
+  })));
+  assert.deepEqual(results, [1, 2].flatMap(size => ["\r", "a"].map(key => [size, key, "stayed", "help"])));
+});
+
 test("Enter opens the selected Swarm row, whatever the Board has selected, and the strip names what it opens", async t => {
   const fixture = swarmFixture(Date.now()), held = heldMission(), login = teamOf(fixture, "fix-login"), search = teamOf(fixture, "search-index");
   const [mission] = fixture.missions;
@@ -273,7 +295,7 @@ test("Enter opens the selected Swarm row, whatever the Board has selected, and t
 
   const small = smallSwarm(), alone = await openSwarm(t, answer(small));
   await alone.shows("INSPECT · search-index");
-  await alone.select("solo", "Solo sessions");
+  await alone.select(`session:${small.sessions.at(-1)!.id}`, "Solo sessions");
   await alone.shows("[Enter] Open Session   [v]");
   assert.deepEqual(await alone.enter(), { kind: "session", sessionId: small.sessions.at(-1)!.id, tab: "chat" });
   small.teams = [];
@@ -288,11 +310,23 @@ test("Enter on several solo sessions opens the Sessions list, which keeps the se
   const session = (title: string, projectId: string) => ({ ...solo, id: randomUUID(), title, projectId });
   fixture.teams = [];
   fixture.sessions = [session("hidden one", "shop-web"), session("first note", "repo-1"), session("hidden two", "shop-web"), session("second note", "repo-1")];
-  const ui = await openSwarm(t, answer(fixture), { project: "proj-1" });
+  const attached: string[] = [], shown = fixture.sessions[1]!.id;
+  const ui = await openSwarm(t, answer(fixture), { project: "proj-1", onPtyHandoff: async ({ sessionId }) => { attached.push(sessionId); } });
   await ui.shows("INSPECT · Solo sessions (2 sessions)", "[Enter] Open Sessions List   [v]");
   assert.equal(await ui.enter(), "sessions");
   await ui.shows("SESSIONS (2/4)", "▸ first note", "second note");
   assert.ok(!ui.screen().includes("hidden"), ui.screen());
+  const status = (text: string) => waitForCondition(() => ui.state().statusMessage?.startsWith(text) === true);
+  ui.send("\x1b[103;5u");
+  await status("Returned from session");
+  assert.equal(extractCopyableText(ui.state()), shown);
+  ui.send("y");
+  await status("Copied to clipboard.");
+  ui.send("/attach\r");
+  await status("Returned from session");
+  assert.deepEqual(attached, [shown, shown], "Ctrl+G and /attach take the session that the list shows as selected");
+  ui.send("\x1b");
+  await waitForCondition(() => ui.state().focus === "navigation");
   ui.send("j");
   await ui.shows("▸ second note");
   assert.deepEqual(await ui.enter(), { kind: "session", sessionId: fixture.sessions[3]!.id, tab: "chat" });
@@ -306,6 +340,8 @@ test("the answer key takes the item that the shown panel has selected", async t 
   await waitForCondition(() => ui.state().board.snapshot.items.length === 1 && ui.state().decisions.decisions.length === 3);
   const press = async (expected: string) => {
     const shown = () => { const top = ui.state().overlays.at(-1); return top?.kind === "decision-inline" ? top.decisionKey : ui.state().statusMessage; };
+    ui.send("y");
+    await waitForCondition(() => /cop(y|ied)/i.test(shown() ?? ""));
     ui.send("a");
     await waitForCondition(() => shown() === expected).catch(() => {});
     assert.equal(shown(), expected);
@@ -329,6 +365,7 @@ test("the answer key takes the item that the shown panel has selected", async t 
 
   ui.send("\x1b[52;5u");
   await waitForCondition(() => ui.state().activeWorkspace === "sessions");
+  await ui.shows("SESSIONS (", `▸ ${fixture.sessions[0]!.title.slice(0, 12)}`);
   await press(none);
   while (ui.state().sessions.selectedSessionId !== notes.id) {
     const before = ui.state().sessions.selectedSessionId;
@@ -424,16 +461,42 @@ test("Areas tells an agent without a signal from one that was not fully read, an
   assert.ok(!/not fully read|no signal|Could not/.test(ui.screen()), ui.screen());
 });
 
-test("Areas reads at most four sources at a time, and no coordinator without a project", async t => {
+test("Areas counts an agent as not fully read when a later read fails or leaves it out", async t => {
+  const fixture = smallSwarm(), run = teamOf(fixture, "search-index"), solo = fixture.sessions.at(-1)!, touches = fixture.touches[run.id]!;
+  let failing = false;
+  const ui = await openSwarm(t, path => {
+    if (failing && path.includes(solo.id)) throw refused;
+    return answer(fixture)(path);
+  }, { onOpenPager: async () => {} });
+  await ui.tab("areas");
+  await ui.shows("· read: ", "SO flaky test");
+  assert.ok(!ui.screen().includes("not fully read"), ui.screen());
+  failing = true;
+  fixture.touches[run.id] = { ...touches, members: touches.members.filter(member => member.sessionId !== run.members[0]!.sessionId) };
+  ui.send("\x1b[121;5u");
+  await ui.shows("Could not read every source: Host returned HTTP 503.", "not fully read: 2 · PM project-manager 1 (search-index), SO flaky test");
+});
+
+test("Areas reads at most four sources at a time, stops when the tab closes, and reads no coordinator without a project", async t => {
   const fixture = swarmFixture(Date.now()), notes = fixture.sessions.find(session => session.title === "review notes")!, [mission] = fixture.missions;
   fixture.teams = [];
   fixture.sessions = [fixture.sessions.find(session => session.id === mission!.coordinator!.sessionId)!, ...Array.from({ length: 9 }, () => ({ ...notes, id: randomUUID() }))];
   const asked: string[] = [], release: (() => void)[] = [];
-  const ui = await openSwarm(t, path => {
+  const get: Handler = path => {
     if (!/\/(?:graph\/map|context)$/.test(path)) return answer(fixture)(path);
     asked.push(path);
     return new Promise(resolve => release.push(() => resolve(answer(fixture)(path))));
-  });
+  };
+  const left = await openSwarm(t, get);
+  await left.shows("agents 10");
+  await left.tab("areas");
+  await waitForCondition(() => asked.length === 4);
+  await left.tab("lanes");
+  release.splice(0).forEach(resolve => resolve());
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(asked.splice(0).length, 4, "a closed tab asks for nothing more");
+
+  const ui = await openSwarm(t, get);
   await ui.shows("agents 10");
   await ui.tab("areas");
   await waitForCondition(() => asked.length >= 4);
@@ -465,8 +528,10 @@ test("the page keys reach every code area and every tile, and the view says how 
   areas.send(page.end);
   await areas.shows("› area-9 ");
   assert.deepEqual([hidden(areas.screen())[1], all()], [0, 80], areas.screen());
+  many.sessions.push({ ...solo, id: randomUUID(), title: "late note" });
+  await areas.shows("1 not fully read · ", " lines above", "› area-9 ");
   areas.send(page.home);
-  await areas.shows("› area-0 ");
+  await areas.shows("› area-0 ", "not fully read: 1 · SO late note");
 
   fixture.sessions.push(...Array.from({ length: 29 }, (_, index) => ({ ...solo, id: randomUUID(), title: `note ${index + 2}` })));
   const wall = await openSwarm(t, answer(fixture));
@@ -485,6 +550,17 @@ test("the page keys reach every code area and every tile, and the view says how 
   await wall.shows(" agents below");
   wall.send("k");
   await wall.shows("project-manager 1");
+
+  for (const [rows, drawn] of [[16, 3], [15, 0]] as const) {
+    const short = await openSwarm(t, answer(fixture), { rows });
+    await short.shows("INSPECT · search-index");
+    await short.tab("wall");
+    await waitForCondition(() => !short.screen().includes("UNIT"));
+    assert.deepEqual([tiles(short.screen()).length, hidden(short.screen())], [drawn, [0, 0]], short.screen());
+    if (drawn === 0) continue;
+    short.send(page.end);
+    await short.shows("note 30 ");
+  }
 });
 
 test("the Swarm view shows what a real host answers, and its blocked run waits on the owner", { timeout: 120_000 }, async t => {

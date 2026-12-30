@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import type { TestContext } from "node:test";
 import { swarmReader, teamBriefs } from "../../packages/host/src/tui-bridge.js";
 import { runWorkbenchLoop } from "../../packages/tui/src/runtime/runner.js";
-import type { DeepView, DeviceRole, SystemSubTab, WorkbenchApi, WorkbenchState } from "../../packages/tui/src/state/types.js";
+import type { DeepView, DeviceRole, PtyHandoffRequest, SystemSubTab, WorkbenchApi, WorkbenchState } from "../../packages/tui/src/state/types.js";
 import { makeMockApi, MockTtyInput, MockTtyOutput, waitForCondition } from "./tui-runtime.js";
 
 export const TEAM_A = "11111111-1111-4111-8111-111111111111";
@@ -11,7 +11,7 @@ export const SESSION = { id: "sess-1", title: "Shell worker", provider: "claude"
 
 export type Handler = (path: string) => unknown;
 
-export async function openPanels(t: TestContext, options: { view?: DeepView; get?: Handler; post?: Handler; api?: WorkbenchApi; role?: DeviceRole; rows?: number; cols?: number; project?: string | null; frameIntervalMs?: number; onPtyHandoff?: () => Promise<void>; onOpenPager?: () => Promise<void> }) {
+export async function openPanels(t: TestContext, options: { view?: DeepView; get?: Handler; post?: Handler; api?: WorkbenchApi; role?: DeviceRole; rows?: number; cols?: number; project?: string | null; frameIntervalMs?: number; onPtyHandoff?: (request: PtyHandoffRequest) => Promise<void>; onOpenPager?: () => Promise<void> }) {
   const [stdin, stdout, abort] = [new MockTtyInput(), new MockTtyOutput(options.cols ?? 140, options.rows ?? 44), new AbortController()];
   const mock = makeMockApi({ sessions: [SESSION], onGet: options.get, onPost: options.post });
   let state: WorkbenchState | null = null;

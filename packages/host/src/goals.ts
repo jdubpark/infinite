@@ -13,14 +13,14 @@ import { DEFAULT_TEAM_RETENTION, hostClosedBlockedReason, readMemberAttempts, ty
 import { addRollups, type StoredRollup } from "./team-usage.js";
 import { ceilingOf, cycleUsageSnapshot, snapshotRollup } from "./goal-cycle-usage.js";
 import { formatPreviousWork, normalizeStoredGoalDigest, recordGoalDigest, withValidGoalDigest, type GoalDigestOrigin } from "./goal-cycle-digest.js";
-import { terminal, timeLimitReason, stoppingReason, ownerStopReason, trackingHoldPrefix, trackingHoldReason, repeatedFailuresReason, maxExtensionFailures, correctionEvent, launchRetryMs } from "./goal-reasons.js";
+import { terminal, timeLimitReason, stoppingReason, ownerStopReason, trackingHoldPrefix, trackingHoldReason, repeatedFailuresReason, stoppedRunReason, failedRunEvent, maxExtensionFailures, correctionEvent, launchRetryMs } from "./goal-reasons.js";
 import type { LinearService } from "./linear.js";
 import { applyFuseReason } from "./fuse/rules.js";
 import type { FuseGate } from "./fuse/types.js";
 import { KeyedQueue, PendingCreates, mapConcurrent, pauseWithPendingCreates } from "./keyed-queue.js";
 import { readSignals } from "./signals/consume.js";
 import { addToPendingWake, type SignalReader } from "./signals/types.js";
-import { cadenceDue, classifyCycle, cycleWakeOf, defaultWakeMinGapMinutes, foldedCycles, keptCycles, latestReviewed, maxFailedCycles, restoreWake, runObjectiveLimitBytes, unresolvedOperation, retryableCreationFailure } from "./goal-standing.js";
+import { afterFailedRun, cadenceDue, classifyCycle, cycleWakeOf, defaultWakeMinGapMinutes, foldedCycles, hasDrained, keptCycles, latestReviewed, maxFailedCycles, restoreWake, runObjectiveLimitBytes, unresolvedOperation, retryableCreationFailure } from "./goal-standing.js";
 import { KEPT_PAUSED, LEFT_AS_IS, LEFT_PAUSED, STILL_HALTED, isHaltReason, pauseFailure, releaseRefusal, type HaltCovers, type HaltHeldBy, type HaltMark, type HaltOutcome } from "./halt/rules.js";
 import { correctionGate, correctionPins, creationGate, creationPins, correctGoalObjective, createGoalObjective, goalObjectiveNote, goalObjectiveView, goalRecordPort, loadGoalObjective, ratingStamp, steerGoalObjective, type ObjectiveUnavailable } from "./objective-goals.js";
 import { cycleMembers } from "@infinite/attention";
@@ -705,19 +705,17 @@ export class GoalService {
     }
     if (!await this.applyControl(stored) || this.closed) return;
     if (goal.activeTeamId) {
-      let team: TeamView | undefined;
-      try { team = this.teams.get(goal.activeTeamId); }
-      catch (error) { if (!(error instanceof TeamError) || error.code !== "team-not-found") throw error; }
+      const team = this.teamOf(goal.activeTeamId);
       if (!team) {
         const cycle = goal.cycles.find(value => value.teamId === goal.activeTeamId);
-        if (cycle?.status === "cancelled") {
+        if (cycle?.status === "cancelled" || cycle?.class === "failed") {
           goal.activeTeamId = undefined;
           if (goal.standing) this.settleCycle(stored, cycle);
           else if (["running", "needs-input"].includes(goal.status)) {
             recordGoalDigest(stored, cycle);
             const deadlineStopped = goal.stopReason === "deadline" || goal.deadlineContinuation === true;
             const extendedDeadline = deadlineStopped && goal.deadlineContinuation === true && Date.now() < Date.parse(goal.deadlineAt);
-            const reason = cycle.reason ?? "The active team stopped before producing a reviewed result.";
+            const reason = cycle.reason ?? stoppedRunReason;
             if (extendedDeadline) { goal.status = "running"; goal.reason = undefined; }
             else if (goal.stopReason) { goal.status = "limit-reached"; goal.reason = reason; }
             else this.block(stored, reason);
@@ -738,20 +736,23 @@ export class GoalService {
             this.block(stored, reason); this.event(stored, reason);
           } else { this.save(stored); return; }
         }
-        if (team.members.every(member => ["stopped", "waiting"].includes(member.status)) && !team.publishing) goal.activeTeamId = undefined;
-        if (goal.standing) { if (!goal.activeTeamId) this.settleCycle(stored, goal.cycles.find(value => value.teamId === team!.id)!, team); }
+        if (hasDrained(team)) goal.activeTeamId = undefined;
+        if (goal.standing) { if (!goal.activeTeamId) this.settleCycle(stored, goal.cycles.find(value => value.teamId === team.id)!, team); }
         else if (["running", "needs-input"].includes(goal.status) && !classified) {
           stored.endedAs = { teamId: team.id, status: team.status, headCommit: team.headCommit };
-          const endedCycle = goal.cycles.find(value => value.teamId === team!.id);
+          const endedCycle = goal.cycles.find(value => value.teamId === team.id);
           if (endedCycle) recordGoalDigest(stored, endedCycle, team);
           if (team.status === "blocked" || team.status === "cancelled") {
             const deadlineStopped = team.stopReason === "deadline" || goal.stopReason === "deadline" || goal.deadlineContinuation === true;
             if (deadlineStopped) { goal.stopReason = "deadline"; goal.deadlineContinuation = true; }
             const extendedDeadline = deadlineStopped && goal.deadlineContinuation === true && Date.now() < Date.parse(goal.deadlineAt);
-            const reason = team.reason ?? "The active team stopped before producing a reviewed result.";
+            const reason = team.reason ?? stoppedRunReason;
             if (extendedDeadline) { goal.status = "running"; goal.reason = undefined; }
             else if (team.stopReason) { goal.status = "limit-reached"; goal.reason = reason; }
-            else this.block(stored, reason);
+            else if (endedCycle && this.afterFailure(stored, team) !== "block") {
+              endedCycle.class = "failed"; goal.status = "running"; goal.reason = undefined;
+              this.event(stored, failedRunEvent(endedCycle.cycle, reason));
+            } else this.block(stored, reason);
             if (extendedDeadline) this.event(stored, "The deadline-stopped team settled after an owner extension; the goal will continue in a new cycle.");
           } else if (team.status === "no-change") {
             goal.status = goal.cycles.some(cycle => ["ready-for-review", "merged"].includes(cycle.status)) ? "ready-for-review" : "no-opportunity";
@@ -805,7 +806,13 @@ export class GoalService {
       this.setControl(stored, "cancel"); this.event(stored, goal.reason); this.save(stored); await this.applyControl(stored); return;
     }
     if (goal.activeTeamId) return;
-    this.lateReceipt(stored, goal.cycles.at(-1));
+    const last = goal.cycles.at(-1);
+    if (last?.class === "failed") {
+      const next = this.afterFailure(stored, this.teamOf(last.teamId));
+      if (next === "block") { this.block(stored, last.reason ?? stoppedRunReason); this.event(stored, goal.reason!); this.save(stored); }
+      if (next !== "continue") return;
+    }
+    this.lateReceipt(stored, last);
     if (owedStop(goal, Boolean(stored.launch || stored.control))) { this.stopProvisional(stored); this.save(stored); return; }
     if (this.holdForDelivery(stored)) return;
     if (goal.cycles.length >= (goal.maxRuns ?? 0)) {
@@ -817,6 +824,14 @@ export class GoalService {
     if (fuse.changed) { if (fuse.wait) this.event(stored, goal.reason!); this.save(stored); }
     if (fuse.wait) return;
     await this.prepare(stored, goal.cycles.length + 1, cycleMembers(goal.maxMembers - goal.memberCount));
+  }
+  private teamOf(id: string): TeamView | undefined {
+    try { return this.teams.get(id); }
+    catch (error) { if (error instanceof TeamError && error.code === "team-not-found") return undefined; throw error; }
+  }
+  private afterFailure(stored: Stored, team: TeamView | undefined) {
+    const project = this.config.projects.find(value => value.id === stored.goal.projectId);
+    return afterFailedRun(stored.goal, project, team, team !== undefined && this.teams.hasDeliveryAttempt(team.id), Date.now());
   }
   private async prepare(stored: Stored, cycle: number, maxMembers: number, useWake = true) {
     stored.launch = cycleLaunch(stored, this.config, cycle, maxMembers, useWake, text => this.event(stored, text));

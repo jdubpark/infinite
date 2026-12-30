@@ -1,3 +1,4 @@
+import { autonomyOf } from "./autonomy.js";
 import type { CycleClass, CycleWake, GoalCycle, ProductGoal } from "./goal-types.js";
 import { SHARED_INPUT_LIMITS } from "./schema-primitives.js";
 import type { TeamView } from "./team-types.js";
@@ -47,6 +48,22 @@ export function unresolvedOperation(team: Pick<TeamView, "status" | "headCommit"
   if (team.headCommit && failure?.commit === team.headCommit && team.publication?.commit !== team.headCommit)
     return "The host could not confirm that a cycle's head reached GitHub. Inspect the run branch before more work starts.";
   return undefined;
+}
+
+export const hasDrained = (team: Pick<TeamView, "members" | "publishing">) =>
+  !team.publishing && team.members.every(member => ["stopped", "waiting"].includes(member.status));
+
+export function afterFailedRun(goal: ProductGoal, project: { autonomy?: unknown } | undefined, team: TeamView | undefined, deliveryAttempt: boolean, now: number): "continue" | "wait" | "block" {
+  if (goal.standing || autonomyOf(goal) !== "autonomous" || autonomyOf(project) !== "autonomous") return "block";
+  if (team?.status !== "blocked" || team.stopReason) return "block";
+  if (classifyCycle({ status: team.status, blockCode: team.blockCode, fuseOpen: false, ownerStop: false }) !== "failed") return "block";
+  if (team.pendingOperation || team.leftoverProcesses || team.deliveryRecovery) return "block";
+  if (team.linear?.status === "blocked" || team.blockCode === "linear-issue-changed") return "block";
+  if (unresolvedOperation({ ...team, publishing: false }, deliveryAttempt)) return "block";
+  const other = goal.cycles.slice(0, -1).reverse().findIndex(cycle => cycle.class !== "failed");
+  const failures = other < 0 ? goal.cycles.length : other + 1;
+  if (failures >= maxFailedCycles || goal.cycles.length >= (goal.maxRuns ?? 0) || goal.memberCount >= goal.maxMembers || now >= Date.parse(goal.deadlineAt)) return "block";
+  return hasDrained(team) && (!team.linear || team.linear.status === "synced") ? "continue" : "wait";
 }
 
 export function cadenceDue(last: GoalCycle, cadenceMinutes: number, now: number) {

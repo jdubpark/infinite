@@ -171,7 +171,7 @@ export function stubFixture(t: TestContext, mode: Mode = "autonomous", scanned =
   const goals = new GoalService(f.config, f.key, teams as unknown as TeamService);
   t.after(() => { goals.close(); f.close(); });
   const advance = (minutes: number) => t.mock.timers.setTime(Date.now() + minutes * minute);
-  return { teams, goals, advance, config: f.config };
+  return { teams, goals, advance, config: f.config, key: f.key };
 }
 
 export async function until<T>(read: () => T, accept: (value: T) => boolean, what: string, ms = 8000): Promise<T> {

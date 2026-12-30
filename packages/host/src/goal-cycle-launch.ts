@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { cycleMembers } from "@infinite/attention";
 import { autonomyOf, type AutonomyMode } from "./autonomy.js";
 import { formatPreviousWork, type GoalDigestOrigin } from "./goal-cycle-digest.js";
 import { ceilingOf } from "./goal-cycle-usage.js";
@@ -26,7 +25,7 @@ export function cycleLaunch(stored: GoalHolder & { digestOrigin?: GoalDigestOrig
   const context: TeamGoalContext = { id: goal.id, revision: goal.revision, cycle, successCriteria: goal.successCriteria, nonGoals: goal.nonGoals, allowedPaths: goal.allowedPaths, evidence: goal.evidence,
     ...(sourceIssue ? { sourceIssue: { id: sourceIssue.id, identifier: sourceIssue.identifier, url: sourceIssue.url, title: sourceIssue.title, description: sourceIssue.description } } : {}),
     previousWork: formatPreviousWork(goal, stored.digestOrigin),
-    deadlineAt: goal.deadlineAt, maxMembers: cycleMembers(maxMembers), ...(parent ? { parentRunId: parent.teamId } : {}),
+    deadlineAt: goal.deadlineAt, maxMembers, ...(parent ? { parentRunId: parent.teamId } : {}),
     extendMinutes: goal.extendMinutes ?? 0, ceilingAt: ceilingOf(goal), ...(pinned && "digest" in pinned ? { record: pinned.digest } : {}), ...criteriaRowsFor(stored, project) };
   const wake = goal.standing && useWake ? goal.pendingWake : undefined;
   const objective = wakeObjective([goal.objective, ...goal.steering.map(value => `User direction: ${value.text}`)].join("\n\n"), wake);

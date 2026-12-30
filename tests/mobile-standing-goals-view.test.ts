@@ -161,8 +161,8 @@ describe("standing goals on the phone", () => {
     assert.equal(reads, 0);
   });
 
-  for (const [asked, capped] of [[40, false], [200, true]] as const)
-    test(`the form and the goal promise the number of agents that the host grants a cycle when the owner asks for ${asked}`, async t => {
+  for (const [asked, granted] of [[40, 40], [200, 60]] as const)
+    test(`the form and the goal promise the ${granted} agents that the host grants a cycle when the owner asks for ${asked}`, async t => {
       const host = hostAtCurrentTime(t);
       const { page, button, start, keepGoing } = await phone(t, "/goal/new", host, () => spending({ listUsdLimit: 25 }));
       const limits = page.getByRole("button", { name: /^Work limits · each cycle/ });
@@ -176,10 +176,10 @@ describe("standing goals on the phone", () => {
       await page.getByRole("heading", { name: objective }).waitFor();
       host.goals.start();
       const { context } = await until(() => host.teams.launches[0]!, Boolean, "the first cycle");
-      assert.equal(context.maxMembers < asked, capped);
-      assert.match(promised, new RegExp(` · ${context.maxMembers} agents$`));
+      assert.equal(context.maxMembers, granted);
+      assert.match(promised, new RegExp(` · ${granted} agents$`));
       await button("Work limits").click();
-      await page.getByText(`Each cycle gets 60 minutes and at most ${context.maxMembers} agents. The goal has no cycle limit.`).waitFor();
+      await page.getByText(`Each cycle gets 60 minutes and at most ${granted} agents. The goal has no cycle limit.`).waitFor();
     });
 
   test("a supervised workspace refuses a standing goal with a readable reason and still takes the finite one", async t => {

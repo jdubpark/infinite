@@ -597,7 +597,7 @@ test("a failed board read, a removed team and a downgraded key each change what 
   let role = "owner", boardStatus = 0;
   const posts: string[] = [];
   const { api } = hostApi(fixture, (path, body) => {
-    if (body !== undefined) { posts.push(path); return {}; }
+    if (body !== undefined && !path.endsWith("/entries/sync")) { posts.push(path); return {}; }
     if (path === "/me") return { role };
     if (path === `/teams/${team.id}` && boardStatus) throw Object.assign(new Error({ 403: "Forbidden", 404: "Team not found" }[boardStatus] ?? "Service Unavailable"), { status: boardStatus });
     return undefined;

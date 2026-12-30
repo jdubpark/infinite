@@ -819,7 +819,8 @@ test("runTeamWatch --board uses incremental cursor on tick 2, fetches past 600 e
 
   const runWithEntries = async (count: number, withdrawSeqOnTick?: { seq: number; afterTicks: number }) => {
     const entries = makeEntries(count);
-    const entryQueries: string[] = [];
+    const changes: { seq: number; entryId: string }[] = entries.map((entry, idx) => ({ seq: idx + 1, entryId: entry.entryId }));
+    const syncCalls: { checkpoint?: string; cursor?: string }[] = [];
     const frames: string[] = [];
     let teamFetches = 0;
     let server: Server | null = null;
@@ -827,24 +828,51 @@ test("runTeamWatch --board uses incremental cursor on tick 2, fetches past 600 e
     let watchDone: Promise<boolean> | null = null;
     let settled = false;
     const app = express();
+    app.use(express.json());
     app.get("/api/teams/:id", (_req, res) => {
       teamFetches += 1;
       if (withdrawSeqOnTick && teamFetches === withdrawSeqOnTick.afterTicks) {
         const target = entries[withdrawSeqOnTick.seq - 1];
-        if (target) target.state = "withdrawn";
+        if (target && target.state !== "withdrawn") {
+          target.state = "withdrawn";
+          changes.push({ seq: changes.length + 1, entryId: target.entryId });
+        }
       }
       res.json(team1);
     });
-    app.get("/api/teams/:id/entries", (req, res) => {
-      entryQueries.push(req.originalUrl);
-      const since = Number(req.query.since ?? "0");
-      const limit = Number(req.query.limit ?? "100");
-      const matching = entries.filter(item => item.seq > since);
+    app.post("/api/teams/:id/entries/sync", (req, res) => {
+      const body = (req.body ?? {}) as { checkpoint?: string; cursor?: string; limit?: number };
+      syncCalls.push({ ...(body.checkpoint ? { checkpoint: body.checkpoint } : {}), ...(body.cursor ? { cursor: body.cursor } : {}) });
+      const limit = body.limit ?? 100;
+      const headChangeSeq = changes.length;
+      if (body.checkpoint) {
+        const since = Number(body.checkpoint.replace("cp-", ""));
+        const seen = new Set<string>();
+        const delta = [];
+        for (const item of changes.filter(c => c.seq > since)) {
+          if (seen.has(item.entryId)) continue;
+          seen.add(item.entryId);
+          const head = entries.find(e => e.entryId === item.entryId)!;
+          delta.push({ type: "upsert", entryId: item.entryId, changeSeq: item.seq, head });
+        }
+        res.json({
+          version: 1, runId: TEAM_1, headChangeSeq, visibilityGeneration: "vis1:live",
+          resync: { required: false }, changes: delta, more: false, nextCursor: null, checkpoint: `cp-${headChangeSeq}`,
+        });
+        return;
+      }
+      const start = body.cursor ? Number(body.cursor.replace("cur-", "")) : 0;
+      const matching = entries.filter(item => item.seq > start);
       const slice = matching.slice(0, limit);
+      const lastSeq = slice.length > 0 ? slice[slice.length - 1]!.seq : start;
+      const more = matching.length > limit;
       res.json({
-        entries: slice,
-        cursor: slice.length > 0 ? slice[slice.length - 1]!.seq : since,
-        more: matching.length > limit,
+        version: 1, runId: TEAM_1, headChangeSeq, visibilityGeneration: "vis1:live",
+        resync: start === 0 ? { required: true, reason: "initial" } : { required: false },
+        changes: slice.map(head => ({ type: "upsert", entryId: head.entryId, changeSeq: headChangeSeq, head })),
+        more,
+        nextCursor: more ? `cur-${lastSeq}` : null,
+        checkpoint: more ? null : `cp-${headChangeSeq}`,
       });
     });
     try {
@@ -863,7 +891,7 @@ test("runTeamWatch --board uses incremental cursor on tick 2, fetches past 600 e
       }).finally(() => {
         settled = true;
       });
-      await waitFor(() => withdrawSeqOnTick ? teamFetches >= 6 : entryQueries.length >= 3, "expected team watch requests");
+      await waitFor(() => withdrawSeqOnTick ? teamFetches >= 6 : syncCalls.length >= 3, "expected team watch requests");
       if (withdrawSeqOnTick) {
         await waitFor(
           () => (frames[frames.length - 1] ?? "").includes(`seq ${withdrawSeqOnTick.seq}`) && (frames[frames.length - 1] ?? "").includes("withdrawn"),
@@ -872,7 +900,7 @@ test("runTeamWatch --board uses incremental cursor on tick 2, fetches past 600 e
       }
       process.stdin.emit("data", "q");
       assert.equal(await watchDone, true);
-      return { entryQueries, frames };
+      return { syncCalls, frames };
     } finally {
       if (watchDone) {
         if (!settled) process.stdin.emit("data", "q");
@@ -887,14 +915,14 @@ test("runTeamWatch --board uses incremental cursor on tick 2, fetches past 600 e
   };
 
   const incremental = await runWithEntries(150);
-  assert.deepEqual(incremental.entryQueries.slice(0, 3), [
-    `/api/teams/${TEAM_1}/entries?limit=100`,
-    `/api/teams/${TEAM_1}/entries?limit=100&since=100`,
-    `/api/teams/${TEAM_1}/entries?limit=100&since=150`,
+  assert.deepEqual(incremental.syncCalls.slice(0, 3), [
+    {},
+    { cursor: "cur-100" },
+    { checkpoint: "cp-150" },
   ]);
 
   const pastCap = await runWithEntries(650, { seq: 650, afterTicks: 4 });
-  assert.ok(pastCap.entryQueries.includes(`/api/teams/${TEAM_1}/entries?limit=100&since=600`));
+  assert.ok(pastCap.syncCalls.some(call => call.cursor === "cur-600"));
   assert.ok(pastCap.frames.some(frame => frame.includes("seq 650")));
   assert.ok(!pastCap.frames.some(frame => /\bseq 50\b/.test(frame)));
 });

@@ -167,11 +167,17 @@ test("boardFocusOffset scrolls selected entry and expanded detail into a 24-row 
   assert.ok(detailOffset >= offset, `expected detail offset ${detailOffset} >= ${offset}`);
 });
 
-test("parseClientArgs supports --board on team watch and rejects invalid combinations", () => {
+test("parseClientArgs supports --board on team watch and mission watch and rejects invalid combinations", () => {
   const parsed = parseClientArgs(["team", "watch", team.id, "--board"]);
   assert.equal(parsed.options["--board"], true);
+  const parsedMission = parseClientArgs(["mission", "watch", team.id, "--board"]);
+  assert.equal(parsedMission.options["--board"], true);
+  const parsedMissionJson = parseClientArgs(["mission", "watch", team.id, "--board", "--json"]);
+  assert.equal(parsedMissionJson.options["--board"], true);
+  assert.equal(parsedMissionJson.options["--json"], true);
   assert.throws(() => parseClientArgs(["team", "watch", team.id, "--board", "--logs"]), /either --board or --logs/);
   assert.throws(() => parseClientArgs(["team", "watch", team.id, "--board", "--json"]), /either --board or --json/);
+  assert.throws(() => parseClientArgs(["mission", "status", team.id, "--board"]), /--board applies to infinite team watch or infinite mission watch/);
   assert.throws(() => parseClientArgs(["list", "--board"]), /--board applies to infinite team watch/);
 });
 
@@ -195,7 +201,7 @@ test("teamBoardText renders WAIT REASONS and annotates stalled and spinner-only 
   assert.match(rendered, /Integrator running\(t2\) \[stalled\]/);
 });
 
-test("syncBoardEntryCache terminates in one request when page.cursor is malformed even with more: true", async () => {
+test("syncBoardEntryCache terminates in one request when legacy page.cursor is malformed even with more: true", async () => {
   for (const malformedCursor of [Number.NaN, undefined, Number.POSITIVE_INFINITY, "99", -1]) {
     let calls = 0;
     const result = await syncBoardEntryCache(
@@ -210,11 +216,11 @@ test("syncBoardEntryCache terminates in one request when page.cursor is malforme
         },
       } as never,
       team.id,
-      { entries: [], cursor: 0, ticks: 0 },
+      { entries: [], checkpoint: null, legacyCursor: 0, syncSupported: false },
       new AbortController().signal,
     );
     assert.equal(calls, 1);
-    assert.equal(result.cursor, 0);
+    assert.equal(result.legacyCursor, 0);
     assert.equal(result.entries.length, 1);
     assert.equal(result.entries[0]!.entryId, entries[0]!.entryId);
   }

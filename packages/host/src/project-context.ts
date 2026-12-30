@@ -1,9 +1,10 @@
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { Config } from "./types.js";
 import { normalizeRemote, type WorkspaceRepositoryBinding } from "./checkout-identity.js";
+import { canonicalJson } from "./evidence/crypto.js";
 import { ContentError } from "./session-content.js";
 import { unseal, writeSealed } from "./vault.js";
 
@@ -25,6 +26,10 @@ type CurrentProject = { root: string; binding?: ProjectBinding };
 type Epoch = z.infer<typeof epochSchema>;
 type Operation = { companyIdentity: string; companyEpoch?: Epoch; workspaceBindings?: WorkspaceBindings; bindingsLoaded: boolean; projects: Map<string, CurrentProject> };
 type LinkRead = { version: number; root: string; binding?: "review-required"; links: z.infer<typeof storedLinks>["links"] };
+export type ProjectBindingSnapshot =
+  | { status: "verified"; root: string; binding: ProjectBinding; bindingDigest: string }
+  | { status: "audience-excluded" }
+  | { status: "review-required" };
 
 export class ProjectContexts {
   private companyEpoch?: Epoch;
@@ -221,6 +226,35 @@ export class ProjectContexts {
   }
 
   links(id: string) { return this.readLinks(id, this.operation()); }
+
+  bindingSnapshot(id: string): ProjectBindingSnapshot {
+    const operation = this.operation();
+    const slack = this.config.intake?.slack;
+    if (slack !== undefined) {
+      const pins = slack.organizationScope?.workspaces;
+      if (!pins?.some(pin => pin.projectId === id)) return { status: "audience-excluded" };
+    }
+    let current: CurrentProject;
+    try {
+      current = this.project(id, operation);
+    } catch {
+      return slack !== undefined ? { status: "audience-excluded" } : { status: "review-required" };
+    }
+    if (slack !== undefined && current.binding?.kind !== "workspace") return { status: "audience-excluded" };
+    if (!current.binding) return { status: "review-required" };
+    try {
+      const ownContext = this.contextFor(id, operation);
+      if ("binding" in ownContext) return { status: "review-required" };
+      const ownLinks = this.readLinks(id, operation);
+      if (ownLinks.binding === "review-required") return { status: "review-required" };
+    } catch {
+      return { status: "review-required" };
+    }
+    const bindingDigest = createHash("sha256")
+      .update(canonicalJson({ root: current.root, binding: current.binding }), "utf8")
+      .digest("hex");
+    return { status: "verified", root: current.root, binding: current.binding, bindingDigest };
+  }
 
   private publicLinks(value: LinkRead) {
     return { version: value.version, ...(value.binding ? { binding: value.binding } : {}), links: value.binding ? [] : value.links.map(({ root: _root, binding: _binding, ...link }) => link) };

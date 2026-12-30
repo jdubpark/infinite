@@ -42,7 +42,7 @@ function fakeEntries(): { entries: Blackboard; batches: MemberPostRecord[][] } {
   const entries = {
     ingest: (_run: TeamRun, _member: TeamMember, posts: MemberPostRecord[]): IngestOutcome => {
       batches.push(posts);
-      return { result: "stored", stored: posts.length, dropped: 0, invalid: 0 };
+      return { result: "stored", stored: posts.length, dropped: 0, invalid: 0, unresolvedSupersedes: 0 };
     },
   } as unknown as Blackboard;
   return { entries, batches };
@@ -230,9 +230,9 @@ test("the proposal hook sees only the posts the store holds", () => {
   const { run, member } = memberState("running");
   const journal: Event[] = [postEvent(member, 1, "kept post"), postEvent(member, 2, "unkept post")];
   const { entries, ingested } = scripted([
-    { result: "stored", stored: 2, dropped: 0, invalid: 0, kept: new Set([1]) },
-    { result: "unready", stored: 0, dropped: 0, invalid: 0 },
-    { result: "held", stored: 0, dropped: 0, invalid: 0 },
+    { result: "stored", stored: 2, dropped: 0, invalid: 0, unresolvedSupersedes: 0, kept: new Set([1]) },
+    { result: "unready", stored: 0, dropped: 0, invalid: 0, unresolvedSupersedes: 0 },
+    { result: "held", stored: 0, dropped: 0, invalid: 0, unresolvedSupersedes: 0 },
   ]);
   const hooked: number[][] = [];
   const deps: IngestDeps = {
@@ -263,7 +263,7 @@ test("the proposal hook sees only the posts the store holds", () => {
   assert.equal(ingested.length, 3, "a page without posts is not stored");
   assert.deepEqual(hooked, [[1]], "a page without posts gives the hook nothing");
 
-  const none = scripted([{ result: "stored", stored: 0, dropped: 0, invalid: 1, kept: new Set() }]);
+  const none = scripted([{ result: "stored", stored: 0, dropped: 0, invalid: 1, unresolvedSupersedes: 0, kept: new Set() }]);
   const noneJournal: Event[] = [postEvent(member, 10, "invalid post")];
   ingestRunEntries(run, { ...deps, entries: none.entries, events: (_id, after) => journalAfter(noneJournal, after) });
   assert.equal(none.ingested.length, 1, "the page is stored");
@@ -284,7 +284,7 @@ test("the proposal hook sees only the posts the store holds", () => {
   const throwing = {
     ingest: (_run: TeamRun, read: TeamMember, posts: MemberPostRecord[]): IngestOutcome => {
       ingestedBy.push(read.memberId);
-      return { result: "stored", stored: posts.length, dropped: 0, invalid: 0, kept: new Set(posts.map(post => post.seq)) };
+      return { result: "stored", stored: posts.length, dropped: 0, invalid: 0, unresolvedSupersedes: 0, kept: new Set(posts.map(post => post.seq)) };
     },
   } as unknown as Blackboard;
   ingestRunEntries(state.run, {

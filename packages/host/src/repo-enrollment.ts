@@ -179,6 +179,22 @@ export class RepoEnrollmentService {
     return this.view(project, saved?.revision ?? 0, saved);
   }
 
+  verifyBinding(projectId: string): { ok: true; revision: number } | { ok: false } {
+    try {
+      const matches = this.config.projects.filter(item => item.id === projectId);
+      if (matches.length !== 1) return { ok: false };
+      const project = matches[0]!;
+      const saved = this.store.projects[projectId];
+      if (!saved) return { ok: false };
+      const path = this.projectPath(project);
+      if (saved.path !== path) return { ok: false };
+      this.assertProjectPathAllowed(path);
+      return { ok: true, revision: saved.revision };
+    } catch {
+      return { ok: false };
+    }
+  }
+
   async put(projectId: string, input: RepoEnrollmentRequest): Promise<RepoEnrollmentView> {
     return (await this.enroll(projectId, input)).view;
   }

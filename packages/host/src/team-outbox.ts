@@ -6,7 +6,13 @@ import { MAX_OUTBOX_EVENTS, runEventKey, runSummaryCounts, type MemberStopDetail
 import { reconciledOutcomeEvents } from "./search-events.js";
 import { clearStopRefusedReason, type StopRefusalBackoff } from "./stall-recovery.js";
 import { isBenignOutboxError, type TeamDiagnostics } from "./team-diagnostics.js";
-import { ENTRY_DROP_TEXT, ENTRY_INGEST_MEMBERS, EntryIngestQueue, ingestRunMemberEntries } from "./team-entry-ingest.js";
+import {
+  ENTRY_DROP_TEXT,
+  ENTRY_INGEST_MEMBERS,
+  ENTRY_UNRESOLVED_SUPERSEDE_TEXT,
+  EntryIngestQueue,
+  ingestRunMemberEntries,
+} from "./team-entry-ingest.js";
 import { timestamp, type TeamKernel } from "./team-kernel.js";
 import { notedLeftover } from "./team-leftover.js";
 import type { TeamRegister } from "./team-register.js";
@@ -64,7 +70,15 @@ export class TeamOutbox {
     if (!result || !stored) return;
     const newDrop = result.dropped > 0 && !stored.run.events.some(event => event.text === ENTRY_DROP_TEXT);
     if (newDrop) this.host.event(stored, ENTRY_DROP_TEXT);
-    if (newDrop || result.advanced) this.host.save(stored);
+    const alreadyWarnedUnresolved = stored.unresolvedSupersedeWarned === true
+      || stored.run.events.some(event => event.text === ENTRY_UNRESOLVED_SUPERSEDE_TEXT);
+    const hasUnresolved = result.unresolvedSupersedes > 0 || entries.hasUnresolvedSupersedes?.(runId) === true;
+    const newUnresolved = !alreadyWarnedUnresolved && hasUnresolved;
+    if (newUnresolved) {
+      this.host.event(stored, ENTRY_UNRESOLVED_SUPERSEDE_TEXT);
+      stored.unresolvedSupersedeWarned = true;
+    }
+    if (newDrop || newUnresolved || result.advanced) this.host.save(stored);
   }
   ingestEntries() { if (this.host.options?.entries && this.host.entryQueue.size > 0) for (const [runId, memberIds] of this.ingestGroups()) this.ingestRun(runId, memberIds); }
   async ingestEntriesAsync() { if (this.host.options?.entries && this.host.entryQueue.size > 0) await mapConcurrent(this.ingestGroups(), 16, ([runId, memberIds]) => this.host.enqueue(runId, () => { this.ingestRun(runId, memberIds); })); }

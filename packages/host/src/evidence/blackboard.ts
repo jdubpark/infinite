@@ -1,20 +1,63 @@
-import { privateSearchAuthors, searchAuthorVisible } from "../team-search-visibility.js";
 import type { TeamMember, TeamRole, TeamRun } from "../team-types.js";
 import { canonicalJson } from "./crypto.js";
-import { ADDRESSED_KIND_SQL, ENTRY_KINDS, MEMBER_ENTRY_KINDS, type EntryAuthorRole, type EntryHead, type EntryKind, type HostEntry, type HostEntryKind } from "./entry-types.js";
-import { ENTRY_NOTICE, addressedHeads, entryDigest, privateEntryFilter, type EntryDigest } from "./entry-reads.js";
+import { ENTRY_KINDS, type EntryHead, type EntryKind, type HostEntry, type HostEntryKind } from "./entry-types.js";
+import { ENTRY_NOTICE, addressedHeads, entryDigest, type EntryDigest } from "./entry-reads.js";
+import { buildEntryVisibility, buildEntryVisibilityFromAuthors, type EntryVisibilityPolicy, type EntryVisibilityViewer } from "./entry-visibility.js";
+import {
+  HEAD_COLUMNS,
+  currentRunEntriesInStore,
+  headOf,
+  syncRunInStore,
+  verifyRunSyncToken,
+  visibilityRowOf,
+  type EntryCurrentRequest,
+  type EntryCurrentResponse,
+  type EntryRow,
+  type EntrySyncRequest,
+  type EntrySyncResponse,
+  type RunSyncTokenPayload,
+  type RunSyncViewer,
+  type SyncExecutionOptions,
+} from "./blackboard-sync.js";
+import {
+  currentMissionEntriesInStore,
+  listMissionInStore,
+  syncMissionInStore,
+  verifyMissionSyncToken,
+  type MissionEntryCurrentRequest,
+  type MissionEntryCurrentResponse,
+  type MissionEntryListQuery,
+  type MissionEntryListResponse,
+  type MissionEntrySyncRequest,
+  type MissionEntrySyncResponse,
+  type MissionProjectionContext,
+  type MissionSyncTokenPayload,
+} from "./blackboard-mission.js";
+import {
+  MEMBER_KIND_SQL,
+  deleteBlackboardRunInTx,
+  ingestMemberBatchInTx,
+  insertHostEntryInTx,
+  migrateBlackboardSchema,
+  recordEntryChange,
+  type MemberPostRecord,
+  type MemberReadRecord,
+  type PendingHostEntry,
+} from "./blackboard-writes.js";
 import { hostEntry, hostEntryId, hostEntrySources } from "./host-entries.js";
-import { memberEntryId, memberScopeOf, postAllowed, type MemberEntryEnvelope, type MemberEntryPost } from "./member-entry.js";
+import { memberScopeOf } from "./member-entry.js";
 import type { EvidenceStore } from "./store.js";
-import { EvidenceError, type EvidenceDb, type EvidenceModule, type EvidenceTx } from "./types.js";
+import { EvidenceError, type EvidenceModule } from "./types.js";
+
+export { MAX_DROPPED_TARGET_RECORDS, MAX_MEMBER_ENTRIES, MEMBER_COUNT_SQL, type MemberPostRecord, type MemberReadRecord } from "./blackboard-writes.js";
 
 export const BLACKBOARD_MODULE = "blackboard";
-export const BLACKBOARD_VERSION = 2;
+export const BLACKBOARD_VERSION = 3;
 export const BLACKBOARD_READ_VERSION = 2;
 export const MAX_HOST_BODY_BYTES = 1024 * 1024;
 export const MIRROR_BATCH = 64;
 export const MIRROR_RETRY_MS = 60_000;
-export const MAX_MEMBER_ENTRIES = 400;
+export const DEFAULT_TOMBSTONE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 100;
@@ -22,10 +65,14 @@ const MAX_QUERY_KINDS = 8;
 
 export type EntryQuery = { kinds?: EntryKind[]; taskId?: string; since?: number; limit?: number };
 export type EntryPage = { entries: EntryHead[]; cursor: number; more: boolean };
-export type MemberPostRecord = { seq: number; at: string; envelope: Extract<MemberEntryEnvelope, { op: "post" }> };
-export type MemberReadRecord = { seq: number; op: "list" | "get"; servedBytes: number };
-export type IngestOutcome = { result: "stored" | "unready" | "held" | "failed"; stored: number; dropped: number; invalid: number;
-  kept?: ReadonlySet<number> };
+export type IngestOutcome = {
+  result: "stored" | "unready" | "held" | "failed";
+  stored: number;
+  dropped: number;
+  invalid: number;
+  unresolvedSupersedes: number;
+  kept?: ReadonlySet<number>;
+};
 export type LaunchSizes = { launchSeq: number | undefined; promptBytes: number; contextBytes: number; digestBytes?: number };
 export type MemberContextUsage = {
   memberId: string;
@@ -38,27 +85,14 @@ export type MemberContextUsage = {
   listCalls: number;
   getCalls: number;
 };
+export type BlackboardOptions = {
+  now?: () => number;
+  syncScanRows?: number;
+  syncResponseBytes?: number;
+};
 
 type Known = "stored" | "refused";
 type MirrorResult = "done" | "more" | "held" | "failed" | "invalid" | "unready";
-type Pending = { id: string; entry: HostEntry; json: string };
-type EntryRow = {
-  seq: number;
-  entry_id: string;
-  scope: string;
-  run_id: string;
-  revision: number;
-  at: string;
-  kind: string;
-  author: string;
-  authority: string;
-  author_member_id: string | null;
-  state: string;
-  body_bytes: number;
-  supersedes: string | null;
-  encrypted_head: string;
-};
-type SealedHead = { taskId?: string; authorRole?: EntryAuthorRole | "mission-coordinator"; headCommit?: string; paths: string[]; summary: string };
 type ScopeRow = {
   member_id: string;
   role: string;
@@ -71,58 +105,22 @@ type ScopeRow = {
   get_calls: number;
 };
 
-const MEMBER_KIND_SQL = MEMBER_ENTRY_KINDS.map(kind => `'${kind}'`).join(", ");
-export const MEMBER_COUNT_SQL = `SELECT count(*) AS n FROM entries WHERE run_id=? AND kind IN (${MEMBER_KIND_SQL})`;
+const DEFAULT_PAIRED_VIEWER: EntryVisibilityViewer = { kind: "paired-client", role: "viewer" };
 
-const HEAD_COLUMNS = "seq, entry_id, scope, run_id, revision, at, kind, author, authority, author_member_id, state, body_bytes, supersedes, encrypted_head";
-
-const SCHEMA = [
-  "CREATE TABLE entries ("
-  + "seq INTEGER PRIMARY KEY AUTOINCREMENT, "
-  + "entry_id TEXT NOT NULL UNIQUE, "
-  + "scope TEXT NOT NULL, "
-  + "run_id TEXT NOT NULL, "
-  + "mission_id TEXT, "
-  + "revision INTEGER NOT NULL, "
-  + "at TEXT NOT NULL, "
-  + "kind TEXT NOT NULL, "
-  + "author TEXT NOT NULL, "
-  + "authority TEXT NOT NULL, "
-  + "author_member_id TEXT, "
-  + "task_key TEXT, "
-  + "state TEXT NOT NULL DEFAULT 'active', "
-  + "body_bytes INTEGER NOT NULL, "
-  + "encrypted_head TEXT NOT NULL, "
-  + "encrypted_body TEXT)",
-  "CREATE INDEX entries_by_run ON entries (run_id, seq)",
-  "CREATE INDEX entries_by_task ON entries (run_id, task_key, seq)",
-  "CREATE INDEX entries_by_mission ON entries (mission_id, seq) WHERE mission_id IS NOT NULL",
-  "CREATE TABLE member_scopes ("
-  + "member_id TEXT PRIMARY KEY, "
-  + "run_id TEXT NOT NULL, "
-  + "mission_id TEXT, "
-  + "role TEXT NOT NULL, "
-  + "launch_seq INTEGER NOT NULL, "
-  + "prompt_bytes INTEGER NOT NULL, "
-  + "context_bytes INTEGER NOT NULL, "
-  + "digest_bytes INTEGER NOT NULL, "
-  + "served_bytes INTEGER NOT NULL DEFAULT 0, "
-  + "list_calls INTEGER NOT NULL DEFAULT 0, "
-  + "get_calls INTEGER NOT NULL DEFAULT 0, "
-  + "encrypted_scope TEXT NOT NULL)",
-  "CREATE INDEX member_scopes_by_run ON member_scopes (run_id)",
-];
-
-const SCHEMA_V2 = [
-  "ALTER TABLE entries ADD COLUMN supersedes TEXT",
-  "CREATE INDEX entries_by_supersedes ON entries (supersedes) WHERE supersedes IS NOT NULL",
-  "ALTER TABLE member_scopes ADD COLUMN read_seq INTEGER NOT NULL DEFAULT 0",
-  `CREATE INDEX entries_member_kinds ON entries (run_id) WHERE kind IN (${MEMBER_KIND_SQL})`,
-  `CREATE INDEX entries_active_by_run ON entries (run_id, seq) WHERE scope='run' AND state='active' AND kind IN (${ADDRESSED_KIND_SQL})`,
-];
+function resolveRunPolicy(
+  runOrId: TeamRun | string,
+  viewer: EntryVisibilityViewer,
+): { runId: string; policy: EntryVisibilityPolicy } {
+  if (typeof runOrId === "string") {
+    return { runId: runOrId, policy: buildEntryVisibilityFromAuthors([], viewer) };
+  }
+  return { runId: runOrId.id, policy: buildEntryVisibility(runOrId, viewer) };
+}
 
 export class Blackboard {
+  private readonly store: EvidenceStore;
   private readonly now: () => number;
+  private readonly syncOptions: SyncExecutionOptions;
   private readonly known = new Map<string, Map<string, Known>>();
   private readonly failedAt = new Map<string, number>();
   private readonly unreadAt = new Map<string, number>();
@@ -132,11 +130,16 @@ export class Blackboard {
   private dropped = 0;
   private invalid = 0;
 
-  constructor(private readonly store: EvidenceStore, options: { now?: () => number } = {}) {
+  constructor(store: EvidenceStore, options: BlackboardOptions = {}) {
     if (Object.hasOwn(store.status().modules, BLACKBOARD_MODULE)) {
       throw new TypeError("An evidence store has one blackboard.");
     }
+    this.store = store;
     this.now = options.now ?? (() => Date.now());
+    this.syncOptions = {
+      ...(options.syncScanRows === undefined ? {} : { scanRows: options.syncScanRows }),
+      ...(options.syncResponseBytes === undefined ? {} : { responseBytes: options.syncResponseBytes }),
+    };
     store.register(this.storageModule());
   }
 
@@ -255,39 +258,27 @@ export class Blackboard {
     }
   }
 
-  ingest(run: TeamRun, member: TeamMember, posts: readonly MemberPostRecord[], reads: readonly MemberReadRecord[]): IngestOutcome {
-    const failed: IngestOutcome = { result: "failed", stored: 0, dropped: 0, invalid: 0 };
+  ingest(
+    run: TeamRun,
+    member: TeamMember,
+    posts: readonly MemberPostRecord[],
+    reads: readonly MemberReadRecord[],
+    refusedIds: readonly string[] = [],
+  ): IngestOutcome {
+    const failed: IngestOutcome = { result: "failed", stored: 0, dropped: 0, invalid: 0, unresolvedSupersedes: 0 };
     try {
       if (!this.ready() || !isRunShape(run)) return { ...failed, result: "unready" };
       const time = this.now();
       if (this.recent(this.failedAt.get(run.id), time)) return { ...failed, result: "held" };
-      if (posts.length === 0 && reads.length === 0) return { ...failed, result: "stored", kept: new Set<number>() };
-
-      const counts = { stored: 0, dropped: 0, invalid: 0 };
+      if (posts.length === 0 && reads.length === 0 && refusedIds.length === 0) {
+        return { ...failed, result: "stored", kept: new Set<number>() };
+      }
+      const nowIso = new Date(time).toISOString();
+      const orderedPosts = [...posts].sort((a, b) => a.seq - b.seq);
+      const counts = { stored: 0, dropped: 0, invalid: 0, unresolvedSupersedes: 0 };
       const kept = new Set<number>();
       const written = this.store.tryWrite(tx => {
-        counts.stored = 0;
-        counts.dropped = 0;
-        counts.invalid = 0;
-        kept.clear();
-        let members = posts.length === 0 ? 0 : (tx.get<{ n: number }>(MEMBER_COUNT_SQL, run.id)?.n ?? 0);
-        for (const record of posts) {
-          const entry = checkedPost(run, member, record);
-          if (entry === undefined) {
-            counts.invalid += 1;
-          } else if (tx.get("SELECT 1 AS n FROM entries WHERE entry_id=?", record.envelope.requestId) !== undefined) {
-            counts.stored += 1;
-            kept.add(record.seq);
-          } else if (members >= MAX_MEMBER_ENTRIES) {
-            counts.dropped += 1;
-          } else {
-            this.insertMember(tx, run, member, record, entry);
-            members += 1;
-            counts.stored += 1;
-            kept.add(record.seq);
-          }
-        }
-        recordReads(tx, run.id, member.memberId, reads);
+        ingestMemberBatchInTx(tx, run, member, orderedPosts, reads, refusedIds, nowIso, counts, kept);
       });
       if (!written) {
         this.failedAt.set(run.id, time);
@@ -302,60 +293,109 @@ export class Blackboard {
     }
   }
 
-  activeEntryIds(runId: string, revision: number): string[] {
+  activeEntryIds(run: TeamRun | string, revision?: number, viewer: EntryVisibilityViewer = { kind: "feed-projector" }): string[] {
     this.requireReady();
-    return this.store.read(db => db.all<{ entry_id: string }>(
-      "SELECT entry_id FROM entries WHERE run_id=? AND revision=? AND state='active' AND scope='run'", runId, revision,
-    ).map(row => row.entry_id));
+    const { runId, policy } = resolveRunPolicy(run, viewer);
+    const filter = policy.sqlFilter();
+    const revSql = revision === undefined ? "" : " AND revision=?";
+    const revParams = revision === undefined ? [] : [revision];
+    return this.store.read(db => db.all<{
+      entry_id: string;
+      scope: string;
+      state: string;
+      kind: string;
+      revision: number;
+      author_member_id: string | null;
+    }>(
+      `SELECT entry_id, scope, state, kind, revision, author_member_id FROM entries WHERE run_id=?${revSql} AND state='active' AND scope='run'${filter.sql}`,
+      runId,
+      ...revParams,
+      ...filter.params,
+    ).filter(row => policy.rowVisible(visibilityRowOf(row))).map(row => row.entry_id));
+  }
+
+  allEntryIds(run: TeamRun | string): string[] {
+    this.requireReady();
+    const runId = typeof run === "string" ? run : run.id;
+    return this.store.read(db =>
+      db.all<{ entry_id: string }>("SELECT entry_id FROM entries WHERE run_id=? AND scope='run'", runId)
+        .map(row => row.entry_id),
+    );
+  }
+
+  hasUnresolvedSupersedes(runId: string): boolean {
+    try {
+      if (!this.ready()) return false;
+      return this.store.read(db => db.get<{ present: number }>(
+        "SELECT 1 AS present FROM entry_unresolved_supersedes WHERE run_id=? LIMIT 1",
+        runId,
+      ) !== undefined);
+    } catch {
+      return false;
+    }
   }
 
   withdraw(runId: string, entryId: string): "withdrawn" | "unchanged" | undefined {
     this.requireReady();
+    const nowIso = new Date(this.now()).toISOString();
     const outcome: { value: "withdrawn" | "unchanged" | undefined } = { value: undefined };
     const written = this.store.tryWrite(tx => {
-      const row = tx.get<{ state: string }>("SELECT state FROM entries WHERE run_id=? AND entry_id=?", runId, entryId);
+      const row = tx.get<{ state: string; mission_id: string | null }>(
+        "SELECT state, mission_id FROM entries WHERE run_id=? AND entry_id=?",
+        runId,
+        entryId,
+      );
       if (row === undefined) return;
       if (row.state === "withdrawn") {
         outcome.value = "unchanged";
         return;
       }
-      tx.run("UPDATE entries SET state='withdrawn' WHERE run_id=? AND entry_id=?", runId, entryId);
-      outcome.value = "withdrawn";
+      const updated = tx.run(
+        "UPDATE entries SET state='withdrawn' WHERE run_id=? AND entry_id=? AND state!='withdrawn'",
+        runId,
+        entryId,
+      );
+      if (updated.changes === 1) {
+        recordEntryChange(tx, { runId, missionId: row.mission_id, entryId, op: "withdraw", at: nowIso });
+        outcome.value = "withdrawn";
+      } else {
+        outcome.value = "unchanged";
+      }
     });
     if (!written) throw new EvidenceError("unavailable", "The blackboard is unavailable.");
     return outcome.value;
   }
 
-  private insertMember(tx: EvidenceTx, run: TeamRun, member: TeamMember, record: MemberPostRecord, entry: MemberEntryPost): void {
-    const id = record.envelope.requestId;
-    const head: SealedHead = {
-      ...(entry.taskId === undefined ? {} : { taskId: entry.taskId }),
-      authorRole: member.role as EntryAuthorRole,
-      paths: entry.paths,
-      summary: entry.summary,
-    };
-    const supersedes = "supersedes" in entry ? entry.supersedes ?? null : null;
-    const inserted = tx.run(
-      "INSERT INTO entries (entry_id, scope, run_id, mission_id, revision, at, kind, author, authority, author_member_id, "
-      + "task_key, state, body_bytes, supersedes, encrypted_head, encrypted_body) "
-      + "VALUES (?, 'run', ?, ?, ?, ?, ?, 'member', 'claim', ?, ?, 'active', ?, ?, ?, ?) ON CONFLICT(entry_id) DO NOTHING",
-      id,
-      run.id,
-      run.missionId ?? null,
-      member.revision,
-      record.at,
-      entry.kind,
-      member.memberId,
-      entry.taskId === undefined ? null : tx.index("task", entry.taskId),
-      Buffer.byteLength(canonicalJson(entry.body), "utf8"),
-      supersedes,
-      tx.seal("entries", `${id}:head`, head),
-      tx.seal("entries", `${id}:body`, entry.body),
-    );
-    if (inserted.changes === 1) settleSupersedes(tx, run, member, id);
+  pruneTombstones(maxAgeMs: number = DEFAULT_TOMBSTONE_RETENTION_MS): number {
+    try {
+      if (!this.ready()) return 0;
+      const cutoffIso = new Date(this.now() - maxAgeMs).toISOString();
+      let pruned = 0;
+      const written = this.store.tryWrite(tx => {
+        pruned = 0;
+        const maxSeq = tx.get<{ max_seq: number | null }>(
+          "SELECT MAX(change_seq) AS max_seq FROM entry_changes WHERE op='run-deleted' AND at < ?",
+          cutoffIso,
+        )?.max_seq ?? null;
+        if (maxSeq === null) return;
+        const deleted = tx.run(
+          "DELETE FROM entry_changes WHERE op='run-deleted' AND change_seq <= ? AND at < ?",
+          maxSeq,
+          cutoffIso,
+        );
+        pruned = deleted.changes;
+        tx.run(
+          "UPDATE blackboard_sync_meta SET value = CAST(MAX(CAST(value AS INTEGER), ?) AS TEXT) WHERE key = 'journal_floor_seq'",
+          maxSeq,
+        );
+      });
+      return written ? pruned : 0;
+    } catch {
+      return 0;
+    }
   }
 
-  list(runId: string, query: EntryQuery = {}): EntryPage {
+  list(run: TeamRun | string, query: EntryQuery = {}, viewer: EntryVisibilityViewer = DEFAULT_PAIRED_VIEWER): EntryPage {
     this.requireReady();
     const limit = clampLimit(query.limit);
     const since = query.since ?? 0;
@@ -364,6 +404,8 @@ export class Blackboard {
     if (!Array.isArray(kinds) || kinds.length > MAX_QUERY_KINDS || !kinds.every(isEntryKind)) {
       throw new TypeError(`An entry query takes at most ${MAX_QUERY_KINDS} known kinds.`);
     }
+    const { runId, policy } = resolveRunPolicy(run, viewer);
+    const filter = policy.sqlFilter();
     return this.store.read(db => {
       const where = ["run_id=?", "seq > ?"];
       const params: (string | number)[] = [runId, since];
@@ -376,32 +418,134 @@ export class Blackboard {
         params.push(db.index("task", query.taskId));
       }
       const rows = db.all<EntryRow>(
-        `SELECT ${HEAD_COLUMNS} FROM entries WHERE ${where.join(" AND ")} ORDER BY seq LIMIT ?`,
+        `SELECT ${HEAD_COLUMNS} FROM entries WHERE ${where.join(" AND ")}${filter.sql} ORDER BY seq LIMIT ?`,
         ...params,
+        ...filter.params,
         limit + 1,
-      );
+      ).filter(row => policy.rowVisible(visibilityRowOf(row)));
       const page = rows.slice(0, limit);
       return {
         entries: page.map(row => headOf(db, row)),
-        cursor: page.length > 0 ? page[page.length - 1].seq : since,
+        cursor: page.length > 0 ? page[page.length - 1]!.seq : since,
         more: rows.length > limit,
       };
     });
   }
 
-  get(runId: string, entryId: string): { head: EntryHead; body: unknown } | undefined {
+  count(
+    run: TeamRun | string,
+    query: Omit<EntryQuery, "since" | "limit"> = {},
+    viewer: EntryVisibilityViewer = DEFAULT_PAIRED_VIEWER,
+  ): number {
     this.requireReady();
+    const kinds = query.kinds ?? [];
+    if (!Array.isArray(kinds) || kinds.length > MAX_QUERY_KINDS || !kinds.every(isEntryKind)) {
+      throw new TypeError(`An entry query takes at most ${MAX_QUERY_KINDS} known kinds.`);
+    }
+    const { runId, policy } = resolveRunPolicy(run, viewer);
+    const filter = policy.sqlFilter();
     return this.store.read(db => {
-      const row = db.get<EntryRow>(`SELECT ${HEAD_COLUMNS} FROM entries WHERE run_id=? AND entry_id=?`, runId, entryId);
-      if (row === undefined) return undefined;
-      const stored = db.get<{ encrypted_body: string | null }>(
-        "SELECT encrypted_body FROM entries WHERE entry_id=? AND run_id=?",
-        entryId,
-        runId,
-      );
-      if (stored?.encrypted_body == null) return undefined;
-      return { head: headOf(db, row), body: db.open("entries", `${entryId}:body`, stored.encrypted_body) };
+      const where = ["run_id=?"];
+      const params: (string | number)[] = [runId];
+      if (kinds.length > 0) {
+        where.push(`kind IN (${kinds.map(() => "?").join(", ")})`);
+        params.push(...kinds);
+      }
+      if (query.taskId !== undefined) {
+        where.push("task_key=?");
+        params.push(db.index("task", query.taskId));
+      }
+      return db.get<{ n: number }>(
+        `SELECT count(*) AS n FROM entries WHERE ${where.join(" AND ")}${filter.sql}`,
+        ...params,
+        ...filter.params,
+      )?.n ?? 0;
     });
+  }
+
+  get(
+    run: TeamRun | string,
+    entryId: string,
+    viewer: EntryVisibilityViewer = DEFAULT_PAIRED_VIEWER,
+  ): { head: EntryHead; body: unknown } | undefined {
+    this.requireReady();
+    const { runId, policy } = resolveRunPolicy(run, viewer);
+    const filter = policy.sqlFilter();
+    return this.store.read(db => {
+      const row = db.get<EntryRow & { encrypted_body: string | null }>(
+        `SELECT ${HEAD_COLUMNS}, encrypted_body FROM entries WHERE run_id=? AND entry_id=?${filter.sql}`,
+        runId,
+        entryId,
+        ...filter.params,
+      );
+      if (row === undefined || row.encrypted_body === null) return undefined;
+      if (!policy.rowVisible(visibilityRowOf(row))) return undefined;
+      return { head: headOf(db, row), body: db.open("entries", `${entryId}:body`, row.encrypted_body) };
+    });
+  }
+
+  verifyRunToken(
+    runId: string,
+    viewerDeviceId: string,
+    token: string,
+    expectedKind: "cursor" | "checkpoint",
+  ): RunSyncTokenPayload | undefined {
+    this.requireReady();
+    return verifyRunSyncToken(this.store, runId, viewerDeviceId, token, expectedKind);
+  }
+
+  syncRun(
+    run: TeamRun,
+    request: EntrySyncRequest,
+    viewer: RunSyncViewer,
+    options?: SyncExecutionOptions,
+  ): EntrySyncResponse {
+    this.requireReady();
+    return syncRunInStore(this.store, run, request, viewer, this.now(), { ...this.syncOptions, ...options });
+  }
+
+  currentRunEntries(
+    run: TeamRun,
+    request: EntryCurrentRequest,
+    viewer: RunSyncViewer,
+    options?: Pick<SyncExecutionOptions, "responseBytes">,
+  ): EntryCurrentResponse {
+    this.requireReady();
+    return currentRunEntriesInStore(this.store, run, request, viewer, { ...this.syncOptions, ...options });
+  }
+
+  verifyMissionToken(
+    missionId: string,
+    viewerDeviceId: string,
+    token: string,
+    expectedKind: "cursor" | "checkpoint",
+  ): MissionSyncTokenPayload | undefined {
+    this.requireReady();
+    return verifyMissionSyncToken(this.store, missionId, viewerDeviceId, token, expectedKind);
+  }
+
+  listMission(context: MissionProjectionContext, query: MissionEntryListQuery = {}): MissionEntryListResponse {
+    this.requireReady();
+    return listMissionInStore(this.store, context, query);
+  }
+
+  syncMission(
+    context: MissionProjectionContext,
+    request: MissionEntrySyncRequest,
+    viewer: { deviceId: string; role: "owner" | "controller" | "viewer" },
+    options?: SyncExecutionOptions,
+  ): MissionEntrySyncResponse {
+    this.requireReady();
+    return syncMissionInStore(this.store, context, request, viewer, this.now(), { ...this.syncOptions, ...options });
+  }
+
+  currentMissionEntries(
+    context: MissionProjectionContext,
+    request: MissionEntryCurrentRequest,
+    options?: Pick<SyncExecutionOptions, "responseBytes">,
+  ): MissionEntryCurrentResponse {
+    this.requireReady();
+    return currentMissionEntriesInStore(this.store, context, request, { ...this.syncOptions, ...options });
   }
 
   contextUsage(runId: string): MemberContextUsage[] {
@@ -428,7 +572,8 @@ export class Blackboard {
       if (member.entryTools !== true) return undefined;
       if (launchSeq === undefined || !this.ready()) return { notice: ENTRY_NOTICE, state: "unavailable" };
       const scope = memberScopeOf(run, member, launchSeq, scoutPaths);
-      return this.store.read(db => entryDigest(addressedHeads(db, scope, privateSearchAuthors(run)), launchSeq));
+      const policy = buildEntryVisibility(run, { kind: "member", memberId: member.memberId });
+      return this.store.read(db => entryDigest(addressedHeads(db, scope, policy), launchSeq));
     } catch {
       return { notice: ENTRY_NOTICE, state: "unavailable" };
     }
@@ -448,7 +593,7 @@ export class Blackboard {
     }
 
     const at = new Date(time).toISOString();
-    const pending: Pending[] = [];
+    const pending: PendingHostEntry[] = [];
     let builds = 0;
     for (const source of hostEntrySources(run)) {
       const kind = kindOf(source);
@@ -463,7 +608,7 @@ export class Blackboard {
 
     if (pending.length > 0) {
       const written = this.store.tryWrite(tx => {
-        for (const item of pending) this.insert(tx, item);
+        for (const item of pending) insertHostEntryInTx(tx, item, at);
       });
       if (!written) {
         this.failedAt.set(runId, time);
@@ -508,35 +653,6 @@ export class Blackboard {
     console.warn(`Blackboard refused an ${reason} ${kind} entry.`);
   }
 
-  private insert(tx: EvidenceTx, item: Pending): void {
-    const { entry } = item;
-    const head: SealedHead = {
-      ...(entry.taskId === undefined ? {} : { taskId: entry.taskId }),
-      ...(entry.authorRole === undefined ? {} : { authorRole: entry.authorRole }),
-      ...(entry.headCommit === undefined ? {} : { headCommit: entry.headCommit }),
-      paths: [],
-      summary: entry.summary,
-    };
-    tx.run(
-      "INSERT INTO entries (entry_id, scope, run_id, mission_id, revision, at, kind, author, authority, author_member_id, "
-      + "task_key, state, body_bytes, encrypted_head, encrypted_body) "
-      + "VALUES (?, 'run', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?) ON CONFLICT(entry_id) DO NOTHING",
-      item.id,
-      entry.runId,
-      entry.missionId ?? null,
-      entry.revision,
-      entry.at,
-      entry.kind,
-      entry.author,
-      entry.authority,
-      entry.authorMemberId ?? null,
-      entry.taskId === undefined ? null : tx.index("task", entry.taskId),
-      Buffer.byteLength(item.json, "utf8"),
-      tx.seal("entries", `${item.id}:head`, head),
-      tx.seal("entries", `${item.id}:body`, entry.body),
-    );
-  }
-
   private storedEntryIds(runId: string): string[] {
     return this.store.read(db => db.all<{ entry_id: string }>(
       "SELECT entry_id FROM entries WHERE run_id=?",
@@ -558,13 +674,9 @@ export class Blackboard {
       name: BLACKBOARD_MODULE,
       version: BLACKBOARD_VERSION,
       readVersion: BLACKBOARD_READ_VERSION,
-      migrate(tx, from) {
-        if (from < 1) for (const statement of SCHEMA) tx.exec(statement);
-        if (from < 2) for (const statement of SCHEMA_V2) tx.exec(statement);
-      },
+      migrate: (tx, from) => migrateBlackboardSchema(tx, from),
       deleteRun: (tx, runId) => {
-        tx.run("DELETE FROM entries WHERE run_id=?", runId);
-        tx.run("DELETE FROM member_scopes WHERE run_id=?", runId);
+        deleteBlackboardRunInTx(tx, runId, new Date(this.now()).toISOString());
         this.known.delete(runId);
         this.failedAt.delete(runId);
         this.unreadAt.delete(runId);
@@ -579,141 +691,18 @@ export class Blackboard {
         refused: this.refused,
         dropped: this.dropped,
         invalid: this.invalid,
+        changes: db.get<{ n: number }>("SELECT count(*) AS n FROM entry_changes")?.n ?? 0,
+        tombstones: db.get<{ n: number }>("SELECT count(*) AS n FROM entry_changes WHERE op='run-deleted'")?.n ?? 0,
+        unresolvedSupersedes: db.get<{ n: number }>("SELECT count(*) AS n FROM entry_unresolved_supersedes")?.n ?? 0,
       }),
     };
   }
-}
-
-function headOf(db: EvidenceDb, row: EntryRow): EntryHead {
-  const sealed = db.open<SealedHead>("entries", `${row.entry_id}:head`, row.encrypted_head);
-  return {
-    entryId: row.entry_id,
-    seq: row.seq,
-    scope: row.scope as EntryHead["scope"],
-    runId: row.run_id,
-    revision: row.revision,
-    at: row.at,
-    kind: row.kind as EntryKind,
-    author: row.author as EntryHead["author"],
-    authority: row.authority as EntryHead["authority"],
-    ...(row.author_member_id === null ? {} : { authorMemberId: row.author_member_id }),
-    ...(sealed.authorRole === undefined ? {} : { authorRole: sealed.authorRole }),
-    ...(sealed.taskId === undefined ? {} : { taskId: sealed.taskId }),
-    ...(sealed.headCommit === undefined ? {} : { headCommit: sealed.headCommit }),
-    paths: sealed.paths,
-    summary: sealed.summary,
-    bodyBytes: row.body_bytes,
-    ...(row.supersedes === null ? {} : { supersedes: row.supersedes }),
-    state: row.state as EntryHead["state"],
-  };
 }
 
 function kindOf(source: string): HostEntryKind {
   const prefix = source.slice(0, source.indexOf(":"));
   if (prefix === "steering" || prefix === "answer") return "direction";
   return prefix as HostEntryKind;
-}
-
-function checkedPost(run: TeamRun, member: TeamMember, record: MemberPostRecord): MemberEntryPost | undefined {
-  try {
-    const { envelope } = record;
-    const binding = { runId: member.runId, memberId: member.memberId, revision: member.revision };
-    if (member.runId !== run.id || member.entryTools !== true) return undefined;
-    if (envelope.runId !== binding.runId || envelope.memberId !== binding.memberId || envelope.revision !== binding.revision) {
-      return undefined;
-    }
-    if (envelope.requestId !== memberEntryId(binding, envelope.entry)) return undefined;
-    if (postAllowed(member, envelope.entry) !== "ok") return undefined;
-    return envelope.entry;
-  } catch {
-    return undefined;
-  }
-}
-
-function settleSupersedes(tx: EvidenceTx, run: TeamRun, member: TeamMember, id: string): void {
-  const runId = run.id;
-  const authors = privateSearchAuthors(run);
-  const isPrivate = !searchAuthorVisible(authors, member.memberId, member.revision);
-  const filterFor = (prefix = "") => isPrivate
-    ? { sql: ` AND ${prefix}author_member_id=? AND ${prefix}revision=?`, params: [member.memberId, member.revision] }
-    : privateEntryFilter(authors, undefined, prefix);
-  const filter = filterFor();
-  const reverse = filterFor("X.");
-  const newer = filterFor("L.");
-  const row = tx.get<{ kind: string; author_member_id: string | null; task_key: string | null; supersedes: string | null; at: string }>(
-    "SELECT kind, author_member_id, task_key, supersedes, at FROM entries WHERE entry_id=?",
-    id,
-  );
-  if (row === undefined) return;
-  if (row.supersedes !== null) {
-    tx.run(
-      "UPDATE entries SET state='superseded' WHERE run_id=? AND entry_id=? AND state='active' AND author='member' AND kind=? "
-      + "AND (author_member_id=? OR (task_key IS NOT NULL AND task_key=?))" + filter.sql,
-      runId,
-      row.supersedes,
-      row.kind,
-      row.author_member_id,
-      row.task_key,
-      ...filter.params,
-    );
-  }
-  tx.run(
-    "UPDATE entries SET state='superseded' WHERE run_id=? AND entry_id=? AND state='active' AND author='member' "
-    + "AND EXISTS (SELECT 1 FROM entries AS X WHERE X.run_id=? AND X.supersedes=entries.entry_id AND X.kind=entries.kind "
-    + "AND (X.author_member_id=entries.author_member_id OR (entries.task_key IS NOT NULL AND X.task_key=entries.task_key))" + reverse.sql + ")",
-    runId,
-    id,
-    runId,
-    ...reverse.params,
-  );
-  if (row.kind === "handoff" && row.task_key !== null) {
-    tx.run(
-      "UPDATE entries SET state='superseded' WHERE run_id=? AND kind='handoff' AND task_key=? AND state='active' "
-      + "AND (at < ? OR (at = ? AND entry_id < ?))" + filter.sql,
-      runId,
-      row.task_key,
-      row.at,
-      row.at,
-      id,
-      ...filter.params,
-    );
-    tx.run(
-      "UPDATE entries SET state='superseded' WHERE run_id=? AND entry_id=? AND state='active' "
-      + "AND EXISTS (SELECT 1 FROM entries AS L WHERE L.run_id=? AND L.kind='handoff' AND L.task_key=entries.task_key "
-      + "AND (L.at > entries.at OR (L.at = entries.at AND L.entry_id > entries.entry_id))" + newer.sql + ")",
-      runId,
-      id,
-      runId,
-      ...newer.params,
-    );
-  }
-}
-
-function recordReads(tx: EvidenceTx, runId: string, memberId: string, reads: readonly MemberReadRecord[]): void {
-  const scope = tx.get<{ read_seq: number }>("SELECT read_seq FROM member_scopes WHERE member_id=? AND run_id=?", memberId, runId);
-  if (scope === undefined) return;
-  let highest = scope.read_seq;
-  let servedBytes = 0;
-  let listCalls = 0;
-  let getCalls = 0;
-  for (const read of [...reads].sort((a, b) => a.seq - b.seq)) {
-    if (read.seq <= highest) continue;
-    highest = read.seq;
-    servedBytes += read.servedBytes;
-    if (read.op === "list") listCalls += 1;
-    else getCalls += 1;
-  }
-  if (highest === scope.read_seq) return;
-  tx.run(
-    "UPDATE member_scopes SET served_bytes=served_bytes+?, list_calls=list_calls+?, get_calls=get_calls+?, read_seq=? "
-    + "WHERE member_id=? AND run_id=?",
-    servedBytes,
-    listCalls,
-    getCalls,
-    highest,
-    memberId,
-    runId,
-  );
 }
 
 function isRunShape(run: TeamRun): boolean {

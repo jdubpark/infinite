@@ -3,7 +3,16 @@ import { chmodSync, closeSync, linkSync, lstatSync, mkdirSync, openSync, readdir
 import { basename, dirname, join } from "node:path";
 import { types } from "node:util";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import { EVIDENCE_KEY_VERSION, blindIndex, canonicalJson, deriveEvidenceKey, openRow, sealRow } from "./crypto.js";
+import {
+  EVIDENCE_KEY_VERSION,
+  blindIndex,
+  canonicalJson,
+  deriveEvidenceKey,
+  openRow,
+  sealRow,
+  signEvidenceToken,
+  verifyEvidenceToken,
+} from "./crypto.js";
 import {
   EvidenceError,
   type EvidenceDb,
@@ -115,6 +124,7 @@ export class EvidenceStore {
   private readonly rowKey: Buffer;
   private readonly indexKey: Buffer;
   private readonly eventKey: Buffer;
+  private readonly syncTokenKey: Buffer;
   private readonly modules = new Map<string, RegisteredModule>();
   private readonly loggedFailures = new Set<string>();
   private sqlite: SqliteModule | undefined;
@@ -135,6 +145,7 @@ export class EvidenceStore {
     this.rowKey = deriveEvidenceKey(options.vaultKey, "row-encryption");
     this.indexKey = deriveEvidenceKey(options.vaultKey, "blind-index");
     this.eventKey = deriveEvidenceKey(options.vaultKey, "event-key");
+    this.syncTokenKey = deriveEvidenceKey(options.vaultKey, "sync-token");
     try {
       this.db = this.open();
     } catch (error) {
@@ -303,6 +314,16 @@ export class EvidenceStore {
       const found = db.get("SELECT 1 AS found FROM run_events WHERE key_hmac=?", this.eventKeyHmac(key));
       return found !== undefined;
     });
+  }
+
+  signToken(domain: string, payload: unknown): string {
+    this.ready();
+    return signEvidenceToken(this.syncTokenKey, domain, payload);
+  }
+
+  verifyToken<T>(domain: string, token: string): T | undefined {
+    this.ready();
+    return verifyEvidenceToken<T>(this.syncTokenKey, domain, token);
   }
 
   deleteRun(runId: string): boolean {
@@ -558,7 +579,7 @@ export class EvidenceStore {
   }
 
   private wipeKeys(): void {
-    for (const key of [this.rowKey, this.indexKey, this.eventKey]) key.fill(0);
+    for (const key of [this.rowKey, this.indexKey, this.eventKey, this.syncTokenKey]) key.fill(0);
   }
 }
 

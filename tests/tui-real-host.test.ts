@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -122,4 +123,33 @@ test("every panel shows what a real host answers", { timeout: 120_000 }, async t
   await unreadable.system("fuse", "f");
   await unreadable.shows("Fuse record unreadable");
   assert.ok(!/launches\/h|CLOSED|OPEN|closes when|Close tripped fuse/.test(unreadable.screen()), "an unreadable fuse shows no counts, no states and no advice to close it");
+});
+
+test("a session's Chat and Brief and its project's Understanding show what a real host answers", { timeout: 120_000 }, async t => {
+  const host = await inProcessHost({
+    configure: config => {
+      const git = (...args: string[]) => execFileSync("git", ["-C", config.projects[0]!.path, "-c", "user.email=test@example.invalid", "-c", "user.name=Test", ...args]);
+      git("init", "-q");
+      git("commit", "-q", "--allow-empty", "-m", "fixture");
+      config.repositoryBriefings = {
+        command: process.execPath, args: [join(process.cwd(), "tests/fixtures/jevcode-brief.mjs"), join(config.stateDir, "..", "calls.jsonl")],
+        automatic: false, intervalMs: 100, cooldownMs: 0, timeoutMs: 20_000,
+      };
+    },
+  });
+  t.after(() => host.stop());
+  const api = adaptClientApiToWorkbenchApi(createClientApi({ origin: host.origin, token: host.tokens.owner }));
+  const id = randomUUID();
+  await host.fetchApi("/sessions", "owner", { requestId: id, provider: "demo", projectId: "rehearsal", title: "Release notes", prompt: "Initial request" });
+  const session = await openPanels(t, { api, view: { kind: "session", sessionId: id, tab: "chat" } });
+  await session.shows("[RECORDING]", "Initial request");
+  session.send("\x1b[27u");
+  session.send("s");
+  await session.shows("No Brief yet.");
+  session.send("r");
+  await session.shows("BRIEF", "Fixture repository brief.", "Brief refreshed.");
+
+  const system = await openPanels(t, { api, project: "rehearsal", rows: 60 });
+  system.send("/understand\r");
+  await system.shows("Rehearsal · r", "REPOSITORY BRIEFS (1)", "from an agent session", "Fixture repository brief.", "BEHAVIOR CHECKS (0)", "The host lists no behavior checks.");
 });

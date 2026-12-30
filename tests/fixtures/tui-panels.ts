@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import type { TestContext } from "node:test";
+import { teamBriefs } from "../../packages/host/src/tui-bridge.js";
 import { runWorkbenchLoop } from "../../packages/tui/src/runtime/runner.js";
 import type { DeepView, DeviceRole, SystemSubTab, WorkbenchApi, WorkbenchState } from "../../packages/tui/src/state/types.js";
 import { makeMockApi, MockTtyInput, MockTtyOutput, waitForCondition } from "./tui-runtime.js";
@@ -10,12 +11,12 @@ export const SESSION = { id: "sess-1", title: "Shell worker", provider: "claude"
 
 export type Handler = (path: string) => unknown;
 
-export async function openPanels(t: TestContext, options: { view?: DeepView; get?: Handler; post?: Handler; api?: WorkbenchApi; role?: DeviceRole; rows?: number; cols?: number }) {
+export async function openPanels(t: TestContext, options: { view?: DeepView; get?: Handler; post?: Handler; api?: WorkbenchApi; role?: DeviceRole; rows?: number; cols?: number; project?: string | null }) {
   const [stdin, stdout, abort] = [new MockTtyInput(), new MockTtyOutput(options.cols ?? 140, options.rows ?? 44), new AbortController()];
   const mock = makeMockApi({ sessions: [SESSION], onGet: options.get, onPost: options.post });
   let state: WorkbenchState | null = null;
   const run = runWorkbenchLoop({
-    api: options.api ?? mock.api, stdin, stdout, role: options.role ?? "owner", activeProjectId: "proj-1",
+    api: options.api ?? mock.api, stdin, stdout, role: options.role ?? "owner", activeProjectId: options.project === undefined ? "proj-1" : options.project, teamBriefs,
     projects: [{ id: "proj-1", name: "Alpha", repoProjectIds: ["repo-1"] }],
     ...(options.view ? { initialDeepView: options.view } : {}),
     probeAppearance: false, installSignalHandlers: false, signal: abort.signal, env: {},

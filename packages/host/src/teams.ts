@@ -198,7 +198,7 @@ export class TeamService {
   private readonly views = new TeamViews(this.viewsHost());
   private readonly outbox = new TeamOutbox(this.outboxHost((id, task) =>
     this.entryQueue.track(id, this.enqueue(id, task))));
-  private readonly permissions = new TeamPermissionReview(this.permissionHost());
+  readonly permissions = new TeamPermissionReview(this.permissionHost());
   private readonly reviewFeedback = new TeamReviewFeedback((service => ({ get records() { return new Map([...service.records].filter(([, stored]) => !missingRunExecutionIdentity(service.config, stored.run))); }, get config() { return service.config; },
     get key() { return service.key; }, get directory() { return service.directory; }, save: stored => service.save(stored), event: (stored, text) => service.event(stored, text),
     enqueue: (runId, task) => service.enqueue(runId, task), steer: (id, input, source, censusReuseMs) => service.steer(id, input, source, censusReuseMs), held: projectId => Boolean(service.fuse?.held?.([projectId])),
@@ -891,7 +891,7 @@ export class TeamService {
   }
   private get agentSwitched() { return this.permissions.agentSwitched; }
   usePermissionAgent(services: PermissionAgentServices) { this.permissions.usePermissionAgent(services); }
-  permissionAuthorityChanged(runId?: string): Promise<boolean> { return this.permissions.permissionAuthorityChanged(runId); }
+  permissionAuthorityChanged(): Promise<boolean> { return this.permissions.permissionAuthorityChanged(); }
   permissionAgentLive(session: Pick<Session, "id" | "team">): boolean { return this.permissions.permissionAgentLive(session); }
   permissionAgentTask(session: Pick<Session, "team">): { title: string; text: string } | undefined { return this.permissions.permissionAgentTask(session); }
   private finishLinkedPermissionRecovery(...args: Parameters<TeamPermissionReview["finishLinkedPermissionRecovery"]>) { return this.permissions.finishLinkedPermissionRecovery(...args); }

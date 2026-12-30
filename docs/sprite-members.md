@@ -279,7 +279,7 @@ If a final collect cannot succeed, the owner can discard uncollected work with `
 
 | Event | Behaviour |
 | --- | --- |
-| Host API restart | Workers are detached processes, so they keep their links. The headless permission client retries a closed or missing channel socket for up to 8 seconds within its existing deadlines, so a restart does not deny a waiting tool call. Restore rebuilds the permission agent's switched-member set before the channel listens. |
+| Host API restart | Workers are detached processes, so they keep their links. The headless permission client asks again for up to 4 seconds when the channel socket is closed or missing, so a short restart does not deny a waiting tool call. The channel opens after the reviewer check, and the first call of a restored run switches that run to the permission agent. |
 | Network loss | The worker reconnects from `spriteOutSeq` with the same epoch and instance. The provider keeps running. Detachment starts the 5 second offline wait for hooks. |
 | Runner restart during relaunch | If the log has advanced past `relaunchAfter`, a start or start failure reached disk and the runner counts that input as applied. Otherwise the host retries it. The runner resolves the intent before it adds a lost exit for an unmatched start. |
 | Mid-launch API restart | The launch operation resumes from the reserved Sprite name. |
@@ -301,7 +301,7 @@ If a final collect cannot succeed, the owner can discard uncollected work with `
 
 1. Host fixes that also help host members today:
    - headless permission channel retry across an API restart;
-   - restoring the switched-member set before the channel listens;
+   - switching a restored run to the permission agent on its first call;
    - the `sprite` session transport in stored-session validation.
 2. The runner and its link protocol, tested in isolation with a fake provider.
 3. The launch builder, Sprite environment allowlist, launch operation, and collect, with a team run of two implementers on real Sprites.

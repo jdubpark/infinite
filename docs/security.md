@@ -1096,8 +1096,11 @@ class call for which the host could record no owner decision. A class call
 that arrives during an owner halt is denied with `unavailable`, and nothing
 waits for the release. While one call
 waits, every other call of the session is denied. A call is denied with
-`unavailable` when the host cannot be reached. An unanswered call is retired
-after 29 days. A session cannot be resumed after its worker ended while a call
+`unavailable` when the host cannot be reached. The worker first asks again for
+up to 4 seconds, so a short API restart does not deny the call. It does the
+same while the host still withdraws an earlier coordinator answer of the run,
+and the host decides nothing for the call until then. An unanswered call is
+retired after 29 days. A session cannot be resumed after its worker ended while a call
 waited.
 
 Each start of the provider in a served session gets a run number. The host

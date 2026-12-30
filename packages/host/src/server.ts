@@ -369,8 +369,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   permissionAgent.delivery = permissionDelivery;
   teams.usePermissionAgent(permissionAgent);
   const settlePermissionAuthority = async (): Promise<PermissionFence> => {
-    let confirmed = true;
-    try { await teams.permissionAuthorityChanged(); } catch { confirmed = false; }
+    let confirmed = await teams.permissionAuthorityChanged().catch(() => false);
     try { if (!await permissionDelivery.fenceRetired()) confirmed = false; } catch { confirmed = false; }
     return confirmed ? {} : { deliveryFence: "uncertain" };
   };
@@ -381,7 +380,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   const headlessChannel = new HeadlessPermissionChannel({ key, target: manager.socketTarget, legacySockets: () => manager.activePermissionSockets(), sessions: manager, services: permissionAgent,
     requiresReceipt: session => teams.relayDelivery.requiresReceipt(session),
     publication: (session, action) => teams.relayDelivery.request(session, action),
-    teamLive: session => teams.permissionAgentLive(session), teamSettle: runId => teams.permissionAuthorityChanged(runId), teamTask: session => teams.permissionAgentTask(session) });
+    teamLive: session => teams.permissionAgentLive(session), teamSettled: runId => teams.permissions.authoritySettled(runId), teamTask: session => teams.permissionAgentTask(session) });
   permissionAgent.headless = headlessChannel;
   manager.useHeadlessChannel(headlessChannel);
   const missions = new MissionService(config, key, manager, teams, projectGroups);

@@ -56,10 +56,10 @@ const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(valu
 const clean = (text: string, limit: number) => text.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, " ").trim().slice(0, limit);
 const callKey = (call: ChannelCall, inputHash: string) => `${call.agentId ?? ""}\n${call.toolName}\n${inputHash}`;
 export const OPEN_CALL_KEYS = 4096;
-const DECIDE_RETRY_MS = 4_000;
-const RETRY_MS = 8_000;
-const RETRY_SLACK_MS = 250;
+const RETRY_MS = 4_000;
 const HOOK_MARGIN_MS = 2_000;
+
+type HostRequest = ChannelRequest extends infer R ? R extends ChannelRequest ? Omit<R, "v" | "sessionId" | "token"> : never : never;
 
 function neverConnected(error: unknown): boolean {
   const { code, syscall } = error as NodeJS.ErrnoException;
@@ -96,7 +96,6 @@ export class HeadlessChannelWorker {
   private continueOwed = false;
   private consumed = new Set<string>();
   private answers = new Map<string, StoredAnswer>();
-  private deliveries = new Map<string, Promise<unknown>>();
   private notice?: PermissionChannelView["notice"];
   private requests = 0;
   private requestPrefix = "r";
@@ -124,33 +123,26 @@ export class HeadlessChannelWorker {
     return !this.stale(run) && !hookLeft(body) && this.clock() - since < RELAY_DEADLINE_MS[route] - HOOK_MARGIN_MS;
   }
 
-  private async ask(request: ChannelRequest extends infer R ? R extends ChannelRequest ? Omit<R, "v" | "sessionId" | "token"> : never : never, timeoutMs: number): Promise<ChannelReply> {
-    const message = { v: 1, sessionId: this.host.sessionId, token: this.host.token, ...request } as ChannelRequest;
-    const start = this.clock(), run = String(this.runs), retryMs = message.op === "decide" ? DECIDE_RETRY_MS : RETRY_MS;
-    for (let backoff = 100; ; backoff = Math.min(1_000, backoff * 2)) {
-      try { return await (this.host.call ?? channelCall)(this.host.socket, message, timeoutMs - (this.clock() - start)); }
-      catch (error) {
-        const left = retryMs - (this.clock() - start);
-        if (!neverConnected(error) || left <= 0) throw error;
-        await (this.host.sleep ?? delay)(Math.min(backoff, left));
-        if (this.clock() - start > retryMs + RETRY_SLACK_MS || (message.op !== "delivery" && this.stale(run))) throw error;
-      }
+  private send(request: HostRequest, timeoutMs: number): Promise<ChannelReply> {
+    return (this.host.call ?? channelCall)(this.host.socket, { v: 1, sessionId: this.host.sessionId, token: this.host.token, ...request } as ChannelRequest, timeoutMs);
+  }
+
+  private async ask(request: HostRequest, timeoutMs: number): Promise<ChannelReply> {
+    const start = this.clock(), run = String(this.runs);
+    for (let backoff = 100; ; backoff = Math.min(500, backoff * 2)) {
+      try {
+        const reply = await this.send(request, timeoutMs - (this.clock() - start));
+        if (reply.result !== "not-ready") return reply;
+      } catch (error) { if (!neverConnected(error)) throw error; }
+      const next = this.clock() - start + backoff;
+      if (next <= RETRY_MS) await (this.host.sleep ?? delay)(backoff);
+      if (Math.max(next, this.clock() - start) > RETRY_MS || this.stale(run)) throw new Error("The permission channel is not ready");
     }
   }
 
   private delivery(issued: Partial<IssuedDecision> | undefined, kind: PermissionDelivery["kind"], detail: string) {
-    const { decisionId, deliveryKey } = issued ?? {};
-    if (!decisionId || !deliveryKey) return;
-    const send = () => this.ask({ op: "delivery", decisionId, deliveryKey, kind, detail }, CLASS_CHECK_MS);
-    const earlier = this.deliveries.get(decisionId);
-    const sent = (earlier ? earlier.then(send) : send()).catch(() => {}).finally(() => {
-      if (this.deliveries.get(decisionId) === sent) this.deliveries.delete(decisionId);
-    });
-    this.deliveries.set(decisionId, sent);
-  }
-
-  async drained(): Promise<void> {
-    await Promise.race([Promise.all(this.deliveries.values()), delay(CLASS_CHECK_MS, undefined, { ref: false })]);
+    if (!issued?.decisionId || !issued.deliveryKey) return;
+    void this.send({ op: "delivery", decisionId: issued.decisionId, deliveryKey: issued.deliveryKey, kind, detail }, CLASS_CHECK_MS).catch(() => {});
   }
 
   private deny(code: RejectCode): ChannelAnswer { return { decision: "deny", reason: requesterNotice(code) }; }

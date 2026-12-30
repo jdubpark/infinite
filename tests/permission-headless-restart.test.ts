@@ -3,11 +3,12 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { hashToken } from "../packages/host/src/config.js";
 import { PermissionMeasurements } from "../packages/host/src/evidence/permission-measurements.js";
 import { startHookServer } from "../packages/host/src/hooks.js";
 import { permissionChannelPath } from "../packages/host/src/ipc.js";
@@ -22,21 +23,30 @@ import { assignment } from "../packages/host/src/team-kernel.js";
 import type { TeamPermissionDecision } from "../packages/host/src/team-types.js";
 import { writeSealed } from "../packages/host/src/vault.js";
 import { fakePipeline } from "./headless-rig.js";
+import { apiClient, waitFor } from "./helpers.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { workerRig, decides, raise, hostRig } from "./headless-channel-rig.js";
 
+type Worker = ReturnType<typeof workerRig>;
 const unavailable = { decision: "deny", reason: requesterNotice("unavailable") };
-const refused = (code = "ECONNREFUSED") => Object.assign(new Error("not connected"), { code, syscall: "connect" });
+const failed = (code: string, syscall?: string) => Object.assign(new Error(code), { code, ...(syscall ? { syscall } : {}) });
 const issued = { decisionId: randomUUID(), deliveryKey: "d".repeat(64) };
 const owner: ChannelReply = { result: "owner", interruptClass: "production-or-staging", rule: "production-deploy", sessionRoot: "/workspace", ...issued };
 const allowed: ChannelReply = { result: "allow", acknowledge: true, ...issued };
+const production = { session_id: "native-1", tool_name: "Bash", tool_input: { command: "deploy production" }, tool_use_id: "toolu_1" };
+const sent = (w: Worker) => (w.requests as Array<{ op: string; kind?: string }>).filter(request => request.op === "delivery").map(request => request.kind);
+async function answered(w: Worker, option = 0) {
+  assert.equal((await w.check(production)).decision, "defer");
+  assert.equal(w.channel.exited(0), true);
+  w.channel.answer({ requestId: "a1", promptId: w.prompts[0]!, option });
+}
 
 test("a decision requested while the channel is down reaches the restarted host once", async () => {
   const fake = fakePipeline(), h = hostRig(fake.pipeline);
-  const attempts: ChannelRequest[] = [];
+  let attempts = 0;
   const w = workerRig([], {
     sessionId: h.session.id, token: channelToken(h.key, h.session.id), socket: h.channel.primarySocketPath(), now: Date.now,
-    call: (socket, request, ms) => { attempts.push(request); return channelCall(socket, request, ms); },
+    call: (socket, request, ms) => { attempts++; return channelCall(socket, request, ms); },
   });
   try {
     await h.channel.listen();
@@ -45,66 +55,53 @@ test("a decision requested while the channel is down reaches the restarted host 
     await delay(250);
     await h.channel.listen();
     assert.deepEqual(await answer, { decision: "allow" });
-    assert.ok(attempts.length > 1);
+    assert.ok(attempts > 1);
     assert.deepEqual(fake.decided.map(request => request.id), [`headless:${h.session.id}:toolu_restart`]);
   } finally { h.channel.close(); h.done(); }
 });
 
-test("a call that never connects is retried inside its own deadline and then denied", async () => {
-  for (const { ask, retry, deadline } of [
-    { ask: (w: ReturnType<typeof workerRig>) => raise(w, "make safe-build"), retry: 4_000, deadline: DECIDE_MS },
-    { ask: (w: ReturnType<typeof workerRig>) => w.pre("make safe-build", "toolu_1"), retry: 8_000, deadline: CLASS_CHECK_MS },
-  ]) {
+test("a call is asked again for at most 4 s while the host is away or not ready, and is then denied", async () => {
+  for (const away of [true, false]) for (const op of ["decide", "class", "resume"] as const) {
     let elapsed = 0;
     const attempts: Array<{ at: number; timeout: number }> = [];
-    const w = workerRig([], {
-      now: () => elapsed, sleep: async ms => { elapsed += ms; },
-      call: async (_socket, _request, timeout) => { attempts.push({ at: elapsed, timeout }); elapsed += 10; throw refused(); },
-    });
-    assert.deepEqual(await ask(w), unavailable);
-    assert.ok(attempts.length > 2);
-    assert.equal(attempts.at(-1)!.at, retry);
-    for (const { at, timeout } of attempts) assert.equal(timeout, deadline - at);
+    const w = workerRig([], { now: () => elapsed, sleep: async ms => { elapsed += ms; }, call: async (_socket, request, timeout) => {
+      if (request.op === "delivery") return { result: "recorded" };
+      if (request.op !== op) return owner;
+      attempts.push({ at: elapsed, timeout });
+      elapsed += 10;
+      if (away) throw failed("ECONNREFUSED", "connect");
+      return { result: "not-ready" };
+    } });
+    if (op === "resume") await answered(w);
+    assert.deepEqual(await (op === "decide" ? w.request(production) : w.check(production)), unavailable);
+    assert.ok(attempts.at(-1)!.at > 3_000 && attempts.at(-1)!.at <= 4_000, `${op}: ${JSON.stringify(attempts)}`);
+    for (const { at, timeout } of attempts) assert.equal(timeout, (op === "decide" ? DECIDE_MS : CLASS_CHECK_MS) - at);
+    assert.equal(w.records.at(-1)?.decision, op === "resume" ? "withheld" : undefined);
   }
 });
 
-test("a worker that wakes after its retry window sends nothing, though the call's own deadline is still ahead", async () => {
-  for (const { ask, wakes } of [
-    { ask: (w: ReturnType<typeof workerRig>) => raise(w, "make safe-build"), wakes: 6_000 },
-    { ask: (w: ReturnType<typeof workerRig>) => w.pre("make safe-build", "toolu_1"), wakes: 9_000 },
-  ]) {
-    let elapsed = 0, attempts = 0;
-    const w = workerRig([], {
-      now: () => elapsed, sleep: async () => { elapsed = wakes; },
-      call: async () => { attempts++; throw refused("ENOENT"); },
-    });
-    assert.deepEqual(await ask(w), unavailable);
-    assert.equal(attempts, 1);
-  }
+test("a host that is not ready leaves the owner's answer unused, and the confirmed answer is used once", async () => {
+  const replies: ChannelReply[] = [{ result: "not-ready" }, { result: "not-ready" }, { result: "ok" }];
+  const w = workerRig([], { sleep: async () => {
+    assert.equal(w.records.at(-1)?.event, "answer");
+    assert.equal((await w.check(production)).decision, "deny", "a second hook cannot take the answer meanwhile");
+  }, call: async (_socket, request) => request.op === "class" ? owner : request.op === "resume" ? replies.shift()! : { result: "recorded" } });
+  await answered(w);
+  assert.deepEqual(await w.check(production), { decision: "allow" });
+  assert.deepEqual(w.records.at(-1), { event: "delivered", callId: "toolu_1", decision: "allow" });
+  assert.deepEqual(await w.check(production), { decision: "deny", reason: requesterNotice("needs-owner") });
+  assert.equal(replies.length, 0);
 });
 
-test("a connection that fails for a lasting reason is tried once", async () => {
-  for (const code of ["EACCES", "ENOTDIR", "EINVAL"]) {
-    const w = workerRig([refused(code)], { sleep: async () => {} });
+test("a request is sent once when it may have reached the host, cannot connect at all, or is overtaken by a stall or an exit", async () => {
+  for (const [failure, wake] of [
+    [failed("ECONNRESET", "read")], [failed("ENOENT")], [failed("EACCES", "connect")],
+    [failed("ENOENT", "connect"), "late"], [failed("ENOENT", "connect"), "exited"],
+  ] as Array<[Error, string?]>) {
+    let elapsed = 0;
+    const w = workerRig([failure], { now: () => elapsed, sleep: async () => { if (wake === "late") elapsed = 4_500; if (wake === "exited") w.channel.exited(0); } });
     assert.deepEqual(await raise(w, "make safe-build"), unavailable);
-    assert.equal(decides(w).length, 1, code);
-  }
-});
-
-test("a provider that exits while its call waits for the host cancels the call", async () => {
-  const w = workerRig([refused("ENOENT")], { sleep: async () => { w.channel.exited(0); } });
-  assert.deepEqual(await raise(w, "make safe-build"), unavailable);
-  assert.equal(decides(w).length, 1);
-});
-
-test("a request that may have reached the host is never sent twice", async () => {
-  for (const failure of [
-    Object.assign(new Error("reset"), { code: "ECONNRESET", syscall: "read" }),
-    Object.assign(new Error("missing"), { code: "ENOENT" }),
-  ]) {
-    const w = workerRig([failure], { sleep: async () => {} });
-    assert.deepEqual(await raise(w, "make safe-build"), unavailable);
-    assert.equal(decides(w).length, 1);
+    assert.equal(decides(w).length, 1, `${failure.message} ${wake}`);
   }
   const h = hostRig(fakePipeline().pipeline), socket = h.channel.primarySocketPath();
   let received = 0, reply = "";
@@ -113,102 +110,65 @@ test("a request that may have reached the host is never sent twice", async () =>
     await new Promise<void>((resolve, reject) => server.once("error", reject).listen(socket, resolve));
     const w = workerRig([], { socket, call: channelCall, now: Date.now });
     assert.deepEqual(await raise(w, "make safe-build"), unavailable);
-    assert.equal(received, 1);
     reply = "invalid\n";
     assert.deepEqual(await raise(w, "make safe-build"), unavailable);
     assert.equal(received, 2);
   } finally { server.close(); h.done(); }
 });
 
-const sent = (w: ReturnType<typeof workerRig>) => (w.requests as Array<{ op: string; kind?: string }>)
-  .filter(request => request.op === "delivery").map(request => request.kind);
-async function answered(w: ReturnType<typeof workerRig>, option: number) {
-  assert.equal((await w.pre("deploy production", "toolu_1")).decision, "defer");
-  assert.equal(w.channel.exited(0), true);
-  w.channel.answer({ requestId: "a1", promptId: w.prompts[0]!, option });
-}
-const production = { session_id: "native-1", tool_name: "Bash", tool_input: { command: "deploy production" }, tool_use_id: "toolu_1" };
-const verdicts = [
-  { name: "a class call that would wait for the owner", route: "check", replies: [owner], kinds: ["refusal"], last: undefined },
-  { name: "an allow", route: "request", replies: [allowed], kinds: ["refusal"], last: undefined },
-  { name: "the owner's allow", route: "check", option: 0, replies: [owner], kinds: ["intent", "intent", "refusal"], last: ["retired", "hook-left"] },
-  { name: "the owner's refusal", route: "check", option: 1, replies: [owner], kinds: ["intent", "intent", "refusal"], last: ["retired", "hook-left"] },
-] as const;
+test("a delivery that finds no host is not sent again, so it cannot arrive after a newer one", async () => {
+  const w = workerRig([], { now: Date.now, call: async (_socket, request) => {
+    w.requests.push(request);
+    if (request.op === "delivery") throw failed("ECONNREFUSED", "connect");
+    return owner;
+  } });
+  assert.equal((await w.check(production)).decision, "defer");
+  await delay(250);
+  assert.deepEqual(sent(w), ["intent"]);
+});
 
 test("a verdict for a hook that left while the worker was stalled is recorded as never returned", async () => {
   const leave = `const { request } = require("node:http");
     request(process.argv[1], { method: "POST", headers: { Authorization: "Bearer hook" } }).on("error", () => {})
       .end(process.argv[2], () => setTimeout(() => process.exit(0), 50));`;
-  for (const { name, route, replies, kinds, last, ...rest } of verdicts) {
-    const w = workerRig([...replies]);
-    if ("option" in rest) await answered(w, rest.option);
-    let took!: (answer: Promise<unknown>) => void;
-    const answer = new Promise<unknown>(resolve => { took = resolve; });
+  for (const { route, reply, option } of [
+    { route: "check", reply: owner }, { route: "request", reply: allowed }, { route: "check", reply: owner, option: 0 }, { route: "check", reply: owner, option: 1 },
+  ]) {
+    const w = workerRig([reply]), name = `${route} ${option}`;
+    if (option !== undefined) await answered(w, option);
+    const answer = Promise.withResolvers<unknown>();
     const hooks = await startHookServer({ token: "hook", onError() {}, onPayload: (path, body, run) => {
-      const reply = path === "permission-check" ? w.channel.check(body, run) : w.channel.request(body, run);
-      took(reply);
-      return reply;
+      const verdict = path === "permission-check" ? w.channel.check(body, run) : w.channel.request(body, run);
+      answer.resolve(verdict);
+      return verdict;
     } });
     try {
       execFileSync(process.execPath, ["-e", leave, `${hooks.url}/permission-${route}/${w.channel.run}`, JSON.stringify(production)]);
-      assert.deepEqual(await answer, unavailable, name);
-      await w.channel.drained();
-      assert.deepEqual(sent(w), kinds, name);
-      const record = w.records.at(-1);
-      assert.deepEqual(record && [record.event, record.reason], last, name);
+      assert.deepEqual(await answer.promise, unavailable, name);
+      assert.deepEqual(sent(w), option === undefined ? ["refusal"] : ["intent", "intent", "refusal"], name);
+      assert.equal(w.records.at(-1)?.reason, option === undefined ? undefined : "hook-left", name);
       assert.equal(w.channel.exited(0), false, `${name} leaves nothing for the owner to answer`);
     } finally { hooks.close(); }
   }
 });
 
-test("a verdict read after a stall is used while its hook still waits and is recorded as never returned once the hook has given up", async () => {
-  for (const { route, waits, left } of [{ route: "check", waits: 12_000, left: 13_000 }, { route: "request", waits: 342_000, left: 343_000 }] as const) {
-    for (const stall of [waits, left]) {
-      for (const { name, replies, last, ...rest } of verdicts.filter(verdict => verdict.route === route)) {
-        if ("option" in rest && rest.option === 1) continue;
-        let elapsed = 0, armed = false;
-        const queue: ChannelReply[] = [...replies], kinds: string[] = [];
-        const w = workerRig([], { now: () => elapsed, call: async (_socket, request) => {
-          if (request.op === "delivery") { kinds.push(request.kind); return { result: "recorded" }; }
-          if (armed) elapsed += stall;
-          return request.op === "resume" ? { result: "ok" } : queue.shift()!;
-        } });
-        if ("option" in rest) await answered(w, rest.option);
-        armed = true;
-        const answer = await (route === "check" ? w.check(production) : w.request(production));
-        await w.channel.drained();
-        if (stall === left) {
-          assert.deepEqual([answer, kinds.at(-1)], [unavailable, "refusal"], name);
-          assert.deepEqual(w.records.at(-1)?.reason, last?.[1], name);
-        } else {
-          assert.equal(answer.decision, "option" in rest || route === "request" ? "allow" : "defer", name);
-          assert.equal(kinds.at(-1), "option" in rest || route === "request" ? "receipt" : "intent", name);
-        }
-      }
-    }
+test("a verdict read after a stall counts only while its hook can still be waiting", async () => {
+  for (const [route, limit] of [["check", 13_000], ["request", 343_000]] as const) for (const left of [false, true]) {
+    let elapsed = 0;
+    const w = workerRig([], { now: () => elapsed, call: async (_socket, request) => {
+      w.requests.push(request);
+      if (request.op === "delivery") return { result: "recorded" };
+      elapsed += left ? limit : limit - 1;
+      return route === "check" ? owner : allowed;
+    } });
+    const { decision } = await (route === "check" ? w.check(production) : w.request(production));
+    assert.deepEqual([decision, sent(w)], left ? ["deny", ["refusal"]] : route === "check" ? ["defer", ["intent"]] : ["allow", ["receipt"]]);
   }
 });
 
-test("the deliveries of one decision reach a restarted host in the order they happened", async () => {
-  let up = false, wake!: () => void;
-  const woken = new Promise<void>(resolve => { wake = resolve; }), arrived: string[] = [];
-  const w = workerRig([], { sleep: () => woken, call: async (_socket, request) => {
-    if (request.op === "class") return owner;
-    if (request.op === "resume") return { result: "ok" };
-    if (!up) throw refused();
-    if (request.op === "delivery") arrived.push(request.kind);
-    return { result: "recorded" };
-  } });
-  await answered(w, 0);
-  up = true;
-  assert.deepEqual(await w.pre("deploy production", "toolu_1"), { decision: "allow" });
-  wake();
-  await w.channel.drained();
-  assert.deepEqual(arrived, ["intent", "intent", "receipt"]);
-});
-
 function restartRig(t: TestContext) {
-  const f = schedulerFixture();
+  const f = schedulerFixture(), token = randomUUID();
+  f.config.tokens = [{ id: "owner", label: "Owner", role: "owner", hash: hashToken(token) }];
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "inf-restart-reviewer-")));
   const binaryPath = join(dir, "infinite-nanocode-reviewer"), authFile = join(dir, "login", "reviewer.json"), checked = join(dir, "checked");
   const binary = `#!/bin/sh\nwhile [ ! -e '${checked}' ]; do sleep 0.05; done\necho '{"version":1,"auth":"chatgpt","tools":[]}'\n`;
@@ -239,16 +199,28 @@ function restartRig(t: TestContext) {
   } });
   f.writeTeam();
   const socket = permissionChannelPath(f.config);
+  const decision: TeamPermissionDecision = {
+    id: randomUUID(), revision: 1, policyHash: "a".repeat(64), targetMemberId: member.memberId, targetSessionId: id, targetCwd: member.cwd,
+    promptId: 1, promptHash: "b".repeat(64), evidenceHash: "c".repeat(64), prompt: { id: 1, kind: "permission", title: "Run a command", options: [] } as never,
+    option: 0, expiresAt: f.run.createdAt, answerRequestId: randomUUID(), status: "uncertain",
+  };
   let stop: (() => Promise<void>) | undefined;
   return {
-    f, member, socket, checked,
+    f, socket, checked,
     worker: () => workerRig([], { sessionId: id, token: channelToken(f.key, id), socket, call: channelCall, now: Date.now }),
+    unfenced: () => { f.run.permissionDecisions = [decision]; f.writeTeam({ unfencedAnswers: [decision.id] }); },
+    api: async (path: string, body?: object) => {
+      const reply = await apiClient(`http://127.0.0.1:${f.config.port}`, { owner: token, controller: token, viewer: token })(path, "owner", body);
+      assert.equal(reply.status, 200, JSON.stringify(reply.body));
+      return reply.body;
+    },
     stop: async () => { await stop?.(); stop = undefined; },
     start: async (fence?: () => Promise<"invalidated" | "uncertain">) => {
       const host = createApp(f.config, f.key);
       host.teams.start = () => {};
       if (fence) host.manager.invalidateTeamPermission = fence;
       await new Promise<void>(resolve => host.server.listen(0, "127.0.0.1", resolve));
+      f.config.port = (host.server.address() as AddressInfo).port;
       stop = async () => {
         const closing = host.closeConnections();
         await new Promise<void>(resolve => host.server.close(() => resolve()));
@@ -282,48 +254,66 @@ test("a call made while the host restarts waits for the reviewer check and reach
   } finally { await r.close(); }
 });
 
-test("a call of a restored run waits while the host fences an older coordinator answer, and is denied when the fence is not confirmed", { timeout: 90_000 }, async t => {
-  const r = restartRig(t), { member } = r;
-  const decision: TeamPermissionDecision = {
-    id: randomUUID(), revision: 1, policyHash: "a".repeat(64), targetMemberId: member.memberId, targetSessionId: member.sessionId, targetCwd: member.cwd,
-    promptId: 1, promptHash: "b".repeat(64), evidenceHash: "c".repeat(64), prompt: { id: 1, kind: "permission", title: "Run a command", options: [] } as never,
-    option: 0, expiresAt: r.f.run.createdAt, answerRequestId: randomUUID(), status: "uncertain",
-  };
-  const unfenced = () => { r.f.run.permissionDecisions = [decision]; r.f.writeTeam({ unfencedAnswers: [decision.id] }); };
+test("a restored run's calls are not decided before an older coordinator answer is fenced", { timeout: 90_000 }, async t => {
+  const r = restartRig(t);
   const approved = async (command: string) => {
     const w = r.worker();
     assert.equal((await w.pre(command, "toolu_owner")).decision, "defer");
     assert.equal(w.channel.exited(0), true);
     w.channel.answer({ requestId: "a1", promptId: w.prompts[0]!, option: 0 });
-    return { w, resume: () => w.pre(command, "toolu_owner") };
+    return () => w.pre(command, "toolu_owner");
   };
   try {
     writeFileSync(r.checked, "");
     await r.start();
     const first = await approved("cat ~/.ssh/id_ed25519"), second = await approved("cat ~/.ssh/id_rsa");
-    await Promise.all([first.w.channel.drained(), second.w.channel.drained()]);
     await r.stop();
 
-    unfenced();
-    let fences = 0, confirm!: (result: "invalidated") => void;
-    const fence = new Promise<"invalidated">(resolve => { confirm = resolve; });
-    await r.start(() => { fences++; return fence; });
-    let settled = 0;
-    const count = <T>(answer: Promise<T>) => answer.finally(() => { settled++; });
-    const calls = [count(first.resume()), count(r.worker().pre("cat ~/.aws/credentials", "toolu_2")), count(raise(r.worker(), "cat ~/.aws/credentials"))] as const;
+    r.unfenced();
+    const fence = Promise.withResolvers<"invalidated">();
+    let fences = 0, settled = 0;
+    await r.start(() => { fences++; return fence.promise; });
+    const calls = [first(), r.worker().pre("cat ~/.aws/credentials", "toolu_2"), raise(r.worker(), "cat ~/.aws/credentials")] as const;
+    for (const call of calls) void call.finally(() => { settled++; });
     await delay(1_000);
-    assert.deepEqual([settled, fences], [0, 1], "every call waits for the one fence");
-    confirm("invalidated");
+    assert.deepEqual([settled, fences], [0, 1], "every call is asked again while one fence is open");
+    fence.resolve("invalidated");
     const [resumed, checked, requested] = await Promise.all(calls);
     assert.deepEqual(resumed, { decision: "allow" });
     assert.equal(checked.decision, "defer");
     assert.deepEqual(requested, { decision: "deny", reason: requesterNotice("needs-owner") });
     await r.stop();
 
-    unfenced();
-    let tries = 0;
-    await r.start(async () => { tries++; await delay(500); return "uncertain"; });
-    const refusedCalls = await Promise.all([r.worker().pre("cat ~/.aws/credentials", "toolu_3"), raise(r.worker(), "make build"), second.resume()]);
-    assert.deepEqual([refusedCalls, tries], [[unavailable, unavailable, unavailable], 1], "one attempt to fence answers every waiting call");
+    r.unfenced();
+    fences = 0;
+    await r.start(async () => { fences++; await delay(500); return "uncertain"; });
+    assert.deepEqual(await Promise.all([r.worker().pre("cat ~/.netrc", "toolu_3"), raise(r.worker(), "cat ~/.netrc"), second()]), [unavailable, unavailable, unavailable]);
+    const tried = fences;
+    await delay(1_500);
+    assert.equal(fences, tried, "the calls leave no queue of fence attempts behind");
+    const { entries } = await r.api("/permissions/log");
+    assert.ok(JSON.stringify(entries).includes(".aws/credentials"));
+    assert.equal(JSON.stringify(entries).includes(".netrc"), false, "the host decided nothing for a call that it was not ready to take");
   } finally { await r.close(); }
 });
+
+for (const status of ["cancelled", "planning"] as const) {
+  test(`an unfenced coordinator answer keeps a ${status} run unsettled until the worker confirms its fence`, { timeout: 60_000 }, async t => {
+    const r = restartRig(t);
+    r.f.run.status = status;
+    r.unfenced();
+    try {
+      writeFileSync(r.checked, "");
+      let result: "uncertain" | "invalidated" = "uncertain";
+      await r.start(async () => result);
+      await waitFor(async () => existsSync(r.socket), open => open, 20_000);
+      const delegate = () => r.api("/permissions/delegations", { requestId: randomUUID(), all: true });
+      const saved = () => r.f.readRecord<{ unfencedAnswers?: string[] }>("team", r.f.run.id).unfencedAnswers?.length ?? 0;
+      assert.deepEqual(await r.worker().pre("cat ~/.netrc", "toolu_1"), unavailable, "the call is not left to the provider's allowlist");
+      const uncertain = await delegate();
+      assert.deepEqual([uncertain.agent, uncertain.deliveryFence, saved()], ["active", "uncertain", 1]);
+      result = "invalidated";
+      assert.deepEqual([(await delegate()).deliveryFence, saved()], [undefined, 0]);
+    } finally { await r.close(); }
+  });
+}

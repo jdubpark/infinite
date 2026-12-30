@@ -11,7 +11,7 @@ import { applyFuseReason } from "./fuse/rules.js";
 import type { FuseGate } from "./fuse/types.js";
 import { KeyedQueue, PendingCreates, mapConcurrent, pauseWithPendingCreates } from "./keyed-queue.js";
 import { readSignals } from "./signals/consume.js";
-import { addToPendingWake, type SignalReader } from "./signals/types.js";
+import { addToPendingWake, signalRunIds, type SignalReader } from "./signals/types.js";
 import { KEPT_PAUSED, LEFT_AS_IS, STILL_HALTED, pauseFailure, releaseRefusal, type HaltCovers, type HaltHeldBy, type HaltMark, type HaltOutcome } from "./halt/rules.js";
 
 type HookSet = {
@@ -315,11 +315,11 @@ export class RoutineService {
       ]);
       let own: Set<string>;
       try {
-        own = read.signals.some(signal => signal.runId !== undefined) ? new Set(this.signals.runsOfGoals([...goalIds])) : new Set();
+        own = read.signals.some(signal => signalRunIds(signal).length) ? new Set(this.signals.runsOfGoals([...goalIds])) : new Set();
       } catch {
         return "unknown";
       }
-      pending = addToPendingWake(pending, read.signals.filter(signal => signal.runId === undefined || !own.has(signal.runId)), now());
+      pending = addToPendingWake(pending, read.signals.filter(signal => !signalRunIds(signal).some(id => own.has(id))), now());
     }
     const state = read.more ? "behind" : "current";
     if (read.cursor === routine.signalCursor && pending === routine.pendingWake) return state;

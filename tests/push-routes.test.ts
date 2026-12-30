@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { startHost } from "./helpers.js";
 import { PushStore } from "../packages/host/src/push.js";
 import { readConfig } from "../packages/host/src/config.js";
+import { writeSealed } from "../packages/host/src/vault.js";
 
 const TOKEN = "ExponentPushToken[abcdefghijkl]";
 
@@ -25,6 +26,51 @@ test("device push routes validate input, accept any paired role, and delete", { 
     const del = await host.fetchApi("/devices/push", "controller", { token: TOKEN }, {}, "DELETE");
     assert.equal(del.status, 200);
     assert.deepEqual(store().list().map((d) => d.deviceId), ["viewer"]);
+  } finally {
+    await host.stop();
+  }
+});
+
+test("push routes keep one registration per device and unregister only the caller's own row", { timeout: 30000 }, async () => {
+  const host = await startHost();
+  try {
+    const store = () => new PushStore(host.config.stateDir, readFileSync(host.config.keyFile));
+    const other = "ExponentPushToken[controllerTwo]";
+    assert.deepEqual((await host.fetchApi("/devices/push", "controller", { token: TOKEN, platform: "android" })).body, { ok: true, push: false });
+    const first = store().list()[0]!;
+    assert.deepEqual((await host.fetchApi("/devices/push", "controller", { token: other, platform: "android" })).body, { ok: true, push: false });
+    const rows = store().list();
+    assert.deepEqual(rows.map((row) => [row.deviceId, row.token]), [["controller", other]]);
+    assert.ok(rows[0]!.generation > first.generation);
+    const viewerDelete = await host.fetchApi("/devices/push", "viewer", { token: other }, {}, "DELETE");
+    assert.equal(viewerDelete.status, 200);
+    assert.deepEqual(viewerDelete.body, { ok: true });
+    assert.deepEqual(store().list().map((row) => row.deviceId), ["controller"]);
+    assert.equal((await host.fetchApi("/devices/push", "controller", { token: other, generation: 1 }, {}, "DELETE")).status, 400);
+    assert.deepEqual((await host.fetchApi("/devices/push", "controller", { token: other }, {}, "DELETE")).body, { ok: true });
+    assert.deepEqual(store().list(), []);
+  } finally {
+    await host.stop();
+  }
+});
+
+test("host startup migrates v1 push rows and drops rows of devices no longer paired", { timeout: 60000 }, async () => {
+  const host = await startHost();
+  try {
+    await host.stopApi();
+    const key = readFileSync(host.config.keyFile);
+    const newer = "ExponentPushToken[ownerNewer01]";
+    writeSealed(join(host.config.stateDir, "push-devices.sealed"), key, "push-devices", [
+      { deviceId: "owner", token: TOKEN, platform: "ios", addedAt: "2026-01-01T00:00:00.000Z" },
+      { deviceId: "owner", token: newer, platform: "ios", addedAt: "2026-02-01T00:00:00.000Z" },
+      { deviceId: "revoked-phone", token: "ExponentPushToken[revokedPhone]", platform: "android", addedAt: "2026-02-01T00:00:00.000Z" },
+    ]);
+    const before = Date.now();
+    await host.start();
+    const rows = new PushStore(host.config.stateDir, key).list();
+    assert.deepEqual(rows.map((row) => [row.deviceId, row.token, row.addedAt]), [["owner", newer, "2026-02-01T00:00:00.000Z"]]);
+    const expires = Date.parse(rows[0]!.expiresAt);
+    assert.ok(expires >= before + 90 * 86_400_000 && expires <= Date.now() + 90 * 86_400_000, `expiry ${rows[0]!.expiresAt} is 90 days after startup`);
   } finally {
     await host.stop();
   }
@@ -73,6 +119,10 @@ test("readConfig validates the push access token file", () => {
     assert.equal(defaults?.events.includes("turn-finished"), false);
     assert.equal(defaults?.events.includes("exited"), false);
     assert.equal(readConfig(write({ enabled: false })).config.push?.enabled, false);
+    assert.equal(defaults?.registrationDays, 90);
+    assert.equal(readConfig(write({ enabled: false, registrationDays: 7 })).config.push?.registrationDays, 7);
+    assert.throws(() => readConfig(write({ enabled: false, registrationDays: 6 })));
+    assert.throws(() => readConfig(write({ enabled: false, registrationDays: 366 })));
     assert.throws(() => readConfig(write({ enabled: false, acessTokenFile: "/x" })));
   } finally {
     rmSync(root, { recursive: true, force: true });

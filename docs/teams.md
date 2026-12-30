@@ -3229,7 +3229,7 @@ The sealed host ledger records measured OpenCode token usage. Configure a `usage
 
 - **Prices** are USD per million tokens, keyed `provider/model`. `cacheRead` and `cacheWrite` default to the `input` price. Reasoning tokens bill at the `output` price.
 - **Catalog** prices cover DeepSeek Flash/V4 Pro and Meta Muse Spark/Contributor/Wonder, dated 2026-10-19, and Gemini 4 Hydrogen through Antigravity, estimated on 2026-12-02. DeepSeek weekday UTC peak windows are priced at twice the off-peak rate; Chinese public holidays are not modelled. Configured prices take precedence over the catalog, then OpenCode-reported cost is used. Each catalog entry records its source URL and date.
-- **Accounts** map provider/model globs to a metered or subscription account. `planUsd` is the configured fixed monthly fee. An owner can override a subscription account's fee; the override is stored in sealed host state and takes precedence over the config default. Account views include `planSource: "owner"` for an active override or `"config"` for a configured fee; the marker is omitted when neither supplies a fee. Resetting an override restores the config default. The DeepSeek balance key is read once from an absolute `apiKeyFile`; it is never logged or returned to clients. The host refreshes the balance every 15 minutes at most, and an owner's refresh request runs once a minute at most. After a failed refresh the last good balance stays, marked stale. Meta has no balance in this view; other balances show `—` unless supplied by an official provider API.
+- **Accounts** map provider/model globs to a metered or subscription account. `planUsd` is the configured fixed monthly fee. An owner can override a subscription account's fee; the override is stored in sealed host state and takes precedence over the config default. Account views include `planSource: "owner"` for an active override or `"config"` for a configured fee; the marker is omitted when neither supplies a fee. Resetting an override restores the config default. The DeepSeek balance key is read once from an absolute `apiKeyFile`; it is never logged or returned to clients. The host refreshes the balance every 15 minutes at most, and an owner's refresh request runs once a minute at most. After a failed refresh the last good balance stays, marked stale. Meta has no balance in this view; other balances show `-` unless supplied by an official provider API.
 - **Budgets** are per provider, in USD, with a `day`, `week`, or `month` period. Periods are UTC, weeks start on Monday, and the period defaults to `month`.
 
 Every total carries an unpriced count. Clients mark incomplete priced totals with `≥` and do not turn missing usage or price into a zero-cost claim.
@@ -4527,11 +4527,12 @@ kinds:
   landing by a merge commit whose second parent is the run's reviewed head: the
   run's commits sit behind that parent, so a commit before it counts.
 - `owner`: direction the owner added with `infinite signal add`.
-- `ci-failure`: a failed CI check, with its workflow, check name and branch, and
-  the commit or run when known. The inbox accepts and stores this kind, but
-  nothing in the host records one yet.
+- `ci-failure` records a failed check at the current scanned head of the base
+  branch when the owner enables [CI signals](#ci-signals). The signal names
+  the workflow, check, branch and commit. It names the run if the scan
+  attributed the landing to one.
 
-Only the owner can add a signal, and only owner signals carry text. The host
+Only the owner can add an `owner` signal. Only these signals carry text. The host
 never copies text from a commit, a pull request, an issue, or an agent into a
 signal. Scan signals hold commit and run IDs only.
 
@@ -4544,7 +4545,7 @@ oldest go first. A reader whose place is older than the oldest kept signal
 continues from that signal. Signals live in the evidence store. While the
 store is unavailable, nothing is recorded and readers wait.
 
-Each signal has a key from its source: a request ID, a ledger ID, or a commit.
+Each source supplies a request ID, ledger ID, commit or CI attempt key.
 The host records one key once per project and kind, and remembers the key for
 the full 30 days, also after the 20,000 limit removed the signal itself. A
 repeat within 30 days records nothing. After 30 days the same key is a new
@@ -4566,6 +4567,64 @@ Engaging also pauses the running work in scope through each item's own pause pat
 `infinite halt off --host` or `--project PROJECT_ID` releases it. The gate lifts first. Then each marked item that is still paused, and that the owner did not change during the halt, resumes in reverse order under the same rules as the owner's resume. A team run resumes with a fresh plan, except a run the halt paused where it waited for input, or whose answered member had not started yet: that run continues its revision, its open questions are still there, a queued replacement that carries an answer stays queued and starts after the release with that answer, and an answer given during the halt starts the requesting member's next attempt. An item that those rules refuse stays paused and says why, for example a team whose members are still stopping, a team that needs workspace reconciliation, a goal or mission past its deadline, or a standing goal whose project is no longer autonomous. A standing goal has no deadline of its own, so a halt that outlasts its last cycle's time window does not end it: on release it returns to its cadence. A mission whose time limit passed during the halt is blocked at its time limit and stays blocked; extend it to continue (see [missions](missions.md)). Resume it when it is ready. A host halt and a project halt are independent: an item resumes only when no remaining halt covers it, and otherwise it moves to the remaining halt. `--keep-paused` lifts the gate and resumes nothing; each marked item, and each run that a marked goal or mission paused, then says that the owner kept it paused. A run paused where it waited stays that way, so it still takes an answer, and the owner's later resume continues where it waited. Whenever a release leaves a goal or mission paused, the runs it paused show the goal's or mission's new reason instead of the halt's.
 
 Engage and release are idempotent by request ID. Engaging a scope that is already halted, or releasing one that is not, changes nothing and returns the current state. The halt is recorded in `halt.sealed` in the host state directory with its time, reason, and the owner device that engaged it. A restart keeps it, and a restart in the middle of a pause or resume pass finishes that pass without repeating what was done. If the host cannot read the record, it treats the whole host as halted and refuses every change to the halt until the record can be read; it checks again every minute. Once the record can be read again, any pause or resume pass it holds as unfinished runs before the next change to the halt. When the record cannot be restored, removing that file on the host clears every halt at the next check; nothing resumes, so resume each paused item yourself. A second file, `halt-epochs.sealed`, holds the halt epochs that the permission agent reads: every engage and release renews the epoch of its scope, so a verdict reached before a halt or its release is never delivered after it. Restoring or removing `halt.sealed` leaves it as it is. Do not restore it from a copy; removing it makes the permission agent retire every verdict not yet delivered. A Git read that runs outside a team operation, such as the first evidence read for a permission request, has no abort signal, so a halt does not interrupt it. A halt never infers completion and approves nothing. `infinite halt` lists every halted scope; add `--json` for the full view.
+
+## CI signals
+
+The host accepts CI reports only when the owner adds `ciSignals` to the host
+configuration. The project must follow GitHub. The host reads the repository
+and base branch from the project's current enrollment. The [main check](#main-check)
+runs separately. It never writes a project signal, and CI ingestion never
+reads its results.
+
+```json
+{
+  "ciSignals": {
+    "projects": [{
+      "projectId": "example",
+      "checks": [{ "workflow": "cloud-revision", "checkName": "verify" }],
+      "producers": [{
+        "id": "worker",
+        "secretFile": "ABSOLUTE_SECRET_FILE",
+        "enrollmentSha256": "ENROLLMENT_DIGEST_64_HEX"
+      }]
+    }]
+  }
+}
+```
+
+List 1 to 16 distinct workflow and check name pairs per project. List up to
+four producers, or use an empty array for owner reports alone. The host
+refuses reports by default when agents share its account. Review the
+[producer trust rules](security.md#ci-report-producers) before enabling a
+producer or changing `allowSameIdentity`.
+
+A producer signs `POST /ci/v1/report`. An owner device can send the same
+report without the enrollment digest to `POST /api/projects/:id/ci-signals`.
+Only a completed check with `conclusion` set to `failure` and `failureClass`
+set to `check-failed` can add a signal. The host ignores infrastructure
+errors and results for older commits. If the scan has yet to see the commit,
+the caller gets HTTP 409 and should retry after 60 seconds.
+
+The host records one failure per check and commit. By default it waits
+30 minutes between signals for a check and holds the check after three
+consecutive recorded failures. Set `minGapMinutes` from 0 to 1440 and
+`maxConsecutive` from 1 to 10 under `ciSignals` to change these limits.
+HTTP 429 gives the remaining wait in `retryAfterSeconds`. A success at the
+current head clears the streak and hold. An owner can also post
+`{ "requestId": "UUID", "workflow": "cloud-revision", "checkName": "verify" }`
+to `/api/projects/:id/ci-signals/reset`. Reuse the request ID on retries.
+Neither reset shortens the wait or permits a second signal for the same commit.
+
+The owner's `GET /api/projects/:id/ci-signals` shows the trust mode, producer
+readiness, scanned head, check streaks and holds, and the newest 50 outcomes.
+A hold sends no push. The host keeps reports for up to 30 days and retains
+at most 2,000 after each sweep. Removing a check from the configuration
+removes its CI state at the next startup.
+
+A report starts no agent. A halt still allows recording. A standing goal or
+routine with `wakeOn: ["ci-failure"]` skips failures attributed to its own
+runs. It applies its usual wake rules to other failures, including those
+without a known run.
 
 ## Main check
 

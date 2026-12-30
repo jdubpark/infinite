@@ -5,6 +5,7 @@ import { GoalService } from "../packages/host/src/goals.js";
 import { createGoalSchema, parseCreateGoal, type CreateGoal, type GoalCycle, type ProductGoal } from "../packages/host/src/goal-types.js";
 import { unresolvedOperation } from "../packages/host/src/goal-standing.js";
 import { createRoutineSchema } from "../packages/host/src/routine-types.js";
+import { RoutineService } from "../packages/host/src/routines.js";
 import { TeamError, type TeamService } from "../packages/host/src/teams.js";
 import { emptyUsage } from "../packages/host/src/team-usage.js";
 import { createTeamSchema, teamGoalContextSchema, type CreateTeam, type TeamGoalContext, type TeamLineup, type TeamView } from "../packages/host/src/team-types.js";
@@ -354,6 +355,103 @@ test("a host signal starts the next cycle once before its cadence; the goal's ow
   advance(1440);
   const fourth = await until(() => teams.launches[3], Boolean);
   assert.equal(fourth.context.cycle, 4, "With the inbox unreadable, the cadence still starts cycles");
+});
+
+function ciInbox() {
+  const items: ProjectSignal[] = [];
+  const reader: SignalReader = {
+    head: () => items.length,
+    after: (projectId, seq, options) => items.filter(item => item.projectId === projectId && item.seq > seq
+      && (!options?.kinds || options.kinds.includes(item.kind))),
+  };
+  const add = (...runIds: string[]) => {
+    const id = randomUUID();
+    runIds.sort();
+    items.push({ id, seq: items.length + 1, projectId: "fixture", key: id, at: new Date().toISOString(), kind: "ci-failure",
+      workflow: "verify", checkName: "lint", branch: "main", commit: String(items.length + 1).repeat(40),
+      ...(runIds.length ? { runId: runIds[0] } : {}), ...(runIds.length > 1 ? { runIds } : {}) });
+    return id;
+  };
+  return { reader, add };
+}
+
+test("a standing goal skips its own CI failure and queues an unattributed failure", async t => {
+  const { goals, teams } = fixture(t);
+  const inbox = ciInbox();
+  goals.useSignals(inbox.reader);
+  const created = await goals.create(standing({}, 1440, ["ci-failure"]));
+  goals.start();
+  const first = await until(() => teams.launches[0], Boolean);
+  inbox.add(first.request.requestId);
+  teams.settle(first.request.requestId, "ready-for-review");
+  const settled = await until(() => goals.get(created.id), goal => goal.signalCursor === 1 && !goal.activeTeamId);
+  assert.equal(settled.pendingWake, undefined);
+  const id = inbox.add();
+  const waiting = await until(() => goals.get(created.id), goal => goal.signalCursor === 2);
+  assert.deepEqual(waiting.pendingWake?.signals.map(signal => signal.id), [id]);
+});
+
+test("both originating standing goals skip a shared CI failure while an unrelated goal wakes", async t => {
+  const { goals, teams, advance } = fixture(t);
+  const inbox = ciInbox();
+  goals.useSignals(inbox.reader);
+  const created = await Promise.all([1, 2, 3].map(() => goals.create(standing({}, 1440, ["ci-failure"]))));
+  goals.start();
+  const runs = await Promise.all(created.map(async goal => {
+    const active = await until(() => goals.get(goal.id), value => !!value.activeTeamId);
+    teams.settle(active.activeTeamId!, "ready-for-review");
+    await until(() => goals.get(goal.id), value => !value.activeTeamId);
+    return active.activeTeamId!;
+  }));
+  advance(10);
+  const id = inbox.add(runs[0], runs[1]);
+  const woken = await until(() => goals.get(created[2].id), goal => goal.cycles.length === 2);
+  assert.deepEqual(woken.cycles[1].wake?.signalIds, [id]);
+  for (const origin of created.slice(0, 2)) {
+    const goal = await until(() => goals.get(origin.id), value => value.signalCursor === 1);
+    assert.equal(goal.pendingWake, undefined);
+    assert.equal(goal.cycles.length, 1);
+  }
+});
+
+test("both originating routines skip a shared CI failure and queue an unattributed failure", async t => {
+  const { f, goals, teams } = fixture(t);
+  const inbox = ciInbox();
+  const routines = new RoutineService(f.config, f.key, goals, {
+    isProjectBusy: async () => false,
+    startGoal: (request, admit) => goals.create(request, admit),
+  });
+  try {
+    routines.useSignals(inbox.reader, ids => ids.flatMap(id => goals.get(id).cycles.map(cycle => cycle.teamId)));
+    const { standing: _shape, requestId: _requestId, ...template } = standing();
+    const create = () => routines.create({ requestId: randomUUID(), goal: { ...template, maxRuns: 1 }, wakeOn: ["ci-failure"],
+      startsAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 120 * minute).toISOString(), intervalMinutes: 60, maxOccurrences: 2 });
+    const created = await create();
+    goals.start();
+    await routines.tick();
+    const goalId = routines.get(created.id).activeGoalId;
+    assert.ok(goalId);
+    const first = await until(() => teams.launches[0], Boolean);
+    await until(() => goals.get(goalId), goal => goal.cycles.some(cycle => cycle.teamId === first.request.requestId));
+    inbox.add(first.request.requestId);
+    await routines.tick();
+    assert.equal(routines.get(created.id).signalCursor, 1);
+    assert.equal(routines.get(created.id).pendingWake, undefined);
+    const second = await create();
+    await routines.tick();
+    const otherGoal = routines.get(second.id).activeGoalId;
+    assert.ok(otherGoal);
+    const other = await until(() => goals.get(otherGoal), goal => goal.cycles.length === 1);
+    inbox.add(first.request.requestId, other.cycles[0].teamId);
+    await routines.tick();
+    for (const origin of [created, second]) {
+      assert.equal(routines.get(origin.id).signalCursor, 2);
+      assert.equal(routines.get(origin.id).pendingWake, undefined);
+    }
+    const id = inbox.add();
+    await routines.tick();
+    for (const origin of [created, second]) assert.deepEqual(routines.get(origin.id).pendingWake?.signals.map(signal => signal.id), [id]);
+  } finally { await routines.close(); }
 });
 
 test("signals that arrive together start one cycle, and a cadence start with the inbox unreadable leaves a half-read batch waiting", async t => {

@@ -7,6 +7,7 @@ import { localDraftStore } from "../packages/host/src/client-draft-store.js";
 import { runWorkbenchLoop } from "../packages/tui/src/runtime/runner.js";
 import { decisionTargetKey } from "../packages/tui/src/state/decision-queue.js";
 import type { QueueDecision, WorkbenchState } from "../packages/tui/src/state/types.js";
+import { openPanels, SESSION, team, TEAM_A } from "./fixtures/tui-panels.js";
 import { makeMockApi, MockTtyInput, MockTtyOutput, waitForCondition } from "./fixtures/tui-runtime.js";
 
 const escape = "\x1b[27u";
@@ -23,7 +24,8 @@ const second = question("second", "Which day?");
 
 async function answerFirstThenDraftSecond(t: TestContext) {
   const directory = mkdtempSync(join(tmpdir(), "draft-owner-"));
-  const store = (scope: string) => localDraftStore(join(directory, "client.json"), { origin: "http://127.0.0.1", token: "fixture-token", sessionId: scope, projectId: "repo" }, () => {});
+  let projectId = "repo";
+  const store = (scope: string) => localDraftStore(join(directory, "client.json"), { origin: "http://127.0.0.1", token: "fixture-token", sessionId: scope, projectId }, () => {});
   const [stdin, stdout, abort] = [new MockTtyInput(), new MockTtyOutput(120, 36), new AbortController()];
   const replies: { settle: (value: unknown) => void; refuse: (error: Error) => void }[] = [];
   const mock = makeMockApi({
@@ -50,6 +52,7 @@ async function answerFirstThenDraftSecond(t: TestContext) {
   await shows("Wait for Monday");
   return {
     replies, close, shows, send, move,
+    useProject: (id: string) => { projectId = id; },
     state: () => state!,
     posts: () => mock.requests.filter(request => request.method === "POST").map(request => ({ path: request.path, ...request.body as { requestId: string; text: string } })),
     stored: (decision: QueueDecision) => {
@@ -71,9 +74,20 @@ test("a delivered answer clears its own draft and leaves the draft the owner is 
   assert.deepEqual(ui.stored(second), ["draft", "Wait for Monday"]);
 });
 
+test("a delivered answer clears its draft where it was saved, also when the project of its session has changed", async t => {
+  const ui = await answerFirstThenDraftSecond(t);
+  ui.useProject("other");
+  ui.replies[0]!.settle({ state: "delivered", result: "closed", seq: 3 });
+  await waitForCondition(() => ui.state().statusMessage === "Answer submitted.");
+  await ui.close();
+  ui.useProject("repo");
+  assert.equal(ui.stored(first), undefined);
+  assert.deepEqual(ui.stored(second), ["draft", "Wait for Monday"]);
+});
+
 for (const [name, reply] of [
   ["left open", (ui: Workbench) => ui.replies[0]!.settle({ state: "delivered", result: "still-open", seq: 3 })],
-  ["refused", (ui: Workbench) => ui.replies[0]!.refuse(Object.assign(new Error("The request changed."), { status: 409 }))],
+  ["refused", (ui: Workbench) => ui.replies[0]!.refuse(Object.assign(new Error("Control changed or expired. This input was not sent."), { status: 409, code: "control-lost" }))],
 ] as const) {
   test(`an answer ${name} after the owner moved on can be edited and sent again`, async t => {
     const ui = await answerFirstThenDraftSecond(t);
@@ -105,3 +119,42 @@ test("an unconfirmed answer stays locked until its retry is confirmed, also when
   assert.equal(ui.stored(first), undefined);
   assert.deepEqual(ui.stored(second), ["draft", "Wait for Monday"]);
 });
+
+for (const [key, name] of [["\x18", "discarded"], ["\x12", "marked unsent"]] as const) {
+  test(`a steer that is ${name} before the team's revision is known is never sent`, async t => {
+    const lookups: (() => void)[] = [];
+    let steering = false;
+    const run = team(TEAM_A, "Draft the parser", "running");
+    const ui = await openPanels(t, {
+      view: { kind: "team", teamId: TEAM_A, tab: "overview" },
+      get: path => path !== `/teams/${TEAM_A}` ? undefined : steering ? new Promise(resolve => { lookups.push(() => resolve(run)); }) : run,
+    });
+    await ui.shows("Draft the parser");
+    ui.send("iKeep the API stable");
+    steering = true;
+    ui.send("\r");
+    await waitForCondition(() => lookups.length === 1);
+    ui.send(key);
+    lookups[0]!();
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.deepEqual(ui.requests.filter(request => request.method === "POST"), []);
+  });
+
+  test(`a message cannot be ${name} while its request is on the way`, async t => {
+    let refuse: (error: Error) => void = () => {};
+    const ui = await openPanels(t, {
+      view: { kind: "session", sessionId: SESSION.id, tab: "chat" }, get: path => path === `/sessions/${SESSION.id}` ? SESSION : undefined,
+      post: () => new Promise((_, reject) => { refuse = reject; }),
+    });
+    const posts = () => ui.requests.filter(request => request.method === "POST").map(request => (request.body as { requestId: string }).requestId);
+    ui.send("Run the checks\r");
+    await waitForCondition(() => posts().length === 1);
+    ui.send(key);
+    assert.equal(ui.state().statusMessage, "The host has not answered yet. This message stays locked until it does.");
+    refuse(new Error("Connection lost"));
+    await waitForCondition(() => Object.values(ui.state().mutations.entries)[0]?.state === "uncertain");
+    ui.send("\r");
+    await waitForCondition(() => posts().length === 2);
+    assert.equal(posts()[1], posts()[0]);
+  });
+}

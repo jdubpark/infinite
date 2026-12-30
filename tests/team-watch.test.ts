@@ -56,11 +56,12 @@ test("the team summary prefers the coordinator brief and lists the live member f
   assert.equal(chooseTeamBrief([{ sessionId: "s-pm", status: pending }], "s-pm")?.status.state, "pending");
 });
 
-test("the coordinator is among the six Briefs that a client reads, wherever the host lists it", () => {
+test("the coordinator is among the six Briefs that a client reads, wherever the host lists it and also when it has finished", () => {
   const workers = Array.from({ length: 7 }, (_, index) => ({ memberId: `w${index}`, sessionId: `s-w${index}`, role: "implementer", revision: 2, title: `Task ${index}`, status: "running" }));
-  const read = teamBriefMembers({ revision: 2, members: [...workers, ...team.members] });
-  assert.equal(read.length, 6);
-  assert.equal(read[0]?.memberId, "pm");
+  for (const status of ["running", "reported"]) {
+    const read = teamBriefMembers({ revision: 2, members: [...workers, ...team.members.map(member => member.memberId === "pm" ? { ...member, status } : member)] });
+    assert.deepEqual(read.map(member => member.memberId), ["pm", "impl", "w0", "w1", "w2", "w3"], status);
+  }
   assert.deepEqual(teamBriefMembers({ revision: 3, members: team.members }).map(member => member.memberId), ["pm", "impl", "old"]);
 });
 

@@ -46,6 +46,7 @@ export type SwarmTeam = {
   usage?: { total: SwarmUsage; unmeasuredMembers?: number };
   workers?: { limit: number; max: number; running: number; ready: number };
   waitReasons?: SwarmWaitReason[];
+  held?: boolean;
   reason?: string;
 };
 export type SwarmMission = {

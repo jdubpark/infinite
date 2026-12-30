@@ -1,20 +1,34 @@
 import { currentDeepView } from "../state/store.js";
 import type { LiveUpdate, SystemSubTab, WorkbenchApi, WorkbenchState } from "../state/types.js";
-import type { InspectorDataBundle, SessionDetailData, TeamInspectorData } from "../views/inspector-helpers.js";
+import type {
+  InspectorDataBundle, RepositoryBriefData, SessionDetailData, SystemUnderstandingData, TeamInspectorData, TeamMemberView,
+} from "../views/inspector-helpers.js";
+import { loadChat, type ChatData } from "./chat-loader.js";
 import {
-  mapFiles, mapFuse, mapHalt, mapPermissionLog, mapPermissionStatus, mapProjectUsage, mapSession, mapUsage,
+  mapBehaviors, mapBrief, mapFiles, mapFuse, mapHalt, mapPermissionLog, mapPermissionStatus, mapProjectUsage, mapRepositoryBrief, mapSession,
+  mapUnderstanding, mapUsage,
 } from "./detail-mapping.js";
-import { asRecord, asString, mapRawTeamToInspectorData, readErrorText } from "./runner-helpers.js";
+import { asNumber, asRecord, asString, mapRawTeamToInspectorData, readErrorText, readHttpErrorStatus } from "./runner-helpers.js";
 
 const INSPECTOR_REST_MS = 2_000;
 const SYSTEM_REST_MS = 10_000;
+const UNDERSTANDING_REST_MS = 60_000;
+const BRIEF_WRITE_MS = 180_000;
+const OMITTED_BRIEF_READS = 8;
+
+export interface TeamBriefRules {
+  readonly members: (team: TeamInspectorData) => readonly TeamMemberView[];
+  readonly choose: <Row extends { readonly sessionId: string; readonly status: object }>(team: TeamInspectorData, rows: readonly Row[]) => Row | undefined;
+}
 
 interface Panel {
   readonly path: string;
   readonly label: string;
-  readonly into: "team" | "sessionDetail" | "usage" | "fuseHalt" | "permissions";
+  readonly into: "team" | "sessionDetail" | "briefs" | "usage" | "fuseHalt" | "permissions" | "understanding";
   readonly topics: readonly string[];
   readonly restMs: number;
+  readonly polls?: boolean;
+  readonly read?: (signal: AbortSignal, last: object | undefined) => Promise<unknown>;
   readonly map: (raw: unknown) => object | null;
 }
 
@@ -27,10 +41,13 @@ interface Slot {
   due?: boolean;
 }
 
+const briefPath = (sessionId: string) => `/sessions/${encodeURIComponent(sessionId)}/summary?status=1`;
+
 export class DetailLoader {
   private readonly slots = new Map<string, Slot>();
+  private readonly writtenSummaries = new Map<string, unknown>();
 
-  constructor(private readonly api: WorkbenchApi, private readonly onChange: () => void) {}
+  constructor(private readonly api: WorkbenchApi, private readonly onChange: () => void, private readonly teamBriefs?: TeamBriefRules) {}
 
   show(state: WorkbenchState, entryVisible: boolean): void {
     const panels = this.visiblePanels(state, entryVisible);
@@ -64,12 +81,17 @@ export class DetailLoader {
       if (data) parts[panel.into] = { ...parts[panel.into], ...data };
       if (error) problems.push(data ? `Could not refresh ${panel.label}. The last loaded data is shown. ${error}` : `Could not load ${panel.label}: ${error}`);
     }
-    const { team, sessionDetail, ...system } = parts;
-    const deep = currentDeepView(state), run = team as TeamInspectorData | undefined;
+    const { team, sessionDetail, briefs, understanding, ...system } = parts;
+    const deep = currentDeepView(state), run = team as TeamInspectorData | undefined, loaded = (briefs ?? {}) as Record<string, object>;
+    const workspace = understanding as SystemUnderstandingData | undefined, status = deep?.kind === "session" ? loaded[deep.sessionId] : undefined;
     return {
-      ...(run && deep?.kind === "team" && run.id === deep.teamId ? { team: run } : {}),
-      ...(sessionDetail && deep?.kind === "session" ? { sessionDetail: { ...sessionDetail, sessionId: deep.sessionId } } : {}),
-      system,
+      ...(run && deep?.kind === "team" && run.id === deep.teamId ? { team: { ...run, brief: this.teamBrief(run, loaded) } } : {}),
+      ...(sessionDetail && deep?.kind === "session"
+        ? { sessionDetail: { ...sessionDetail, sessionId: deep.sessionId, ...(status ? { brief: mapBrief(status) } : {}) } } : {}),
+      system: {
+        ...system,
+        ...(workspace ? { understanding: { ...workspace, repositories: workspace.repositories?.map(repository => ({ ...repository, ...loaded[repository.id] })) } } : {}),
+      },
       ...(problems.length > 0 ? { notice: problems.join(" · ") } : {}),
     };
   }
@@ -77,6 +99,75 @@ export class DetailLoader {
   clear(): void {
     for (const slot of this.slots.values()) this.stop(slot);
     this.slots.clear();
+  }
+
+  async refreshBrief(state: WorkbenchState, signal: AbortSignal): Promise<string> {
+    const deep = currentDeepView(state), { team, sessionDetail } = this.data(state);
+    const shown = deep?.kind === "team" ? team?.brief : sessionDetail?.brief;
+    const sessionId = deep?.kind === "session" ? deep.sessionId : shown?.sessionId;
+    if (!sessionId) return shown?.error ?? "The Brief is not loaded. Open the Brief tab, then refresh it.";
+    if (shown?.earlierRevision) return `${shown.earlierRevision} No agent of the current revision has a session that can write one.`;
+    const summary = await this.api.json<unknown>(`/sessions/${encodeURIComponent(sessionId)}/summary?after=0`, undefined, signal, undefined, undefined, BRIEF_WRITE_MS);
+    const written = { state: "ready", summary }, brief = mapBrief(written), slot = this.slots.get(briefPath(sessionId));
+    if (!brief.summary) {
+      return asNumber(asRecord(summary)?.messages) === 0 ? "This session has no recorded activity, so the host wrote no Brief." : "The host returned no Brief.";
+    }
+    this.writtenSummaries.set(sessionId, summary);
+    if (slot) {
+      slot.data = { [sessionId]: written };
+      this.start(slot);
+      this.onChange();
+    }
+    if (brief.sessionSummary) return "This host returned a session summary. It wrote no repository Brief.";
+    return brief.generatedAt === shown?.generatedAt ? "The Brief is unchanged." : "Brief refreshed.";
+  }
+
+  private teamBrief(team: TeamInspectorData, loaded: Record<string, object>): RepositoryBriefData | undefined {
+    const members = this.teamBriefs?.members(team);
+    if (members?.length === 0) return { state: "unavailable", error: "No agent of this team has a session yet." };
+    const settled = members?.every(({ sessionId = "" }) => {
+      const slot = this.slots.get(briefPath(sessionId));
+      return slot?.data || slot?.error;
+    });
+    if (!members || !settled) return undefined;
+    const rows = members.flatMap(({ sessionId = "", role, revision }) => loaded[sessionId] ? [{ sessionId, role, revision, status: loaded[sessionId] }] : []);
+    const chosen = this.teamBriefs!.choose(team, rows);
+    return chosen && {
+      ...mapBrief(chosen.status), sessionId: chosen.sessionId, authorRole: chosen.role,
+      ...(chosen.revision !== team.revision ? { earlierRevision: `This Brief is from revision ${chosen.revision}. The team is at revision ${team.revision}.` } : {}),
+    };
+  }
+
+  private briefPanel(sessionId: string, label: string): Panel {
+    return {
+      path: briefPath(sessionId), label, into: "briefs", topics: ["sessions"], restMs: SYSTEM_REST_MS, polls: true,
+      map: raw => {
+        const status = asRecord(raw);
+        if (!status) throw new Error("The host returned no Brief status.");
+        return { [sessionId]: status.state === "unavailable" ? { summary: this.writtenSummaries.get(sessionId), ...status } : status };
+      },
+    };
+  }
+
+  private understandingPanels(projectId: string | null): Panel[] {
+    if (!projectId) return [];
+    const base = `/project-groups/${encodeURIComponent(projectId)}/understanding`;
+    const common = { topics: [], restMs: UNDERSTANDING_REST_MS, polls: true };
+    const repositories = (this.slots.get(base)?.data as SystemUnderstandingData | undefined)?.repositories ?? [];
+    return [
+      { ...common, path: base, label: "Understanding", into: "understanding", map: mapUnderstanding },
+      { ...common, path: `${base}/behaviors`, label: "the behavior checks", into: "understanding", map: mapBehaviors },
+      ...repositories.filter(repository => repository.omitted).slice(0, OMITTED_BRIEF_READS).map(({ id, name }): Panel => {
+        const path = `${base}/brief?repository=${encodeURIComponent(id)}`;
+        return {
+          ...common, path, label: `the Brief of ${name}`, into: "briefs", map: raw => ({ [id]: raw ? mapRepositoryBrief(raw) : { omitted: false } }),
+          read: signal => this.api.json<unknown>(path, undefined, signal).catch(error => {
+            if (readHttpErrorStatus(error) === 404) return null;
+            throw error;
+          }),
+        };
+      }),
+    ];
   }
 
   private visiblePanels(state: WorkbenchState, entryVisible: boolean): Panel[] {
@@ -87,6 +178,8 @@ export class DetailLoader {
         path, label: "the team", into: "team", topics: ["teams"], restMs: INSPECTOR_REST_MS,
         map: raw => mapRawTeamToInspectorData(raw, deep.teamId),
       };
+      const team = this.slots.get(path)?.data as TeamInspectorData | undefined;
+      if (deep.tab === "brief" && team) return [run, ...(this.teamBriefs?.members(team) ?? []).map(member => this.briefPanel(member.sessionId ?? "", `the Brief of ${member.title}`))];
       return entryId ? [run, {
         path: `${path}/entries/${encodeURIComponent(entryId)}`, label: "the entry", into: "team", topics: [], restMs: INSPECTOR_REST_MS,
         map: raw => ({ entryDetails: { [entryId]: { entryId, body: asRecord(raw)?.body } } }),
@@ -95,7 +188,12 @@ export class DetailLoader {
     if (deep?.kind === "session") {
       const path = `/sessions/${encodeURIComponent(deep.sessionId)}`;
       const own: Panel = { path, label: "the session", into: "sessionDetail", topics: ["sessions"], restMs: INSPECTOR_REST_MS, map: raw => ({ session: mapSession(raw) }) };
-      const session = (this.slots.get(path)?.data as SessionDetailData | undefined)?.session ?? state.sessions.items.find(item => item.id === deep.sessionId);
+      const loaded = (this.slots.get(path)?.data as SessionDetailData | undefined)?.session, session = loaded ?? state.sessions.items.find(item => item.id === deep.sessionId);
+      if (deep.tab === "brief") return [own, this.briefPanel(deep.sessionId, "the Brief")];
+      if (deep.tab === "chat" && loaded) return [own, {
+        path: `${path}/messages`, label: "the chat", into: "sessionDetail", topics: ["sessions"], restMs: INSPECTOR_REST_MS, polls: true, map: asRecord,
+        read: (signal, last) => loadChat(this.api, loaded, `${path}/messages`, signal, last as ChatData | undefined),
+      }];
       return deep.tab === "files" && session && session.executionLocation !== "laptop" ? [own, {
         path: `/projects/${encodeURIComponent(session.projectId)}/files?limit=200`, label: "the project files", into: "sessionDetail", topics: [], restMs: INSPECTOR_REST_MS, map: mapFiles,
       }] : [own];
@@ -118,7 +216,7 @@ export class DetailLoader {
         read("/permissions/status", "the permission agent", "permissions", mapPermissionStatus),
         ...(state.role === "owner" ? [read("/permissions/log?limit=100", "the decision log", "permissions", mapPermissionLog)] : []),
       ],
-      understanding: [],
+      understanding: this.understandingPanels(state.activeProjectId),
     };
     return tabs[state.system.tab];
   }
@@ -142,10 +240,11 @@ export class DetailLoader {
       slot.abort = undefined;
       slot.rest = setTimeout(() => {
         slot.rest = undefined;
-        if (slot.due) this.start(slot);
+        if (slot.due || slot.panel.polls) this.start(slot);
       }, slot.panel.restMs);
       this.onChange();
     };
-    this.api.json<unknown>(slot.panel.path, undefined, abort.signal).then(slot.panel.map).then(data => settle(data), error => settle(undefined, readErrorText(error)));
+    const read = slot.panel.read?.(abort.signal, slot.data) ?? this.api.json<unknown>(slot.panel.path, undefined, abort.signal);
+    read.then(slot.panel.map).then(data => settle(data), error => settle(undefined, readErrorText(error)));
   }
 }

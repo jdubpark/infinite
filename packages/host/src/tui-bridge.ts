@@ -16,6 +16,7 @@ import type {
   XtermPreviewHandlers,
   XtermPreviewSource,
 } from "@infinite/tui";
+import { chooseTeamBrief, summaryMember, teamBriefMembers } from "@infinite/attention";
 import { createClientApi, originOf, requireDirect, type ClientApi, type ClientConfig, type ClientTransport } from "./client-api.js";
 import { localDraftStore } from "./client-draft-store.js";
 import { attachNativeCodex } from "./client-native.js";
@@ -26,6 +27,11 @@ import { boundTeamProject } from "./team-cli.js";
 import type { Session } from "./types.js";
 
 type CliOptions = Record<string, string | boolean>;
+
+export const teamBriefs: NonNullable<RunWorkbenchOptions["teamBriefs"]> = {
+  members: teamBriefMembers,
+  choose: (team, rows) => chooseTeamBrief(rows, summaryMember(team)?.sessionId),
+};
 
 type MeResponse = {
   role?: string;
@@ -475,6 +481,7 @@ export async function launchWorkbench(options: LaunchWorkbenchOptions): Promise<
     mouse: options.mouse ?? true,
     env: options.env ?? process.env,
     draftStoreFactory,
+    teamBriefs,
     onPtyHandoff,
     onTeamPull,
     ...(previewSource ? { previewSource } : {}),

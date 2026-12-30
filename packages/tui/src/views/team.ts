@@ -673,10 +673,6 @@ export function renderTeamView(grid: CellGrid, rect: Rect, ctx: InspectorRenderC
   else if (tab === "overview") renderTeamOverviewTab(grid, bodyRect, team, ctx);
   else if (tab === "live") renderTeamLiveAgentsTab(grid, bodyRect, team, ctx);
   else if (tab === "brief") {
-    drawBriefWithHonestyFooter(grid, bodyRect, team.brief, ctx.theme, {
-      collapsedSections: team.collapsedBriefSections,
-      scrollOffset: team.scrollOffset,
-      nowMs: ctx.nowMs,
-    });
+    drawBriefWithHonestyFooter(grid, bodyRect, team.brief, ctx, team.collapsedBriefSections);
   } else renderTeamChecksTab(grid, bodyRect, team, ctx);
 }

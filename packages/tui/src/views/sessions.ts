@@ -437,12 +437,17 @@ function renderSessionChatTab(
   grid: CellGrid,
   rect: Rect,
   detail: SessionDetailData | undefined,
-  theme: ThemeTokens,
+  ctx: InspectorRenderContext,
 ): void {
   if (rect.width <= 0 || rect.height <= 0) return;
+  const { theme } = ctx;
   const innerW = Math.max(1, rect.width - 2);
-  const source = detail?.messageSource ?? "recording";
-  const messages = detail?.messages ?? [];
+  const messages = detail?.messages;
+  if (!messages) {
+    drawText(grid, rect.x + 1, rect.y, pendingText(ctx), theme.styles.muted, innerW);
+    return;
+  }
+  const source = detail.messageSource ?? "recording";
 
   const sourceBadge = source === "transcript" ? "[TRANSCRIPT]" : "[RECORDING]";
   const sourceDesc =
@@ -475,8 +480,12 @@ function renderSessionChatTab(
 
   const lines: StyledLine[] = [];
   if (messages.length === 0) {
-    lines.push(makeTextLine("No chat messages recorded yet for this session.", theme.styles.muted));
+    const text = detail.newerUnread ? "Reading the recording…"
+      : detail.olderUnread ? "No message in the part of this conversation that is loaded. The Terminal tab shows the output."
+      : "No chat messages recorded yet for this session.";
+    lines.push(makeTextLine(text, theme.styles.muted));
   } else {
+    if (detail.olderUnread) lines.push(makeTextLine("Earlier messages may exist. They are not loaded here.", theme.styles.muted));
     for (const msg of messages) {
       if (msg.role === "tool") {
         const cleanBody = sanitizeMultiline(msg.text);
@@ -484,8 +493,7 @@ function renderSessionChatTab(
         const lineCount = Math.max(1, bodyLines.length);
         const toolName = sanitizeControlChars(msg.toolName || "Tool");
         const arg = msg.toolInputSummary ? `(${sanitizeControlChars(msg.toolInputSummary)})` : "";
-        const expanded =
-          Boolean(detail?.expandAllTools) || Boolean(detail?.expandedToolIds?.has(msg.id));
+        const expanded = ctx.state.sessions.toolsExpanded;
         const unit = lineCount === 1 ? "line" : "lines";
 
         lines.push(
@@ -544,12 +552,13 @@ function renderSessionChatTab(
           "heading",
         ),
       );
-      lines.push(...renderMarkdown(sanitizeMultiline(msg.text), innerW, theme));
+      lines.push(...renderMarkdown(sanitizeMultiline(msg.text), Math.max(1, innerW - 1), theme));
       lines.push(makeTextLine("", theme.styles.base, "blank"));
     }
+    if (detail.newerUnread) lines.push(makeTextLine("Newer messages are still loading.", theme.styles.needsYou));
   }
 
-  drawScrollablePane(grid, bodyRect, lines, detail?.scrollOffset ?? 0, theme);
+  drawScrolledPane(grid, bodyRect, lines, ctx);
 }
 
 function renderSessionTerminalTab(
@@ -829,7 +838,7 @@ export function renderSessionDetailView(
   if (bodyRect.height > 0) {
     switch (activeTab) {
       case "chat":
-        renderSessionChatTab(grid, bodyRect, detail, theme);
+        renderSessionChatTab(grid, bodyRect, detail, ctx);
         break;
       case "terminal":
         renderSessionTerminalTab(grid, bodyRect, session.id, detail, ctx);
@@ -838,11 +847,7 @@ export function renderSessionDetailView(
         renderSessionFilesTab(grid, bodyRect, known, detail, ctx);
         break;
       case "brief":
-        drawBriefWithHonestyFooter(grid, bodyRect, detail?.brief, theme, {
-          collapsedSections: detail?.collapsedBriefSections,
-          scrollOffset: detail?.scrollOffset,
-          nowMs: ctx.nowMs,
-        });
+        drawBriefWithHonestyFooter(grid, bodyRect, detail?.brief, ctx, detail?.collapsedBriefSections);
         break;
     }
   }

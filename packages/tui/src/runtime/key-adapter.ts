@@ -423,8 +423,8 @@ function adaptSubTabShortcut(state: WorkbenchState, event: KeyEvent): AdaptedRun
 function paneScrollEffect(resolved: ResolvedInputAction, state: WorkbenchState): PaneScrollEffect | null {
   const deep = currentDeepView(state);
   const board = deep?.kind === "team" && deep.tab === "board";
-  const long = deep?.kind === "team" ? deep.tab === "overview" || deep.tab === "checks"
-    : deep?.kind === "session" ? deep.tab === "files" : deep === null && state.activeWorkspace === "system";
+  const long = deep?.kind === "team" ? deep.tab !== "board" && deep.tab !== "live"
+    : deep?.kind === "session" ? deep.tab !== "terminal" : deep === null && state.activeWorkspace === "system";
   if (resolved.type === "nav.page" && (long || board)) {
     const direction = resolved.direction === "up" ? -1 : 1;
     return { kind: "pane-scroll", direction, step: "page", ...(board ? { otherwise: { type: "team-entry-move", offset: direction } } : {}) };
@@ -474,6 +474,7 @@ export function mapResolvedActionToEffects(
     case "ui.toggle-expand":
       if (deep?.kind === "team") return [{ kind: "store", action: { type: "team-toggle-detail" } }];
       if (deep?.kind === "mission") return [{ kind: "store", action: { type: "mission-toggle-detail" } }];
+      if (deep?.kind === "session" && deep.tab === "chat") return [{ kind: "store", action: { type: "sessions-toggle-tools" } }];
       return [];
     case "ui.scroll": {
       const offset: -1 | 1 = resolved.direction === "up" ? -1 : 1;

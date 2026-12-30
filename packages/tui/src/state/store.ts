@@ -328,6 +328,7 @@ export function createInitialWorkbenchState(options: InitialWorkbenchOptions = {
       statusFilter: null,
       locationFilter: null,
       activeTab: sessionTab,
+      toolsExpanded: false,
     },
     teamView,
     missionView,
@@ -697,6 +698,9 @@ export function reduceWorkbench(
         focus: action.tab === "chat" ? "composer" : "navigation",
       };
     }
+
+    case "sessions-toggle-tools":
+      return { ...state, sessions: { ...state.sessions, toolsExpanded: !state.sessions.toolsExpanded } };
 
     case "sessions-set-filters":
       return {

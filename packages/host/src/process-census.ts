@@ -57,7 +57,7 @@ export type CensusReason = "recorded-process" | "recorded-session" | "recorded-g
 export interface CensusFinding { pid: number; reason: CensusReason }
 export type CensusResult = { ok: true; findings: CensusFinding[] } | { ok: false; problem: string };
 export type ProcessIdentity = { pid: number; start: string };
-export type EarlierProcesses = "all" | readonly ProcessIdentity[];
+export type EarlierProcesses = "all" | readonly ProcessIdentity[] | ProcessTable;
 
 export const CENSUS_WRAPPER = "process-census";
 export const WITNESS_LIMIT = 4096;
@@ -232,11 +232,41 @@ export async function excuseEarlier(findings: CensusFinding[], earlier: EarlierP
 }
 async function wasEarlier(pid: number, earlier: EarlierProcesses, start: (pid: number) => Promise<string | undefined>): Promise<boolean> {
   if (earlier === "all") return true;
-  const recorded = earlier.filter(item => item.pid === pid);
+  const recorded = ("rows" in earlier ? earlier.rows : earlier).filter(item => item.pid === pid);
   if (recorded.length === 0) return false;
   let current: string | undefined;
   try { current = await start(pid); } catch { return false; }
   return current !== undefined && recorded.some(item => item.start === current);
+}
+export async function excuseForeign(findings: CensusFinding[], earlier: EarlierProcesses | undefined, table = readProcessTable, visible = inOwnNamespace, host = process.pid): Promise<CensusFinding[]> {
+  if (earlier === undefined || earlier === "all" || !("rows" in earlier) || !findings.some(finding => finding.reason === "unreadable")) return findings;
+  const read = () => table().then(({ rows }) => new Map(rows.map(row => [row.pid, row])), () => new Map<number, ProcessRow>());
+  const known = new Map(earlier.rows.map(row => [row.pid, row])), first = await read(), second = await read();
+  const same = (row: ProcessRow, before?: ProcessRow) => before?.start === row.start && before.ppid === row.ppid;
+  const lineage = (pid: number): ProcessRow[] => {
+    const chain: ProcessRow[] = [];
+    for (let row = second.get(pid); row && !chain.includes(row); row = second.get(row.ppid)) {
+      if (!same(row, first.get(row.pid))) return [];
+      chain.push(row);
+    }
+    return chain.at(-1)?.ppid === 0 ? chain : [];
+  };
+  const own = lineage(host), adopters = new Set([1, ...own.map(row => row.pid)]);
+  if (!own.length || !own.every(row => same(row, known.get(row.pid))) || !await visible("self")) return findings;
+  const kept: CensusFinding[] = [];
+  for (const finding of findings) {
+    const foreign = finding.reason === "unreadable" && lineage(finding.pid).some(row => !adopters.has(row.pid) && known.get(row.pid)?.start === row.start);
+    if (!foreign || !await visible(finding.pid)) kept.push(finding);
+  }
+  return kept;
+}
+async function inOwnNamespace(pid: number | "self"): Promise<boolean> {
+  return process.platform !== "linux" || /^NSpid:\s+\d+$/m.test(await readFile(`/proc/${pid}/status`, "utf8").catch(() => ""));
+}
+export function mergeFindings(lists: readonly (readonly CensusFinding[])[]): CensusFinding[] {
+  const byPid = new Map<number, CensusReason>();
+  for (const { pid, reason } of lists.flat()) if ((byPid.get(pid) ?? "unreadable") === "unreadable") byPid.set(pid, reason);
+  return [...byPid].map(([pid, reason]) => ({ pid, reason }));
 }
 async function censusPass(witness: ProcessWitness, directory: string, prefix?: TeamCommand, earlier?: EarlierProcesses): Promise<CensusResult> {
   let recorded: CensusFinding[];
@@ -246,13 +276,12 @@ async function censusPass(witness: ProcessWitness, directory: string, prefix?: T
     return { ok: false, problem: `process table: ${problemText(error)}` };
   }
   const parts = [await directoryCensus(directory), ...(prefix === undefined ? [] : [await prefixCensus(directory, prefix)])];
-  const byPid = new Map<number, CensusReason>();
-  for (const finding of recorded) byPid.set(finding.pid, finding.reason);
+  const lists = [recorded];
   for (const part of parts) {
     if (!part.ok) return part;
-    for (const finding of part.findings) if (!byPid.has(finding.pid)) byPid.set(finding.pid, finding.reason);
+    lists.push(part.findings);
   }
-  return { ok: true, findings: await excuseEarlier([...byPid].map(([pid, reason]) => ({ pid, reason })), earlier, processStart) };
+  return { ok: true, findings: await excuseForeign(await excuseEarlier(mergeFindings(lists), earlier, processStart), earlier) };
 }
 export interface HostProcesses {
   table(): Promise<ProcessTable>;

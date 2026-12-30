@@ -300,20 +300,22 @@ test("the answer key takes the item that the shown panel has selected", async t 
 });
 
 test("the project filter hides the runs, missions and sessions of other projects, also before the Board was read", async t => {
-  const fixture = smallSwarm(), coordinator = { memberId: randomUUID(), sessionId: randomUUID(), status: "running" as const };
+  const fixture = smallSwarm(), planning = (title: string, repository: string, seconds: number): SwarmFixture["missions"][number] => ({
+    ...heldMission(title, repository), status: "planning", createdAt: new Date(Date.now() + seconds * 1000).toISOString(),
+    coordinator: { memberId: randomUUID(), sessionId: randomUUID(), status: "running" },
+  });
   const other = { ...teamOf(fixture, "search-index"), id: "33333333-3333-4333-8333-333333333333", title: "billing-export", projectId: "repo-1" };
   fixture.teams.push(other);
-  fixture.missions = [heldMission("other-rollout"), heldMission("held-rollout", "repo-1"), { ...heldMission("new-mission", "repo-1"), status: "planning", coordinator }];
+  fixture.missions = [heldMission("other-rollout"), heldMission("held-rollout", "repo-1"), planning("other-mission", "shop-api", 1), planning("new-mission", "repo-1", 0)];
   const ui = await openSwarm(t, answer(fixture), { project: "proj-1" });
-  await ui.shows("billing-export", "held-rollout", "new-mission", "agents 5");
-  assert.ok(!/search-index|Solo sessions|other-rollout/.test(ui.screen()), ui.screen());
-  await ui.select(`team:${other.id}`, "billing-export");
-  assert.deepEqual(await ui.enter(), { kind: "team", teamId: other.id, tab: "board" });
+  await ui.shows("INSPECT · new-mission", "billing-export", "held-rollout", "agents 5");
+  assert.ok(!/search-index|Solo sessions|other-/.test(ui.screen()), ui.screen());
+  assert.deepEqual(await ui.enter(), { kind: "mission", missionId: fixture.missions[3]!.id });
   await ui.back();
   ui.send("/board all\r");
   await waitForCondition(() => ui.state().board.projectFilterId === null);
   ui.send("\x1b[51;5u");
-  await ui.shows("billing-export", "search-index", "Solo sessions", "other-rollout", "agents 10");
+  await ui.shows("billing-export", "search-index", "Solo sessions", "other-rollout", "other-mission", "agents 11");
 });
 
 test("Areas shows the paths that the plan, the recorded tool calls and Git name, and who sent no signal", async t => {
@@ -343,17 +345,23 @@ test("Areas shows the paths that the plan, the recorded tool calls and Git name,
 
 test("Areas counts two sessions with one title as two, and says how many lines it leaves out", async t => {
   const fixture = swarmFixture(Date.now()), notes = fixture.sessions.find(session => session.title === "review notes")!, twin = { ...notes, id: randomUUID() };
-  Object.assign(fixture, { teams: [], missions: [], sessions: [notes, twin] });
+  const gone = { ...notes, id: randomUUID(), title: "older host" };
+  Object.assign(fixture, { teams: [], missions: [], sessions: [notes, twin, gone] });
   fixture.sessionTouches[twin.id] = { ...fixture.sessionTouches[notes.id]!, sessionId: twin.id };
-  const ui = await openSwarm(t, answer(fixture));
+  const ui = await openSwarm(t, path => {
+    if (path.includes(gone.id)) throw Object.assign(new Error("Host returned HTTP 404."), { status: 404 });
+    return answer(fixture)(path);
+  });
   await ui.tab("areas");
-  await ui.shows("shop-web › app/checkout", "read:       SO review notes, SO review notes");
-  assert.ok(!ui.screen().includes("more lines"), ui.screen());
+  await ui.shows("no signal: 1 · SO older host", "shop-web › app/checkout", "read:       SO review notes, SO review notes");
+  assert.ok(!/more lines|reads and edits:/.test(ui.screen()), ui.screen());
 
+  Object.assign(fixture, { sessions: [notes, twin], maps: {} });
   fixture.sessionTouches[notes.id]!.files = Array.from({ length: 40 }, (_, index) => ({ path: `area-${index}/file.ts`, reads: 1, edits: 0, lastAt: notes.createdAt }));
+  fixture.sessionTouches[twin.id]!.complete = false;
   const long = await openSwarm(t, answer(fixture));
   await long.tab("areas");
-  await long.shows("… ", " more lines");
+  await long.shows("… ", " more lines", "reads and edits: Loading…");
   const shown = long.screen().match(/shop-web › /g)!.length + long.screen().match(/read: /g)!.length;
   assert.ok(long.screen().includes(`… ${82 - shown} more lines`), long.screen());
 });

@@ -17,7 +17,7 @@ import {
 } from "../render/markdown.js";
 import { currentDeepView } from "../state/store.js";
 import type { SessionSubTab, SessionSummary, WorkbenchState } from "../state/types.js";
-import { projectScope } from "./swarm-rows.js";
+import { projectFilter } from "./swarm-rows.js";
 import {
   applyStaleDim,
   clipSingleLine,
@@ -53,9 +53,9 @@ const SESSION_SUB_TABS: readonly SubTabItem[] = [
 const TOOL_CALL_LINES = 24;
 
 export function shownSessions(state: WorkbenchState): SessionSummary[] {
-  const { sessions } = state, scope = projectScope(state);
+  const { sessions } = state, inProject = projectFilter(state);
   return sessions.items.filter(item => {
-    if (!scope.project(item.projectId)) return false;
+    if (!inProject(item.projectId)) return false;
     if (sessions.providerFilter && item.provider !== sessions.providerFilter) return false;
     if (sessions.statusFilter && item.status !== sessions.statusFilter) return false;
     if (sessions.locationFilter && (item.executionLocation ?? "cloud") !== sessions.locationFilter) {

@@ -202,7 +202,7 @@ function buildUnit(args: {
 
   const terminal = TERMINAL_BY_STATUS[team.status];
   const working = STAGE_BY_STATUS[team.status] !== undefined || team.status === "needs-input" || team.status === "paused";
-  const ownerWait = !managed && team.goal === undefined && team.status === "blocked";
+  const ownerWait = team.missionId === undefined && team.goal === undefined && team.status === "blocked";
   const live = !terminal && (working || ownerWait || [...agents, ...side].some(agent => LIVE_AGENT_STATES.includes(agent.state)));
   const active = STAGE_BY_STATUS[team.status];
   const openDecisions = team.decisions.filter(decision => decision.revision === team.revision && decision.answer === undefined).length;
@@ -311,7 +311,7 @@ export function buildSwarm(input: SwarmInput): SwarmModel {
       sessionId: mission.coordinator.sessionId,
     } : undefined;
     const swarm: MissionSwarm = {
-      id: mission.id, kind: "mission", title: mission.title,
+      id: mission.id, kind: "mission", title: mission.title, repoProjectIds: mission.repoProjectIds ?? [],
       live: (coordinator !== undefined && mission.coordinator?.status !== "stopped") || units.some(unit => unit.live),
       coordinator, units, ghosts,
       waiting: 0, costUsd: mission.usage?.total.cost, createdAt: mission.createdAt,
@@ -358,7 +358,7 @@ export function buildSwarm(input: SwarmInput): SwarmModel {
   const held = input.missions
     .filter(mission => HELD_MISSION_STATUSES.includes(mission.status) && missionSwarms.get(mission.id)?.live === false)
     .sort((a, b) => timeOf(b.createdAt) - timeOf(a.createdAt) || a.id.localeCompare(b.id))
-    .map(({ id, title, status, stopReason }) => ({ id, title, status, ...(stopReason ? { stopReason } : {}) }));
+    .map(({ id, title, status, stopReason, repoProjectIds = [] }) => ({ id, title, status, repoProjectIds, ...(stopReason ? { stopReason } : {}) }));
 
   const cutoff = input.now - QUIET_WINDOW_MS;
   const quietAll = built

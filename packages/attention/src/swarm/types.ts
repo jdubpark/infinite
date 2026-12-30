@@ -49,7 +49,7 @@ export type SwarmTeam = {
   reason?: string;
 };
 export type SwarmMission = {
-  id: string; title: string; status: MissionStatus; stopReason?: "deadline";
+  id: string; title: string; status: MissionStatus; stopReason?: "deadline"; repoProjectIds?: string[];
   createdAt: string; updatedAt: string;
   coordinator?: { memberId: string; sessionId: string; status: "running" | "waiting" | "stopped" };
   subtasks: { id: string; repoProjectId: string; title: string; dependsOn: string[]; status: "queued" | "running" | "done" | "cancelled" | "blocked"; teamId?: string }[];
@@ -167,6 +167,7 @@ type SwarmBase = {
 
 export type MissionSwarm = SwarmBase & {
   kind: "mission";
+  repoProjectIds: string[];
   coordinator?: Agent;
   units: Unit[];
   ghosts: Ghost[];
@@ -195,7 +196,7 @@ export interface SwarmTotals {
 }
 export interface SwarmModel {
   live: Swarm[];
-  held: { id: string; title: string; status: MissionStatus; stopReason?: "deadline" }[];
+  held: { id: string; title: string; status: MissionStatus; stopReason?: "deadline"; repoProjectIds: string[] }[];
   quiet: QuietUnit[];
   quietOlder: number;
   totals: SwarmTotals;

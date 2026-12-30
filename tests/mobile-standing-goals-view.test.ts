@@ -219,8 +219,7 @@ describe("standing goals on the phone", () => {
     await pollUntil(page.getByText(unavailable));
     await button("Retry same request").click();
     await page.getByRole("heading", { name: objective }).waitFor();
-    assert.deepEqual(bodies(sent), [standingBody, standingBody]);
-    assert.equal(sent[1]!.requestId, sent[0]!.requestId);
+    assert.deepEqual(bodies(sent), [standingBody]);
     assert.equal(host.goals.list().length, 1);
   });
 

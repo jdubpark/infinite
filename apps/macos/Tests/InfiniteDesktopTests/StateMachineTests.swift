@@ -690,7 +690,8 @@ private actor ControlCallTracker {
             saveDraft: { _, _ in },
             clearDraftIfMatching: { _, _ in },
             sendRequest: { _, _, _ in .object([:]) },
-            closeClient: { _ in }
+            closeClient: { _ in },
+            reconcileRequest: { _, _ in throw DesktopError("Not found", code: "not-found", status: 404) }
         )
         let app = AppModel(deps: deps)
         await app.connect()

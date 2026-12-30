@@ -92,6 +92,13 @@ export const SCHEMA_V3 = [
   + "PRIMARY KEY (run_id, entry_id, target_entry_id))",
 ];
 
+export const SCHEMA_V4 = [
+  "CREATE TABLE IF NOT EXISTS blackboard_watermarks ("
+  + "run_id TEXT PRIMARY KEY, "
+  + "change_seq INTEGER NOT NULL DEFAULT 0, "
+  + "reset_seq INTEGER NOT NULL DEFAULT 0)",
+];
+
 export function migrateBlackboardSchema(tx: EvidenceTx, from: number): void {
   if (from < 1) for (const statement of SCHEMA) tx.exec(statement);
   if (from < 2) for (const statement of SCHEMA_V2) tx.exec(statement);
@@ -106,6 +113,7 @@ export function migrateBlackboardSchema(tx: EvidenceTx, from: number): void {
       + "at FROM entries ORDER BY seq ASC",
     );
   }
+  if (from < 4) for (const statement of SCHEMA_V4) tx.exec(statement);
 }
 
 export function recordEntryChange(
@@ -174,7 +182,7 @@ export function insertMemberEntryInTx(
   record: MemberPostRecord,
   entry: MemberEntryPost,
   nowIso: string,
-): void {
+): boolean {
   const id = record.envelope.requestId;
   const head: SealedHead = {
     ...(entry.taskId === undefined ? {} : { taskId: entry.taskId }),
@@ -202,8 +210,9 @@ export function insertMemberEntryInTx(
   );
   if (inserted.changes === 1) {
     recordEntryChange(tx, { runId: run.id, missionId: run.missionId ?? null, entryId: id, op: "insert", at: nowIso });
-    settleSupersedes(tx, run, member, id, nowIso);
+    return settleSupersedes(tx, run, member, id, nowIso);
   }
+  return false;
 }
 
 export function ingestMemberBatchInTx(
@@ -216,12 +225,14 @@ export function ingestMemberBatchInTx(
   nowIso: string,
   counts: { stored: number; dropped: number; invalid: number; unresolvedSupersedes: number },
   kept: Set<number>,
-): void {
+): { insertedNew: number; superseded: boolean } {
   counts.stored = 0;
   counts.dropped = 0;
   counts.invalid = 0;
   counts.unresolvedSupersedes = 0;
   kept.clear();
+  let insertedNew = 0;
+  let superseded = false;
   let droppedTargetsCount = tx.get<{ n: number }>(
     "SELECT count(*) AS n FROM entry_dropped_targets WHERE run_id=?",
     run.id,
@@ -318,7 +329,8 @@ export function ingestMemberBatchInTx(
       markWaitingDependents(id, "target-dropped-at-cap");
       continue;
     }
-    insertMemberEntryInTx(tx, run, member, record, entry, nowIso);
+    if (insertMemberEntryInTx(tx, run, member, record, entry, nowIso)) superseded = true;
+    insertedNew += 1;
     members += 1;
     counts.stored += 1;
     kept.add(record.seq);
@@ -355,9 +367,11 @@ export function ingestMemberBatchInTx(
     }
   }
   recordReads(tx, run.id, member.memberId, reads);
+  return { insertedNew, superseded };
 }
 
 export function deleteBlackboardRunInTx(tx: EvidenceTx, runId: string, nowIso: string): void {
+  tx.run("DELETE FROM blackboard_watermarks WHERE run_id=?", runId);
   const existingTombstone = tx.get<{ change_seq: number }>(
     "SELECT change_seq FROM entry_changes WHERE run_id=? AND op='run-deleted' LIMIT 1",
     runId,
@@ -406,7 +420,8 @@ function checkedPost(run: TeamRun, member: TeamMember, record: MemberPostRecord)
   }
 }
 
-function markSuperseded(tx: EvidenceTx, runId: string, rows: readonly SupersedeRow[], nowIso: string): void {
+function markSuperseded(tx: EvidenceTx, runId: string, rows: readonly SupersedeRow[], nowIso: string): number {
+  let changed = 0;
   for (const target of rows) {
     const updated = tx.run(
       "UPDATE entries SET state='superseded' WHERE run_id=? AND entry_id=? AND state='active'",
@@ -414,6 +429,7 @@ function markSuperseded(tx: EvidenceTx, runId: string, rows: readonly SupersedeR
       target.entry_id,
     );
     if (updated.changes === 1) {
+      changed += 1;
       recordEntryChange(tx, {
         runId,
         missionId: target.mission_id,
@@ -423,9 +439,10 @@ function markSuperseded(tx: EvidenceTx, runId: string, rows: readonly SupersedeR
       });
     }
   }
+  return changed;
 }
 
-function settleSupersedes(tx: EvidenceTx, run: TeamRun, member: TeamMember, id: string, nowIso: string): void {
+function settleSupersedes(tx: EvidenceTx, run: TeamRun, member: TeamMember, id: string, nowIso: string): boolean {
   const runId = run.id;
   const policy = buildEntryVisibility(run, {
     kind: "settle-supersedes",
@@ -440,7 +457,8 @@ function settleSupersedes(tx: EvidenceTx, run: TeamRun, member: TeamMember, id: 
     runId,
     id,
   );
-  if (row === undefined) return;
+  if (row === undefined) return false;
+  let changed = 0;
   if (row.supersedes !== null) {
     const forward = tx.all<SupersedeRow>(
       "SELECT entry_id, mission_id FROM entries WHERE run_id=? AND entry_id=? AND state='active' AND author='member' AND kind=? "
@@ -452,7 +470,7 @@ function settleSupersedes(tx: EvidenceTx, run: TeamRun, member: TeamMember, id: 
       row.task_key,
       ...filter.params,
     );
-    markSuperseded(tx, runId, forward, nowIso);
+    changed += markSuperseded(tx, runId, forward, nowIso);
   }
   const reverse = tx.all<SupersedeRow>(
     "SELECT entry_id, mission_id FROM entries WHERE run_id=? AND entry_id=? AND state='active' AND author='member' "
@@ -464,7 +482,7 @@ function settleSupersedes(tx: EvidenceTx, run: TeamRun, member: TeamMember, id: 
     runId,
     ...reverseFilter.params,
   );
-  markSuperseded(tx, runId, reverse, nowIso);
+  changed += markSuperseded(tx, runId, reverse, nowIso);
   if (row.kind === "handoff" && row.task_key !== null) {
     const olderHandoffs = tx.all<SupersedeRow>(
       "SELECT entry_id, mission_id FROM entries WHERE run_id=? AND kind='handoff' AND task_key=? AND state='active' "
@@ -476,7 +494,7 @@ function settleSupersedes(tx: EvidenceTx, run: TeamRun, member: TeamMember, id: 
       id,
       ...filter.params,
     );
-    markSuperseded(tx, runId, olderHandoffs, nowIso);
+    changed += markSuperseded(tx, runId, olderHandoffs, nowIso);
     const newerHandoffs = tx.all<SupersedeRow>(
       "SELECT entry_id, mission_id FROM entries WHERE run_id=? AND entry_id=? AND state='active' "
       + "AND EXISTS (SELECT 1 FROM entries AS L WHERE L.run_id=? AND L.kind='handoff' AND L.task_key=entries.task_key "
@@ -486,8 +504,9 @@ function settleSupersedes(tx: EvidenceTx, run: TeamRun, member: TeamMember, id: 
       runId,
       ...newerFilter.params,
     );
-    markSuperseded(tx, runId, newerHandoffs, nowIso);
+    changed += markSuperseded(tx, runId, newerHandoffs, nowIso);
   }
+  return changed > 0;
 }
 
 function recordReads(tx: EvidenceTx, runId: string, memberId: string, reads: readonly MemberReadRecord[]): void {

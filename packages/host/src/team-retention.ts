@@ -439,6 +439,8 @@ export class TeamRetention {
       this.host.recorders.delete(id);
       this.host.entryBacklog.delete(id);
       this.host.evidence?.deleteRun(id);
+      this.host.options?.changeBus?.publish({ kind: "teams", projectId: stored.run.projectId });
+      this.host.options?.changeBus?.publish({ kind: "blackboard", runId: id, ...(stored.run.missionId ? { missionId: stored.run.missionId } : {}) });
       return finalView;
     } finally {
       if (!wasDeleting) this.deletingRuns.delete(id);

@@ -531,9 +531,16 @@ export interface WorkerState {
   execution?: ExecutionState;
   permissionChannel?: PermissionChannelView;
 }
+export interface OperationIdentityRecord {
+  requestDigest?: string;
+  subject?: string;
+  role?: string;
+  action?: string;
+}
 export interface InputControl {
   actor?: ControlActor;
   leaseId?: string;
+  operationIdentity?: OperationIdentityRecord;
 }
 export interface TeamPermissionExpansionExpectation {
   promptId: number;

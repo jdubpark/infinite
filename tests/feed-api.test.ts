@@ -324,7 +324,7 @@ test("Feed retains posts across retries and exposes the same thread, metrics, pr
     assert.deepEqual(await api.compose(input), created);
     const conflict = await host.fetchApi("/feed/posts", "owner", { ...input, body: "Check a different page." });
     assert.equal(conflict.status, 409);
-    assert.equal(conflict.body.code, "request-id-conflict");
+    assert.equal(conflict.body.code, "request-conflict");
     const tooLong = await host.fetchApi("/feed/posts", "owner", { requestId: randomUUID(), body: "x".repeat(FEED_MAX_POST_LENGTH + 1) });
     assert.equal(tooLong.status, 400);
     const since = await api.request<FeedStatusResponse>(`/status?sinceSeq=${baseline.latestSeq}`);

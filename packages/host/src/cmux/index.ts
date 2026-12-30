@@ -7,8 +7,9 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative } from "node:path";
 import { applyLifecycle, initialAttention, type Attention, type Prompt } from "@infinite/attention";
 import { projectCwd, type CreateSession } from "../manager.js";
-import type { Config, ControlActor, ControlLease, Event, InputControl, Receipt, Session, WorkerRequest, WorkerState } from "../types.js";
-import { Journal, unsealWith, writeSealed } from "../vault.js";
+import { currentOperationContext, OperationConflictError, OperationForbiddenError } from "../operation-context.js";
+import type { Config, ControlActor, ControlLease, Event, InputControl, OperationIdentityRecord, Receipt, Session, WorkerRequest, WorkerState } from "../types.js";
+import { Journal, unsealWith, verifyJournalContinuity, writeSealed } from "../vault.js";
 import { readIndexedEvents, SignalIndex } from "../signal-index.js";
 import { CmuxClient, CmuxError, array, string, type Json, type Surface } from "./client.js";
 import { foregroundAgent, LAUNCH_ENV, processAlive, readHooks, type CmuxProvider, type HookSession } from "./discovery.js";
@@ -18,7 +19,15 @@ import { readTranscript } from "./transcripts.js";
 export { CmuxError } from "./client.js";
 
 type CmuxConfig = Config & { cmux?: { enabled: boolean; command?: string; hooksDir?: string }; machine?: { id: string } };
-type StoredReceipt = Receipt & { digest: string; result?: "closed" | "still-open" | "changed" | "refused" };
+type StoredReceipt = Receipt & {
+  digest: string;
+  result?: "closed" | "still-open" | "changed" | "refused";
+  requestDigest?: string;
+  subject?: string;
+  role?: string;
+  action?: string;
+  recordedAt?: string;
+};
 type Delivery = Extract<WorkerRequest, { op: "input" | "raw" | "key" | "answer" | "stop" }>;
 interface Stored {
   session: Session;
@@ -40,7 +49,7 @@ interface Stored {
   prompt?: PendingPrompt & { id: number };
   controller?: { actorId: string; lease: ControlLease };
   receipts: Record<string, StoredReceipt>;
-  creation?: { digest: string; state: "uncertain" | "delivered" };
+  creation?: { digest: string; state: "uncertain" | "delivered"; requestDigest?: string; subject?: string; role?: string };
   recordingError?: boolean;
 }
 
@@ -541,7 +550,15 @@ export class CmuxSessions {
           record.session.authorityStamp = preparedProvenance.authorityStamp;
           record.session.provenance = preparedProvenance.persisted;
         }
-        record.creation = { digest: fingerprint, state: "uncertain" };
+        const opCtx = currentOperationContext();
+        const matchingOp = opCtx && opCtx.operationId === request.requestId.toLowerCase() ? opCtx : undefined;
+        record.creation = {
+          digest: fingerprint,
+          state: "uncertain",
+          ...(matchingOp?.requestDigest ? { requestDigest: matchingOp.requestDigest } : {}),
+          ...(matchingOp?.subject ? { subject: matchingOp.subject } : {}),
+          ...(matchingOp?.role ? { role: matchingOp.role } : {}),
+        };
         record.launchId = randomUUID();
         record.launchedAt = Date.now();
         const prompt = request.nativeArgs !== undefined ? "" : [record.session.context ? `Shared project context (version ${record.session.contextVersion}, provided by the owner):\n${record.session.context}` : "", request.prompt].filter(Boolean).join("\n\n");
@@ -603,14 +620,24 @@ export class CmuxSessions {
       const profile = this.config.agents[record.session.provider];
       if (!profile) throw new CmuxError("unsupported");
       if ([...this.records.values()].filter((row) => ["running", "starting"].includes(row.session.status)).length >= this.config.maxSessions) throw new CmuxError("session-limit");
-      const event = this.append(record, "input-intent", { op: "resume", requestId });
-      record.receipts[requestId] = { requestId, digest: fingerprint, state: "uncertain", seq: event.seq };
+      const opCtx = currentOperationContext();
+      const matchingOp = opCtx && opCtx.operationId === requestId.toLowerCase() ? opCtx : undefined;
+      const opMeta = matchingOp
+        ? {
+            ...(matchingOp.requestDigest ? { requestDigest: matchingOp.requestDigest } : {}),
+            ...(matchingOp.subject ? { subject: matchingOp.subject } : {}),
+            ...(matchingOp.role ? { role: matchingOp.role } : {}),
+            action: "resume",
+          }
+        : undefined;
+      const event = this.append(record, "input-intent", { op: "resume", requestId, ...(opMeta ? { operationIdentity: opMeta } : {}) });
+      record.receipts[requestId] = { requestId, digest: fingerprint, state: "uncertain", seq: event.seq, ...(opMeta ?? {}), recordedAt: event.at };
       record.launchId = randomUUID();
       record.launchedAt = Date.now();
       record.session.runtime = { id: randomUUID(), location: this.config.environment, transport: "cmux" };
       await this.launch(record, profile.command, [...profile.args, record.session.provider === "claude" ? "--resume" : "resume", record.nativeId]);
       const result = this.append(record, "input-result", { requestId, state: "delivered" });
-      record.receipts[requestId] = { requestId, digest: fingerprint, state: "delivered", seq: result.seq };
+      record.receipts[requestId] = { requestId, digest: fingerprint, state: "delivered", seq: result.seq, ...(opMeta ?? {}), recordedAt: result.at };
       this.save(record);
       await this.refresh(id);
       return { ...record.session, ...this.state(record) };
@@ -679,10 +706,32 @@ export class CmuxSessions {
 
   private async deliver(record: Stored, request: Delivery): Promise<Receipt & { result?: StoredReceipt["result"] }> {
     if (!UUID.test(request.requestId)) throw new CmuxError("invalid-request");
-    const { actor: _actor, leaseId: _lease, ...content } = request;
+    const reqKey = request.requestId.toLowerCase();
+    const { actor: _actor, leaseId: _lease, operationIdentity, ...rawContent } = request;
+    const content = { ...rawContent, requestId: reqKey };
     const fingerprint = digest(content);
-    const previous = record.receipts[request.requestId];
+    const ctx = currentOperationContext();
+    const opMeta: OperationIdentityRecord | undefined = operationIdentity
+      ?? (ctx && ctx.operationId === reqKey
+        ? {
+            ...(ctx.requestDigest ? { requestDigest: ctx.requestDigest } : {}),
+            ...(ctx.subject ? { subject: ctx.subject } : {}),
+            ...(ctx.role ? { role: ctx.role } : {}),
+            action: ctx.action,
+          }
+        : undefined);
+    const previous = record.receipts[reqKey]
+      ?? Object.entries(record.receipts).find(([key]) => key.toLowerCase() === reqKey)?.[1];
     if (previous) {
+      if (previous.role && opMeta?.role && previous.role !== opMeta.role) {
+        throw new OperationForbiddenError("This device is not allowed to perform that action");
+      }
+      if (previous.subject && opMeta?.subject && previous.subject !== opMeta.subject) {
+        throw new OperationConflictError(reqKey, "This operation ID belongs to another device.");
+      }
+      if (previous.requestDigest && opMeta?.requestDigest && previous.requestDigest !== opMeta.requestDigest) {
+        throw new OperationConflictError(reqKey);
+      }
       if (previous.digest !== fingerprint) throw new CmuxError("request-conflict");
       return this.publicReceipt(previous);
     }
@@ -693,9 +742,19 @@ export class CmuxSessions {
     if (request.op === "input" && record.draft) throw new CmuxError("draft-present", "The cmux prompt already contains text; finish or clear it in the terminal before sending a chat message");
     let answer: (() => Promise<StoredReceipt["result"]>) | undefined;
     if (request.op === "answer") answer = this.prepareAnswer(record, request);
-    const intent = this.append(record, "input-intent", content);
-    const receipt: StoredReceipt = { requestId: request.requestId, digest: fingerprint, state: "uncertain", seq: intent.seq };
-    record.receipts[request.requestId] = receipt;
+    const intent = this.append(record, "input-intent", { ...content, ...(opMeta ? { operationIdentity: opMeta } : {}) });
+    const receipt: StoredReceipt = {
+      requestId: reqKey,
+      digest: fingerprint,
+      state: "uncertain",
+      seq: intent.seq,
+      ...(opMeta?.requestDigest ? { requestDigest: opMeta.requestDigest } : {}),
+      ...(opMeta?.subject ? { subject: opMeta.subject } : {}),
+      ...(opMeta?.role ? { role: opMeta.role } : {}),
+      ...(opMeta?.action ? { action: opMeta.action } : { action: request.op }),
+      recordedAt: intent.at,
+    };
+    record.receipts[reqKey] = receipt;
     this.save(record);
     try {
       if (answer) receipt.result = await answer();
@@ -716,7 +775,7 @@ export class CmuxSessions {
           await this.client.rpc("workspace.close", { workspace_id: record.workspaceId });
         }
       }
-      const done = this.append(record, "input-result", { requestId: request.requestId, state: "delivered", ...(receipt.result ? { result: receipt.result } : {}) });
+      const done = this.append(record, "input-result", { requestId: reqKey, state: "delivered", ...(receipt.result ? { result: receipt.result } : {}) });
       receipt.state = "delivered";
       receipt.seq = done.seq;
       if (this.currentControl(record) && record.controller && record.controller.lease.id === request.leaseId) record.controller.lease.expiresAt = Date.now() + LEASE_MS;
@@ -728,7 +787,7 @@ export class CmuxSessions {
   }
 
   private publicReceipt(receipt: StoredReceipt) {
-    const { digest: _digest, ...result } = receipt;
+    const { digest: _digest, requestDigest: _rd, subject: _sub, role: _role, action: _act, recordedAt: _at, ...result } = receipt;
     return result;
   }
 
@@ -786,6 +845,112 @@ export class CmuxSessions {
       await new Promise((resolve) => setTimeout(resolve, 80));
       return await read() ? "still-open" : "closed";
     };
+  }
+
+  findOperationTarget(operationId: string): { readonly kind: "session"; readonly id: string } | undefined {
+    const key = operationId.toLowerCase();
+    for (const [id, record] of this.records) {
+      if (id.toLowerCase() === key || Object.keys(record.receipts).some(r => r.toLowerCase() === key)) {
+        return { kind: "session", id: id.toLowerCase() };
+      }
+    }
+    return undefined;
+  }
+
+  lookupOperation(
+    sessionId: string,
+    operationId: string,
+  ):
+    | { readonly exists: false }
+    | { readonly exists: true; readonly incomplete: true }
+    | { readonly exists: true; readonly incomplete: false; readonly found: false }
+    | {
+        readonly exists: true;
+        readonly incomplete: false;
+        readonly found: true;
+        readonly state: "applied" | "intent-pending" | "uncertain";
+        readonly action: string;
+        readonly recordedAt: string;
+        readonly requestDigest?: string;
+        readonly subject?: string;
+        readonly role?: string;
+        readonly answerResult?: "closed" | "still-open" | "changed" | "refused";
+      } {
+    if (this.unreadable.has(sessionId)) return { exists: true, incomplete: true };
+    const record = this.records.get(sessionId);
+    if (!record) return { exists: false };
+    if (record.recordingError) return { exists: true, incomplete: true };
+    const opId = operationId.toLowerCase();
+    if (opId === sessionId.toLowerCase() && record.creation) {
+      return {
+        exists: true,
+        incomplete: false,
+        found: true,
+        state: record.creation.state === "delivered" ? "applied" : "uncertain",
+        action: "create",
+        recordedAt: record.session.createdAt,
+        ...(record.creation.requestDigest ? { requestDigest: record.creation.requestDigest } : {}),
+        ...(record.creation.subject ? { subject: record.creation.subject } : {}),
+        ...(record.creation.role ? { role: record.creation.role } : {}),
+      };
+    }
+    const storedEntry = Object.entries(record.receipts).find(([key]) => key.toLowerCase() === opId)?.[1];
+    let intentEvent: Event | undefined;
+    let resultEvent: Event | undefined;
+    try {
+      verifyJournalContinuity(join(this.directory, sessionId, "events"));
+      const types = new Set(["input-intent", "input-result"]);
+      let cursor = 0;
+      let complete = false;
+      for (let pages = 0; pages < 10_000; pages++) {
+        const page = this.events(sessionId, cursor, 200, types);
+        for (const event of page.events) {
+          const reqId = typeof event.data.requestId === "string" ? event.data.requestId.toLowerCase() : undefined;
+          if (reqId !== opId) continue;
+          if (event.type === "input-intent") intentEvent = event;
+          if (event.type === "input-result") resultEvent = event;
+        }
+        if (!page.more) {
+          complete = true;
+          break;
+        }
+        if (page.cursor <= cursor) break;
+        cursor = page.cursor;
+      }
+      if (!complete && !resultEvent) return { exists: true, incomplete: true };
+    } catch {
+      return { exists: true, incomplete: true };
+    }
+    const rawIntentOp = intentEvent?.data.operationIdentity;
+    const intentOp = isRecord(rawIntentOp) ? (rawIntentOp as OperationIdentityRecord) : undefined;
+    const identity = {
+      ...(storedEntry?.requestDigest ?? intentOp?.requestDigest ? { requestDigest: storedEntry?.requestDigest ?? intentOp?.requestDigest } : {}),
+      ...(storedEntry?.subject ?? intentOp?.subject ? { subject: storedEntry?.subject ?? intentOp?.subject } : {}),
+      ...(storedEntry?.role ?? intentOp?.role ? { role: storedEntry?.role ?? intentOp?.role } : {}),
+    };
+    const rawAns = resultEvent?.data.result ?? storedEntry?.result;
+    const answerResult = rawAns === "closed" || rawAns === "still-open" || rawAns === "changed" || rawAns === "refused" ? rawAns : undefined;
+    const action = storedEntry?.action ?? intentOp?.action ?? (typeof intentEvent?.data.op === "string" ? intentEvent.data.op : "input");
+    if (resultEvent) {
+      const state = resultEvent.data.state === "delivered" ? "applied" : "uncertain";
+      return { exists: true, incomplete: false, found: true, state, action, recordedAt: resultEvent.at, ...identity, ...(answerResult ? { answerResult } : {}) };
+    }
+    if (storedEntry) {
+      return {
+        exists: true,
+        incomplete: false,
+        found: true,
+        state: storedEntry.state === "delivered" ? "applied" : "uncertain",
+        action,
+        recordedAt: storedEntry.recordedAt ?? intentEvent?.at ?? record.session.createdAt,
+        ...identity,
+        ...(answerResult ? { answerResult } : {}),
+      };
+    }
+    if (intentEvent) {
+      return { exists: true, incomplete: false, found: true, state: "intent-pending", action, recordedAt: intentEvent.at, ...identity };
+    }
+    return { exists: true, incomplete: false, found: false };
   }
 
   async close(): Promise<void> {

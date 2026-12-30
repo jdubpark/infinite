@@ -4,16 +4,7 @@ import { SpriteWorkerStarts } from "./sprites/worker-resume-state.js";
 import type { LaunchOwner } from "./sprites/launch-store.js";
 import type { SpritesService } from "./sprites/service.js";
 import { ProjectContexts } from "./project-context.js";
-import {
-  acquireAndVerifyLaunchSink,
-  assertResumeEnrollmentValid,
-  bindLaunchDigest,
-  persistLaunchSessionProvenance,
-  prepareProvenanceFromPlan,
-  prepareSessionProvenance,
-  type PreparedSessionProvenance,
-  type SessionAuthorityDeps,
-} from "./authority/session-provenance.js";
+import { acquireAndVerifyLaunchSink, assertResumeEnrollmentValid, bindLaunchDigest, persistLaunchSessionProvenance, prepareProvenanceFromPlan, prepareSessionProvenance, type PreparedSessionProvenance, type SessionAuthorityDeps } from "./authority/session-provenance.js";
 import type { PersistedProvenanceState } from "./authority/provenance.js";
 import { prepareAntigravityMissionMcp } from "./antigravity-launch.js";
 import { assertFreshAntigravityProfile, assertFreshNativeContext, launchModel, nativeResumeArgs } from "./context-continuation.js";
@@ -23,7 +14,10 @@ import { readFileSync, mkdirSync, readdirSync, existsSync, rmdirSync, rmSync, re
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
-import { unseal, unsealWith, writeSealed } from "./vault.js";
+import { unseal, unsealWith, verifyJournalContinuity, writeSealed } from "./vault.js";
+import type { OperationReceiptStore } from "./evidence/operation-receipts.js";
+import { checkSessionArchiveOp, checkSessionDeleteOp, findSessionOperationTarget, matchingSessionOp, putSealedReceipt, readDeletedSessionReceipt, sessionCreateReceipts, type DeletedSessionReceipt, type SealedReceiptsMap } from "./operation-receipt-helpers.js";
+import type { WorkChangeBus } from "./work-change-bus.js";
 import { readIndexedEvents } from "./signal-index.js";
 import { canonicalOrResolved, collectLivePermissionSockets, ensureSocketDir, readRecordedSocketPath, removeWorkerSockets, workerCall, type SocketTarget } from "./ipc.js";
 import { SessionIndex } from "./session-index.js";
@@ -62,21 +56,10 @@ import {
 export class TeamStopRefused extends ContentError {}
 
 export interface CreateSession {
-  requestId: string;
-  provider: Provider;
-  projectId: string;
-  title: string;
-  generatedTitle?: true;
-  prompt: string;
-  nativeArgs?: string[];
-  localUi?: boolean;
-  transport?: "pty" | "headless";
-  protocol?: "jsonl" | "text";
-  cwd?: string;
-  workspace?: LaptopWorkspace & { token: string };
-  resumedFrom?: string;
-  resumeNativeSession?: { id: string; source: "hook" | "protocol" };
-  continuation?: NativeContinuation;
+  requestId: string; provider: Provider; projectId: string; title: string; generatedTitle?: true; prompt: string;
+  nativeArgs?: string[]; localUi?: boolean; transport?: "pty" | "headless"; protocol?: "jsonl" | "text"; cwd?: string;
+  workspace?: LaptopWorkspace & { token: string }; resumedFrom?: string;
+  resumeNativeSession?: { id: string; source: "hook" | "protocol" }; continuation?: NativeContinuation;
 }
 type ManagedCreateSession = CreateSession & { recordedCodeMode?: true };
 type LaunchRequest = ManagedCreateSession & {
@@ -84,33 +67,12 @@ type LaunchRequest = ManagedCreateSession & {
   purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity; configId?: string;
 };
 interface StoredTeamRetirement {
-  state: "stopping" | "retired";
-  requestId: string;
-  identity: string;
-  sessionId: string;
-  seq: number;
-  agentUid: number | null;
-  known: RuntimeProcess[];
-  at: string;
-  stoppedAt?: string;
-  processes?: RuntimeProcess[];
-  unsignalable?: number[];
+  state: "stopping" | "retired"; requestId: string; identity: string; sessionId: string; seq: number;
+  agentUid: number | null; known: RuntimeProcess[]; at: string; stoppedAt?: string;
+  processes?: RuntimeProcess[]; unsignalable?: number[];
 }
-interface StoredTeamPermissionExpansion {
-  digest: string;
-  promptKey: string;
-  receipt: Receipt;
-  at: string;
-}
-interface TeamPermissionExpansionLedger {
-  version: 1;
-  requests: Record<string, StoredTeamPermissionExpansion>;
-  prompts: Record<string, string>;
-}
-interface DeletedSessionReceipt {
-  id: string;
-  fingerprint: string;
-}
+interface StoredTeamPermissionExpansion { digest: string; promptKey: string; receipt: Receipt; at: string; }
+interface TeamPermissionExpansionLedger { version: 1; requests: Record<string, StoredTeamPermissionExpansion>; prompts: Record<string, string>; }
 export function projectCwd(projectPath: string, cwd?: string): string {
   const root = realpathSync(projectPath);
   if (cwd === undefined || cwd === "") return root;
@@ -156,7 +118,11 @@ export class Manager {
   private readonly index: SessionIndex;
   private readonly handoffProjects = new Map<string, string>();
   private fuse?: FuseGate;
+  private changeBus?: WorkChangeBus;
+  private operationReceipts?: OperationReceiptStore;
   useFuse(fuse: FuseGate) { this.fuse = fuse; }
+  useChangeBus(bus: WorkChangeBus) { this.changeBus = bus; }
+  useOperationReceipts(store: OperationReceiptStore) { this.operationReceipts = store; }
   headlessChannel?: Pick<HeadlessPermissionChannel, "admit"> & Partial<Pick<HeadlessPermissionChannel, "primarySocketPath">>;
   authority?: SessionAuthorityDeps;
   useHeadlessChannel(channel: Pick<HeadlessPermissionChannel, "admit">) { this.headlessChannel = channel; }
@@ -287,24 +253,32 @@ export class Manager {
       return await launch();
     } finally { this.pendingCreates.delete(id.toLowerCase()); }
   }
-  setArchived(id: string, archived: boolean): Promise<StoredSession["session"]> {
+  deletedReceipt(id: string): DeletedSessionReceipt | undefined {
+    return readDeletedSessionReceipt(this.deletedReceiptPath(id), this.key, id, false);
+  }
+  readDeletedReceipt(id: string): DeletedSessionReceipt | undefined {
+    return readDeletedSessionReceipt(this.deletedReceiptPath(id), this.key, id, true);
+  }
+  setArchived(id: string, archived: boolean): Promise<{ session: StoredSession["session"]; replayed: boolean }> {
     return this.serializeSession(id, async () => {
-      const stored = this.meta(id);
+      const stored = this.meta(id), receipts: SealedReceiptsMap = { ...(stored.receipts ?? {}) }, op = matchingSessionOp("archive", id);
+      if (checkSessionArchiveOp(id, stored.session.createdAt, receipts, op, this.operationReceipts)) return { session: stored.session, replayed: true };
       if (stored.session.team) throw new ContentError("Team sessions cannot be archived", 409);
-      if ((await this.state(id)).status !== "exited")
-        throw new ContentError("Only an exited session can be archived", 409);
-
-      const { archivedAt: _archivedAt, ...unarchived } = stored.session;
-      const session = archived
-        ? { ...stored.session, archivedAt: stored.session.archivedAt ?? new Date().toISOString() }
-        : unarchived;
-      writeSealed(join(this.config.stateDir, "sessions", id, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint: stored.fingerprint });
+      if ((await this.state(id)).status !== "exited") throw new ContentError("Only an exited session can be archived", 409);
+      const { archivedAt: _archivedAt, ...unarchived } = stored.session, nowIso = new Date().toISOString();
+      const session = archived ? { ...stored.session, archivedAt: stored.session.archivedAt ?? nowIso } : unarchived;
+      if (op?.requestDigest) putSealedReceipt(receipts, op.operationId, { digest: op.requestDigest, requestDigest: op.requestDigest, action: "archive", at: nowIso, subject: op.subject, role: op.role });
+      writeSealed(join(this.config.stateDir, "sessions", id, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint: stored.fingerprint, ...(Object.keys(receipts).length > 0 ? { receipts } : {}) });
       this.index.changed(id);
-      return session;
+      this.changeBus?.publish({ kind: "session", sessionId: id, projectId: session.projectId });
+      this.changeBus?.publish({ kind: "sessions" });
+      return { session, replayed: false };
     });
   }
-  remove(id: string): Promise<void> {
+  remove(id: string): Promise<{ replayed: boolean }> {
     return this.serializeSession(id, async () => {
+      const op = matchingSessionOp("delete", id);
+      if (checkSessionDeleteOp(this.deletedReceipt(id), op)) return { replayed: true };
       const stored = this.meta(id);
       if (stored.session.team && !isEvalSession(stored.session)) throw new ContentError("Team sessions cannot be removed", 409);
 
@@ -322,11 +296,14 @@ export class Manager {
       if (saved.status !== "exited")
         throw new ContentError("Only an exited session with unavailable worker state can be removed", 409);
 
-      writeSealed(this.deletedReceiptPath(id), this.key, `deleted:${id}`, { id, fingerprint: stored.fingerprint } satisfies DeletedSessionReceipt);
+      writeSealed(this.deletedReceiptPath(id), this.key, `deleted:${id}`, { id, fingerprint: stored.fingerprint, ...(op ? { operationId: op.operationId, requestDigest: op.requestDigest, subject: op.subject, role: op.role, deletedAt: new Date().toISOString() } : {}) } satisfies DeletedSessionReceipt);
       this.index.changed(id, "removed");
       this.onDeletion?.(new Set([id]));
       rmSync(join(this.config.stateDir, "sessions", id), { recursive: true });
       removeWorkerSockets(this.socketTarget, id, saved.socketPath);
+      this.changeBus?.publish({ kind: "session", sessionId: id, projectId: stored.session.projectId });
+      this.changeBus?.publish({ kind: "sessions" });
+      return { replayed: false };
     });
   }
   async state(id: string, screen = false): Promise<WorkerState> {
@@ -1060,7 +1037,13 @@ export class Manager {
         const permit = this.authority && preparedProvenance ? await acquireAndVerifyLaunchSink(this.authority, preparedProvenance) : undefined;
         try {
           persistLaunchSessionProvenance(this.authority, id, request.team, session.provenance);
-          const publish = () => { this.index.changed(id, "created"); writeSealed(join(dir, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint }); };
+          const publish = () => {
+            const receipts = sessionCreateReceipts(id, fingerprint, session.createdAt);
+            this.index.changed(id, "created");
+            writeSealed(join(dir, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint, ...(receipts ? { receipts } : {}) });
+            this.changeBus?.publish({ kind: "session", sessionId: id, projectId: session.projectId });
+            this.changeBus?.publish({ kind: "sessions" });
+          };
           if ((request.team || request.transport === "headless") && !sprite) {
             await this.startWorker(input, publish);
             try { this.fuse?.started(id); } catch {}
@@ -1128,5 +1111,12 @@ export class Manager {
   events(id: string, after: number, limit: number, types?: Set<string>) {
     this.meta(id);
     return readIndexedEvents(join(this.config.stateDir, "sessions", id), this.key, id, after, limit, types);
+  }
+  verifyJournal(id: string) {
+    this.meta(id);
+    verifyJournalContinuity(join(this.config.stateDir, "sessions", id, "events"));
+  }
+  findOperationTarget(opId: string): { readonly kind: "session"; readonly id: string } | undefined {
+    return findSessionOperationTarget(this.config.stateDir, opId, id => this.meta(id), id => this.deletedReceipt(id));
   }
 }

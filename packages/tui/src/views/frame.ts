@@ -19,7 +19,7 @@ import {
   type WorkbenchFrameLayout,
 } from "../render/layout.js";
 import { getKeyHints } from "../input/keymap.js";
-import { formatUncertainNotice } from "../state/actions.js";
+import { formatUncertainNotice, getUncertainMutations, isClientRefusalStatus } from "../state/actions.js";
 import { decisionFrame, resolveUncertainReceipt, type DrawnDecision, type UncertainReceipt } from "../runtime/decision-frames.js";
 import { DECISION_DRIFT_NOTICE } from "../state/decision-queue.js";
 import {
@@ -381,11 +381,13 @@ function renderRailOverlay(
   renderLeftRailContent(grid, insetRect(layout.railOverlay, 1), ctx);
 }
 
-function formatUncertainReceipt(receipt: UncertainReceipt): string {
+function formatUncertainReceipt(state: WorkbenchState, receipt: UncertainReceipt): string {
   if (receipt.kind === "elsewhere") return formatUncertainNotice(receipt.entry, true);
   const id = receipt.kind === "draft" ? receipt.requestId : receipt.entry.requestId;
-  const prefix = `Delivery unconfirmed${id ? ` (req ${id.slice(0, 8)})` : ""} · `;
-  if (receipt.kind === "other") return prefix + "check its result before sending again";
+  const held = getUncertainMutations(state.mutations).find(entry => entry.requestId === id);
+  const refusal = isClientRefusalStatus(held?.lastStatus) ? `retry refused: ${sanitizeInlineText(held?.lastError ?? "")} · ` : "";
+  const prefix = `Delivery unconfirmed${id ? ` (req ${id.slice(0, 8)})` : ""} · ${refusal}`;
+  if (receipt.kind === "other") return prefix + "check its result before sending again · Ctrl+X in the composer releases it";
   if (receipt.kind === "draft") {
     const hint = receipt.composerFocused
       ? `${receipt.retryHere ? "Enter retries · " : ""}Ctrl+R mark unsent · Ctrl+X discard`
@@ -408,7 +410,7 @@ function formatUncertainReceipt(receipt: UncertainReceipt): string {
 
 function resolveReceiptSlotContent(ctx: ViewRenderContext, uncertain?: UncertainReceipt): { text: string; style: Style } | null {
   const { state, theme } = ctx;
-  if (uncertain) return { text: `▲ ${formatUncertainReceipt(uncertain)}`, style: theme.styles.needsYou };
+  if (uncertain) return { text: `▲ ${formatUncertainReceipt(state, uncertain)}`, style: theme.styles.needsYou };
   if (state.statusMessage && state.statusMessage.trim().length > 0) {
     const lower = state.statusMessage.toLowerCase();
     const isFault = lower.includes("error") || lower.includes("failed") || lower.includes("rejected");

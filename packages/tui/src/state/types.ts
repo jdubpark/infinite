@@ -605,7 +605,7 @@ export type WorkbenchAction =
   | { type: "freshness-event"; event: FreshnessEvent }
   | { type: "mutation-begin"; mutation: BeginMutationInput }
   | { type: "mutation-resolve"; targetKey: string; requestId: string; now: number; result?: unknown }
-  | { type: "mutation-fail"; targetKey: string; requestId: string; now: number; message: string; status?: number }
+  | { type: "mutation-fail"; targetKey: string; requestId: string; now: number; message: string; status?: number; settled?: boolean }
   | { type: "mutation-retry"; targetKey: string; now: number }
   | { type: "mutation-discard"; targetKey: string }
   | { type: "clear-pty-handoff" }

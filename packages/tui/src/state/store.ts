@@ -938,6 +938,7 @@ export function reduceWorkbench(
         action.now,
         action.message,
         action.status,
+        action.settled,
       );
       if (failed.outcome === "ignored") return state;
       return {

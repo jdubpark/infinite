@@ -10,9 +10,14 @@ import { emptyUsage } from "../packages/host/src/team-usage.js";
 import { createTeamSchema, teamGoalContextSchema, type CreateTeam, type TeamGoalContext, type TeamLineup, type TeamView } from "../packages/host/src/team-types.js";
 import type { ProjectSignal, SignalKind, SignalReader } from "../packages/host/src/signals/types.js";
 import type { Project } from "../packages/host/src/types.js";
+import type { CheckObservation } from "../packages/host/src/check-observations.js";
+import type { Criterion, ObjectiveRecord } from "../packages/host/src/objective-types.js";
+import { pinPlans, pinResultOf, type PinResult } from "../packages/host/src/pin-result.js";
 import type { LinearService } from "../packages/host/src/linear.js";
 import type { LinearTrackingView } from "../packages/host/src/linear-types.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
+import { assessmentOf } from "./fixtures/verdict-goals.js";
+import { promotedSeal } from "./objective-v2-fixture.js";
 
 const lineup: TeamLineup = {
   coordinator: { id: "coordinator", label: "Coordinator", provider: "claude", model: "claude-opus-5-5", effort: "xhigh", tier: "strong" },
@@ -691,4 +696,43 @@ test("a standing goal waits while a background head publication is in flight, th
   const blocked = await until(() => goals.get(created.id), goal => goal.status === "blocked");
   assert.equal(blocked.reasonCode, "external-operation");
   assert.equal(teams.launches.length, 2);
+});
+
+test("a standing goal whose number keeps moving toward its bound does not pause; a flat number, a changed criterion, and unproven pins do not count", async t => {
+  const { teams, goals, advance } = fixture(t);
+  const created = await goals.create(standing());
+  const stored = (goals as unknown as { records: Map<string, { goal: ProductGoal; objectiveRecord?: unknown; bestGaps?: { gap: number }[] }> }).records.get(created.id)!;
+  const base = structuredClone(stored.objectiveRecord) as ObjectiveRecord, head = "b".repeat(40), command = "d".repeat(64), pinned = [{ path: "scripts/bench.mjs", blob: "1".repeat(40), mode: "100644" as const }];
+  const define = (atMost: number, name = "p95.ms") => {
+    const criterion: Criterion = { id: "m1", origin: "owner", statement: "The bench stays fast", check: { kind: "metric", command, name }, producer: "host", threshold: { kind: "bound", atMost }, pinned, state: "active" };
+    stored.objectiveRecord = promotedSeal(base, { criteria: [...base.criteria, criterion] });
+    return pinPlans([criterion]);
+  };
+  let plans = define(50), n = 0;
+  const observations = new Map<string, CheckObservation[]>(), pins = new Map<string, PinResult | "pending">();
+  Object.assign(teams, { reviewedObservations: (id: string) => observations.get(id), objectiveTests: { reviewedPins: (id: string) => pins.get(id) } });
+  goals.start();
+  const settle = async (value: number, options: { blob?: string; pins?: "pending"; name?: string } = {}) => {
+    const run = (await until(() => teams.launches[n], Boolean)).request.requestId;
+    observations.set(run, [{ command, name: options.name ?? "p95.ms", revision: 1, round: 0, head, at: new Date().toISOString(), state: "value", value }]);
+    pins.set(run, options.pins ?? pinResultOf(head, plans, new Map([[pinned[0]!.path, { state: "regular", mode: "100644", blob: options.blob ?? pinned[0]!.blob }]]), new Map(plans.map(plan => [plan.id, plan.pinDigest]))));
+    teams.settle(run, "ready-for-review", { headCommit: head, assessment: assessmentOf(0, 2) }, 1);
+    n++;
+    const goal = await until(() => goals.get(created.id), found => found.cycles[n - 1]?.class !== undefined);
+    advance(30);
+    return [goal.failedCycles, goal.status];
+  };
+  assert.deepEqual(await settle(120), [1, "running"], "the first number has nothing to compare with");
+  for (const value of [110, 100, 90, 80]) assert.deepEqual(await settle(value), [0, "running"], `${value} is closer to 50`);
+  assert.deepEqual(await settle(80), [1, "running"], "a flat number is a failure");
+  plans = define(60);
+  assert.deepEqual(await settle(70), [2, "running"], "a changed bound starts the comparison again");
+  assert.deepEqual(await settle(65), [0, "running"]);
+  assert.deepEqual(await settle(62, { blob: "2".repeat(40) }), [1, "running"], "a changed pinned file proves nothing");
+  assert.deepEqual(await settle(61, { pins: "pending" }), [2, "running"], "pins the host has not read prove nothing");
+  assert.deepEqual(await settle(64), [0, "running"], "an unproven number is no best number either");
+  assert.deepEqual(stored.bestGaps?.map(row => row.gap), [4]);
+  await settle(64);
+  await settle(66);
+  assert.deepEqual(await settle(64), [3, "paused"]);
 });

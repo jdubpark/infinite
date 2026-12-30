@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { NOOP_TRACER, type ConformanceTracer } from "./conformance/trace.js";
 import type { WorkerState } from "./types.js";
 import type { Manager } from "./manager.js";
 import type { AttentionState, Prompt } from "@infinite/attention";
@@ -37,12 +38,13 @@ export type StepperHost = Pick<TeamKernel, "records" | "manager" | "config" | "c
   readonly replays: Pick<TeamReplay, "judgeStep" | "step" | "end">;
   readonly intentChecks: Pick<TeamIntent, "failed" | "step" | "settleReads">;
   readonly verdicts: Pick<TeamVerdicts, "recover" | "failed" | "step" | "reviewed">;
-  readonly memberWork: Pick<SpriteMemberWork, "collect">;
+  readonly memberWork: Pick<SpriteMemberWork, "collect"> & Partial<Pick<SpriteMemberWork, "syncWatchdog" | "tripIdleBreaker" | "launchHeld" | "unattachedSpriteActive">>;
   readonly readPool: TeamReadPool;
   readonly searchRuntime: Pick<TeamSearchRuntime, "onTick" | "onMemberLeft" | "findMemberSearch" | "dispatchEvent" | "onMemberResult" | "resumeSelection" | "beforeFinalChecks">;
   readonly reviewFeedback: Pick<TeamReviewFeedback, "ensureLegacyPullRequestBranch">;
   readonly stopBackoff: Pick<StopRefusalBackoff, "clear" | "isActive">;
   readonly agentSwitched: Set<string>;
+  readonly tracer?: ConformanceTracer;
   retire(stored: Stored): Promise<void>;
   startPublication(stored: Stored): boolean;
   currentDate(): Date;
@@ -78,6 +80,15 @@ export type StepperHost = Pick<TeamKernel, "records" | "manager" | "config" | "c
   holdAutomaticMerge(stored: Stored, queued?: TeamMember): boolean;
   stopObsoletePermissionCoordinators(stored: Stored): Promise<void>;
 };
+
+export function canAdmitSpriteReplacement(previous: Pick<TeamMember, "status" | "sprite" | "savedWork" | "report">): boolean {
+  if (!previous.sprite?.name) return true;
+  if (previous.status === "unavailable") return false;
+  if (previous.sprite.watchdog?.phase === "lease-expired-unconfirmed" || previous.sprite.watchdog?.phase === "disconnected") return false;
+  if (previous.savedWork?.state === "lost") return true;
+  return Boolean(previous.sprite.collected && !previous.sprite.scratchIssue)
+    && (previous.status === "stopped" || (previous.status === "waiting" && previous.report?.kind === "question"));
+}
 
 const readyForWork = (run: TeamRun, task: TeamTask) => task.status === "pending" &&
   task.dependsOn.every(id => run.tasks.find(item => item.id === id)?.status === "integrated");
@@ -186,6 +197,8 @@ export class TeamStepper {
           const state = await this.host.manager.state(member.sessionId);
           if (state.status !== "running") member.status = "unavailable";
           syncObservedMemberState(run, member, state, timestamp());
+          if (member.sprite?.name && member.sprite.watchdog) this.host.memberWork.syncWatchdog?.(member.sprite.name, member.sprite.watchdog);
+          if (state.spriteUnexpectedSuspend) this.host.memberWork.tripIdleBreaker?.(state.spriteUnexpectedSuspend);
         }
         this.host.save(stored);
       }
@@ -202,6 +215,34 @@ export class TeamStepper {
           drainRevision !== undefined && member.revision === drainRevision) &&
           !(drainRevision !== undefined && member.revision === drainRevision && member.status !== "waiting" && terminalPermissionCoordinator(run, member)));
         const halt = stored.halt;
+        const syncHaltedSpriteState = async (member: TeamMember, knownState?: WorkerState) => {
+          if (!member.sprite?.name) return;
+          const observed = knownState ?? (this.host.hasLaunch(member) ? await this.host.manager.state(member.sessionId).catch(() => undefined) : undefined);
+          if (!observed) return;
+          const prevPhase = member.sprite.watchdog?.phase;
+          syncObservedMemberState(run, member, observed, timestamp());
+          if (member.sprite.watchdog) {
+            this.host.memberWork.syncWatchdog?.(member.sprite.name, member.sprite.watchdog);
+            const tracer = this.host.tracer ?? NOOP_TRACER;
+            if (prevPhase !== "lease-expired-unconfirmed" && member.sprite.watchdog.phase === "lease-expired-unconfirmed"
+                && member.sprite.watchdog.advisoryExpiryAt) {
+              if (tracer.enabled) {
+                tracer.record("sprite-substrate", member.sprite.name, "watchdog.host-unconfirmed", {
+                  spriteName: member.sprite.name,
+                  sessionId: member.sessionId,
+                  runId: run.id,
+                  memberId: member.memberId,
+                  grantSeq: member.sprite.watchdog.grantSeq,
+                  advisoryExpiryAt: member.sprite.watchdog.advisoryExpiryAt,
+                });
+              }
+            }
+          }
+          if (observed.spriteUnexpectedSuspend) this.host.memberWork.tripIdleBreaker?.(observed.spriteUnexpectedSuspend);
+        };
+        const spriteUnattachedHeld = (member: TeamMember) => Boolean(
+          member.sprite?.name && (this.host.memberWork.unattachedSpriteActive?.(member.sprite.name) ?? this.host.memberWork.launchHeld?.(member.sprite.name)),
+        );
         for (const member of membersToStop) {
           const statusBefore = member.status;
           try {
@@ -209,16 +250,35 @@ export class TeamStepper {
               member.status = "stopped"; member.report = undefined; continue;
             }
             if (drainRevision === undefined || member.revision !== drainRevision) {
-              if (member.status === "queued" && !this.host.hasLaunch(member)) member.status = "stopped";
-              else if (!await this.host.stopped(member)) {
-                if (member.role === "permission-coordinator") member.status = "unavailable";
-                all = false;
+              if ((member.status === "queued" || (!member.startedAt && !member.report && member.status === "unavailable")) && !this.host.hasLaunch(member)) {
+                if (spriteUnattachedHeld(member)) {
+                  member.status = "unavailable";
+                  all = false;
+                } else {
+                  member.status = "stopped";
+                }
+              } else {
+                const stopped = await this.host.stopped(member);
+                await syncHaltedSpriteState(member, stopped);
+                if (!stopped) {
+                  if (member.role === "permission-coordinator") member.status = "unavailable";
+                  all = false;
+                }
               }
               continue;
             }
-            if (!member.startedAt && !member.report && !this.host.hasLaunch(member)) { member.status = "stopped"; continue; }
+            if (!member.startedAt && !member.report && !this.host.hasLaunch(member)) {
+              if (spriteUnattachedHeld(member)) {
+                member.status = "unavailable";
+                all = false;
+              } else {
+                member.status = "stopped";
+              }
+              continue;
+            }
             let stopped = member.status === "stopped" ? await this.host.manager.state(member.sessionId) : undefined;
             if (stopped?.status !== "exited") stopped = await this.host.stopped(member);
+            await syncHaltedSpriteState(member, stopped);
             if (!stopped) {
               if (member.role === "permission-coordinator") member.status = "unavailable";
               all = false; continue;
@@ -226,8 +286,11 @@ export class TeamStepper {
             const { page } = this.host.readMemberJournal(stored, member, false, true);
             member.status = "stopped";
             if (page.more || member.cursor < stopped.seq) all = false;
-          } catch { all = false; member.status = "unavailable"; }
-          finally {
+          } catch {
+            all = false;
+            member.status = "unavailable";
+            await syncHaltedSpriteState(member);
+          } finally {
             if (statusBefore !== "stopped" && member.status === "stopped")
               this.host.memberStopped(stored, member, halt === "block" ? "host" : "owner", halt);
           }
@@ -283,8 +346,14 @@ export class TeamStepper {
         if (search && (search.state === "resolved" && search.winner !== member.memberId ||
             challenger && (!live || search.contestants.some(item => item.memberId === member.memberId && item.left)))) {
           try {
-            if (member.status === "queued" && !this.host.hasLaunch(member)) member.status = "stopped";
-            else if (!await this.host.stopped(member)) continue;
+            if (member.status === "queued" && !this.host.hasLaunch(member)) {
+              if (member.sprite?.name && this.host.memberWork.launchHeld?.(member.sprite.name)) {
+                member.status = "unavailable";
+                this.host.save(stored);
+                continue;
+              }
+              member.status = "stopped";
+            } else if (!await this.host.stopped(member)) continue;
           } catch { member.status = "unavailable"; run.reason = STOP_REFUSED_REASON; }
           this.host.save(stored);
           continue;
@@ -349,6 +418,8 @@ export class TeamStepper {
             let state = await this.host.manager.state(member.sessionId);
             if (state.status === "unavailable") state = (await this.host.manager.confirmDeadTeamSession?.(member.sessionId, assignment(member), state)) ?? state;
             syncObservedMemberState(run, member, state, timestamp());
+            if (member.sprite?.name && member.sprite.watchdog) this.host.memberWork.syncWatchdog?.(member.sprite.name, member.sprite.watchdog);
+            if (state.spriteUnexpectedSuspend) this.host.memberWork.tripIdleBreaker?.(state.spriteUnexpectedSuspend);
             const journalDrained = !page.more && member.cursor >= state.seq;
             if (state.status === "exited" && (page.more || member.cursor < state.seq)) { this.host.save(stored); continue; }
             if (!run.relayApplied && member.role === "permission-coordinator" && resumeFailed(state, member.continuation) &&
@@ -401,15 +472,75 @@ export class TeamStepper {
               }
               member.status = "stopped";
               if (this.host.memberStopped(stored, member, "no-report") || stored.pending) { this.host.save(stored); continue; }
+              const watchdogExpired = state.spriteWatchdog?.phase === "expired-confirmed"
+                || member.sprite?.watchdog?.phase === "expired-confirmed";
+              if (watchdogExpired) {
+                const tracer = this.host.tracer ?? NOOP_TRACER;
+                if (member.sprite?.name) {
+                  const wd = state.spriteWatchdog ?? member.sprite.watchdog;
+                  if (tracer.enabled) {
+                    tracer.record("sprite-substrate", member.sprite.name, "watchdog.exit-confirmed", {
+                      spriteName: member.sprite.name,
+                      sessionId: member.sessionId,
+                      runId: run.id,
+                      memberId: member.memberId,
+                      attempt: wd?.attempt ?? 1,
+                      cause: wd?.expiredCause ?? "disconnect",
+                      outSeq: state.spriteOutSeq ?? 0,
+                      tailComplete: !state.outputTailIncomplete,
+                    });
+                  }
+                }
+                this.host.block(stored, new TeamError(409, "sprite-watchdog-expired", "The member's Sprite watchdog expired before it submitted a report. Its work is preserved for collection."), member);
+                return;
+              }
+              if (member.sprite?.name) {
+                const tracer = this.host.tracer ?? NOOP_TRACER;
+                if (tracer.enabled) {
+                  tracer.record("sprite-substrate", member.sprite.name, "exit.confirmed", {
+                    spriteName: member.sprite.name,
+                    sessionId: member.sessionId,
+                    runId: run.id,
+                    memberId: member.memberId,
+                  });
+                }
+              }
               const read = member.role === "scout" && this.host.readPool.findMemberStep(run, member.memberId);
               if (read) {
                 const task = member.taskId && this.host.readPool.findScoutTask(stored, member.taskId);
                 if (task && this.host.readPool.canRetry(stored, member.memberId)) {
-                  this.host.prepareMember(stored, "scout", task, "The previous scout exited without a report.", next => {
-                    const started = this.host.readPool.markStarted(stored, read.request.id, read.step.id, next.memberId);
-                    if (!started.ok) throw new TeamError(409, "invalid-discovery", started.message);
-                  });
-                  return;
+                  if (member.sprite?.name && !canAdmitSpriteReplacement(member)) {
+                    try {
+                      await this.host.memberWork.collect(stored, member);
+                    } catch {
+                      if (member.savedWork?.state !== "lost") {
+                        member.status = "unavailable";
+                        this.host.save(stored);
+                        continue;
+                      }
+                    }
+                  }
+                  if (canAdmitSpriteReplacement(member)) {
+                    let nextMemberId: string | undefined;
+                    this.host.prepareMember(stored, "scout", task, "The previous scout exited without a report.", next => {
+                      nextMemberId = next.memberId;
+                      const started = this.host.readPool.markStarted(stored, read.request.id, read.step.id, next.memberId);
+                      if (!started.ok) throw new TeamError(409, "invalid-discovery", started.message);
+                    });
+                    const replacementTracer = this.host.tracer ?? NOOP_TRACER;
+                    if (member.sprite?.name && nextMemberId) {
+                      if (replacementTracer.enabled) {
+                        replacementTracer.record("sprite-substrate", member.sprite.name, "member.replacement-admitted", {
+                          runId: run.id,
+                          taskId: member.taskId ?? member.role,
+                          previousMemberId: member.memberId,
+                          nextMemberId,
+                          cause: "scout-retry",
+                        });
+                      }
+                    }
+                    return;
+                  }
                 }
                 this.host.readPool.failMemberStep(stored, member.memberId, "Scout exited without a report.");
                 this.host.save(stored); continue;
@@ -450,9 +581,33 @@ export class TeamStepper {
           this.host.save(stored);
         }
         const reportedState = await this.host.manager.state(member.sessionId).catch(() => undefined);
+        if (reportedState) {
+          syncObservedMemberState(run, member, reportedState, timestamp());
+          if (member.sprite?.name && member.sprite.watchdog) this.host.memberWork.syncWatchdog?.(member.sprite.name, member.sprite.watchdog);
+          if (reportedState.spriteUnexpectedSuspend) this.host.memberWork.tripIdleBreaker?.(reportedState.spriteUnexpectedSuspend);
+        }
         if (reportedState && reportedState.status !== "exited" && hasActiveControl(reportedState, this.host.currentDate().getTime())) { if (member.status !== "unavailable" || run.reason !== STOP_REFUSED_REASON) { member.status = "unavailable"; run.reason = STOP_REFUSED_REASON; this.host.save(stored); } continue; }
-        try { if (!await this.host.stopped(member)) continue; this.host.stopBackoff.clear(member.memberId); clearStopRefusedReason(run, member); }
-        catch { member.status = "unavailable"; run.reason = STOP_REFUSED_REASON; this.host.save(stored); continue; }
+        let stoppedState: WorkerState | undefined;
+        try {
+          stoppedState = await this.host.stopped(member);
+          if (!stoppedState) continue;
+          this.host.stopBackoff.clear(member.memberId);
+          clearStopRefusedReason(run, member);
+        } catch { member.status = "unavailable"; run.reason = STOP_REFUSED_REASON; this.host.save(stored); continue; }
+        syncObservedMemberState(run, member, stoppedState, timestamp());
+        if (member.sprite?.name && member.sprite.watchdog) this.host.memberWork.syncWatchdog?.(member.sprite.name, member.sprite.watchdog);
+        if (stoppedState.spriteUnexpectedSuspend) this.host.memberWork.tripIdleBreaker?.(stoppedState.spriteUnexpectedSuspend);
+        if (member.sprite?.name) {
+          const tracer = this.host.tracer ?? NOOP_TRACER;
+          if (tracer.enabled) {
+            tracer.record("sprite-substrate", member.sprite.name, "exit.confirmed", {
+              spriteName: member.sprite.name,
+              sessionId: member.sessionId,
+              runId: run.id,
+              memberId: member.memberId,
+            });
+          }
+        }
         if (!trackingReady) { member.status = "reported"; member.exitConfirmedAt ??= timestamp(); this.host.save(stored); continue; }
         if (live && member.report?.kind === "result") {
           member.exitConfirmedAt ??= timestamp();
@@ -493,6 +648,7 @@ export class TeamStepper {
         if (prior.role === "implementer" && run.members.filter(member => holdsWorkerSlot(member, run.revision)).length >= run.parallelism) continue;
         if (prior.role === "scout" && run.members.filter(member => holdsReadSlot(member, run.revision)).length >= run.parallelism) continue;
         await this.host.memberWork.collect(stored, prior);
+        if (!canAdmitSpriteReplacement(prior)) continue;
         const answeredBy = decisionAnswerLabel(decision);
         const prompt = canReuseMemberPrompt(run, prior)
           ? appendBuiltPrompt(builtPromptForMember(stored, prior), `${answeredBy} answered: ${decision.answer}`) : undefined;
@@ -501,6 +657,18 @@ export class TeamStepper {
         next.provider = next.modelProfile?.provider ?? prior.provider ?? run.provider;
         prior.status = "stopped"; run.members.push(next);
         this.host.linkReplacement(stored, next, prior, "answer");
+        const replacementTracer = this.host.tracer ?? NOOP_TRACER;
+        if (prior.sprite?.name) {
+          if (replacementTracer.enabled) {
+            replacementTracer.record("sprite-substrate", prior.sprite.name, "member.replacement-admitted", {
+              runId: run.id,
+              taskId: prior.taskId ?? prior.role,
+              previousMemberId: prior.memberId,
+              nextMemberId: next.memberId,
+              cause: "answer",
+            });
+          }
+        }
         if (prior.role === "delivery" && stored.deliveryAttempt?.memberId === prior.memberId)
           stored.deliveryAttempt.memberId = next.memberId;
         const task = prior.role === "scout" ? run.discovery?.tasks.find(item => item.id === prior.taskId) : run.tasks.find(item => item.id === prior.taskId);

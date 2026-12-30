@@ -3,6 +3,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { readdir, readFile, readlink, realpath, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { NOOP_TRACER, type ConformanceTracer } from "./conformance/trace.js";
 import { sudoShape } from "./sudo-profile.js";
 import type { SpriteLedger } from "./sprites/ledger.js";
 import type { SpritesApi } from "./sprites/types.js";
@@ -13,6 +14,7 @@ export interface SpriteCensusSource {
   ledger: Pick<SpriteLedger, "get">;
   api: Pick<SpritesApi, "getSprite">;
   confirmMemberMissing?(name: string): Promise<void>;
+  tracer?: ConformanceTracer;
 }
 
 export async function spriteCensus(
@@ -27,6 +29,15 @@ export async function spriteCensus(
     if (record?.owner.kind !== "team-member" || record.state === "creating") return "unknown";
     if (team && (record.owner.runId !== team.runId || record.owner.memberId !== team.memberId)) return "unknown";
     if (await sprites.api.getSprite(name, AbortSignal.timeout(3000)) !== undefined) return "unknown";
+    const tracer = sprites.tracer ?? NOOP_TRACER;
+    if (tracer.enabled) {
+      tracer.record("sprite-substrate", name, "sprite.absence-confirmed", {
+        spriteName: name,
+        runId: record.owner.runId,
+        memberId: record.owner.memberId,
+        source: "census",
+      });
+    }
     if (record.state === "live" && sprites.confirmMemberMissing)
       void sprites.confirmMemberMissing(name).catch(() => console.warn("The host will retry recording the missing Sprite."));
     return "gone";

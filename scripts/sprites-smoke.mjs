@@ -6,14 +6,19 @@ import { join } from "node:path";
 import { Duplex, Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { collectBundle, collectManifest } from "../packages/host/dist/sprites/collect.js";
+import { collectScratch } from "../packages/host/dist/sprites/collect-scratch.js";
 import { connectorId, spritesConfigSchema } from "../packages/host/dist/sprites/config.js";
 import { GoldenBuildError } from "../packages/host/dist/sprites/golden-recipe.js";
-import { lockMember } from "../packages/host/dist/sprites/guest-boot.js";
+import { lockMember, memberCommands } from "../packages/host/dist/sprites/guest-boot.js";
 import { RUNNER, runnerDirectory } from "../packages/host/dist/sprites/launch-guest.js";
 import { cleanupSmoke, withSmokeLock } from "../packages/host/dist/sprites/smoke-state.js";
 import { SPRITE_HOME, SPRITE_WORK } from "../packages/host/dist/sprites/launch-spec.js";
 import { SpriteLinkClient } from "../packages/host/dist/sprites/link-client.js";
+import { SPRITE_SCRATCH } from "../packages/host/dist/sprites/member-types.js";
 import { SpritesService } from "../packages/host/dist/sprites/service.js";
+import { isSuspendedSpriteStatus } from "../packages/host/dist/sprites/types.js";
+import { applySpriteWork } from "../packages/host/dist/team-workspace.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const git = (...args) => execFileSync("git", args, { cwd: root, stdio: ["ignore", "pipe", "ignore"], maxBuffer: 32 * 1024 * 1024 });
@@ -199,6 +204,180 @@ async function verify(api, member, user, gateway, argv, outFrom = 0) {
   }
 }
 
+async function reclaimProbe(host, name) {
+  try {
+    await host.api.stopSprite(name, { cold: true }).catch(() => {});
+    await host.api.deleteSprite(name);
+    host.ledger.markDeleted(name);
+  } catch {}
+}
+
+async function verifyWatchdogV3(host, image, commit) {
+  const wdMemberId = "smoke-wd";
+  const dir = runnerDirectory(wdMemberId);
+  await host.gate.refresh();
+  const launched = await host.operations.launch({
+    owner: { kind: "team-member", runId: "smoke", memberId: wdMemberId },
+    source: image.name,
+    seed: { baseCommit: commit },
+    spec: {
+      argv: ["/bin/sh", "-c", "while true; do sleep 60; done"],
+      user: image.user,
+      provider: "antigravity",
+      cwd: SPRITE_WORK,
+      scratch: SPRITE_SCRATCH,
+      hookToken: randomBytes(32).toString("hex"),
+      env: { NO_PROXY: "127.0.0.1,localhost" },
+      cols: 80,
+      rows: 24,
+      gateways: [],
+      watchdog: { enabled: true, disconnectBudgetMs: 30_000, inactivityBudgetMs: 60_000, stopGraceMs: 5_000, drainGraceMs: 5_000 },
+    },
+    context: { smoke: "watchdog-v3" },
+  });
+  if (launched.status !== "started") throw new Error("Could not launch watchdog-v3 smoke Sprite");
+  try {
+    const openAttach = async signal => {
+      await lockMember(host.api, launched.name, image.user, signal);
+      const session = await host.api.openExec(launched.name, {
+        signal, tty: false, user: "root", cwd: "/", argv: ["/usr/local/bin/node", RUNNER, "attach", "--dir", dir],
+      });
+      session.stderr.resume();
+      const stream = Duplex.from({ readable: session.stdout, writable: session.stdin });
+      void session.exit.catch(() => stream.destroy());
+      stream.on("error", () => {});
+      return stream;
+    };
+    const acked = Promise.withResolvers();
+    let negotiated;
+    let grantSent = false;
+    const first = new SpriteLinkClient({
+      linkVersion: 3,
+      epoch: 1,
+      outFrom: 0,
+      open: openAttach,
+      onWelcomeV3(welcome) {
+        negotiated = welcome;
+      },
+      onReplayComplete() {
+        if (!negotiated || grantSent) return;
+        grantSent = first.sendWatchdogGrant({
+          grantSeq: 1,
+          attempt: negotiated.attempt,
+          guestBoot: negotiated.guestBoot,
+          disconnectBudgetMs: 30_000,
+          inactivityBudgetMs: 60_000,
+        });
+      },
+      onWatchdogAck(ack) { acked.resolve(ack); },
+      onRecord() {},
+      async onHook() { return { status: 204, type: "", body: "" }; },
+    });
+    try {
+      const ack = await Promise.race([acked.promise, delay(30_000, null, { signal: stop.signal })]);
+      if (!grantSent || !negotiated?.caps.includes("watchdog") || !ack?.accepted || ack.grantSeq !== 1) {
+        throw new Error("v3 watchdog grant failed");
+      }
+    } finally {
+      first.close();
+    }
+    await delay(40_000, undefined, { signal: stop.signal });
+    const expiredExit = Promise.withResolvers();
+    const refusedRelaunch = Promise.withResolvers();
+    const second = new SpriteLinkClient({
+      linkVersion: 3,
+      epoch: 2,
+      outFrom: 0,
+      open: openAttach,
+      onRecord(frame) {
+        if (frame.k === "x" && frame.watchdog && !frame.failed) expiredExit.resolve(frame);
+        if (frame.k === "x" && frame.failed === "watchdog") refusedRelaunch.resolve(frame);
+      },
+      onState(event) {
+        if ((event.state === "error" || event.state === "failed") && event.code === "expired") {
+          refusedRelaunch.resolve({ failed: "watchdog" });
+        }
+      },
+      async onHook() { return { status: 204, type: "", body: "" }; },
+    });
+    try {
+      const exit = await Promise.race([expiredExit.promise, delay(30_000, null, { signal: stop.signal })]);
+      if (!exit || exit.watchdog?.cause !== "disconnect" || exit.drain !== "failed" || exit.tailComplete !== false) {
+        throw new Error("Missing or untruthful watchdog disconnect exit");
+      }
+      try { second.relaunch(["/bin/sh", "-c", "echo should-not-run"]); } catch {}
+      const refused = await Promise.race([refusedRelaunch.promise, delay(15_000, null, { signal: stop.signal })]);
+      if (!refused || refused.failed !== "watchdog") throw new Error("Relaunch was not refused after watchdog expiry");
+    } finally {
+      second.close();
+    }
+    return true;
+  } finally {
+    await reclaimProbe(host, launched.name);
+  }
+}
+
+async function verifyIdleSuspend(host, image, commit, stateDir) {
+  const idleMemberId = "smoke-idle";
+  await host.gate.refresh();
+  const launched = await host.operations.launch({
+    owner: { kind: "team-member", runId: "smoke", memberId: idleMemberId },
+    source: image.name,
+    seed: { baseCommit: commit },
+    idlePolicy: { mode: "suspend", idleTimeoutMs: 300_000 },
+    spec: {
+      argv: ["/bin/sh", "-c", "echo smoke-idle > .smoke-idle-file && echo scratch > /home/agent/scratch/idle.txt"],
+      user: image.user,
+      provider: "antigravity",
+      cwd: SPRITE_WORK,
+      scratch: SPRITE_SCRATCH,
+      hookToken: randomBytes(32).toString("hex"),
+      env: { NO_PROXY: "127.0.0.1,localhost" },
+      cols: 80,
+      rows: 24,
+      gateways: [],
+      watchdog: { enabled: true, disconnectBudgetMs: 30_000, inactivityBudgetMs: 60_000, stopGraceMs: 5_000, drainGraceMs: 5_000 },
+    },
+    context: { smoke: "idle-suspend" },
+  });
+  if (launched.status !== "started") throw new Error("Could not launch idle-suspend smoke Sprite");
+  try {
+    const end = performance.now() + 420_000;
+    let suspended = false;
+    while (performance.now() < end) {
+      const summary = await host.api.getSprite(launched.name, stop.signal);
+      if (summary && isSuspendedSpriteStatus(summary.status)) { suspended = true; break; }
+      await delay(10_000, undefined, { signal: stop.signal });
+    }
+    if (!suspended) throw new Error("Idle smoke Sprite did not suspend");
+    await lockMember(host.api, launched.name, image.user, stop.signal);
+    const cmds = memberCommands(host.api, launched.name, image.user);
+    const manifest = await collectManifest(cmds, launched.name, commit, stop.signal);
+    const bundleBytes = await collectBundle(cmds, launched.name, commit, manifest, stop.signal);
+    const verifyDir = mkdtempSync(join(stateDir, "idle-verify-"));
+    const scratchOut = mkdtempSync(join(stateDir, "idle-scratch-"));
+    try {
+      execFileSync("git", ["clone", "--no-checkout", root, verifyDir], { cwd: root, stdio: ["ignore", "pipe", "ignore"] });
+      execFileSync("git", ["checkout", "-q", commit], { cwd: verifyDir, stdio: ["ignore", "pipe", "ignore"] });
+      const placement = { name: launched.name, cwd: SPRITE_WORK, scratch: SPRITE_SCRATCH };
+      await applySpriteWork(verifyDir, commit, manifest, bundleBytes, undefined, stop.signal, placement, () => {});
+      if (readFileSync(join(verifyDir, ".smoke-idle-file"), "utf8") !== "smoke-idle\n") {
+        throw new Error("Idle collected workspace file did not match guest write");
+      }
+      const truncated = await collectScratch(cmds, launched.name, scratchOut, verifyDir, undefined, stop.signal);
+      if (truncated || readFileSync(join(scratchOut, "idle.txt"), "utf8") !== "scratch\n") {
+        throw new Error("Idle collected scratch did not match guest write or was truncated");
+      }
+      return bundleBytes.length > 0;
+    } finally {
+      rmSync(verifyDir, { recursive: true, force: true });
+      rmSync(scratchOut, { recursive: true, force: true });
+    }
+  } finally {
+    await reclaimProbe(host, launched.name);
+  }
+}
+
 async function cleanRun(host, stateDir, config) {
   await host.close();
   await cleanupSmoke(host, config);
@@ -310,6 +489,11 @@ async function run(parent, args, config, settings) {
       return await bootId(api, member.name) !== before;
     });
     await check("reboot-provider", () => verify(api, member, image.user, connector, [...provider, ".sprite-smoke-reboot"], cursor));
+    await check("reclaim-probe", () => reclaimProbe(host, member.name));
+    await check("watchdog-v3", () => verifyWatchdogV3(host, image, commit));
+    if (process.env.INFINITE_SMOKE_IDLE === "1") {
+      await check("idle-suspend-collect", () => verifyIdleSuspend(host, image, commit, stateDir));
+    }
   } finally {
     await check("cleanup", () => cleanRun(host, stateDir, config));
   }

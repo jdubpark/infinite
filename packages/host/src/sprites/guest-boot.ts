@@ -95,10 +95,24 @@ export async function unlockFork(api: SpritesApi, name: string, user: SpriteUser
   await protect(api, name, homeCommand("open", user), signal);
 }
 
-export function memberCommands(api: Commands, name: string, user: SpriteUser | undefined, stopping?: () => boolean): Commands {
+export function memberCommands(
+  api: Commands,
+  name: string,
+  user: SpriteUser | undefined,
+  stopping?: () => boolean,
+  onLockdown?: (passed: boolean) => void,
+): Commands {
   async function guard(target: string, input: { user?: string; signal?: AbortSignal }) {
     if (target !== name || stopping?.()) throw new SpriteLockdownError();
-    if (input.user !== "root") await lockMember(api, name, user, input.signal);
+    if (input.user !== "root") {
+      try {
+        await lockMember(api, name, user, input.signal);
+        onLockdown?.(true);
+      } catch (error) {
+        onLockdown?.(false);
+        throw error;
+      }
+    }
     if (stopping?.()) throw new SpriteLockdownError();
   }
   return {

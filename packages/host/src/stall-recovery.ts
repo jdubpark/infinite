@@ -1,4 +1,5 @@
 import type { Attention, AttentionState } from "@infinite/attention";
+import { advanceOfflineWatchdog, type SpriteWatchdogState } from "./sprites/types.js";
 import { isOpen } from "./search-engine.js";
 import { ACTIVE_MEMBER_STATUSES, memberLimit, type TeamMember, type TeamPermissionDecision, type TeamRun, type TeamStatus } from "./team-types.js";
 
@@ -70,7 +71,7 @@ function matchesLivePrompt(decision: Pick<TeamPermissionDecision, "promptId" | "
 export function syncObservedMemberState(
   run: Pick<TeamRun, "revision" | "permissionDecisions">,
   member: TeamMember,
-  state: { status: string; attention: Pick<Attention, "state" | "lastActivityAt" | "spinnerOnlySince" | "limit" | "prompt"> },
+  state: { status: string; spriteWatchdog?: SpriteWatchdogState; attention: Pick<Attention, "state" | "lastActivityAt" | "spinnerOnlySince" | "limit" | "prompt"> },
   nowIso: string,
 ): void {
   if (!["unavailable", "recording-error"].includes(state.status)) {
@@ -78,6 +79,43 @@ export function syncObservedMemberState(
     member.spinnerOnlySince = state.attention.spinnerOnlySince;
   } else {
     member.spinnerOnlySince = undefined;
+  }
+  if (member.sprite) {
+    const nowMs = Date.parse(nowIso);
+    if (["unavailable", "recording-error"].includes(state.status)) {
+      const source = state.spriteWatchdog ?? member.sprite.watchdog;
+      if (source) {
+        member.sprite.watchdog = advanceOfflineWatchdog(
+          source,
+          state.attention.lastActivityAt,
+          Number.isFinite(nowMs) ? nowMs : Date.now(),
+          member.sprite.watchdog,
+        ).watchdog;
+      }
+    } else if (state.status === "exited") {
+      if (state.spriteWatchdog?.phase === "expired-confirmed") {
+        member.sprite.watchdog = { ...state.spriteWatchdog };
+      } else if (state.spriteWatchdog) {
+        const watchdog = { ...state.spriteWatchdog };
+        if (watchdog.phase === "disconnected" || watchdog.phase === "lease-expired-unconfirmed") {
+          watchdog.phase = "active";
+          delete watchdog.disconnectedAt;
+          delete watchdog.advisoryExpiryAt;
+        }
+        member.sprite.watchdog = watchdog;
+      } else if (member.sprite.watchdog && (member.sprite.watchdog.phase === "disconnected" || member.sprite.watchdog.phase === "lease-expired-unconfirmed")) {
+        const watchdog = { ...member.sprite.watchdog, phase: "active" as const };
+        delete watchdog.disconnectedAt;
+        delete watchdog.advisoryExpiryAt;
+        member.sprite.watchdog = watchdog;
+      }
+    } else if (state.spriteWatchdog) {
+      const watchdog = { ...state.spriteWatchdog };
+      if (watchdog.phase === "disconnected" && watchdog.advisoryExpiryAt && Number.isFinite(nowMs) && nowMs >= Date.parse(watchdog.advisoryExpiryAt)) {
+        watchdog.phase = "lease-expired-unconfirmed";
+      }
+      member.sprite.watchdog = watchdog;
+    }
   }
   member.pendingLimit = Boolean(state.attention.limit);
   if (state.status !== "running" && state.status !== "exited") return;

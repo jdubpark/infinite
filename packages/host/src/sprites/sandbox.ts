@@ -79,6 +79,31 @@ if (!process.geteuid() || process.geteuid() !== Number(process.argv[1]) || proce
 try { process.kill(-1, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
 `;
 
+const countAgentProcs = `
+const fs = require("node:fs");
+const targetUid = Number(process.argv[1]);
+if (!Number.isInteger(targetUid) || targetUid <= 0) process.exit(1);
+let alive = 0;
+for (const entry of fs.readdirSync("/proc")) {
+  if (!/^\\d+$/.test(entry)) continue;
+  const pid = Number(entry);
+  if (pid === process.pid) continue;
+  try {
+    const info = fs.statSync("/proc/" + entry);
+    if (info.uid !== targetUid) continue;
+    const statText = fs.readFileSync("/proc/" + entry + "/stat", "utf8");
+    const closeParen = statText.lastIndexOf(")");
+    if (closeParen < 0 || closeParen + 3 > statText.length) process.exit(1);
+    const state = statText.slice(closeParen + 2, closeParen + 3);
+    if (state !== "Z") alive += 1;
+  } catch (error) {
+    if (error && (error.code === "ENOENT" || error.code === "ESRCH")) continue;
+    process.exit(1);
+  }
+}
+process.stdout.write(String(alive));
+`;
+
 export class Sandbox {
   private readonly user: Identity;
   private readonly now: () => number;
@@ -110,6 +135,36 @@ export class Sandbox {
   private async kill(deadline: number) {
     const { uid, gid } = this.user;
     await this.command(deadline, [process.execPath, "-e", terminate, String(uid), String(gid)], { user: this.user });
+  }
+
+  async killAgentProcesses(deadline: number): Promise<void> {
+    await this.kill(deadline);
+  }
+
+  async hasAgentProcesses(deadline: number): Promise<boolean> {
+    const out = await this.command(deadline, [process.execPath, "-e", countAgentProcs, String(this.user.uid)]);
+    const count = Number(out.trim());
+    if (!Number.isInteger(count) || count < 0) throw failure();
+    return count > 0;
+  }
+
+  async terminateAndVerifyAgentProcesses(deadline: number): Promise<boolean> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (this.now() >= deadline) return false;
+      try {
+        await this.kill(deadline);
+        const remaining = await this.hasAgentProcesses(deadline);
+        if (!remaining) return true;
+      } catch {
+        if (this.now() >= deadline) return false;
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    try {
+      return !(await this.hasAgentProcesses(deadline));
+    } catch {
+      return false;
+    }
   }
 
   private async protectedNow(deadline: number, sprite: number) {

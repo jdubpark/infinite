@@ -5,7 +5,7 @@ import { z } from "zod";
 import { isValidPersistedProvenance, type PersistedProvenanceState } from "../authority/provenance.js";
 import { isValidAuthorityStamp, type AuthorityStamp } from "../authority/types.js";
 import { unseal, writeSealed } from "../vault.js";
-import { spriteLaunchSpecSchema, spriteStartedSchema } from "./launch-spec.js";
+import { launchWatchdogSchema, spriteLaunchSpecSchema, spriteStartedSchema } from "./launch-spec.js";
 import type { SpriteLedger } from "./ledger.js";
 import { commitId, seedSchema } from "./seed.js";
 
@@ -17,17 +17,30 @@ const name = z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/);
 const identity = { name, owner };
 const authorityStampSchema: z.ZodType<AuthorityStamp> = z.custom<AuthorityStamp>(isValidAuthorityStamp);
 const provenanceSchema: z.ZodType<PersistedProvenanceState> = z.custom<PersistedProvenanceState>(isValidPersistedProvenance);
+export const launchIdlePolicySchema = z.discriminatedUnion("mode", [
+  z.strictObject({ mode: z.literal("off") }),
+  z.strictObject({ mode: z.literal("suspend"), idleTimeoutMs: z.int().positive() }),
+]);
 
 export const launchRequestSchema = z.strictObject({
   owner, source: name, seed: seedSchema, spec: spriteLaunchSpecSchema, context: z.json(),
+  idlePolicy: launchIdlePolicySchema.optional(),
   authorityStamp: authorityStampSchema.optional(),
   provenance: provenanceSchema.optional(),
 });
 const pending = launchRequestSchema.extend({
   name, phase: z.enum(["reserved", "forked", "seeded", "written"]),
   goldenCommit: commitId, checkpoint: z.string().regex(/^golden-[0-9a-f]{16}$/),
+  linkVersion: z.union([z.literal(2), z.literal(3)]).optional(),
 });
-const started = z.strictObject({ ...identity, phase: z.literal("started"), record: spriteStartedSchema });
+const started = z.strictObject({
+  ...identity,
+  phase: z.literal("started"),
+  record: spriteStartedSchema,
+  linkVersion: z.union([z.literal(2), z.literal(3)]).optional(),
+  provider: z.enum(["claude", "antigravity", "codex"]).optional(),
+  watchdog: launchWatchdogSchema.optional(),
+});
 const failed = z.strictObject({
   ...identity, phase: z.literal("failed"), reason: z.string().min(1),
   cleanup: z.enum(["retire", "delete", "service", "none"]),

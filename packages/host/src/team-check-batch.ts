@@ -6,6 +6,7 @@ import type { TeamCommand, TeamRun } from "./team-types.js";
 import { CommandStopUnconfirmed } from "./team-workspace.js";
 import type { Stored } from "./teams.js";
 
+export const DEFAULT_CHECK_MINUTES = 60;
 type TeamCheckEntry = TeamRun["checks"][number];
 type OutputSink = (chunk: Buffer, stream: "stdout" | "stderr") => void;
 
@@ -51,7 +52,7 @@ export async function runCheckCommands(
     const scanner = new CheckOutputScanner(), metrics = metricObserver();
     let step: CheckStep;
     try {
-      step = await runner.run(entry, (host.config.teams?.checkMinutes ?? 60) * 60000, (chunk, stream) => { metrics.push(chunk, stream); scanner.push(chunk, stream); });
+      step = await runner.run(entry, (host.config.teams?.checkMinutes ?? DEFAULT_CHECK_MINUTES) * 60000, (chunk, stream) => { metrics.push(chunk, stream); scanner.push(chunk, stream); });
     } catch (error) {
       if (error instanceof CommandStopUnconfirmed) await host.replaceCheck(stored, runningCheck, { ...baseCheck, status: "interrupted", finishedAt: timestamp(), ...(error.exitCode === undefined ? {} : { exitCode: error.exitCode }), output: error.output, scan: scanner.finish() }, record);
       throw error;

@@ -1,7 +1,9 @@
 import { z } from "zod";
 import { viewerArgs, viewerScript } from "./codex-viewer-protocol.js";
 import { connectorId } from "./config.js";
-import { PING_MS, startedSchema } from "./link-protocol.js";
+import { launchWatchdogSchema, PING_MS, startedSchema, type LaunchWatchdog } from "./link-protocol.js";
+
+export { launchWatchdogSchema, type LaunchWatchdog };
 
 export const SPRITE_HOME = "/home/agent";
 export const SPRITE_WORK = SPRITE_HOME + "/work";
@@ -46,6 +48,7 @@ export const spriteLaunchSpecSchema = z.strictObject({
   hookToken: z.string().regex(/^[A-Za-z0-9._~-]{32,}$/),
   hookWaitMs: z.int().min(1).max(5000).optional(),
   silenceMs: z.int().min(2 * PING_MS).max(0x7fffffff).optional(),
+  watchdog: launchWatchdogSchema.optional(),
 }).refine(spec => spec.provider !== "codex" || (
   spec.argv[0] === "/usr/local/bin/node" && spec.argv[1] === viewerScript && viewerArgs.safeParse(spec.argv.slice(2)).success &&
   !spec.gateways?.length && spec.cwd === SPRITE_WORK && spec.scratch === SPRITE_TMP &&

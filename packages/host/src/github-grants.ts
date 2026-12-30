@@ -6,7 +6,7 @@ import type { TeamAssignment, TeamDelivery } from "./team-types.js";
 export const GITHUB_GRANT_VERSION = "v2";
 export const GITHUB_GRANT_OPS = ["fetch", "push", "pr", "merge"] as const;
 export type GithubGrantOp = typeof GITHUB_GRANT_OPS[number];
-export type GithubGrantClaims = { sub: string; sid: string; project: string; repo: string; ops: GithubGrantOp[]; refs?: string[]; exp: number };
+export type GithubGrantClaims = { sub: string; sid: string; project: string; repo: string; ops: GithubGrantOp[]; refs?: string[]; base?: string; exp: number };
 export const GITHUB_GRANT_MAX_TTL_SECONDS = 24 * 60 * 60;
 const MAX_REFS = 32;
 
@@ -32,7 +32,7 @@ export function validGrantRef(value: unknown, pattern: boolean): value is string
 }
 
 function assertClaims(claims: GithubGrantClaims, nowSeconds: number) {
-  const keys = Object.keys(claims).sort().join(",");
+  const keys = Object.keys(claims).filter(name => name !== "base").sort().join(",");
   if (keys !== (claims.refs === undefined ? "exp,ops,project,repo,sid,sub" : "exp,ops,project,refs,repo,sid,sub")) throw new GithubGrantError("Grant claims have unknown or missing fields.");
   if (!LABEL.test(claims.sub) || !LABEL.test(claims.sid) || !LABEL.test(claims.project)) throw new GithubGrantError("Grant subject, session, and project must be short labels.");
   if (!validGrantRepository(claims.repo)) throw new GithubGrantError("Grant repository must be OWNER/NAME.");
@@ -43,6 +43,7 @@ function assertClaims(claims: GithubGrantClaims, nowSeconds: number) {
     if (!Array.isArray(claims.refs) || claims.refs.length === 0 || claims.refs.length > MAX_REFS || new Set(claims.refs).size !== claims.refs.length || !claims.refs.every(ref => validGrantRef(ref, true)))
       throw new GithubGrantError("Grant refs must be full ref names or prefixes ending in /*.");
   }
+  if (claims.base !== undefined && !validGrantRef(`refs/heads/${claims.base}`, false)) throw new GithubGrantError("Grant base must be one branch name.");
   if (!Number.isSafeInteger(claims.exp) || claims.exp <= nowSeconds || claims.exp > nowSeconds + GITHUB_GRANT_MAX_TTL_SECONDS)
     throw new GithubGrantError("Grant expiry must be in the future and at most 24 hours ahead.");
 }
@@ -54,6 +55,7 @@ export function mintGithubGrant(key: Buffer, claims: Omit<GithubGrantClaims, "ex
   const payload: GithubGrantClaims = {
     sub: rest.sub, sid: rest.sid, project: rest.project, repo: rest.repo, ops: [...rest.ops],
     ...(rest.refs !== undefined ? { refs: [...rest.refs] } : {}),
+    ...(rest.base !== undefined ? { base: rest.base } : {}),
     exp: nowSeconds + ttlSeconds,
   };
   assertClaims(payload, nowSeconds);
@@ -78,11 +80,11 @@ export function readGithubGrantKey(path: string, { trustedUid = 0 }: GithubKeyOw
 }
 
 export type GithubBoundary = { proxyUrl: string; keyPath: string };
-export type GithubGrantScope = { sub: string; repo: string; ops: GithubGrantOp[]; refs?: string[] };
+export type GithubGrantScope = { sub: string; repo: string; ops: GithubGrantOp[]; refs?: string[]; base?: string };
 export type GithubSessionContext =
   | { kind: "owner"; repository?: string }
   | { kind: "unattributed"; repository?: string }
-  | { kind: "team"; role: TeamAssignment["role"]; repository?: string; delivery?: { mode: TeamDelivery["mode"]; repository: string; headBranch: string } };
+  | { kind: "team"; role: TeamAssignment["role"]; repository?: string; delivery?: { mode: TeamDelivery["mode"]; repository: string; headBranch: string; baseBranch: string } };
 
 export function githubBoundary(config: Pick<Config, "autonomy">): GithubBoundary | undefined {
   return config.autonomy?.boundary?.github;
@@ -104,7 +106,7 @@ export function sessionGithubScope(context: GithubSessionContext): GithubGrantSc
   if (context.role === "delivery" && context.delivery) {
     const ref = `refs/heads/${context.delivery.headBranch}`;
     if (!validGrantRepository(context.delivery.repository) || !validGrantRef(ref, false)) return undefined;
-    return { sub: "team:delivery", repo: context.delivery.repository, ops: context.delivery.mode === "merge" ? ["fetch", "push", "pr", "merge"] : ["fetch", "push", "pr"], refs: [ref] };
+    return { sub: "team:delivery", repo: context.delivery.repository, ops: context.delivery.mode === "merge" ? ["fetch", "push", "pr", "merge"] : ["fetch", "push", "pr"], refs: [ref], base: context.delivery.baseBranch };
   }
   if (!context.repository || !validGrantRepository(context.repository)) return undefined;
   return { sub: `team:${context.role}`, repo: context.repository, ops: ["fetch"] };
@@ -153,6 +155,15 @@ export function hostGithubGrantEnvironment(config: Pick<Config, "autonomy">, ope
   };
 }
 
+export async function scopeKnownToProxy(config: Pick<Config, "autonomy">, scope: GithubGrantScope): Promise<GithubGrantScope> {
+  const boundary = githubBoundary(config);
+  const health = boundary && await fetch(new URL("/health", boundary.proxyUrl), { redirect: "error", signal: AbortSignal.timeout(3000) })
+    .then(response => response.json() as Promise<{ ok?: unknown; grantBase?: unknown } | null>).catch(() => undefined);
+  if (health?.ok !== true || health.grantBase === true) return scope;
+  console.warn("The installed GitHub proxy cannot check the base branch of a merge, so this delivery starts without that check. Install the proxy of this release.");
+  return { ...scope, base: undefined };
+}
+
 export async function githubProxyDoctorLine(config: Pick<Config, "autonomy">, owner: GithubKeyOwner = {}): Promise<string | undefined> {
   const boundary = githubBoundary(config);
   if (!boundary) return undefined;
@@ -161,9 +172,9 @@ export async function githubProxyDoctorLine(config: Pick<Config, "autonomy">, ow
   let reachable = "unreachable", cache = "unknown";
   try {
     const response = await fetch(new URL("/health", boundary.proxyUrl), { redirect: "error", signal: AbortSignal.timeout(3000) });
-    const body = await response.json() as { ok?: unknown; tokenCache?: unknown };
+    const body = await response.json() as { ok?: unknown; tokenCache?: unknown; grantBase?: unknown };
     if (response.ok && body.ok === true) {
-      reachable = "reachable";
+      reachable = body.grantBase === true ? "reachable" : "reachable, but it cannot check the base branch of a merge (install the proxy of this release)";
       if (body.tokenCache === "agent-readable") cache = "READABLE by the agent account, which bypasses the proxy";
       else if (body.tokenCache === "proxy-only") cache = "not readable by the agent account";
       else cache = "UNKNOWN: agent access could not be ruled out (check ACLs with getfacl)";

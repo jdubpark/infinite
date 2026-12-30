@@ -320,7 +320,7 @@ test("the token cache is reported proxy-only only when mode bits deny the agent 
     await new Promise<void>(done => health.listen(0, "127.0.0.1", done));
     try {
       const response = await fetch(`http://127.0.0.1:${(health.address() as { port: number }).port}/health`);
-      assert.deepEqual(await response.json(), { ok: true, grantKey: "loaded", tokenCache: "unknown" });
+      assert.deepEqual(await response.json(), { ok: true, grantKey: "loaded", tokenCache: "unknown", grantBase: true });
     } finally { await new Promise(done => health.close(done)); }
   } finally { rmSync(cacheRoot, { recursive: true, force: true }); }
 });

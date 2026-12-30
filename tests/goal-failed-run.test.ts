@@ -6,9 +6,10 @@ import type { CreateGoal, ProductGoal } from "../packages/host/src/goal-types.js
 import type { Manager } from "../packages/host/src/manager.js";
 import { newWitness } from "../packages/host/src/process-census.js";
 import type { TeamView } from "../packages/host/src/team-types.js";
-import { TeamService } from "../packages/host/src/teams.js";
+import { repeatedCheckFailureReason, TeamService } from "../packages/host/src/teams.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { finite, hostFixture, lineup, stubFixture, SWITCHES, until } from "./fixtures/verdict-goals.js";
+import { waitFor } from "./helpers.js";
 
 const HEAD = "b".repeat(40);
 const failed = "Configured checks failed.", refused = "The issue changed.", stopping = "The failed run is still stopping. The next feature starts after it has stopped.";
@@ -189,13 +190,15 @@ for (const crashed of [true, false]) {
 
 test("on a real host, a run that fails its configured check is counted, and the next run starts from the last reviewed commit", { timeout: 300_000 }, async () => {
   const { evaluator: _evaluator, ...without } = SWITCHES;
-  const f = await hostFixture({ objective: without, mode: "autonomous" });
+  const f = await hostFixture({ objective: without, mode: "autonomous", scenario: "failed-check", completed: 1 });
   try {
-    const created = await f.host.fetchApi("/goals", "owner", f.create({ maxRuns: 4, maxMembers: 60, maxMinutes: 10 }));
+    const created = await f.host.fetchApi("/goals", "owner", f.create({ maxRuns: 3, maxMembers: 60, maxMinutes: 10 }));
     assert.equal(created.status, 200, JSON.stringify(created.body));
-    const goal = await f.stopped(created.body.id, value => value.cycles.length === 4);
-    assert.deepEqual(goal.cycles.map(cycle => [cycle.status, cycle.class]), [["ready-for-review", undefined], ["ready-for-review", undefined], ["blocked", "failed"], ["blocked", undefined]], JSON.stringify(goal.cycles.map(cycle => cycle.reason)));
-    assert.equal(goal.cycles[3]!.baseCommit, goal.cycles[1]!.headCommit);
-    assert.deepEqual([goal.status, goal.reason], ["blocked", goal.cycles[3]!.reason]);
+    for (const index of [0, 1, 2]) await waitFor(() => f.goal(created.body.id), value => value.cycles[index]?.finishedAt !== undefined, 90_000);
+    const goal = await f.stopped(created.body.id);
+    assert.deepEqual(goal.cycles.map(cycle => [cycle.status, cycle.class]), [["ready-for-review", undefined], ["blocked", "failed"], ["blocked", undefined]], JSON.stringify(goal.cycles.map(cycle => cycle.reason)));
+    assert.deepEqual(goal.cycles.slice(1).map(cycle => cycle.reason), [repeatedCheckFailureReason, repeatedCheckFailureReason]);
+    assert.equal(goal.cycles[2]!.baseCommit, goal.cycles[0]!.headCommit);
+    assert.deepEqual([goal.status, goal.reason], ["blocked", repeatedCheckFailureReason]);
   } finally { await f.close(); }
 });

@@ -139,6 +139,8 @@ async function main() {
       throw new Error("The reviewed implementation is incomplete");
     await report({ kind: "review", verdict: "approved", summary: "Verified the progress data and configured check results",
       acceptance: [{ criterion: 1, verdict: "verified", evidence: "The configured check read the completed field." }] });
+  } else if (assignment.role === "integrator" && scenario === "failed-check") {
+    await report({ kind: "result", summary: "The integrated change stays as it is" });
   } else if (assignment.role === "evaluator") {
     const file = join(receipts, `verdict-${progress.completed}.json`);
     if (existsSync(file)) {

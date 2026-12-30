@@ -1,24 +1,23 @@
 {
   "limit": 1000,
   "files": {
-    "packages/host/src/client.ts": 1349,
+    "packages/host/src/client.ts": 1268,
     "packages/host/src/evidence/permission-journal.ts": 1158,
-    "packages/host/src/manager.ts": 1140,
+    "packages/host/src/manager.ts": 1134,
     "packages/host/src/missions.ts": 1529,
-    "packages/host/src/outcome-store.ts": 1266,
-    "packages/host/src/server.ts": 2165,
-    "packages/host/src/team-cli.ts": 1031,
+    "packages/host/src/outcome-store.ts": 1217,
+    "packages/host/src/server.ts": 2082,
+    "packages/host/src/team-cli.ts": 1026,
     "packages/host/src/understanding-work.ts": 1021,
-    "packages/host/src/worker.ts": 1712,
+    "packages/host/src/worker.ts": 1674,
     "scripts/egress-proxy.mjs": 1253,
-    "tests/client-cli.test.ts": 1349,
-    "tests/evidence-outbox.test.ts": 1017,
-    "tests/evidence-store.test.ts": 1247,
-    "tests/goals.test.ts": 1059,
+    "tests/client-cli.test.ts": 1346,
+    "tests/evidence-store.test.ts": 1160,
+    "tests/goals.test.ts": 1033,
     "tests/halt.test.ts": 1211,
-    "tests/intake-slack.test.ts": 1644,
-    "tests/intake.test.ts": 1535,
-    "tests/outcome-store.test.ts": 1612,
-    "tests/team-events.test.ts": 1779
+    "tests/intake-slack.test.ts": 1573,
+    "tests/intake.test.ts": 1438,
+    "tests/outcome-store.test.ts": 1575,
+    "tests/team-events.test.ts": 1778
   }
 }

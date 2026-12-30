@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
-import { buildWorkItems, nodeTestCommand, superviseWorker } from "../scripts/run-tests.mjs";
+import { buildWorkItems, collectTapFailures, nodeTestCommand, superviseWorker } from "../scripts/run-tests.mjs";
 
 function directory(t: TestContext) {
   const cwd = mkdtempSync(join(tmpdir(), "test-runner-"));
@@ -68,6 +68,21 @@ test("async deadline", async t => {
 });`,
   }, 100);
   assert.match(output, /test timed out after 100ms/);
+});
+
+test("the closing list repeats the error of a failed test and leaves out a skipped one", t => {
+  const { output } = runFiles(t, {
+    "listed.ts": `import assert from "node:assert/strict";
+import { test } from "node:test";
+test("passes", () => {});
+test("skipped", { skip: true }, () => {});
+test("breaks", () => assert.equal(1, 2, "the reason in the log"));`,
+  });
+  const failed: string[] = [];
+  collectTapFailures(output, failed);
+  assert.equal(failed.length, 1, failed.join("\n"));
+  assert.match(failed[0]!, /^breaks\n#     [\s\S]*the reason in the log/);
+  assert.ok(failed[0]!.split("\n").every((line, index) => index === 0 || line.startsWith("#     ")));
 });
 
 test("the launcher rejects unknown flags before preparing the suite", () => {

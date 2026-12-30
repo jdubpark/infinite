@@ -180,7 +180,7 @@ export function watchRefusals(listener: (connection: Connection) => void) {
   refusalListeners.add(listener);
   return () => { refusalListeners.delete(listener); };
 }
-type MeAuditObserver = (connection: Connection, role: "owner" | "controller" | "viewer", audit: MeAudit) => void;
+type MeAuditObserver = (connection: Connection, role: "owner" | "controller" | "viewer", audit: MeAudit | undefined) => void;
 const meAuditObservers = new Set<MeAuditObserver>();
 export function registerMeAuditObserver(observer: MeAuditObserver): () => void {
   meAuditObservers.add(observer);
@@ -248,9 +248,9 @@ export async function api<T>(
         setHostCapabilities(connection, (answer as { capabilities?: Me["capabilities"] }).capabilities);
       }
       restoreAccess(connection, refusal);
-      if (path === "/me" && answer && typeof answer === "object" && "audit" in answer) {
-        const me = answer as unknown as Me;
-        if (me.audit && me.role) {
+      if ((path === "/me" || path === "/api/me") && answer && typeof answer === "object") {
+        const me = answer as unknown as Partial<Me>;
+        if (me.role) {
           for (const observer of meAuditObservers) observer(connection, me.role, me.audit);
         }
       }

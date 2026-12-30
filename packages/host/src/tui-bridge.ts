@@ -17,7 +17,7 @@ import type {
   XtermPreviewSource,
 } from "@infinite/tui";
 import { chooseTeamBrief, summaryMember, teamBriefMembers } from "@infinite/attention";
-import { createClientApi, originOf, requireDirect, validateClientConfig, type ClientApi, type ClientConfig, type ClientTransport } from "./client-api.js";
+import { createClientApi, requireDirect, validateClientConfig, type ClientApi, type ClientConfig, type ClientTransport } from "./client-api.js";
 import { localDraftStore } from "./client-draft-store.js";
 import { attachNativeCodex } from "./client-native.js";
 import { attachNativeOpenCode } from "./client-opencode.js";

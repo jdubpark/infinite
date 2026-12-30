@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 import InfiniteCore
 @testable import InfiniteDesktop
@@ -46,6 +47,12 @@ private actor MemoryDraftStore {
     func clearIfMatching(_ requestID: String, key: String) {
         if records[key]?.pending?.id == requestID { records[key] = DraftRecord() }
     }
+}
+
+private actor MemoryWitnessStore {
+    private var record: WitnessRecord?
+    func load() -> AuditWitnessLoadResult { .ok(record) }
+    func save(_ value: WitnessRecord) { record = value }
 }
 
 @MainActor final class AppModelProfileSwitchTests: XCTestCase {
@@ -791,5 +798,86 @@ private actor MemoryDraftStore {
         XCTAssertEqual(model.pendingCreation, DraftRecord())
         let closes = await recorder.closedCount
         XCTAssertEqual(closes, 1)
+    }
+
+    func testMissingSignedAuditMarksPinnedAndStoredConnectionsUnverified() async throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let vectors = try JSON.parse(Data(contentsOf: root.appendingPathComponent("packages/remote/test-vectors/audit-hash-v1.json")))
+        let signedJSON = vectors["signedCheckpoint"]
+        let pin = signedJSON["publicKey"].string
+        let profile = HostProfile(id: "pinned-host", label: "Pinned", origin: "https://pinned.example.com", checkpointPublicKey: pin)
+        let witnessStore = MemoryWitnessStore()
+        let deps = AppModelDependencies(
+            loadProfiles: { ([profile], profile.id) },
+            saveProfiles: { _, _ in },
+            readToken: { "token-\($0)" },
+            fetchIdentity: { _ in .object(["role": .string("owner")]) },
+            readDraft: { _ in DraftRecord() },
+            saveDraft: { _, _ in },
+            clearDraftIfMatching: { _, _ in },
+            sendRequest: { _, _, _ in .object([:]) },
+            closeClient: { _ in },
+            reconcileRequest: { _, _ in throw DesktopError("Not found", code: "not-found", status: 404) },
+            loadWitness: { _ in await witnessStore.load() },
+            saveWitness: { record in await witnessStore.save(record) }
+        )
+
+        let model = AppModel(deps: deps)
+        await model.connect()
+        XCTAssertEqual(model.auditWitness?.verificationFailed, true)
+        XCTAssertTrue(model.isAuditAlarmed)
+        XCTAssertEqual(model.sessionDependencies().auditStatus(), .alarmed)
+
+        let validAudit: JSON = .object([
+            "role": .string("owner"),
+            "audit": .object([
+                "version": .number(1), "status": .string("consistent"),
+                "holdReasons": .array([]), "signed": signedJSON
+            ])
+        ])
+        await model.observeAudit(validAudit, generation: model.connectionGeneration)
+        XCTAssertEqual(model.auditWitness?.verificationFailed, false)
+        XCTAssertFalse(model.isAuditAlarmed)
+        XCTAssertEqual(model.auditWitness?.record?.publicKey, pin)
+        XCTAssertEqual(model.sessionDependencies().auditStatus(), .clear)
+
+        let omittedSigned: JSON = .object([
+            "role": .string("owner"),
+            "audit": .object(["version": .number(1), "status": .string("reconciling"), "holdReasons": .array([])])
+        ])
+        await model.observeAudit(omittedSigned, generation: model.connectionGeneration)
+        XCTAssertEqual(model.auditWitness?.verificationFailed, true)
+        XCTAssertTrue(model.isAuditAlarmed)
+        XCTAssertEqual(model.auditWitness?.record?.publicKey, pin)
+        XCTAssertEqual(model.sessionDependencies().auditStatus(), .alarmed)
+        model.setDisplayVisible(false)
+
+        let unpinned = HostProfile(id: "cred-only", label: "Cred", origin: "https://cred.example.com")
+        let credDeps = AppModelDependencies(
+            loadProfiles: { ([unpinned], unpinned.id) },
+            saveProfiles: { _, _ in },
+            readToken: { "token-\($0)" },
+            fetchIdentity: { _ in .object(["role": .string("owner")]) },
+            readDraft: { _ in DraftRecord() },
+            saveDraft: { _, _ in },
+            clearDraftIfMatching: { _, _ in },
+            sendRequest: { _, _, _ in .object([:]) },
+            closeClient: { _ in },
+            reconcileRequest: { _, _ in throw DesktopError("Not found", code: "not-found", status: 404) }
+        )
+        let credModel = AppModel(deps: credDeps)
+        await credModel.connect()
+        XCTAssertFalse(credModel.isAuditAlarmed)
+        credModel.auditCredentialKey = pin
+        await credModel.observeAudit(.object(["role": .string("owner")]), generation: credModel.connectionGeneration)
+        XCTAssertEqual(credModel.auditWitness?.verificationFailed, true)
+        XCTAssertTrue(credModel.isAuditAlarmed)
+        XCTAssertEqual(credModel.sessionDependencies().auditStatus(), .alarmed)
+        credModel.setDisplayVisible(false)
     }
 }

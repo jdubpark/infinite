@@ -172,6 +172,8 @@ public struct RemoteHandshakeV2Result {
     public let x25519Shared: Data
 }
 
+public typealias Ed25519KeyPairHex = (privateKeySeed: String, publicKey: String)
+
 public struct RemoteHandshakeV2 {
     private static let domain = "infinite-remote-v2"
     private let auth: RemoteAuthV2
@@ -237,7 +239,7 @@ public struct RemoteHandshakeV2 {
         Data("[\"\(domain)\",\"\(role)\",\"\(transcriptHashHex)\"]".utf8)
     }
 
-    public static func generateDeviceKeyPair() throws -> (privateKeySeed: String, publicKey: String) {
+    public static func generateDeviceKeyPair() throws -> Ed25519KeyPairHex {
         var seed = Data(count: 32)
         let status = seed.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }
         guard status == errSecSuccess else { throw DesktopError("Secure randomness is unavailable.") }
@@ -537,7 +539,10 @@ public struct RemoteCipher {
     }
 
     public mutating func seal(_ message: JSON) throws -> JSON {
-        let data = try message.data()
+        try sealRaw(message.data())
+    }
+
+    internal mutating func sealRaw(_ data: Data) throws -> JSON {
         let limit = sendDirection == "server" ? 4 * 1024 * 1024 + 1024 : 96 * 1024
         guard data.count <= limit, sent < 9_007_199_254_740_991 else { throw DesktopError("The encrypted request is too large.") }
         let box = try AES.GCM.seal(data, using: sendKey, nonce: nonce(sent), authenticating: aad(sendDirection, sent))

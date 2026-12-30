@@ -693,7 +693,7 @@ export class GoalService {
       this.setControl(stored, "cancel"); this.event(stored, goal.reason); this.save(stored);
     }
     if (stored.launch) {
-      if (goal.standing && !this.runCreated(stored.launch.request.requestId)) this.withdrawLaunch(stored);
+      if ((goal.standing || goal.cycles.at(-1)?.class === "failed") && !this.runCreated(stored.launch.request.requestId)) this.withdrawLaunch(stored);
       else if (goal.status === "paused" || terminal.has(goal.status)) {
         try {
           const team = this.teams.get(stored.launch.request.requestId);
@@ -747,13 +747,13 @@ export class GoalService {
             const deadlineStopped = team.stopReason === "deadline" || goal.stopReason === "deadline" || goal.deadlineContinuation === true;
             if (deadlineStopped) { goal.stopReason = "deadline"; goal.deadlineContinuation = true; }
             const extendedDeadline = deadlineStopped && goal.deadlineContinuation === true && Date.now() < Date.parse(goal.deadlineAt);
-            const reason = team.reason ?? stoppedRunReason;
+            const reason = team.reason ?? stoppedRunReason, after = this.afterFailure(stored, team);
             if (extendedDeadline) { goal.status = "running"; goal.reason = undefined; }
             else if (team.stopReason) { goal.status = "limit-reached"; goal.reason = reason; }
-            else if (endedCycle && this.afterFailure(stored, team) !== "block") {
+            else if (endedCycle && after.next !== "block") {
               endedCycle.class = "failed"; goal.status = "running"; goal.reason = undefined;
               this.event(stored, failedRunEvent(endedCycle.cycle, reason));
-            } else this.block(stored, reason);
+            } else this.block(stored, after.reason ?? reason);
             if (extendedDeadline) this.event(stored, "The deadline-stopped team settled after an owner extension; the goal will continue in a new cycle.");
           } else if (team.status === "no-change") {
             goal.status = goal.cycles.some(cycle => ["ready-for-review", "merged"].includes(cycle.status)) ? "ready-for-review" : "no-opportunity";
@@ -806,13 +806,14 @@ export class GoalService {
       goal.reason = timeUp ? timeLimitReason : "The approved agent-attempt limit has been reached.";
       this.setControl(stored, "cancel"); this.event(stored, goal.reason); this.save(stored); await this.applyControl(stored); return;
     }
-    if (goal.activeTeamId) return;
     const last = goal.cycles.at(-1);
     if (last?.class === "failed") {
-      const next = this.afterFailure(stored, this.teamOf(last.teamId));
-      if (next === "block") { this.block(stored, last.reason ?? stoppedRunReason); this.event(stored, goal.reason!); this.save(stored); }
+      const { next, reason } = this.afterFailure(stored, this.teamOf(last.teamId));
+      if (next === "block") { this.block(stored, reason ?? last.reason ?? stoppedRunReason); this.event(stored, goal.reason!); this.save(stored); }
+      else if (next === "wait" && goal.reason !== reason) { goal.reason = reason; this.save(stored); }
       if (next !== "continue") return;
     }
+    if (goal.activeTeamId) return;
     this.lateReceipt(stored, last);
     if (owedStop(goal, Boolean(stored.launch || stored.control))) { this.stopProvisional(stored); this.save(stored); return; }
     if (this.holdForDelivery(stored)) return;
@@ -824,6 +825,7 @@ export class GoalService {
     const fuse = applyFuseReason(goal, this.fuse?.check({ projectId: goal.projectId }));
     if (fuse.changed) { if (fuse.wait) this.event(stored, goal.reason!); this.save(stored); }
     if (fuse.wait) return;
+    goal.reason = undefined;
     await this.prepare(stored, goal.cycles.length + 1, cycleMembers(goal.maxMembers - goal.memberCount));
   }
   private teamOf(id: string): TeamView | undefined {
@@ -832,7 +834,7 @@ export class GoalService {
   }
   private afterFailure(stored: Stored, team: TeamView | undefined) {
     const project = this.config.projects.find(value => value.id === stored.goal.projectId);
-    return afterFailedRun(stored.goal, project, team, team !== undefined && this.teams.hasDeliveryAttempt(team.id), Date.now());
+    return afterFailedRun(stored.goal, project, team, Date.now());
   }
   private async prepare(stored: Stored, cycle: number, maxMembers: number, useWake = true) {
     stored.launch = cycleLaunch(stored, this.config, cycle, maxMembers, useWake, text => this.event(stored, text));
@@ -940,8 +942,7 @@ export class GoalService {
       else this.hold(stored, "blocked", "external-operation", unresolved);
       return;
     }
-    const head = team?.headCommit;
-    const closer = cycle.class === "reviewed" && settleBestGaps(stored, head, this.teams.reviewedObservations?.(cycle.teamId), head ? this.teams.objectiveTests?.reviewedPins(cycle.teamId, head) : undefined);
+    const closer = cycle.class === "reviewed" && settleBestGaps(stored, this.teams, cycle.teamId, team?.headCommit);
     if (cycle.class === "failed" || (cycle.class === "reviewed" && verdictFailed(cycle) && !closer)) goal.failedCycles = (goal.failedCycles ?? 0) + 1;
     else if (cycle.class !== "excluded") goal.failedCycles = 0;
     if (!["running", "needs-input"].includes(goal.status)) return;

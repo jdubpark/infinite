@@ -446,13 +446,20 @@ on, restore them with `sudo setfacl --restore=/root/github-token-acl-before.txt`
   operations cannot reach GitHub; delivery waits and nothing falls back to the
   cache.
 - Update the proxy by installing `scripts/github-proxy.mjs` of the new release as
-  in step 2 and restarting the service. The host and the proxy can be updated in
-  either order. Before it launches a delivery, the host reads `/health`. A proxy
-  that answers without `"grantBase":true` would refuse a grant that names a base,
-  so the host leaves the base out, logs a warning, and that delivery's merge runs
-  without the base check. `doctor` then reports the proxy as `reachable, but it
-  cannot check the base branch of a merge`. When the proxy does not answer within
-  3 seconds, the host keeps the base in the grant.
+  in step 2 and restarting the service. Update the proxy first, then the host.
+  A new proxy accepts the grants of an older host.
+- Before it launches a delivery, the host reads `/health`. A proxy that answers
+  without `"grantBase":true` would refuse a grant that names a base, so the host
+  leaves the base out, logs a warning, and that delivery's merge runs without the
+  base check. `doctor` then reports the proxy as `reachable, but it cannot check
+  the base branch of a merge`. When the proxy is down, reports an error, or does
+  not answer within 3 seconds, the host keeps the base in the grant.
+- When the host is updated first and the old proxy is down or slow at the moment
+  a delivery starts, that delivery gets a grant with a base. The old proxy refuses
+  all its requests with `grant-fields`, also after the proxy recovers. This cannot
+  happen when the proxy is updated first.
+- The base check applies to deliveries that start after both updates. A running
+  worker keeps the grant that it started with.
 - After a return to a proxy script without `"grantBase":true`, that proxy refuses
   the grants of deliveries that are already running with `grant-fields`. Later
   deliveries get a grant without a base.

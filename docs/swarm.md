@@ -40,7 +40,7 @@ group last. The phone and the CLI reorder that list for their own views.
 | State | Meaning |
 | --- | --- |
 | needs you | A provider prompt that a person must answer. |
-| in review | A provider prompt the permission reviewer is handling under the run's delegation. |
+| in review | A provider prompt that the host does not leave to you now: the permission agent or the run's coordinator reviews it. The host sends this answer with the prompt. |
 | working | The host observed the agent working. |
 | waiting | Running, with a finished turn or no activity. |
 | queued | Not started. |

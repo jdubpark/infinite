@@ -37,6 +37,7 @@
 - Detail truncation in `prompts.ts` always appends a visible `"… [+N chars]"` suffix so truncated commands can never satisfy the complete-evidence check.
 - Prompts that modify account-wide settings (such as Claude Code Mode) are owner-reserved and never delegable.
 - Host list rows expose `Prompt.delegable` as a summary of complete delegated evidence.
+- Host list rows expose `Prompt.owner`, the answer of `promptOwner` from the complete prompt. The list hides the evidence, so a client reads this field and does not derive the owner.
 
 ### 5. Destructive command matching
 - Destructive patterns are checked against the full, untruncated command text (`util.ts`) so storage truncation cannot hide a destructive tail.

@@ -9,6 +9,8 @@ import platform
 import re
 import shutil
 import stat
+import subprocess
+from contextlib import suppress
 from typing import Callable
 
 
@@ -124,6 +126,18 @@ def _config(root: pathlib.Path, compose_file: pathlib.Path, run_id: str,
     return config
 
 
+def _confirmed_exit(state: object, code: int) -> bool:
+    if not isinstance(state, dict):
+        return False
+    started = state.get("StartedAt")
+    expected_exit = code if code >= 0 else 128 - code
+    return (state.get("Status") == "exited" and state.get("Running") is False
+            and state.get("Error") in ("", None)
+            and isinstance(started, str) and not started.startswith("0001-01-01T00:00:00")
+            and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", started) is not None
+            and type(state.get("ExitCode")) is int and state["ExitCode"] == expected_exit)
+
+
 def execute_project(*, checkout: pathlib.Path, cwd: pathlib.Path, argv: list[str],
                     pin: dict[str, object], run_id: str, env: dict[str, str],
                     run: Run, execute: Execute, sha256_file: Callable[[pathlib.Path], str],
@@ -179,11 +193,23 @@ def execute_project(*, checkout: pathlib.Path, cwd: pathlib.Path, argv: list[str
             raise ProjectError(f"pulled image for service {name} does not match {schema['platform']}")
         print(f"IMAGE {name} {reference} {digest} {fields[0]}", flush=True)
         images[name] = [reference, fields[0]]
-    command = [*compose, "run", "--rm", "-T", service_name, *argv]
+    container = f"{run_id}-run"
+    command = [*compose, "run", "--name", container, "-T", service_name, *argv]
     print(f"RUN compose service={service_name} override={json.dumps(argv, ensure_ascii=True)}", flush=True)
     stdout_digest = hashlib.sha256()
-    code, _, _ = execute(command, cwd=checkout, env=env, stdout_digest=stdout_digest)
-    receipt.update(recipe=sha256_file(schema_path), compose=sha256_file(compose_file),
-                   images=hashlib.sha256(json.dumps(images, sort_keys=True).encode()).hexdigest(),
-                   stdout=stdout_digest.hexdigest())
-    return code
+    try:
+        code, _, _ = execute(command, cwd=checkout, env=env, stdout_digest=stdout_digest)
+        try:
+            status, output, _ = execute([docker, "inspect", container, "--format", "{{json .State}}"],
+                                        cwd=checkout, env=env, capture=True)
+            state = json.loads(output) if status == 0 else None
+        except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+            state = None
+        if _confirmed_exit(state, code):
+            receipt.update(executed=True, recipe=sha256_file(schema_path), compose=sha256_file(compose_file),
+                           images=hashlib.sha256(json.dumps(images, sort_keys=True).encode()).hexdigest(),
+                           stdout=stdout_digest.hexdigest())
+        return code
+    finally:
+        with suppress(Exception):
+            execute([docker, "rm", "-f", container], cwd=checkout, env=env, capture=True)

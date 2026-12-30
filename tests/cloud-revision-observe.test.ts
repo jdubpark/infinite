@@ -141,7 +141,7 @@ for directory in (root.parent.parent, root.parent, root):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory.chmod(0o700)
 envelope = "env-" + head
-guest = {"base": head, "snapshot": "snap", "envelope": envelope, "exit": 0, "mode": "npm", "commandSha256": hashlib.sha256(json.dumps(${JSON.stringify(command)}, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest(), "profile": ${JSON.stringify(profileValue)}, "machine": "m", "engine": "e"}
+guest = {"base": head, "snapshot": "snap", "envelope": envelope, "exit": 0, "mode": "npm", "node": "22.23.1", "npm": "10.9.8", "lock": "b" * 64, "commandSha256": hashlib.sha256(json.dumps(${JSON.stringify(command)}, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest(), "profile": ${JSON.stringify(profileValue)}, "machine": "m", "engine": "e"}
 receipt = {"version": 1, "workspace": "sample", "project": ${JSON.stringify(projectHash)}, "base": head, "archive": "arch", "envelope": envelope, "requiredTip": None, "current": True, "worktreeChanges": 0, "comparison": None, "runs": [{"runner": "guest", "exit": 0, "receipt": guest}], "exit": 0}
 path = root / (head + ".json")
 path.write_text(json.dumps(receipt), encoding="utf-8")

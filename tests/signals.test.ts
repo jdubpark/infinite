@@ -76,6 +76,27 @@ test("the inbox records each project, kind, and key once and reads oldest first 
   } finally { f.close(); }
 });
 
+test("recordAll rolls back the batch and key memory when within throws", () => {
+  const f = fixture();
+  try {
+    const inputs = [COMMIT_A, COMMIT_B].map(commit => ({ projectId: "alpha", kind: "ci-failure" as const, key: commit, commit }));
+    let inserted: number | undefined;
+    let ids: string[] = [];
+    const failed = f.signals.recordAll(inputs, { within(tx, results) {
+      inserted = tx.get<{ n: number }>("SELECT count(*) AS n FROM project_signals")?.n;
+      ids = results.flatMap(result => result.recorded ? [result.signal.id] : []);
+      throw new Error("The dependent write failed");
+    } });
+    assert.equal(inserted, 2);
+    assert.equal(ids.length, 2);
+    assert.deepEqual(failed, inputs.map(() => ({ recorded: false, failure: "unavailable" })));
+    assert.equal(f.signals.head(), 0);
+    assert.deepEqual(f.store.read(db => db.all("SELECT seq FROM project_signals")), []);
+    assert.deepEqual(f.store.read(db => db.all("SELECT seq FROM project_signal_keys")), []);
+    assert.ok(f.signals.recordAll(inputs).every(result => result.recorded));
+  } finally { f.close(); }
+});
+
 test("retention drops signals after 30 days and keeps at most 20,000 rows", () => {
   const f = fixture();
   try {

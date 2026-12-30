@@ -12,5 +12,13 @@
   "stateDirectory": "/var/lib/infinite-revision/REPOSITORY",
   "launcher": "/usr/local/bin/infinite-check",
   "webhookSecretFile": "/etc/infinite/cloud-revision/webhook-secret",
-  "githubTokenFile": "/etc/infinite/cloud-revision/status-token"
+  "githubTokenFile": "/etc/infinite/cloud-revision/status-token",
+  "ciSignal": {
+    "url": "https://HOST_API_ORIGIN/ci/v1/report",
+    "producer": "cloud-revision",
+    "projectId": "project-id",
+    "ref": "refs/heads/main",
+    "workflow": "cloud-revision",
+    "secretFile": "/etc/infinite/cloud-revision/ci-secret"
+  }
 }

@@ -35,7 +35,13 @@ test("PushStore.list rejects malformed sealed payloads and accepts valid devices
       { deviceId: "viewer", token: "ExponentPushToken[mnopqrstuvwx]", platform: "ios" as const, addedAt: "2026-10-18T10:05:00.000Z" },
     ];
     writeSealed(file, key, "push-devices", valid);
-    assert.deepEqual(store.list(), valid);
+    assert.deepEqual(store.list().map(({ deviceId, token, platform, addedAt }) => ({ deviceId, token, platform, addedAt })), valid);
+    for (const generation of [0, -1, 1.5, "2"]) {
+      writeSealed(file, key, "push-devices", [{ ...valid[0], generation }]);
+      assert.throws(() => store.list(), { message: "Invalid push device store" });
+    }
+    writeSealed(file, key, "push-devices", [{ ...valid[0], generation: 1, expiresAt: "not a date" }]);
+    assert.throws(() => store.list(), { message: "Invalid push device store" });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

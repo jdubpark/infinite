@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { SignalService } from "../packages/host/src/signals/service.js";
 import type { MainCheckNotice, MainCheckService } from "../packages/host/src/main-check.js";
 import { anchorOf } from "../packages/host/src/main-check-anchors.js";
 import type { MainCheckPorts } from "../packages/host/src/main-check-ports.js";
@@ -88,6 +89,23 @@ type Private = {
   notices(): MainCheckNotice[];
 };
 const internals = (service: MainCheckService) => service as unknown as Private;
+
+test("failing and passing main checks never write a project signal", async t => {
+  const counts: Counts = {};
+  const signals = {
+    record: t.mock.method(SignalService.prototype, "record"),
+    recordAll: t.mock.method(SignalService.prototype, "recordAll"),
+    recordScan: t.mock.method(SignalService.prototype, "recordScan"),
+  };
+  for (let seed = 1; seed <= 200 && !(counts["outcome:failed"] && counts["outcome:passed"]); seed++) {
+    await simulate(seed, counts, { patch(service) {
+      Object.assign(internals(service).ports, { signals });
+    } });
+  }
+  assert.ok(counts["outcome:failed"] > 0);
+  assert.ok(counts["outcome:passed"] > 0);
+  for (const spy of Object.values(signals)) assert.equal(spy.mock.callCount(), 0);
+});
 const patch = (change: (host: Private) => void): Variant => ({ patch: service => change(internals(service)) });
 
 async function anchorNow(host: Private, projectId: string, entry: Retiring) {

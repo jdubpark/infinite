@@ -22,6 +22,7 @@ from contextlib import ExitStack
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -41,11 +42,16 @@ class RevisionError(RuntimeError):
     pass
 
 
-def private_file(path: Path) -> bytes:
+class UnconfirmedExecution(RevisionError):
+    pass
+
+
+def private_file(path: Path, *, strip: bool = True) -> bytes:
     info = path.lstat()
     if path.is_symlink() or not path.is_file() or info.st_mode & 0o077:
         raise RevisionError(f"private file has unsafe permissions: {path.name}")
-    return path.read_bytes().strip()
+    data = path.read_bytes()
+    return data.strip() if strip else data
 
 
 def launcher_digest(launcher: Path) -> str:
@@ -62,7 +68,7 @@ def launcher_digest(launcher: Path) -> str:
 def load_config(path: Path) -> dict:
     raw = json.loads(private_file(path))
     required = {"repository", "origin", "workspace", "snapshotRoot", "runner", "refs", "mode", "command", "profileSha256", "context", "stateDirectory", "launcher", "webhookSecretFile", "githubTokenFile"}
-    if not isinstance(raw, dict) or set(raw) - {"runners"} != required:
+    if not isinstance(raw, dict) or set(raw) - {"runners", "ciSignal"} != required:
         raise RevisionError("config must contain the documented enrollment fields")
     if not isinstance(raw["repository"], str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", raw["repository"]):
         raise RevisionError("invalid enrolled repository")
@@ -81,6 +87,8 @@ def load_config(path: Path) -> dict:
         raise RevisionError("refs must be a non-empty list of branch refs")
     if len(set(raw["refs"])) != len(raw["refs"]):
         raise RevisionError("duplicate enrolled refs")
+    if "ciSignal" in raw:
+        CI_SIGNAL.validate(raw["ciSignal"], raw["refs"], private_file, RevisionError)
     if raw["mode"] not in {"npm", "compose", "command"}:
         raise RevisionError("mode must be npm, compose or command")
     if not isinstance(raw["command"], list) or any(not isinstance(x, str) or not x or "\x00" in x for x in raw["command"]):
@@ -192,6 +200,28 @@ def receipt_path(config: dict, raw: str) -> Path:
     return path
 
 
+def execution_confirmed(guest: dict, mode: str) -> bool:
+    if guest.get("mode") != mode or type(guest.get("exit")) is not int:
+        return False
+    if mode == "command":
+        return True
+    if mode == "npm":
+        if not all(isinstance(guest.get(key), str) and guest[key].strip() for key in ("node", "npm")):
+            return False
+        hashes = ("lock",)
+    elif mode == "compose":
+        if guest.get("executed") is not True:
+            return False
+        hashes = ("recipe", "compose", "images", "stdout")
+    else:
+        return False
+    return all(isinstance(guest.get(key), str) and re.fullmatch(r"[0-9a-f]{64}", guest[key]) for key in hashes)
+
+
+def execution_error(mode: str) -> str:
+    return f"Cloud receipt does not confirm {mode} check execution"
+
+
 def verify_receipt(config: dict, sha: str, exit_code: int, output: bytes, argv: list[str], mode: str,
                    prior_receipts: set[str], *, runner: str) -> dict:
     lines = output.decode("utf-8", "replace").splitlines()
@@ -206,16 +236,18 @@ def verify_receipt(config: dict, sha: str, exit_code: int, output: bytes, argv: 
     expected_command = hashlib.sha256(json.dumps(argv, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
     if (record.get("version") != 1 or record.get("current") is not True or record.get("base") != sha
             or record.get("project") != expected_project or record.get("workspace") != config["workspace"]
-            or record.get("worktreeChanges") != 0 or record.get("exit") != exit_code):
+            or record.get("worktreeChanges") != 0 or type(record.get("exit")) is not int or record["exit"] != exit_code):
         raise RevisionError("cloud launcher receipt does not match the enrolled source and check")
     runs = record.get("runs")
     if (not isinstance(runs, list) or len(runs) != 1 or not isinstance(runs[0], dict)
             or runs[0].get("runner") != runner):
         raise RevisionError("cloud launcher receipt does not identify the enrolled guest")
     guest = runs[0].get("receipt")
-    if (not isinstance(guest, dict) or guest.get("base") != sha or guest.get("exit") != exit_code
+    if not isinstance(guest, dict) or not execution_confirmed(guest, mode):
+        raise UnconfirmedExecution(execution_error(mode))
+    if (guest.get("base") != sha or guest["exit"] != exit_code
             or guest.get("envelope") != record.get("envelope") or not guest.get("snapshot")
-            or guest.get("mode") != mode or guest.get("commandSha256") != expected_command
+            or guest.get("commandSha256") != expected_command
             or canonical_digest(guest.get("profile")) != config["profileSha256"]
             or not guest.get("machine") or not guest.get("engine")):
         raise RevisionError("cloud guest receipt does not match the captured source")
@@ -242,18 +274,19 @@ def atomic_json(path: Path, value: dict) -> None:
             os.unlink(tmp)
 
 
-def load_heads_module():
-    path = Path(__file__).resolve().parent / "cloud-revision/heads.py"
-    spec = importlib.util.spec_from_file_location("infinite_cloud_revision_heads", path)
+def load_helper(name: str):
+    path = Path(__file__).resolve().parent / "cloud-revision" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"infinite_cloud_revision_{name}", path)
     if spec is None or spec.loader is None:
-        raise RevisionError("trusted heads module is unavailable")
+        raise RevisionError(f"trusted {name} module is unavailable")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
 
-HEADS = load_heads_module()
+HEADS = load_helper("heads")
+CI_SIGNAL = load_helper("ci_signal")
 valid_head_ref = HEADS.valid_head_ref
 pull_key = HEADS.pull_key
 active_head_shas = HEADS.active_head_shas
@@ -500,6 +533,24 @@ def verification_attempts(job: dict) -> int:
     return max(0, int(job.get("attempts", 0)) - int(job.get("admissionWaits", 0)) - int(job.get("preemptions", 0)))
 
 
+def queue_ci_signal(config: dict, state: Path, job: dict) -> None:
+    if "ciSignal" not in config or not CI_SIGNAL.reportable(job):
+        return
+    if "ciSignal" in job and job.get("ciSignalTarget", {}).get("ref") == config["ciSignal"]["ref"]:
+        return
+    CI_SIGNAL.enqueue(config, job, HEADS.job_deliveries(job), load_heads(config, state), verification_attempts(job))
+
+
+def publish_result(config: dict, state: Path, job_path: Path, job: dict, api: str) -> None:
+    if job["result"] in {"success", "failure"} and not CI_SIGNAL.verified_result(job):
+        job.update(result="error", description=execution_error(config["mode"]), error="missing verified check exit")
+        atomic_json(job_path, job)
+    publish_current(config, job["sha"], job["result"], job["description"], api)
+    job["publishedResult"] = job["result"]
+    queue_ci_signal(config, state, job)
+    atomic_json(job_path, job)
+
+
 def wait_without_reaping(proc: subprocess.Popen):
     return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
 
@@ -549,7 +600,8 @@ def job_superseded_in_flight(config: dict, state: Path, job_path: Path, queue_lo
 
 
 def execute_launcher(launcher_args: list[str], snapshot: Path, config: dict, state: Path,
-                     job_path: Path, queue_lock_path: Path, job: dict, digest: str) -> tuple[int, bytes, bool]:
+                     job_path: Path, queue_lock_path: Path, job: dict, digest: str, *,
+                     on_poll: Callable[[], None] | None = None) -> tuple[int, bytes, bool]:
     if not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"):
         raise RevisionError("safe launcher group supervision requires waitid(WNOWAIT)")
     with tempfile.NamedTemporaryFile(dir=state, prefix=job_path.stem + ".active-") as output:
@@ -582,6 +634,11 @@ def execute_launcher(launcher_args: list[str], snapshot: Path, config: dict, sta
                         preempted = True
                         exit_code = stop_unreaped_group(proc, grace_seconds=2.0)
                         break
+                    if on_poll is not None:
+                        try:
+                            on_poll()
+                        except Exception as error:
+                            print(f"cloud-revision: CI delivery poll failed: {type(error).__name__}", file=sys.stderr)
                     next_check = time.monotonic() + PREEMPT_POLL_SECONDS
                 time.sleep(min(0.05, max(0.0, min(deadline, next_check) - time.monotonic())))
         except BaseException:
@@ -615,16 +672,16 @@ def verified_tree(config: dict, state: Path, tree: str, command_digest: str) -> 
             continue
         if job.get("result") == "failure":
             return None
-        if (job.get("result") == "success" and job.get("launcherExit") == 0
+        if (job.get("result") == "success" and "reusedFrom" not in job and CI_SIGNAL.verified_result(job)
                 and job.get("profileSha256") == config["profileSha256"] and job.get("commandSha256") == command_digest
                 and isinstance(job.get("sha"), str) and SHA.fullmatch(job["sha"])
-                and isinstance(job.get("receiptSha256"), str)
                 and type(job.get("completedAt")) is int and job["completedAt"] >= oldest):
             verified = job
     return verified
 
 
-def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner: str | None, leases: ExitStack) -> bool | None:
+def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner: str | None, leases: ExitStack, *,
+            on_poll: Callable[[], None] | None = None) -> bool | None:
     queue_lock_path = job_path.with_suffix(".queue.lock")
     with leases:
         with queue_lock(queue_lock_path):
@@ -647,9 +704,7 @@ def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner
                 atomic_json(job_path, job)
             if job.get("result") in {"success", "failure", "error"}:
                 if job.get("publishedResult") != job["result"]:
-                    publish_current(config, sha, job["result"], job["description"], api)
-                    job["publishedResult"] = job["result"]
-                    atomic_json(job_path, job)
+                    publish_result(config, state, job_path, job, api)
                 return False
             if job.get("superseded") is True or HEADS.is_superseded(job, heads, digest):
                 apply_superseded(config, job_path, job, api)
@@ -662,9 +717,7 @@ def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner
                 job["error"] = "retry limit reached"
                 job["completedAt"] = int(time.time())
                 atomic_json(job_path, job)
-                publish_current(config, sha, "error", job["description"], api)
-                job["publishedResult"] = "error"
-                atomic_json(job_path, job)
+                publish_result(config, state, job_path, job, api)
                 return False
             if not job.get("pendingPublished"):
                 try:
@@ -693,7 +746,7 @@ def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner
                     receipt_dir = effective_state_home() / config["workspace"] / "cloud-check/receipts"
                     prior_receipts = {path.name for path in receipt_dir.iterdir()} if receipt_dir.is_dir() else set()
                     exit_code, output_bytes, preempted = execute_launcher(
-                        launcher_args, snapshot, config, state, job_path, queue_lock_path, job, digest,
+                        launcher_args, snapshot, config, state, job_path, queue_lock_path, job, digest, on_poll=on_poll,
                     )
             finally:
                 shutil.rmtree(snapshot, ignore_errors=True)
@@ -704,6 +757,7 @@ def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner
                 job["description"] = f"Cloud verification passed on identical files at {verified['sha'][:12]}"
                 job["reusedFrom"] = verified["sha"]
                 job["receiptSha256"] = verified["receiptSha256"]
+                job["checkExit"] = verified["checkExit"]
             elif not preempted:
                 job["launcherExit"] = exit_code
                 job["profileSha256"] = config["profileSha256"]
@@ -715,6 +769,7 @@ def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner
                 else:
                     record = verify_receipt(config, sha, exit_code, output_bytes, check, mode, prior_receipts,
                                             runner=assigned_runner)
+                    job["checkExit"] = record["runs"][0]["receipt"]["exit"]
                     job["result"] = "success" if exit_code == 0 else "failure"
                     job["description"] = "Cloud verification passed" if exit_code == 0 else "Cloud verification failed"
                     job["receiptSha256"] = hashlib.sha256(json.dumps(record, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -722,7 +777,7 @@ def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner
             preempted = False
             job["result"] = "error"
             job["profileSha256"] = config["profileSha256"]
-            job["description"] = "Cloud verification could not complete"
+            job["description"] = str(error) if isinstance(error, UnconfirmedExecution) else "Cloud verification could not complete"
             job["error"] = f"{type(error).__name__}: {str(error)[:500]}"
         with queue_lock(queue_lock_path):
             current = json.loads(job_path.read_text(encoding="utf-8"))
@@ -753,13 +808,27 @@ def run_job(config: dict, state: Path, job_path: Path, api: str, assigned_runner
                     current[key] = value
             atomic_json(job_path, current)
             if not validated_capacity_wait:
-                publish_current(config, sha, current["result"], current["description"], api)
-                current["publishedResult"] = current["result"]
-                atomic_json(job_path, current)
+                publish_result(config, state, job_path, current, api)
     return validated_capacity_wait
 
 
-run_pending = partial(HEADS.run_pending, run_job=run_job, is_capacity_wait_recoverable=is_capacity_wait_recoverable, deps=HEADS_DEPS)
+run_jobs = partial(HEADS.run_pending, run_job=run_job, is_capacity_wait_recoverable=is_capacity_wait_recoverable, deps=HEADS_DEPS)
+
+
+def run_pending(config: dict, state: Path, api: str, *, send_report=CI_SIGNAL.post, **options) -> int:
+    if "ciSignal" not in config:
+        return run_jobs(config, state, api, **options)
+    deliver = partial(CI_SIGNAL.deliver_pending, config, state, HEADS, HEADS_DEPS, queue_lock, send_report, settled={})
+    verify = options.pop("run_job", partial(run_job, on_poll=deliver))
+
+    def run_and_deliver(*args):
+        try:
+            return verify(*args)
+        finally:
+            deliver()
+
+    deliver()
+    return run_jobs(config, state, api, run_job=run_and_deliver, **options)
 
 
 def receive(config: dict, state: Path, body: bytes, headers: dict[str, str], api: str, *, update_heads: bool = True) -> tuple[int, str]:
@@ -810,7 +879,11 @@ def receive(config: dict, state: Path, body: bytes, headers: dict[str, str], api
                         current.pop(key, None)
                     current["receivedAt"], current["receivedAtNs"] = accepted["receivedAt"], accepted["receivedAtNs"]
                 if matching is None:
+                    first_push = ("ciSignal" in config and CI_SIGNAL.base_push(config, accepted)
+                                  and not any(CI_SIGNAL.base_push(config, item) for item in deliveries))
                     deliveries.append(delivery_record)
+                    if first_push:
+                        queue_ci_signal(config, state, current)
                 elif reactivate:
                     matching.update(receivedAt=accepted["receivedAt"], receivedAtNs=accepted["receivedAtNs"],
                                     **({"headRef": delivery_record["headRef"]} if "headRef" in delivery_record else {}))
@@ -819,15 +892,12 @@ def receive(config: dict, state: Path, body: bytes, headers: dict[str, str], api
             atomic_json(queue, current)
             try:
                 result = current.get("result") if current.get("result") in {"success", "failure", "error"} else "pending"
-                description = current.get("description", "Cloud verification queued")
                 if result == "pending" and not current.get("superseded") and not current.get("pendingPublished"):
-                    publish_current(config, accepted["sha"], result, description, api)
+                    publish_current(config, accepted["sha"], result, current.get("description", "Cloud verification queued"), api)
                     current["pendingPublished"] = True
                     atomic_json(queue, current)
                 elif can_republish and result != "pending" and current.get("publishedResult") != result:
-                    publish_current(config, accepted["sha"], result, description, api)
-                    current["publishedResult"] = result
-                    atomic_json(queue, current)
+                    publish_result(config, state, queue, current, api)
             except (OSError, URLError, HTTPError, RevisionError):
                 pass
         return 202, "queued"

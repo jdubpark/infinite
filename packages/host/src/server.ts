@@ -38,6 +38,9 @@ import { EvidenceStore, evidenceDatabasePath } from "./evidence/store.js";
 import { EventOutbox } from "./evidence/outbox.js";
 import { FuseService } from "./fuse/service.js"; import { createFuseSpendReader } from "./fuse/usage-reader.js";
 import { MAX_SIGNAL_PAGE, MAX_SIGNAL_TEXT_LENGTH, SignalService } from "./signals/service.js";
+import { CiSignalIngest } from "./signals/ci-ingest.js";
+import { clearDisabledCi } from "./signals/ci-store.js";
+import { CI_OWNER_PATH, ownerCiRoutes, signedCiRoute } from "./ci-signal-routes.js";
 import { HaltService } from "./halt/service.js";
 import type { HaltTarget } from "./halt/rules.js";
 import { EvidenceError } from "./evidence/types.js";
@@ -264,11 +267,16 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   registerRouting(evidence, outbox);
   registerVerdicts(evidence, outbox);
   const signals = new SignalService({ store: evidence });
+  const ciSignals = config.ciSignals ? new CiSignalIngest({
+    config, store: evidence, signals, source: projectId => enrollment.get(projectId).source,
+  }) : undefined;
+  if (!ciSignals) clearDisabledCi(evidence);
   let lateReceipts: () => void = () => {};
   baseScanner = new BaseScanner({
     store: evidence, mirrorPath: id => projectSource.mirrorPath(id), prefix: config.teams?.commandPrefix, holdDays: () => config.teams?.outcomes?.holdDays ?? HOLD_DAYS_DEFAULT,
     onApplied: scan => {
       signals.recordScan(scan); try { recordHindsightFromScan(evidence, scan); } catch {}
+      try { ciSignals?.observe(scan); } catch {}
       lateReceipts();
     },
   });
@@ -396,6 +404,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     sweepExpiredOutcomes(evidence, new Date().toISOString(), undefined, config.teams?.outcomes?.retentionDays);
     sweepExpiredVerdicts(evidence, new Date().toISOString());
     sweepExpiredDecisions(evidence, new Date().toISOString());
+    ciSignals?.sweep();
     signals.sweep(); projectSync.scheduleGarbageCollection(true);
   };
   let evidenceSweep: NodeJS.Timeout | undefined;
@@ -562,7 +571,10 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
       projectFileChanges.delete(projectId);
     }
   };
-  const pushStore = new PushStore(config.stateDir, key);
+  const pairedDevices = new Set(config.tokens.map(token => token.id));
+  const pushStore = new PushStore(config.stateDir, key, { lifetimeDays: config.push?.registrationDays, devices: pairedDevices });
+  try { pushStore.migrate(); pushStore.retainDevices(pairedDevices); }
+  catch (error) { console.warn(`push: registrations not normalized (${(error as Error).message})`); }
   const dictationCleaner = config.dictation ? new DictationCleaner(config.dictation) : undefined;
   const repositoryBriefings = config.repositoryBriefings
     ? new RepositoryBriefings(config.repositoryBriefings, manager, config.projects, config.teams?.workspaceDir)
@@ -612,7 +624,8 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   });
   app.post("/api/login", (_req, res) =>
     res.status(403).json({ code: "browser-sessions-disabled", error: "Browser sign-in is disabled on this instance" }));
-  app.use((req, res, next) => /^\/api\/projects\/[^/]+\/sync\/commit$/.test(req.path) || PERMISSION_REPLAY_PATH.test(req.path) ? next()
+  signedCiRoute(app, ciSignals);
+  app.use((req, res, next) => /^\/api\/projects\/[^/]+\/sync\/commit$/.test(req.path) || PERMISSION_REPLAY_PATH.test(req.path) || CI_OWNER_PATH.test(req.path) ? next()
     : express.json({ limit: /^\/api\/sessions\/[^/]+\/opencode(?:\/|$)/.test(req.path) ? "8mb" : "96kb" })(req, res, next));
   function authenticate(token: string) {
     const digest = Buffer.from(hashToken(token), "hex");
@@ -1364,7 +1377,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
       .object({ token: z.string().max(200) })
       .strict()
       .parse(req.body);
-    pushStore.remove(body.token);
+    pushStore.removeForDevice(String(res.locals.deviceId), body.token);
     res.json({ ok: true });
   });
   app.get("/api/sessions", (req, res) => sendSessionList(req, res, () => listSessions()));
@@ -1806,6 +1819,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     res.json({ enabled, state: enabled ? "enabled" : "disabled", receipts: enabled ? repositoryGraphs!.status(projectId) : [] });
   });
   const signalsUnavailable = { code: "evidence-unavailable", error: "The evidence store is unavailable." };
+  if (ciSignals) ownerCiRoutes(app, ciSignals, requireRole(["owner"]));
   const ownerSignalBody = z.object({ requestId: z.uuid(), text: z.string().trim().min(1).max(MAX_SIGNAL_TEXT_LENGTH) }).strict();
   const signalPageQuery = z.object({
     after: z.coerce.number().int().min(0).default(0),

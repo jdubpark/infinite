@@ -97,7 +97,7 @@ function notifierFixture(notices: MainCheckNotice[], options: FixtureOptions = {
   };
   const trip = { tripId: "trip-1", scope: "host", label: "the whole host", cause: "limit", ownerClose: false, openedAt: "2026-11-21T10:00:00.000Z" };
   const fuse = options.fuse ? { interrupts: () => [trip], markAnnounced: (ids: string[]) => { announced.push(ids); } } : undefined;
-  const notifier = new Notifier({ list: async () => [] } as never, { list: () => devices } as never, sender as never,
+  const notifier = new Notifier({ list: async () => [] } as never, { list: () => devices, targets: () => devices } as never, sender as never,
     { detail: "minimal", events: options.events ?? ["main-check", "autonomy-interrupt"], intervalMs: 100000 }, undefined, undefined, undefined, fuse as never, undefined, mainCheck as never);
   return { notifier, sent, accepted, announced, asked: () => asked };
 }

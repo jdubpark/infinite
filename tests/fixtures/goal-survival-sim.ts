@@ -49,6 +49,7 @@ const OPEN: Readonly<Record<string, Partial<TeamView>>> = {
   "unpublished-head": fields({ headCommit: HEAD, publication: { failure: { commit: HEAD } } }),
   "permission-uncertain": fields({ permissionDecisions: [{ status: "answered" }, { status: "uncertain" }] }),
   "permission-escalated": fields({ permissionDecisions: [{ status: "escalated" }, { status: "stale" }] }),
+  "permission-agent-uncertain": fields({ permissionAgentDecisions: [{ result: "stale", delivery: "uncertain" }, { result: "owner" }] }),
   "issue-changed": fields({ linear: { status: "blocked", reason: REFUSED } }),
 };
 const DRAINS: Readonly<Record<string, Partial<TeamView>>> = {
@@ -57,7 +58,8 @@ const DRAINS: Readonly<Record<string, Partial<TeamView>>> = {
   "issue-pending": fields({ linear: { status: "pending", reason: "Linear has not confirmed the issue." } }),
   "issue-error": fields({ linear: { status: "error", reason: "Linear did not answer." } }),
 };
-const SETTLED: Partial<TeamView> = fields({ publishing: undefined, linear: undefined, permissionDecisions: [{ status: "answered" }, { status: "stale" }] });
+const SETTLED: Partial<TeamView> = fields({ publishing: undefined, linear: undefined, permissionDecisions: [{ status: "answered" }, { status: "stale" }],
+  permissionAgentDecisions: [{ result: "allowed", delivery: "receipt" }, { result: "stale", delivery: "refusal" }, { result: "owner" }] });
 
 function world(t: TestContext) {
   const f = stubFixture(t);

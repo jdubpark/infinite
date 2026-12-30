@@ -144,7 +144,7 @@ const SURVIVAL_FLOORS: Readonly<Record<"finite" | "standing", Readonly<Record<st
   finite: { "finite:counted": 45, "finite:continued": 35, "finite:third-failure": 6, "finite:ended-after-counting": 8, "finite:held-by-the-fuse": 3,
     "drain:member-running": 10, "drain:publishing": 10, "drain:issue-pending": 10, "drain:issue-error": 10,
     "code:repair-limit": 20, "code:repeated-check-failure": 20, "code:missing-agent-report": 20, "code:member-stalled": 20, "code:none": 1, "code:agent-blocked": 1, "code:permission-recovery-exhausted": 1, "code:code-of-a-later-release": 1,
-    "open:pending-operation": 2, "open:leftover-process": 2, "open:delivery-member": 2, "open:delivery-recovery": 2, "open:delivery-receipt": 2, "open:unpublished-head": 2, "open:issue-changed": 1, "open:permission-uncertain": 1, "open:permission-escalated": 1,
+    "open:pending-operation": 2, "open:leftover-process": 2, "open:delivery-member": 2, "open:delivery-recovery": 2, "open:delivery-receipt": 2, "open:unpublished-head": 2, "open:issue-changed": 1, "open:permission-uncertain": 1, "open:permission-escalated": 1, "open:permission-agent-uncertain": 1,
     "open:at its end": 8, "open:after it drained": 8, "open:after its goal paused": 2, "lost:after it drained": 2,
     "outside:supervised-before-a-launch": 1, "outside:lost-before-a-launch": 1, "outside:fuse-before-a-launch": 1,
     "owner:paused-failed": 8, "owner:resumed-failed": 8, "owner:extended-failed": 1, "owner:extended-stopped": 6, "host:crashed-in-step": 150, "host:restarted": 400 },
@@ -177,6 +177,10 @@ const SURVIVAL_MUTATIONS: readonly { name: string; kind: "finite" | "standing"; 
   { name: "the decision after a failed run does not see an uncertain permission answer", kind: "finite", invariant: "I7", reference: false, mutate: service => {
     const decide = service.afterFailure.bind(service);
     service.afterFailure = (stored, team) => decide(stored, team && { ...team, permissionDecisions: undefined });
+  } },
+  { name: "the decision after a failed run does not see an uncertain answer of the permission agent", kind: "finite", invariant: "I7", reference: false, mutate: service => {
+    const decide = service.afterFailure.bind(service);
+    service.afterFailure = (stored, team) => decide(stored, team && { ...team, permissionAgentDecisions: undefined });
   } },
   { name: "a goal goes on after any block code but a provider limit", kind: "finite", invariant: "I12", reference: false, mutate: service => {
     const decide = service.afterFailure.bind(service);

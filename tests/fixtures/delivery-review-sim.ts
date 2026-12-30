@@ -430,14 +430,17 @@ for (const [fault, invariant, seedValue, force] of [
 }
 
 const ENDS = ["before-push", "after-push", "after-pull-request", "after-merge"] as const;
-type End = typeof ENDS[number] | "blocked" | "report";
-type EndFault = "blocked-report" | "forget-end-time" | "refuse-uncertain-answer" | "forget-start";
+type End = typeof ENDS[number] | "blocked" | "report" | "inspection" | "unlaunched" | "unconfirmed";
+type Stop = "pause" | "halt";
+type EndFault = "blocked-report" | "forget-end-time" | "refuse-uncertain-answer" | "require-start" | "refuse-pull-request" | "refuse-inspection" | "refuse-paused"
+  | "forget-halt-mark" | "forget-report" | "trust-unconfirmed-stop" | "forget-delivered-revision" | "forget-foreign-head" | "forget-refused-inspection";
 const endCounts: Record<string, number> = {};
 const endFloors = [...(["merge", "pr"] as const).flatMap(mode => [...ENDS.map(end => `end:${mode}:${end}`), `found:${mode}:open`, `found:${mode}:merged`]),
-  "owner-route", "refused-early", "restarted", "uncertain:no-report", "uncertain:blocked"];
+  "owner-route", "refused-early", "restarted", "uncertain:no-report", "uncertain:blocked", "end:merge:inspection", "end:pr:inspection", "end:merge:unlaunched", "end:merge:unconfirmed",
+  "stop:pause", "stop:halt", "reopened:continued", "reopened:inspection", "reopened:paused", "reopened:unlaunched", "closed:reported-pause"];
 
-async function simulateEnds(seed: number, fault?: EndFault) {
-  const random = rand(seed), mode = seed % 2 ? "merge" : "pr";
+async function simulateEnds(seed: number, fault?: EndFault, script: readonly End[] = [], scriptedStop?: Stop) {
+  const random = rand(seed), mode = seed % 2 ? "merge" : "pr", continued = seed % 4 === 0, revision = continued ? 2 : 1;
   const f = schedulerFixture({ activeLaunches: true });
   const { run } = f, { id, workspace } = run, source = run.members[0]!;
   const lineup = structuredClone(independentDeliveryLineup), target = { repository: "example/app", baseBranch: "main" };
@@ -448,42 +451,67 @@ async function simulateEnds(seed: number, fault?: EndFault) {
   git(workspace, ...author, "commit", "-m", "Add the reviewed feature");
   const head = git(workspace, "rev-parse", "HEAD");
   const past = async (role: TeamMember["role"], profile: TeamModelProfile, baseCommit: string, report: TeamReport): Promise<TeamMember> => {
-    const member: TeamMember = { ...source, memberId: randomUUID(), sessionId: randomUUID(), role, status: "stopped", provider: profile.provider, modelProfile: profile, baseCommit, report };
-    await f.manager.createTeamSession({ requestId: member.sessionId, provider: profile.provider, title: role, prompt: "" }, { runId: id, memberId: member.memberId, revision: 1, role }, workspace);
+    const member: TeamMember = { ...source, memberId: randomUUID(), sessionId: randomUUID(), revision, role, status: "stopped", provider: profile.provider, modelProfile: profile, baseCommit, report };
+    await f.manager.createTeamSession({ requestId: member.sessionId, provider: profile.provider, title: role, prompt: "" }, { runId: id, memberId: member.memberId, revision, role }, workspace);
     f.exitWithoutNativeSession(member.sessionId);
     return member;
   };
   const writer = await past("implementer", lineup.implementers[0]!, run.baseCommit!, { kind: "result", summary: "Added the feature." });
   const reviewer = await past("reviewer", lineup.reviewer, head, { kind: "review", verdict: "approved", summary: "Reviewed the exact integration head." });
   writer.taskId = "feature";
-  Object.assign(run, { provider: "codex", lineup, status: "reviewing", headCommit: head, branch: `infinite/team-${id}`, delivery, members: [writer, reviewer],
+  const url = "https://github.com/example/app/pull/1", branch = `infinite/team-${id}`;
+  Object.assign(run, { provider: "codex", lineup, status: "reviewing", revision, headCommit: head, branch, delivery, members: [writer, reviewer],
     tasks: [{ id: "feature", title: "Add the feature", instructions: "Write the file.", agentProfileId: writer.modelProfile!.id, paths: ["feature.txt"], dependsOn: [],
-      revision: 1, status: "integrated", memberId: writer.memberId, commit: head }],
-    review: { verdict: "approved", summary: "Reviewed the exact integration head.", revision: 1 } } satisfies Partial<TeamRun>);
+      revision, status: "integrated", memberId: writer.memberId, commit: head }],
+    ...(continued ? { pullRequest: { revision: 1, headCommit: run.baseCommit!, pullRequestUrl: url, summary: "Opened for review.", reportedAt: run.createdAt, branch } } : {}),
+    review: { verdict: "approved", summary: "Reviewed the exact integration head.", revision } } satisfies Partial<TeamRun>);
   f.config.agents = { codex: { command: "codex", args: [] }, claude: { command: "claude", args: [] }, opencode: { command: "opencode", args: [] } };
   f.config.projects[0]!.team = { checks: [{ command: process.execPath, args: ["-e", "0"] }], delivery };
   f.config.teams!.publishHeads = false;
   f.writeTeam({ checkHead: head, deliveryReviewLineage: { headCommit: head, families: ["claude"], unknown: false },
-    deliveryReviewApproval: { reviewerMemberId: reviewer.memberId, revision: 1, round: 0, headCommit: head } });
-  const earlier = f.launches.length, url = "https://github.com/example/app/pull/1";
-  let remote: "nothing" | "branch" | "open" | "merged" = "nothing", merge: { commit: string; cwd: string } | undefined;
-  let service = f.openTeam(), record = scheduler(service).record(id), step = 0, worked = 0, owned = true, silent = false;
+    deliveryReviewApproval: { reviewerMemberId: reviewer.memberId, revision, round: 0, headCommit: head } });
+  const earlier = f.launches.length, foreign = git(workspace, ...author, "commit-tree", `${run.baseCommit}^{tree}`, "-p", run.baseCommit!, "-m", "A head outside the reviewed history");
+  let remote: "nothing" | "outdated" | "branch" | "open" | "merged" = continued ? "outdated" : "nothing", merge: { commit: string; cwd: string } | undefined;
+  let service = f.openTeam(), record = scheduler(service).record(id), step = 0, worked = 0, owned = true, silent = false, inspected = false;
+  let created = 0, end: End = "report", uninvited = false, unconfirmed: string | undefined, mark: { haltId: string; reason: string } | undefined;
   const message = (name: string) => `seed=${seed} step=${step} invariant=${name}`;
   const count = (name: string) => { if (!fault) endCounts[name] = (endCounts[name] ?? 0) + 1; };
   const reopen = async () => { await service.close(); service = f.openTeam(); record = scheduler(service).record(id); count("restarted"); };
+  const { createTeamSession, stopTeamSession } = f.manager;
+  f.manager.createTeamSession = async (...args) => {
+    if (!owned && (silent || continued)) uninvited = true;
+    const index = created++;
+    end = script[index] ?? (fault || index > 7 ? "report" : index === 0 ? ENDS[Math.floor((seed - 1) / 2) % ENDS.length]! : inspected && random.chance(0.6) ? "inspection"
+      : random.pick([...ENDS, "blocked", "blocked", "report", "inspection", "inspection", "unlaunched", "unconfirmed"] as const));
+    owned = false;
+    if (end !== "unlaunched" && end !== "unconfirmed") return createTeamSession(...args);
+    count(`end:${mode}:${end}`);
+    silent = true; inspected = false;
+    if (end === "unconfirmed") { unconfirmed = args[0].requestId; await createTeamSession(...args); f.launches.pop(); }
+    throw new Error("The session could not be created.");
+  };
+  f.manager.stopTeamSession = async (...args) => args[0] === unconfirmed ? { ...await f.manager.state(args[0]), status: "unavailable" as const } : stopTeamSession(...args);
   function work(member: TeamMember, index: number): TeamReport | undefined {
-    const end: End = index === 0 ? ENDS[Math.floor((seed - 1) / 2) % ENDS.length]! : index > 5 ? "report" : random.pick([...ENDS, "blocked", "blocked", "report"] as const);
     if (index > 0) count(`found:${mode}:${remote}`);
     if (index > 0 && silent) {
       assert.match(member.contextFeedback ?? "", new RegExp(`ended without a report.*does not know what it published.*already merged, that merge is the delivery.*report blocked for a merged pull request: report it with the "${mode === "merge" ? "delivery" : "pull-request"}" kind.*Before any write or publication action, inspect.*never create a duplicate`, "s"));
     }
+    assert.equal(/do not report the "pull-request" disposition again/.test(member.contextFeedback ?? ""), inspected, "only the agent after an inspection of an open pull request is told to finish it");
+    inspected = false;
+    if (continued) assert.ok(member.prompt.includes(`This run continues its pull request ${url} on branch ${branch}`));
     if (end !== "report") count(`end:${mode}:${end}`);
     if (end === "blocked") return { kind: "blocked", summary: "GitHub refused the request." };
     if (end === "before-push") return undefined;
     if (remote === "nothing") remote = "branch";
+    if (remote === "outdated") remote = "open";
     if (end === "after-push") return undefined;
     if (remote === "branch") remote = "open";
     if (end === "after-pull-request") return undefined;
+    if (end === "inspection" && remote === "open") {
+      inspected = mode === "merge";
+      return { kind: "delivery-reconciliation", headCommit: head, repository: target.repository, branch, baseHeadCommit: run.baseCommit!, disposition: "pull-request",
+        remoteHeadCommit: head, pullRequestUrl: url, summary: "The pull request is open at the reviewed head." };
+    }
     if (remote === "open" && (mode === "merge" || end === "after-merge")) {
       remote = "merged";
       merge = { cwd: member.cwd, commit: git(member.cwd, ...author, "commit-tree", `${head}^{tree}`, "-p", run.baseCommit!, "-m", "Merge the reviewed head") };
@@ -498,9 +526,12 @@ async function simulateEnds(seed: number, fault?: EndFault) {
     const endedAt = record.run.lastActivityAt!, before = structuredClone(record.run);
     record.run.lastActivityAt = new Date(Date.parse(endedAt) - waitedMs).toISOString();
     try {
-      if (fault === "refuse-uncertain-answer" && record.run.permissionAgentDecisions?.some(item => item.delivery === "uncertain"))
-        throw new TeamError(409, "delivery-reconciliation-unavailable", "An unresolved permission decision must be reconciled before delivery can continue.");
-      await service.reconcileDelivery(id, { requestId: randomUUID(), revision: 1, text: "Inspect the remote state and finish the delivery." });
+      const last = record.run.members.find(member => member.memberId === record.deliveryAttempt?.memberId);
+      if ((!silent || waitedMs > 120_000) && (fault === "refuse-uncertain-answer" && record.run.permissionAgentDecisions?.some(item => item.delivery === "uncertain") ||
+          fault === "require-start" && !last?.startedAt || fault === "refuse-pull-request" && record.run.pullRequest || fault === "refuse-paused" && record.run.status === "paused" ||
+          fault === "refuse-inspection" && last?.report?.kind === "delivery-reconciliation"))
+        throw new TeamError(409, "delivery-reconciliation-unavailable", "This simulated host refuses the delivery end.");
+      await service.reconcileDelivery(id, { requestId: randomUUID(), revision, text: "Inspect the remote state and finish the delivery." });
       return undefined;
     } catch (error) {
       assert.ok(error instanceof TeamError && error.code === "delivery-reconciliation-unavailable", String(error));
@@ -515,19 +546,43 @@ async function simulateEnds(seed: number, fault?: EndFault) {
       await waitFor(() => Promise.resolve(record.pending), pending => !pending || Boolean(pending.failure), 20000);
       assert.equal(record.pending, undefined, `seed=${seed} step=${step} ${JSON.stringify(record.pending?.failure)}`);
       await service.idle();
+      assert.ok(!uninvited, message("owner-only"));
       for (const launch of f.launches.slice(earlier + worked)) {
         const member = record.run.members.find(item => item.sessionId === launch.requestId)!;
         assert.equal(record.deliveryAttempt?.memberId, member.memberId);
         assert.ok(launch.prompt.includes(member.contextFeedback ?? ""));
-        assert.ok(owned || !silent, message("owner-only"));
         const own = work(member, worked++), report = own ?? (fault === "blocked-report" ? { kind: "blocked" as const, summary: "The session ended." } : undefined);
-        owned = false; silent = !own;
-        if (report) f.report(launch.requestId, { requestId: randomUUID(), runId: id, memberId: member.memberId, revision: 1, report });
-        f.exitWithoutNativeSession(launch.requestId);
+        silent = !own;
+        if (report) f.report(launch.requestId, { requestId: randomUUID(), runId: id, memberId: member.memberId, revision, report });
+        const stop = fault ? scriptedStop : (silent && random.chance(0.4) || own?.kind === "blocked" && random.chance(0.35)) && random.pick(["pause", "halt"] as const);
+        if (!stop) { f.exitWithoutNativeSession(launch.requestId); continue; }
+        count(`stop:${stop}`);
+        if (stop === "pause") await service.pause(id, { requestId: randomUUID(), revision });
+        else { mark = { haltId: randomUUID(), reason: "Halted by the owner for this simulation." }; await service.haltPause(mark, () => true); }
       }
-      if (record.run.status !== "blocked" || record.halt) { if (random.chance(0.3)) await reopen(); continue; }
-      const endedAt = record.run.lastActivityAt;
-      if (silent) assert.match(record.run.reason ?? "", new RegExp(`infinite team reconcile-delivery ${id} "TEXT"`));
+      const last = record.run.members.find(member => member.memberId === record.deliveryAttempt?.memberId)!;
+      if (record.halt && unconfirmed) {
+        if (fault === "trust-unconfirmed-stop") { last.status = "stopped"; record.halt = undefined; }
+        assert.ok(await ask(121_000), message("unconfirmed-exit"));
+        if (random.chance(0.5)) unconfirmed = undefined;
+      }
+      if (!["blocked", "paused"].includes(record.run.status) || record.halt) { if (random.chance(0.3)) await reopen(); continue; }
+      const paused = record.run.status === "paused";
+      if (mark) {
+        if (fault === "forget-halt-mark") delete record.ownerHalt!.haltId;
+        assert.ok(await ask(121_000), message("held-pause"));
+        assert.equal((await service.haltResume(mark.haltId, () => undefined, false))[0]?.result, "refused");
+        mark = undefined;
+      }
+      if (paused && !silent) {
+        if (fault === "forget-report") delete last.report;
+        assert.ok(await ask(121_000), message("reported-pause"));
+        count("closed:reported-pause");
+        return;
+      }
+      const endedAt = record.run.lastActivityAt, command = new RegExp(`infinite team reconcile-delivery ${id} "TEXT"`);
+      if (paused) await assert.rejects(service.resume(id, { requestId: randomUUID(), revision }), command);
+      else if (silent && last.startedAt || last.report?.kind === "delivery-reconciliation") assert.match(record.run.reason ?? "", command);
       for (let idle = random.int(0, 2); idle > 0; idle--) await deliveryInternals(service).step(record as DeliveryStored);
       if (random.chance(0.5)) await reopen();
       assert.equal(record.run.lastActivityAt, endedAt, "nothing moves the recorded end of a drained run");
@@ -536,19 +591,33 @@ async function simulateEnds(seed: number, fault?: EndFault) {
         assert.match(await ask(random.int(0, 99) * 1000 + (fault === "forget-end-time" ? 180_000 : 0)) ?? "", /Try again after \d{4}-/, message("early-request"));
         count("refused-early");
       }
-      const last = record.run.members.find(member => member.memberId === record.deliveryAttempt?.memberId)!;
+      if (continued) for (const [name, forgotten, change] of [["delivered-revision", "forget-delivered-revision", { revision }], ["foreign-head", "forget-foreign-head", { headCommit: foreign }]] as const) {
+        const recorded = record.run.pullRequest!;
+        if (fault !== forgotten) record.run.pullRequest = { ...recorded, ...change };
+        assert.ok(await ask(121_000), message(name));
+        record.run.pullRequest = recorded;
+      }
+      if (last.report?.kind === "delivery-reconciliation") {
+        const { source: accepted } = record.run.recovery!;
+        if (fault !== "forget-refused-inspection") record.run.recovery!.source = { ...accepted, memberId: writer.memberId };
+        assert.ok(await ask(0), message("refused-inspection"));
+        record.run.recovery!.source = accepted;
+      }
+      const current = record.run.members.find(member => member.memberId === record.deliveryAttempt?.memberId)!;
       const uncertain = fault ? fault === "refuse-uncertain-answer" : random.chance(0.5);
       if (uncertain) {
-        (record.run.permissionAgentDecisions ??= []).push({ requestId: randomUUID(), memberId: last.memberId, sessionId: last.sessionId, role: "delivery",
+        (record.run.permissionAgentDecisions ??= []).push({ requestId: randomUUID(), memberId: current.memberId, sessionId: current.sessionId, role: "delivery",
           promptId: 1, at: endedAt!, result: "undeliverable", delivery: "uncertain" });
         count(`uncertain:${silent ? "no-report" : "blocked"}`);
       }
-      if (fault === "forget-start") delete last.startedAt;
       assert.equal(await ask(silent ? 121_000 : 0), undefined, message(uncertain ? "uncertain-answer" : "open-route"));
       owned = true;
       count("owner-route");
+      for (const [name, reopened] of Object.entries({ continued, inspection: current.report?.kind === "delivery-reconciliation", paused, unlaunched: !current.startedAt }))
+        if (reopened) count(`reopened:${name}`);
     }
     const { run: final } = record;
+    if (continued) assert.deepEqual([final.pullRequest?.revision, final.pullRequest?.headCommit, final.pullRequest?.branch], [revision, head, branch]);
     assert.equal(final.status, mode === "merge" ? "merged" : "ready-for-review", `seed=${seed} ${final.reason}`);
     assert.equal(record.deliveryAttempt, undefined);
     assert.deepEqual([final.deliveryReceipt?.pullRequestUrl ?? final.pullRequest?.pullRequestUrl, final.deliveryReceipt?.mergeCommit], [url, mode === "merge" ? merge!.commit : undefined]);
@@ -559,16 +628,29 @@ async function simulateEnds(seed: number, fault?: EndFault) {
 }
 
 test("a delivery agent that ends without a report waits for the owner, who can finish it from any point", { timeout: 300000 }, async t => {
-  const seeds = process.env.TEAM_SIM_SEED === undefined ? Array.from({ length: 16 }, (_, index) => index + 1) : [seed];
+  const seeds = process.env.TEAM_SIM_SEED === undefined ? Array.from({ length: 32 }, (_, index) => index + 1) : [seed];
   t.diagnostic(`delivery end seeds ${seeds.join(",")} (TEAM_SIM_SEED replays one)`);
   for (const value of seeds) await simulateEnds(value);
   t.diagnostic(`delivery end coverage ${JSON.stringify(endCounts)}`);
   if (process.env.TEAM_SIM_SEED !== undefined) return;
   for (const name of endFloors) assert.ok((endCounts[name] ?? 0) > 0, `${name} never ran: the delivery end corpus stopped producing it`);
 });
-for (const [fault, invariant] of [["blocked-report", "owner-only"], ["forget-end-time", "early-request"], ["refuse-uncertain-answer", "uncertain-answer"],
-  ["forget-start", "open-route"]] as const satisfies readonly (readonly [EndFault, string])[]) {
+for (const [fault, invariant, seedValue, script, stop] of [
+  ["blocked-report", "owner-only", 1, ["before-push"]],
+  ["forget-end-time", "early-request", 1, ["before-push"]],
+  ["refuse-uncertain-answer", "uncertain-answer", 1, ["before-push"]],
+  ["require-start", "open-route", 1, ["unlaunched"]],
+  ["trust-unconfirmed-stop", "unconfirmed-exit", 1, ["unconfirmed"]],
+  ["refuse-pull-request", "open-route", 4, ["before-push"]],
+  ["forget-delivered-revision", "delivered-revision", 4, ["before-push"]],
+  ["forget-foreign-head", "foreign-head", 4, ["before-push"]],
+  ["refuse-inspection", "open-route", 1, ["inspection", "inspection"]],
+  ["forget-refused-inspection", "refused-inspection", 1, ["inspection", "inspection"]],
+  ["refuse-paused", "open-route", 1, ["before-push"], "pause"],
+  ["forget-halt-mark", "held-pause", 1, ["before-push"], "halt"],
+  ["forget-report", "reported-pause", 1, ["blocked"], "pause"],
+] as const satisfies readonly (readonly [EndFault, string, number, readonly End[], Stop?])[]) {
   test(`delivery end simulator catches ${fault} through ${invariant}`, { timeout: 60000, skip: process.env.TEAM_SIM_SEED !== undefined }, async () => {
-    await assert.rejects(simulateEnds(1, fault), new RegExp(`seed=1 step=\\d+ invariant=${invariant}`));
+    await assert.rejects(simulateEnds(seedValue, fault, script, stop), new RegExp(`seed=${seedValue} step=\\d+ invariant=${invariant}`));
   });
 }

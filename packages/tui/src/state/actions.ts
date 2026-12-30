@@ -151,13 +151,14 @@ export function failMutation(
   now: number,
   message: string,
   status?: number,
+  settled = false,
 ): FailMutationResult {
   const existing = state.entries[targetKey];
   if (!existing || existing.requestId !== requestId || existing.state !== "in-flight") {
     return { state, outcome: "ignored" };
   }
   const exactMessage = message || "The host rejected or did not confirm the request.";
-  if (isClientRefusalStatus(status)) {
+  if (settled || (isClientRefusalStatus(status) && existing.attemptCount === 1)) {
     const nextEntries = { ...state.entries };
     delete nextEntries[targetKey];
     return {
@@ -178,7 +179,7 @@ export function failMutation(
     ...existing,
     state: "uncertain",
     lastError: exactMessage,
-    ...(status === undefined ? {} : { lastStatus: status }),
+    lastStatus: status,
   };
   return {
     outcome: "uncertain",

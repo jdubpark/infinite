@@ -681,7 +681,7 @@ export class TeamConsumer {
           run.status = "ready-for-review"; run.reason = undefined;
           if (run.recovery) run.recovery.status = "complete";
           if (run.deliveryRecovery) run.deliveryRecovery.status = "complete";
-          this.host.event(stored, "The delivery agent reported an open pull request for the reviewed commit. Review and merge it on GitHub; the host refreshes the project after the merge.");
+          this.host.event(stored, "The delivery agent reported a pull request for the reviewed commit. The host did not read its state on GitHub. Review it there, and merge it if it is still open; the host refreshes the project after the merge.");
           if (runTracer.enabled) return () => {
             if (runTracer.enabled) runTracer.record("git-delivery", run.id, "git.recorded", {
               method: "pull-request", head: report.headCommit, mergeCommit: null, pr: pullRequestNumber(report.pullRequestUrl), claim: "agent-report",

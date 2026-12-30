@@ -267,6 +267,11 @@ function waitingOn(swarm: Swarm, missionDecisions: number): number {
   }
 }
 
+export function urgencyOf({ agents, waiting, blocked }: { agents: readonly Agent[]; waiting: number; blocked: boolean }): 0 | 1 | 2 {
+  if (waiting > 0 || agents.some(agent => agent.state === "needs-you")) return 0;
+  return blocked || agents.some(agent => agent.state === "fault") ? 1 : 2;
+}
+
 export function buildSwarm(input: SwarmInput): SwarmModel {
   const sessions = new Map(input.sessions.map(session => [session.id, session]));
   const teamsById = new Map(input.teams.map(team => [team.id, team]));

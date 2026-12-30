@@ -17,13 +17,13 @@ import type {
   XtermPreviewSource,
 } from "@infinite/tui";
 import { chooseTeamBrief, summaryMember, teamBriefMembers } from "@infinite/attention";
-import { buildSwarm, type SwarmInput } from "@infinite/attention/swarm";
 import { createClientApi, originOf, requireDirect, type ClientApi, type ClientConfig, type ClientTransport } from "./client-api.js";
 import { localDraftStore } from "./client-draft-store.js";
 import { attachNativeCodex } from "./client-native.js";
 import { attachNativeOpenCode } from "./client-opencode.js";
 import { terminalConnection, TerminalControlError } from "./client-transport.js";
 import type { ProjectGroupList } from "./project-group-types.js";
+import { readSwarmModel } from "./swarm-cli.js";
 import { boundTeamProject } from "./team-cli.js";
 import type { Session } from "./types.js";
 
@@ -181,14 +181,7 @@ export function adaptClientApiToWorkbenchApi(api: ClientApi): WorkbenchApi {
 }
 
 export function swarmReader(api: ClientApi): NonNullable<RunWorkbenchOptions["readSwarm"]> {
-  return async signal => {
-    const read = <T>(path: string) => api.json<T>(path, undefined, signal);
-    const [{ providerCapabilities }, sessions, teams, missions] = await Promise.all([
-      read<Pick<SwarmInput, "providerCapabilities">>("/me"), read<Pick<SwarmInput, "sessions">>("/sessions"),
-      read<Pick<SwarmInput, "teams">>("/teams?view=list"), read<Pick<SwarmInput, "missions">>("/missions"),
-    ]);
-    return buildSwarm({ ...sessions, ...teams, ...missions, providerCapabilities, now: Date.now() });
-  };
+  return async signal => (await readSwarmModel(api, api.json("/me", undefined, signal), signal)).model;
 }
 
 export function resolveBoundProjectForCwd(

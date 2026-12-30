@@ -1,5 +1,5 @@
 import {
-  ROLE_NAME, STATE_LABEL, findUnit,
+  ROLE_NAME, STATE_LABEL, findUnit, urgencyOf,
   type Agent, type Ghost, type Hold, type MonkeyKind, type SwarmMission, type SwarmModel, type SwarmTask, type SwarmTeam, type SwarmWaitReason,
   type Terminal, type Unit,
 } from "@infinite/attention/swarm";
@@ -198,13 +198,13 @@ function settle({ agents, ask, decision, waiting, reasons, blocked, quiet }: Con
     const mine = decision && (role === "owner" || (role === "controller" && decision.owner === "team")) ? decision : undefined;
     return { urgency: 0, decision: mine, note: decision?.question || ask || "A decision is waiting for an answer." };
   }
-  if (waiting > 0 || asking) {
+  const urgency = urgencyOf({ agents, waiting, blocked });
+  if (urgency === 0) {
     const fallback = asking ? `${agentName(asking)} is waiting for you in its session.` : quiet ?? (blocked ? "Blocked." : "Waiting for your input.");
-    return { urgency: 0, note: reason("owner-decision", "provider-prompt") ?? fallback };
+    return { urgency, note: reason("owner-decision", "provider-prompt") ?? fallback };
   }
-  if (faults.length) return { urgency: 1, note: `Fault: ${agentName(faults[0]!)}${faults.length > 1 ? ` and ${faults.length - 1} more` : ""}` };
-  if (blocked) return { urgency: 1, note: reason() ?? quiet ?? "Blocked." };
-  return { urgency: 2, note: reason() ?? quiet };
+  if (faults.length) return { urgency, note: `Fault: ${agentName(faults[0]!)}${faults.length > 1 ? ` and ${faults.length - 1} more` : ""}` };
+  return { urgency, note: reason() ?? quiet ?? (blocked ? "Blocked." : undefined) };
 }
 
 function branchOf(unit: Unit, team: SwarmTeamRecord | undefined, order: ReadonlyMap<string, number>, now: number, role: string, asks: Asks): SwarmBranch {

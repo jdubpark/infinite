@@ -68,12 +68,19 @@ function refreshReads(api: Api): Api {
   return { request: api.request, json: <T>(path: string, body?: unknown, signal?: AbortSignal) => slots(() => api.json<T>(path, body, signal), signal) };
 }
 
-export async function readSwarm(api: Api, who: Me | Promise<Me>, signal?: AbortSignal, now = Date.now(), decisions = false): Promise<SwarmSnapshot> {
-  const [me, sessions, teams, missions, goals, routines, cpuPercent] = await Promise.all([
+export async function readSwarmModel(api: Api, who: Me | Promise<Me>, signal?: AbortSignal, now = Date.now()): Promise<Pick<SwarmSnapshot, "model" | "teams" | "missions">> {
+  const [me, sessions, teams, missions] = await Promise.all([
     who,
     api.json<{ sessions: SwarmSession[] }>("/sessions", undefined, signal).then(value => value.sessions),
     api.json<{ teams: SwarmTeamRecord[] }>("/teams?view=list", undefined, signal).then(value => value.teams),
     api.json<{ missions: SwarmMissionRecord[] }>("/missions", undefined, signal).then(value => value.missions),
+  ]);
+  return { model: buildSwarm({ sessions, teams, missions, providerCapabilities: me.providerCapabilities, now }), teams, missions };
+}
+
+export async function readSwarm(api: Api, who: Me | Promise<Me>, signal?: AbortSignal, now = Date.now(), decisions = false): Promise<SwarmSnapshot> {
+  const [{ model, teams, missions }, goals, routines, cpuPercent] = await Promise.all([
+    readSwarmModel(api, who, signal, now),
     api.json<{ goals: SwarmGoalRecord[] }>("/goals", undefined, signal).then(value => value.goals),
     api.json<{ routines: SwarmRoutineRecord[] }>("/routines", undefined, signal).then(value => value.routines,
       error => (error instanceof HttpError && (error.status === 403 || error.status === 404) ? null : Promise.reject(error))),
@@ -82,7 +89,7 @@ export async function readSwarm(api: Api, who: Me | Promise<Me>, signal?: AbortS
   const asked = decisions && (teams.some(team => team.decisions.some(item => item.revision === team.revision && !item.answer))
     || missions.some(mission => mission.decisions.some(item => !item.answer)));
   const answerable = asked ? (await api.json<{ decisions: SwarmAnswerable[] }>("/decision-queue", undefined, signal)).decisions : [];
-  return { model: buildSwarm({ sessions, teams, missions, providerCapabilities: me.providerCapabilities, now }), teams, missions, goals, routines, cpuPercent, answerable };
+  return { model, teams, missions, goals, routines, cpuPercent, answerable };
 }
 
 function detailLines(head: EntryHead, body: unknown): string[] {

@@ -412,7 +412,7 @@ test("only a paused team whose host refuses the answer leaves its open decision 
   assert.deepEqual(waiting({ status: "paused", held: false }), [0, 0]);
   assert.deepEqual(waiting({ status: "paused", held: true }), [1, 1]);
   assert.deepEqual(waiting({ status: "paused" }), [1, 1], "an older host sends no answer");
-  assert.deepEqual(waiting({ status: "needs-input", held: false }), [1, 1], "the host sends false for a team that is not paused too");
+  assert.deepEqual(waiting({ status: "needs-input", held: false }), [1, 1], "only a pause refuses the answer");
 });
 
 test("the model says who the waiting work waits on for the role of the device", () => {

@@ -5159,11 +5159,11 @@ redacted: decision text, the reason, check commands and paths appear as in
 the full record. The list is not paginated. Read a run's detail from
 `GET /api/teams/:id`.
 
-Both forms carry `held`. It is `true` for a run that the owner's halt paused
-while it waited for input, also after a release that keeps the run paused. The
-host takes the answer to an open decision of such a run. `held` is `false` for
-every other run. A paused run with `held: false` refuses an answer until the
-owner resumes it.
+Both forms carry `held` for a paused run only. It is `true` when the owner's
+halt paused the run while it waited for input, also after a release that keeps
+the run paused. The host takes the answer to an open decision of such a run. A
+paused run with `held: false` refuses an answer until the owner resumes it. A
+host that predates the field sends no `held`.
 
 A full list grows with every stored run and its check output. The remote
 channel carries at most 4 MiB per response. When the answer to

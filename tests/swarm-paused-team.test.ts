@@ -43,6 +43,7 @@ test("the open decisions of a paused team count exactly while the host's queue h
   const text = (id: string) => teams.answer(id, id === parked.id ? parked.decisionId : stopped.decisionId, { requestId: randomUUID(), revision: 1, text: "Change a.txt" });
   try {
     agree([1, 1], "both teams wait for input");
+    assert.ok(rows().every(row => !("held" in row)), "only a paused team carries the field, so other rows keep their size");
 
     await teams.pause(parked.id, { requestId: randomUUID(), revision: 1 });
     assert.equal(teams.get(parked.id).status, "paused");

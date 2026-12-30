@@ -2,10 +2,11 @@ import { createHmac, randomBytes } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
+import { NOOP_TRACER, type ConformanceTracer } from "../conformance/trace.js";
 import { SealedDirectorySyncError, unsealWith, writeSealed } from "../vault.js";
 import { spriteUserSchema } from "./launch-spec.js";
 import { SpriteHistory } from "./ledger-history.js";
-import type { GoldenIdentity, SpriteOwner, SpriteRecord } from "./types.js";
+import type { GoldenIdentity, SpriteIdlePolicy, SpriteOwner, SpriteRecord, SpriteWatchdogState } from "./types.js";
 
 const SCOPE = "sprites";
 const MAX_PAYLOAD_BYTES = 2 * 1024 * 1024;
@@ -33,6 +34,24 @@ const goldenIdentity = z.strictObject({
   projectId: z.string().min(1), setupHash: digest, runtimeDigest: digest, recipeVersion: z.int().positive(),
 });
 const spriteName = z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/);
+const idlePolicySchema: z.ZodType<SpriteIdlePolicy> = z.discriminatedUnion("mode", [
+  z.strictObject({ mode: z.literal("off") }),
+  z.strictObject({ mode: z.literal("suspend"), idleTimeoutMs: z.int().positive() }),
+]);
+const watchdogStateSchema: z.ZodType<SpriteWatchdogState> = z.strictObject({
+  phase: z.enum(["unsupported", "active", "disconnected", "lease-expired-unconfirmed", "expired-confirmed"]),
+  attempt: z.int().positive(),
+  guestBoot: z.string().min(1).max(64).optional(),
+  grantSeq: z.int().nonnegative(),
+  disconnectBudgetMs: z.int().positive().optional(),
+  inactivityBudgetMs: z.int().positive().optional(),
+  disconnectedAt: time.optional(),
+  advisoryExpiryAt: time.optional(),
+  lastTransportAt: time.optional(),
+  expiredCause: z.enum(["disconnect", "inactivity"]).optional(),
+  expiredElapsedMs: z.int().nonnegative().optional(),
+  confirmedAt: time.optional(),
+});
 const recordSchema: z.ZodType<SpriteRecord> = z.strictObject({
   name: spriteName,
   owner: ownerSchema,
@@ -45,6 +64,8 @@ const recordSchema: z.ZodType<SpriteRecord> = z.strictObject({
     commit: z.string(), checkpoint: z.string(), user: spriteUserSchema, identity: goldenIdentity.optional(), superseded: z.boolean().optional(),
   }).optional(),
   source: z.string().optional(),
+  idlePolicy: idlePolicySchema.optional(),
+  watchdog: watchdogStateSchema.optional(),
 }).refine(record => (record.deletedAt !== undefined) === (record.state === "deleted") && (
   record.state === "retiring" ? record.retireAfter !== undefined : record.state === "deleted" || record.retireAfter === undefined
 ));
@@ -73,14 +94,17 @@ export class SpriteLedger {
   private readonly history: SpriteHistory;
   private entries = new Map<string, SpriteRecord>();
   private pendingSync = false;
+  private readonly tracer: ConformanceTracer;
 
   constructor(
     stateDir: string,
     private readonly key: Buffer,
     private readonly namePrefix: string,
     private readonly now: () => number = Date.now,
+    tracer: ConformanceTracer = NOOP_TRACER,
   ) {
     this.file = join(stateDir, "sprites.sealed");
+    this.tracer = tracer;
     let records: SpriteRecord[];
     try {
       records = readRecords(this.file, key, SCOPE).records;
@@ -151,6 +175,20 @@ export class SpriteLedger {
     this.commit(this.now(), { ...record, source });
   }
 
+  setIdlePolicy(name: string, idlePolicy: SpriteIdlePolicy): void {
+    const record = this.entries.get(name);
+    if (!record || record.state === "deleted") return;
+    const now = this.now();
+    this.commit(now, { ...record, idlePolicy: idlePolicySchema.parse(idlePolicy), updatedAt: new Date(now).toISOString() });
+  }
+
+  setWatchdog(name: string, watchdog: SpriteWatchdogState): void {
+    const record = this.entries.get(name);
+    if (!record || record.state === "deleted") return;
+    const now = this.now();
+    this.commit(now, { ...record, watchdog: watchdogStateSchema.parse(watchdog), updatedAt: new Date(now).toISOString() });
+  }
+
   retire(name: string, retireAfter: string): void {
     const record = this.entries.get(name);
     const now = this.now();
@@ -163,7 +201,17 @@ export class SpriteLedger {
     const record = this.entries.get(name);
     const now = this.now();
     const at = new Date(now).toISOString();
-    this.commit(now, record && { ...record, state: "deleted", updatedAt: at, deletedAt: at });
+    const deleting = Boolean(record && record.state !== "deleted");
+    this.commit(now, deleting ? { ...record!, state: "deleted", updatedAt: at, deletedAt: at } : undefined);
+    if (deleting && record!.owner.kind === "team-member") {
+      if (this.tracer.enabled) {
+        this.tracer.record("sprite-substrate", name, "ledger.deleted", {
+          spriteName: name,
+          runId: record!.owner.runId,
+          memberId: record!.owner.memberId,
+        });
+      }
+    }
   }
 
   get(name: string): SpriteRecord | undefined {

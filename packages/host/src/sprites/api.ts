@@ -20,7 +20,10 @@ const sprite = z.object({
   name: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/),
   status: nonempty,
   labels: z.array(z.string()),
-  config: z.object({ auto_idle: z.union([z.boolean(), z.enum(["warm", "suspend"])]).optional() }).optional(),
+  config: z.object({
+    auto_idle: z.union([z.boolean(), z.enum(["warm", "suspend"])]).optional(),
+    idle_timeout_ms: z.int().nonnegative().optional(),
+  }).optional(),
   created_at: timestamp.nullish(),
 });
 const spritePage = z.object({
@@ -55,11 +58,19 @@ const usageResponse = z.object({
 
 function summarize(value: z.infer<typeof sprite>, expectedName?: string): SpriteSummary {
   if (expectedName !== undefined && value.name !== expectedName.toLowerCase()) throw new Error("Unexpected Sprite name in API response");
+  const hasIdleConfig = value.config !== undefined
+    && (value.config.auto_idle !== undefined || value.config.idle_timeout_ms !== undefined);
   return {
     name: value.name,
     status: value.status,
     labels: value.labels,
     ...(value.config?.auto_idle === undefined ? {} : { autoIdle: value.config.auto_idle !== false }),
+    ...(hasIdleConfig ? {
+      idleConfig: {
+        ...(value.config?.auto_idle === undefined ? {} : { autoIdle: value.config.auto_idle }),
+        ...(value.config?.idle_timeout_ms === undefined ? {} : { idleTimeoutMs: value.config.idle_timeout_ms }),
+      },
+    } : {}),
     ...(value.created_at == null ? {} : { createdAt: value.created_at }),
   };
 }
@@ -320,7 +331,7 @@ export class HttpSpritesApi implements SpritesApi {
   async stopSprite(name: string, options?: { cold: true }, signal?: AbortSignal): Promise<void> {
     const response = await this.request("stop", `/v1/sprites/${segment(name)}/stop`, { method: "POST", body: options, ndjson: true, signal });
     const event = await readTerminalEvent(response, "stop");
-    const expected = options?.cold ? ["stopped", "cold"] : ["warm_stopped", "warm"];
+    const expected = options?.cold ? ["stopped", "cold"] : ["warm_stopped", "warm", "suspended"];
     if (event.type !== "sprite_stopped" || typeof event.status !== "string" || !expected.includes(event.status))
       throw new Error("Missing Sprites API stop result");
   }

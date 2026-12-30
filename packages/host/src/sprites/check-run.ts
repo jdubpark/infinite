@@ -3,11 +3,13 @@ import { finished } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { StringDecoder } from "node:string_decoder";
 import { Readable } from "node:stream";
+import { NOOP_TRACER, type ConformanceTracer } from "../conformance/trace.js";
 import type { TeamCommand, TeamRun } from "../team-types.js";
 import { retrySprite, SpritesHttpError } from "./api.js";
 import { guestGit } from "./collect.js";
-import type { SpritesConfig } from "./config.js";
+import { resolveSpriteIdlePolicy, type SpritesConfig } from "./config.js";
 import { GoldenBuildError } from "./golden-recipe.js";
+import type { SpriteIdleBreaker } from "./idle-breaker.js";
 import { memberCommands, SpriteLockdownError, unlockFork } from "./guest-boot.js";
 import { assertGuestPaths, checkCredentials } from "./guest-input.js";
 import { forkMember, SpriteSetupError } from "./launch-guest.js";
@@ -21,6 +23,7 @@ import { SpriteExecError, type SpriteExecSession } from "./types.js";
 const TAIL_CHARACTERS = 65536;
 const KILL_WAIT_MS = 10_000;
 const INSPECT_TIMEOUT_MS = 60_000;
+const DEFAULT_CHECK_TIMEOUT_MS = 60 * 60_000;
 
 export function spriteChecksEnabled(
   config: Pick<SpritesConfig, "golden" | "members"> | undefined, run: Pick<TeamRun, "projectId" | "replay">,
@@ -77,6 +80,7 @@ export interface SpriteCheckOpen {
   prefix?: TeamCommand;
   assertPath(cwd: string): void;
   signal: AbortSignal;
+  timeoutMs?: number;
 }
 
 export interface SpriteCheckSession {
@@ -97,7 +101,10 @@ export class SpriteCheckUnavailable extends Error {
 
 class HoldExpired extends Error {}
 
-type CheckHost = SpriteHost & Pick<SpritesService, "golden" | "config">;
+type CheckHost = SpriteHost & Pick<SpritesService, "golden" | "config"> & {
+  idleBreaker?: Pick<SpriteIdleBreaker, "isTripped">;
+  tracer?: ConformanceTracer;
+};
 type Interruption = Required<Pick<SpriteCheckResult, "outcome" | "reason">>;
 type Inspection = "lost" | "stopped" | NonNullable<SpriteCheckResult["changed"]> | undefined;
 
@@ -347,6 +354,11 @@ export class SpriteChecks {
     let step = "image";
     let name: string | undefined;
     try {
+      const basePolicy = resolveSpriteIdlePolicy(host.config.costContainment, projectId, host.idleBreaker?.isTripped() ?? false);
+      const checkTimeoutMs = input.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS;
+      const idlePolicy = basePolicy.mode === "suspend"
+        ? { mode: "suspend" as const, idleTimeoutMs: Math.max(checkTimeoutMs + 300_000, basePolicy.idleTimeoutMs) }
+        : basePolicy;
       let image;
       for (;;) {
         signal.throwIfAborted();
@@ -360,7 +372,7 @@ export class SpriteChecks {
         }
         if (held && performance.now() >= held.deadline) throw expired(held.detail);
         step = "reservation";
-        const reservation = host.gate.reserve({ kind: "check", checkId, runId });
+        const reservation = host.gate.reserve({ kind: "check", checkId, runId }, { substrateIdle: idlePolicy.mode === "suspend" });
         if (!reservation.admitted) {
           await hold(reservation.detail);
           continue;
@@ -380,8 +392,9 @@ export class SpriteChecks {
         receipt.toolchain.recipeVersion = identity.recipeVersion;
       }
       step = "fork";
-      await forkMember(host, { name: sprite, source: image.name, checkpoint: image.checkpoint }, "infinite-check");
+      await forkMember(host, { name: sprite, source: image.name, checkpoint: image.checkpoint, idlePolicy }, "infinite-check", host.tracer ?? NOOP_TRACER);
       host.ledger.markLive(sprite);
+      host.ledger.setIdlePolicy(sprite, idlePolicy);
       step = "unlock";
       await unlockFork(host.api, sprite, image.user);
       const guest = memberCommands(host.api, sprite, image.user);

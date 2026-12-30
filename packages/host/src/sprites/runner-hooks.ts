@@ -14,10 +14,28 @@ interface Pending {
 
 type SendHook = (frame: HookRequest | HookCancel) => void;
 
-export async function serveHooks(token: string, waitMs: number, gateways: readonly SpriteGateway[] = [], agent?: Agent) {
+export interface ServeHooksOptions {
+  onActivity?: () => void;
+}
+
+const DRAIN_PATHS = new Set(["/hook/drain", "/hook/transcript"]);
+
+export async function serveHooks(
+  token: string,
+  waitMs: number,
+  gateways: readonly SpriteGateway[] = [],
+  agent?: Agent,
+  options?: ServeHooksOptions,
+) {
   const allowed = new Set(gateways.map(entry => entry.connector));
   const expected = Buffer.from("Bearer " + token);
   const pending = new Map<string, Pending>();
+  const activeGateways = new Set<() => void>();
+  let gatewaysDisabledReason: string | undefined;
+  let hooksDisabled = false;
+  let allowDrainOnly = false;
+  let drainSuccessCount = 0;
+  let pendingDrainSecondaries = 0;
   let bytes = 0;
   let send: SendHook | undefined;
 
@@ -27,13 +45,18 @@ export async function serveHooks(token: string, waitMs: number, gateways: readon
     pending.delete(id);
     bytes -= request.bytes;
     clearTimeout(request.timer);
-    return request.response;
+    return request;
   }
 
   function wait(request: Pending) {
     request.timer ??= setTimeout(() => {
-      remove(request.frame.id)?.writeHead(503).end();
+      remove(request.frame.id)?.response.writeHead(503).end();
     }, waitMs);
+  }
+
+  function hookPermitted(path: string): boolean {
+    if (!hooksDisabled) return true;
+    return allowDrainOnly && DRAIN_PATHS.has(path);
   }
 
   const server = createServer({ requestTimeout: 0 }, (req, res) => {
@@ -41,7 +64,15 @@ export async function serveHooks(token: string, waitMs: number, gateways: readon
     res.on("error", () => res.destroy());
     const path = req.url ?? "";
     if (path.startsWith("/gateway/")) {
-      forwardGateway(req, res, allowed, agent);
+      if (gatewaysDisabledReason) {
+        res.writeHead(503, { "X-Infinite-Watchdog-Expired": "1", Connection: "close" }).end();
+        return;
+      }
+      forwardGateway(req, res, allowed, agent, { onActivity: options?.onActivity, track: activeGateways });
+      return;
+    }
+    if (!hookPermitted(path)) {
+      res.writeHead(503, { Connection: "close" }).end();
       return;
     }
     req.setTimeout(300_000, () => req.destroy());
@@ -69,6 +100,11 @@ export async function serveHooks(token: string, waitMs: number, gateways: readon
     req.on("end", () => {
       req.socket.setTimeout(0);
       if (res.writableEnded || res.destroyed) return;
+      if (!hookPermitted(path)) {
+        res.writeHead(503, { Connection: "close" }).end();
+        return;
+      }
+      if (!hooksDisabled) options?.onActivity?.();
       const id = randomUUID();
       const frame: HookRequest = { k: "h", id, path, body: Buffer.concat(chunks).toString("utf8") };
       const request: Pending = { frame, response: res, bytes: Buffer.byteLength(encodeLine(frame)) };
@@ -100,6 +136,26 @@ export async function serveHooks(token: string, waitMs: number, gateways: readon
     url: origin + "/hook",
     gatewayEnv,
     close() { server.close(); server.closeAllConnections(); },
+    getDrainSuccessCount() { return drainSuccessCount; },
+    disableGateways(reason: string, control?: { allowDrain?: boolean }) {
+      gatewaysDisabledReason = reason;
+      hooksDisabled = true;
+      allowDrainOnly = control?.allowDrain === true;
+      for (const abort of [...activeGateways]) abort();
+      activeGateways.clear();
+      for (const [id, request] of [...pending.entries()]) {
+        if (!hookPermitted(request.frame.path)) {
+          remove(id)?.response.writeHead(503, { Connection: "close" }).end();
+        }
+      }
+    },
+    disableAllHooks() {
+      hooksDisabled = true;
+      allowDrainOnly = false;
+      for (const id of [...pending.keys()]) {
+        remove(id)?.response.writeHead(503, { Connection: "close" }).end();
+      }
+    },
     attach(write: SendHook): HookRequest[] {
       send = write;
       const frames: HookRequest[] = [];
@@ -115,10 +171,44 @@ export async function serveHooks(token: string, waitMs: number, gateways: readon
       for (const request of pending.values()) wait(request);
     },
     reply({ id, status, type, body }: HookReply & { id: string }) {
-      const response = remove(id);
-      if (!response) return;
-      if (type) response.setHeader("Content-Type", type);
-      response.writeHead(status).end(body);
+      const request = remove(id);
+      if (!request) return;
+      if (request.frame.path === "/hook/drain") {
+        pendingDrainSecondaries = 0;
+        if (status === 204) {
+          drainSuccessCount += 1;
+        } else if (status === 200) {
+          let hasTranscript = false;
+          try {
+            const parsed = body ? JSON.parse(body) as { transcript?: unknown } : undefined;
+            hasTranscript = Boolean(parsed && typeof parsed === "object" && parsed.transcript);
+          } catch {
+            hasTranscript = true;
+          }
+          if (!hasTranscript) drainSuccessCount += 1;
+        }
+      } else if (request.frame.path === "/hook/transcript" && status === 200) {
+        try {
+          const reqBody = JSON.parse(request.frame.body) as { end?: unknown; drain?: unknown; secondary?: unknown };
+          const respBody = body ? JSON.parse(body) as { after?: unknown; secondaries?: unknown } : undefined;
+          const acked = Boolean(respBody && typeof respBody === "object" && typeof respBody.after === "number");
+          if (acked && reqBody && typeof reqBody === "object" && reqBody.end === true && reqBody.drain !== undefined && reqBody.drain !== null) {
+            if (reqBody.secondary === undefined) {
+              const wanted = Array.isArray(respBody?.secondaries) ? respBody.secondaries.length : 0;
+              if (wanted > 0) {
+                pendingDrainSecondaries = wanted;
+              } else {
+                drainSuccessCount += 1;
+              }
+            } else if (pendingDrainSecondaries > 0) {
+              pendingDrainSecondaries -= 1;
+              if (pendingDrainSecondaries === 0) drainSuccessCount += 1;
+            }
+          }
+        } catch {}
+      }
+      if (type) request.response.setHeader("Content-Type", type);
+      request.response.writeHead(status).end(body);
     },
   };
 }

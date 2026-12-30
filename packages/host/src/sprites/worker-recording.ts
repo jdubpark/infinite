@@ -18,7 +18,7 @@ import { runnerDirectory } from "./launch-guest.js";
 import { SpritePty } from "./member-pty.js";
 import { SPRITE_MEMBER_PROVIDERS } from "./member-types.js";
 import { SpriteInputs } from "./worker-input.js";
-import { watchSpriteResume } from "./worker-link-watch.js";
+import { DEFAULT_LINK_DEADLINE_MS, WAKE_LINK_DEADLINE_MS, watchSpriteResume } from "./worker-link-watch.js";
 import { SpriteWorkerStarts } from "./worker-resume-state.js";
 import { SpriteWorkerTelemetry } from "./worker-telemetry.js";
 
@@ -143,6 +143,8 @@ export async function restoreSprite(config: Bootstrap, dir: string, journal: Jou
     status: "running" as const, attention, seq: journal.seq, screen: "", control: null,
     runtime: session.runtime, spritePid: pendingStart ?? saved.spritePid,
     spriteEpoch: config.sprite.epoch, spriteOutSeq: config.sprite.outFrom,
+    ...(saved.spriteWatchdog ? { spriteWatchdog: saved.spriteWatchdog } : {}),
+    ...(saved.spriteHaltRequested ? { spriteHaltRequested: true as const } : {}),
     capabilities: saved.capabilities, nativeSession: saved.nativeSession, permissionChannel: saved.permissionChannel,
     terminalSize: { cols: terminal.cols, rows: terminal.rows }, outputTailIncomplete: saved.outputTailIncomplete,
   };
@@ -174,6 +176,7 @@ interface RecordingHost {
   publish(attention: Attention): void;
   exit(code: number): Promise<void>;
   tracer?: ConformanceTracer;
+  isHalted?(): boolean;
 }
 
 export async function attachSprite(config: Bootstrap, host: RecordingHost) {
@@ -184,7 +187,14 @@ export async function attachSprite(config: Bootstrap, host: RecordingHost) {
   let disconnected = recovery?.replay.from ?? Date.now();
   const stop = () => { void host.exit(1); };
   const tracer = host.tracer ?? NOOP_TRACER;
-  const watch = recovery ? watchSpriteResume(new SpriteWorkerStarts(host.dir, key, session.id, tracer), sprite.epoch, stop) : undefined;
+  const watch = recovery
+    ? watchSpriteResume(
+        new SpriteWorkerStarts(host.dir, key, session.id, tracer),
+        sprite.epoch,
+        stop,
+        sprite.waking ? WAKE_LINK_DEADLINE_MS : DEFAULT_LINK_DEADLINE_MS,
+      )
+    : undefined;
   let review: CodexReviewLink | undefined;
   if (session.provider === "codex") {
     requireReviewModel(session.teamModelProfile);
@@ -208,9 +218,12 @@ export async function attachSprite(config: Bootstrap, host: RecordingHost) {
       }
     }, session.team, pins, config.prompt, host);
   }
-  const pty = new SpritePty(sprite, {
+  const pty = new SpritePty({
+    ...sprite,
+    ...(recovery?.state.spriteWatchdog && !sprite.initialWatchdog ? { initialWatchdog: recovery.state.spriteWatchdog } : {}),
+  }, {
     review,
-    ...host.hooks, teamRunId: session.team.runId, channelRun: host.channelRun,
+    ...host.hooks, teamRunId: session.team.runId, sessionId: session.id, memberId: session.team.memberId, channelRun: host.channelRun,
   }, {
     started: spritePid => terminalBarrier.dispatch(() => {
       host.state().spritePid = spritePid;
@@ -237,6 +250,23 @@ export async function attachSprite(config: Bootstrap, host: RecordingHost) {
     },
     welcome: lastApplied => host.inputs.welcome(lastApplied, host.append),
     missing: watch?.failed ?? stop,
+    watchdog: watchdog => {
+      host.state().spriteWatchdog = watchdog;
+      try { host.persist(); } catch {}
+    },
+    unexpectedSuspend: info => {
+      host.state().spriteUnexpectedSuspend = info;
+      host.append("lifecycle", {
+        text: `sprite-unexpected-suspend: Sprite ${info.spriteName} suspended unexpectedly with status ${info.observedStatus}.`,
+      });
+      try { host.persist(); } catch {}
+    },
+    shouldResetInactivity: () => {
+      const current = host.state();
+      if (current.attention.state === "needs-you" || Boolean(current.attention.limit)) return true;
+      return Boolean(current.control && current.control.expiresAt > Date.now());
+    },
+    shouldRenewWatchdog: () => host.state().status === "running" && !(host.isHalted?.() ?? false),
     connected: up => {
       if (!up) {
         host.inputs.offline();

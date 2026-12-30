@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { publicationPermissions } from "./goal-relay-authority.js";
 import { assertRelayLaunch, assertRelayReview } from "./goal-relay-isolation.js";
@@ -31,10 +32,15 @@ export function deliveryAttempt(run: TeamRun, member: TeamMember, previous?: Del
   return attempt;
 }
 
+const AUDIT_LAG_SOURCE = "relay-delivery";
+const AUDIT_RETRY_MS = 500;
+
 export class RelayDelivery {
   private readonly stop = new AbortController();
   private readonly busy = new Set<string>();
+  private readonly pendingAuditResults = new Map<string, { runId: string; detail: Record<string, unknown> }>();
   private timer?: NodeJS.Timeout;
+  private auditRetryTimer?: NodeJS.Timeout;
   private validUntil = 0;
 
   constructor(private readonly host: Host, private readonly publish = relayPublisher, private readonly probe = relayPublisherReady) {}
@@ -55,6 +61,64 @@ export class RelayDelivery {
   close() {
     this.stop.abort();
     clearInterval(this.timer);
+    if (this.auditRetryTimer) {
+      clearInterval(this.auditRetryTimer);
+      this.auditRetryTimer = undefined;
+    }
+  }
+
+  private ensureAuditRetryTimer() {
+    if (this.stop.signal.aborted || this.auditRetryTimer) return;
+    this.auditRetryTimer = setInterval(() => {
+      this.flushPendingAuditResults();
+    }, AUDIT_RETRY_MS);
+    this.auditRetryTimer.unref();
+  }
+
+  flushPendingAuditResults(): boolean {
+    if (this.pendingAuditResults.size === 0) return true;
+    const audit = this.host.options?.audit;
+    if (!audit) {
+      this.pendingAuditResults.clear();
+      if (this.auditRetryTimer) {
+        clearInterval(this.auditRetryTimer);
+        this.auditRetryTimer = undefined;
+      }
+      return true;
+    }
+    for (const [attemptId, entry] of [...this.pendingAuditResults.entries()]) {
+      const ok = audit.store.tryWrite(tx => {
+        audit.chain.appendInTx(tx, {
+          action: "delivery.publish.result",
+          actor: { kind: "host", id: "delivery-publisher" },
+          object: { kind: "run", id: entry.runId },
+          runId: entry.runId,
+          detail: entry.detail,
+        });
+      });
+      if (!ok) {
+        audit.noteChainLag?.(AUDIT_LAG_SOURCE);
+        this.ensureAuditRetryTimer();
+        return false;
+      }
+      this.pendingAuditResults.delete(attemptId);
+    }
+    if (this.auditRetryTimer) {
+      clearInterval(this.auditRetryTimer);
+      this.auditRetryTimer = undefined;
+    }
+    audit.clearChainLag?.(AUDIT_LAG_SOURCE);
+    return true;
+  }
+
+  private recordAuditResult(attemptId: string, runId: string, detail: Record<string, unknown>): void {
+    const audit = this.host.options?.audit;
+    if (!audit) return;
+    this.pendingAuditResults.set(attemptId, { runId, detail });
+    if (!this.flushPendingAuditResults()) {
+      audit.noteChainLag?.(AUDIT_LAG_SOURCE);
+      this.ensureAuditRetryTimer();
+    }
   }
 
   private reviewed(stored: Stored) {
@@ -124,17 +188,78 @@ export class RelayDelivery {
     const team = session.team, stored = team && this.host.records.get(team.runId);
     const member = stored?.run.members.find(item => item.memberId === team?.memberId);
     if (!stored || !member || this.busy.has(stored.run.id)) publicationRefused();
+    const audit = this.host.options?.audit;
+    if (action !== "inspect" && !this.flushPendingAuditResults()) publicationRefused();
+    if (action !== "inspect" && audit && !audit.gate.allows("autonomous-release")) publicationRefused();
     const target = this.target(stored, member, session);
     const { scope, intent } = beginPublication(target, stored.deliveryAttempt?.relay, action);
-    const current = () => this.current(stored, member, target, intent, session);
+    const current = () => this.current(stored, member, target, intent, session)
+      && (action === "inspect" || !audit || audit.gate.allows("autonomous-release"));
     this.busy.add(target.runId);
+    const attemptId = randomUUID();
+    let intentRecorded = false;
+    let remoteOutcome: "confirmed" | "refused" | "uncertain" = "refused";
+    let localPersisted = false;
     try {
-      if (action !== "inspect") this.save(stored, intent);
-      const result = await this.publish(this.host.config, scope, action, current, this.stop.signal);
+      if (action !== "inspect") {
+        if (audit) {
+          const committed = audit.store.tryWrite(tx => {
+            audit.chain.appendInTx(tx, {
+              action: "delivery.publish.intent",
+              actor: { kind: "host", id: "delivery-publisher" },
+              object: { kind: "run", id: target.runId },
+              runId: target.runId,
+              detail: {
+                v: 1,
+                attemptId,
+                runId: target.runId,
+                projectId: scope.projectId,
+                repository: scope.delivery.repository,
+                branch: scope.branch,
+                commit: scope.headCommit,
+                operation: action,
+              },
+            });
+          });
+          if (!committed) publicationRefused();
+          intentRecorded = true;
+        }
+        this.save(stored, intent);
+      }
+      let result: Awaited<ReturnType<typeof relayPublisher>>;
+      try {
+        result = await this.publish(this.host.config, scope, action, current, this.stop.signal);
+        remoteOutcome = "confirmed";
+      } catch (error) {
+        if (error instanceof TeamError && error.code === "relay-publisher-uncertain") {
+          remoteOutcome = "uncertain";
+        } else {
+          remoteOutcome = "refused";
+        }
+        throw error;
+      }
       if (!current()) publicationRefused();
       this.save(stored, finishPublication(target, intent, action, result));
+      localPersisted = true;
       return result;
-    } finally { this.busy.delete(target.runId); }
+    } finally {
+      if (action !== "inspect" && audit && intentRecorded) {
+        this.recordAuditResult(attemptId, target.runId, {
+          v: 1,
+          attemptId,
+          runId: target.runId,
+          projectId: scope.projectId,
+          repository: scope.delivery.repository,
+          branch: scope.branch,
+          commit: scope.headCommit,
+          operation: action,
+          remoteOutcome,
+          published: remoteOutcome === "confirmed",
+          localPersisted,
+        });
+      }
+      this.busy.delete(target.runId);
+    }
   }
 
   async confirm(stored: Stored, member: TeamMember, report: TeamReport, signal: AbortSignal) {

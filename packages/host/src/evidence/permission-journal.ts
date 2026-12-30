@@ -360,9 +360,9 @@ export class PermissionJournal {
     return seq;
   }
 
-  appendDelivery(input: AppendPermissionDeliveryInput): void {
+  appendDelivery(input: AppendPermissionDeliveryInput, onTx?: (tx: EvidenceTx) => void): void {
     deliveryInput(input);
-    this.store.write(tx => { this.appendDeliveryInTx(tx, input); });
+    this.store.write(tx => { this.appendDeliveryInTx(tx, input); onTx?.(tx); });
   }
 
   reopen(input: { decisionId: string; at: string; by: string }): void {

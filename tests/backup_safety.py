@@ -268,6 +268,105 @@ class BackupSafety(unittest.TestCase):
         self.assertEqual(self.frozen, set())
         self.assert_no_snapshot_published()
 
+    def test_configured_audit_checkpoint_fails_closed_on_missing_or_http_error_and_succeeds_with_metadata(self):
+        root = Path(self.temporary.name)
+        staging = root / "staging"
+        staging.mkdir()
+        missing_cfg = dict(self.config, auditClientConfig=str(root / "missing-client.json"))
+        with self.assertRaisesRegex(RuntimeError, "missing"):
+            backup.capture_audit_checkpoint(staging, missing_cfg)
+
+        client_file = root / "backup-client.json"
+        client_file.write_text(json.dumps({"origin": "http://127.0.0.1:41999", "token": "tok"}) + "\n")
+        client_file.chmod(0o600)
+        real_stat = Path.stat
+        def stat_with_client_owner(path, *args, **kwargs):
+            result = real_stat(path, *args, **kwargs)
+            if path == client_file:
+                values = tuple(result)
+                return os.stat_result(values[:4] + (0,) + values[5:])
+            return result
+
+        cfg = dict(self.config, auditClientConfig=str(client_file))
+        with patch.object(Path, "stat", new=stat_with_client_owner):
+            with patch.object(backup.urllib.request, "urlopen", side_effect=OSError("connection refused")):
+                with self.assertRaisesRegex(RuntimeError, "Could not fetch audit checkpoint"):
+                    backup.capture_audit_checkpoint(staging, cfg)
+
+            class FakeResponse:
+                def __init__(self, status, body):
+                    self.status = status
+                    self._body = body
+                def read(self):
+                    return self._body
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    return False
+
+            with patch.object(backup.urllib.request, "urlopen", return_value=FakeResponse(503, b"{}")):
+                with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
+                    backup.capture_audit_checkpoint(staging, cfg)
+
+            with patch.object(backup.urllib.request, "urlopen", return_value=FakeResponse(200, b'{"bad":true}')):
+                with self.assertRaisesRegex(RuntimeError, "malformed"):
+                    backup.capture_audit_checkpoint(staging, cfg)
+
+            incomplete = {
+                "checkpoint": {
+                    "version": 1,
+                    "instanceId": "00000000-0000-4000-8000-000000000001",
+                    "restoreEpoch": 2,
+                    "seq": 42,
+                },
+                "signature": "sig",
+                "publicKey": "pub",
+            }
+            with patch.object(backup.urllib.request, "urlopen", return_value=FakeResponse(200, json.dumps(incomplete).encode("utf-8"))):
+                with self.assertRaisesRegex(RuntimeError, "missing required fields"):
+                    backup.capture_audit_checkpoint(staging, cfg)
+
+            valid = {
+                "checkpoint": {
+                    "version": 1,
+                    "instanceId": "00000000-0000-4000-8000-000000000001",
+                    "restoreEpoch": 2,
+                    "seq": 42,
+                    "headHash": "a" * 64,
+                    "haltRevision": 3,
+                    "haltDigest": "b" * 64,
+                    "haltEpochRevision": 4,
+                    "haltEpochDigest": "c" * 64,
+                    "state": "consistent",
+                    "recordedAt": "2026-12-30T00:00:00.000000Z",
+                },
+                "signature": "A" * 86,
+                "publicKey": "B" * 43,
+            }
+            missing_pub = {"checkpoint": valid["checkpoint"], "signature": valid["signature"]}
+            with patch.object(backup.urllib.request, "urlopen", return_value=FakeResponse(200, json.dumps(missing_pub).encode("utf-8"))):
+                with self.assertRaisesRegex(RuntimeError, "malformed"):
+                    backup.capture_audit_checkpoint(staging, cfg)
+
+            bool_seq = {
+                **valid,
+                "checkpoint": {**valid["checkpoint"], "seq": True},
+            }
+            with patch.object(backup.urllib.request, "urlopen", return_value=FakeResponse(200, json.dumps(bool_seq).encode("utf-8"))):
+                with self.assertRaisesRegex(RuntimeError, "invalid field values"):
+                    backup.capture_audit_checkpoint(staging, cfg)
+
+            with patch.object(backup.urllib.request, "urlopen", return_value=FakeResponse(200, json.dumps(valid).encode("utf-8"))):
+                meta = backup.capture_audit_checkpoint(staging, cfg)
+            self.assertEqual(meta, {
+                "present": True,
+                "file": "audit-checkpoint.json",
+                "instanceId": "00000000-0000-4000-8000-000000000001",
+                "restoreEpoch": 2,
+                "seq": 42,
+            })
+            self.assertTrue((staging / "audit-checkpoint.json").is_file())
+
 
 @unittest.skipUnless(sys.platform == "linux" and shutil.which("getfacl") and shutil.which("setfacl"), "Linux ACL utilities are required")
 class BackupACLs(unittest.TestCase):

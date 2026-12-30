@@ -446,6 +446,7 @@ export interface Config {
     warmRepair?: boolean;
   };
   machine?: { id: string; label: string };
+  audit?: import("./audit/types.js").AuditConfig;
   permissionAgent?: import("./permission-agent-config.js").PermissionAgentConfig;
   autonomy?: { defaultMode?: import("./autonomy.js").AutonomyMode; fuse?: import("./config.js").FuseConfig; continuity?: import("./config.js").ContinuityConfig; boundary?: { egress?: import("./egress.js").EgressConfig; github?: import("./github-grants.js").GithubBoundary } };
   cmux?: { enabled: boolean; command?: string; hooksDir?: string };

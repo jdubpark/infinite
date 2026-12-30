@@ -31,6 +31,7 @@ export type {
   AuditChainPort,
   CommitIntentResult,
   DeliveryIntentInput,
+  DeliveryLedgerEntry,
   DeliveryLedgerRecord,
   DeliveryLedgerState,
   DeliveryPreIntentInput,
@@ -419,6 +420,10 @@ export class InteractivePermissionDelivery implements PermissionDeliveryService 
       authorityPermit = acquired.permit;
     }
     try {
+      if (this.options.auditGate && !this.gateAllows()) {
+        refuse("refusal", AUDIT_HELD, "audit-held");
+        return { handled: false, reason: AUDIT_HELD };
+      }
       let intent: CommitIntentResult;
       try { intent = store.commitIntent(base); }
       catch {

@@ -6,9 +6,18 @@ import type { RejectCode } from "./permission-policy.js";
 
 export type DeliveryLedgerState = "intent" | "receipt" | "refusal" | "uncertain" | "stale";
 
+export type DeliveryLedgerEntry = {
+  sessionId: string;
+  decisionId: string;
+  state: DeliveryLedgerState;
+  choice?: "accept" | "reject";
+  rejectCode?: RejectCode;
+};
+
 export interface PermissionDeliveryLedger {
   get(requestId: string): { decisionId: string; state: DeliveryLedgerState } | undefined;
-  set(requestId: string, entry: { sessionId: string; decisionId: string; state: DeliveryLedgerState }): void;
+  set(requestId: string, entry: DeliveryLedgerEntry): void;
+  setInTx?(tx: EvidenceTx, requestId: string, entry: DeliveryLedgerEntry): void;
 }
 
 export type PermissionAuditAction =
@@ -18,7 +27,7 @@ export type PermissionAuditAction =
   | "permission.delivery.uncertain"
   | "permission.delivery.stale";
 
-export interface PermissionAuditDetail {
+export type PermissionAuditDetail = {
   decisionId: string;
   channel: "interactive" | "headless";
   kind: DeliveryLedgerState;
@@ -27,7 +36,7 @@ export interface PermissionAuditDetail {
   attempt?: number;
   choice?: "accept" | "reject";
   rejectCode?: RejectCode;
-}
+};
 
 export interface PermissionAuditAppendInput {
   action: PermissionAuditAction;
@@ -123,11 +132,13 @@ function assertReady(store: EvidenceStore, names: string[]): void {
 export class EvidenceDeliveryLedger implements PermissionDeliveryLedger {
   private readonly store: EvidenceStore;
   private readonly now: () => number;
+  private readonly audit: AuditChainPort | undefined;
 
-  constructor(store: EvidenceStore, now: () => number = Date.now) {
+  constructor(store: EvidenceStore, now: () => number = Date.now, audit?: AuditChainPort) {
     assertReady(store, [permissionDeliveryModule.name]);
     this.store = store;
     this.now = now;
+    this.audit = audit;
   }
 
   get(requestId: string) {
@@ -135,14 +146,33 @@ export class EvidenceDeliveryLedger implements PermissionDeliveryLedger {
     return record ? { decisionId: record.decisionId, state: record.state } : undefined;
   }
 
-  set(requestId: string, entry: { sessionId: string; decisionId: string; state: DeliveryLedgerState }) {
+  setInTx(tx: EvidenceTx, requestId: string, entry: DeliveryLedgerEntry) {
     if (!STATES.includes(entry.state)) throw new TypeError("A delivery state is invalid.");
     const at = new Date(this.now()).toISOString();
-    this.store.write(tx => {
-      tx.run(`INSERT INTO ${TABLE} (request_id, session_id, decision_id, state, at, updated_at) VALUES (?,?,?,?,?,?) `
-        + "ON CONFLICT(request_id) DO UPDATE SET decision_id=excluded.decision_id, state=excluded.state, at=excluded.at, updated_at=excluded.updated_at",
-      requestId, entry.sessionId, entry.decisionId, entry.state, at, at);
-    });
+    tx.run(`INSERT INTO ${TABLE} (request_id, session_id, decision_id, state, at, updated_at) VALUES (?,?,?,?,?,?) `
+      + "ON CONFLICT(request_id) DO UPDATE SET decision_id=excluded.decision_id, state=excluded.state, at=excluded.at, updated_at=excluded.updated_at",
+    requestId, entry.sessionId, entry.decisionId, entry.state, at, at);
+    if (this.audit) {
+      this.audit.appendInTx(tx, {
+        action: `permission.delivery.${entry.state}`,
+        actor: "host:permission-delivery",
+        objectId: entry.decisionId,
+        detail: {
+          decisionId: entry.decisionId,
+          requestId,
+          sessionId: entry.sessionId,
+          channel: "interactive",
+          kind: entry.state,
+          ...(entry.choice !== undefined ? { choice: entry.choice } : {}),
+          ...(entry.rejectCode !== undefined ? { rejectCode: entry.rejectCode } : {}),
+        },
+      });
+    }
+  }
+
+  set(requestId: string, entry: DeliveryLedgerEntry) {
+    if (!STATES.includes(entry.state)) throw new TypeError("A delivery state is invalid.");
+    this.store.write(tx => this.setInTx(tx, requestId, entry));
   }
 }
 
@@ -255,10 +285,24 @@ export class EvidenceDeliveryStore implements PermissionDeliveryStore {
 }
 
 export function legacyLedgerStoreAdapter(ledger: PermissionDeliveryLedger, pipeline: () => PermissionPipeline | undefined): PermissionDeliveryStore {
-  const record = (decisionId: string, kind: DeliveryLedgerState, detail?: string) => {
+  const commit = (
+    requestId: string,
+    entry: DeliveryLedgerEntry,
+    detail?: string,
+  ) => {
     const wired = pipeline();
     if (!wired) throw new TypeError("The permission agent is not active on this host.");
-    wired.recordDelivery(decisionId, kind, detail);
+    if (ledger.setInTx) {
+      let wroteInTx = false;
+      wired.recordDelivery(entry.decisionId, entry.state, detail, tx => {
+        ledger.setInTx!(tx, requestId, entry);
+        wroteInTx = true;
+      });
+      if (!wroteInTx) ledger.set(requestId, entry);
+      return;
+    }
+    ledger.set(requestId, entry);
+    wired.recordDelivery(entry.decisionId, entry.state, detail);
   };
   const read = (requestId: string): DeliveryLedgerRecord | undefined => {
     const prior = ledger.get(requestId);
@@ -269,8 +313,11 @@ export function legacyLedgerStoreAdapter(ledger: PermissionDeliveryLedger, pipel
     recordPreIntent(input) {
       try {
         if (fencedState(read(input.requestId)?.state)) return false;
-        ledger.set(input.requestId, { sessionId: input.sessionId, decisionId: input.decisionId, state: input.kind });
-        record(input.decisionId, input.kind, input.detail);
+        commit(
+          input.requestId,
+          { sessionId: input.sessionId, decisionId: input.decisionId, state: input.kind, choice: input.choice, ...(input.rejectCode ? { rejectCode: input.rejectCode } : {}) },
+          input.detail,
+        );
         return true;
       } catch {
         return false;
@@ -279,21 +326,29 @@ export function legacyLedgerStoreAdapter(ledger: PermissionDeliveryLedger, pipel
     commitIntent(input) {
       const prior = read(input.requestId);
       if (prior && fencedState(prior.state)) return { status: "fenced", prior };
-      ledger.set(input.requestId, { sessionId: input.sessionId, decisionId: input.decisionId, state: "intent" });
-      record(input.decisionId, "intent");
+      commit(
+        input.requestId,
+        { sessionId: input.sessionId, decisionId: input.decisionId, state: "intent", choice: input.choice, ...(input.rejectCode ? { rejectCode: input.rejectCode } : {}) },
+      );
       return { status: "committed", attempt: 1, journalSeq: 0, audited: false };
     },
     commitTerminal(input) {
-      ledger.set(input.requestId, { sessionId: input.sessionId, decisionId: input.decisionId, state: input.kind });
-      record(input.decisionId, input.kind, input.detail);
+      commit(
+        input.requestId,
+        { sessionId: input.sessionId, decisionId: input.decisionId, state: input.kind, choice: input.choice, ...(input.rejectCode ? { rejectCode: input.rejectCode } : {}) },
+        input.detail,
+      );
       return { journalSeq: 0, audited: false };
     },
     markRefusalStale(input) {
       try {
         const prior = read(input.requestId);
         if (prior?.state !== "refusal" || prior.decisionId !== input.decisionId) return false;
-        ledger.set(input.requestId, { sessionId: input.sessionId ?? "", decisionId: input.decisionId, state: "stale" });
-        record(input.decisionId, "stale", input.detail);
+        commit(
+          input.requestId,
+          { sessionId: input.sessionId ?? "", decisionId: input.decisionId, state: "stale", choice: input.choice, ...(input.rejectCode ? { rejectCode: input.rejectCode } : {}) },
+          input.detail,
+        );
         return true;
       } catch {
         return false;

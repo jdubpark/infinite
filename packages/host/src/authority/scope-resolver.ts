@@ -21,8 +21,27 @@ import {
   type VerifyStampOptions,
 } from "./types.js";
 
+export interface AuthorityDeviceAuthSource {
+  isHealthy(): boolean;
+  refreshIfChanged(): boolean;
+  listActive(): ReadonlyArray<{ id: string; role: string; hash?: string; publicKey?: string }>;
+}
+
+function deviceAuthBindingDigest(device: { id: string; role: string; hash?: string; publicKey?: string }): string {
+  if (!device.publicKey) {
+    return sha256Canonical({ id: device.id, role: device.role, hash: device.hash });
+  }
+  return sha256Canonical({
+    id: device.id,
+    role: device.role,
+    ...(device.hash ? { hash: device.hash } : {}),
+    publicKey: device.publicKey,
+  });
+}
+
 export interface ScopeResolverDeps {
-  config: Pick<Config, "stateDir" | "projects" | "tokens" | "intake" | "mcp">;
+  config: Pick<Config, "stateDir" | "projects" | "tokens" | "devices" | "intake" | "mcp">;
+  deviceAuth?: AuthorityDeviceAuthSource;
   halt: HaltService;
   enrollment?: RepoEnrollmentService;
   delegation?: PermissionDelegationService;
@@ -45,7 +64,7 @@ export type ResolveLiveScopeResult =
   | { ok: false; code: "authority-unavailable" | "authority-rollback-detected"; reason: string };
 
 export function computeDesiredConfigScopes(
-  deps: Pick<ScopeResolverDeps, "config" | "audienceGuard">,
+  deps: Pick<ScopeResolverDeps, "config" | "audienceGuard" | "deviceAuth">,
 ): { ok: true; desired: DesiredConfigScope[] } | { ok: false } {
   const desired: DesiredConfigScope[] = [];
   if (deps.config.intake?.slack) {
@@ -73,16 +92,33 @@ export function computeDesiredConfigScopes(
       }),
     });
   }
-  for (const device of deps.config.tokens) {
-    desired.push({
-      kind: "device-auth",
-      scopeId: device.id,
-      bindingDigest: sha256Canonical({
-        id: device.id,
-        role: device.role,
-        hash: device.hash,
-      }),
-    });
+  if (deps.deviceAuth) {
+    if (!deps.deviceAuth.refreshIfChanged() || !deps.deviceAuth.isHealthy()) return { ok: false };
+    for (const device of deps.deviceAuth.listActive()) {
+      desired.push({
+        kind: "device-auth",
+        scopeId: device.id,
+        bindingDigest: deviceAuthBindingDigest(device),
+      });
+    }
+  } else {
+    const seen = new Set<string>();
+    for (const device of deps.config.tokens) {
+      seen.add(device.id);
+      desired.push({
+        kind: "device-auth",
+        scopeId: device.id,
+        bindingDigest: deviceAuthBindingDigest(device),
+      });
+    }
+    for (const device of deps.config.devices ?? []) {
+      if (seen.has(device.id)) continue;
+      desired.push({
+        kind: "device-auth",
+        scopeId: device.id,
+        bindingDigest: deviceAuthBindingDigest(device),
+      });
+    }
   }
   return { ok: true, desired };
 }
@@ -603,10 +639,17 @@ export function resolveLiveScope(deps: ScopeResolverDeps, scope: ScopeKey): Reso
     return withRecovered(syncObservedConfigScope(deps, "connector", scope.scopeId, liveDigest, at));
   }
 
-  const device = deps.config.tokens.find(item => item.id === scope.scopeId);
-  const liveDigest = device
-    ? sha256Canonical({ id: device.id, role: device.role, hash: device.hash })
-    : undefined;
+  if (deps.deviceAuth) {
+    if (!deps.deviceAuth.refreshIfChanged() || !deps.deviceAuth.isHealthy()) {
+      return { ok: false, code: "authority-unavailable", reason: "Device registry failed integrity validation." };
+    }
+    const device = deps.deviceAuth.listActive().find(item => item.id === scope.scopeId);
+    const liveDigest = device ? deviceAuthBindingDigest(device) : undefined;
+    return withRecovered(syncObservedConfigScope(deps, "device-auth", scope.scopeId, liveDigest, at));
+  }
+  const device = deps.config.tokens.find(item => item.id === scope.scopeId)
+    ?? deps.config.devices?.find(item => item.id === scope.scopeId);
+  const liveDigest = device ? deviceAuthBindingDigest(device) : undefined;
   return withRecovered(syncObservedConfigScope(deps, "device-auth", scope.scopeId, liveDigest, at));
 }
 

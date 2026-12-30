@@ -113,6 +113,7 @@ enum HostConnectionState: Equatable {
 
 @MainActor final class AppModel: ObservableObject {
     @Published var profiles: [HostProfile] = []
+    @Published var pendingEnrollments: [PendingEnrollmentRecord] = []
     @Published var activeID = "" {
         didSet {
             if activeID != oldValue {
@@ -190,7 +191,7 @@ enum HostConnectionState: Equatable {
     private var creatingKinds = Set<String>()
     private var draftEpochs: [String: Int] = [:]
     private let draftQueue = DraftKeyQueue()
-    private let deps: AppModelDependencies
+    let deps: AppModelDependencies
     let liveCoordinator = DesktopLiveCoordinator()
     var client: RemoteClient?
     var terminals: [String: SessionModel] = [:]
@@ -252,6 +253,7 @@ enum HostConnectionState: Equatable {
     init(deps: AppModelDependencies = .live) {
         self.deps = deps
         (profiles, activeID) = deps.loadProfiles()
+        pendingEnrollments = deps.loadPendingEnrollments()
         wireLiveCoordinator()
     }
     func start() { if active != nil { Task { await connect() } } }
@@ -453,17 +455,24 @@ enum HostConnectionState: Equatable {
         Task { await terminal.detach(); if retained { terminal.releaseDisplay() } }
     }
     func persistProfiles() { deps.saveProfiles(profiles, activeID) }
+
     func pair(label: String, origin: String, token: String, relay: String) async throws {
         var profile = HostProfile(label: label.isEmpty ? "Server" : label, origin: origin.trimmingCharacters(in: .whitespacesAndNewlines), relayMachineID: relay.isEmpty ? nil : relay.lowercased())
-        let candidate = RemoteClient(profile: profile, token: token.trimmingCharacters(in: .whitespacesAndNewlines))
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = RemoteClient(profile: profile, token: trimmedToken)
         do {
             let identity = try await candidate.request("/me")
             profile.pinnedMachineID = identity["machine"]["id"].string
             if profile.pinnedMachineID?.isEmpty != false { throw DesktopError("The server did not identify itself.") }
             if label.isEmpty { profile.label = identity["machine"]["label"].string.isEmpty ? "Server" : identity["machine"]["label"].string }
-            try DeviceKeychain.save(token.trimmingCharacters(in: .whitespacesAndNewlines), for: profile.id)
+            try DeviceKeychain.save(trimmedToken, for: profile.id)
             profiles.append(profile); activeID = profile.id; persistProfiles()
-            await candidate.close(); showingPair = false; await connect()
+            if let upgraded = try? await upgradeProfileToV2(profile: profile, v1Client: candidate, identity: identity) {
+                await deps.closeClient(upgraded.client)
+            } else {
+                await candidate.close()
+            }
+            showingPair = false; await connect()
         } catch { await candidate.close(); throw error }
     }
     func connect() async {
@@ -491,21 +500,38 @@ enum HostConnectionState: Equatable {
         selectedID = nil; secondaryID = nil; mounted = []; message = ""
         guard let profile else { connectionState = .disconnected(); return }
         do {
-            let next = RemoteClient(profile: profile, token: try deps.readToken(profile.id)); connectingClient = (generation, next)
-            await next.setOnCapabilitiesChanged { [weak self] supported in
+            let built = try makeClient(for: profile)
+            var next = built.client
+            connectingClient = (generation, next)
+            let onCapabilitiesChanged: @Sendable (Bool) -> Void = { [weak self] supported in
                 Task { @MainActor in
                     guard let self, self.connectionGeneration == generation else { return }
                     self.syncOperationCorrelation(supported)
                 }
             }
-            let identity = try await deps.fetchIdentity(next)
-            let correlated = identity["capabilities"]["operationCorrelation"].int == 1
-            await next.setOperationCorrelationSupported(correlated)
+            await next.setOnCapabilitiesChanged(onCapabilitiesChanged)
+            var identity = try await deps.fetchIdentity(next)
             guard generation == connectionGeneration, activeID == profile.id else {
                 if generation == connectionGeneration { connectionState = .disconnected() }
                 if let stale = takeConnectingClient(for: generation) { await deps.closeClient(stale) }
                 return
             }
+            if built.isV2 {
+                try? deps.removeToken(profile.id)
+                if let authV2 = built.authV2 { finalizeRecoveredV2Profile(profile, auth: authV2, identity: identity) }
+            } else if let upgraded = try await upgradeProfileToV2(profile: profile, v1Client: next, identity: identity) {
+                next = upgraded.client
+                identity = upgraded.identity
+                connectingClient = (generation, next)
+                await next.setOnCapabilitiesChanged(onCapabilitiesChanged)
+                guard generation == connectionGeneration, activeID == profile.id else {
+                    if generation == connectionGeneration { connectionState = .disconnected() }
+                    if let stale = takeConnectingClient(for: generation) { await deps.closeClient(stale) }
+                    return
+                }
+            }
+            let correlated = identity["capabilities"]["operationCorrelation"].int == 1
+            await next.setOperationCorrelationSupported(correlated)
             guard let (createDraft, teamDraft, missionDraft) = try await readProfileDrafts(profile.id, generation: generation),
                   generation == connectionGeneration, activeID == profile.id else {
                 if generation == connectionGeneration && activeID != profile.id { connectionState = .disconnected() }
@@ -948,7 +974,11 @@ enum HostConnectionState: Equatable {
         guard let active else { return }
         liveCoordinator.stop()
         stopPolling(); for terminal in terminals.values { await terminal.detach() }; if let client { await client.close() }
-        do { try DeviceKeychain.remove(active.id) } catch { message = error.localizedDescription; return }
+        do {
+            try deps.removeToken(active.id)
+            try deps.removeAuthV2(active.id)
+            try deps.removeAccess(active.id)
+        } catch { message = error.localizedDescription; return }
         profiles.removeAll { $0.id == active.id }; activeID = profiles.first?.id ?? ""; persistProfiles(); await connect()
     }
 }

@@ -4,18 +4,18 @@ import { createServer } from "node:http";
 import { connectTerminals, terminalPages } from "./terminal-stream.js";
 import { connectNativeFrontends } from "./native-bridge.js";
 import { proxyNativeHttp } from "./native-http.js";
-import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { existsSync, realpathSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { Manager, publicAttention } from "./manager.js";
 import { MainCheckService, type HostProcesses } from "./main-check.js";
 import { mainCheckRoute } from "./main-check-route.js";
-import { hashToken, validateLinearConfig, validateMcpConfig, validateReviewerDirectory, validateSpritesTokenPath } from "./config.js";
+import { validateLinearConfig, validateMcpConfig, validateReviewerDirectory, validateSpritesTokenPath } from "./config.js";
 import { runtimeSecurity } from "./deployment.js";
 import { workerCall, type WorkerError } from "./ipc.js";
-import { PushStore, isExpoToken } from "./push.js";
-import { controlActor } from "./device-control.js";
+import { controlActor, devicePrincipalKey } from "./device-control.js";
+import { registerDeviceRoutes } from "./device-routes.js";
+import { createDeviceRuntime, registerPushRoutes } from "./device-runtime.js";
 import { machineIdentity } from "./machine.js";
 import { CmuxSessions } from "./cmux/index.js";
 import { CmuxError } from "./cmux/client.js";
@@ -600,13 +600,18 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
       } finally { routineStarts.delete(request.projectId); }
     },
   });
+  let reconcileDeviceAuth: (() => void) | undefined;
+  const { pushStore, deviceAudit, deviceRegistry, remoteBridge, hostKey, enrollmentService, hostCliEnrollmentIpc } = createDeviceRuntime(config, key, {
+    onDeviceAuthChanged: () => reconcileDeviceAuth?.(),
+  });
   const authority = createAuthorityRuntime({
-    config, key, evidence, halt, enrollment, mirroredProjects, delegation: permissionDelegation,
+    config, key, evidence, halt, deviceAuth: deviceRegistry, enrollment, mirroredProjects, delegation: permissionDelegation,
     projectContexts: manager.projectContexts, groups: projectGroups, audienceGuard: intakeAudience,
     intakeStore, intake, intakeSlack, migrateLegacyIntake: (_store, record) => intake?.migrateLegacyRecord(record) ?? "deferred",
     audit: createAuthorityAuditHook(evidence, auditChain, audit),
     skipInitialReconcile: true,
   });
+  reconcileDeviceAuth = () => { try { authority.coordinator.reconcileLiveConfig(["device-auth"]); } catch {} };
   const authorityDeps = { coordinator: authority.coordinator, effectGate: authority.effectGate, ledger: authority.ledger };
   manager.useAuthority(authorityDeps);
   cmux?.useAuthority(authorityDeps);
@@ -657,10 +662,6 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
       projectFileChanges.delete(projectId);
     }
   };
-  const pairedDevices = new Set(config.tokens.map(token => token.id));
-  const pushStore = new PushStore(config.stateDir, key, { lifetimeDays: config.push?.registrationDays, devices: pairedDevices });
-  try { pushStore.migrate(); pushStore.retainDevices(pairedDevices); }
-  catch (error) { console.warn(`push: registrations not normalized (${(error as Error).message})`); }
   const dictationCleaner = config.dictation ? new DictationCleaner(config.dictation) : undefined;
   const repositoryBriefings = config.repositoryBriefings
     ? new RepositoryBriefings(config.repositoryBriefings, manager, config.projects, config.teams?.workspaceDir)
@@ -687,6 +688,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   }
   const eventStreamCounts = new Map<string, number>();
   const origin = new URL(config.origin);
+  let listeningPort = config.port;
   app.disable("x-powered-by");
   app.use((req, res, next) => {
     res.set({
@@ -698,12 +700,20 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
       "Permissions-Policy": "camera=(), microphone=(self), geolocation=()",
     });
-    if (req.headers.origin && req.headers.origin !== origin.origin)
+    if (req.headers.authorization?.startsWith("InfiniteRemote ")) {
+      if (!remoteBridge.authenticateLoopbackHeader(req))
+        return res.status(401).json({ error: "Connect with a device key" });
+    } else if (req.headers.authorization?.startsWith("InfiniteHostCli ")) {
+      if (!hostCliEnrollmentIpc.authorize(req))
+        return res.status(401).json({ error: "Host CLI enrollment authorization failed" });
+    } else if (req.headers.origin && req.headers.origin !== origin.origin)
       return res.status(403).json({ error: "Origin is not allowed" });
     const allowedHosts = [
       origin.host,
       `127.0.0.1:${config.port}`,
       `localhost:${config.port}`,
+      `127.0.0.1:${listeningPort}`,
+      `localhost:${listeningPort}`,
     ];
     if (!allowedHosts.includes(req.headers.host ?? ""))
       return res.status(403).json({ error: "Host is not allowed" });
@@ -714,15 +724,17 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   signedCiRoute(app, ciSignals);
   app.use((req, res, next) => /^\/api\/projects\/[^/]+\/sync\/commit$/.test(req.path) || PERMISSION_REPLAY_PATH.test(req.path) || CI_OWNER_PATH.test(req.path) ? next()
     : express.json({ limit: /^\/api\/sessions\/[^/]+\/opencode(?:\/|$)/.test(req.path) ? "8mb" : "96kb" })(req, res, next));
+  hostCliEnrollmentIpc.registerRoutes(app);
   function authenticate(token: string) {
-    const digest = Buffer.from(hashToken(token), "hex");
-    return config.tokens.find((t) =>
-      timingSafeEqual(digest, Buffer.from(t.hash, "hex")),
-    );
+    deviceRegistry.refreshIfChanged();
+    return deviceRegistry.findByToken(token);
   }
   function authenticateRequest(req: express.Request) {
+    deviceRegistry.refreshIfChanged();
+    if (!deviceRegistry.isHealthy()) return undefined;
+    if (req.headers.authorization?.startsWith("InfiniteRemote ")) return remoteBridge.authenticateLoopbackHeader(req);
     const bearer = req.headers.authorization?.match(/^Bearer (.{32,200})$/)?.[1];
-    return bearer ? authenticate(bearer) : undefined;
+    return bearer ? deviceRegistry.findByToken(bearer) : undefined;
   }
   app.use("/api", (req, res, next) => {
     const device = authenticateRequest(req);
@@ -730,7 +742,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
       return res.status(401).json({ error: "Connect with a device key" });
     res.locals.role = device.role;
     res.locals.deviceId = device.id;
-    res.locals.authCredentialHash = device.hash;
+    res.locals.authCredentialHash = devicePrincipalKey(device);
     const clientId = req.get("X-Infinite-Client");
     res.locals.actor = controlActor(device, clientId ? id.parse(clientId) : "legacy");
     res.locals.leaseId = id.optional().parse(req.get("X-Infinite-Control"));
@@ -811,6 +823,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   app.get("/api/me", (_req, res) =>
     res.json({
       role: res.locals.role,
+      deviceId: res.locals.deviceId,
       machine: { ...config.machine, environment: config.environment },
       backends: ["infinite", ...(cmux ? ["cmux"] : [])],
       backendProviders: { infinite: Object.keys(config.agents).filter(p => p !== "demo" || config.enableDemo), cmux: cmux ? ["claude", "codex"].filter(p => p in config.agents) : [] },
@@ -839,7 +852,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
         ...(repositoryBriefings || summarizer ? { summaries: { model: repositoryBriefings?.model ?? summarizer!.model } } : {}),
         ...(dictationCleaner ? { dictation: { model: dictationCleaner.config.model } } : {}),
         ...(repositoryBriefings ? { repositoryBriefings: { model: repositoryBriefings.model, automatic: config.repositoryBriefings!.automatic } } : {}),
-        ...(config.remote?.enabled ? { remoteTerminal: 1 } : {}),
+        ...(config.remote?.enabled ? { remoteTerminal: 1, remoteProtocolV2: 1, deviceEnrollment: 1 } : {}),
         desktop: { resources: 1, files: 1, fileTransfer: 1, chunkBytes: DESKTOP_LIMITS.chunkBytes, maxFileBytes: DESKTOP_LIMITS.maxFileBytes },
         swarmContext: 1, ...(feedStore ? { feed: 1 } : {}), liveEvents: 2, operationCorrelation: 1,
       },
@@ -1478,25 +1491,8 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     const project = projectSchema.parse(req.params.id), { path } = z.object({ path: z.string().min(1).max(4096) }).strict().parse(req.body);
     res.json(await changeProjectFiles(project, () => desktopFiles.directory(project, path)));
   });
-  app.post("/api/devices/push", (req, res) => {
-    const body = z
-      .object({
-        token: z.string().max(200).refine(isExpoToken, "Not an Expo push token"),
-        platform: z.enum(["android", "ios"]),
-      })
-      .strict()
-      .parse(req.body);
-    pushStore.add(String(res.locals.deviceId), body.token, body.platform);
-    res.json({ ok: true, push: Boolean(config.push?.enabled) });
-  });
-  app.delete("/api/devices/push", (req, res) => {
-    const body = z
-      .object({ token: z.string().max(200) })
-      .strict()
-      .parse(req.body);
-    pushStore.removeForDevice(String(res.locals.deviceId), body.token);
-    res.json({ ok: true });
-  });
+  registerPushRoutes(app, config, pushStore);
+  registerDeviceRoutes(app, { config, registry: deviceRegistry, hostKey, enrollment: enrollmentService, requireRole });
   app.get("/api/sessions", (req, res) => sendSessionList(req, res, () => listSessions()));
   const eventsRoute = registerEventsRoute(app, {
     live, eventStreamCounts, authenticateRequest, currentAuthorityGeneration: () => authorityGeneration,
@@ -2084,6 +2080,9 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   server.once("listening", () => {
     const gen = ++startupGeneration;
     if (closing) return;
+    const bound = server.address();
+    if (bound && typeof bound !== "string") listeningPort = bound.port;
+    hostCliEnrollmentIpc.publishListening(bound);
     feedSubsystem?.start();
     linear.start();
     intake?.start();
@@ -2125,6 +2124,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   server.once("close", () => {
     closing = true;
     startupGeneration += 1;
+    hostCliEnrollmentIpc.cleanup();
     void swarms.close();
     void stopFeed();
     headlessChannel.close();
@@ -2150,11 +2150,11 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     audit.stop();
     void mainCheck?.close();
   });
-  const closeTerminals = connectTerminals(server, manager, authenticate, missionManagedSession);
+  const closeTerminals = connectTerminals(server, manager, authenticate, missionManagedSession, remoteBridge);
   const closeNative = connectNativeFrontends(server, manager, authenticate, missionManagedSession);
-  const closeRemote = connectRemoteAccess(server, config, { coordinator: authority.coordinator, reconciler: authority.reconciler });
-  const closeConnections = () => { closing = true; startupGeneration += 1; eventsRoute.closeAll(); const feedClosed = stopFeed(); const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); live.close(); authority.reconciler.stop(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); halt.stop(); audit.stop(); headlessChannel.close(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([swarms.close(), feedClosed, teamsClosed, mainCheckClosed, sprites?.close(), projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
-  return { app, manager, projectSync, feed: feedSubsystem?.feed, teams, swarms, goals, routines, missions, readings, sessions: { list: listSessions }, pushStore, server, mcpServer: mcp?.server, closeConnections, fuse, halt, authority, audit, auditReady, mainCheck, sprites, changeBus, effectOutbox, operationReceipts, live,
+  const closeRemote = connectRemoteAccess(server, config, { registry: deviceRegistry, bridge: remoteBridge, hostKey, enrollment: enrollmentService, authority: { coordinator: authority.coordinator, reconciler: authority.reconciler } });
+  const closeConnections = () => { closing = true; startupGeneration += 1; hostCliEnrollmentIpc.cleanup(); eventsRoute.closeAll(); const feedClosed = stopFeed(); const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); live.close(); authority.reconciler.stop(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); halt.stop(); audit.stop(); headlessChannel.close(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([swarms.close(), feedClosed, teamsClosed, mainCheckClosed, sprites?.close(), projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
+  return { app, manager, projectSync, feed: feedSubsystem?.feed, teams, swarms, goals, routines, missions, readings, sessions: { list: listSessions }, pushStore, deviceRegistry, deviceAudit, enrollmentService, remoteBridge, hostKey, server, mcpServer: mcp?.server, closeConnections, fuse, halt, authority, audit, auditReady, mainCheck, sprites, changeBus, effectOutbox, operationReceipts, live,
     permissions: { holder: (sessionId: string, promptId: number) => sessionPermissions.holder(sessionId, promptId),
       ownerClass: (sessionId: string, promptId: number) => permissionDelivery.ownerClass(sessionId, promptId) }, permissionAgent };
 }

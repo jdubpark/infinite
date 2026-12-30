@@ -24,6 +24,7 @@ import { Notifier } from "./notifier.js";
 import { sampleVolumes } from "./desktop.js";
 import { expoSender } from "./push.js";
 import { DEFAULT_HOOKS, codeModeLevelSchema, configuredClaudeCodeMode, readConfig, hashToken, machineLabelSchema } from "./config.js";
+import { ensureHostIdentityKey } from "./remote-host-key.js";
 import { writePrivateJsonFile } from "./source-upload-receipt.js";
 import { workerCall } from "./ipc.js";
 import { Manager } from "./manager.js";
@@ -208,6 +209,7 @@ function initialize() {
     mode: 0o600,
     flag: "wx",
   });
+  if (config.remote?.enabled) ensureHostIdentityKey(config);
   console.log(
     `Configuration: ${configFile}\nDevice keys: ${join(base, "devices.json")} (private file)\nKeep the vault key separate from state backups.`,
   );
@@ -381,7 +383,12 @@ infinite init --origin https://HOST   Create host configuration and device keys
 infinite init --local --remote --cmux --name Laptop --project PROJECT_DIRECTORY
 infinite machine-info --config FILE  Show this machine's identity and projects
 infinite project-add ID DIRECTORY --name NAME --config FILE
+infinite device-keygen --out FILE
+infinite device-add --role owner --name Phone --public-key-file FILE --config FILE
+infinite device-add --enroll --role controller --name Phone --config FILE
 infinite device-add --role owner --name Phone --token-file FILE --config FILE
+infinite device-list --config FILE
+infinite device-scrub-v1 --config FILE
 infinite device-revoke DEVICE_ID --config FILE
 infinite install-service --config FILE       Start host at login (macOS/Linux)
 infinite uninstall-service --config FILE

@@ -260,7 +260,7 @@ commands work over the relay and on a direct connection. Starting a goal and
 every control except `steer` and `outcome` need an owner device key.
 
 ```sh
-infinite goal start "Keep the setup guide correct" [--project ID] [--success TEXT] [--every MINUTES] [--wake KIND,...] [--file FILE]
+infinite goal start "Keep the setup guide correct" [--project ID] [--success TEXT] [--every MINUTES] [--wake KIND,...] [--base latest|best] [--file FILE]
 infinite goal list [--json]
 infinite goal status GOAL_ID [--json]
 infinite goal steer GOAL_ID "text"
@@ -279,7 +279,11 @@ that the goal was achieved, and the sentence is used when it is absent.
 cycle now, starts another every 30 to 10,080 minutes, and has no cycle limit, so
 it runs until you pause or cancel it. `--wake` lists the project signals that
 start the next cycle early: `revert`, `external-commit`, `delivery-landed`,
-`owner`, and `ci-failure`. A supervised project refuses a standing goal, and the
+`owner`, and `ci-failure`. `--base best` starts each cycle from the reviewed cycle
+whose metric value is closest to your bound, and `latest`, the default, from the
+latest reviewed cycle (see
+[Where a cycle starts](teams.md#where-a-cycle-starts)). `--wake` and `--base` need
+`--every`. A supervised project refuses a standing goal, and the
 command prints the host's reason. Without `--every` the goal is finite, and the
 host's defaults allow 3 cycles in 60 minutes.
 
@@ -298,9 +302,10 @@ because cycles continue without you. `infinite fuse` shows the current spend.
 
 `goal status` prints the goal's revision, your latest direction, the reason for
 the current state, when the next cycle is due, each cycle with its team, and the
-latest value of each metric with the bound you set. It says when older values
-were discarded. The values are what the project's checks reported. They are not
-an evaluation of the goal.
+latest value of each metric with the bound you set. For a goal with `--base best`
+it also prints the cycle that the next one starts from, and why. It says when
+older values were discarded. The values are what the project's checks reported.
+They are not an evaluation of the goal.
 
 Each start and control sends one request. If the host does not confirm it, it may
 still have applied it, so the command prints the `goal status` command to run

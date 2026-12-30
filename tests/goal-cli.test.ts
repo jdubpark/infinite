@@ -76,6 +76,7 @@ test("goal start turns a sentence into one creation request", async () => {
       { words: sentence, options: {}, bound: "web", expected: { ...plain, projectId: "web" } },
       { words: sentence, options: { "--project": "web", "--every": "60", "--wake": "owner,ci-failure" },
         expected: { ...plain, projectId: "web", standing: { shape: "objective", cadenceMinutes: 60, wakeOn: ["owner", "ci-failure"] } } },
+      { words: sentence, options: { "--project": "web", "--every": "60", "--base": "best" }, expected: { ...plain, projectId: "web", standing: { shape: "objective", cadenceMinutes: 60, base: "best" } } },
       { words: [], options: { "--file": file }, bound: "web", expected: { title: "From the file", projectId: "docs", objective: "From the file", successCriteria: "File criteria", allowedPaths: ["docs"], maxMinutes: 90 } },
       { words: sentence, options: { "--file": file, "--project": "web", "--success": "Links work" },
         expected: { ...plain, projectId: "web", successCriteria: "Links work", allowedPaths: ["docs"], maxMinutes: 90 } },
@@ -100,10 +101,12 @@ test("goal start turns a sentence into one creation request", async () => {
       [sentence, { "--project": "web", "--every": "daily" }, /nothing was sent\. standing\.cadenceMinutes: /],
       [sentence, { "--project": "web", "--every": "60", "--wake": "mail" }, /nothing was sent\. standing\.wakeOn\.0: .*ci-failure/],
       [sentence, { "--project": "web", "--wake": "owner" }, /Add --every MINUTES/],
+      [sentence, { "--project": "web", "--base": "best" }, /^Error: --base applies to a standing goal\. Add --every MINUTES\.$/],
+      [sentence, { "--project": "web", "--every": "60", "--base": "newest" }, /nothing was sent\. standing\.base: .*latest/],
       [sentence, { "--project": "web", "--every": "60", "--file": holding("limited", { maxRuns: 2 }) }, /maxRuns: A standing goal has no cycle limit/],
       [sentence, { "--project": "web", "--file": join(dir, "missing.json") }, /The goal file cannot be read/],
       [sentence, { "--project": "web", "--file": "/dev/zero" }, /The goal file is over 64 KiB/],
-      [sentence, { "--project": "web", "--file": holding("standing", { standing: { shape: "objective" } }) }, /cannot set standing\. Use --every and --wake\./],
+      [sentence, { "--project": "web", "--file": holding("standing", { standing: { shape: "objective" } }) }, /cannot set standing\. Use --every, --wake and --base\./],
       [sentence, { "--project": "web", "--every": "60", "--file": holding("both", { standing: { shape: "objective", wakeOn: ["owner"] } }) }, /cannot set standing/],
       [sentence, { "--project": "web", "--file": holding("parallel", { parallelism: 1 }) }, /cannot set parallelism/],
       [sentence, { "--project": "web", "--file": holding("identity", { requestId: G.toUpperCase() }) }, /cannot set requestId\. The command chooses it\./],
@@ -202,7 +205,9 @@ test("goal status prints cycles, the next cycle, the reason and each metric's la
     "  accuracy (npm run eval): 91 in cycle 52 · bound at least 95 percent",
     "  size (npm run eval): 12 in cycle 52 · no bound",
   ]);
-  assert.deepEqual(JSON.parse(await status(standing, () => metrics, { "--json": true })), JSON.parse(JSON.stringify({ ...standing, metrics })));
+  const best = { ...standing, nextBase: { cycle: 51, reason: "It has the trusted value closest to the bound." } };
+  assert.match(await status(best, () => metrics), /\nNext cycle due 2026-12-30T02:00:00\.000Z\nNext cycle starts from cycle 51\. It has the trusted value closest to the bound\.\nCycles:\n/);
+  assert.deepEqual(JSON.parse(await status(standing, () => metrics, { "--json": true })),JSON.parse(JSON.stringify({ ...standing, metrics })));
   const unavailable = () => { throw new HttpError(404, "Host returned HTTP 404."); };
   assert.deepEqual((await status(goal(), unavailable)).split("\n").slice(1), ["Project shop-api · running · revision 3 · 0 of 3 cycles", "Objective: Keep the docs correct",
     "Time limit 2026-12-30T01:00:00.000Z", "No cycle has started.", "The metric values could not be read."]);

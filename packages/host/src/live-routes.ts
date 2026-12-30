@@ -15,6 +15,7 @@ import {
 import type { AuthorityRuntime } from "./authority/runtime.js";
 import { AuthorityFenceError, type AuthorityStamp, type ScopeKey } from "./authority/types.js";
 import type { CmuxSessions } from "./cmux/index.js";
+import { devicePrincipalKey } from "./device-control.js";
 import type { LiveFeed, LiveAuthorityCheck } from "./live.js";
 import type { Manager } from "./manager.js";
 import type { Config } from "./types.js";
@@ -122,10 +123,16 @@ export function parseEventsQuery(query: Record<string, unknown>): ParsedEventsQu
 export interface AuthenticatedDevice {
   readonly id: string;
   readonly role: string;
-  readonly hash: string;
+  readonly label?: string;
+  readonly hash?: string;
+  readonly publicKey?: string;
 }
 
-export interface AdmittedLiveDevice extends AuthenticatedDevice {
+export interface AdmittedLiveDevice {
+  readonly id: string;
+  readonly role: string;
+  readonly principalKey: string;
+  readonly hash?: string;
   readonly authorityGeneration: number;
 }
 
@@ -187,9 +194,20 @@ export function registerEventsRoute(app: Pick<Express, "get">, deps: EventsRoute
       }
       return void res.status(400).json({ code: "invalid-events-query", error: "Invalid live events query" });
     }
-    const credentialHash = res.locals.authCredentialHash as string;
+    const principalKey = res.locals.authCredentialHash as string;
     const initial = deps.authenticateRequest(req);
-    if (!initial || initial.hash !== credentialHash) {
+    const matchesPrincipal = (device: AuthenticatedDevice | undefined, expected: string): boolean => {
+      if (!device) return false;
+      if (device.hash !== undefined && device.hash === expected) return true;
+      return devicePrincipalKey({
+        id: device.id,
+        label: device.label ?? "",
+        role: device.role as "owner" | "controller" | "viewer",
+        hash: device.hash,
+        publicKey: device.publicKey,
+      }) === expected;
+    };
+    if (!initial || !matchesPrincipal(initial, principalKey)) {
       return void res.status(401).json({ error: "Connect with a device key" });
     }
     let sseStamp: AuthorityStamp | undefined;
@@ -216,14 +234,15 @@ export function registerEventsRoute(app: Pick<Express, "get">, deps: EventsRoute
     const admitted: AdmittedLiveDevice = Object.freeze({
       id: initial.id,
       role: initial.role,
-      hash: initial.hash,
+      principalKey,
+      ...(initial.hash === undefined ? {} : { hash: initial.hash }),
       authorityGeneration: deps.currentAuthorityGeneration?.() ?? 0,
     });
-    const active = deps.eventStreamCounts.get(admitted.hash) ?? 0;
+    const active = deps.eventStreamCounts.get(admitted.id) ?? 0;
     if (active >= MAX_EVENTS_STREAMS) {
       return void res.status(429).json({ code: "busy", error: "Too many live event streams for this device" });
     }
-    deps.eventStreamCounts.set(admitted.hash, active + 1);
+    deps.eventStreamCounts.set(admitted.id, active + 1);
     res.status(200).set({
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-cache, no-transform",
@@ -242,13 +261,14 @@ export function registerEventsRoute(app: Pick<Express, "get">, deps: EventsRoute
       if (heartbeat) clearInterval(heartbeat);
       if (authCheck) clearInterval(authCheck);
       stop();
-      const count = (deps.eventStreamCounts.get(admitted.hash) ?? 1) - 1;
-      if (count > 0) deps.eventStreamCounts.set(admitted.hash, count);
-      else deps.eventStreamCounts.delete(admitted.hash);
+      const count = (deps.eventStreamCounts.get(admitted.id) ?? 1) - 1;
+      if (count > 0) deps.eventStreamCounts.set(admitted.id, count);
+      else deps.eventStreamCounts.delete(admitted.id);
     };
     const stillAuthenticated = () => {
       const current = deps.authenticateRequest(req);
-      return Boolean(current && current.hash === admitted.hash && current.id === admitted.id && current.role === admitted.role);
+      if (!current) return false;
+      return matchesPrincipal(current, admitted.principalKey) && current.id === admitted.id && current.role === admitted.role;
     };
     const terminate = (reason: "auth-revoked" | "buffer-limit" | "shutting-down" | "authority-revoked") => {
       close();

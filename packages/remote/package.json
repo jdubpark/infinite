@@ -7,7 +7,8 @@
   "types": "dist/index.d.ts",
   "exports": {
     ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
-    "./protocol": { "types": "./dist/protocol.d.ts", "default": "./dist/protocol.js" }
+    "./protocol": { "types": "./dist/protocol.d.ts", "default": "./dist/protocol.js" },
+    "./enrollment": { "types": "./dist/enrollment.d.ts", "default": "./dist/enrollment.js" }
   },
   "scripts": {
     "build": "sh ../../scripts/cloud-npm.sh 'tsc -p tsconfig.json'",
@@ -15,6 +16,7 @@
   },
   "dependencies": {
     "@noble/ciphers": "2.4.0",
+    "@noble/curves": "2.0.1",
     "@noble/hashes": "2.4.0"
   }
 }

@@ -6,6 +6,8 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomBytes, randomInt, randomUUID } from "node:crypto";
 import { hashToken } from "../packages/host/src/config.js";
+import { machineIdentity } from "../packages/host/src/machine.js";
+import { ensureHostIdentityKey } from "../packages/host/src/remote-host-key.js";
 import { createApp } from "../packages/host/src/server.js";
 import { readRecordedSocketPath, workerCall, type SocketTarget } from "../packages/host/src/ipc.js";
 import { unseal } from "../packages/host/src/vault.js";
@@ -187,7 +189,8 @@ export async function startHost(options: { agents?: Config["agents"]; config?: P
   const cwd = join(root, "workspace");
   mkdirSync(cwd);
   const keyFile = join(root, "key");
-  writeFileSync(keyFile, randomBytes(32), { mode: 0o600 });
+  const keyBytes = randomBytes(32);
+  writeFileSync(keyFile, keyBytes, { mode: 0o600 });
   const config: Config = {
     port: initialPort,
     origin: listenerOrigin,
@@ -202,6 +205,9 @@ export async function startHost(options: { agents?: Config["agents"]; config?: P
     agents: options.agents ?? { demo: demoProfile() },
     ...options.config,
   };
+  if (config.remote?.enabled && !config.remote.hostKeyFile) {
+    ensureHostIdentityKey({ ...config, machine: machineIdentity(config, keyBytes) });
+  }
   const configFile = join(root, "config.json");
   writeFileSync(configFile, JSON.stringify(config));
   let child: ChildProcess | undefined;

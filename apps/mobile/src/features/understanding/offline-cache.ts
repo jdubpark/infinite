@@ -1,7 +1,7 @@
 import * as SecureStore from "expo-secure-store";
 import * as Crypto from "expo-crypto";
 import type { WorkspaceUnderstanding } from "@infinite/remote";
-import { connectionKey, type Connection } from "../../api/client";
+import { connectionCredentialKey, connectionKey, type Connection } from "../../api/client";
 
 const INDEX_KEY = "infinite.understanding.cache.v1.index";
 const PREFIX = "infinite.understanding.cache.v1";
@@ -14,7 +14,7 @@ type Index = { entries: Entry[] };
 let indexWrites: Promise<void> = Promise.resolve();
 const clearedAt = new Map<string, number>();
 const clearKey = (connection: Connection, workspaceId?: string) => JSON.stringify([connectionKey(connection), connection.url, connection.relay?.machineId,
-  connection.machineId, connection.token, connection.access?.clientId, connection.access?.clientSecret, workspaceId]);
+  connection.machineId, connectionCredentialKey(connection), connection.access?.clientId, connection.access?.clientSecret, workspaceId]);
 function cleared(connection: Connection, workspaceId: string, receivedAt: number) {
   return [clearKey(connection), clearKey(connection, workspaceId)].some(key => receivedAt <= (clearedAt.get(key) ?? -Infinity));
 }
@@ -111,7 +111,7 @@ function minimalSummary(data: WorkspaceUnderstanding, repositoryLimit: number): 
 
 async function identities(connection: Connection) {
   const scope = await digest(JSON.stringify([connectionKey(connection), connection.url, connection.relay?.machineId ?? "direct", connection.machineId ?? ""]));
-  const credential = await digest(JSON.stringify([connection.token, connection.access?.clientId ?? "", connection.access?.clientSecret ?? ""]));
+  const credential = await digest(JSON.stringify([connectionCredentialKey(connection), connection.access?.clientId ?? "", connection.access?.clientSecret ?? ""]));
   return { scope, credential };
 }
 async function digest(value: string) { return Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256, value); }

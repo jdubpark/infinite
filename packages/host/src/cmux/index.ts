@@ -749,7 +749,7 @@ export class CmuxSessions {
         if (current.highlighted !== choice.index) return "refused";
       }
       await this.guard(record, request);
-      if (!await read()) return "changed";
+      if ((await read())?.highlighted !== choice.index) return "changed";
       await this.client.rpc("surface.send_key", { surface_id: record.surfaceId, key: "enter" });
       await new Promise((resolve) => setTimeout(resolve, 80));
       return await read() ? "still-open" : "closed";

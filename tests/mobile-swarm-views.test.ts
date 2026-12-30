@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { allAgents, buildSwarm, STAGES, STAGE_LABEL, type Agent, type SwarmModel } from "@infinite/attention/swarm";
+import { allAgents, areaOf, areaOfOwned, buildSwarm, STAGES, STAGE_LABEL, type Agent, type SwarmModel } from "@infinite/attention/swarm";
 import {
-  areaFocus, areaId, areaOf, areaOfOwned, areasLine, areaStatus, codeAreas, contextPlan, nextBatch, rowDetail, rowKinds, teamTouches, touchWords,
+  areaFocus, areaId, areasLine, areaStatus, codeAreas, contextPlan, nextBatch, rowDetail, rowKinds, teamTouches, touchWords,
   type CodeAreas, type CodeMap, type SessionTouches,
 } from "../apps/mobile/src/features/swarm/areas.ts";
 import { buildLanes, checksWords, laneAgents, laneStage, sectionLine, stopLabel } from "../apps/mobile/src/features/swarm/lanes.ts";

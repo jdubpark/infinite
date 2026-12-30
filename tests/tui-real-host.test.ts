@@ -149,7 +149,9 @@ test("a session's Chat and Brief and its project's Understanding show what a rea
   session.send("r");
   await session.shows("BRIEF", "Fixture repository brief.", "Brief refreshed.");
 
-  const system = await openPanels(t, { api, project: "rehearsal", rows: 60 });
+  const { groups } = await api.json<{ groups: { id: string; name: string; repos: { projectId: string }[] }[] }>("/project-groups");
+  const group = groups.find(({ repos }) => repos[0]?.projectId === "rehearsal")!;
+  const system = await openPanels(t, { api, project: group.id, rows: 60 });
   system.send("/understand\r");
-  await system.shows("Rehearsal · r", "REPOSITORY BRIEFS (1)", "from an agent session", "Fixture repository brief.", "BEHAVIOR CHECKS (0)", "The host lists no behavior checks.");
+  await system.shows(`${group.name} · r`, "REPOSITORY BRIEFS (1)", "from an agent session", "Fixture repository brief.", "BEHAVIOR CHECKS (0)", "The host lists no behavior checks.");
 });

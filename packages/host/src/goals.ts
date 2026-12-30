@@ -125,22 +125,10 @@ export class GoalService {
   lookupOperation(id: string, operationId: string, expectedDigest?: string, callerSubject?: string, callerRole?: string, mode?: "lookup" | "mutation") { const s = this.records.get(id); return (s ? lookupPendingGoalExtension({ goalId: s.goal.id, revision: s.goal.revision, updatedAt: s.goal.updatedAt, intent: s.extensionIntent, operationId, expectedDigest, callerSubject, callerRole, mode }) : undefined) ?? lookupSealedEntityOperation({ targetKind: "goal", targetId: id, operationId, expectedDigest, callerSubject, callerRole, mode, record: s ? { id: s.goal.id, revision: s.goal.revision, createdAt: s.goal.createdAt, updatedAt: s.goal.updatedAt, fingerprint: s.fingerprint, receipts: s.receipts } : undefined }); }
   findOperationTarget(opId: string) { const k = opId.toLowerCase(); for (const [id, s] of this.records) if (id.toLowerCase() === k || s.extensionIntent?.requestId.toLowerCase() === k || Object.keys(s.receipts ?? {}).some(r => r.toLowerCase() === k)) return { kind: "goal" as const, id: id.toLowerCase() }; return undefined; }
   private wakeGapMinutes() { return this.config.autonomy?.continuity?.wakeMinGapMinutes ?? defaultWakeMinGapMinutes; }
-  private signalHead() {
-    try { const head = this.signals?.head(); return Number.isInteger(head) && head! >= 0 ? head : undefined; }
-    catch { return undefined; }
-  }
-  enabled() {
-    const lineup = this.config.teams?.lineup;
-    return Boolean(lineup && lineup.coordinator.tier === "strong" && lineup.reviewer.tier === "strong");
-  }
-  private enqueue<T>(id: string, task: () => T | Promise<T>): Promise<T> {
-    return this.queues.enqueue(id, task);
-  }
-  private record(id: string) {
-    const stored = this.records.get(id);
-    if (!stored) throw new TeamError(404, "goal-not-found", "This goal does not exist.");
-    return stored;
-  }
+  private signalHead() { try { const head = this.signals?.head(); return Number.isInteger(head) && head! >= 0 ? head : undefined; } catch { return undefined; } }
+  enabled() { const lineup = this.config.teams?.lineup; return Boolean(lineup && lineup.coordinator.tier === "strong" && lineup.reviewer.tier === "strong"); }
+  private enqueue<T>(id: string, task: () => T | Promise<T>): Promise<T> { return this.queues.enqueue(id, task); }
+  private record(id: string) { const stored = this.records.get(id); if (!stored) throw new TeamError(404, "goal-not-found", "This goal does not exist."); return stored; }
   private commit(stored: Stored, mutate: (draft: Stored) => void) { const draft = structuredClone(stored); mutate(draft); this.save(draft); Object.assign(stored, draft); }
   private save(stored: Stored) {
     pruneMetrics(stored);
@@ -150,14 +138,8 @@ export class GoalService {
     this.saved.set(stored.goal.id, digest(stored));
     publishGoalPostCommit(this.changeBus, stored.goal);
   }
-  private event(stored: Stored, text: string) {
-    stored.goal.events.push({ at: now(), text });
-    if (stored.goal.events.length > 200) stored.goal.events.splice(0, stored.goal.events.length - 200);
-  }
-  private block(stored: Stored, reason: string) {
-    if (stored.goal.status !== "blocked") stored.goal.blockedAt = now();
-    stored.goal.status = "blocked"; stored.goal.reason = reason;
-  }
+  private event(stored: Stored, text: string) { stored.goal.events.push({ at: now(), text }); if (stored.goal.events.length > 200) stored.goal.events.splice(0, stored.goal.events.length - 200); }
+  private block(stored: Stored, reason: string) { if (stored.goal.status !== "blocked") stored.goal.blockedAt = now(); stored.goal.status = "blocked"; stored.goal.reason = reason; }
   private closeStaleBlocked(stored: Stored) {
     const goal = stored.goal;
     if (goal.status !== "blocked") return;
@@ -207,14 +189,8 @@ export class GoalService {
     const goal = this.read(id), next = goal.nextCycleAt && goal.standing?.base === "best" ? parentCycle(this.record(id), this.config, this.teams) : undefined;
     return { ...goal, ...(next?.cycle ? { nextBase: { cycle: next.cycle.cycle, reason: next.reason } } : {}) };
   }
-  private acceptsDecision(goal: ProductGoal, teamId: string, held: boolean) {
-    const live = ["running", "needs-input"].includes(goal.status) || held && goal.status === "paused";
-    return goal.activeTeamId === teamId && live && Date.now() < Date.parse(goal.deadlineAt);
-  }
-  decisionAnswerable(teamId: string, held: boolean) {
-    const goalId = this.teams.goalIdOf(teamId), stored = goalId ? this.records.get(goalId) : undefined;
-    return Boolean(stored && this.acceptsDecision(stored.goal, teamId, held));
-  }
+  private acceptsDecision(goal: ProductGoal, teamId: string, held: boolean) { return goal.activeTeamId === teamId && (["running", "needs-input"].includes(goal.status) || held && goal.status === "paused") && Date.now() < Date.parse(goal.deadlineAt); }
+  decisionAnswerable(teamId: string, held: boolean) { const goalId = this.teams.goalIdOf(teamId), stored = goalId ? this.records.get(goalId) : undefined; return Boolean(stored && this.acceptsDecision(stored.goal, teamId, held)); }
   private answerForGoal(goalId: string, teamId: string, decisionId: string, body: Action & { text: string }) {
     return this.teams.answer(teamId, decisionId, body, held => {
       const { goal } = this.record(goalId);
@@ -1006,11 +982,5 @@ export class GoalService {
     return { teamId: team.id, cycle: pending.context.cycle, goalRevision: pending.context.revision, status: team.status, startedAt: team.createdAt, memberCount: team.members.length - readMemberAttempts(team), autonomy: autonomyOf(pending),
       ...(startedFrom ? { startedFrom } : {}), ...(goal.standing ? { lineup: structuredClone(goal.lineup) } : {}), ...(pending.wake ? { wake: cycleWakeOf(pending.wake) } : {}) };
   }
-  private foldedRollup(cycle: GoalCycle): StoredRollup {
-    try {
-      const { usage } = this.teams.get(cycle.teamId);
-      if (!usage.unavailable) return usage;
-    } catch { }
-    return snapshotRollup(cycle);
-  }
+  private foldedRollup(cycle: GoalCycle): StoredRollup { try { const { usage } = this.teams.get(cycle.teamId); if (!usage.unavailable) return usage; } catch {} return snapshotRollup(cycle); }
 }

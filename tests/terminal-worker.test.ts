@@ -507,6 +507,18 @@ test("a session reject that takes text is followed by the host's fixed notice, a
     assert.equal(intents(worker).length, 1);
     assert.equal(worker.output().match(/FEEDBACK/g)?.length, 1);
   } finally { await worker.stop(); }
+
+  const slow = await fixture("demo", "", undefined, { 150: 1200 });
+  try {
+    await slow.command("feedback-permission");
+    const prompt = (await dialog(slow)).attention.prompt!;
+    const lease = await slow.call<ControlLease>({ op: "control", action: "claim", actor });
+    const pending = slow.call<Receipt>({ ...sessionAnswerRequest(slow, prompt, actor, lease.id, decisionId, 1), text: notice });
+    await waitFor(async () => slow.events(), events => events.some(event => event.data.kind === "prompt-closed" && event.data.promptId === prompt.id));
+    process.kill((await slow.call({ op: "state" })).pid!, "SIGUSR2");
+    assert.equal((await pending).state, "uncertain", "the notice was typed while attention held another request");
+    assert.doesNotMatch(slow.output(), /FEEDBACK/);
+  } finally { await slow.stop(); }
 });
 
 test("ordinary interrupted answer retries return the refused receipt without typing again", { timeout: 20_000 }, async () => {

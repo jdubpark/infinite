@@ -9,7 +9,10 @@ import { moveWorkerClock, waitFor } from "./helpers.js";
 import type { Bootstrap, ControlLease, Event, Receipt, WorkerRequest, WorkerState } from "../packages/host/src/types.js";
 import type { TeamAssignment } from "../packages/host/src/team-types.js";
 
-export async function fixture(provider: "demo" | "claude" | "codex" = "demo", initialPrompt = "", team?: TeamAssignment) {
+const longerWaits = (waits: Record<number, number>) => "data:text/javascript," + encodeURIComponent(`const waits = ${JSON.stringify(waits)};
+  for (const name of ["setTimeout", "setInterval"]) { const start = globalThis[name]; globalThis[name] = (run, ms, ...rest) => start(run, waits[ms] ?? ms, ...rest); }`);
+
+export async function fixture(provider: "demo" | "claude" | "codex" = "demo", initialPrompt = "", team?: TeamAssignment, waits?: Record<number, number>) {
   const root = mkdtempSync(join(tmpdir(), "inf-worker-"));
   const id = randomUUID();
   const key = randomBytes(32);
@@ -25,7 +28,7 @@ export async function fixture(provider: "demo" | "claude" | "codex" = "demo", in
     runDir, stateDir, key: key.toString("base64"), prompt: initialPrompt, codeMode: false,
     attention: { idleAfterMs: 60_000, limitConfirmMs: 30_000, hooks: { claude: true, codex: true } },
   };
-  const worker = spawn(process.execPath, ["--import", "tsx", "--import", resolve("tests/fixtures/worker-clock.mjs"), resolve("packages/host/src/worker.ts")], { stdio: ["pipe", "ignore", "pipe"], env: { ...process.env, INFINITE_TEST_CLOCK_FILE: join(root, "clock") } });
+  const worker = spawn(process.execPath, ["--import", "tsx", "--import", resolve("tests/fixtures/worker-clock.mjs"), ...(waits ? ["--import", longerWaits(waits)] : []), resolve("packages/host/src/worker.ts")], { stdio: ["pipe", "ignore", "pipe"], env: { ...process.env, INFINITE_TEST_CLOCK_FILE: join(root, "clock") } });
   let diagnostics = "";
   worker.stderr.on("data", data => { diagnostics += data; });
   worker.stdin.end(JSON.stringify(bootstrap));

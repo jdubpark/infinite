@@ -6,6 +6,7 @@ import { constants } from "node:fs";
 import { closeSync, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync } from "node:fs";
 import { rm as rmAsync } from "node:fs/promises";
 import { basename, dirname, join, resolve, relative, isAbsolute, parse, sep } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type { TeamCommand, TeamPublicationCategory, TeamTaskPlan } from "./team-types.js";
 import { fetchCategory } from "./project-source.js";
 import { hostEgressEnvironment } from "./egress.js";
@@ -48,12 +49,12 @@ export async function teamOperationCommand(command: TeamCommand, cwd: string, si
   if (prefix && result.interrupted && !result.notStarted) throw new CommandStopUnconfirmed(result.output, result.exitCode);
   return result;
 }
-export function teamCommand(command: TeamCommand, cwd: string, signal?: AbortSignal, timeoutMs = 600000, prefix?: TeamCommand, input?: string | Buffer, extraEnv?: Record<string, string>, forceSettleAfterMs?: number, onOutput?: (chunk: Buffer, stream: "stdout" | "stderr") => void): Promise<CommandResult> {
+export function teamCommand(command: TeamCommand, cwd: string, signal?: AbortSignal, timeoutMs = 600000, prefix?: TeamCommand, input?: string | Buffer, extraEnv?: Record<string, string>, forceSettleAfterMs?: number, onOutput?: (chunk: Buffer, stream: "stdout" | "stderr") => void, authorize?: () => void): Promise<CommandResult> {
   const scope = commandScope.getStore(), ready = scope?.starting();
-  const run = () => runTeamCommand(scope, command, cwd, signal, timeoutMs, prefix, input, extraEnv, forceSettleAfterMs, onOutput);
+  const run = () => runTeamCommand(scope, command, cwd, signal, timeoutMs, prefix, input, extraEnv, forceSettleAfterMs, onOutput, authorize);
   return ready ? ready.then(run) : run();
 }
-function runTeamCommand(scope: CommandScope | undefined, command: TeamCommand, cwd: string, signal: AbortSignal | undefined, timeoutMs: number, prefix: TeamCommand | undefined, input: string | Buffer | undefined, extraEnv: Record<string, string> | undefined, forceSettleAfterMs: number | undefined, onOutput?: (chunk: Buffer, stream: "stdout" | "stderr") => void): Promise<CommandResult> {
+function runTeamCommand(scope: CommandScope | undefined, command: TeamCommand, cwd: string, signal: AbortSignal | undefined, timeoutMs: number, prefix: TeamCommand | undefined, input: string | Buffer | undefined, extraEnv: Record<string, string> | undefined, forceSettleAfterMs: number | undefined, onOutput?: (chunk: Buffer, stream: "stdout" | "stderr") => void, authorize?: () => void): Promise<CommandResult> {
   return new Promise((resolveResult, reject) => {
     if (signal?.aborted) {
       scope?.started(undefined);
@@ -62,6 +63,7 @@ function runTeamCommand(scope: CommandScope | undefined, command: TeamCommand, c
     }
     let child: ReturnType<typeof spawn>;
     try {
+      authorize?.();
       const env = command.command === "git" ? teamGitEnvironment(extraEnv) : teamCommandEnvironment(extraEnv);
       child = spawn(prefix?.command ?? command.command, prefix ? [...prefix.args, command.command, ...command.args] : command.args, { cwd, env, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"], detached: process.platform !== "win32" });
     } catch (error) {
@@ -75,7 +77,8 @@ function runTeamCommand(scope: CommandScope | undefined, command: TeamCommand, c
       chunks += 1;
       try { onOutput?.(chunk, stream); } catch {}
     };
-    const onStdoutData = (chunk: Buffer) => { observe(chunk, "stdout"); capture(chunk); stdout = (stdout + chunk.toString("utf8")).slice(-65536); };
+    const decoder = new StringDecoder("utf8");
+    const onStdoutData = (chunk: Buffer) => { observe(chunk, "stdout"); capture(chunk); stdout = (stdout + decoder.write(chunk)).slice(-65536); };
     const onStderrData = (chunk: Buffer) => { observe(chunk, "stderr"); capture(chunk); };
     const onInputError = (error: Error) => {
       truncated = true;
@@ -166,6 +169,7 @@ function runTeamCommand(scope: CommandScope | undefined, command: TeamCommand, c
       output = (output + text).slice(-65536);
     };
     child.stdout!.on("data", onStdoutData); child.stderr!.on("data", onStderrData);
+    child.stdout!.on("end", () => { stdout += decoder.end(); });
     if (input !== undefined) {
       child.stdin!.on("error", onInputError);
       child.stdin!.end(input);
@@ -884,18 +888,26 @@ export async function assertSpriteSnapshot(cwd: string, snapshot: SpriteSnapshot
       !sameSnapshot(await spriteIndex(cwd, prefix, signal, snapshotDrift), snapshot)) throw snapshotDrift();
 }
 
-export async function assertMemberScope(cwd: string, base: string, paths?: string[], prefix?: TeamCommand, signal?: AbortSignal) {
-  await git(cwd, ["merge-base", "--is-ancestor", base, "HEAD"], prefix, 30000, signal);
-  const changed = await memberChangedPaths(cwd, base, prefix, signal);
-  if (paths && changed.some(path => !teamPathAllowed(path, paths)))
+export type MemberWriteScope = { allowed?: string[]; frozen?: string[] };
+export function assertPathsInScope(changed: string[], { allowed, frozen = [] }: MemberWriteScope) {
+  const locked = changed.find(path => frozen.some(item => teamPathAllowed(path, [item]) || teamPathAllowed(item, [path])));
+  if (locked !== undefined)
+    throw new TeamError(409, "task-scope-violation", `An agent changed ${quotedDiagnosticPath(locked)}, which the owner froze. Its changes were retained in its isolated workspace.`);
+  if (allowed && changed.some(path => !teamPathAllowed(path, allowed)))
     throw new TeamError(409, "task-scope-violation", "An agent changed files outside its assigned paths. Its changes were retained in its isolated workspace.");
 }
-export async function captureMemberResult(cwd: string, base: string, paths?: string[], prefix?: TeamCommand, signal?: AbortSignal, options?: { retainForSearch: boolean }) {
-  await assertMemberScope(cwd, base, paths, prefix, signal);
+export async function assertMemberScope(cwd: string, base: string, scope: MemberWriteScope, prefix?: TeamCommand, signal?: AbortSignal) {
+  await git(cwd, ["merge-base", "--is-ancestor", base, "HEAD"], prefix, 30000, signal);
+  assertPathsInScope(await memberChangedPaths(cwd, base, prefix, signal), scope);
+}
+async function resultChangedPaths(cwd: string, revisions: string[], prefix?: TeamCommand, signal?: AbortSignal) {
+  return lines(await git(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", ...revisions, "--"], prefix, 30000, signal));
+}
+export async function captureMemberResult(cwd: string, base: string, scope: MemberWriteScope, prefix?: TeamCommand, signal?: AbortSignal, options?: { retainForSearch: boolean }) {
+  await assertMemberScope(cwd, base, scope, prefix, signal);
   await git(cwd, ["add", "-A", "--", "."], prefix, 30000, signal);
   const tree = await git(cwd, ["write-tree"], prefix, 30000, signal);
-  const staged = lines(await git(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", base, tree, "--"], prefix, 30000, signal));
-  if (paths && staged.some(path => !teamPathAllowed(path, paths))) throw new TeamError(409, "task-scope-violation", "The staged task result contains changes outside its assigned paths.");
+  assertPathsInScope(await resultChangedPaths(cwd, [base, tree], prefix, signal), scope);
   const baseTree = await git(cwd, ["rev-parse", `${base}^{tree}`], prefix, 30000, signal);
   if (tree === baseTree) return undefined;
   const commit = await git(cwd, ["commit-tree", tree, "-p", base, "-m", "Implement assigned team work"], prefix, 30000, signal);
@@ -939,10 +951,12 @@ export async function snapshotMemberWork(cwd: string, base: string, options: { s
   await runGit(["update-ref", "refs/heads/infinite-wip", commit]);
   return { commit, tree, nestedRepository };
 }
-export async function integrateMemberResult(workspace: string, memberCwd: string, commit: string, prefix?: TeamCommand, signal?: AbortSignal) {
+export async function integrateMemberResult(workspace: string, memberCwd: string, commit: string, scope: () => MemberWriteScope, prefix?: TeamCommand, signal?: AbortSignal) {
   if (!/^[a-f0-9]{40,64}$/.test(commit)) throw new TeamError(409, "invalid-commit", "The task commit is invalid.");
   await git(workspace, ["fetch", "--no-tags", "--", memberCwd, commit], prefix, 30000, signal);
-  const result = await teamCommand({ command: "git", args: teamGitArgs(workspace, ["cherry-pick", commit]) }, workspace, signal, 30000, prefix);
+  const changed = await resultChangedPaths(workspace, [`${commit}^!`], prefix, signal);
+  const result = await teamCommand({ command: "git", args: teamGitArgs(workspace, ["cherry-pick", commit]) }, workspace, signal, 30000, prefix,
+    undefined, undefined, undefined, undefined, () => assertPathsInScope(changed, scope()));
   if (result.exitCode !== 0 || result.interrupted || result.truncated) {
     throw new TeamError(409, "integration-conflict", "Task integration encountered a conflict. The team is blocked with the isolated conflict preserved.");
   }

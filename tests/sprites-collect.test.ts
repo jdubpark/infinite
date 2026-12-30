@@ -106,7 +106,7 @@ test("a clean Sprite, a host member and an unreserved placement send no bundle",
   assert.equal(counts.manifests, 1);
   assert.equal(counts.bundles, 0);
   await assertMemberReadOnly(member.cwd, base);
-  assert.equal(await captureMemberResult(member.cwd, base), undefined);
+  assert.equal(await captureMemberResult(member.cwd, base, {}), undefined);
 });
 
 test("a committed change moves host HEAD and a returned base removes the old work without a new bundle", async t => {
@@ -152,10 +152,10 @@ test("a prefixed mirror preserves the original HEAD, deletes files and captures 
   assert.deepEqual(readFileSync(join(member.cwd, "untracked")), Buffer.from([0, 255, 10]));
   for (const path of ["ignored", "remove"]) assert.ok(!existsSync(join(member.cwd, path)));
   assert.match(readFileSync(log, "utf8"), /^git$/m);
-  await assert.rejects(assertMemberScope(member.cwd, base, ["tracked"]), { code: "task-scope-violation" });
-  const paths = ["tracked", "untracked", "remove"];
-  const actual = await captureMemberResult(member.cwd, base, paths);
-  const expected = await captureMemberResult(guest, base, paths);
+  await assert.rejects(assertMemberScope(member.cwd, base, { allowed: ["tracked"] }), { code: "task-scope-violation" });
+  const scope = { allowed: ["tracked", "untracked", "remove"] };
+  const actual = await captureMemberResult(member.cwd, base, scope);
+  const expected = await captureMemberResult(guest, base, scope);
   assert.ok(actual && expected);
   for (const suffix of ["^{tree}", "^"]) assert.equal(git(member.cwd, "rev-parse", actual + suffix), git(guest, "rev-parse", expected + suffix));
 });
@@ -278,7 +278,7 @@ test("unreachable, invalid or inconsistent results cannot run a stale host read"
   const valid = await collectManifest(api, name, base);
   writeFileSync(join(guest, "tracked"), "delta");
   let reads = 0;
-  const consume = work.result(s, member, async () => { reads++; return captureMemberResult(member.cwd, base); });
+  const consume = work.result(s, member, async () => { reads++; return captureMemberResult(member.cwd, base, {}); });
   const signal = new AbortController().signal;
   faults.offline = true;
   await assert.rejects(consume(signal), { code: "sprite-unavailable" });
@@ -386,7 +386,7 @@ test("a stopped replacement source saves the guest's work before a scope check w
   const { member, work, base, guest } = s;
   member.status = "stopped";
   writeFileSync(join(guest, "outside"), "pending");
-  const operation = work.withSource(s, member, () => work.result(s, undefined, signal => assertMemberScope(member.cwd, base, ["tracked"], undefined, signal)));
+  const operation = work.withSource(s, member, () => work.result(s, undefined, signal => assertMemberScope(member.cwd, base, { allowed: ["tracked"] }, undefined, signal)));
   await assert.rejects(operation(new AbortController().signal), { code: "task-scope-violation" });
   assert.equal(git(member.cwd, "show", "infinite-wip:outside"), "pending");
 });

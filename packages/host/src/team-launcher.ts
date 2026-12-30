@@ -45,7 +45,7 @@ import type { TeamReviewFeedback } from "./team-review-feedback.js";
 import type { TeamIntent } from "./team-intent.js";
 import { objectivePromptOf } from "./team-register.js";
 import type { TeamReplay } from "./team-replay.js";
-import { capacityCeiling } from "./team-planning.js";
+import { capacityCeiling, memberScope, promptProject } from "./team-planning.js";
 import { deliveryAttempt } from "./relay-delivery.js";
 import { automaticMergeReviewReason } from "./delivery-review.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
@@ -92,7 +92,7 @@ export type LauncherHost = RelayPermissionHost & Pick<TeamKernel, "records" | "m
   readonly intentChecks: Pick<TeamIntent, "screen" | "failed" | "context">;
   readonly verdicts: Pick<TeamVerdicts, "screen" | "failed" | "context">;
   readonly readPool: TeamReadPool;
-  readonly searchRuntime: Pick<TeamSearchRuntime, "prepareSearchPins" | "admitTaskSearch" | "refuseChallengerLaunch" | "findOpenMemberSearch" | "dispatchEvent">;
+  readonly searchRuntime: Pick<TeamSearchRuntime, "goals" | "prepareSearchPins" | "admitTaskSearch" | "refuseChallengerLaunch" | "findOpenMemberSearch" | "dispatchEvent">;
   readonly reviewFeedback: Pick<TeamReviewFeedback, "ensureLegacyPullRequestBranch">;
   readonly entryQueue: Pick<EntryIngestQueue, "add">;
   readonly startInProject: StartInProject;
@@ -206,7 +206,7 @@ export class TeamLauncher {
     }
     const modelProfile = profile ? structuredClone(profile) : undefined;
     const provider = modelProfile?.provider ?? run.provider;
-    const configuredProject = this.host.config.projects.find(project => project.id === run.projectId)?.team;
+    const configuredProject = promptProject(run, this.host);
     const permissionRecoveryHistory = this.permissionHistory(run), advisoryMemory = this.roleMemory(run, role);
     let built = carried === undefined ? teamPromptSpec(run, role, task, undefined, provider, modelProfile, configuredProject, permissionRecoveryHistory, this.host.publishHeadsEnabled(), advisoryMemory) : refreshBuiltPrompt(carried, { provider, profile: modelProfile, role, entryTools: entryToolsFor(run, role) });
     if (role !== "permission-coordinator" && Buffer.byteLength(built.prompt) > 80 * 1024)
@@ -349,7 +349,7 @@ export class TeamLauncher {
     const scout = member.role === "scout" ? (run.discovery?.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId) ?? (member.taskId ? this.host.readPool.findScoutTask(stored, member.taskId) : undefined)) : undefined;
     const prefix = this.host.config.teams?.commandPrefix, editing = decision.editing, note = `The previous ${member.role} stalled with no activity for ${minutes} minutes before reporting. Its workspace was preserved. ${editing ? "Its partial edits are present in this working copy and have passed the host's path-scope check. Inspect them before continuing." : "Its working copy was checked unchanged; complete the same assignment."}`;
     assertTeamExecutionIdentity(this.host.config, run, member.provider);
-    this.host.operation(stored, "result", async signal => editing ? assertMemberScope(member.cwd, member.baseCommit, task ? task.paths : run.goal?.allowedPaths, prefix, signal)
+    this.host.operation(stored, "result", async signal => editing ? assertMemberScope(member.cwd, member.baseCommit, memberScope(run, task, this.host), prefix, signal)
       : checkReadWorkspace(member, prefix, signal, Boolean(poolMatch)), violation => {
       if (violation) { this.host.readPool.failMemberStep(stored, member.memberId, violation); return; }
       if (run.members.some(item => item !== member && item.stalledSourceMemberId === member.memberId)) return;
@@ -410,11 +410,11 @@ export class TeamLauncher {
     const note = editing ? `The previous ${member.role} stopped at a ${name} ${kind}. Its partial edits are present in this working copy and have passed the host's path-scope check. Inspect them before continuing.`
       : `The previous ${member.role} stopped at a ${name} ${kind} before reporting. Its working copy was checked unchanged; complete the same assignment.`;
     assertTeamExecutionIdentity(this.host.config, run, fallback.provider);
-    this.host.operation(stored, "result", async signal => editing ? assertMemberScope(member.cwd, member.baseCommit, task ? task.paths : run.goal?.allowedPaths, prefix, signal)
+    this.host.operation(stored, "result", async signal => editing ? assertMemberScope(member.cwd, member.baseCommit, memberScope(run, task, this.host), prefix, signal)
       : checkReadWorkspace(member, prefix, signal, Boolean(poolMatch)), violation => {
       if (poolMatch) member.cursor = consumedCursor;
       if (violation) { this.host.readPool.failMemberStep(stored, member.memberId, violation); return; }
-      const configuredProject = this.host.config.projects.find(project => project.id === run.projectId)?.team;
+      const configuredProject = promptProject(run, this.host);
       const carried = canReuseMemberPrompt(run, member)
         ? retargetForFallback(run, member.role, builtPromptForMember(stored, member), from.id, fallback, member.hostProfiles === true, task?.track) ?? appendBuiltPrompt(teamPromptSpec(run, member.role, task ?? scout, undefined, fallback.provider, fallback, configuredProject, this.permissionHistory(run), this.host.publishHeadsEnabled()), run.decisions.filter(decision => decision.answer && run.members.some(prior => prior.memberId === decision.memberId && prior.role === member.role && prior.taskId === member.taskId && prior.revision === member.revision)).map(decision => `${decisionAnswerLabel(decision)} answered: ${decision.answer}`))
         : undefined;
@@ -451,7 +451,7 @@ export class TeamLauncher {
     if (feedback) {
       member.contextFeedback = feedback;
       setStoredMemberPrompt(promptDraft, member, teamPromptSpec(run, role, task, feedback, member.provider ?? run.provider, member.modelProfile,
-        this.host.config.projects.find(project => project.id === run.projectId)?.team, this.permissionHistory(run), this.host.publishHeadsEnabled(), this.roleMemory(run, role)));
+        promptProject(run, this.host), this.permissionHistory(run), this.host.publishHeadsEnabled(), this.roleMemory(run, role)));
     }
     if (role !== "permission-coordinator" && !(role === "scout" && run.decisions.some(decision => decision.revision === run.revision && !decision.answer))) run.status = activeStageForRole(role);
     const shareReadBase = role === "scout" && !run.replay && isReadOnlyPinnedScoutProvider(member.provider ?? run.provider) && !this.preparesOnSpriteForRole(stored, role, member);

@@ -589,13 +589,20 @@ test("a refused plan records no plan", async () => {
   const f = schedulerFixture();
   const store = openStore(f, f.key);
   try {
+    f.run.headCommit = f.run.baseCommit;
+    f.config.projects[0]!.team = { checks: [{ command: "npm", args: ["test"] }] };
     f.writeTeam();
     const teams = f.openTeam({ events: new EventOutbox(store) });
     const { stored, member } = reportFrom(teams, f.run.id, { kind: "plan", summary: "Self dependent", tasks: [
       { id: "a", title: "Loop", instructions: "Depends on itself", paths: ["src/a.ts"], dependsOn: ["a"] },
     ] });
-    try { internal(teams).consume(stored, member); }
-    catch (error) { internal(teams).block(stored, error, member); }
+    internal(teams).consume(stored, member);
+    await waitFor(() => (stored as { pending?: unknown }).pending === undefined, "the corrected planner is prepared");
+    const next = stored.run.members.at(-1)!;
+    assert.notEqual(next.memberId, member.memberId, stored.run.reason);
+    next.report = member.report;
+    try { internal(teams).consume(stored, next); }
+    catch (error) { internal(teams).block(stored, error, next); }
     await teams.idle();
     assert.equal(stored.run.status, "blocked");
     assert.equal(eventsOfKind(store, f.run.id, "plan.accepted").length, 0);

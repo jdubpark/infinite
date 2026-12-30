@@ -448,7 +448,7 @@ function relayDeliveryInstructions(run: TeamRun) {
   return `The host has already published ${run.headCommit} to ${run.branch}. Keep the checkout unchanged. Use only mcp__infinite_team__publication for GitHub actions. First call it with {"action":"inspect"}. Check headCommit equals ${run.headCommit} and baseHeadCommit equals ${run.baseCommit}. If the state is "absent", call it once with {"action":"create"}. Inspect again while checks are pending. ${deliver} If a create reply is lost, report blocked and ask the owner to inspect the repository. If a merge reply is lost, inspect the recorded PR once. Never repeat a write. If checks fail, a permission is denied, the remote state differs, or the host cannot confirm the result, stop and report {"kind":"blocked","summary":"<reason>"} through the report tool. Never bypass a denial. A publication response does not complete the assignment. Submit the final report separately.`;
 }
 
-export function teamPromptSpec(run: TeamRun, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, provider: Provider = run.provider, modelProfile?: TeamModelProfile, configuredProject?: Pick<TeamProject, "setup" | "checks">, permissionRecoveryHistory: TeamPermissionRecoveryView[] = [], publishHeads = true, advisoryMemory?: string): { prompt: string; promptSections: TeamPromptSection[] } {
+export function teamPromptSpec(run: TeamRun, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, provider: Provider = run.provider, modelProfile?: TeamModelProfile, configuredProject?: Pick<TeamProject, "setup" | "checks" | "frozen">, permissionRecoveryHistory: TeamPermissionRecoveryView[] = [], publishHeads = true, advisoryMemory?: string): { prompt: string; promptSections: TeamPromptSection[] } {
   const authors = privateSearchAuthors(run);
   if (task && "dependsOn" in task) task = visibleSearchTask(task, authors);
   feedback = visibleRecoveryFeedback(feedback, authors);
@@ -563,6 +563,8 @@ Confirm the remote branch and PR head equal ${run.headCommit}. Confirm required 
         ? `When a task needs scout evidence, set "uses" to an array of up to ${MAX_TASK_FINDING_USES} distinct completed discovery task IDs or read step IDs. Your read steps take precedence over nested steps. For a specific read, use the scout's taskId from memberReports. It stays the same across retries.`
         : "",
       goalCriterionPlanInstructions,
+      configuredProject?.frozen && ["project-manager", "implementer", "integrator"].includes(role)
+        ? `Frozen paths: ${JSON.stringify(configuredProject.frozen)}. The host refuses a result that changes any of them, so leave them unchanged and report a blocker when the work needs one to change.` : "",
       !run.relayApplied && role === "project-manager" ? "When the objective requests an improvement such as faster, smaller, cheaper, or more reliable, include the measured baseline, a numeric target, and the command that measures both in the plan." : "",
       role === "reviewer" ? "For a rewrite or port, confirm the new behavior was compared with the original using generated inputs, not only hand-picked examples." : "",
       !run.relayApplied && role === "delivery" && publishHeads && run.headCommit && run.publication?.commit === run.headCommit && run.publication.repository === run.delivery?.repository && !continuedPullRequest(run) && !carriedPullRequest(run)
@@ -659,7 +661,7 @@ Confirm the remote branch and PR head equal ${run.headCommit}. Confirm required 
   return built;
 }
 
-export function teamPrompt(run: TeamRun, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, provider: Provider = run.provider, modelProfile?: TeamModelProfile, configuredProject?: Pick<TeamProject, "setup" | "checks">, permissionRecoveryHistory: TeamPermissionRecoveryView[] = [], publishHeads = true, advisoryMemory?: string) {
+export function teamPrompt(run: TeamRun, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, provider: Provider = run.provider, modelProfile?: TeamModelProfile, configuredProject?: Pick<TeamProject, "setup" | "checks" | "frozen">, permissionRecoveryHistory: TeamPermissionRecoveryView[] = [], publishHeads = true, advisoryMemory?: string) {
   return teamPromptSpec(run, role, task, feedback, provider, modelProfile, configuredProject, permissionRecoveryHistory, publishHeads, advisoryMemory).prompt;
 }
 

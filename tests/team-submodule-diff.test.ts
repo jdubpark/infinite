@@ -60,15 +60,15 @@ test("memberChangedPaths, assertMemberScope, and captureMemberResult detect gitl
     assert.deepEqual(await memberChangedPaths(root, base, passthroughPrefix), ["sub"]);
 
     await assert.rejects(
-      assertMemberScope(root, base, ["allowed.txt"]),
+      assertMemberScope(root, base, { allowed: ["allowed.txt"] }),
       (error: unknown) => error instanceof TeamError && error.code === "task-scope-violation",
     );
     await assert.rejects(
-      assertMemberScope(root, base, ["allowed.txt"], passthroughPrefix),
+      assertMemberScope(root, base, { allowed: ["allowed.txt"] }, passthroughPrefix),
       (error: unknown) => error instanceof TeamError && error.code === "task-scope-violation",
     );
     await assert.rejects(
-      captureMemberResult(root, base, ["allowed.txt"]),
+      captureMemberResult(root, base, { allowed: ["allowed.txt"] }),
       (error: unknown) => error instanceof TeamError && error.code === "task-scope-violation",
     );
 
@@ -76,11 +76,11 @@ test("memberChangedPaths, assertMemberScope, and captureMemberResult detect gitl
     assert.deepEqual(await memberChangedPaths(root, base), ["sub"]);
     assert.deepEqual(await memberChangedPaths(root, base, passthroughPrefix), ["sub"]);
     await assert.rejects(
-      assertMemberScope(root, base, ["allowed.txt"]),
+      assertMemberScope(root, base, { allowed: ["allowed.txt"] }),
       (error: unknown) => error instanceof TeamError && error.code === "task-scope-violation",
     );
 
-    const captured = await captureMemberResult(root, base, ["sub"]);
+    const captured = await captureMemberResult(root, base, { allowed: ["sub"] });
     assert.ok(captured && /^[a-f0-9]{40,64}$/.test(captured));
     assert.equal(git(root, "ls-tree", captured, "sub"), `160000 commit ${second}\tsub`);
     assert.equal(git(root, "rev-parse", `${captured}^{tree}`), git(root, "rev-parse", `${movedHead}^{tree}`));
@@ -163,7 +163,7 @@ test("registered submodule with submodule.sub.ignore=all cannot bypass scope, re
     );
     assert.deepEqual(await memberChangedPaths(root, base), ["sub"]);
     await assert.rejects(
-      assertMemberScope(root, base, ["allowed.txt"]),
+      assertMemberScope(root, base, { allowed: ["allowed.txt"] }),
       (error: unknown) => error instanceof TeamError && error.code === "task-scope-violation",
     );
 

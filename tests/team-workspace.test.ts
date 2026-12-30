@@ -4,7 +4,9 @@ import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { assertMemberReadOnly, prepareRecoveredWorkspace, prepareRecoveryWorkspaceFromSource, prepareTeamWorkspaceFromMirror, prepareVerificationWorkspace, teamCommand, teamGitArgs, TeamError, writeTeamContext } from "../packages/host/src/team-workspace.js";
+import { setImmediate } from "node:timers/promises";
+import { assertMemberReadOnly, assertPathsInScope, captureMemberResult, commandScope, integrateMemberResult, prepareMemberWorkspace, prepareRecoveredWorkspace, prepareRecoveryWorkspaceFromSource, prepareTeamWorkspaceFromMirror, prepareVerificationWorkspace, teamCommand, teamGitArgs, TeamError, writeTeamContext, type MemberWriteScope } from "../packages/host/src/team-workspace.js";
+import { rand } from "./outcome-sim-script.js";
 
 function git(cwd: string, ...args: string[]) {
   return execFileSync("git", ["-C", cwd, ...args], {
@@ -109,6 +111,71 @@ test("team context refuses Git metadata and destination symlinks", async () => {
     rmSync(second.root, { recursive: true, force: true });
     rmSync(outside, { recursive: true, force: true });
   }
+});
+
+test("a command's stdout keeps a character that arrives in two chunks", async () => {
+  const root = mkdtempSync(join(tmpdir(), "team-workspace-chunks-")), received = join(root, "received"), chunks: string[] = [];
+  try {
+    const { stdout } = await teamCommand({ command: "sh", args: ["-c", `printf 'caf\\303'; while [ ! -e "$0" ]; do sleep 0.02; done; printf '\\251.ts\\000\\303'`, received] }, root,
+      undefined, 30000, undefined, undefined, undefined, undefined, chunk => { chunks.push(chunk.toString("hex")); writeFileSync(received, ""); });
+    assert.deepEqual(chunks, ["636166c3", "a92e747300c3"]);
+    assert.equal(stdout, "caf\u00e9.ts\0\ufffd");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("generated changes keep the old scope result without frozen paths, and a frozen path refuses only itself and its folders", () => {
+  const seed = Number(process.env.FROZEN_SCOPE_SEED ?? 726), r = rand(seed);
+  const generated = () => Array.from({ length: r.int(1, 3) }, () => r.pick(["src", "src2", "tests", "a"])).join("/") + r.pick(["", ".ts", "/b.ts"]);
+  const some = (low: number) => Array.from({ length: r.int(low, 4) }, generated);
+  const under = (path: string, folder: string) => folder === "." || path === folder || path.startsWith(`${folder}/`);
+  const refusal = (changed: string[], scope: MemberWriteScope) => {
+    try { assertPathsInScope(changed, scope); return undefined; }
+    catch (error) { assert.ok(error instanceof TeamError && error.code === "task-scope-violation"); return error.message; }
+  };
+  const seen = { kept: 0, refused: 0, frozen: 0 };
+  for (let step = 0; step < 2000; step++) {
+    const changed = some(0), allowed = r.pick([undefined, ["."], some(1)]), frozen = some(1);
+    const label = `seed=${seed} step=${step} ${JSON.stringify({ changed, allowed, frozen })}`;
+    const outside = Boolean(allowed && changed.some(path => !allowed.some(folder => under(path, folder))));
+    assert.equal(refusal(changed, { allowed }) !== undefined, outside, label);
+    const locked = changed.find(path => frozen.some(item => under(path, item) || under(item, path)));
+    const message = refusal(changed, { allowed, frozen });
+    assert.equal(message !== undefined, outside || locked !== undefined, label);
+    if (locked) assert.ok(message!.includes(JSON.stringify(locked)), label);
+    seen[locked ? "frozen" : outside ? "refused" : "kept"]++;
+  }
+  assert.ok(seen.kept > 50 && seen.refused > 50 && seen.frozen > 50, JSON.stringify(seen));
+});
+
+test("a path frozen before the cherry-pick starts keeps the result out, whichever command is waiting to start", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "team-workspace-freeze-"))), workspace = join(root, "integration");
+  try {
+    renameSync(repository().root, workspace);
+    const base = git(workspace, "rev-parse", "HEAD"), member = await prepareMemberWorkspace(workspace, "editor", base);
+    writeFileSync(join(member, "tracked.txt"), "changed content\n");
+    const commit = (await captureMemberResult(member, base, {}))!;
+    let refused = 0;
+    for (let integrated = false; !integrated;) {
+      let frozen: string[] = [], starts = 0, headWhenFrozen: string | undefined;
+      const starting = async () => {
+        if (starts++ !== refused) return;
+        await setImmediate();
+        headWhenFrozen = git(workspace, "rev-parse", "HEAD");
+        frozen = ["tracked.txt"];
+      };
+      const outcome = await commandScope.run({ starting, started() {} }, () => integrateMemberResult(workspace, member, commit, () => ({ frozen: [...frozen] })))
+        .catch((error: unknown) => error);
+      if (headWhenFrozen === base) {
+        assert.ok(outcome instanceof TeamError && outcome.code === "task-scope-violation", `frozen before command ${refused + 1}: ${outcome}`);
+        assert.equal(git(workspace, "rev-parse", "HEAD"), base);
+        refused++;
+      } else {
+        assert.equal(git(workspace, "rev-parse", "HEAD"), outcome);
+        integrated = true;
+      }
+    }
+    assert.ok(refused > 1, "the fetch and the cherry-pick both waited");
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test("read-only diagnostics identify the workspace context and safely bound changed paths", async () => {

@@ -1,7 +1,7 @@
 import { credentialClass } from "./sprites/guest-credentials.js";
 import type { RecordedMissionReport, RecordedMissionReportEnvelope } from "./mission-types.js";
 import type { ConsumerHost } from "./team-consumer.js";
-import { plannerCorrectionFeedback } from "./team-planning.js";
+import { returnPlan } from "./team-planning.js";
 import type { TeamMember, TeamReport } from "./team-types.js";
 import { TeamError } from "./team-workspace.js";
 import type { Stored } from "./teams.js";
@@ -96,18 +96,19 @@ export function refusedReadStop(report: TeamReport): ReadStopReport | undefined 
 }
 
 export function requestPlanRewrite(
-  host: Pick<ConsumerHost, "block" | "event" | "prepareMember" | "save">,
+  host: Pick<ConsumerHost, "block" | "event" | "operation" | "prefixFor" | "prepareMember">,
   stored: Stored, member: TeamMember, refusal: CredentialRefusal,
 ) {
   const { run } = stored;
-  delete member.report;
   if (run.credentialCorrections?.includes(run.revision)) {
+    delete member.report;
     host.block(stored, new TeamError(409, "plan-credentials", "The plan was returned once for a rewrite and still contained credential-shaped text."));
     return;
   }
-  run.credentialCorrections = [...(run.credentialCorrections ?? []), run.revision];
-  host.event(stored, "The host returned the plan to the project manager to remove credential-shaped text.");
+  member.report = refusal;
   const message = `Rewrite the plan. The host flagged ${refusal.field} (${refusal.credential}). Describe credential-shaped test data in words and build it at run time.`;
-  host.prepareMember(stored, "project-manager", undefined, plannerCorrectionFeedback(run, message));
-  host.save(stored);
+  returnPlan(host, stored, member, "The host returned the plan to the project manager to remove credential-shaped text.", message, () => {
+    delete member.report;
+    run.credentialCorrections = [...(run.credentialCorrections ?? []), run.revision];
+  });
 }

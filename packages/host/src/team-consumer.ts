@@ -19,7 +19,7 @@ import { automaticRecoveryLimit, canReuseMemberPrompt, digest, recoveriesUsed, t
 import { ENRICH_LIMIT, isBenignEnrichError, type TeamDiagnostics } from "./team-diagnostics.js";
 import { deliveryBranchMatches, deliveryInspectionHash, type DeliveryReconciliationReport } from "./team-recovery.js";
 import { planRunObjective, runObjectiveNote } from "./objective-runs.js";
-import { applyTeamBriefTitle, assertPlannerCapacity, plannedTasks, plannerCorrectionFeedback } from "./team-planning.js";
+import { applyTeamBriefTitle, assertPlannerCapacity, correctablePlanCodes, memberScope, plannedTasks, promptProject, returnPlan } from "./team-planning.js";
 import { credentialReason, planCredentialRefusal, readCredentialRefusal, refusedReadStop, refusedReportKind, requestPlanRewrite, type CredentialRefusal } from "./team-plan-credentials.js";
 import { validateGoalTaskCriterionRefs } from "./team-goal-criteria.js";
 import { advanceDeliveryReviewLineage, rebaseDeliveryReviewLineage, workspaceContributorFamilies } from "./delivery-review.js";
@@ -348,7 +348,7 @@ export class TeamConsumer {
         : this.host.router.routeEscalation({ ...this.host.routerInput(run), run, task, ownProfileId: member.modelProfile?.id, namedProfileId: named?.id }) ?? named;
       if (!task || task.escalation || !profile || profile.id === member.modelProfile?.id)
         throw new TeamError(409, "invalid-escalation", "An implementer may escalate once to a different profile in the approved escalation pool.");
-      this.host.operation(stored, "result", signal => assertMemberScope(member.cwd, member.baseCommit, task.paths, this.host.prefixFor(run), signal), () => {
+      this.host.operation(stored, "result", async signal => assertMemberScope(member.cwd, member.baseCommit, memberScope(run, task, this.host), this.host.prefixFor(run), signal), () => {
         task.escalation = { ...(member.modelProfile ? { fromProfileId: member.modelProfile.id } : {}), toProfileId: profile.id, reason: report.reason, memberId: member.memberId, at: timestamp() };
         this.host.emitWith(stored, "task.escalated", [member.revision, task.id], { memberId: member.memberId, taskId: task.id, revision: member.revision }, () => ({
           fromProfileId: task.escalation?.fromProfileId, toProfileId: task.escalation?.toProfileId,
@@ -359,7 +359,7 @@ export class TeamConsumer {
           ? `The previous implementer requested escalation: ${report.reason}. Its partial edits are present in this working copy and have passed the host's path-scope check. Inspect them before continuing.`
           : "Inspect any existing changes in the working copy before continuing.";
         next.contextFeedback = reuse ? [member.contextFeedback ?? member.prompt, escalationNote].filter(Boolean).join("\n\n") : escalationNote;
-        setStoredMemberPrompt(stored, next, teamPromptSpec(run, "implementer", task, escalationNote, next.provider ?? run.provider, next.modelProfile));
+        setStoredMemberPrompt(stored, next, teamPromptSpec(run, "implementer", task, escalationNote, next.provider ?? run.provider, next.modelProfile, promptProject(run, this.host)));
         run.members.push(next); this.host.linkReplacement(stored, next, member, "escalation"); task.memberId = next.memberId; task.status = "running";
         run.status = "implementing";
         this.host.event(stored, `${task.title} escalated to ${profile.label}; the stopped member's partial work was preserved.`);
@@ -368,15 +368,10 @@ export class TeamConsumer {
     const refusal = planCredentialRefusal(report);
     if (refusal) return requestPlanRewrite(this.host, stored, member, refusal);
     if (report.kind === "plan") {
-      validateTeamPlan(report.tasks);
-      try { validateGoalTaskCriterionRefs(report.tasks, member.goalCriteriaPlan, run.goal?.record); }
-      catch (error) {
-        if (!(error instanceof TeamError) || error.code !== "goal-task-criteria-invalid" || !run.goal?.record || stored.goalPlanCorrectionRevision === run.revision) throw error;
-        stored.goalPlanCorrectionRevision = run.revision;
-        this.host.event(stored, `The plan needs corrected objective links. ${error.message}`);
-        this.host.prepareMember(stored, "project-manager", undefined, plannerCorrectionFeedback(run, error.message));
-        this.host.save(stored); return;
-      }
+      try {
+        validateTeamPlan(report.tasks);
+        validateGoalTaskCriterionRefs(report.tasks, member.goalCriteriaPlan, run.goal?.record);
+      } catch (error) { this.correctPlan(stored, member, error); return; }
       assertTaskProfiles(run, report.tasks, "plan");
       assertPlannerCapacity(run, report.parallelism);
       if (report.verification && !run.establishChecks && !run.verification) {
@@ -384,14 +379,15 @@ export class TeamConsumer {
           this.host.block(stored, new TeamError(409, "verification-not-authorized", "A plan cannot replace the project's configured checks."));
           return;
         }
-        run.verificationCorrections = [...(run.verificationCorrections ?? []), run.revision];
         const message = "Plan rejected: this run uses the project's configured checks. Remove verification and submit a corrected plan. If the checks seem insufficient, explain that in the summary and assign tasks to run additional commands themselves and report results.";
-        this.host.event(stored, "The project manager's plan included unauthorized verification; requesting a corrected plan.");
-        this.host.save(stored);
-        this.host.prepareMember(stored, "project-manager", undefined, plannerCorrectionFeedback(run, message));
+        returnPlan(this.host, stored, member, "The project manager's plan included unauthorized verification; requesting a corrected plan.", message, () => {
+          run.verificationCorrections = [...(run.verificationCorrections ?? []), run.revision];
+        });
         return;
       }
-      const tasks = plannedTasks(run, report, member.revision);
+      let tasks: TeamTask[];
+      try { tasks = plannedTasks(run, report, member.revision); }
+      catch (error) { this.correctPlan(stored, member, error); return; }
       this.host.operation(stored, "result", signal => assertMemberReadOnly(member.cwd, member.baseCommit, this.host.prefixFor(run), signal), () => {
         if (this.host.intentChecks.hold(stored, member)) return;
         this.host.applyProjectManagerCapacity(stored, report.parallelism);
@@ -704,15 +700,19 @@ export class TeamConsumer {
     const recovery = run.deliveryRecovery;
     const carriedFrom = member.role === "integrator" && !run.replay && recovery?.status === "replanning" && recovery.revision === run.revision && !recovery.integratedHeadCommit &&
       recovery.baseHeadCommit === member.baseCommit && member.baseCommit === run.baseCommit ? recovery.carriedFromHeadCommit : undefined;
+    const scope = () => memberScope(run, member.role === "implementer" ? task : undefined, this.host);
     this.host.operation(stored, "result", async signal => {
       const measureSearch = Boolean(member.role === "implementer" && task && !run.replay && this.host.searchRuntime.findOpenMemberSearch(run, member.memberId, "measure"));
-      if (capture?.gate?.result === "fail-scope")
+      if (capture?.gate?.result === "fail-scope") {
+        const { frozen } = scope();
+        if (frozen) await assertMemberScope(member.cwd, member.baseCommit, { frozen }, this.host.prefixFor(run), signal);
         throw new TeamError(409, "task-scope-violation", "The primary result changed files outside its assigned paths. Its isolated workspace was preserved.");
+      }
       if (capture?.captured && !capture.commit && capture.gate?.result !== "fail-empty")
         throw new TeamError(409, "invalid-search-result", "The captured primary result is missing its commit.");
       const commit = capture?.captured ? capture.commit : await captureMemberResult(member.cwd, member.baseCommit,
-        member.role === "implementer" ? task!.paths : run.goal?.allowedPaths, this.host.prefixFor(run), signal, { retainForSearch: measureSearch });
-      let head = commit ? (run.replay ? commit : await integrateMemberResult(run.workspace, member.cwd, commit, this.host.prefixFor(run), signal)) : run.headCommit!;
+        scope(), this.host.prefixFor(run), signal, { retainForSearch: measureSearch });
+      let head = commit ? (run.replay ? commit : await integrateMemberResult(run.workspace, member.cwd, commit, scope, this.host.prefixFor(run), signal)) : run.headCommit!;
       if (carriedFrom && commit) {
         const recorded = await recordCarriedMerge({ workspace: run.workspace, reviewedHead: carriedFrom, baseHead: run.baseCommit, integratedHead: head, branch: run.branch, prefix: this.host.prefixFor(run), signal });
         head = recorded.head;
@@ -784,6 +784,12 @@ export class TeamConsumer {
     if (member.role === "implementer" || member.role === "integrator") this.host.retentionState(stored).integratedAt[member.memberId] = this.host.retentionNow();
     this.host.event(stored, `${member.title} reported a result; its validated changes were integrated.`);
     run.status = "implementing";
+  }
+  private correctPlan(stored: Stored, member: TeamMember, error: unknown) {
+    const { run } = stored;
+    if (!(error instanceof TeamError) || !correctablePlanCodes.has(error.code) || stored.goalPlanCorrectionRevision === run.revision ||
+        error.code === "goal-task-criteria-invalid" && !run.goal?.record) throw error;
+    returnPlan(this.host, stored, member, `The plan needs a correction. ${error.message}`, error.message, () => { stored.goalPlanCorrectionRevision = run.revision; });
   }
   repair(stored: Stored, feedback: string, cause: "check" | "review" | "delivery") {
     if (stored.halt || ["paused", "cancelled"].includes(stored.run.status)) return;

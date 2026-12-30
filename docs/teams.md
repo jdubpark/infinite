@@ -2513,11 +2513,11 @@ Each newly assigned planner with a pinned record includes
 `criterionRefs` on every task, including prerequisites. For example,
 `{"objectiveVersion":2,"criteria":["c1"]}` links work to criterion `c1`
 in version 2. A cycle may target a subset of the active criteria. The host
-checks the links against the planning assignment, allows one corrected plan
-per run revision, and records accepted links in the team view, the plan digest,
-and each task's planning event. An older in-flight assignment can still submit
-its original report without links. Criterion satisfaction requires its own
-evidence.
+checks the links against the planning assignment and records accepted links in
+the team view, the plan digest, and each task's planning event. Wrong links share
+[one corrected plan per run revision](#roles-and-execution) with scope and
+dependency faults. An older in-flight assignment can still submit its original
+report without links. Criterion satisfaction requires its own evidence.
 
 A cycle pins the digest it launched with. Every member of that run reads the same digest, including members started after a pause, a replan, or a host restart. The next cycle reads the latest version. A correction therefore reaches members from the next cycle. To reach a running cycle, steer it.
 
@@ -3234,6 +3234,87 @@ unknown profiles, missing dependencies, cycles, duplicate task IDs, and
 overlapping ownership between independent tasks. Dependent tasks wait for their
 prerequisites to be integrated. Independent workers run in parallel; integration
 is serialized.
+
+The host returns a plan once per run revision when it breaks the ownership or
+dependency rules (`invalid-plan`), names a path outside the goal's `allowedPaths`
+(`goal-scope-violation`), or carries wrong [criterion
+references](#owner-criteria) (`goal-task-criteria-invalid`). These three faults
+share that one correction. The next project manager gets the exact fault and may
+submit a corrected plan. A second plan with any of the three faults in the same
+revision blocks the run with the code of its fault.
+Credential-shaped text has its own single correction per revision. Every
+correction starts a new project manager, counts as one agent attempt, and leaves
+the goal's scope unchanged.
+
+In a project with configured checks, the host refuses a plan that carries
+verification commands while its planner is still running. The report command
+answers `409`, the host spends no correction, and the same planner can submit the
+plan again without those commands. A planner that an earlier host version launched
+can still record such a plan. That plan gets one separate correction per revision.
+
+Before the host returns a plan, it checks that the planner left its checkout
+unchanged. A planner that edited it gets no correction. The run stops with
+`read-only-role-changed-files` under the [automatic recovery limit](#blocked-runs).
+
+### Frozen paths
+
+An owner can name files and folders that no team member may change, such as the
+tests that judge the work. The project's `team.frozen` setting takes 1 to 32
+repository-relative files or folders without globs:
+
+```json
+"frozen": ["tests/acceptance", "check.mjs", "package.json"]
+```
+
+The setting is off by default. With it set, the host refuses the result of an
+implementer, an integrator or a search challenger that changes a frozen path,
+even when the path lies inside the member's task or the goal's `allowedPaths`.
+This covers a repair integrator in a run without a goal, which has no other path
+limit. The refusal uses `task-scope-violation`, names the path, keeps the edit in
+the member's own copy, and integrates nothing. A refused implementer or
+integrator result goes to the project manager under the [automatic recovery
+limit](#blocked-runs). The project manager, implementers and integrators read the
+list in their prompts and are told to report a blocker when the work needs a
+frozen path to change.
+
+A member's prompt shows the list from when the host built that prompt. A
+replacement after a stall, a provider limit or an answered question can carry the
+prompt of the member before it, with that member's list. A criterion that the
+owner adds later may be missing in the prompt. The host still refuses a result
+that changes a path on the current list, and the refusal names the path.
+
+The host checks a result when it captures it, and again when it dispatches the
+cherry-pick command, against the list in force at that moment. A criterion that
+the owner adds while a search stores the result, or while Git fetches the commit,
+therefore keeps its files out of the integration branch. A criterion that the
+owner adds after the dispatch applies to later results. The dispatched command
+includes the configured `teams.commandPrefix`, so a criterion added while that
+launcher has yet to run Git also applies to later results.
+
+For a goal, the list also covers the pinned files of the goal's active owner
+criteria. The host reads them from two versions of the objective record: the one
+the cycle started with and the latest one. A criterion that was active when the
+cycle started keeps its files frozen until the next cycle, even after the owner
+retires it. A criterion that the owner adds during a cycle freezes its files at
+once, and the owner can release them in the same cycle by retiring it. The pinned
+files stay outside the list while `team.frozen` is unset.
+
+The host refuses the work with `goal-criteria-pin-unavailable` when it cannot
+read the record, when the record of a cycle that pinned one is missing, or when
+it cannot rebuild the cycle's version. A goal that never had a record uses the
+project's list alone.
+
+The owner sets the key with `PUT /api/projects/:id/team`, and a rerun of `infinite
+repo init` keeps it. The host answers `409` with `project-busy` while the project
+has an unfinished team run, goal or handoff, a live session on the host, or a
+running synchronization, so set the key before the work starts. A paused or
+blocked run counts as unfinished. A team that a session started through a handoff
+keeps the project settings of that handoff. Setting or changing `frozen` changes
+the routine approval digest, so the project's active routines wait for the owner's
+approval again. An unset key keeps every stored digest valid.
+
+The list protects only the paths it names. If `package.json` decides which tests
+a check runs, freeze it too or configure the check to run the tests directly.
 
 ### Blocked reports and lessons
 
@@ -4805,7 +4886,8 @@ Reports are agent claims. A clean process exit, an idle terminal, a turn-end
 hook, or an English completion message cannot substitute for a report. The host
 independently checks file ownership, Git integration and configured command
 results. Coordinator, scout, and review copies must remain unchanged. Goal task
-ownership and integrator changes must stay within the approved allowed paths.
+ownership and integrator changes must stay within the approved allowed paths and
+leave the project's [frozen paths](#frozen-paths) unchanged.
 Integration conflicts and missing reports stop progression; they never silently
 become success.
 

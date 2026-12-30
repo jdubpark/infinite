@@ -21,6 +21,7 @@ import type { Config, Provider } from "./types.js";
 import type { Manager } from "./manager.js";
 import type { SpriteMemberWork } from "./sprites/member-work.js";
 import { collectIntegrationData } from "./team-consumer.js";
+import { memberScope } from "./team-planning.js";
 import {
   assertMemberReadOnly,
   assertSearchMemberWorkspace,
@@ -197,6 +198,7 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
     adapter.runtime().dispatchEvent(holder, search.id, { kind: "halt", reason: "block" });
   };
 
+  const scopeFor = (run: TeamRun, task: TeamTask) => memberScope(run, task, { config: adapter.config, searchRuntime: adapter.runtime() });
   const configuredFor = (run: TeamRun) =>
     run.handoff?.project ?? adapter.config.projects.find(project => project.id === run.projectId)?.team;
   const setupCommandFor = (run: TeamRun) => run.establishChecks ? run.verification?.setup : configuredFor(run)?.setup;
@@ -489,6 +491,7 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
       const intent: SearchOperation = { id: search.id, taskId: task.id, mode: search.mode, baseCommit, command: search.command,
         ...(search.spriteBackend && { spriteBackend: search.spriteBackend }),
         criterionId: search.criterionId, prefixDigest: prefix && commandDigest(prefix), effect: "capture", memberId };
+      let refusal: string | undefined;
       operate<Parameters<TeamSearchRuntime["onMemberCaptured"]>[2] | undefined>(holder, search, intent, async signal => {
         if (!assigned()) return;
         try {
@@ -502,9 +505,11 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
         await adapter.memberWork.collect(holder, member, signal);
         if (signal.aborted || !assigned() || member.sprite && !member.sprite.collected) return;
         let scope: "ok" | "violation" = "ok";
-        let commit = "", tree = "";
+        let commit = "", tree = "", frozen = false;
         try {
-          const captured = await captureMemberResult(cwd, baseCommit, paths, prefix, signal, { retainForSearch: true });
+          const writeScope = scopeFor(run, task);
+          frozen = writeScope.frozen !== undefined;
+          const captured = await captureMemberResult(cwd, baseCommit, writeScope, prefix, signal, { retainForSearch: true });
           if (captured && !signal.aborted) {
             const rev = await teamCommand({ command: "git", args: teamGitArgs(cwd, ["rev-parse", "--verify", `${captured}^{tree}`]) }, cwd, signal, 30000, prefix);
             if (rev.leftover) throw new CommandStopUnconfirmed(rev.output, rev.exitCode);
@@ -516,10 +521,12 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
           if (error instanceof CommandStopUnconfirmed) throw error;
           if (!(error instanceof TeamError && error.code === "task-scope-violation")) return;
           scope = "violation";
+          if (frozen) refusal = error.message;
         }
         return { memberId, commit, tree, scope, empty: !commit };
       }, captured => {
         if (!captured || !assigned()) return abandonCandidate(holder, search);
+        if (refusal) adapter.event(holder, `${member.title}: ${refusal}`);
         adapter.runtime().onMemberCaptured(holder, search.id, captured);
       }, member);
     },
@@ -616,7 +623,7 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
         const commit = selected.contestant.commit, prefix = adapter.prefixFor(run);
         run.status = "integrating";
         adapter.operation(holder, "result", async signal => {
-          const head = await integrateMemberResult(run.workspace, member.cwd, commit, prefix, signal);
+          const head = await integrateMemberResult(run.workspace, member.cwd, commit, () => scopeFor(run, task), prefix, signal);
           return collectIntegrationData(run, member, commit, head, {
             hasTask: true, prefix, signal, at: new Date(adapter.nowMs()).toISOString(),
           });

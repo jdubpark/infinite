@@ -6,9 +6,11 @@ import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { commandDigest } from "../packages/host/src/objective-input.js";
+import { applyOwnerOps } from "../packages/host/src/objective-ops.js";
 import { isOpen } from "../packages/host/src/search-engine.js";
 import type { TeamMember, TeamTask } from "../packages/host/src/team-types.js";
 import { prepareMemberWorkspace, teamGitArgs, teamGitEnvironment } from "../packages/host/src/team-workspace.js";
+import { holdFetch } from "./fixtures/held-fetch.js";
 import { bindSearchGoal } from "./fixtures/search-goal.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { rand } from "./outcome-sim-script.js";
@@ -33,7 +35,7 @@ function invariants(state: Observation) {
   assert.ok(!state.checking || (!state.open && state.order.length === 2), "final check boundary");
 }
 
-async function scenario(t: TestContext, kind: Scenario, seed: number) {
+async function scenario(t: TestContext, kind: Scenario, seed: number, freeze?: "project list" | "owner criterion") {
   const r = rand(seed);
   t.diagnostic(`Search schedule seed ${seed}`);
   const f = schedulerFixture();
@@ -70,7 +72,8 @@ async function scenario(t: TestContext, kind: Scenario, seed: number) {
   t.after(async () => { await teams.close(); f.close(); });
   let stored = teams["record"](f.run.id);
   const { run } = stored;
-  bindSearchGoal(run, teams.searchRuntime, check, { path: "gate.cjs", mode: "100644", blob: git(workspace, "rev-parse", "HEAD:gate.cjs") });
+  const blob = git(workspace, "rev-parse", "HEAD:gate.cjs");
+  const goal = bindSearchGoal(run, teams.searchRuntime, check, { path: "gate.cjs", mode: "100644", blob });
   run.tasks[1]!.criterionRefs = run.tasks[0]!.criterionRefs;
   delete run.tasks[0]!.criterionRefs;
   run.searches = [{ id: randomUUID(), mode, state: "admitting", start: "after-fail", baseCommit: base,
@@ -144,12 +147,25 @@ async function scenario(t: TestContext, kind: Scenario, seed: number) {
   await settled(() => stored.run.tasks[0]!.status === "integrated");
   assert.equal(stored.run.tasks[1]!.status, "running");
   assert.equal(existsSync(join(workspace, "second")), false);
-  if (r.chance(0.5)) await restart();
+  const head = git(workspace, "rev-parse", "HEAD");
+  if (freeze) f.config.projects[0]!.team!.frozen = [freeze === "project list" ? "second" : "gate.cjs"];
+  if (freeze === "project list" || r.chance(0.5)) await restart();
+  const fetch = freeze === "owner criterion" ? holdFetch(dirname(workspace)) : undefined;
+  if (fetch) f.config.teams!.commandPrefix = fetch.prefix;
   await tick();
-  if (kind === "scope") {
-    for (let i = 0; i < 1000 && !stored.pending?.failure; i++) await delay(20);
-    assert.equal(stored.pending?.failure?.code, "task-scope-violation");
+  if (fetch) {
+    await fetch.held();
+    goal.objectiveRecord = applyOwnerOps(goal.objectiveRecord, { version: goal.objectiveRecord.version, ops: [
+      { op: "criterion.add", criterion: { statement: "Keep the file.", check: { kind: "command", run: check }, threshold: { kind: "pass" }, pins: ["second"] } },
+    ] }, { configured: [check], requestId: randomUUID(), at: run.updatedAt, pins: { commit: base, entries: new Map([["second", { path: "second", mode: "100644", blob }]]) } });
+    fetch.release();
+  }
+  if (kind === "scope" || freeze) {
+    for (let i = 0; i < 1000 && !stored.pending?.failure && stored.run.tasks[1]!.status === "running"; i++) await delay(20);
     assert.equal(stored.run.tasks[1]!.status, "running");
+    assert.equal(stored.pending?.failure?.code, "task-scope-violation");
+    if (freeze) assert.match(stored.pending!.failure!.reason, /An agent changed "second", which the owner froze/);
+    assert.equal(git(workspace, "rev-parse", "HEAD"), head);
     return;
   }
   await settled(() => stored.run.tasks[1]!.status === "integrated");
@@ -185,6 +201,8 @@ for (const [index, kind] of scenarios.entries()) {
   const seed = Number(process.env.SEARCH_ORDER_SEED ?? index + 1);
   test(`Search preserves plan order after the second task reports first (${kind})`, t => scenario(t, kind, seed));
 }
+for (const [index, kind] of (["winner", "release"] as const).entries()) for (const freeze of ["project list", "owner criterion"] as const)
+  test(`a captured ${kind === "winner" ? "search winner" : "primary result"} cannot integrate once ${freeze === "project list" ? "the project list freezes its file" : "an owner criterion freezes its file while Git fetches it"}`, t => scenario(t, kind, index + 1, freeze));
 
 test("a challenger permission prompt releases a missing primary report without a decision or replacement", async t => {
   const f = schedulerFixture(), { run } = f;

@@ -810,7 +810,7 @@ test("a project manager corrects an unauthorized verification report and uses co
   } finally { await f.close(); }
 });
 
-test("an unauthorized plan gets one correction per run revision before blocking", () => {
+test("an unauthorized plan gets one correction per run revision before blocking", async () => {
   const f = schedulerFixture();
   try {
     f.writeTeam();
@@ -838,6 +838,7 @@ test("an unauthorized plan gets one correction per run revision before blocking"
     ], verification: { checks: [{ command: "npm", args: ["run", "check"] }] } };
     const first = { ...stored.run.members[0], memberId: randomUUID(), report };
     service.consume(stored, first);
+    await waitFor(async () => stored.pending, pending => pending === undefined);
     assert.equal(corrections, 1);
     const afterCorrection = f.readRecord<{ run: TeamRun }>("team", f.run.id);
     assert.deepEqual((afterCorrection.run as any).verificationCorrections, [f.run.revision]);

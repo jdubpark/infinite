@@ -153,7 +153,7 @@ test("the whole fixture's missions, teams and solo sessions keep the model's age
 
 const priced = (cost: number, messages: number, unknown = 0) => ({ cost, messages, pricing: { configured: messages - unknown, catalog: 0, provider: 0, unknown } });
 
-async function everyClient(t: Parameters<typeof openPanels>[0]) {
+async function everyClient(t: Parameters<typeof openPanels>[0], role: "owner" | "viewer" = "owner") {
   const fixture = smallSwarm(), now = Date.now(), run = fixture.teams[0]!, solo = fixture.sessions.find(session => session.title === "flaky test")!;
   const asking = fixture.sessions.find(session => session.id === run.members[2]!.sessionId)!;
   Object.assign(asking.attention!.prompt!, { kind: "permission", delegable: true, owner: "user" });
@@ -165,11 +165,11 @@ async function everyClient(t: Parameters<typeof openPanels>[0]) {
   fixture.missions.push({ ...heldMission(), createdAt: new Date(now - 60_000).toISOString(), canAnswerPaused: true, decisions: [{ ...question, id: "d-held" }], usage: { total: priced(2.25, 4), unmeasuredMembers: 0 } });
   fixture.missions.push({ ...heldMission("parked-rollout"), decisions: [{ ...question, id: "d-parked" }] });
 
-  const snapshot = await modelOf(fixture);
-  const command = homeFrame(snapshot, swarmHome(snapshot, now, "owner"), { width: 160, color: "none", now }).join("\n");
-  const model = buildSwarm({ sessions: fixture.sessions, teams: fixture.teams, missions: fixture.missions, now });
+  const snapshot = await readSwarm(hostApi(fixture).api, { role } as never);
+  const command = homeFrame(snapshot, swarmHome(snapshot, now, role), { width: 160, color: "none", now }).join("\n");
+  const model = buildSwarm({ sessions: fixture.sessions, teams: fixture.teams, missions: fixture.missions, role, now });
   const context = { teams: fixture.teams, projectName: (id: string) => id, now };
-  const ui = await openSwarm(t, answer(fixture), { rows: 60, cols: 160 });
+  const routes = answer(fixture), ui = await openSwarm(t, path => path === "/me" ? { role } : routes(path), { role, rows: 60, cols: 160 });
   const phone = { hero: heroLine("current", model), held: heldRows(model), tree: buildTrees(model, context).find(tree => tree.id === run.id)!, lanes: buildLanes(model, context) };
   return { command, ui, phone, run, missions: fixture.missions };
 }
@@ -215,6 +215,18 @@ test("a held mission and a team of an unread mission count only the decisions th
   await ui.select(`mission:${parked!.id}`, "parked-rollout (mission, paused) · cost not measured");
   assert.deepEqual(phone.held.map(row => row.detail), ["Paused", "Paused · 1 waiting on you · $2.25"]);
   assert.equal(phone.lanes.sections.flatMap(section => section.units).find(unit => unit.title === "lost-subteam")?.waiting, 0);
+});
+
+test("a device that is not the owner's reads that the work waits on the owner, in every client", async t => {
+  const { command, ui, phone, run, missions } = await everyClient(t, "viewer");
+  assert.match(command, /^2 waiting on the owner {3}/m);
+  assert.match(command, /is waiting for the owner in its session\./);
+  await ui.shows("· 2 waiting on the owner ·");
+  await ui.select(`team:${run.id}`, "search-index (paused) · 1 waiting on the owner");
+  await ui.select(`mission:${missions[0]!.id}`, "held-rollout (mission, paused) · 1 waiting on the owner · $2.25");
+  assert.match(phone.hero, / · 2 waiting on the owner$/);
+  assert.deepEqual(phone.held.map(row => row.detail), ["Paused", "Paused · 1 waiting on the owner · $2.25"]);
+  assert.ok(![command, ui.screen(), phone.hero, ...phone.held.map(row => row.detail)].some(text => /waiting (on|for) you/i.test(text)), command);
 });
 
 test("the Swarm view says that it loads, shows the host's reason, and keeps the last swarm after a failed read", async t => {

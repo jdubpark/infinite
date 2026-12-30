@@ -68,7 +68,7 @@ function finishedRun(index: number): TeamView {
     usage: { total: totals(12.5), byProfile: { [coordinator.id]: totals(4), [implementer.id]: totals(8.5) }, byProvider: { claude: totals(4), codex: totals(8.5) }, unmeasuredMembers: 1, partialMembers: 0 },
     providerLimits: [], workers: { limit: 4, max: 4, running: 0, ready: 0 },
     waitReasons: [{ kind: "worker-slot", taskId: "task-1", summary: "Task task-1 is ready and waiting for a worker slot (4/4)." }],
-    resumable: false, continuable: false,
+    resumable: false, continuable: false, held: true,
   };
 }
 
@@ -100,7 +100,7 @@ test("a list row keeps every field client list code reads, unchanged, and nothin
   const view = json(finishedRun(7)), row = json(teamListItem(view));
   const listed = [
     "id", "projectId", "provider", "title", "status", "revision", "parallelism", "createdAt", "updatedAt", "lastActivityAt", "workspace", "branch", "baseCommit", "headCommit",
-    "reason", "missionId", "permissionsRevokedAt", "resumable", "continuable", "workers", "waitReasons", "decisions", "lineup.coordinator", "goal.id", "goal.revision", "goal.cycle",
+    "reason", "missionId", "permissionsRevokedAt", "resumable", "continuable", "held", "workers", "waitReasons", "decisions", "lineup.coordinator", "goal.id", "goal.revision", "goal.cycle",
     "linear.status", "linear.reason", "linear.checkedAt", "linear.issue.identifier", "linear.issue.url", "linear.issue.title", "linear.issue.state",
     "deliveryReceipt.headCommit", "deliveryReceipt.pullRequestUrl", "deliveryReceipt.mergeCommit", "pullRequest.pullRequestUrl", "review.verdict", "review.revision", "discovery.revision",
     "permissions.mode", "permissions.maxDecisions", "permissionDecisions.*.targetSessionId", "permissionDecisions.*.promptId", "permissionDecisions.*.status",

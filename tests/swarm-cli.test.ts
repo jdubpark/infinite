@@ -136,6 +136,11 @@ test("sections that need the owner sort first, and the answer key shows only for
   const prompted = snapshotOf(swarmFixture(NOW));
   const asking = swarmHome(prompted, NOW).stops.find(stop => stop.title === "search-index")!;
   assert.deepEqual([asking.urgency, asking.note, asking.decision], [0, "Implementer (implementer 3) is waiting for you in its session.", undefined]);
+  const waiting = swarmFixture(NOW);
+  waiting.missions.push({ ...waiting.missions[0]!, id: "mission-waiting", title: "billing-plan", status: "needs-input", coordinator: undefined, subtasks: [], decisions: [] });
+  const notes = (role: string) => ["search-index", "billing-plan"].map(title => swarmHome(snapshotOf(waiting), NOW, role).stops.find(stop => stop.title === title)?.note);
+  assert.deepEqual(notes("owner"), ["Implementer (implementer 3) is waiting for you in its session.", "Waiting on you."]);
+  for (const role of ["controller", "viewer"]) assert.deepEqual(notes(role), ["Implementer (implementer 3) is waiting for the owner in its session.", "Waiting on the owner."]);
 });
 
 test("standing goals and routines are compact rows after the trees", () => {

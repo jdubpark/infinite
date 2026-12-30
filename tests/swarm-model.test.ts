@@ -404,6 +404,21 @@ test("a mission counts the open decisions that the host takes an answer for, and
   }
 });
 
+test("only a paused team whose host refuses the answer leaves its open decision out of the count", () => {
+  const waiting = (over: Record<string, unknown>) => {
+    const model = buildSwarm(input({ teams: [team("checkout-v2", { decisions: [{ id: "d1", revision: 1 }], ...over })] }));
+    return [findUnit(model, "checkout-v2")?.waiting, model.totals.waitingOnPerson];
+  };
+  assert.deepEqual(waiting({ status: "paused", held: false }), [0, 0]);
+  assert.deepEqual(waiting({ status: "paused", held: true }), [1, 1]);
+  assert.deepEqual(waiting({ status: "paused" }), [1, 1], "an older host sends no answer");
+  assert.deepEqual(waiting({ status: "needs-input", held: false }), [1, 1], "the host sends false for a team that is not paused too");
+});
+
+test("the model says who the waiting work waits on for the role of the device", () => {
+  assert.deepEqual([undefined, "owner", "controller", "viewer"].map(role => buildSwarm(input({ role })).waitsOn), ["you", "you", "the owner", "the owner"]);
+});
+
 test("solo", () => {
   const model = buildSwarm(input({
     sessions: [

@@ -445,12 +445,10 @@ test("an open fuse holds the verdict", { timeout: 120000 }, async () => {
     teams.useFuse(fuse);
     teams.start();
 
-    await new Promise(resolve => setTimeout(resolve, 3000));
+    const held = await waitFor(() => Promise.resolve(teams.get(f.run.id)), current => isFuseReason(current.reason), 60000);
     assert.equal(f.launches.length, 0, "no evaluator launched");
-    const held = teams.get(f.run.id);
     assert.equal(TERMINAL.includes(held.status), false, `the run stays held: ${held.status}`);
     assert.equal(held.assessment, undefined);
-    assert.equal(isFuseReason(held.reason), true, `the fuse caused the hold: ${held.reason}`);
     assert.equal(evaluators(held).every(member => member.status === "queued"), true, "an evaluator that exists was never launched");
 
     assert.equal(fuse.close({ scope: "project", projectId: "fixture" }), "closed");
@@ -504,7 +502,7 @@ test("a crash between the record's write and the save writes nothing twice", { t
 
     const teams = f.openTeam(), reopened = new GoalService(f.config, f.key, teams);
     teams.start();
-    await new Promise(resolve => setTimeout(resolve, 3000));
+    await waitFor(() => Promise.resolve(teams.get(teamId)), current => current.status === "blocked", 60000);
     teams.close();
     const record = reopened.objectiveRecord(goal.id);
     const entries = record.log.filter(entry => entry.op === VERDICT_OPS.recorded && entry.handle === `verdict:${verdictId}`);

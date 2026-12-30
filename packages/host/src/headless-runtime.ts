@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:os";
 import { z } from "zod";
-import type { Provider, Signal } from "@infinite/attention";
+import { isBuiltInProvider, type SessionProvider, type Signal } from "@infinite/attention";
 import { nestedToolsFromRunLine, toolFromRunLine, usageFromRunLine } from "./opencode-usage.js";
 import { parseTranscriptRow, type TranscriptMessage } from "./transcript.js";
 import type { UsageRecord } from "./usage.js";
@@ -13,7 +13,7 @@ export interface HeadlessExit {
   outputTailIncomplete: boolean;
 }
 
-type HeadlessUsage = Omit<UsageRecord, "provider"> & { provider: Provider };
+type HeadlessUsage = Omit<UsageRecord, "provider"> & { provider: SessionProvider };
 export interface HeadlessProcessOptions {
   command: string;
   args?: readonly string[];
@@ -21,7 +21,7 @@ export interface HeadlessProcessOptions {
   env?: NodeJS.ProcessEnv;
   protocol: "jsonl" | "text";
   allowPromptSignals?: boolean;
-  provider?: Provider;
+  provider?: SessionProvider;
   model?: string;
   maxLineBytes?: number;
   maxOutputBytes?: number;
@@ -75,7 +75,7 @@ class StructuredEvents {
 
   constructor(private readonly options: HeadlessProcessOptions) {}
 
-  private usage(event: Row, row: Row, usage: Row, source: Provider) {
+  private usage(event: Row, row: Row, usage: Row, source: SessionProvider) {
     const tokens = object(usage.tokens) ?? usage;
     const cache = object(tokens.cache);
     const input = count(tokens.input, tokens.inputTokens, tokens.input_tokens, tokens.prompt_tokens);
@@ -110,7 +110,7 @@ class StructuredEvents {
 
   accept(line: string, ending: string) {
     this.line++;
-    const { onRawLine, onOutput, onSignal, onMessage, onUsage, model } = this.options;
+    const { onRawLine, onOutput, onSignal, onMessage, model } = this.options;
     onRawLine?.(line);
     const diagnostic = () => onOutput?.(line + ending);
     let event: Row | undefined;
@@ -157,6 +157,20 @@ class StructuredEvents {
           ...(text(msg.ts) ? { ts: text(msg.ts) } : {}) });
         return;
       }
+      case "item.completed": {
+        const item = object(row.item);
+        if (item?.type !== "agent_message") return diagnostic();
+        const value = content(item);
+        if (!value) return diagnostic();
+        onMessage?.({ id: text(item.id) ?? `line-${this.line}`, role: "assistant", text: value });
+        return;
+      }
+      case "response_item": {
+        const messages = parseTranscriptRow(event, "codex", this.line);
+        if (!messages.length) return diagnostic();
+        for (const msg of messages) onMessage?.(msg);
+        return;
+      }
       case "stream_event": {
         const delta = object(object(event.event)?.delta);
         if (delta?.type === "text_delta" && typeof delta.text === "string") onOutput?.(delta.text);
@@ -172,7 +186,7 @@ class StructuredEvents {
       }
       case "step_finish": {
         const usage = usageFromRunLine(row, model ?? "unknown");
-        if (usage) onUsage?.({ ...usage, provider: this.options.provider ?? usage.provider,
+        if (usage) this.options.onUsage?.({ ...usage, provider: this.options.provider ?? usage.provider,
           modelSource: model ? usage.modelSource : "unknown" });
         else if (!part || !this.usage(event, part, part, "opencode")) diagnostic();
         return;
@@ -267,7 +281,8 @@ export class HeadlessProcessRuntime {
     }
     this.child.once("error", error => this.consume(() => {
       this.incomplete = true;
-      options.onSignal?.({ kind: "error", message: capMessage(error.message), where: "host" });
+      const message = options.provider && !isBuiltInProvider(options.provider) ? "The custom driver process failed" : capMessage(error.message);
+      options.onSignal?.({ kind: "error", message, where: "host" });
     }));
     this.child.once("exit", () => {
       this.drain = setTimeout(() => {

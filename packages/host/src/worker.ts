@@ -12,7 +12,7 @@ import type { IPty } from "node-pty";
 import { HeadlessProcessRuntime, type HeadlessExit } from "./headless-runtime.js";
 import {
   applyLifecycle, applySignal, blockDestructive, claudeAgent, correlates, describeNow, detectPrompt, dropsPrompt,
-  initialAttention, isIdleScreen, mapClaudeHook, mapCodexHook, mapCodexNotify, mapCodexOsc, mapCodexOsc777,
+  initialAttention, isBuiltInProvider, isIdleScreen, mapClaudeHook, mapCodexHook, mapCodexNotify, mapCodexOsc, mapCodexOsc777,
   mergeHookIntoPrompt, mergeScreenIntoPrompt, recoveryTurnEnd, screenDecision, type AnswerResult, type Attention,
   type Prompt, type Signal, type SignalData, type SignalEvent,
 } from "@infinite/attention";
@@ -72,6 +72,9 @@ bootstrap = "";
 const { session, profile, stateDir, runDir, socketDir } = config; const executionIdentity = resolveBootstrapExecutionIdentity(config);
 const workerSocket = socketPath({ runDir, socketDir: ensureSocketDir(socketDir ?? runDir, socketDir !== undefined ? "socketDir" : "runDir") }, session.id);
 const provider = session.provider;
+const builtIn = isBuiltInProvider(provider);
+const ownerOnly = provider === "codex" || !builtIn;
+const screenProfile = builtIn ? provider : "demo";
 const key = Buffer.from(config.key, "base64");
 config.key = "";
 const dir = join(stateDir, "sessions", session.id);
@@ -212,7 +215,7 @@ async function snapshot(): Promise<TerminalSnapshot> {
 }
 function publish(next: Attention) {
   const now = describeNow(next, provider);
-  attention = withPromptRevision(next.state === "needs-you" && next.prompt && provider === "codex"
+  attention = withPromptRevision(next.state === "needs-you" && next.prompt && ownerOnly
     ? { ...next, now, prompt: { ...next.prompt, ownerOnly: true } } : { ...next, now });
   state = { ...state, attention };
 }
@@ -251,11 +254,12 @@ function record(
   const open = attention.prompt;
   if (open && dropsPrompt(attention, signal))
     record({ kind: "prompt-closed", promptId: open.id, reason: "resolved" }, source);
+  if (ownerOnly && signal.kind === "prompt-open") signal = { ...signal, prompt: { ...signal.prompt, ownerOnly: true } };
   const data = { ...signal, source, provider, ...(agent ? { agent } : {}) } as SignalData;
   const event = append("signal", data as unknown as Record<string, unknown>) as unknown as SignalEvent;
   publish(applySignal(attention, event));
-  if (terminal && signal.kind === "turn-end") screenActivity.markTurnEnd(screen().split("\n"), provider, Date.parse(event.at));
-  if (recoveryTurnEnd(data) || (signal.kind === "notice" && signal.type === "quota_auto_resume_fired")) limitTracker.reset();
+  if (terminal && signal.kind === "turn-end") screenActivity.markTurnEnd(screen().split("\n"), screenProfile, Date.parse(event.at));
+  if (recoveryTurnEnd(data) || (signal.kind === "notice" && signal.type === "quota_auto_resume_fired")) limitTracker?.reset();
   return event;
 }
 
@@ -324,12 +328,12 @@ const entryRoute = session.team?.entryTools
       append: (type, data) => { append(type, data); },
     })
   : undefined;
-const transcriptWatch = new TranscriptWatch({
+const transcriptWatch = builtIn ? new TranscriptWatch({
   provider,
   restored: recovery?.telemetry,
   requestedModel: session.teamModelProfile?.model,
   onUsage: record => { append("usage", { ...record }); },
-});
+}) : undefined;
 const MESSAGE_FIELDS = new Set(["id", "role", "text", "toolName", "ts"]);
 function recordMessages(messages: readonly TranscriptMessage[]) {
   if (!messages.length) return;
@@ -340,7 +344,7 @@ function recordMessages(messages: readonly TranscriptMessage[]) {
   }
 }
 function onTranscript(body: unknown): HookReply | void {
-  const reply = transcriptWatch.post(body);
+  const reply = transcriptWatch?.post(body);
   if (!reply) return;
   recordMessages(reply.messages);
   return reply.secondaries ? { after: reply.after, secondaries: reply.secondaries } : { after: reply.after };
@@ -380,6 +384,7 @@ async function onHook(route: HookRoute, body: unknown, run?: string): Promise<Ho
     teamReportReceipt = recordMissionReport(body, session.team, state.status === "running", teamReportReceipt, report => append("mission-report", report));
     return;
   }
+  if (!transcriptWatch || !telemetry || !limitTracker) return;
   if (route === "drain") { const started = drainOpen || (session.runtime?.transport === "sprite" && state.status === "running") ? transcriptWatch.drainFinal() : undefined; return started ? { transcript: started } : undefined; }
   if (route === "transcript") return state.status === "running" || (drainOpen && state.status !== "recording-error") ? onTranscript(body) : undefined;
   if (state.status !== "running") return;
@@ -441,9 +446,11 @@ async function onHook(route: HookRoute, body: unknown, run?: string): Promise<Ho
 }
 
 const screenActivity = new WorkerScreenActivity(config.attention.idleAfterMs);
-if (recovery) screenActivity.rebaseline(screen().split("\n"), provider);
-const limitTracker = new WorkerLimitWatch(provider, config.attention.limitConfirmMs, (signal, source, agent) => record(signal, source, agent));
-const telemetry = new WorkerProviderTelemetry({ session, restored: recovery?.telemetry, state: () => state, transcriptWatch, limitTracker, persist, append, record });
+if (recovery) screenActivity.rebaseline(screen().split("\n"), screenProfile);
+const limitTracker = builtIn ? new WorkerLimitWatch(provider, config.attention.limitConfirmMs, (signal, source, agent) => record(signal, source, agent)) : undefined;
+const telemetry = transcriptWatch && limitTracker
+  ? new WorkerProviderTelemetry({ session, restored: recovery?.telemetry, state: () => state, transcriptWatch, limitTracker, persist, append, record })
+  : undefined;
 let missCount = 0;
 let answering: number | undefined;
 let answeringLease: string | undefined;
@@ -455,9 +462,9 @@ function checkScreen() {
     const detected = detectPrompt(lines, provider);
     const nowMs = Date.now();
     const at = new Date(nowMs).toISOString();
-    const activity = screenActivity.evaluate(attention, lines, provider, isIdleScreen(lines, provider), nowMs);
+    const activity = screenActivity.evaluate(attention, lines, screenProfile, isIdleScreen(lines, provider), nowMs);
     if (activity.changed) publish(activity.attention);
-    limitTracker.watch(lines, nowMs, activity.displayChanged);
+    limitTracker?.watch(lines, nowMs, activity.displayChanged);
     let decision = screenDecision(attention, detected, activity.idle, activity.freshOutput, at);
     const open = attention.prompt;
     const replaced =
@@ -610,7 +617,7 @@ async function serializeInput(enqueue: () => InputReply | Promise<InputReply>) {
 
 function stopStream(graceMs?: number) {
   streamStopped = true;
-  transcriptWatch.stopRequested();
+  transcriptWatch?.stopRequested();
   void stream?.stop(graceMs);
 }
 
@@ -670,10 +677,10 @@ function deliver(request: DeliveryRequest, generation?: number): InputReply {
     write({ interrupt: "\x03", enter: "\r", escape: "\x1b", up: "\x1b[A", down: "\x1b[B", tab: "\t" }[request.key]);
   } else if (permissionChannel?.waiting()) retireWaiting = true;
   else if (nativeRestartHold) {
-    transcriptWatch.stopRequested();
+    transcriptWatch?.stopRequested();
     endFencedNative = true;
   } else {
-    transcriptWatch.stopRequested();
+    transcriptWatch?.stopRequested();
     stop();
   }
   if (!delivery) finish("delivered");
@@ -714,7 +721,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     return publicReceipt(previous);
   }
   if (teamRequest) {
-    if (provider === "codex") throw new Refusal("unsupported");
+    if (ownerOnly) throw new Refusal("unsupported");
     if (invalidatedTeamPermissionDecisions.has(teamRequest.decisionId)) throw new Refusal("unsupported");
     const actual = session.team;
     const assigned = teamRequest.assignment;
@@ -1000,7 +1007,7 @@ async function answerSessionPermission(request: SessionPermissionAnswerRequest):
   }
   const pty = child;
   const assertTarget = () => {
-    if (provider === "codex" || session.team || request.targetSessionId !== session.id || handoffReceipt ||
+    if (ownerOnly || session.team || request.targetSessionId !== session.id || handoffReceipt ||
         session.runtime?.nativeUi || session.runtime?.transport !== "pty")
       throw new Refusal("unsupported");
     if (invalidatedSessionPermissionDecisions.has(request.decisionId)) throw new Refusal("control-lost");
@@ -1165,7 +1172,7 @@ const server = createServer((socket) => {
           if (state.handoffQuiescence?.requestId === request.requestId) return state;
           if (state.status !== "running") throw new Error("The source exited without a verified handoff process receipt");
           handoffStopping = true;
-          transcriptWatch.stopRequested();
+          transcriptWatch?.stopRequested();
           try {
             await stopHandoffProcesses(child.pid, processes => append("lifecycle", { handoffStopIntent: { requestId: request.requestId, processes } }));
             state = { ...state, handoffQuiescence: { requestId: request.requestId, verifiedAt: new Date().toISOString(), scope: "process-group-and-observed-descendants" } };
@@ -1225,7 +1232,7 @@ const server = createServer((socket) => {
           await withTerminalBarrier(() => {
             if (screenActivity.hasPendingRawOutput()) checkScreen();
             terminal.resize(request.cols, request.rows);
-            screenActivity.rebaseline(screen().split("\n"), provider);
+            screenActivity.rebaseline(screen().split("\n"), screenProfile);
             const terminalSize = { cols: terminal.cols, rows: terminal.rows };
             if (state.terminalSize?.cols !== terminalSize.cols || state.terminalSize?.rows !== terminalSize.rows) {
               state = { ...state, terminalSize };
@@ -1328,7 +1335,7 @@ const wantsHooks = provider === "antigravity" ||
   (Boolean(session.handoff?.policy) || Boolean(session.team) || provider === "demo" || Boolean(permissionChannel) ||
     (provider === "claude" && config.attention.hooks.claude) ||
     (provider === "codex" && config.attention.hooks.codex));
-const hookServer = wantsHooks
+const hookServer = builtIn && wantsHooks
   ? await startHookServer({
       token: hookToken,
       onPayload: onHook,
@@ -1365,7 +1372,7 @@ server.listen(workerSocket, async () => {
   try {
     if (!journal.seq) append("lifecycle", { status: "starting", provider, contextVersion: session.contextVersion });
     persist();
-    const hooks = hookServer ? { url: hookServer.url, token: hookToken } : null;
+    const hooks = builtIn && hookServer ? { url: hookServer.url, token: hookToken } : null;
     const remote = session.runtime?.transport === "sprite";
     if (remote && (!config.sprite || !session.team || !hooks || session.runtime?.transport !== "sprite" || session.runtime.sprite.name !== config.sprite.name))
       throw new Error("Missing Sprite bootstrap or member hook channel");
@@ -1440,7 +1447,7 @@ server.listen(workerSocket, async () => {
         },
         onExit: () => { nativeRestartHold = false; flushHeldExit?.(); child?.kill("SIGTERM"); },
         onSignal: (signal) => {
-          if (signal.kind === "provider-limit") limitTracker.fromProtocol(signal); else record(signal, "protocol");
+          if (signal.kind === "provider-limit") limitTracker?.fromProtocol(signal); else record(signal, "protocol");
         },
         onMessage: (message) => { recordMessages([message]); },
         record: (method) => { append("input-intent", { op: "native", method }); },
@@ -1479,10 +1486,10 @@ server.listen(workerSocket, async () => {
       const arrivedAt = Date.now();
       pending += data;
       if (display && terminal) try {
-        telemetry.output(data);
+        telemetry?.output(data);
         display.snapshots.observe(data);
         terminal.write(data, () => {
-          if (state.status === "running") screenActivity.noteRenderedOutput(screen().split("\n"), provider, arrivedAt);
+          if (state.status === "running") screenActivity.noteRenderedOutput(screen().split("\n"), screenProfile, arrivedAt);
         });
       } catch {
         recordingFailure();
@@ -1497,7 +1504,7 @@ server.listen(workerSocket, async () => {
     };
     const finalDrain = async () => {
       try {
-        if (remote || !hookServer || !transcriptWatch.reading) return;
+        if (remote || !hookServer || !transcriptWatch?.reading) return;
         const launch = drainLaunch(profile, relayPath);
         if (!launch) return;
         const drainEnv: Record<string, string> = {};
@@ -1536,7 +1543,7 @@ server.listen(workerSocket, async () => {
       void (async () => {
         await finalDrain();
         try {
-          if (!structured) telemetry.finish();
+          if (!structured) telemetry?.finish();
           signalIndex?.checkpoint(journal.seq);
           persist();
         } catch {}
@@ -1553,7 +1560,7 @@ server.listen(workerSocket, async () => {
           allowPromptSignals: false,
           onSignal: signal => { flush(); record(signal, "protocol"); persist(); },
           onMessage: message => { flush(); recordMessages([message]); },
-          onUsage: usage => { flush(); append("usage", { ...usage }); },
+          onUsage: usage => { if (!builtIn) return; flush(); append("usage", { ...usage }); },
           onExit: exit => exited(exit.exitCode, false, undefined, exit),
         });
         if (!stream.pid) return;
@@ -1561,7 +1568,7 @@ server.listen(workerSocket, async () => {
         append("lifecycle", { status: "running", pid: stream.pid });
         persist();
       };
-      resumeProvider = id => run(localLaunch(headlessResumeProfile(profile, id), ""));
+      if (builtIn) resumeProvider = id => run(localLaunch(headlessResumeProfile(profile, id), ""));
       endSession = () => exited(0, true);
       for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const)
         process.on(signal, () => { stopStream(); if (permissionChannel?.waiting()) permissionChannel.retire("stopped"); });
@@ -1626,7 +1633,7 @@ server.listen(workerSocket, async () => {
       tails?.track(pty);
       pty.onExit(bindExit(pty));
     };
-    resumeProvider = nativeSessionId => {
+    if (builtIn) resumeProvider = nativeSessionId => {
       const nextStatus = workerLifecycle.transition(state.status, "running");
       const resume = headlessResumeProfile(profile, nativeSessionId);
       if (sprite) {
@@ -1661,7 +1668,7 @@ server.listen(workerSocket, async () => {
       state = { ...state, status: workerLifecycle.transition(state.status, "exited"), exitCode: 1 };
       publish(applyLifecycle(attention, "exited", new Date().toISOString()));
     }
-    try { journal.append("lifecycle", { status: "exited", error: (error as Error).message }); signalIndex?.checkpoint(journal.seq); persist(); } catch {}
+    try { journal.append("lifecycle", { status: "exited", error: builtIn ? (error as Error).message : "The custom driver process failed" }); signalIndex?.checkpoint(journal.seq); persist(); } catch {}
     void exitWorker(1);
   }
 });

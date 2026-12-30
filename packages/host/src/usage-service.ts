@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Config, Provider, SessionPurpose } from "./types.js";
+import type { Config, Provider, SessionProvider, SessionPurpose } from "./types.js";
 import type { Manager } from "./manager.js";
 import { defaultProviderRegistry } from "./provider-registry.js";
 import { writeSealed, unseal } from "./vault.js";
@@ -38,7 +38,7 @@ type Row = Pick<LedgerState, "exited" | "cursor" | "seen" | "refused" | "journal
 type UsageServiceOptions = { now?: () => number; reconcileStaleMs?: number };
 
 const PROVIDERS = defaultProviderRegistry.sessionProviders;
-const COVERED: ReadonlySet<Provider> = new Set(PROVIDERS.filter(id => defaultProviderRegistry.isUsageCovered(id)));
+const COVERED: ReadonlySet<SessionProvider> = new Set(PROVIDERS.filter(id => defaultProviderRegistry.isUsageCovered(id)));
 const METERED: ReadonlySet<Provider> = new Set(PROVIDERS.filter(id => defaultProviderRegistry.isMetered(id)));
 const PAGE = 200;
 const MAX_PAGES = 20;
@@ -82,7 +82,7 @@ function journaledCoverage(data: unknown): LedgerState["journaled"] | undefined 
   };
 }
 
-export function ledgerCoverage(input: { provider: Provider; measuredLaunch: boolean; closed: boolean; journaled?: LedgerCoverage; valid: number; refused: number; drained?: boolean; recordingError?: boolean }): LedgerCoverage {
+export function ledgerCoverage(input: { provider: SessionProvider; measuredLaunch: boolean; closed: boolean; journaled?: LedgerCoverage; valid: number; refused: number; drained?: boolean; recordingError?: boolean }): LedgerCoverage {
   const { provider, measuredLaunch, closed, journaled, valid, refused, drained = true, recordingError = false } = input;
   if (provider === "opencode" && measuredLaunch) {
     if (recordingError) return { coverage: "partial", reason: "recording-error" };
@@ -113,7 +113,7 @@ export class UsageService {
   private readonly clock: () => number;
   private readonly reconcileStaleMs: number;
   private readonly failed = new Set<string>();
-  private readonly ingestionGaps = new Map<string, { provider: Provider; projectId: string; reason: "read-failed" | "ingestion-incomplete" }>();
+  private readonly ingestionGaps = new Map<string, { provider: SessionProvider; projectId: string; reason: "read-failed" | "ingestion-incomplete" }>();
   private readonly exitedAt = new Map<string, number>();
   private readonly queries: UsageQueries;
   private readonly sessionTotals = new WeakMap<UsageRecord[], { prices: string; totals: UsageTotals & { list: Money } }>();

@@ -1,12 +1,13 @@
 import { existsSync, readFileSync } from "node:fs";
 import { recoveryTurnEnd, type SignalData } from "@infinite/attention";
-import type { Provider } from "./types.js";
+import { isBuiltInProvider, type Provider, type SessionProvider } from "./types.js";
 import { writeSealed, unsealWith } from "./vault.js";
 
 export interface ProviderLimit { provider: Provider; limit?: "usage" | "credits"; detectedAt: string; resetsAt?: string; expiresAt: string; sessionId: string; runId?: string; confidence: "corroborated" }
 export interface ProviderLimitEvent { provider: Provider; limit: "usage" | "credits"; detectedAt: string; resetsAt?: string; sessionId: string; runId?: string }
 export type LimitObservation = { kind: "provider-limit"; limit: "usage" | "credits"; confidence: "single-source" | "corroborated"; resetsAt?: string; message: string; source: "hook" | "screen" | "protocol"; provider: Provider };
-export interface LimitRow { id: string; provider: Provider; team?: { runId: string }; attention: { limit?: { limit?: "usage" | "credits"; confidence: string; since: string; resetsAt?: string } } }
+export interface LimitRow { id: string; provider: SessionProvider; team?: { runId: string }; attention: { limit?: { limit?: "usage" | "credits"; confidence: string; since: string; resetsAt?: string } } }
+type BuiltInRow = LimitRow & { provider: Provider };
 export interface LimitSessions {
   events(id: string, after: number, limit: number, types?: Set<string>): { events: { at: string; data: Record<string, unknown> }[]; cursor: number; more: boolean };
 }
@@ -226,7 +227,7 @@ export class ProviderLimits {
   onChanged(listener: () => void) { this.listener = listener; }
   private drainCursor(
     sessions: LimitSessions,
-    session: LimitRow,
+    session: BuiltInRow,
     map: Map<string, SessionCursor>,
     fallbackMap?: Map<string, SessionCursor>,
   ): { drained: boolean; seen: SessionCursor } | undefined {
@@ -313,7 +314,7 @@ export class ProviderLimits {
       }
     }
   }
-  private scanOpenProviders(sessions: LimitSessions, rows: LimitRow[], now: Date, scanned: Set<string>, undrained: Set<Provider>): void {
+  private scanOpenProviders(sessions: LimitSessions, rows: BuiltInRow[], now: Date, scanned: Set<string>, undrained: Set<Provider>): void {
     const transitions: Exclude<JournalTransition, { kind: "single-limit" }>[] = [];
     for (const session of rows) {
       if (scanned.has(session.id)) continue;
@@ -330,7 +331,8 @@ export class ProviderLimits {
     }
     if (transitions.length > 0) this.replayTransitions(transitions, now);
   }
-  async reconcile(sessions: LimitSessions, rows: LimitRow[], now = new Date()) {
+  async reconcile(sessions: LimitSessions, listedRows: LimitRow[], now = new Date()) {
+    const rows = listedRows.filter((session): session is BuiltInRow => isBuiltInProvider(session.provider));
     const scanned = new Set<string>();
     const undrained = new Set<Provider>();
     this.scanOpenProviders(sessions, rows, now, scanned, undrained);

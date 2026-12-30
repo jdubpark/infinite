@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { antigravityMissionLaunch } from "./antigravity-launch.js";
 import { HANDOFF_INSTRUCTIONS } from "./handoff-types.js";
-import type { AgentProfile, Config, ExecutionIdentity, Provider } from "./types.js";
+import { isBuiltInProvider, type AgentProfile, type Config, type ExecutionIdentity, type Provider, type SessionProvider } from "./types.js";
 import { dirname, join } from "node:path";
 import { teamModelProfileSchema, type TeamModelProfile, type TeamAssignment } from "./team-types.js";
 import { parseMissionCoordinatorProvider, type MissionCoordinatorProvider } from "./mission-types.js";
@@ -16,7 +16,7 @@ import { addClaudeCodeModeToLaunchEnv, addProjectIdToLaunchEnv } from "./worker-
 import { openCodeSecondArgs, type OpenCodeMemberBootstrap } from "./opencode-isolation.js";
 import { defaultProviderRegistry } from "./provider-registry.js";
 
-const HOST_LAUNCH_FIELDS = ["executionIdentity", "purpose", "configId", "team", "teamCwd", "teamModelProfile", "recordedCodeMode"] as const;
+const HOST_LAUNCH_FIELDS = ["executionIdentity", "purpose", "configId", "team", "teamCwd", "swarm", "swarmCwd", "teamModelProfile", "recordedCodeMode"] as const;
 
 export function hasHostLaunchFields(request: object): boolean {
   return HOST_LAUNCH_FIELDS.some(field => field in request);
@@ -33,7 +33,8 @@ export function sessionRequestFingerprint(request: { requestId: string }, target
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
 }
 
-export function sessionAgentProfile(config: Pick<Config, "agents" | "eval">, provider: Provider, executionIdentity: ExecutionIdentity = "production"): AgentProfile | undefined {
+export function sessionAgentProfile(config: Pick<Config, "agents" | "eval">, provider: SessionProvider, executionIdentity: ExecutionIdentity = "production"): AgentProfile | undefined {
+  if (!isBuiltInProvider(provider)) return undefined;
   if (executionIdentity !== "eval") return config.agents[provider];
   const agents = config.eval?.member?.agents;
   const profile = agents && (provider === "claude" || provider === "codex" || provider === "opencode" || provider === "antigravity") ? agents[provider] : undefined;
@@ -41,9 +42,9 @@ export function sessionAgentProfile(config: Pick<Config, "agents" | "eval">, pro
   return profile;
 }
 
-export function composeLaunchPrompt(context: { text: string; version: number }, prompt: string, provider: Provider, team: boolean, codeMode: boolean): string {
+export function composeLaunchPrompt(context: { text: string; version: number }, prompt: string, provider: SessionProvider, team: boolean, codeMode: boolean): string {
   const shared = context.text ? `Shared project context (version ${context.version}, provided by the owner):\n${context.text}` : "";
-  return [shared, team ? memberLaunchPrompt(prompt, provider, codeMode) : prompt].filter(Boolean).join("\n\n");
+  return [shared, team && isBuiltInProvider(provider) ? memberLaunchPrompt(prompt, provider, codeMode) : prompt].filter(Boolean).join("\n\n");
 }
 
 export function scoutCodeModeEnabled(
@@ -371,7 +372,8 @@ export interface HeadlessLaunch {
   allowlist: string[];
 }
 
-export function headlessLaunch(provider: Provider, profile: AgentProfile, team = false): HeadlessLaunch {
+export function headlessLaunch(provider: SessionProvider, profile: AgentProfile, team = false): HeadlessLaunch {
+  if (!isBuiltInProvider(provider)) return { headless: false, allowlist: [] };
   let args = profile.args;
   if (/(^|\/)sudo$/.test(profile.command)) {
     const shape = sudoShape(profile.args);
@@ -432,7 +434,7 @@ export function headlessResumeProfile(profile: AgentProfile, nativeSessionId: st
 }
 
 export function buildLaunch(
-  provider: Provider,
+  provider: SessionProvider,
   profile: AgentProfile,
   prompt: string,
   hooks: { url: string; token: string } | "runner" | null,
@@ -450,6 +452,7 @@ export function buildLaunch(
   node?: string,
   isolatedPublication = false,
 ): AgentProfile {
+  if (!isBuiltInProvider(provider)) return { command: profile.command, args: prompt ? [...profile.args, prompt] : [...profile.args] };
   const args = [...profile.args];
   const hostEgressEnvVars = egressConfigured ? EGRESS_ENVIRONMENT_NAMES : [];
   const withEntryTools = Boolean(team && entryTools && !handoffSessionId);
@@ -585,14 +588,16 @@ export async function localWorkerEnvironment(
   }
   env.TERM = "xterm-256color";
   addProjectIdToLaunchEnv(env, session.projectId);
-  addClaudeCodeModeToLaunchEnv(env, config.codeMode && !session.headless?.channel);
-  if (config.codexTraceRoot) env.CODEX_ROLLOUT_TRACE_ROOT = config.codexTraceRoot;
+  if (isBuiltInProvider(provider)) {
+    addClaudeCodeModeToLaunchEnv(env, config.codeMode && !session.headless?.channel);
+    if (config.codexTraceRoot) env.CODEX_ROLLOUT_TRACE_ROOT = config.codexTraceRoot;
+  }
   if (config.github) {
     env.INFINITE_GITHUB_GRANT = config.github.grant;
     env.INFINITE_GITHUB_PROXY = config.github.proxy;
   }
   if (session.team) {
-    if (!hooks) throw new Error("Team report channel could not start");
+    if (!hooks || !isBuiltInProvider(provider)) throw new Error("Team report channel could not start");
     Object.assign(env, assignmentEnvironment(session.team, provider));
     if (config.teamContextPath) env.INFINITE_TEAM_CONTEXT_PATH = config.teamContextPath;
     if (session.team.role === "mission-coordinator")
@@ -605,7 +610,7 @@ export async function localWorkerEnvironment(
     }
   }
   if (config.permissionChannel && !hooks) throw new Error("The permission channel could not start");
-  if (hooks) {
+  if (hooks && isBuiltInProvider(provider)) {
     env.INFINITE_HOOK_URL = hooks.url;
     env.INFINITE_HOOK_TOKEN = hooks.token;
   }

@@ -410,13 +410,12 @@ export function validateMcpConfig(config: Config): void {
 export function configuredClaudeCodeMode(value: unknown) {
   return configSchema.parse(value).codeMode?.claude ?? "off";
 }
-type LoadedConfig = Config & { customDrivers?: z.infer<typeof customDriversSchema> };
-export function readConfig(file: string): { config: LoadedConfig; key: Buffer; providerRegistry?: ProviderRegistry } {
+export function readConfig(file: string): { config: Config; key: Buffer; providerRegistry?: ProviderRegistry } {
   const parsed = configSchema.parse(JSON.parse(readFileSync(file, "utf8")));
   for (const id of Object.keys(parsed.autonomy?.fuse?.projects ?? {})) {
     if (!parsed.projects.some(project => project.id === id)) throw new Error("Fuse limits name a project that is not configured");
   }
-  const config = parsed as LoadedConfig;
+  const config = parsed as Config;
   config.deployment = parseDeployment(config.deployment);
   validateReviewerDirectory(config);
   validateLinearConfig(config);

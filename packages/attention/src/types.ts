@@ -1,4 +1,5 @@
 export type Provider = "claude" | "codex" | "grok" | "opencode" | "antigravity" | "demo";
+export type SessionProvider = Provider | (string & {});
 export type SignalSource = "hook" | "osc" | "screen" | "host" | "protocol";
 export type PromptSource = "hook" | "osc" | "screen" | "protocol";
 export type PromptKind = "permission" | "question" | "elicitation" | "yes-no" | "menu";
@@ -48,7 +49,7 @@ export type Signal =
 
 export type SignalData = Signal & {
   source: SignalSource;
-  provider: Provider;
+  provider: SessionProvider;
   agent?: { id: string; type: string };
 };
 
@@ -95,3 +96,6 @@ export const LOUD_TOOLS = new Set([
 export const PROVIDER_NAMES: Record<Provider, string> = {
   claude: "Claude Code", codex: "Codex", grok: "Grok Build", opencode: "OpenCode", antigravity: "Antigravity", demo: "Rehearsal",
 };
+export function isBuiltInProvider(value: string): value is Provider {
+  return Object.hasOwn(PROVIDER_NAMES, value);
+}

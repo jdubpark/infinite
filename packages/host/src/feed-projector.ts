@@ -292,7 +292,7 @@ export class FeedProjector {
       const requiresControl = session.capabilities?.inputControl === 1 || "requiresControl" in session && session.requiresControl === true;
       sessionControls.set(session.id, session.backend === "cmux" || !managed && requiresControl);
     }
-    const independent = sessions.filter(row => !row.archivedAt && !row.team && !row.managedBy && !isEvalSession(row));
+    const independent = sessions.filter(row => !row.archivedAt && !row.team && !row.swarm && !row.managedBy && !isEvalSession(row));
     const solo = recent(independent, row => row.attention.lastActivityAt);
     const models = new Map<string, { revision: string; model?: string }>();
     for (const session of solo) {

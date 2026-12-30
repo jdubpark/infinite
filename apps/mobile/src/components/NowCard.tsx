@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { PROVIDER_NAMES, type Attention, type Provider } from "@infinite/attention";
-import { SESSION_KIND } from "../status";
+import type { Attention, SessionProvider } from "@infinite/attention";
+import { providerName, SESSION_KIND } from "../status";
 import { theme } from "../theme";
 import { Button } from "./Button";
 import { StatusIcon } from "./Icon";
@@ -26,7 +26,7 @@ export function NowCard({
   onOpenTerminal,
 }: {
   attention: Attention;
-  provider: Provider;
+  provider: SessionProvider;
   pickedLine?: string;
   exitCode?: number;
   outputTailIncomplete?: boolean;
@@ -39,7 +39,7 @@ export function NowCard({
       return (
         <Card state="needs-you" heading="Needs you">
           <Text style={s.body}>
-            {attention.now || `${PROVIDER_NAMES[provider]} needs you`}
+            {attention.now || `${providerName(provider)} needs you`}
           </Text>
           <Button compact secondary glyph="terminal" title="Open terminal" onPress={onOpenTerminal} />
         </Card>

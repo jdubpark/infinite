@@ -8,7 +8,7 @@ import {
   View,
 } from "react-native";
 import { useRouter } from "expo-router";
-import { PROVIDER_NAMES, deriveMoments } from "@infinite/attention";
+import { deriveMoments } from "@infinite/attention";
 import {
   api,
   connectionHost,
@@ -27,6 +27,7 @@ import { Chip, GlassButton, LiveStatus, TopBar } from "../../components/Glass";
 import { Glyph, StatusIcon } from "../../components/Icon";
 import { StatePill } from "../../components/StatePill";
 import { theme } from "../../theme";
+import { providerName } from "../../status";
 import { InputNotices } from "../../dictation/DictationControls";
 import { useDictation } from "../../dictation/useDictation";
 import { ROLE_NAMES } from "../teams/model";
@@ -228,7 +229,7 @@ export function Brief({
                 {me?.role === "viewer" ? <Text style={s.small}>View only</Text> : null}
               </View> : null}
               <Text style={s.small}>
-                {PROVIDER_NAMES[session.provider]}{session.backend === "cmux" ? " · cmux" : ""} · {connectionHost(connection)} · {online ? seen : seen ? `cached ${seen}` : "waiting…"}
+                {providerName(session.provider)}{session.backend === "cmux" ? " · cmux" : ""} · {connectionHost(connection)} · {online ? seen : seen ? `cached ${seen}` : "waiting…"}
                 {execution ? ` · ${execution.location === "cloud" ? "Cloud" : "Laptop"} ${execution.state === "online" ? "connected" : execution.state}` : ""}
               </Text>
               {execution?.reason ? <Text style={s.notice}>{execution.reason}</Text> : null}

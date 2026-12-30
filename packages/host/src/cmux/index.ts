@@ -20,7 +20,7 @@ type CmuxConfig = Config & { cmux?: { enabled: boolean; command?: string; hooksD
 type StoredReceipt = Receipt & { digest: string; result?: "closed" | "still-open" | "changed" | "refused" };
 type Delivery = Extract<WorkerRequest, { op: "input" | "raw" | "key" | "answer" | "stop" }>;
 interface Stored {
-  session: Session;
+  session: Session & { provider: CmuxProvider };
   nativeId?: string;
   surfaceId?: string;
   workspaceId?: string;
@@ -56,8 +56,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+function isCmuxProvider(provider: unknown): provider is CmuxProvider {
+  return provider === "claude" || provider === "codex";
+}
+
 function parseStoredCmux(raw: unknown): Stored {
-  if (!isRecord(raw) || !isRecord(raw.session) || typeof raw.session.id !== "string") {
+  if (!isRecord(raw) || !isRecord(raw.session) || typeof raw.session.id !== "string" || !isCmuxProvider(raw.session.provider)) {
     throw new Error("Invalid cmux record");
   }
   return raw as unknown as Stored;
@@ -482,7 +486,7 @@ export class CmuxSessions {
   create(request: CreateSession): Promise<Session & WorkerState> {
     return this.serialize(async () => {
       if (!this.config.cmux?.enabled) throw new CmuxError("cmux-disabled");
-      if (!UUID.test(request.requestId) || !["claude", "codex"].includes(request.provider)) throw new CmuxError("unsupported", "cmux supports Claude and Codex sessions");
+      if (!UUID.test(request.requestId) || !isCmuxProvider(request.provider)) throw new CmuxError("unsupported", "cmux supports Claude and Codex sessions");
       if (request.localUi || request.workspace) throw new CmuxError("unsupported", "cmux sessions use the selected machine's terminal");
       this.validText(request.prompt, true);
       const fingerprint = digest(request);
@@ -503,7 +507,7 @@ export class CmuxSessions {
       if ([...this.records.values()].filter((row) => ["running", "starting"].includes(row.session.status)).length >= this.config.maxSessions) throw new CmuxError("session-limit");
       if (request.nativeArgs) assertFreshNativeContext(request.provider, request.nativeArgs);
       const context = this.projectContexts.snapshot(project.id);
-      const record = this.newRecord(request.provider as CmuxProvider, projectCwd(project.path, request.cwd), request.title, request.requestId);
+      const record = this.newRecord(request.provider, projectCwd(project.path, request.cwd), request.title, request.requestId);
       if (!record) throw new CmuxError("unknown-project");
       record.session.initialPrompt = request.prompt;
       record.session.projectId = project.id;

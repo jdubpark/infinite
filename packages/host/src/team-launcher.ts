@@ -32,7 +32,7 @@ import type { EntryIngestQueue } from "./team-entry-ingest.js";
 import { appendRunEvent as runEvent, eventsAppendedBy, profileIdentity, removeRunEvents, type MemberStopDetail, type MemberStopReason, type ReplacementCause, type RunEvent } from "./run-events.js";
 import { switchesMember, type LimitObservation, type ProviderLimits } from "./provider-limits.js";
 import type { LinearService } from "./linear.js";
-import { projectGithubRepository, sessionGithubScope } from "./github-grants.js";
+import { projectGithubRepository, scopeKnownToProxy, sessionGithubScope } from "./github-grants.js";
 import type { RepositoryGraphResult } from "./repository-graphs.js";
 import { CommandStopUnconfirmed, TeamError, assertMemberReadOnly, assertMemberScope, memberContextPath, prepareMemberScratch, prepareMemberWorkspace, removeMemberWorkspace, teamOperationCommand, type CommandResult } from "./team-workspace.js";
 import { writeLaunchContext } from "./team-launch-context.js";
@@ -928,12 +928,12 @@ export class TeamLauncher {
     const delivery = stored.run.delivery;
     const github = stored.run.replay || member.sprite ? undefined : sessionGithubScope({ kind: "team", role: member.role,
       repository: delivery?.repository ?? projectGithubRepository(this.host.config.projects.find(project => project.id === stored.run.projectId)),
-      ...(delivery && teamDeliveryBranch(stored.run) ? { delivery: { mode: delivery.mode, repository: delivery.repository, headBranch: teamDeliveryBranch(stored.run)! } } : {}) });
+      ...(delivery && teamDeliveryBranch(stored.run) ? { delivery: { mode: delivery.mode, repository: delivery.repository, headBranch: teamDeliveryBranch(stored.run)!, baseBranch: delivery.baseBranch } } : {}) });
     try {
       const start = async () => {
         if (!operation && cancelledSearchLaunch(run, member) && !this.host.hasLaunch(member)) return;
         const header = member.sprite ? await this.spriteLaunch(stored, member, prepared).catch(spriteLaunchFailure) : this.host.replays.header(run);
-        return this.host.manager.createTeamSession(request, assignment(member), member.cwd, member.modelProfile, stored.root, this.host.replays.trusted(run), { ...header, ...(contextPath ? { teamContextPath: contextPath } : {}) }, github);
+        return this.host.manager.createTeamSession(request, assignment(member), member.cwd, member.modelProfile, stored.root, this.host.replays.trusted(run), { ...header, ...(contextPath ? { teamContextPath: contextPath } : {}) }, github?.base ? await scopeKnownToProxy(this.host.config, github) : github);
       };
       result = await this.host.startInProject(run.projectId, () => member.sprite && !this.host.hasLaunch(member)
         ? this.host.manager.withSpriteSlot(member.sessionId, start, spriteOwner(member)) : start());

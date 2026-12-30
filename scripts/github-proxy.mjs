@@ -60,7 +60,7 @@ export function verifyGrant(text, key, nowSeconds = Math.floor(Date.now() / 1000
   let claims;
   try { claims = JSON.parse(payload.toString("utf8")); } catch { return refuse("grant-malformed"); }
   if (!claims || typeof claims !== "object" || Array.isArray(claims)) return refuse("grant-malformed");
-  const keys = Object.keys(claims).sort().join(",");
+  const keys = Object.keys(claims).filter(name => name !== "base").sort().join(",");
   if (keys !== (Object.hasOwn(claims, "refs") ? "exp,ops,project,refs,repo,sid,sub" : "exp,ops,project,repo,sid,sub")) return refuse("grant-fields");
   if (![claims.sub, claims.sid, claims.project].every(value => typeof value === "string" && LABEL.test(value))) return refuse("grant-fields");
   if (!validRepository(claims.repo)) return refuse("grant-fields");
@@ -69,6 +69,7 @@ export function verifyGrant(text, key, nowSeconds = Math.floor(Date.now() / 1000
     if (!claims.ops.includes("push") || !Array.isArray(claims.refs) || claims.refs.length === 0 || claims.refs.length > GRANT_MAX_REFS ||
       new Set(claims.refs).size !== claims.refs.length || !claims.refs.every(ref => validRef(ref, true))) return refuse("grant-fields");
   }
+  if (Object.hasOwn(claims, "base") && (typeof claims.base !== "string" || !validBranch(claims.base))) return refuse("grant-fields");
   if (!Number.isSafeInteger(claims.exp)) return refuse("grant-fields");
   if (claims.exp <= nowSeconds) return refuse("grant-expired");
   if (claims.exp > nowSeconds + GRANT_MAX_TTL_SECONDS) return refuse("grant-lifetime");
@@ -430,7 +431,7 @@ export function createGithubProxy({ config, key, log = defaultLog, now = () => D
     if (req.method === "GET" && req.url === "/health") {
       const tokenCache = await agentTokenAccess(config, extendedAcl);
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-      res.end(JSON.stringify({ ok: true, grantKey: "loaded", tokenCache }));
+      res.end(JSON.stringify({ ok: true, grantKey: "loaded", tokenCache, grantBase: true }));
       return done({ decision: "allow", reason: "health", status: 200 });
     }
     if (req.url === "/gh") {
@@ -672,6 +673,7 @@ export function parseGhCommand(argv, claims) {
   if (values.has("body") && values.has("body-file")) throw new ProxyError("body-ambiguous");
   if (spec.selector && selector === undefined) throw new ProxyError("selector-required");
   if (spec.writes && argv[1] === "create" && !refAllowed(claims.refs, `refs/heads/${values.get("head")[0]}`)) throw new ProxyError("head-not-granted");
+  if (argv[1] === "create" && claims.base !== undefined && values.get("base")[0] !== claims.base) throw new ProxyError("base-not-granted");
   const args = ["pr", argv[1], ...(selector === undefined ? [] : [selector])];
   for (const [name, list] of values) for (const value of list) args.push(value === true ? `--${name}` : `--${name}=${value}`);
   args.push(`--repo=${claims.repo}`);
@@ -679,13 +681,15 @@ export function parseGhCommand(argv, claims) {
 }
 
 async function resolvePullRequest(githubCli, parsed, claims, token) {
-  const lookup = await runGh(githubCli, ["pr", "view", parsed.args[2], "--json=number,headRefName,isCrossRepository", `--repo=${claims.repo}`], undefined, token);
+  const checkBase = claims.base !== undefined && parsed.args[1] === "merge";
+  const lookup = await runGh(githubCli, ["pr", "view", parsed.args[2], `--json=number,headRefName,isCrossRepository${checkBase ? ",baseRefName" : ""}`, `--repo=${claims.repo}`], undefined, token);
   let pr;
   try { pr = lookup.code === 0 && !lookup.truncated ? JSON.parse(lookup.stdout) : undefined; } catch { pr = undefined; }
   if (!pr || typeof pr !== "object" || !Number.isSafeInteger(pr.number) || pr.number < 1 || typeof pr.headRefName !== "string" || typeof pr.isCrossRepository !== "boolean")
     return "pull-request-unresolved";
   if (pr.isCrossRepository) return "head-not-granted:other-repository";
   if (!validBranch(pr.headRefName) || !refAllowed(claims.refs, `refs/heads/${pr.headRefName}`)) return "head-not-granted";
+  if (checkBase && pr.baseRefName !== claims.base) return "base-not-granted";
   parsed.args[2] = String(pr.number);
   return undefined;
 }

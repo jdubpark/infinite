@@ -29,12 +29,15 @@ process.stdin.on("data", chunk => { stdin += chunk; });
 process.stdin.on("end", () => {
   const args = process.argv.slice(2);
   // Pull request lookups: 12 is this repository's infinite/team-1, 13 is main, 14 comes from a fork, others are missing.
-  if (args[1] === "view" && args[3] === "--json=number,headRefName,isCrossRepository") {
+  // 15 targets release, 16 targets Main, and GitHub gives no base for 17 and an empty one for 18.
+  if (args[1] === "view" && ["--json=number,headRefName,isCrossRepository", "--json=number,headRefName,isCrossRepository,baseRefName"].includes(args[3])) {
     appendFileSync(${JSON.stringify(lookupCapture)}, JSON.stringify(args) + "\\n");
-    const pulls = { "12": ["infinite/team-1", false], "infinite/team-1": ["infinite/team-1", false], "13": ["main", false], "14": ["infinite/team-1", true] };
+    const pulls = { "12": ["infinite/team-1", false], "infinite/team-1": ["infinite/team-1", false], "13": ["main", false], "14": ["infinite/team-1", true],
+      "15": ["infinite/team-1", false, "release"], "16": ["infinite/team-1", false, "Main"], "17": ["infinite/team-1", false, undefined], "18": ["infinite/team-1", false, null] };
     const pull = pulls[args[2]];
     if (!pull) { process.stderr.write("no pull requests found\\n"); process.exit(1); }
-    process.stdout.write(JSON.stringify({ number: args[2] === "infinite/team-1" ? 12 : Number(args[2]), headRefName: pull[0], isCrossRepository: pull[1] }, null, 2) + "\\n");
+    process.stdout.write(JSON.stringify({ number: args[2] === "infinite/team-1" ? 12 : Number(args[2]), headRefName: pull[0], isCrossRepository: pull[1],
+      ...(args[3].endsWith(",baseRefName") ? { baseRefName: pull.length === 2 ? "main" : pull[2] } : {}) }, null, 2) + "\\n");
     return;
   }
   const env = Object.fromEntries(["GH_TOKEN", "GH_REPO", "GH_HOST", "GH_PROMPT_DISABLED", "GITHUB_TOKEN"].map(name => [name, process.env[name] ?? null]));
@@ -57,9 +60,10 @@ test.after(async () => {
   rmSync(root, { recursive: true, force: true });
 });
 
-const grant = (ops: GithubGrantOp[], refs?: string[]) => mintGithubGrant(key, { sub: "test", sid: "session-1", project: "product-web", repo: "example/product", ops, ...(refs ? { refs } : {}) });
+const grant = (ops: GithubGrantOp[], refs?: string[], base?: string) => mintGithubGrant(key, { sub: "test", sid: "session-1", project: "product-web", repo: "example/product", ops, ...(refs ? { refs } : {}), ...(base ? { base } : {}) });
 const prGrant = grant(["fetch", "push", "pr"], ["refs/heads/infinite/*"]);
 const mergeGrant = grant(["fetch", "push", "pr", "merge"], ["refs/heads/infinite/*"]);
+const baseGrant = grant(["fetch", "push", "pr", "merge"], ["refs/heads/infinite/*"], "main");
 const calls = () => existsSync(capture) ? readFileSync(capture, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
 
 async function gh(grantText: string, argv: string[], stdin?: string) {
@@ -154,6 +158,35 @@ test("a merge needs the merge operation and an exact head commit, and never admi
   assert.deepEqual(calls().at(-1).args, ["pr", "merge", "12", "--squash", `--match-head-commit=${sha}`, "--repo=example/product"]);
 });
 
+test("a grant that names a base merges and creates only against that base, and a grant without one works as before", async () => {
+  const merge = (selector: string) => ["pr", "merge", selector, "--squash", "--match-head-commit", "a".repeat(40)];
+  const create = ["pr", "create", "--head", "infinite/team-1", "--title", "t", "--body", "b"];
+  const before = calls().length;
+  for (const selector of ["15", "16", "17", "18"]) {
+    const refused = await gh(baseGrant, merge(selector));
+    assert.deepEqual([refused.status, refused.text.trim()], [403, "Infinite GitHub proxy: base-not-granted"], selector);
+    assert.deepEqual([records.at(-1)!.command, records.at(-1)!.decision, records.at(-1)!.reason], ["pr merge", "refuse", "base-not-granted"]);
+  }
+  for (const base of ["release", "Main", "refs/heads/main"]) assert.match((await gh(baseGrant, [...create, "--base", base])).text, /base-not-granted/, base);
+  assert.match((await gh(baseGrant, create)).text, /flag-required:--base/);
+  assert.match((await gh(baseGrant, merge("13"))).text, /head-not-granted/);
+  assert.match((await gh(baseGrant, ["pr", "edit", "12", "--base", "release"])).text, /command-refused/);
+  assert.equal(calls().length, before);
+
+  for (const selector of ["12", "infinite/team-1"]) {
+    assert.equal((await gh(baseGrant, merge(selector))).status, 200);
+    assert.deepEqual(calls().at(-1).args, ["pr", "merge", "12", "--squash", `--match-head-commit=${"a".repeat(40)}`, "--repo=example/product"]);
+  }
+  assert.equal((await gh(baseGrant, [...create, "--base", "main"])).status, 200);
+  assert.equal((await gh(baseGrant, ["pr", "comment", "15", "--body", "x"])).status, 200);
+  assert.equal((await gh(baseGrant, ["pr", "ready", "15"])).status, 200);
+
+  assert.equal((await gh(mergeGrant, merge("15"))).status, 200);
+  assert.deepEqual(readFileSync(lookupCapture, "utf8").trim().split("\n").map(line => JSON.parse(line)).at(-1),
+    ["pr", "view", "15", "--json=number,headRefName,isCrossRepository", "--repo=example/product"]);
+  assert.equal((await gh(mergeGrant, [...create, "--base", "release"])).status, 200);
+});
+
 test("the client sends gh to the broker with the current branch as head and answers Git with the grant", async () => {
   const clientScript = resolve("scripts/github-app-client.mjs");
   const clientConfig = join(root, "client.json");
@@ -178,6 +211,9 @@ test("the client sends gh to the broker with the current branch as head and answ
   const refused = await run(["gh", "--", "api", "user"], "");
   assert.equal(refused.code, 1);
   assert.match(refused.stderr, /refused this gh command: .*command-refused/);
+  const otherBase = await run(["gh", "--", "pr", "merge", "15", "--squash", "--match-head-commit", "a".repeat(40)], "", { INFINITE_GITHUB_GRANT: baseGrant });
+  assert.equal(otherBase.code, 1);
+  assert.match(otherBase.stderr, /refused this gh command: .*base-not-granted/);
 
   const request = `protocol=http\nhost=127.0.0.1:${port}\n\n`;
   assert.equal((await run(["credential", "get"], request)).stdout, `username=x-infinite-grant\npassword=${prGrant}\n\n`);

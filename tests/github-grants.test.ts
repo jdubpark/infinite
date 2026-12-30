@@ -66,6 +66,18 @@ test("unknown or malformed fields are refused even with a valid signature", () =
   assert.throws(() => mintGithubGrant(key, { ...claims, refs: ["refs/heads/a\nb"] }, now));
 });
 
+test("a grant can name one base branch, and both sides refuse a malformed one", () => {
+  const exp = nowSeconds + 600;
+  for (const base of ["main", "release/2.x"]) {
+    assert.deepEqual(verifyGrant(mintGithubGrant(key, { ...claims, base, ttlSeconds: 600 }, now), key, nowSeconds), { ok: true, claims: { ...claims, base, exp } });
+    assert.equal(verifyGrant(signed({ ...claims, base, exp }), key, nowSeconds).ok, true);
+  }
+  const names = ["", "a b", "main*", "infinite/*", "../main", "main.lock", "main\n"];
+  for (const base of names) assert.throws(() => mintGithubGrant(key, { ...claims, base }, now), /base/, JSON.stringify(base));
+  for (const base of [...names, null, 1, true, ["main"], { name: "main" }])
+    assert.deepEqual(verifyGrant(signed({ ...claims, base, exp }), key, nowSeconds), { ok: false, reason: "grant-fields" }, JSON.stringify(base));
+});
+
 test("the host and the proxy read the grant key only from a root-owned file below root-owned directories", () => {
   const uid = process.getuid!();
   const root = mkdtempSecure("github-grant-key-");

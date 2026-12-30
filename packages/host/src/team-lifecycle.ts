@@ -135,7 +135,7 @@ export class TeamLifecycle {
       return undefined;
     }
     if ((stored.pending && !verificationRecovery && !stopFenceLifted(stored)) || stored.deliveryAttempt || run.deliveryReceipt)
-      return new TeamError(409, "team-reconciliation-required", !stored.pending && unreportedDelivery(stored) && ownerDeliveryRoute(run, "The delivery agent was stopped before it reported. Two minutes after its end,") || "This team requires workspace reconciliation. Inspect its evidence and start a new team rather than replaying uncertain work.");
+      return new TeamError(409, "team-reconciliation-required", !stored.halt && !stored.pending && unreportedDelivery(stored) && ownerDeliveryRoute(run, "The delivery agent was stopped before it reported. Two minutes after its end,") || "This team requires workspace reconciliation. Inspect its evidence and start a new team rather than replaying uncertain work.");
     if (run.workspaceRemovedAt) return new TeamError(409, "team-workspace-removed", "This run's workspaces were removed under the retention policy; start a new run.");
     if (!stored.prepared || (run.status === "blocked" && !this.host.canResume(stored, undefined, true)))
       return new TeamError(409, "team-reconciliation-required", "This team requires workspace reconciliation. Inspect its evidence and start a new team rather than replaying uncertain work.");

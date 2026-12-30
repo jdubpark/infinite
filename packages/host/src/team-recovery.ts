@@ -113,8 +113,7 @@ const deliverySettleMs = 2 * 60_000;
 export function missingDeliveryReportReason(run: TeamRun) {
   return `The delivery agent exited without a valid structured report.${ownerDeliveryRoute(run, " The host does not know what it published. Two minutes after its end,") || " A person must look at the pull request."}`;
 }
-const openPullRequestRule = (run: TeamRun, report: TeamReport | undefined) => run.delivery?.mode !== "merge" || report?.kind !== "delivery-reconciliation" ||
-  report.disposition !== "pull-request" || report.baseHeadCommit !== run.baseCommit ? []
+const openPullRequestRule = (run: TeamRun, report: TeamReport | undefined) => run.delivery?.mode !== "merge" || report?.kind !== "delivery-reconciliation" || report.disposition !== "pull-request" ? []
   : [`The prior inspection found pull request ${report.pullRequestUrl} at this exact head. While ${run.delivery.baseBranch} is still at ${run.baseCommit}, do not report the "pull-request" disposition again, even where another instruction here asks for it. Wait for the required checks on that exact head. If they pass and the pinned delivery policy allows the merge, merge that pull request with the pinned method and head guard, and report the "delivery" kind. Otherwise do not merge it, and report blocked with the reason.`];
 export function deliveryBranchMatches(run: TeamRun, branch: string) {
   const recorded = pullRequestBranch(run) ?? (run.delivery?.mode === "merge" ? run.observedPullRequest?.branch : undefined);

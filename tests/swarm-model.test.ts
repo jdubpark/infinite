@@ -338,7 +338,7 @@ test("missions", () => {
 
 test("held missions stay reachable while live missions keep their lane", () => {
   const deadlineStopped = mission("M-deadline", {
-    title: "Deadline mission", status: "blocked", stopReason: "deadline", createdAt: iso(2 * HOUR),
+    title: "Deadline mission", status: "blocked", stopReason: "deadline", repoProjectIds: ["api"], createdAt: iso(2 * HOUR),
     coordinator: { memberId: "c-deadline", sessionId: "s-deadline", status: "stopped" },
   });
   const paused = mission("M-paused", {
@@ -358,8 +358,8 @@ test("held missions stay reachable while live missions keep their lane", () => {
   const model = buildSwarm(input({ missions: [paused, deadlineStopped, working, cancelled, ready] }));
   const liveMissionIds = model.live.filter(swarm => swarm.kind === "mission").map(swarm => swarm.id);
   assert.deepEqual(model.held, [
-    { id: "M-deadline", title: "Deadline mission", status: "blocked", stopReason: "deadline" },
-    { id: "M-paused", title: "M-paused title", status: "paused" },
+    { id: "M-deadline", title: "Deadline mission", status: "blocked", repoProjectIds: ["api"], stopReason: "deadline" },
+    { id: "M-paused", title: "M-paused title", status: "paused", repoProjectIds: [] },
   ]);
   assert.ok(!liveMissionIds.includes("M-deadline"), "a stopped coordinator without subtasks is not live");
   assert.ok(liveMissionIds.includes("M-working"), "a working coordinator remains live");

@@ -17,12 +17,10 @@ export async function loadSwarmContext(api: WorkbenchApi, rows: readonly SwarmRo
     if (found) areas[id] = found;
   }
   for (const { unit, agents } of rows) {
-    if (unit?.live) {
-      const team = await read<{ members: readonly SwarmTouches[] }>("teams", unit.id, "context");
-      for (const member of team?.members ?? []) touches[member.sessionId] = member;
-    } else if (!unit) for (const agent of agents) {
-      const session = await read<SwarmTouches>("sessions", agent.sessionId ?? agent.id, "context");
-      if (session) touches[session.sessionId] = session;
+    const team = unit?.live ? await read<{ members: readonly SwarmTouches[] }>("teams", unit.id, "context") : undefined;
+    for (const { id, sessionId = id } of agents) {
+      const seen = unit ? team?.members.find(member => member.sessionId === sessionId) : await read<SwarmTouches>("sessions", sessionId, "context");
+      touches[sessionId] = seen ?? { sessionId, observable: false, files: [] };
     }
   }
   return { areas, touches };

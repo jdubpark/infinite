@@ -206,8 +206,9 @@ function drawWall(frame: SwarmFrame, rect: Rect, rows: readonly SwarmRow[]): voi
 }
 
 function codeAreas(rows: readonly SwarmRow[], context: SwarmContext | undefined) {
-  const areas = new Map<string, Record<LinkKind, Set<string>>>();
+  const areas = new Map<string, Record<LinkKind, Map<string, string>>>();
   const silent: string[] = [];
+  let unread = false;
   for (const { unit, title, agents } of rows) {
     for (const agent of agents) {
       const name = sanitizeInlineText(`${agent.role} ${agent.title}${unit ? ` (${title})` : ""}`);
@@ -215,8 +216,8 @@ function codeAreas(rows: readonly SwarmRow[], context: SwarmContext | undefined)
       const link = (kind: LinkKind, path: string) => {
         if (!agent.projectId || !usablePath(path)) return;
         const area = `${agent.projectId} › ${kind === "planned" ? areaOfOwned(path, mapped) : areaOf(path, mapped)}`;
-        const links = areas.get(area) ?? { planned: new Set(), read: new Set(), edit: new Set(), integrated: new Set() };
-        links[kind].add(name);
+        const links = areas.get(area) ?? { planned: new Map(), read: new Map(), edit: new Map(), integrated: new Map() };
+        links[kind].set(agent.id, name);
         areas.set(area, links);
       };
       for (const task of unit?.tasks.filter(item => item.memberId === agent.id) ?? []) {
@@ -224,37 +225,39 @@ function codeAreas(rows: readonly SwarmRow[], context: SwarmContext | undefined)
         for (const path of task.changedPaths?.paths ?? []) link("integrated", path);
       }
       const observed = context?.touches[agent.sessionId ?? agent.id];
-      if (!agent.observable || (context && !observed?.observable)) silent.push(name);
+      if (!agent.observable || observed?.observable === false) silent.push(name);
+      else if (!observed || observed.complete === false) unread = true;
       for (const file of observed?.files ?? []) {
         if (file.reads > 0) link("read", file.path);
         if (file.edits > 0) link("edit", file.path);
       }
     }
   }
-  const touching = (links: Record<LinkKind, Set<string>>) => new Set(LINKS.flatMap(({ kind }) => [...links[kind]])).size;
-  return { areas: [...areas].sort((a, b) => touching(b[1]) - touching(a[1]) || a[0].localeCompare(b[0])), silent };
+  const touching = (links: Record<LinkKind, Map<string, string>>) => new Set(LINKS.flatMap(({ kind }) => [...links[kind].keys()])).size;
+  return { areas: [...areas].sort((a, b) => touching(b[1]) - touching(a[1]) || a[0].localeCompare(b[0])), silent, unread };
 }
 
 function drawAreas(frame: SwarmFrame, rect: Rect, rows: readonly SwarmRow[]): void {
   const { grid, ctx, tone } = frame;
   const { theme } = ctx;
-  const context = ctx.inspectorData?.swarm?.context;
-  const { areas, silent } = codeAreas(rows, context);
+  const { areas, silent, unread } = codeAreas(rows, ctx.inspectorData?.swarm?.context);
   const x = rect.x + 1;
   const width = Math.max(0, rect.width - 2);
   const muted = tone(theme.styles.muted);
   const lines: { text: string; style: Style }[] = areas.flatMap(([area, links]) => [
     { text: sanitizeInlineText(area), style: tone(theme.styles.heading) },
     ...LINKS.filter(({ kind }) => links[kind].size > 0).map(({ kind, mark, style }) => ({
-      text: `  ${mark} ${`${kind}:`.padEnd(12)}${[...links[kind]].join(", ")}`, style: tone(theme.styles[style]),
+      text: `  ${mark} ${`${kind}:`.padEnd(12)}${[...links[kind].values()].join(", ")}`, style: tone(theme.styles[style]),
     })),
   ]);
-  if (areas.length === 0) lines.push({ text: context ? "No planned or observed file activity yet." : pendingText(ctx), style: muted });
+  if (areas.length === 0) lines.push({ text: unread ? pendingText(ctx) : "No planned or observed file activity yet.", style: muted });
   if (silent.length > 0) lines.unshift({ text: `no signal: ${silent.length} · ${silent.join(", ")}`, style: tone(theme.styles.needsYou) });
-  const legend = `Links: ${LINKS.map(({ kind, mark }) => `${mark} ${kind}`).join("   ")}${context ? "" : ` · reads and edits: ${pendingText(ctx)}`}`;
+  const legend = `Links: ${LINKS.map(({ kind, mark }) => `${mark} ${kind}`).join("   ")}${unread ? ` · reads and edits: ${pendingText(ctx)}` : ""}`;
   drawText(grid, x, rect.y, truncateWidth(legend, width), muted, width);
   drawRule(grid, x, rect.y + 1, width, tone(theme.styles.rule), "horizontal");
-  lines.slice(0, Math.max(0, rect.height - 2)).forEach(({ text, style }, index) => drawText(grid, x, rect.y + 2 + index, truncateWidth(text, width), style, width));
+  const room = Math.max(0, rect.height - 2), cut = lines.length - room + 1;
+  if (cut > 1) lines.splice(Math.max(0, room - 1), Infinity, { text: `… ${cut} more lines`, style: muted });
+  lines.slice(0, room).forEach(({ text, style }, index) => drawText(grid, x, rect.y + 2 + index, truncateWidth(text, width), style, width));
 }
 
 function drawLegend(frame: SwarmFrame, rect: Rect): void {

@@ -273,6 +273,7 @@ export class DetailLoader {
     slot.abort = abort;
     const settle = (data: object | null | undefined, error?: string) => {
       if (slot.abort !== abort) return;
+      abort.abort();
       if (data) slot.data = data;
       slot.error = data ? undefined : error ?? "The host returned no details.";
       slot.abort = undefined;

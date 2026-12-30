@@ -4,6 +4,7 @@ import type { SelectedTarget, WorkbenchState } from "../state/types.js";
 export interface SwarmTouches {
   readonly sessionId: string;
   readonly observable: boolean;
+  readonly complete?: boolean;
   readonly files: readonly { readonly path: string; readonly reads: number; readonly edits: number }[];
 }
 
@@ -35,25 +36,20 @@ const words = (status: string) => status.replaceAll("-", " ");
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
 const needsYou = (agents: readonly Agent[]) => agents.filter(agent => agent.state === "needs-you").length;
 
-export function projectScope(state: WorkbenchState) {
+export function projectFilter(state: WorkbenchState): (...repositories: (string | undefined)[]) => boolean {
   const filterId = state.board.projectFilterId;
-  const repositories = state.projects.find(project => project.id === filterId)?.repoProjectIds ?? [filterId];
-  const missions = new Set(state.board.snapshot.items.flatMap(item => item.kind === "mission" && item.groupId === filterId ? [item.id] : []));
-  return {
-    project: (projectId: string | undefined) => !filterId || (projectId !== undefined && repositories.includes(projectId)),
-    mission: (missionId: string) => !filterId || missions.has(missionId),
-  };
+  const members: readonly (string | undefined)[] = state.projects.find(project => project.id === filterId)?.repoProjectIds ?? [filterId ?? undefined];
+  return (...repositories) => !filterId || repositories.some(id => id !== undefined && members.includes(id));
 }
 
 export function shownSwarms(state: WorkbenchState, model: SwarmModel): Swarm[] {
-  const scope = projectScope(state);
+  const inProject = projectFilter(state);
   return model.live.flatMap((swarm): Swarm[] => {
     if (swarm.kind === "solo") {
-      const loose = swarm.loose.filter(agent => scope.project(agent.projectId));
+      const loose = swarm.loose.filter(agent => inProject(agent.projectId));
       return loose.length > 0 ? [{ ...swarm, loose }] : [];
     }
-    const shown = swarm.units.some(unit => scope.project(unit.projectId)) || (swarm.kind === "mission" && scope.mission(swarm.id));
-    return shown ? [swarm] : [];
+    return inProject(...swarm.units.map(unit => unit.projectId), ...(swarm.kind === "mission" ? swarm.repoProjectIds : [])) ? [swarm] : [];
   });
 }
 
@@ -86,8 +82,8 @@ function rowsOf(swarm: Swarm): SwarmRow[] {
 }
 
 export function swarmRows(state: WorkbenchState, model: SwarmModel): SwarmRow[] {
-  const scope = projectScope(state);
-  const held = model.held.filter(mission => scope.mission(mission.id)).map((mission): SwarmRow => ({
+  const inProject = projectFilter(state);
+  const held = model.held.filter(mission => inProject(...mission.repoProjectIds)).map((mission): SwarmRow => ({
     key: `mission:${mission.id}`, target: { kind: "mission", ids: [mission.id] }, title: mission.title, detail: `mission, ${mission.stopReason === "deadline" ? "stopped at time limit" : words(mission.status)}`,
     agents: [], waiting: 0, unmeasured: 0,
   }));
@@ -100,9 +96,9 @@ export function swarmRows(state: WorkbenchState, model: SwarmModel): SwarmRow[] 
 }
 
 export function quietRuns(state: WorkbenchState, model: SwarmModel): number {
-  const scope = projectScope(state);
+  const inProject = projectFilter(state);
   const older = state.board.projectFilterId ? 0 : model.quietOlder;
-  return model.quiet.filter(unit => scope.project(unit.projectId)).length + older;
+  return model.quiet.filter(unit => inProject(unit.projectId)).length + older;
 }
 
 export function selectedSwarmRow(state: WorkbenchState, rows: readonly SwarmRow[]): SwarmRow | undefined {

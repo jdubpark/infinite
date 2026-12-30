@@ -117,10 +117,10 @@ test("a session summary is kept while the host has no Brief status, and forgotte
 });
 
 test("a second refresh of one session waits until the first has ended", async t => {
-  let finish: (value: unknown) => void = () => {};
+  let finish: (value: unknown) => void = () => {}, answer: unknown = { state: "empty" };
   const ui = await openPanels(t, {
     view: { kind: "session", sessionId: SESSION.id, tab: "brief" },
-    get: path => path === `/sessions/${SESSION.id}` ? SESSION : path === status(SESSION.id) ? { state: "empty" } : path === write(SESSION.id) ? new Promise(resolve => { finish = resolve; }) : undefined,
+    get: path => path === `/sessions/${SESSION.id}` ? SESSION : path === status(SESSION.id) ? answer : path === write(SESSION.id) ? new Promise(resolve => { finish = resolve; }) : undefined,
   });
   await ui.shows("No Brief yet.");
   ui.send("r");
@@ -129,6 +129,7 @@ test("a second refresh of one session waits until the first has ended", async t 
   await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(ui.reads(write(SESSION.id)), 1);
   assert.equal(ui.state().statusMessage, "The host is still writing this Brief.");
+  answer = ready("The new reading.", "2026-12-16T12:00:00Z");
   finish(report("The new reading.", "2026-12-16T12:00:00Z"));
   await ui.shows("The new reading.", "Brief refreshed.");
   ui.send("r");

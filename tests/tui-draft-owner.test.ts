@@ -57,6 +57,7 @@ async function answerFirstThenDraftSecond(t: TestContext) {
   await shows("Wait for Monday");
   return {
     replies, shows, send, move,
+    screen: () => stdout.vt.text(),
     close: () => close(),
     restart: async () => { await close(); await start(); },
     useProject: (id: string) => { projectId = id; },
@@ -145,12 +146,13 @@ for (const refusal of [
     const ui = await retryUnconfirmedAnswer(t);
     const { requestId } = ui.posts()[0]!;
     ui.replies[1]!.refuse(refusal);
-    await ui.shows(refusal.message);
+    await ui.shows(`retry refused: ${refusal.message}`);
     ui.send("\r");
     await waitForCondition(() => ui.replies.length === 3);
     assert.deepEqual(ui.posts().map(post => post.requestId), [requestId, requestId, requestId]);
-    ui.replies[2]!.refuse(refusal);
-    await ui.shows(refusal.message);
+    ui.replies[2]!.refuse(new Error("Connection lost"));
+    ui.send("c");
+    await waitForCondition(() => ui.screen().includes("Enter retries") && !ui.screen().includes("retry refused"));
     await ui.restart();
     await ui.shows(`Delivery unconfirmed (req ${requestId.slice(0, 8)})`);
     ui.send("c\r");

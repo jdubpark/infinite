@@ -482,6 +482,37 @@ the host is waiting for. `pause` stops new searches and `resume` allows them aga
 See [Search and optimization relays](../README.md#search-and-optimization-relays)
 for the start conditions and `--optimization-relay`.
 
+## Project switches
+
+```sh
+infinite repo init --goal-metrics on|off
+infinite repo init --main-check on|off
+infinite repo init --frozen PATH,...|none
+```
+
+Run these in an enrolled checkout, or add `--project PROJECT_ID`. You can combine
+them. A setting that no flag names keeps its value.
+
+- `--goal-metrics` sets `objective.prompts` and `objective.register`, which a goal
+  needs for [metric criteria](teams.md#owner-criteria). It keeps
+  `objective.intentCheck` and `objective.evaluator` as they are. An evaluator that
+  you turned on yourself assesses new runs only while the register is on.
+- `--main-check on` starts the [main check](teams.md#main-check) and keeps saved
+  `minutes`. `off` removes the setting and its `minutes`.
+- `--frozen` replaces the list of [frozen paths](teams.md#frozen-paths). `none`
+  removes the list. Give 1 to 32 different files or folders relative to the
+  repository. A path that contains a comma needs
+  `PUT /api/projects/:id/team`.
+
+Before it writes, the command prints what follows from the change. A change to the
+objective settings or the frozen paths stops the project's active routines until
+you approve them again. The main check does not affect routines. When you turn the
+main check on, the command reminds you to audit the host's command launcher.
+
+A host that does not support a setting gets no write, and the command names the flag
+that needs a newer host. The host refuses every change while the project has
+unfinished work.
+
 ## Nanocode scout
 
 ```sh

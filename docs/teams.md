@@ -2534,7 +2534,7 @@ to block at its next cycle on an older host.
 
 An owner can give a goal criteria and correct them. Both need the project's objective switch. Without it, creation `criteria` and every correction answer `409` with `objective-prompts-off`, except a correction that holds only `assumption.set` or `rating.record` operations. The [assumption register](#assumption-register) switch controls those. No prompt, context file, run fingerprint, or routine digest changes.
 
-Turn the switch on in the project's team block:
+Turn the switch on with `infinite repo init --goal-metrics on`, which also turns on the [assumption register](#assumption-register). To turn it on alone, set the key in the project's team block:
 
 ```json
 "objective": { "prompts": "on" }
@@ -3356,11 +3356,12 @@ read the record, when the record of a cycle that pinned one is missing, or when
 it cannot rebuild the cycle's version. A goal that never had a record uses the
 project's list alone.
 
-The owner sets the key with `PUT /api/projects/:id/team`, and a rerun of `infinite
-repo init` keeps it. The host answers `409` with `project-busy` while the project
-has an unfinished team run, goal or handoff, a live session on the host, or a
-running synchronization, so set the key before the work starts. A paused or
-blocked run counts as unfinished. A team that a session started through a handoff
+The owner sets the key with `infinite repo init --frozen PATH,...` and removes it
+with `--frozen none`. `PUT /api/projects/:id/team` also sets it, and a rerun of
+`infinite repo init` without the flag keeps it. The host answers `409` with
+`project-busy` while the project has an unfinished team run, goal or handoff, a
+live session on the host, or a running synchronization, so set the key before the
+work starts. A paused or blocked run counts as unfinished. A team that a session started through a handoff
 keeps the project settings of that handoff. Setting or changing `frozen` changes
 the routine approval digest, so the project's active routines wait for the owner's
 approval again. An unset key keeps every stored digest valid.
@@ -4491,7 +4492,7 @@ Engage and release are idempotent by request ID. Engaging a scope that is alread
 
 ## Main check
 
-The main check tells the owner when a project's main branch starts failing and when it passes again. It is off by default. A project turns it on with `team.mainCheck` in its settings, for example `{ "mainCheck": { "minutes": 30 } }`. The `minutes` key is optional and limits each command to 1 to 240 minutes; without it, the host uses `teams.checkMinutes` and then 60 minutes. The setting has no default, so an unset key leaves every routine approval digest and handoff unchanged. A project that lets the team establish its own checks has no configured checks to run, so the setting is refused together with `establishChecks`.
+The main check tells the owner when a project's main branch starts failing and when it passes again. It is off by default. The owner turns it on with `infinite repo init --main-check on` and off with `--main-check off`. The project setting is `team.mainCheck`, for example `{ "mainCheck": { "minutes": 30 } }`. The `minutes` key is optional and limits each command to 1 to 240 minutes; without it, the host uses `teams.checkMinutes` and then 60 minutes. The setting has no default, so an unset key leaves every routine approval digest and handoff unchanged. A project that lets the team establish its own checks has no configured checks to run, so the setting is refused together with `establishChecks`.
 
 The setting acts only on a project that follows GitHub and has configured checks, on a host with a team workspace. For any other project the host never runs a main check, and the owner's read of the record says `runnable: false`. When the setting acts, the host runs the project's configured `setup` and `checks` at the newest head its mirror has received for the base branch. The run takes place in a disposable copy of that head, created the way a team run creates its workspace, and every command runs as the agent account, through the team's command prefix, as a team's checks are. The host checks the copy after each command. A copy that a command changed is recorded as an error, never as a result for main.
 

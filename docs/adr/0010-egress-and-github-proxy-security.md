@@ -35,6 +35,7 @@ Agent sessions and repository operations on the Ubuntu host require controlled o
 ### 2. GitHub credential proxy, receive-pack inspection, and `gh` broker (`scripts/github-proxy.mjs`, `scripts/github-app-client.mjs`, `scripts/github-app-refresh.mjs`)
 - **Grant verification and trusted files**:
   - Verifies `v2.<payload>.<mac>` grants via constant-time HMAC-SHA256 before parsing canonical base64url JSON; `v1` grants are refused as `grant-version` because `v2` introduced `project`.
+  - Both sides refuse unknown claims, and the proxy script is installed apart from the host release. The host therefore signs the optional `base` claim into a delivery grant unless `/health` answers without `grantBase: true`. A proxy that does not answer keeps the claim, so an outage cannot drop the check.
   - `readTrustedFile` checks every directory component up to `/` (no symlinks, trusted owner, non-group/world-writable) before opening with `O_NOFOLLOW` and verifying `fstat`. `upstream` defaults to `https://github.com`, allowing loopback only for tests.
 - **`git-receive-pack` inspection and forwarding**:
   - `ReceivePackInspector` incrementally parses `shallow` lines, the command list, optional push options, and the `PACK` header within fixed bounds (64 commands, 64 KiB command list, 512 KiB raw / 256 KiB decoded). Gzip streams are decoded one paused chunk at a time so network reads cannot outrun `zlib` limits.
@@ -46,7 +47,7 @@ Agent sessions and repository operations on the Ubuntu host require controlled o
 - **`gh` broker allowlist and PR target resolution (`createGhBroker`)**:
   - Only an explicit allowlist of `gh pr` subcommands and flags is accepted (blocking `--web`, `--editor`, `--body-file` paths, `--template`, `--recover`, `--fill`, `--jq` whose `$ENV` exposes `GH_TOKEN`, `--admin`, `--delete-branch`, `--auto`, and `--watch`).
   - Flag values resembling flags (`^--?[A-Za-z]`) must use `--flag=value`; all forwarded arguments pass as `--flag=value`.
-  - Write subcommands (`ready`, `comment`, `merge`) resolve the PR via `gh pr view` first, verify `!isCrossRepository` and head branch coverage in `claims.refs`, and rewrite the selector to the resolved PR number. Token values and grant text are excluded from audit logs and redacted from `gh` output.
+  - Write subcommands (`ready`, `comment`, `merge`) resolve the PR via `gh pr view` first, verify `!isCrossRepository` and head branch coverage in `claims.refs`, and rewrite the selector to the resolved PR number. When the grant has a `base` claim, `merge` also compares the PR's `baseRefName` with it, and `create` compares `--base`; a difference, or an answer from GitHub without a base, is `base-not-granted`. Token values and grant text are excluded from audit logs and redacted from `gh` output.
 - **Client and refresher invariants**:
   - `github-app-client.mjs` only validates grant syntax from `INFINITE_GITHUB_GRANT` (never reads the grant key) and supplies the session grant—never an installation token—when Git queries credentials for the proxy origin.
   - `github-app-refresh.mjs` runs `invalidateWorkflowOptOuts` before key loading or discovery so revoked `workflows: write` caches are deleted immediately; cache filenames are SHA-256 hashes of repository names, never provider-controlled strings.

@@ -14,16 +14,17 @@ operation on the server; this repository installs nothing.
 ## What a grant allows
 
 A grant names one project, one repository, a list of operations (`fetch`,
-`push`, `pr`, `merge`), the refs a push may update, and an expiry. The host signs
-it with HMAC-SHA256 using a key that only the host account and the proxy account
-can read. The proxy refuses an unsigned, altered, expired, or unknown-field grant,
+`push`, `pr`, `merge`), the refs a push may update, and an expiry. It can also
+name one base branch for pull requests. The host signs it with HMAC-SHA256 using
+a key that only the host account and the proxy account can read. The proxy
+refuses an unsigned, altered, expired, or unknown-field grant,
 and any grant format other than the current one (`v2`).
 
 | Session | Repository | Operations | Push refs |
 | --- | --- | --- | --- |
 | Session the owner started (the owner-only create and resume routes, including the paired native CLI) | the project's GitHub repository | fetch, push, pr, merge | `refs/heads/*` |
 | Any other session outside a team | the project's GitHub repository | fetch | none |
-| Team delivery member | the run's delivery repository | fetch, push, pr (+ merge when delivery mode is `merge`) | the run's head branch only |
+| Team delivery member | the run's delivery repository | fetch, push, pr (+ merge when delivery mode is `merge`); the grant names the base branch of the run's delivery policy | the run's head branch only |
 | Other team members | the run's repository | fetch | none |
 | Mission and permission coordinators | none | none | none |
 | Host mirror fetch | the project's repository | fetch | none, 15-minute grant |
@@ -55,6 +56,11 @@ The proxy enforces these rules on every request:
   `--match-head-commit`, and one of `--merge`, `--squash`, `--rebase`; `--admin`,
   `--auto`, and `--delete-branch` are refused. `gh api`, `gh run`, `gh issue`,
   and every other command are refused.
+- When the grant names a base branch, `create` needs that branch as `--base`, and
+  `merge` acts only on a pull request that targets it. The proxy reads the target
+  from GitHub just before the merge and refuses any other target, and an answer
+  without one, with `base-not-granted`. A grant without a base, such as the
+  owner's, has no such limit.
 - The agent never sees the installation token. The proxy strips the client's
   `Authorization`, refuses GitHub redirects, and redacts the token from `gh`
   output. Each request writes one JSON line to the journal without the token or
@@ -150,8 +156,8 @@ sudo systemctl enable --now infinite-github-proxy.service
 curl -s http://127.0.0.1:8417/health
 ```
 
-Expect `{"ok":true,"grantKey":"loaded","tokenCache":"agent-readable"}`. Nothing
-uses the proxy yet.
+Expect `{"ok":true,"grantKey":"loaded","tokenCache":"agent-readable","grantBase":true}`.
+Nothing uses the proxy yet.
 
 Rollback: `sudo systemctl disable --now infinite-github-proxy.service`, then
 remove the unit and its drop-in directory.
@@ -439,6 +445,17 @@ on, restore them with `sudo setfacl --restore=/root/github-token-acl-before.txt`
 - The proxy restarts on failure. While it is down, agents and host Git
   operations cannot reach GitHub; delivery waits and nothing falls back to the
   cache.
+- Update the proxy by installing `scripts/github-proxy.mjs` of the new release as
+  in step 2 and restarting the service. The host and the proxy can be updated in
+  either order. Before it launches a delivery, the host reads `/health`. A proxy
+  that answers without `"grantBase":true` would refuse a grant that names a base,
+  so the host leaves the base out, logs a warning, and that delivery's merge runs
+  without the base check. `doctor` then reports the proxy as `reachable, but it
+  cannot check the base branch of a merge`. When the proxy does not answer within
+  3 seconds, the host keeps the base in the grant.
+- After a return to a proxy script without `"grantBase":true`, that proxy refuses
+  the grants of deliveries that are already running with `grant-fields`. Later
+  deliveries get a grant without a base.
 - Rotate the grant key by installing a new key file with the same owner, mode,
   and directory, then restarting the proxy. The host reads the key for every grant it
   signs. Grants signed with the old key stop working, so restart running
@@ -448,6 +465,8 @@ on, restore them with `sudo setfacl --restore=/root/github-token-acl-before.txt`
 
 ## Limits
 
+- GitHub cannot bind a merge to a base branch, so a base that someone changes
+  between the proxy's lookup and the merge still receives the merge.
 - A push grant can still push any content, including a force push, to its own
   branches. Base-branch protection on GitHub stays necessary.
 - The proxy account holds one-hour installation tokens for every repository in

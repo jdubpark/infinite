@@ -530,7 +530,8 @@ repository; the operations fetch, push, pr, or merge; and the branches a push ma
 update. A session outside a team gets the owner's scope only when an owner-only
 route started it; any other caller gets fetch only. Team members other than
 delivery can only fetch, delivery can push and open or merge pull requests only
-for its own head branch, and coordinators get no grant. The grant key must be a
+for its own head branch and only into the base branch of the run's delivery
+policy, and coordinators get no grant. The grant key must be a
 root-owned file below root-owned directories, and the proxy reports the cache as
 closed to agents only after ruling out ACLs. The
 proxy refuses tags, deletions, other refs, and `gh` commands outside a

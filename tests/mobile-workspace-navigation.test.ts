@@ -422,7 +422,7 @@ describe("mobile workspace navigation", () => {
     t.after(() => accepted.resolve());
     await page.route(endpoint, async route => {
       await accepted.promise;
-      await route.fulfill({ json: { id: "new" } });
+      await route.fulfill({ json: { id: (route.request().postDataJSON() as { requestId: string }).requestId } });
     });
     const retry = page.waitForRequest(endpoint);
     await button("Retry").click();
@@ -577,7 +577,7 @@ describe("mobile workspace navigation", () => {
     await page.route("**/api/missions", async route => {
       sent++;
       await delayed.promise;
-      await route.fulfill({ json: { id: "new" } });
+      await route.fulfill({ json: { id: (route.request().postDataJSON() as { requestId: string }).requestId } });
     });
     await button("New mission").click();
     const objective = page.getByLabel("Mission objective");

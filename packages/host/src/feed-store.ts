@@ -14,6 +14,8 @@ import { feedRunIds, liveTeamPostKeysSince, readPostSourceInfo, removeFeedMateri
 export { feedGoalKey } from "./feed-retention.js";
 import { feedEntityId } from "./feed-projector.js";
 import { canonicalJson } from "./evidence/crypto.js";
+import type { OperationReceiptStore } from "./evidence/operation-receipts.js";
+import { assertFeedCachedIdentity, currentOperationReceiptMeta, recordFeedOperationInTx, type StoredOperationIdentity } from "./operation-receipt-helpers.js";
 import { HOUR_MS } from "./fuse/rules.js";
 import { countModelTurns, spendKey, type ModelTurn } from "./feed-spend.js";
 export { withFeedSpend } from "./feed-spend.js";
@@ -249,27 +251,29 @@ type RequestKey = ReturnType<typeof requestKey>;
 
 function match(key: RequestKey, existing?: { fingerprint: string }): void {
   if (existing && existing.fingerprint !== key.fingerprint) {
-    throw new FeedError("request-id-conflict", "The request ID was used with a different request.", 409);
+    throw new FeedError("request-conflict", "The request ID was used with a different request.", 409);
   }
 }
 
 function cached<T>(db: EvidenceDb, key: RequestKey): { response: T } | undefined {
-  const row = db.get<{ fingerprint: string; sealed: string }>(
-    "SELECT fingerprint, sealed FROM feed_requests WHERE request_id=?", key.id);
+  const row = db.get<{ fingerprint: string; sealed: string }>("SELECT fingerprint, sealed FROM feed_requests WHERE request_id=?", key.id);
   match(key, row);
-  const saved = row && db.open<{ response: T; removed?: boolean }>("feed_requests", key.id, row.sealed);
-  const prepared = !row ? meta<{ fingerprint: string; removed?: boolean }>(db, key.preparation) : undefined;
+  const saved = row && db.open<{ response: T; removed?: boolean; op?: StoredOperationIdentity }>("feed_requests", key.id, row.sealed);
+  const prepared = !row ? meta<{ fingerprint: string; removed?: boolean; op?: StoredOperationIdentity }>(db, key.preparation) : undefined;
   match(key, prepared);
+  assertFeedCachedIdentity(saved?.op ?? prepared?.op);
   if (saved?.removed || prepared?.removed) throw new FeedError("request-removed", "The work referenced by this request was deleted.", 410);
   return saved;
 }
 
-function saveResponse(tx: EvidenceTx, key: RequestKey, response: unknown): void {
+function saveResponse(tx: EvidenceTx, key: RequestKey, response: unknown, receipts?: OperationReceiptStore): void {
   if (response instanceof Promise) throw new TypeError("An atomic feed request must be synchronous.");
+  const op = currentOperationReceiptMeta();
   tx.run("INSERT INTO feed_requests (request_id, fingerprint, created_at, sealed) VALUES (?, ?, ?, ?)",
-    key.id, key.fingerprint, new Date().toISOString(), tx.seal("feed_requests", key.id, wire({ response })));
+    key.id, key.fingerprint, new Date().toISOString(), tx.seal("feed_requests", key.id, wire(op ? { response, op } : { response })));
   tx.run("DELETE FROM feed_requests WHERE rowid < (SELECT rowid FROM feed_requests ORDER BY rowid DESC LIMIT 1 OFFSET 999)");
   tx.run("DELETE FROM feed_meta WHERE meta_key=?", key.preparation);
+  recordFeedOperationInTx(tx, receipts, response);
 }
 
 function engine(db: EvidenceDb, runtime: FeedRuntime): FeedEngineState {
@@ -432,7 +436,9 @@ export class FeedStore {
   private retentionFailed = false;
   get retentionRevision() { return this.revision; }
   private transaction?: EvidenceTx;
+  private receipts?: OperationReceiptStore;
   private readonly inFlight = new Map<string, { fingerprint: string; done: Promise<void> }>();
+  useOperationReceipts(store: OperationReceiptStore) { this.receipts = store; }
 
   constructor(private readonly evidence: EvidenceStore, manager?: Pick<import("./manager.js").Manager, "observeDeletions">) {
     evidence.register({ ...feedModule, runIds: feedRunIds, deleteRun: (tx, run) => this.purge(tx, { run }) });
@@ -495,19 +501,14 @@ export class FeedStore {
       if (saved?.prepared) return saved.value;
       const value = prepare();
       if (value instanceof Promise) throw new TypeError("Preparing a feed request must be synchronous.");
-      setMeta(tx, key.preparation, wire({ fingerprint: key.fingerprint, prepared: true, value }));
+      const op = currentOperationReceiptMeta();
+      setMeta(tx, key.preparation, wire({ fingerprint: key.fingerprint, prepared: true, value, ...(op ? { op } : {}) }));
+      recordFeedOperationInTx(tx, this.receipts, null, "intent-pending");
       return value;
     });
   }
-
-  runIdempotent<T>(requestId: string, payload: unknown, fn: () => Promise<T> | T): Promise<T> {
-    return this.request(requestId, payload, fn, false);
-  }
-
-  runIdempotentAtomic<T>(requestId: string, payload: unknown, fn: () => T): Promise<T> {
-    return this.request<T>(requestId, payload, fn, true);
-  }
-
+  runIdempotent<T>(requestId: string, payload: unknown, fn: () => Promise<T> | T): Promise<T> { return this.request(requestId, payload, fn, false); }
+  runIdempotentAtomic<T>(requestId: string, payload: unknown, fn: () => T): Promise<T> { return this.request<T>(requestId, payload, fn, true); }
   completeRequest<T>(requestId: string, payload: unknown, finish: () => T): T {
     return this.write(tx => {
       const key = requestKey(tx, requestId, payload);
@@ -515,11 +516,10 @@ export class FeedStore {
       const prior = cached<T>(tx, key);
       if (prior) return prior.response;
       const response = finish();
-      saveResponse(tx, key, response);
+      saveResponse(tx, key, response, this.receipts);
       return response;
     });
   }
-
   private async request<T>(requestId: string, payload: unknown, fn: () => Promise<T> | T, atomic: boolean): Promise<T> {
     const key = this.read(db => requestKey(db, requestId, payload));
     const active = this.inFlight.get(key.id);
@@ -534,7 +534,8 @@ export class FeedStore {
         else {
           const reserved = this.write(tx => {
             if (cached(tx, key)) return false;
-            if (!meta(tx, key.preparation)) setMeta(tx, key.preparation, { fingerprint: key.fingerprint });
+            const op = currentOperationReceiptMeta();
+            if (!meta(tx, key.preparation)) setMeta(tx, key.preparation, wire({ fingerprint: key.fingerprint, ...(op ? { op } : {}) }));
             return true;
           });
           if (!reserved) return;

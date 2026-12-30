@@ -280,3 +280,36 @@ export function readEvents(
   }
   return { events, cursor: scanned, more: false };
 }
+
+export function verifyJournalContinuity(directory: string): void {
+  let entries: string[];
+  try {
+    entries = readdirSync(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    throw error;
+  }
+  const indices = entries
+    .filter(name => /^\d{10}\.journal$/.test(name))
+    .map(name => Number(name.slice(0, 10)))
+    .sort((a, b) => a - b);
+  for (let i = 0; i < indices.length; i++) {
+    if (indices[i] !== i) {
+      throw new Error(`Missing journal segment ${i}`);
+    }
+    const file = join(directory, `${String(i).padStart(10, "0")}.journal`);
+    const buf = readFileSync(file);
+    if (buf.length > 0 && buf[buf.length - 1] !== 0x0a) {
+      throw new Error(`Incomplete journal segment ${i}`);
+    }
+    if (i < indices.length - 1) {
+      let lineCount = 0;
+      for (let pos = 0; pos < buf.length; pos++) {
+        if (buf[pos] === 0x0a) lineCount++;
+      }
+      if (lineCount !== SEGMENT_SIZE) {
+        throw new Error(`Truncated journal segment ${i}`);
+      }
+    }
+  }
+}

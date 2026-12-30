@@ -14,14 +14,10 @@ import type {
 import { type Connection } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import {
-  answerFeedDecision,
-  createFeedPost,
-  engageFeedPost,
   getFeedProfiles,
   getFeedStatus,
   getFeedTimeline,
   isFeedUnsupported,
-  updateFeedArenaConfig,
 } from "./api";
 import {
   buildHandleIndex,
@@ -38,7 +34,6 @@ import {
   useFeedMe,
   useFeedRequestIds,
 } from "./useFeedShared";
-import { composeRequestKey, decisionRequestKey } from "./requestIds";
 
 export { useFeedNotifications, useFeedProfile, useFeedSearch, useFeedThread } from "./useFeedViews";
 
@@ -355,30 +350,23 @@ export function useFeedTimeline(connection: Connection, tab: FeedTab) {
 
   const engage = useCallback(
     async (postId: string, kind: FeedEngageKind, active?: boolean) => {
-      const key = `engage:${postId}:${kind}:${active === undefined ? "auto" : active ? "1" : "0"}`;
-      const requestId = requests.acquire(key);
       try {
-        const response = await engageFeedPost(connection, postId, { requestId, kind, active });
-        requests.release(key, requestId);
+        const response = await requests.engage(postId, kind, active);
         patchPostEverywhere(response.post);
         setError("");
         return response;
       } catch (err) {
-        requests.settleError(key, requestId, err);
         setError(formatFeedError(err, "Could not update engagement."));
         throw err;
       }
     },
-    [connection, patchPostEverywhere, requests],
+    [patchPostEverywhere, requests],
   );
 
   const answerDecision = useCallback(
     async (postId: string, input: { optionId?: string; text?: string; revision?: number }) => {
-      const key = decisionRequestKey(postId, input);
-      const requestId = requests.acquire(key);
       try {
-        const response = await answerFeedDecision(connection, postId, { requestId, ...input });
-        requests.release(key, requestId);
+        const response = await requests.answerDecision(postId, input);
         patchPostEverywhere(response.post);
         markOtherTabsDirty(tab);
         setError("");
@@ -386,23 +374,25 @@ export function useFeedTimeline(connection: Connection, tab: FeedTab) {
         void refreshStatus();
         return response;
       } catch (err) {
-        requests.settleError(key, requestId, err);
         if (isStaleFeedAction(err)) void fetchTab(tab, "silent");
         setError(formatFeedError(err, "Could not record decision answer."));
         throw err;
       }
     },
-    [connection, fetchTab, markOtherTabsDirty, patchPostEverywhere, requests, refreshStatus, tab],
+    [fetchTab, markOtherTabsDirty, patchPostEverywhere, requests, refreshStatus, tab],
   );
 
   const createPost = useCallback(
     async (input: Omit<FeedCreatePostRequest, "requestId">) => {
-      const mode = input.dispatchMode ?? "broadcast";
-      const key = composeRequestKey(input);
-      const requestId = requests.acquire(key);
       try {
-        const response = await createFeedPost(connection, { requestId, ...input, dispatchMode: mode });
-        requests.release(key, requestId);
+        const response = await requests.createPost(input);
+        if ("reconciled" in response) {
+          markOtherTabsDirty(tab);
+          setError("");
+          void fetchTab(tab, "silent");
+          void refreshStatus();
+          return response;
+        }
         const now = Date.now();
         setLocalEngine(response.engine);
         setEngineAt(now);
@@ -435,12 +425,11 @@ export function useFeedTimeline(connection: Connection, tab: FeedTab) {
         void refreshStatus();
         return response;
       } catch (err) {
-        requests.settleError(key, requestId, err);
         if (isStaleFeedAction(err)) void fetchTab(tab, "silent");
         throw err;
       }
     },
-    [connection, fetchTab, requests, refreshStatus, tab],
+    [fetchTab, markOtherTabsDirty, requests, refreshStatus, tab],
   );
 
   const profileAction = useCallback(
@@ -470,11 +459,8 @@ export function useFeedTimeline(connection: Connection, tab: FeedTab) {
 
   const updateArena = useCallback(
     async (input: Omit<FeedArenaConfigRequest, "requestId">) => {
-      const key = `arena:${input.speed ?? ""}:${input.triggerBurst ? "burst" : ""}:${input.topic ?? ""}`;
-      const requestId = requests.acquire(key);
       try {
-        const response = await updateFeedArenaConfig(connection, { requestId, ...input });
-        requests.release(key, requestId);
+        const response = await requests.updateArena(input);
         const now = Date.now();
         setLocalEngine(response.engine);
         setEngineAt(now);
@@ -483,12 +469,11 @@ export function useFeedTimeline(connection: Connection, tab: FeedTab) {
         else void refreshStatus();
         return response;
       } catch (err) {
-        requests.settleError(key, requestId, err);
         setError(formatFeedError(err, "Could not update arena settings."));
         throw err;
       }
     },
-    [connection, requests, refreshStatus, revalidate],
+    [requests, refreshStatus, revalidate],
   );
 
   const knownProfiles = useMemo(() => {

@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import { StyleSheet, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
 import * as Crypto from "expo-crypto";
-import { api, ApiError, connectionKey, type Connection, type Me } from "../../api/client";
+import { prepareOperation } from "@infinite/remote";
+import { api, connectionKey, dispatchPreparedOperation, type Connection, type Me } from "../../api/client";
+import { reconcileEntityCreate } from "../../api/operations";
 import { usePoll } from "../../api/usePoll";
 import { Button } from "../../components/Button";
 import { TopBar } from "../../components/Glass";
@@ -47,20 +49,49 @@ export function TeamCreate({ connection }: { connection: Connection }) {
   async function submit() {
     if (busy || !allowed) return;
     if (!pending && (!projectId || !selectedProvider)) return;
+    const isRetry = Boolean(pending);
     const request = pending ?? teamCreations.begin(machine, {
       requestId: Crypto.randomUUID(), projectId: projectId!, provider: selectedProvider!, useConfiguredLineup: lineupSelected,
       title: title.trim() || objective.trim().split("\n")[0].slice(0, 100), objective: objective.trim(),
     });
-    setRetrying(Boolean(pending));
+    setRetrying(isRetry);
     if (inFlight.has(request.requestId)) return;
     inFlight.add(request.requestId);
     setSending(true);
     try {
-      const team = await api<TeamView>(connection, "/teams", { body: request });
-      if (teamCreations.complete(machine, request.requestId, { id: team.id }) && mounted.current) router.replace({ pathname: "/team/[id]", params: { id: team.id, machine } });
-    } catch (error) {
-      const rejected = error instanceof ApiError && error.status >= 400 && error.status < 500;
-      teamCreations.fail(machine, request.requestId, `${(error as Error).message}${rejected ? " Correct the request and try again." : " Delivery is unconfirmed. Check Teams or retry the same request."}`, rejected);
+      const prepared = prepareOperation({
+        operationId: request.requestId,
+        action: "create",
+        method: "POST",
+        path: "/teams",
+        target: { kind: "team", id: request.requestId },
+        body: request,
+      });
+      if (isRetry) {
+        const reconciled = await reconcileEntityCreate<TeamView>(connection, "/teams", prepared);
+        if (reconciled.outcome === "settled") {
+          const id = reconciled.entity?.id ?? request.requestId;
+          if (teamCreations.complete(machine, request.requestId, { id }) && mounted.current) router.replace({ pathname: "/team/[id]", params: { id, machine } });
+          return;
+        }
+        if (reconciled.outcome === "superseded") {
+          teamCreations.fail(machine, request.requestId, `${reconciled.reason} Correct the request and try again.`, true);
+          return;
+        }
+        if (reconciled.outcome === "held") {
+          teamCreations.fail(machine, request.requestId, reconciled.reason, false);
+          return;
+        }
+      }
+      const disposition = await dispatchPreparedOperation<TeamView>(connection, prepared);
+      if (disposition.status === "succeeded") {
+        const team = disposition.data;
+        if (teamCreations.complete(machine, request.requestId, { id: team.id }) && mounted.current) router.replace({ pathname: "/team/[id]", params: { id: team.id, machine } });
+      } else if (disposition.status === "failed") {
+        teamCreations.fail(machine, request.requestId, `${disposition.message} Correct the request and try again.`, true);
+      } else {
+        teamCreations.fail(machine, request.requestId, `${disposition.message} Delivery is unconfirmed. Check Teams or retry the same request.`, false);
+      }
     } finally { inFlight.delete(request.requestId); if (mounted.current) setSending(false); }
   }
   return <View style={s.fill}>

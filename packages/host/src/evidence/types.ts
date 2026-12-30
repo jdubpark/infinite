@@ -24,6 +24,7 @@ export interface EvidenceTx extends EvidenceDb {
   run(sql: string, ...params: SQLInputValue[]): { changes: number; lastInsertRowid: number };
   exec(sql: string): void;
   seal(table: string, rowId: string, value: unknown): string;
+  afterCommit?(fn: () => void): void;
 }
 
 export interface EvidenceModule {
@@ -44,11 +45,25 @@ export type EvidenceStatus = {
   modules: Record<string, ModuleState>;
 };
 
+export type EffectTelemetryAgeStats = {
+  readonly count: number;
+  readonly p50: number;
+  readonly p95: number;
+  readonly p99: number;
+  readonly max: number;
+};
+
+export type EffectTelemetryData = {
+  readonly itemsTotal: Readonly<Record<string, Readonly<Record<string, number>>>>;
+  readonly ageSeconds: Readonly<Record<string, EffectTelemetryAgeStats>>;
+};
+
 export type EvidenceDescription = EvidenceStatus & {
   fileBytes: number;
   walBytes: number;
   events: number;
   counts: Record<string, number>;
+  effects?: EffectTelemetryData;
 };
 
 export type EvidenceErrorCode =

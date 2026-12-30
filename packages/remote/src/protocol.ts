@@ -41,11 +41,52 @@ export type RemoteTerminalCommand =
 export type RemoteTerminalEvent =
   | { type: "terminal-event"; streamId: string; message: Record<string, unknown> }
   | { type: "terminal-closed"; streamId: string; code: number };
+export type LiveTopicV1 = "sessions" | "teams" | `session/${string}`;
+export type LiveTopicV2 =
+  | LiveTopicV1
+  | "goals"
+  | "missions"
+  | `mission/${string}/progress`
+  | `blackboard/${string}`;
+export type LiveTopicCursor = number | string;
+export type LiveCursorMap = Readonly<Record<string, LiveTopicCursor>>;
+export type LiveResyncReason =
+  | "initial"
+  | "lagged"
+  | "payload-too-large"
+  | "policy-changed"
+  | "visibility-changed"
+  | "retention-gap"
+  | "host-restarted"
+  | "entity-deleted"
+  | "invalid-cursor";
+export interface MeCapabilitiesV2 {
+  readonly liveEvents?: 2;
+  readonly operationCorrelation?: 1;
+}
+export type RemoteEventsOpenV1 = {
+  type: "events-open";
+  id: string;
+  token: string;
+  topics: LiveTopicV1[];
+  after: number;
+};
+export type RemoteEventsOpenV2 = {
+  type: "events-open";
+  id: string;
+  token: string;
+  version: 2;
+  topics: LiveTopicV2[];
+  cursors?: LiveCursorMap;
+};
 export type RemoteEventsCommand =
-  | { type: "events-open"; id: string; token: string; topics: string[]; after: number }
+  | RemoteEventsOpenV1
+  | RemoteEventsOpenV2
   | { type: "events-close"; id: string; token: string; streamId: string };
 export type RemoteEventsEvent =
-  | { type: "events-event"; streamId: string; topic: string; data: unknown }
+  | { type: "events-event"; streamId: string; topic: string; data: unknown; cursor?: LiveTopicCursor }
+  | { type: "events-resync"; streamId: string; topic: string; reason: LiveResyncReason; cursor?: LiveTopicCursor }
+  | { type: "events-heartbeat"; streamId: string }
   | { type: "events-closed"; streamId: string; code: number; reason?: string };
 export interface CipherAead {
   encrypt(key: Uint8Array, nonce: Uint8Array, plaintext: Uint8Array, aad: Uint8Array): Uint8Array;
@@ -62,6 +103,69 @@ const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 const domain = "infinite-remote-v1";
 const tokenPattern = /^[\x21-\x7e]{32,200}$/;
 const noncePattern = /^[a-f0-9]{64}$/;
+const cursorTokenPattern = /^[A-Za-z0-9._:-]{1,256}$/;
+const sessionListCursorPattern = /^[A-Za-z0-9_-]{1,128}$/;
+const liveResyncReasonSet: ReadonlySet<string> = new Set<LiveResyncReason>([
+  "initial",
+  "lagged",
+  "payload-too-large",
+  "policy-changed",
+  "visibility-changed",
+  "retention-gap",
+  "host-restarted",
+  "entity-deleted",
+  "invalid-cursor",
+]);
+
+export function isLiveResyncReason(value: unknown): value is LiveResyncReason {
+  return typeof value === "string" && liveResyncReasonSet.has(value);
+}
+
+export function isLiveTopicV1(value: string): value is LiveTopicV1 {
+  if (value === "sessions" || value === "teams") return true;
+  return value.startsWith("session/") && UUID.test(value.slice("session/".length));
+}
+
+export function isLiveTopicV2(value: string): value is LiveTopicV2 {
+  if (isLiveTopicV1(value) || value === "goals" || value === "missions") return true;
+  if (value.startsWith("blackboard/")) return UUID.test(value.slice("blackboard/".length));
+  if (value.startsWith("mission/") && value.endsWith("/progress")) {
+    const id = value.slice("mission/".length, -"/progress".length);
+    return UUID.test(id);
+  }
+  return false;
+}
+
+export function canonicalLiveTopic<T extends LiveTopicV2>(topic: T): T {
+  return topic.toLowerCase() as T;
+}
+
+export function parseLiveTopicV1(value: string): LiveTopicV1 {
+  if (typeof value !== "string" || !isLiveTopicV1(value)) throw new Error("Invalid live topic");
+  return canonicalLiveTopic(value);
+}
+
+export function parseLiveTopicV2(value: string): LiveTopicV2 {
+  if (typeof value !== "string" || !isLiveTopicV2(value)) throw new Error("Invalid live topic");
+  return canonicalLiveTopic(value);
+}
+
+export function isValidLiveCursor(topic: LiveTopicV2, cursor: unknown): cursor is LiveTopicCursor {
+  if (topic.startsWith("session/")) {
+    return typeof cursor === "number" && Number.isSafeInteger(cursor) && cursor >= 0;
+  }
+  if (topic.startsWith("mission/")) {
+    return typeof cursor === "string" && cursorTokenPattern.test(cursor);
+  }
+  if (topic.startsWith("blackboard/")) {
+    return (typeof cursor === "number" && Number.isSafeInteger(cursor) && cursor >= 0)
+      || (typeof cursor === "string" && cursorTokenPattern.test(cursor));
+  }
+  if (topic === "sessions") {
+    return typeof cursor === "string" && sessionListCursorPattern.test(cursor);
+  }
+  return false;
+}
 
 export function systemRandomBytes(length: number): Uint8Array {
   if (!globalThis.crypto?.getRandomValues) throw new Error("Secure random bytes are unavailable on this device");

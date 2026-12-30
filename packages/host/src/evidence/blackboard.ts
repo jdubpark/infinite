@@ -1,9 +1,12 @@
+import { randomUUID } from "node:crypto";
+import { privateSearchAuthors } from "../team-search-visibility.js";
 import type { TeamMember, TeamRole, TeamRun } from "../team-types.js";
 import { compareBeforeSink, type PersistedProvenanceState, type ProvenanceAuthorityView, type SinkCheckResult } from "../authority/provenance.js";
 import { accumulateProvenance } from "../authority/egress-provenance.js";
 import type { EffectGate } from "../authority/effect-gate.js";
 import type { AuthorityLedger } from "../authority/ledger.js";
 import { sha256Canonical } from "../authority/types.js";
+import type { WorkChangeBus } from "../work-change-bus.js";
 import { canonicalJson } from "./crypto.js";
 import { ENTRY_KINDS, type EntryHead, type EntryKind, type HostEntry, type HostEntryKind } from "./entry-types.js";
 import { ENTRY_NOTICE, addressedHeads, entryDigest, type EntryDigest } from "./entry-reads.js";
@@ -52,12 +55,12 @@ import {
 import { hostEntry, hostEntryId, hostEntrySources } from "./host-entries.js";
 import { memberScopeOf } from "./member-entry.js";
 import type { EvidenceStore } from "./store.js";
-import { EvidenceError, type EvidenceModule } from "./types.js";
+import { EvidenceError, type EvidenceModule, type EvidenceTx } from "./types.js";
 
 export { MAX_DROPPED_TARGET_RECORDS, MAX_MEMBER_ENTRIES, MEMBER_COUNT_SQL, type MemberPostRecord, type MemberReadRecord } from "./blackboard-writes.js";
 
 export const BLACKBOARD_MODULE = "blackboard";
-export const BLACKBOARD_VERSION = 3;
+export const BLACKBOARD_VERSION = 4;
 export const BLACKBOARD_READ_VERSION = 2;
 export const MAX_HOST_BODY_BYTES = 1024 * 1024;
 export const MIRROR_BATCH = 64;
@@ -67,6 +70,14 @@ export const DEFAULT_TOMBSTONE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 100;
 const MAX_QUERY_KINDS = 8;
+
+export type BlackboardLiveWatermark = {
+  readonly runId: string;
+  readonly journalEpoch: string;
+  readonly headChangeSeq: number;
+  readonly visibilityGeneration: number;
+  readonly deleted?: true;
+};
 
 export type EntryQuery = { kinds?: EntryKind[]; taskId?: string; since?: number; limit?: number };
 export type EntryPage = { entries: EntryHead[]; cursor: number; more: boolean };
@@ -94,6 +105,7 @@ export type BlackboardOptions = {
   now?: () => number;
   syncScanRows?: number;
   syncResponseBytes?: number;
+  changeBus?: WorkChangeBus;
 };
 
 type Known = "stored" | "refused";
@@ -126,6 +138,10 @@ export class Blackboard {
   private readonly store: EvidenceStore;
   private readonly now: () => number;
   private readonly syncOptions: SyncExecutionOptions;
+  private readonly journalEpoch = randomUUID();
+  private readonly deletedRuns = new Set<string>();
+  private readonly lastVisibilityKeys = new Map<string, string>();
+  private changeBus?: WorkChangeBus;
   private readonly known = new Map<string, Map<string, Known>>();
   private readonly failedAt = new Map<string, number>();
   private readonly unreadAt = new Map<string, number>();
@@ -145,7 +161,58 @@ export class Blackboard {
       ...(options.syncScanRows === undefined ? {} : { scanRows: options.syncScanRows }),
       ...(options.syncResponseBytes === undefined ? {} : { responseBytes: options.syncResponseBytes }),
     };
+    this.changeBus = options.changeBus;
     store.register(this.storageModule());
+  }
+
+  useChangeBus(bus: WorkChangeBus): void {
+    this.changeBus = bus;
+  }
+
+  liveWatermark(runId: string, visibilityGeneration = 0): BlackboardLiveWatermark {
+    if (this.deletedRuns.has(runId)) {
+      return { runId, journalEpoch: this.journalEpoch, headChangeSeq: 0, visibilityGeneration, deleted: true };
+    }
+    if (!this.ready()) {
+      return { runId, journalEpoch: this.journalEpoch, headChangeSeq: 0, visibilityGeneration };
+    }
+    try {
+      const state = this.store.read(db => {
+        const entrySeq = db.get<{ seq: number }>("SELECT COALESCE(MAX(seq), 0) AS seq FROM entries WHERE run_id=?", runId)?.seq ?? 0;
+        const mark = db.get<{ change_seq: number; reset_seq: number }>(
+          "SELECT change_seq, reset_seq FROM blackboard_watermarks WHERE run_id=?",
+          runId,
+        );
+        return {
+          headChangeSeq: Math.max(entrySeq, mark?.change_seq ?? 0),
+          resetSeq: mark?.reset_seq ?? 0,
+        };
+      });
+      return {
+        runId,
+        journalEpoch: this.journalEpoch,
+        headChangeSeq: state.headChangeSeq,
+        visibilityGeneration: visibilityGeneration + state.resetSeq,
+      };
+    } catch {
+      return { runId, journalEpoch: this.journalEpoch, headChangeSeq: 0, visibilityGeneration };
+    }
+  }
+
+  noteVisibilityChange(runId: string, missionId?: string): void {
+    if (!this.ready()) return;
+    let changeSeq: number | undefined;
+    const written = this.store.tryWrite(tx => {
+      changeSeq = advanceWatermark(tx, runId, true);
+    });
+    if (written) {
+      this.changeBus?.publish({
+        kind: "blackboard",
+        runId,
+        ...(missionId ? { missionId } : {}),
+        ...(changeSeq === undefined ? {} : { changeSeq }),
+      });
+    }
   }
 
   mirror(run: TeamRun): boolean {
@@ -282,8 +349,10 @@ export class Blackboard {
       const orderedPosts = [...posts].sort((a, b) => a.seq - b.seq);
       const counts = { stored: 0, dropped: 0, invalid: 0, unresolvedSupersedes: 0 };
       const kept = new Set<number>();
+      let changeSeq: number | undefined;
       const written = this.store.tryWrite(tx => {
-        ingestMemberBatchInTx(tx, run, member, orderedPosts, reads, refusedIds, nowIso, counts, kept);
+        const res = ingestMemberBatchInTx(tx, run, member, orderedPosts, reads, refusedIds, nowIso, counts, kept);
+        if (res.insertedNew > 0) changeSeq = advanceWatermark(tx, run.id, res.superseded);
       });
       if (!written) {
         this.failedAt.set(run.id, time);
@@ -292,6 +361,14 @@ export class Blackboard {
       this.failedAt.delete(run.id);
       this.dropped += counts.dropped;
       this.invalid += counts.invalid;
+      if (counts.stored > 0) {
+        this.changeBus?.publish({
+          kind: "blackboard",
+          runId: run.id,
+          ...(run.missionId ? { missionId: run.missionId } : {}),
+          ...(changeSeq === undefined ? {} : { changeSeq }),
+        });
+      }
       return { result: "stored", ...counts, kept };
     } catch {
       return failed;
@@ -340,19 +417,23 @@ export class Blackboard {
     }
   }
 
-  withdraw(runId: string, entryId: string): "withdrawn" | "unchanged" | undefined {
+  withdraw(runId: string, entryId: string, onTx?: (tx: EvidenceTx, state: "withdrawn" | "unchanged" | undefined) => void): "withdrawn" | "unchanged" | undefined {
     this.requireReady();
     const nowIso = new Date(this.now()).toISOString();
-    const outcome: { value: "withdrawn" | "unchanged" | undefined } = { value: undefined };
+    const outcome: { value: "withdrawn" | "unchanged" | undefined; changeSeq?: number } = { value: undefined };
     const written = this.store.tryWrite(tx => {
       const row = tx.get<{ state: string; mission_id: string | null }>(
         "SELECT state, mission_id FROM entries WHERE run_id=? AND entry_id=?",
         runId,
         entryId,
       );
-      if (row === undefined) return;
+      if (row === undefined) {
+        onTx?.(tx, undefined);
+        return;
+      }
       if (row.state === "withdrawn") {
         outcome.value = "unchanged";
+        onTx?.(tx, "unchanged");
         return;
       }
       const updated = tx.run(
@@ -362,12 +443,22 @@ export class Blackboard {
       );
       if (updated.changes === 1) {
         recordEntryChange(tx, { runId, missionId: row.mission_id, entryId, op: "withdraw", at: nowIso });
+        outcome.changeSeq = advanceWatermark(tx, runId, true);
         outcome.value = "withdrawn";
+        onTx?.(tx, "withdrawn");
       } else {
         outcome.value = "unchanged";
+        onTx?.(tx, "unchanged");
       }
     });
     if (!written) throw new EvidenceError("unavailable", "The blackboard is unavailable.");
+    if (outcome.value === "withdrawn") {
+      this.changeBus?.publish({
+        kind: "blackboard",
+        runId,
+        ...(outcome.changeSeq === undefined ? {} : { changeSeq: outcome.changeSeq }),
+      });
+    }
     return outcome.value;
   }
 
@@ -692,6 +783,13 @@ export class Blackboard {
       this.known.set(runId, known);
     }
 
+    const visKey = privateSearchAuthors(run).map(a => `${a.memberId}:${a.revision ?? "*"}`).sort().join(",");
+    const prevVisKey = this.lastVisibilityKeys.get(runId);
+    if (prevVisKey !== undefined && prevVisKey !== visKey) {
+      this.noteVisibilityChange(runId, run.missionId);
+    }
+    this.lastVisibilityKeys.set(runId, visKey);
+
     const at = new Date(time).toISOString();
     const pending: PendingHostEntry[] = [];
     let builds = 0;
@@ -707,8 +805,10 @@ export class Blackboard {
     }
 
     if (pending.length > 0) {
+      let changeSeq: number | undefined;
       const written = this.store.tryWrite(tx => {
         for (const item of pending) insertHostEntryInTx(tx, item, at);
+        changeSeq = advanceWatermark(tx, runId, false);
       });
       if (!written) {
         this.failedAt.set(runId, time);
@@ -716,6 +816,12 @@ export class Blackboard {
       }
       this.failedAt.delete(runId);
       for (const item of pending) known.set(item.id, "stored");
+      this.changeBus?.publish({
+        kind: "blackboard",
+        runId,
+        ...(run.missionId ? { missionId: run.missionId } : {}),
+        ...(changeSeq === undefined ? {} : { changeSeq }),
+      });
     }
 
     return hostEntrySources(run).every(source => known.get(hostEntryId(runId, kindOf(source), source)) !== undefined) ? "done" : "more";
@@ -777,12 +883,19 @@ export class Blackboard {
       migrate: (tx, from) => migrateBlackboardSchema(tx, from),
       deleteRun: (tx, runId) => {
         deleteBlackboardRunInTx(tx, runId, new Date(this.now()).toISOString());
-        this.known.delete(runId);
-        this.failedAt.delete(runId);
-        this.unreadAt.delete(runId);
+        const finalize = () => {
+          this.known.delete(runId);
+          this.failedAt.delete(runId);
+          this.unreadAt.delete(runId);
+          this.lastVisibilityKeys.delete(runId);
+          this.deletedRuns.add(runId);
+          this.changeBus?.publish({ kind: "blackboard", runId });
+        };
+        if (tx.afterCommit) tx.afterCommit(finalize);
+        else finalize();
       },
       runIds: db => db.all<{ run_id: string }>(
-        "SELECT run_id FROM entries UNION SELECT run_id FROM member_scopes",
+        "SELECT run_id FROM entries UNION SELECT run_id FROM member_scopes UNION SELECT run_id FROM blackboard_watermarks",
       ).map(row => row.run_id),
       counts: db => ({
         entries: db.get<{ n: number }>("SELECT count(*) AS n FROM entries")?.n ?? 0,
@@ -805,6 +918,23 @@ function kindOf(source: string): HostEntryKind {
   return prefix as HostEntryKind;
 }
 
+function advanceWatermark(tx: EvidenceTx, runId: string, reset: boolean): number {
+  const entrySeq = tx.get<{ seq: number }>("SELECT COALESCE(MAX(seq), 0) AS seq FROM entries WHERE run_id=?", runId)?.seq ?? 0;
+  const existing = tx.get<{ change_seq: number; reset_seq: number }>(
+    "SELECT change_seq, reset_seq FROM blackboard_watermarks WHERE run_id=?",
+    runId,
+  );
+  const nextChange = Math.max((existing?.change_seq ?? 0) + 1, entrySeq);
+  const nextReset = (existing?.reset_seq ?? 0) + (reset ? 1 : 0);
+  tx.run(
+    "INSERT INTO blackboard_watermarks (run_id, change_seq, reset_seq) VALUES (?, ?, ?) "
+    + "ON CONFLICT(run_id) DO UPDATE SET change_seq=excluded.change_seq, reset_seq=excluded.reset_seq",
+    runId,
+    nextChange,
+    nextReset,
+  );
+  return nextChange;
+}
 function isRunShape(run: TeamRun): boolean {
   return typeof run === "object" && run !== null && typeof run.id === "string" && run.id.length > 0
     && Array.isArray(run.members) && Array.isArray(run.checks) && Array.isArray(run.steering)

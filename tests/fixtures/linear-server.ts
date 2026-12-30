@@ -59,6 +59,22 @@ export async function startLinearServer() {
         case "InfiniteLinearIssue":
           data = { issue: issues.get(variables.id) ?? [...issues.values()].find(issue => issue.identifier === variables.id) ?? null };
           break;
+        case "InfiniteLinearIssueLabels": {
+          const target = issues.get(variables.id);
+          data = {
+            issue: target
+              ? {
+                  labels: {
+                    nodes: [...(issueLabels.get(target.id) ?? [])]
+                      .map(id => labels.get(id))
+                      .filter((label): label is { id: string; name: string; team: { id: string } | null } => Boolean(label))
+                      .map(label => ({ id: label.id, name: label.name })),
+                  },
+                }
+              : null,
+          };
+          break;
+        }
         case "InfiniteLinearIssues": {
           const ids = variables.filter?.id?.in;
           if (!Array.isArray(ids)) throw new Error("Issue reconciliation requires canonical IDs");

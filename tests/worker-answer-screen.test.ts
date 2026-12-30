@@ -62,10 +62,11 @@ test("feedback is held back when a hook announces another request after the dial
   }), held);
 });
 
-for (const claimed of [false, true]) test(`feedback is ${claimed ? "held back when another device claims control after" : "typed after"} the answering device releases its lease`, { timeout: 30_000 }, async () => {
+for (const claimed of [false, true]) test(`feedback is ${claimed ? "held back when another device claims control after" : "typed after"} the answering device releases its lease before the dialog counts as closed`, { timeout: 30_000 }, async () => {
   assert.deepEqual(await answerFirst([dialog("npm run check"), ["> "]], { option: 1, text }, async (worker, leaseId, promptId) => {
-    await closed(worker, promptId);
+    await waitFor(() => worker.call({ op: "state", screen: true }), state => !state.screen.includes("Do you want to proceed?"));
     await worker.call({ op: "control", action: "release", actor: phone, leaseId });
+    assert.ok(!worker.events().some(event => event.data.kind === "prompt-closed" && event.data.promptId === promptId), "the dialog counted as closed before the release");
     if (claimed) await worker.call({ op: "control", action: "claim", actor: laptop });
-  }), claimed ? held : { first: ["delivered", "closed"], retry: ["delivered", "closed"], typed: `\x1b[200~${text}\x1b[201~\r` });
+  }, { 100: 1000 }), claimed ? held : { first: ["delivered", "closed"], retry: ["delivered", "closed"], typed: `\x1b[200~${text}\x1b[201~\r` });
 });

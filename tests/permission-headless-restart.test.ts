@@ -13,19 +13,21 @@ import { PermissionMeasurements } from "../packages/host/src/evidence/permission
 import { startHookServer } from "../packages/host/src/hooks.js";
 import { permissionChannelPath } from "../packages/host/src/ipc.js";
 import { permissionAgentConfigSchema } from "../packages/host/src/permission-agent-config.js";
+import type { PermissionAgentServices } from "../packages/host/src/permission-agent-types.js";
 import { PermissionDelegationService } from "../packages/host/src/permission-delegation.js";
-import { CLASS_CHECK_MS, DECIDE_MS, channelCall, channelToken, type ChannelReply, type ChannelRequest } from "../packages/host/src/permission-headless.js";
+import { CLASS_CHECK_MS, DECIDE_MS, channelCall, channelToken, deferredCallOpen, type ChannelReply, type ChannelRequest } from "../packages/host/src/permission-headless.js";
 import { requesterNotice } from "../packages/host/src/permission-policy.js";
 import { pilotDigest } from "../packages/host/src/permission-replay.js";
 import { ProjectGroupService } from "../packages/host/src/project-groups.js";
 import { createApp } from "../packages/host/src/server.js";
 import { assignment } from "../packages/host/src/team-kernel.js";
 import type { TeamPermissionDecision } from "../packages/host/src/team-types.js";
+import type { Session } from "../packages/host/src/types.js";
 import { writeSealed } from "../packages/host/src/vault.js";
 import { fakePipeline } from "./headless-rig.js";
 import { apiClient, waitFor } from "./helpers.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
-import { workerRig, decides, raise, hostRig } from "./headless-channel-rig.js";
+import { bash, workerRig, decides, raise, hostRig } from "./headless-channel-rig.js";
 
 type Worker = ReturnType<typeof workerRig>;
 const unavailable = { decision: "deny", reason: requesterNotice("unavailable") };
@@ -74,7 +76,7 @@ test("a call is asked again for at most 4 s while the host is away or not ready,
     } });
     if (op === "resume") await answered(w);
     assert.deepEqual(await (op === "decide" ? w.request(production) : w.check(production)), unavailable);
-    assert.ok(attempts.at(-1)!.at > 3_000 && attempts.at(-1)!.at <= 4_000, `${op}: ${JSON.stringify(attempts)}`);
+    assert.equal(attempts.at(-1)!.at, 3_900, `${op}: the last attempt uses the rest of the window`);
     for (const { at, timeout } of attempts) assert.equal(timeout, (op === "decide" ? DECIDE_MS : CLASS_CHECK_MS) - at);
     assert.equal(w.records.at(-1)?.decision, op === "resume" ? "withheld" : undefined);
   }
@@ -116,15 +118,67 @@ test("a request is sent once when it may have reached the host, cannot connect a
   } finally { server.close(); h.done(); }
 });
 
+test("a retry stops once another call waits for the owner, and nothing permissive decided meanwhile is returned", async () => {
+  const w: Worker = workerRig([failed("ECONNREFUSED", "connect"), owner, allowed], {
+    sleep: async () => { assert.equal((await w.check(production)).decision, "defer"); },
+  });
+  assert.deepEqual(await raise(w, "make safe-build"), unavailable);
+  assert.deepEqual([decides(w).length, w.channel.exited(0)], [1, true]);
+  for (const [route, reply] of [["request", allowed], ["request", { result: "not-served" }], ["check", { result: "none" }], ["resume", { result: "ok" }]] as Array<[string, ChannelReply]>) {
+    const late = Promise.withResolvers<ChannelReply>(), r = workerRig(route === "resume" ? [owner, owner] : [late.promise, owner]);
+    r.answerResume(late.promise);
+    if (route === "resume") await answered(r);
+    const answer = route === "request" ? raise(r, "make safe-build") : route === "check" ? r.pre("ls", "toolu_0") : r.check(production);
+    assert.equal((await r.pre("deploy staging", "toolu_2")).decision, "defer");
+    late.resolve(reply);
+    assert.deepEqual(await answer, route === "resume" ? { decision: "allow" } : unavailable, `${route}: only the owner's own allow is still returned`);
+    assert.equal(sent(r).at(-1), reply === allowed ? "refusal" : route === "resume" ? "receipt" : "intent", route);
+  }
+});
+
+test("an owner's allow is not recorded as delivered when the session's status cannot be written", async () => {
+  let full = false;
+  const w = workerRig([owner], { publish: () => { if (full) throw failed("ENOSPC", "write"); } });
+  await answered(w);
+  full = true;
+  await assert.rejects(w.check(production), /ENOSPC/);
+  assert.deepEqual([w.records.at(-1)?.event, sent(w)], ["answer", ["intent", "intent"]]);
+  assert.equal(deferredCallOpen(() => ({ events: w.records.map(data => ({ data: { permissionChannel: data } })) as never, cursor: 0, more: false })), true);
+  assert.deepEqual(await w.check(production), { decision: "deny", reason: requesterNotice("needs-owner") });
+});
+
+test("an agent that is not ready takes no call of an admitted session, and only a project without delegation is left to the provider", async () => {
+  const unserved = (reason: "not-ready" | "not-covered") => ({
+    serves: () => ({ served: false as const, reason }), decide: async () => ({ kind: "not-served" as const, reason }),
+  });
+  const team = { runId: "run-1", memberId: "member-1", revision: 1, role: "implementer" } as NonNullable<Session["team"]>;
+  const closed = { team, teamLive: () => false, delivery: { active: () => false } as unknown as PermissionAgentServices["delivery"] };
+  for (const [pipeline, result, resume, extra] of [
+    [undefined, "not-ready", "not-ready"],
+    [fakePipeline({ serves: unserved("not-ready").serves }).pipeline, "not-ready", "not-ready"],
+    [fakePipeline().pipeline, "not-ready", "not-ready", closed],
+    [fakePipeline({ decide: unserved("not-ready").decide }).pipeline, "not-ready", "withheld"],
+    [fakePipeline({ decide: unserved("not-covered").decide }).pipeline, "not-served", "withheld"],
+    [fakePipeline(unserved("not-covered")).pipeline, "not-served", "withheld", closed],
+  ] as Array<[PermissionAgentServices["pipeline"], string, string, typeof closed?]>) {
+    const h = hostRig(pipeline, { channel: true }, extra), call = bash("deploy production");
+    try {
+      assert.deepEqual(await h.ask({ op: "class", call }), { result });
+      assert.deepEqual(await h.ask({ op: "decide", call, requestId: `headless:${h.session.id}:toolu_1` }), { result });
+      assert.equal((await h.ask({ op: "resume", call, sessionRoot: h.session.cwd })).result, resume);
+    } finally { h.done(); }
+  }
+});
+
 test("a delivery that finds no host is not sent again, so it cannot arrive after a newer one", async () => {
   const w = workerRig([], { now: Date.now, call: async (_socket, request) => {
     w.requests.push(request);
     if (request.op === "delivery") throw failed("ECONNREFUSED", "connect");
-    return owner;
+    return allowed;
   } });
-  assert.equal((await w.check(production)).decision, "defer");
+  assert.deepEqual(await w.request(production), { decision: "allow" });
   await delay(250);
-  assert.deepEqual(sent(w), ["intent"]);
+  assert.deepEqual(sent(w), ["receipt"]);
 });
 
 test("a verdict for a hook that left while the worker was stalled is recorded as never returned", async () => {
@@ -133,6 +187,7 @@ test("a verdict for a hook that left while the worker was stalled is recorded as
       .end(process.argv[2], () => setTimeout(() => process.exit(0), 50));`;
   for (const { route, reply, option } of [
     { route: "check", reply: owner }, { route: "request", reply: allowed }, { route: "check", reply: owner, option: 0 }, { route: "check", reply: owner, option: 1 },
+    { route: "request", reply: failed("ECONNREFUSED", "connect") },
   ]) {
     const w = workerRig([reply]), name = `${route} ${option}`;
     if (option !== undefined) await answered(w, option);
@@ -145,7 +200,8 @@ test("a verdict for a hook that left while the worker was stalled is recorded as
     try {
       execFileSync(process.execPath, ["-e", leave, `${hooks.url}/permission-${route}/${w.channel.run}`, JSON.stringify(production)]);
       assert.deepEqual(await answer.promise, unavailable, name);
-      assert.deepEqual(sent(w), option === undefined ? ["refusal"] : ["intent", "intent", "refusal"], name);
+      assert.deepEqual(sent(w), reply instanceof Error ? [] : option === undefined ? ["refusal"] : ["intent", "intent", "refusal"], name);
+      assert.equal(decides(w).length, route === "request" ? 1 : 0, "a hook that left is not asked for again");
       assert.equal(w.records.at(-1)?.reason, option === undefined ? undefined : "hook-left", name);
       assert.equal(w.channel.exited(0), false, `${name} leaves nothing for the owner to answer`);
     } finally { hooks.close(); }
@@ -208,6 +264,10 @@ function restartRig(t: TestContext) {
   return {
     f, socket, checked,
     worker: () => workerRig([], { sessionId: id, token: channelToken(f.key, id), socket, call: channelCall, now: Date.now }),
+    refused: async (command: string) => {
+      for (const extra of [{ op: "class" }, { op: "resume", sessionRoot: member.cwd }])
+        assert.deepEqual(await channelCall(socket, { v: 1, sessionId: id, token: channelToken(f.key, id), call: bash(command), ...extra } as ChannelRequest, 1_000), { result: "not-ready" });
+    },
     unfenced: () => { f.run.permissionDecisions = [decision]; f.writeTeam({ unfencedAnswers: [decision.id] }); },
     api: async (path: string, body?: object) => {
       const reply = await apiClient(`http://127.0.0.1:${f.config.port}`, { owner: token, controller: token, viewer: token })(path, "owner", body);
@@ -236,19 +296,13 @@ function restartRig(t: TestContext) {
   };
 }
 
-test("a call made while the host restarts waits for the reviewer check and reaches its restored run before any team step", { timeout: 60_000 }, async t => {
+test("a call made while the host restarts is not taken before the reviewer check ends, and then reaches its restored run", { timeout: 60_000 }, async t => {
   const r = restartRig(t);
   try {
-    await r.start();
-    await r.stop();
-    writeFileSync(r.checked, "");
-    await delay(500);
-    assert.equal(existsSync(r.socket), false, "a host that stopped during its reviewer check never opens the channel");
-    rmSync(r.checked);
     const answer = r.worker().pre("cat ~/.ssh/id_ed25519", "toolu_1");
     await r.start();
-    await delay(200);
-    assert.equal(existsSync(r.socket), false, "the channel stays closed until the host knows whether its reviewers work");
+    await waitFor(async () => existsSync(r.socket), open => open);
+    await r.refused("cat ~/.ssh/id_ed25519");
     writeFileSync(r.checked, "");
     assert.equal((await answer).decision, "defer", "the restored run's call waits for the owner");
   } finally { await r.close(); }
@@ -256,6 +310,7 @@ test("a call made while the host restarts waits for the reviewer check and reach
 
 test("a restored run's calls are not decided before an older coordinator answer is fenced", { timeout: 90_000 }, async t => {
   const r = restartRig(t);
+  const logged = async (path: string) => JSON.stringify((await r.api("/permissions/log")).entries).includes(path);
   const approved = async (command: string) => {
     const w = r.worker();
     assert.equal((await w.pre(command, "toolu_owner")).decision, "defer");
@@ -275,7 +330,9 @@ test("a restored run's calls are not decided before an older coordinator answer 
     await r.start(() => { fences++; return fence.promise; });
     const calls = [first(), r.worker().pre("cat ~/.aws/credentials", "toolu_2"), raise(r.worker(), "cat ~/.aws/credentials")] as const;
     for (const call of calls) void call.finally(() => { settled++; });
-    await delay(1_000);
+    await waitFor(async () => fences, count => count > 0);
+    await r.refused("cat ~/.aws/credentials");
+    assert.equal(await logged(".aws/credentials"), false, "the host decides nothing while a fence is open");
     assert.deepEqual([settled, fences], [0, 1], "every call is asked again while one fence is open");
     fence.resolve("invalidated");
     const [resumed, checked, requested] = await Promise.all(calls);
@@ -291,9 +348,7 @@ test("a restored run's calls are not decided before an older coordinator answer 
     const tried = fences;
     await delay(1_500);
     assert.equal(fences, tried, "the calls leave no queue of fence attempts behind");
-    const { entries } = await r.api("/permissions/log");
-    assert.ok(JSON.stringify(entries).includes(".aws/credentials"));
-    assert.equal(JSON.stringify(entries).includes(".netrc"), false, "the host decided nothing for a call that it was not ready to take");
+    assert.deepEqual([await logged(".aws/credentials"), await logged(".netrc")], [true, false], "the host decided nothing for a call that it was not ready to take");
   } finally { await r.close(); }
 });
 

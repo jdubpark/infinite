@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { HeadlessPermissionChannel, channelToken, type ChannelReply } from "../packages/host/src/permission-headless.js";
 import { HeadlessChannelWorker, type ChannelWorkerHost } from "../packages/host/src/permission-headless-worker.js";
-import type { PermissionPipeline } from "../packages/host/src/permission-agent-types.js";
+import type { PermissionAgentServices, PermissionPipeline } from "../packages/host/src/permission-agent-types.js";
 import type { Session } from "../packages/host/src/types.js";
 
 export function workerRig(replies: Array<ChannelReply | Error | Promise<ChannelReply>>, overrides: Partial<ChannelWorkerHost> = {}) {
@@ -50,13 +50,13 @@ export const decides = (w: ReturnType<typeof workerRig>) =>
 export const raise = (w: ReturnType<typeof workerRig>, command: string, extra: Record<string, unknown> = {}, run?: string) =>
   w.request({ hook_event_name: "PermissionRequest", tool_name: "Bash", tool_input: { command }, ...extra }, run);
 
-export function hostRig(pipeline: PermissionPipeline, headless: Session["headless"] = { channel: true },
-  extra: { team?: Session["team"]; teamLive?: (session: Session) => boolean } = {}) {
+export function hostRig(pipeline: PermissionPipeline | undefined, headless: Session["headless"] = { channel: true },
+  extra: { team?: Session["team"]; teamLive?: (session: Session) => boolean; delivery?: PermissionAgentServices["delivery"] } = {}) {
   const root = realpathSync(mkdtempSync("/tmp/inf-headless-host-"));
   const key = randomBytes(32);
   const session = { id: randomUUID(), projectId: "rehearsal", provider: "claude", cwd: root, title: "T", initialPrompt: "do it", headless, ...(extra.team ? { team: extra.team } : {}) } as Session;
   const channel = new HeadlessPermissionChannel({
-    key, runDir: root, services: { pipeline },
+    key, runDir: root, services: { pipeline, delivery: extra.delivery },
     sessions: { meta: () => ({ session }), list: async () => [{ id: session.id, status: "running", headless }] },
     ...(extra.teamLive ? { teamLive: extra.teamLive } : {}),
     ...(extra.team ? { teamTask: () => ({ title: "Team task", text: "Run objective" }) } : {}),

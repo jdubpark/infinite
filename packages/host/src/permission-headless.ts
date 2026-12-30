@@ -372,13 +372,13 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
       this.pipeline()?.recordDelivery(request.decisionId, request.kind, request.detail === undefined ? undefined : bounded(request.detail, 500));
       return { result: "recorded" };
     }
-    if (session.team && this.options.teamSettled?.(session.team.runId) === false) return { result: "not-ready" };
+    const pipeline = this.pipeline(), served = pipeline?.serves(session.projectId);
+    const ready = served?.served ? !session.team || this.options.services.delivery?.active?.() !== false : served?.reason === "not-covered";
+    if (session.headless?.channel && !ready || session.team && this.options.teamSettled?.(session.team.runId) === false) return { result: "not-ready" };
     if (request.op === "resume") return this.resumable(session, request);
     const call = validCall((request as { call?: unknown }).call);
     if (!call || (request.op !== "class" && request.op !== "decide")) throw new Error("invalid");
-    const pipeline = this.pipeline();
-    if (!session.headless?.channel || !pipeline) return { result: "not-served" };
-    if (!pipeline.serves(session.projectId).served || !this.teamServed(session)) return { result: "not-served" };
+    if (!session.headless?.channel || !pipeline || !served?.served || !this.teamServed(session)) return { result: "not-served" };
     const task = headlessTask(session, this.options.teamTask);
     if (!task) return { result: "not-served" };
     if (request.op === "class") {
@@ -387,7 +387,7 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
       if (!match) return { result: "none" };
       let outcome;
       try { outcome = await pipeline.decide(built); } catch { outcome = undefined; }
-      if (outcome?.kind === "not-served") return { result: "not-served" };
+      if (outcome?.kind === "not-served") return { result: outcome.reason === "not-ready" ? "not-ready" : "not-served" };
       if (outcome?.kind === "held") return { result: "deny", code: "unavailable", notice: requesterNotice("unavailable") };
       if (outcome?.kind === "owner")
         return { result: "owner", interruptClass: outcome.interruptClass, rule: match.rule, sessionRoot: built.requester.sessionRoot, ...this.issued(outcome.decisionId, session.id) };
@@ -400,7 +400,7 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
     let outcome;
     try { outcome = await pipeline.decide(built, { signal: AbortSignal.timeout(DECIDE_MS - 5_000) }); }
     catch { return { result: "deny", code: "unavailable", notice: requesterNotice("unavailable") }; }
-    if (outcome.kind === "not-served") return { result: "not-served" };
+    if (outcome.kind === "not-served") return { result: outcome.reason === "not-ready" ? "not-ready" : "not-served" };
     if (outcome.kind === "held") return { result: "deny", code: "unavailable", notice: requesterNotice("unavailable") };
     if (outcome.kind === "undeliverable")
       return { result: "deny", code: "needs-owner", notice: requesterNotice("needs-owner"), interruptClass: "undeliverable" };

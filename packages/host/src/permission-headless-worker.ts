@@ -57,6 +57,7 @@ const clean = (text: string, limit: number) => text.replace(/[\x00-\x08\x0b-\x1f
 const callKey = (call: ChannelCall, inputHash: string) => `${call.agentId ?? ""}\n${call.toolName}\n${inputHash}`;
 export const OPEN_CALL_KEYS = 4096;
 const RETRY_MS = 4_000;
+const WAKE_MARGIN_MS = 100;
 const HOOK_MARGIN_MS = 2_000;
 
 type HostRequest = ChannelRequest extends infer R ? R extends ChannelRequest ? Omit<R, "v" | "sessionId" | "token"> : never : never;
@@ -127,18 +128,20 @@ export class HeadlessChannelWorker {
     return (this.host.call ?? channelCall)(this.host.socket, { v: 1, sessionId: this.host.sessionId, token: this.host.token, ...request } as ChannelRequest, timeoutMs);
   }
 
-  private async ask(request: HostRequest, timeoutMs: number): Promise<ChannelReply> {
-    const start = this.clock(), run = String(this.runs);
+  private async ask(request: HostRequest, timeoutMs: number, waits: () => Promise<boolean>): Promise<ChannelReply> {
+    const start = this.clock(), spent = () => this.clock() - start;
     for (let backoff = 100; ; backoff = Math.min(500, backoff * 2)) {
       try {
-        const reply = await this.send(request, timeoutMs - (this.clock() - start));
+        const reply = await this.send(request, timeoutMs - spent());
         if (reply.result !== "not-ready") return reply;
       } catch (error) { if (!neverConnected(error)) throw error; }
-      const next = this.clock() - start + backoff;
-      if (next <= RETRY_MS) await (this.host.sleep ?? delay)(backoff);
-      if (Math.max(next, this.clock() - start) > RETRY_MS || this.stale(run)) throw new Error("The permission channel is not ready");
+      const left = RETRY_MS - WAKE_MARGIN_MS - spent();
+      if (left > 0) await (this.host.sleep ?? delay)(Math.min(backoff, left));
+      if (left <= 0 || spent() > RETRY_MS || !await waits() || request.op !== "resume" && this.deferred) throw new Error("The permission channel is not ready");
     }
   }
+
+  private overtaken(reply: ChannelReply) { return this.deferred !== undefined && ["none", "not-served", "allow"].includes(reply.result); }
 
   private delivery(issued: Partial<IssuedDecision> | undefined, kind: PermissionDelivery["kind"], detail: string) {
     if (!issued?.decisionId || !issued.deliveryKey) return;
@@ -148,7 +151,7 @@ export class HeadlessChannelWorker {
   private deny(code: RejectCode): ChannelAnswer { return { decision: "deny", reason: requesterNotice(code) }; }
 
   private late(reply: ChannelReply, run: string | undefined): ChannelAnswer {
-    const cause = this.stale(run) ? "the provider run that made the call ended" : "the hook that made the call stopped waiting";
+    const cause = this.stale(run) ? "the provider run that made the call ended" : this.overtaken(reply) ? "another call began to wait for the owner" : "the hook that made the call stopped waiting";
     this.delivery("decisionId" in reply ? reply : undefined, "refusal", `Headless: ${cause} while the call was decided; the verdict never reached the call, which was denied as unavailable.`);
     return this.deny("unavailable");
   }
@@ -190,7 +193,7 @@ export class HeadlessChannelWorker {
   }
 
   async check(body: unknown, run: string | undefined): Promise<ChannelAnswer> {
-    const arrived = this.clock();
+    const arrived = this.clock(), waits = () => this.waits("check", body, run, arrived);
     if (this.stale(run)) return this.deny("unavailable");
     const call = readCall(body);
     if (!call) return this.deny("unavailable");
@@ -204,17 +207,17 @@ export class HeadlessChannelWorker {
       this.deferred = undefined;
       const changed = deferred.tool !== call.toolName || deferred.inputHash !== inputHash;
       const settle = (decision: string, kind: PermissionDelivery["kind"], detail: string, answer: ChannelAnswer) => {
+        this.host.publish(this.view());
         this.host.record({ event: "delivered", callId: deferred.callId, decision });
         this.delivery(deferred.issued, kind, detail);
-        this.host.publish(this.view());
         return answer;
       };
       let reply: ChannelReply | undefined;
       if (!changed && deferred.answer.decision === "allow" && deferred.sessionRoot) {
-        try { reply = await this.ask({ op: "resume", sessionRoot: deferred.sessionRoot, ...(deferred.issued ?? {}), call }, CLASS_CHECK_MS); }
+        try { reply = await this.ask({ op: "resume", sessionRoot: deferred.sessionRoot, ...(deferred.issued ?? {}), call }, CLASS_CHECK_MS, waits); }
         catch { reply = undefined; }
       }
-      if (!await this.waits("check", body, run, arrived)) {
+      if (!await waits()) {
         this.retireCall(this.stale(run) ? "resume-ended" : "hook-left", deferred);
         return this.deny("unavailable");
       }
@@ -229,9 +232,9 @@ export class HeadlessChannelWorker {
     }
     if (deferred) return this.pending(call.toolName);
     let reply: ChannelReply;
-    try { reply = await this.ask({ op: "class", call }, CLASS_CHECK_MS); }
+    try { reply = await this.ask({ op: "class", call }, CLASS_CHECK_MS, waits); }
     catch { return this.deny("unavailable"); }
-    if (!await this.waits("check", body, run, arrived)) return this.late(reply, run);
+    if (!await waits() || this.overtaken(reply)) return this.late(reply, run);
     if (reply.result === "not-served" || reply.result === "none") {
       this.leftOpen(callKey(call, inputHash), call.toolUseId);
       return { decision: "none" };
@@ -266,7 +269,7 @@ export class HeadlessChannelWorker {
   }
 
   async request(body: unknown, run: string | undefined): Promise<ChannelAnswer> {
-    const arrived = this.clock();
+    const arrived = this.clock(), waits = () => this.waits("request", body, run, arrived);
     if (this.stale(run)) return this.deny("unavailable");
     const call = readCall(body);
     if (!call) return this.deny("unavailable");
@@ -277,9 +280,9 @@ export class HeadlessChannelWorker {
     const requestId = `headless:${this.host.sessionId}:${callId ?? `${this.requestPrefix}${++this.requests}-${inputHash.slice(0, 24)}`}`;
     const forwarded: ChannelCall = { toolName: call.toolName, toolInput: call.toolInput, ...(callId ? { toolUseId: callId } : {}), ...(call.agentId ? { agentId: call.agentId } : {}) };
     let reply: ChannelReply;
-    try { reply = await this.ask({ op: "decide", call: forwarded, requestId }, DECIDE_MS); }
+    try { reply = await this.ask({ op: "decide", call: forwarded, requestId }, DECIDE_MS, waits); }
     catch { return this.deny("unavailable"); }
-    if (!await this.waits("request", body, run, arrived)) return this.late(reply, run);
+    if (!await waits() || this.overtaken(reply)) return this.late(reply, run);
     if (reply.result === "not-served") return { decision: "none" };
     if (reply.result === "allow") {
       if (reply.acknowledge) this.delivery(reply, "receipt", "The worker received the allow for the current hook.");

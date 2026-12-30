@@ -973,7 +973,9 @@ start one. `status` prints whether the
 permission agent is ready, and each reason when it is not. On a host that is
 not ready, a delegated workspace behaves as a workspace with no record:
 requests are handled as before, and the coordinator delegation of
-`infinite repo init --permissions` still decides for team runs.
+`infinite repo init --permissions` still decides for team runs. A headless
+session that started with the permission channel is the exception: its calls
+are denied until the host is ready.
 
 #### Permission agent readiness and replay
 

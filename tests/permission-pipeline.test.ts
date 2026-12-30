@@ -240,7 +240,7 @@ test("no request is decided for a project with no delegation, after a revoke, or
   assert.deepEqual(f.pipeline.serves("alpha-app"), { served: true });
   f.core.ready = false;
   assert.deepEqual(await f.pipeline.decide(request()), { kind: "not-served", reason: "not-ready" });
-  assert.equal(f.pipeline.classOf(request({ action: "deploy production" })), undefined);
+  assert.throws(() => f.pipeline.classOf(request({ action: "deploy production" })), /not ready/, "an unread class is not an absent class");
   f.core.ready = true;
 
   f.revoke();

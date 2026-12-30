@@ -261,6 +261,7 @@ export class HostPermissionPipeline implements PermissionPipeline {
 
   classOf(request: PermissionRequest): PermissionClassMatch | undefined {
     const result = this.coverage(request.requester.projectId);
+    if (!result.served && result.reason === "not-ready") throw new Error("The permission agent is not ready.");
     if (!result.served) return undefined;
     return this.core.classify(request, result.coverage.interruptClasses);
   }

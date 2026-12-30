@@ -824,7 +824,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         const req = effect.request
           ?? (deep?.kind === "session" ? { sessionId: deep.sessionId, reason: "attach" as const }
           : teamSessionId ? { sessionId: teamSessionId, reason: "attach" as const }
-          : state.activeWorkspace === "sessions" && state.sessions.selectedSessionId ? { sessionId: state.sessions.selectedSessionId, reason: "attach" as const }
+          : state.activeWorkspace === "sessions" && selectedSession(state) ? { sessionId: selectedSession(state)!.id, reason: "attach" as const }
           : null);
         if (req) void runPtyHandoff(req);
         else setStatus("No session selected for PTY handoff.");

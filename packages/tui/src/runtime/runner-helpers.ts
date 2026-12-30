@@ -17,6 +17,7 @@ import {
   buildSlashPaletteEntries,
   filterPaletteEntries,
 } from "../views/palette.js";
+import { selectedSession } from "../views/sessions.js";
 import type { ViewRenderContext } from "../views/view-types.js";
 import { selectedBoardItem } from "./key-adapter.js";
 
@@ -107,7 +108,7 @@ export function extractCopyableText(state: WorkbenchState): string | null {
     const item = selectedBoardItem(state);
     return item ? `${item.title} (${item.id})` : null;
   }
-  return state.activeWorkspace === "sessions" ? state.sessions.selectedSessionId : null;
+  return state.activeWorkspace === "sessions" ? selectedSession(state)?.id ?? null : null;
 }
 
 export function extractPagerDocument(state: WorkbenchState): { title: string; text: string } {

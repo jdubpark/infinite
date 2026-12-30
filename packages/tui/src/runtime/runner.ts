@@ -31,7 +31,7 @@ import { TEAM_BOARD_SPLIT_WIDTH } from "../views/team.js";
 import type { BoardItemMeta, HostStatusSummary, SwarmRenderData, ViewRenderContext } from "../views/view-types.js";
 import { createWorkbenchScreenRenderer } from "../views/workbench-screen.js";
 import { DecisionFrames, resolveUncertainReceipt, type DecisionFrame, type DrawnDecision } from "./decision-frames.js";
-import { DetailLoader } from "./detail-loader.js";
+import { DetailLoader, type TeamBriefRules } from "./detail-loader.js";
 import { mapSession } from "./detail-mapping.js";
 import {
   adaptInputEvent, selectedBoardItem, type AdaptedRuntimeEffect,
@@ -117,6 +117,7 @@ export interface WorkbenchRunnerOptions {
   env?: Record<string, string | undefined>;
   processHooks?: TerminalProcessHooks;
   draftStoreFactory?: (scopeKey: string) => DraftStoreAdapter | undefined;
+  teamBriefs?: TeamBriefRules;
   onPtyHandoff?: (request: PtyHandoffRequest) => Promise<void>;
   onOpenPager?: (content: { title: string; text: string }) => Promise<void>;
   onTeamPull?: (teamId: string) => Promise<string | void>;
@@ -233,7 +234,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   const previewState: { sessionId: string | null; abort: AbortController | null } = { sessionId: null, abort: null };
   const previewSource = options.previewSource ?? createStreamXtermPreviewSource(options.api);
   const paneScroller = new PaneScroller();
-  const details = new DetailLoader(options.api, () => scheduler.requestFrame());
+  const details = new DetailLoader(options.api, () => scheduler.requestFrame(), options.teamBriefs);
 
   const openComposer = (scopeKey: string) => new ComposerController({ store: options.draftStoreFactory?.(scopeKey), generateRequestId: generateId });
   let composerScopeKey = activeComposerScopeKey(state);
@@ -555,9 +556,9 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
       return;
     }
     if (plan.kind === "brief-refresh") {
-      const path = plan.targetKind === "session" ? `/sessions/${encodeURIComponent(plan.targetId)}/summary?after=0` : `/teams/${encodeURIComponent(plan.targetId)}`;
-      setStatus(`Refreshing ${plan.targetKind} Brief...`);
-      void options.api.json(path, undefined, loopAbort.signal).then(() => setStatus("Brief refreshed."), err => setStatus(readErrorText(err)));
+      const asked = composerScopeKey;
+      setStatus("Asking the host for a new Brief. This can take a few minutes.");
+      void details.refreshBrief(state, loopAbort.signal).catch(readErrorText).then(text => { if (!exited && composerScopeKey === asked) setStatus(text); });
       return;
     }
     if (plan.needsRevision) {

@@ -454,6 +454,7 @@ export type SessionsViewState = {
   statusFilter: string | null;
   locationFilter: "cloud" | "laptop" | null;
   activeTab: SessionSubTab;
+  toolsExpanded: boolean;
 };
 
 export type TeamInspectorState = {
@@ -574,6 +575,7 @@ export type WorkbenchAction =
   | { type: "sessions-snapshot"; items: SessionSummary[] }
   | { type: "sessions-select"; sessionId: string | null }
   | { type: "sessions-set-tab"; tab: SessionSubTab }
+  | { type: "sessions-toggle-tools" }
   | {
       type: "sessions-set-filters";
       provider?: string | null;

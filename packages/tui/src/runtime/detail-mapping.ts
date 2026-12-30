@@ -1,7 +1,7 @@
 import type { SessionSummary } from "../state/types.js";
 import type {
-  MeasuredSpend, SessionDetailData, SystemFuseHaltData, SystemFuseScopeView, SystemHaltScopeView, SystemPermissionLogEntryView,
-  SystemPermissionsData, SystemUsageData,
+  MeasuredSpend, RepositoryBriefData, SessionDetailData, SystemFuseHaltData, SystemFuseScopeView, SystemHaltScopeView, SystemPermissionLogEntryView,
+  SystemPermissionsData, SystemUnderstandingData, SystemUsageData,
 } from "../views/inspector-helpers.js";
 import { asNumber, asRecord, asRows, asString } from "./runner-helpers.js";
 
@@ -90,4 +90,59 @@ export function mapSession(raw: unknown): SessionSummary {
 export function mapFiles(raw: unknown): Pick<SessionDetailData, "files" | "fileTotal"> | null {
   const listing = asRecord(raw);
   return Array.isArray(listing?.entries) ? { files: listing.entries, fileTotal: asNumber(listing.total) } : null;
+}
+
+export function mapBrief(raw: unknown): RepositoryBriefData {
+  const status = asRecord(raw), summary = asRecord(status?.summary), repository = asRecord(summary?.repository), brief = asRecord(repository?.brief);
+  return {
+    ...brief as RepositoryBriefData,
+    state: status?.state as RepositoryBriefData["state"],
+    error: asString(status?.error),
+    summary: (asString(brief?.summary) || asString(summary?.text))?.trim(),
+    generatedAt: asString(repository?.generatedAt) ?? asString(summary?.at),
+    sessionSummary: Boolean(summary) && !brief && summary?.engine !== "jevcode",
+  };
+}
+
+const strings = (value: unknown): string[] => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+const newest = (rows: Record<string, unknown>[]) => rows.sort((left, right) => String(right.generatedAt).localeCompare(String(left.generatedAt)))[0];
+
+export function mapRepositoryBrief(raw: unknown) {
+  const brief = asRecord(raw);
+  return {
+    omitted: false, head: asString(brief?.head), generatedAt: asString(brief?.generatedAt), summary: asString(asRecord(brief?.brief)?.summary),
+    stale: brief?.state === "stale", fromSession: asString(brief?.sessionId) !== undefined, coverage: strings(brief?.coverage),
+  };
+}
+
+export function mapUnderstanding(raw: unknown): SystemUnderstandingData {
+  const value = asRecord(raw), workspace = asRecord(value?.workspace), knowledge = asRecord(value?.knowledge), briefs = asRows(knowledge?.briefs);
+  if (!workspace) throw new Error("The host returned no Understanding for this project.");
+  const incomplete = strings(knowledge?.coverage).some(line => line.startsWith("Briefs:"));
+  return {
+    workspaceName: asString(workspace.name),
+    revision: asNumber(workspace.revision),
+    observedAt: asString(value?.observedAt),
+    coverage: [...strings(value?.coverage), ...strings(knowledge?.coverage)],
+    repositories: asRows(value?.repositories).map(repository => {
+      const maintained = newest(briefs.filter(brief => brief.repositoryId === repository.id));
+      return {
+        ...mapRepositoryBrief(maintained ?? newest(asRows(repository.current))),
+        id: String(repository.id), name: asString(repository.name) ?? String(repository.id), state: asString(repository.state) ?? "unknown",
+        notes: [...strings(repository.warnings), ...strings(repository.coverage)], omitted: incomplete && !maintained,
+      };
+    }),
+    ...(knowledge ? { components: asRows(knowledge.components).map(component => ({
+      name: String(component.name), description: asString(component.description), pinned: component.pinned === true, retired: component.retired === true,
+    })) } : {}),
+  };
+}
+
+export function mapBehaviors(raw: unknown): SystemUnderstandingData {
+  const list = asRecord(raw);
+  if (!Array.isArray(list?.behaviors)) throw new Error("The host returned no behavior checks.");
+  return {
+    behaviors: asRows(list.behaviors).map(behavior => ({ title: asString(asRecord(behavior.definition)?.title) ?? String(behavior.id), status: asString(behavior.status) ?? "unknown" })),
+    behaviorCoverage: strings(list.coverage),
+  };
 }

@@ -5,7 +5,7 @@ import type { PaneScroll } from "../views/inspector-helpers.js";
 function paneKey(state: WorkbenchState): string {
   const deep = currentDeepView(state);
   const row = deep?.kind === "team" && deep.tab === "board" ? [state.teamView.selectedEntryId, state.teamView.kindFilterIndex] : null;
-  return JSON.stringify([deep, row, state.activeWorkspace, state.system.tab, state.system.permissionsFilter]);
+  return JSON.stringify([deep, row, state.activeWorkspace, state.activeProjectId, state.system.tab, state.system.permissionsFilter]);
 }
 
 export class PaneScroller {
@@ -13,8 +13,9 @@ export class PaneScroller {
   private pane: PaneScroll = { offset: 0, maxOffset: 0, rows: 0 };
 
   forFrame(state: WorkbenchState): PaneScroll {
-    const key = paneKey(state);
-    this.pane = { offset: key === this.key ? this.pane.offset : 0, maxOffset: 0, rows: 0 };
+    const key = paneKey(state), deep = currentDeepView(state), same = key === this.key;
+    const atEnd = deep?.kind === "session" && deep.tab === "chat" && (!same || this.pane.offset >= this.pane.maxOffset);
+    this.pane = { offset: atEnd ? Infinity : same ? this.pane.offset : 0, maxOffset: 0, rows: 0 };
     this.key = key;
     return this.pane;
   }

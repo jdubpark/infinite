@@ -4,6 +4,7 @@ import {
   drawText,
   fillRect,
   mergeStyle,
+  wrapWidth,
   type Rect,
 } from "../render/cell.js";
 import type { StyledLine } from "../render/markdown.js";
@@ -18,6 +19,7 @@ import {
   formatBalance,
   formatBytes,
   formatClock,
+  formatCompactAge,
   formatCompactCount,
   formatHonestMoney,
   formatMeasuredSpend,
@@ -38,7 +40,6 @@ import {
   type SystemResourcesData,
   type SystemResourceSessionRow,
   type SystemResourceVolumeView,
-  type ThemeTokens,
 } from "./inspector-helpers.js";
 
 const SYSTEM_SUB_TABS: readonly SubTabItem[] = [
@@ -759,121 +760,47 @@ function renderPermissionsTab(
   drawScrolledPane(grid, { x: rect.x + 1, y: rect.y, width: innerW, height: rect.height }, lines, ctx);
 }
 
-function renderUnderstandingTab(
-  grid: CellGrid,
-  rect: Rect,
-  ctx: InspectorRenderContext,
-  theme: ThemeTokens,
-): void {
+function renderUnderstandingTab(grid: CellGrid, rect: Rect, ctx: InspectorRenderContext): void {
+  const { theme } = ctx, { muted, base, needsYou } = theme.styles;
   const innerW = Math.max(1, rect.width - 2);
   const data = ctx.inspectorData?.system?.understanding;
   const lines: StyledLine[] = [];
+  const say = (text: string, style = muted, indent = "  ") => {
+    for (const part of wrapWidth(sanitizeControlChars(text), Math.max(4, innerW - indent.length - 1))) lines.push(makeTextLine(`${indent}${part}`, style));
+  };
+  const heading = (text: string) => lines.push(makeTextLine(clipSingleLine(text, innerW), theme.styles.heading, "heading"));
+  const section = (title: string, items: readonly unknown[] | undefined, empty: string, coverage: readonly string[] = []) => {
+    lines.push(makeTextLine("", base, "blank"));
+    heading(items ? `${title} (${items.length})` : title);
+    if (!items?.length) say(items ? empty : pendingText(ctx));
+    for (const line of coverage) say(line);
+  };
+  const written = (at: string) => `${formatClock(at)} (${formatCompactAge(at, ctx.nowMs)} ago)`;
 
-  if (!data) {
-    lines.push(makeTextLine("No Workspace Understanding data loaded (/api/understanding).", theme.styles.muted));
-    lines.push(makeTextLine("Use /refresh to trigger an Understanding refresh.", theme.styles.accent));
-    drawScrollablePane(
-      grid,
-      { x: rect.x + 1, y: rect.y, width: innerW, height: rect.height },
-      lines,
-      0,
-      theme,
-    );
-    return;
-  }
-
-  const workspaces = data.workspaces ?? [];
-  lines.push(makeTextLine(`WORKSPACES (${workspaces.length}) · [/refresh]`, theme.styles.heading, "heading"));
-  if (workspaces.length === 0) {
-    lines.push(makeTextLine("  No visible workspaces.", theme.styles.muted));
-  } else {
-    for (const ws of workspaces) {
-      const marker = ws.selected ? theme.selectedMarker : " ";
-      const rev = ws.revision !== undefined ? ` r${ws.revision}` : "";
-      const obs = ws.observedAt ? ` · observed ${formatClock(ws.observedAt)}` : "";
-      lines.push(
-        makeTextLine(
-          clipSingleLine(`${marker} ${ws.name} (${ws.id})${rev}${obs}`, innerW),
-          ws.selected ? theme.styles.selected : theme.styles.base,
-          "list",
-          ws.selected ? theme.colors.selectedRow : undefined,
-        ),
-      );
+  if (!ctx.state.activeProjectId) say("No project is selected. Press Ctrl+K and choose a project.", muted, "");
+  else {
+    heading([data?.workspaceName ?? "UNDERSTANDING", data?.revision === undefined ? "" : `r${data.revision}`, data?.observedAt ? `observed ${written(data.observedAt)}` : ""].filter(Boolean).join(" · "));
+    section("REPOSITORY BRIEFS", data?.repositories, "This project has no repositories.", data?.coverage);
+    for (const repository of data?.repositories ?? []) {
+      const { name, state, head, generatedAt, summary, fromSession } = repository;
+      const parts = [name, state, head ? `head ${head.slice(0, 8)}` : "", generatedAt ? `written ${written(generatedAt)}` : "", fromSession ? "from an agent session" : ""];
+      say(parts.filter(Boolean).join(" · "), theme.styles.accent);
+      say(summary ?? (repository.omitted ? "The host left this Brief out of its answer." : "No Brief yet."), summary ? base : muted, "    ");
+      if (repository.stale) say("This Brief describes an earlier commit.", needsYou, "    ");
+      for (const note of [...repository.notes, ...repository.coverage]) say(note, muted, "    ");
+    }
+    section("COMPONENTS", data?.repositories ? data.components ?? [] : undefined, "The host lists no components.");
+    for (const { name, description, pinned, retired } of data?.components ?? []) {
+      say(`• ${name}${pinned ? " [pinned]" : ""}${retired ? " [retired]" : ""}`, base);
+      if (description) say(description, muted, "    ");
+    }
+    section("BEHAVIOR CHECKS", data?.behaviors, "The host lists no behavior checks.", data?.behaviorCoverage);
+    for (const { title, status } of data?.behaviors ?? []) {
+      const badge = formatStatusBadge(status, theme);
+      lines.push(makeSpanLine([{ text: "  ", style: base }, { text: badge.text, style: badge.style }, { text: ` ${clipSingleLine(title, innerW)}`, style: base }]));
     }
   }
-
-  const briefs = data.briefs ?? [];
-  lines.push(makeTextLine("", theme.styles.base, "blank"));
-  lines.push(makeTextLine(`REPOSITORY BRIEFS (${briefs.length})`, theme.styles.heading, "heading"));
-  if (briefs.length === 0) {
-    lines.push(makeTextLine("  No repository briefs recorded.", theme.styles.muted));
-  } else {
-    for (const brief of briefs) {
-      const head = brief.head ? brief.head.slice(0, 8) : "unborn";
-      const diag = brief.diagramsCount !== undefined ? ` · ${brief.diagramsCount} diagrams` : "";
-      lines.push(
-        makeTextLine(
-          clipSingleLine(`  ${brief.repositoryId} · ${brief.state} · head ${head}${diag}`, innerW),
-          theme.styles.accent,
-        ),
-      );
-      lines.push(makeTextLine(clipSingleLine(`    ${brief.summary}`, innerW), theme.styles.muted));
-    }
-  }
-
-  const components = data.components ?? [];
-  lines.push(makeTextLine("", theme.styles.base, "blank"));
-  lines.push(makeTextLine(`COMPONENTS (${components.length})`, theme.styles.heading, "heading"));
-  if (components.length === 0) {
-    lines.push(makeTextLine("  No catalog components recorded.", theme.styles.muted));
-  } else {
-    for (const comp of components) {
-      const flags = [comp.pinned ? "pinned" : "", comp.retired ? "retired" : ""].filter(Boolean);
-      const flagStr = flags.length ? ` [${flags.join(",")}]` : "";
-      const repos = comp.repositories?.length ? ` · ${comp.repositories.join(", ")}` : "";
-      lines.push(
-        makeTextLine(
-          clipSingleLine(`  • ${comp.name} (${comp.id})${flagStr}${repos}`, innerW),
-          theme.styles.base,
-        ),
-      );
-      if (comp.description) {
-        lines.push(makeTextLine(clipSingleLine(`    ${comp.description}`, innerW), theme.styles.muted));
-      }
-    }
-  }
-
-  const behaviors = data.behaviors ?? [];
-  lines.push(makeTextLine("", theme.styles.base, "blank"));
-  lines.push(makeTextLine(`BEHAVIOR CHECKS (${behaviors.length})`, theme.styles.heading, "heading"));
-  if (behaviors.length === 0) {
-    lines.push(makeTextLine("  No behavior check suites configured.", theme.styles.muted));
-  } else {
-    for (const beh of behaviors) {
-      const badge = formatStatusBadge(beh.status, theme);
-      const count =
-        beh.passed !== undefined && beh.total !== undefined
-          ? ` ${beh.passed}/${beh.total}`
-          : "";
-      const summary = beh.summary ? ` · ${sanitizeControlChars(beh.summary)}` : "";
-      lines.push(
-        makeSpanLine([
-          { text: "  ", style: theme.styles.base },
-          { text: badge.text, style: badge.style },
-          { text: ` ${sanitizeControlChars(beh.id)} ${sanitizeControlChars(beh.title)}${count}`, style: theme.styles.base },
-          ...(summary ? [{ text: summary, style: theme.styles.muted }] : []),
-        ]),
-      );
-    }
-  }
-
-  drawScrollablePane(
-    grid,
-    { x: rect.x + 1, y: rect.y, width: innerW, height: rect.height },
-    lines,
-    ctx.inspectorData?.system?.scrollOffset ?? 0,
-    theme,
-  );
+  drawScrolledPane(grid, { x: rect.x + 1, y: rect.y, width: innerW, height: rect.height }, lines, ctx);
 }
 
 export function renderSystemView(grid: CellGrid, rect: Rect, ctx: InspectorRenderContext): void {
@@ -927,7 +854,7 @@ export function renderSystemView(grid: CellGrid, rect: Rect, ctx: InspectorRende
       renderPermissionsTab(grid, bodyRect, ctx);
       break;
     case "understanding":
-      renderUnderstandingTab(grid, bodyRect, ctx, theme);
+      renderUnderstandingTab(grid, bodyRect, ctx);
       break;
   }
 }

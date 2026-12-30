@@ -30,9 +30,11 @@ export type BriefReviewItem = { readonly priority?: string; readonly area: strin
 export type BriefGuidanceItem = { readonly basis?: string; readonly text: string };
 
 export interface RepositoryBriefData {
-  readonly state?: "ready" | "pending" | "running" | "empty" | "failed" | "unknown";
-  readonly engine?: string;
+  readonly state?: "ready" | "pending" | "running" | "empty" | "failed" | "unavailable" | "unknown";
+  readonly sessionId?: string;
+  readonly sessionSummary?: boolean;
   readonly authorRole?: string;
+  readonly earlierRevision?: string;
   readonly generatedAt?: string;
   readonly error?: string;
   readonly summary?: string;
@@ -151,8 +153,8 @@ export interface SessionDetailData {
   readonly meta?: SessionMetaExtraView;
   readonly messageSource?: "transcript" | "recording";
   readonly messages?: readonly SessionChatMessageView[];
-  readonly expandedToolIds?: ReadonlySet<string>;
-  readonly expandAllTools?: boolean;
+  readonly olderUnread?: boolean;
+  readonly newerUnread?: boolean;
   readonly terminalFallback?: string;
   readonly files?: readonly SessionFileNodeView[];
   readonly fileTotal?: number;
@@ -260,23 +262,21 @@ export interface SystemPermissionsData {
 }
 
 export interface SystemUnderstandingData {
-  readonly workspaces?: readonly {
-    readonly id: string; readonly name: string; readonly revision?: number;
-    readonly observedAt?: string; readonly selected?: boolean;
-  }[];
-  readonly briefs?: readonly {
-    readonly repositoryId: string; readonly state: string; readonly head?: string | null;
-    readonly summary: string; readonly diagramsCount?: number;
-  }[];
-  readonly components?: readonly {
-    readonly id: string; readonly name: string; readonly description?: string;
-    readonly repositories?: readonly string[]; readonly pinned?: boolean; readonly retired?: boolean;
-  }[];
-  readonly behaviors?: readonly {
-    readonly id: string; readonly title: string; readonly status: string;
-    readonly passed?: number; readonly total?: number; readonly summary?: string;
-  }[];
+  readonly workspaceName?: string;
+  readonly revision?: number;
+  readonly observedAt?: string;
+  readonly coverage?: readonly string[];
+  readonly repositories?: readonly UnderstandingRepositoryView[];
+  readonly components?: readonly { readonly name: string; readonly description?: string; readonly pinned?: boolean; readonly retired?: boolean }[];
+  readonly behaviors?: readonly { readonly title: string; readonly status: string }[];
+  readonly behaviorCoverage?: readonly string[];
 }
+
+export type UnderstandingRepositoryView = {
+  readonly id: string; readonly name: string; readonly state: string; readonly omitted: boolean; readonly notes: readonly string[];
+  readonly head?: string; readonly generatedAt?: string; readonly summary?: string;
+  readonly stale: boolean; readonly fromSession: boolean; readonly coverage: readonly string[];
+};
 
 export interface SystemInspectorData {
   readonly resources?: SystemResourcesData;
@@ -632,7 +632,7 @@ export function drawDetailNotice(grid: CellGrid, rect: Rect, ctx: InspectorRende
 }
 
 export function renderBriefSectionsToLines(
-  brief: RepositoryBriefData | undefined,
+  brief: RepositoryBriefData,
   width: number,
   theme: Theme,
   collapsedSections?: ReadonlySet<string>,
@@ -640,18 +640,17 @@ export function renderBriefSectionsToLines(
 ): StyledLine[] {
   const safeW = Math.max(8, width);
   const lines: StyledLine[] = [];
-  if (!brief) {
-    lines.push(makeTextLine("No Brief recorded yet. Press [r] to request a Brief refresh.", theme.styles.muted));
-    return lines;
-  }
-
-  const label = brief.engine === "jevcode" || brief.summary || brief.architecture?.length ? "BRIEF" : "SESSION SUMMARY";
+  const label = brief.sessionSummary ? "SESSION SUMMARY" : "BRIEF";
   const rolePart = brief.authorRole ? ` · ${formatRoleLabel(brief.authorRole)}` : "";
   const timePart = brief.generatedAt
     ? ` · ${formatClock(brief.generatedAt)}${nowMs !== undefined ? ` (${formatCompactAge(brief.generatedAt, nowMs)})` : ""}`
     : "";
   const statePart = brief.state && brief.state !== "ready" ? ` · ${sanitizeControlChars(brief.state)}` : "";
   lines.push(makeTextLine(clipSingleLine(`${label}${rolePart}${timePart}${statePart}`, safeW), theme.styles.heading, "heading"));
+  const notice = (text: string | undefined) => {
+    if (text) for (const part of wrapWidth(sanitizeControlChars(text), safeW)) lines.push(makeTextLine(part, theme.styles.needsYou));
+  };
+  notice(brief.earlierRevision);
 
   const hasContent = Boolean(
     brief.summary?.trim() || brief.architecture?.length || brief.review?.length ||
@@ -661,7 +660,8 @@ export function renderBriefSectionsToLines(
     if (brief.state === "pending" || brief.state === "running") {
       lines.push(makeTextLine("Understanding is writing the Brief.", theme.styles.muted));
     } else {
-      lines.push(makeTextLine(clipSingleLine(brief.error || "No Brief yet.", safeW), theme.styles.muted));
+      if (brief.error) notice(brief.error);
+      else lines.push(makeTextLine("No Brief yet.", theme.styles.muted));
       if (!brief.state || brief.state === "empty" || brief.state === "failed") {
         lines.push(makeTextLine("Press [r] to refresh the Brief.", theme.styles.accent));
       }
@@ -672,6 +672,7 @@ export function renderBriefSectionsToLines(
   if (brief.state === "pending" || brief.state === "running") {
     lines.push(makeTextLine("Understanding is updating this Brief.", theme.styles.needsYou));
   }
+  notice(brief.error);
 
   const addSection = (key: string, title: string, itemCount: number, renderBody: () => void) => {
     const collapsed = collapsedSections?.has(key) ?? false;
@@ -779,10 +780,11 @@ export function drawBriefWithHonestyFooter(
   grid: CellGrid,
   rect: Rect,
   brief: RepositoryBriefData | undefined,
-  theme: Theme,
-  options?: { readonly collapsedSections?: ReadonlySet<string>; readonly scrollOffset?: number; readonly nowMs?: number },
+  ctx: InspectorRenderContext,
+  collapsedSections?: ReadonlySet<string>,
 ): void {
   if (rect.width <= 0 || rect.height <= 0) return;
+  const { theme } = ctx;
   const innerW = Math.max(1, rect.width - 2);
   const footerWrapped = wrapWidth(BRIEF_HONESTY_FOOTER, innerW).slice(0, Math.min(2, rect.height));
   const footerRows = footerWrapped.length;
@@ -790,8 +792,8 @@ export function drawBriefWithHonestyFooter(
   const bodyHeight = Math.max(0, rect.height - footerRows - ruleRows);
 
   if (bodyHeight > 0) {
-    const bodyLines = renderBriefSectionsToLines(brief, innerW, theme, options?.collapsedSections, options?.nowMs);
-    drawScrollablePane(grid, { x: rect.x + 1, y: rect.y, width: innerW, height: bodyHeight }, bodyLines, options?.scrollOffset ?? 0, theme);
+    const bodyLines = brief ? renderBriefSectionsToLines(brief, innerW - 1, theme, collapsedSections, ctx.nowMs) : [makeTextLine(pendingText(ctx), theme.styles.muted)];
+    drawScrolledPane(grid, { x: rect.x + 1, y: rect.y, width: innerW, height: bodyHeight }, bodyLines, ctx);
   }
 
   const ruleY = rect.y + bodyHeight;

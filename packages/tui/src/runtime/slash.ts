@@ -45,7 +45,7 @@ export type SlashExecutionPlan =
   | { kind: "copy"; text?: string }
   | { kind: "handoff"; request: PtyHandoffRequest }
   | { kind: "pull"; teamId: string }
-  | { kind: "brief-refresh"; targetKind: "team" | "session"; targetId: string }
+  | { kind: "brief-refresh" }
   | { kind: "quit" };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -551,11 +551,11 @@ export function planSlashExecution(
     case "brief": {
       const refresh = parsed.args[0]?.toLowerCase() === "refresh";
       if (deep?.kind === "team") {
-        if (refresh) return { kind: "brief-refresh", targetKind: "team", targetId: deep.teamId };
+        if (refresh) return { kind: "brief-refresh" };
         return { kind: "actions", actions: [{ type: "team-set-tab", tab: "brief" }] };
       }
       if (deep?.kind === "session") {
-        if (refresh) return { kind: "brief-refresh", targetKind: "session", targetId: deep.sessionId };
+        if (refresh) return { kind: "brief-refresh" };
         return { kind: "actions", actions: [{ type: "sessions-set-tab", tab: "brief" }] };
       }
       return {

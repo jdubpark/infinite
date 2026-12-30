@@ -166,8 +166,8 @@ function drawLanes(frame: SwarmFrame, rect: Rect, rows: readonly SwarmRow[], qui
   below.slice(0, space - shown.length).forEach((text, index) => drawText(grid, x, top + shown.length + index, truncateWidth(text, width), muted, width));
 }
 
-function drawHidden({ grid, ctx: { theme }, tone }: SwarmFrame, x: number, y: number, width: number, above: number, below: number, unit: string): void {
-  const text = [above > 0 ? `${above} ${unit} above` : "", below > 0 ? `${below} ${unit} below` : ""].filter(Boolean).join(" · ");
+function drawHidden({ grid, ctx: { theme }, tone }: SwarmFrame, x: number, y: number, width: number, above: number, below: number, unit: string, note = ""): void {
+  const text = [note, above > 0 ? `${above} ${unit} above` : "", below > 0 ? `${below} ${unit} below` : ""].filter(Boolean).join(" · ");
   if (text) drawText(grid, x, y, truncateWidth(`${text} · Page Up / Page Down `, width), tone(theme.styles.needsYou), width);
 }
 
@@ -186,12 +186,13 @@ function drawWall(frame: SwarmFrame, rect: Rect, rows: readonly SwarmRow[]): voi
   const tileWidth = Math.floor((width + 1) / columns) - 1;
   const tileHeight = 5;
   const lines = Math.ceil(tiles.length / columns);
-  const visible = Math.floor((rect.height - (lines * tileHeight > rect.height ? 1 : 0)) / tileHeight);
+  if (rect.height < tileHeight) return;
+  const visible = Math.max(1, Math.floor((rect.height - (lines * tileHeight > rect.height ? 1 : 0)) / tileHeight));
   const start = clampScrollOffset(Math.floor(Math.max(0, tiles.findIndex(tile => tile.row === selected)) / columns), lines, visible);
   const maxOffset = Math.max(0, lines - visible) - start, scrolled = Math.max(-start, Math.min(maxOffset, ctx.scroll?.offset ?? 0));
   if (ctx.scroll) Object.assign(ctx.scroll, { offset: scrolled, minOffset: -start, maxOffset, rows: visible });
   const offset = (start + scrolled) * columns, end = offset + visible * columns;
-  drawHidden(frame, rect.x + 1, rect.y + rect.height - 1, width, offset, tiles.length - end, "agents");
+  if (rect.height > visible * tileHeight) drawHidden(frame, rect.x + 1, rect.y + rect.height - 1, width, offset, tiles.length - end, "agents");
   tiles.slice(offset, end).forEach(({ row, agent }, index) => {
     const tile = {
       x: rect.x + 1 + (index % columns) * (tileWidth + 1), y: rect.y + Math.floor(index / columns) * tileHeight, width: tileWidth, height: tileHeight,
@@ -270,7 +271,7 @@ function drawAreas(frame: SwarmFrame, rect: Rect, rows: readonly SwarmRow[]): vo
   const pane = { x, y: rect.y + 2, width, height: Math.max(0, rect.height - 2) };
   drawScrolledPane(grid, pane, lines, ctx);
   const above = ctx.scroll?.offset ?? 0;
-  drawHidden(frame, x, rect.y + 1, width, above, lines.length - above - pane.height, "lines");
+  drawHidden(frame, x, rect.y + 1, width, above, lines.length - above - pane.height, "lines", above > 0 && unread.length > 0 ? `${unread.length} not fully read` : "");
 }
 
 function drawLegend(frame: SwarmFrame, rect: Rect): void {

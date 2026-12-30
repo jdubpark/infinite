@@ -11,6 +11,7 @@ import type {
   WorkbenchApi,
   WorkbenchState,
 } from "../state/types.js";
+import { selectedSession } from "../views/sessions.js";
 
 export interface ParsedSlashCommand {
   readonly name: string;
@@ -243,10 +244,7 @@ function resolveSessionTarget(
   if (explicitId) return explicitId;
   const deep = currentDeepView(state);
   if (deep?.kind === "session") return deep.sessionId;
-  if (state.activeWorkspace === "sessions" && state.sessions.selectedSessionId) {
-    return state.sessions.selectedSessionId;
-  }
-  return null;
+  return state.activeWorkspace === "sessions" ? selectedSession(state)?.id ?? null : null;
 }
 
 export function planSlashExecution(

@@ -68,7 +68,7 @@ function rowsOf(swarm: Swarm): SwarmRow[] {
   if (swarm.kind === "solo") {
     const measured = swarm.loose.flatMap(agent => agent.costUsd ?? []);
     return [{
-      key: "solo", target: { kind: "session", ids: swarm.loose.map(agent => agent.id) }, title: "Solo sessions", detail: plural(swarm.loose.length, "session"), agents: swarm.loose, waiting: needsYou(swarm.loose),
+      key: swarm.loose.length === 1 ? `session:${swarm.loose[0]!.id}` : "solo", target: { kind: "session", ids: swarm.loose.map(agent => agent.id) }, title: "Solo sessions", detail: plural(swarm.loose.length, "session"), agents: swarm.loose, waiting: needsYou(swarm.loose),
       costUsd: measured.length > 0 ? measured.reduce((sum, cost) => sum + cost, 0) : undefined, unmeasured: swarm.loose.length - measured.length,
     }];
   }

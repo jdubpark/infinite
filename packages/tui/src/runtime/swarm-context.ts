@@ -5,7 +5,7 @@ import { readErrorText } from "./runner-helpers.js";
 const PARALLEL_READS = 4;
 
 export async function loadSwarmContext(api: WorkbenchApi, rows: readonly SwarmRow[], signal: AbortSignal, last?: SwarmContext): Promise<SwarmContext> {
-  const areas = { ...last?.areas }, touches = { ...last?.touches }, sources = new Map<string, () => Promise<void>>();
+  const areas = { ...last?.areas }, touches: Record<string, SwarmTouches> = {}, sources = new Map<string, () => Promise<void>>();
   const read = <T>(kind: string, id: string, part: string) => api.json<T>(`/${kind}/${encodeURIComponent(id)}/${part}`, undefined, signal);
   let problem: string | undefined;
   for (const { unit, agents } of rows) for (const { id, sessionId = id, projectId } of agents) {
@@ -21,7 +21,10 @@ export async function loadSwarmContext(api: WorkbenchApi, rows: readonly SwarmRo
   }
   const waiting = sources.values();
   await Promise.all(Array.from({ length: PARALLEL_READS }, async () => {
-    for (const source of waiting) await source().catch((error: unknown) => { problem ??= readErrorText(error); });
+    for (const source of waiting) {
+      if (signal.aborted) return;
+      await source().catch((error: unknown) => { problem ??= readErrorText(error); });
+    }
   }));
   return { areas, touches, problem };
 }

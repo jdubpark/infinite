@@ -1,12 +1,15 @@
 import type { ClientApi } from "./client-api.js";
 import type { RelayRoleBlocker, RelayRoleBlockers } from "./goal-relay-placement.js";
+import { SHARED_INPUT_LIMITS } from "./schema-primitives.js";
 import { teamSearchSchema, type SearchPolicy, type TeamSearch } from "./search-engine.js";
+import { teamProjectSchema, type TeamProject } from "./team-types.js";
 
 type Options = Record<string, string | boolean>;
 type RelayMode = "off" | "shadow" | "auto";
-type PilotChoice = { search?: TeamSearch; relayMode?: RelayMode };
-type PilotSettings = { search?: TeamSearch; optimizationRelay?: { mode: RelayMode; profile?: unknown } };
-type Me = { teams?: { search?: number; optimizationRelay?: number } };
+type Switch = "on" | "off";
+type PilotChoice = { search?: TeamSearch; relayMode?: RelayMode; goalMetrics?: Switch; mainCheck?: Switch; frozen?: string[] };
+type PilotSettings = { search?: TeamSearch; optimizationRelay?: { mode: RelayMode; profile?: unknown } } & Pick<TeamProject, "objective" | "mainCheck" | "frozen">;
+type Me = { teams?: { search?: number; optimizationRelay?: number; objective?: number; mainCheck?: number; frozen?: number } };
 interface SearchStatus {
   projectId: string;
   policy: SearchPolicy;
@@ -29,8 +32,8 @@ interface SearchStatus {
   relayReadiness?: { staticEligible: boolean; blockedBy: string[]; goalEvidence: "required"; roleBlockers?: RelayRoleBlockers };
 }
 
-export const PILOT_OPTIONS = ["--search", "--search-start", "--search-share", "--optimization-relay"];
-export const PILOT_INIT_USAGE = "[--search off|measure|live] [--search-start after-fail|together] [--search-share N] [--optimization-relay off|shadow|auto]";
+export const PILOT_OPTIONS = ["--search", "--search-start", "--search-share", "--optimization-relay", "--goal-metrics", "--main-check", "--frozen"];
+export const PILOT_INIT_USAGE = "[--search off|measure|live] [--search-start after-fail|together] [--search-share N] [--optimization-relay off|shadow|auto] [--goal-metrics on|off] [--main-check on|off] [--frozen PATH,...|none]";
 const USAGE = "Usage: infinite search status PROJECT [--json] | infinite search pause PROJECT | infinite search resume PROJECT";
 const clean = (value: string) => value.replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
 
@@ -39,6 +42,20 @@ export function assertPilotOptionScope(command: string, subcommand: string | und
   if (command === "repo" && subcommand === "init") return;
   const flag = PILOT_OPTIONS.find(name => options[name] !== undefined);
   if (flag) throw new Error(`${flag} applies to infinite repo init.`);
+}
+
+function requestedSwitch(options: Options, flag: string): Switch | undefined {
+  const value = options[flag];
+  if (value !== undefined && value !== "on" && value !== "off") throw new Error(`${flag} must be on or off.`);
+  return value;
+}
+
+function requestedFrozen(value: string): string[] {
+  if (value === "none") return [];
+  const paths = value.split(",").map(path => path.trim());
+  if (paths.includes("none") || new Set(paths).size !== paths.length || !teamProjectSchema.shape.frozen.safeParse(paths).success)
+    throw new Error(`--frozen must be none alone, or 1 to ${SHARED_INPUT_LIMITS.allowedPaths} different files or folders separated by commas, such as tests/acceptance,check.mjs. Give each path relative to the repository, without "..", a glob character, or a slash at either end.`);
+  return paths;
 }
 
 export function requestedPilotSettings(options: Options): PilotChoice | undefined {
@@ -63,19 +80,37 @@ export function requestedPilotSettings(options: Options): PilotChoice | undefine
   const relayMode = options["--optimization-relay"];
   if (relayMode !== undefined && relayMode !== "off" && relayMode !== "shadow" && relayMode !== "auto")
     throw new Error("--optimization-relay must be off, shadow, or auto.");
-  return { ...(Object.keys(search).length ? { search } : {}), ...(relayMode ? { relayMode } : {}) };
+  const goalMetrics = requestedSwitch(options, "--goal-metrics"), mainCheck = requestedSwitch(options, "--main-check");
+  const frozen = options["--frozen"] === undefined ? undefined : requestedFrozen(String(options["--frozen"]));
+  return { ...(Object.keys(search).length ? { search } : {}), ...(relayMode ? { relayMode } : {}),
+    ...(goalMetrics ? { goalMetrics } : {}), ...(mainCheck ? { mainCheck } : {}), ...(frozen ? { frozen } : {}) };
 }
 
 export function assertPilotSupport(choice: PilotChoice | undefined, me: Me): void {
   if (choice?.search && me.teams?.search !== 1) throw new Error("This host does not support Search Mode. Upgrade the host before using --search.");
   if (choice?.relayMode && me.teams?.optimizationRelay !== 1) throw new Error("This host does not support optimization relay settings. Upgrade the host before using --optimization-relay.");
+  if (choice?.goalMetrics && me.teams?.objective !== 1) throw new Error("This host does not support goal metric settings. Upgrade the host before using --goal-metrics.");
+  if (choice?.mainCheck && me.teams?.mainCheck !== 1) throw new Error("This host does not support the main check setting. Upgrade the host before using --main-check.");
+  if (choice?.frozen && me.teams?.frozen !== 1) throw new Error("This host does not support frozen paths. Upgrade the host before using --frozen.");
 }
 
 export function pilotPolicyPatch(saved: PilotSettings | undefined, choice: PilotChoice | undefined): PilotSettings {
   return {
     ...(choice?.search ? { search: { ...saved?.search, ...choice.search } } : {}),
     ...(choice?.relayMode ? { optimizationRelay: { ...saved?.optimizationRelay, mode: choice.relayMode } } : {}),
+    ...(choice?.goalMetrics ? { objective: { ...saved?.objective, prompts: choice.goalMetrics, register: choice.goalMetrics } } : {}),
+    ...(choice?.mainCheck ? { mainCheck: choice.mainCheck === "on" ? { ...saved?.mainCheck } : undefined } : {}),
+    ...(choice?.frozen ? { frozen: choice.frozen.length ? choice.frozen : undefined } : {}),
   };
+}
+
+export function notePilotConsequences(saved: PilotSettings | undefined, next: PilotSettings & { establishChecks?: boolean }): void {
+  if (next.mainCheck && next.establishChecks) throw new Error("The main check needs configured checks, and this project has none. Add them with --check-json, or use --main-check off.");
+  const changed = (["objective", "frozen"] as const).filter(key => JSON.stringify(saved?.[key]) !== JSON.stringify(next[key]));
+  const names = changed.map(key => key === "objective" ? "objective settings" : "frozen paths");
+  if (names.length) console.error(`This changes the project's ${names.join(" and ")}. Its active routines stop until you approve them again.`);
+  if (next.mainCheck && !saved?.mainCheck)
+    console.error("This turns the main check on. For a project that follows GitHub, the host then runs the configured checks through its command launcher. docs/teams.md asks for an audit of that launcher first. Until the audit is done, use --main-check off.");
 }
 
 export function enrollmentTeamSummary(team: (PilotSettings & Record<string, unknown>) | undefined): Record<string, unknown> | undefined {
@@ -177,7 +212,7 @@ function statusLines(status: SearchStatus): string[] {
 }
 
 export async function notePilotEnrollment(choice: PilotChoice | undefined, projectId: string, api: ClientApi): Promise<void> {
-  if (!choice) return;
+  if (!choice?.search && !choice?.relayMode) return;
   try {
     const status = await api.json<SearchStatus>(`/search/projects/${projectId}`);
     for (const line of statusLines(status)) console.error(line);

@@ -24,7 +24,7 @@
 - Retained domain invariants migrated from inline comments:
   - Creation criteria join the request payload fingerprint only when supplied so goals without criteria keep their original fingerprint and size.
   - Scheduled approvals (`admit?.()`) validate immediately inside the `create()` transaction before admitting a goal; replays return the existing record first.
-  - Standing goals keep only the active cycle, the latest reviewed parent cycle, and `keptCycles` recent cycles, folding older cycles into totals with snapshot usage fallback so usage read errors never fail a launch.
+  - Standing goals keep only the active cycle, the latest reviewed cycle, the best cycle that the next one can start from, and `keptCycles` recent cycles, folding older cycles into totals with snapshot usage fallback so usage read errors never fail a launch.
   - Standing cycle boundaries evaluate autonomy mode, lineup, failure count, cadence or settled wake, Linear tracking, and fuse before renewing cycle allowances; retryable creation failures with no created run withdraw the launch, return the wake, and retry after a cooldown.
   - Signal inbox reads (`readWake`) return `"current"`, `"behind"`, or `"unknown"`; early wakes require `"current"` after the minimum gap so multi-page signal batches start at most one cycle.
   - Pre-`blockedAt` records fall back to `updatedAt` for stale-blocked retention expiry, never closing early.

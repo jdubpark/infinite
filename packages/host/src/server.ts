@@ -60,7 +60,9 @@ import { usagePlanSchema } from "./usage-api.js";
 import { registerInterruptedTaskMetricsRoute, registerRepairMetricsRoute } from "./repair-metrics-routes.js";
 import { registerTeamMemberRoutes } from "./team-member-routes.js";
 import { TeamService, TeamError } from "./teams.js";
-import { FeedStore, feedGoalKey, withFeedSpend } from "./feed-store.js";
+import { deliverSessionAnswer, externalSession } from "./decision-answer.js";
+import { withFeedSpend } from "./feed-spend.js";
+import { FeedStore, feedGoalKey } from "./feed-store.js";
 import { createFeedSubsystem } from "./feed-routes.js";
 import { readDecisionQueue } from "./decision-queue-read.js";
 import { objectiveRoutes } from "./objective-routes.js";
@@ -117,7 +119,10 @@ import { LinearService } from "./linear.js";
 import { goalActionSchema, goalExtendSchema, goalSteerSchema, goalOutcomeSchema } from "./goal-types.js";
 import { createProjectGroupSchema, projectGroupIdSchema, updateProjectGroupSchema } from "./project-group-types.js";
 import { DesktopError, DesktopFiles, DesktopResources, DESKTOP_LIMITS } from "./desktop.js";
-import { type Config, type Role, type Receipt, type Session, httpControlRequestSchema, isEvalSession, normalizeControlRequest } from "./types.js";
+import { type Role, type Receipt, type Session, httpControlRequestSchema, isEvalSession, normalizeControlRequest } from "./types.js";
+import { ProviderRegistry, type HostDriverVerifier } from "./provider-registry.js";
+import { registerProviderRoutes, registerSwarmRoutes, type ProviderConfig } from "./swarm-routes.js";
+import { SwarmRunService } from "./swarm-service.js";
 import { Summarizer, SummaryError } from "./summary.js";
 import { DictationCleaner, DictationError } from "./dictation.js";
 import { RepositoryBriefings } from "./repository-briefings.js";
@@ -133,6 +138,7 @@ import { BehaviorError, UnderstandingBehaviorService } from "./understanding-beh
 import { BalanceService } from "./balances.js";
 import { SpritesService } from "./sprites/service.js";
 import { LiveFeed, type LiveTopic } from "./live.js";
+import { teamSnapshotVersion } from "./team-list.js";
 import { MAX_EVENTS_BUFFERED_BYTES, MAX_EVENTS_STREAMS } from "@infinite/remote/protocol";
 import { Readings } from "./readings.js";
 import { EGRESS_PROJECT, egressView } from "./egress.js";
@@ -158,6 +164,8 @@ const createSchema = z
   .object({
     requestId: id,
     backend: z.enum(["infinite", "cmux"]).optional(),
+    transport: z.enum(["pty", "headless"]).optional(),
+    protocol: z.enum(["jsonl", "text"]).optional(),
     provider: z.enum(["claude", "codex", "grok", "opencode", "antigravity", "demo"]),
     projectId: z.string().max(80),
     title: z.string().trim().min(1).max(100),
@@ -180,23 +188,6 @@ const ANSWER_REFUSALS = new Set([
   "invalid-option",
   "text-not-accepted",
 ]);
-const answerSchema = z
-  .object({
-    requestId: id,
-    promptId: z.number().int().min(1),
-    revision: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-    option: z.number().int().min(0).max(50).optional(),
-    text: z
-      .string()
-      .min(1)
-      .max(32000)
-      .regex(/^[^\x00-\x08\x0b-\x1f\x7f]*$/)
-      .optional(),
-  })
-  .strict()
-  .refine((b) => b.option !== undefined || b.text !== undefined, {
-    message: "option or text is required",
-  });
 const inputSchema = z
   .object({
     requestId: id,
@@ -209,7 +200,9 @@ const inputSchema = z
     force: z.boolean().optional(),
   })
   .strict();
-export function createApp(config: Config, key: Buffer, options: { configFile?: string; processCensus?: HostProcesses } = {}) {
+export function createApp(config: ProviderConfig, key: Buffer, options: {
+  configFile?: string; processCensus?: HostProcesses; hostVerifier?: HostDriverVerifier; providers?: ProviderRegistry;
+} = {}) {
   config.machine = machineIdentity(config, key);
   if ((config.cmux?.enabled || config.remote?.enabled) && runtimeSecurity(config.deployment).tenancy !== "single-tenant")
     throw new Error("Machine access and cmux require a single-tenant host");
@@ -280,7 +273,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   });
   outbox.registerProjector(outcomeProjector(evidence, { prices: config.usage?.prices }));
   const evalHost: EvalHost = new EvalHost({ config, store: evidence, source: projectSource, hostLoad: manager.hostLoad, halt: () => halt, runs: () => teams.understandingRecords(), teams: () => teams, sessions: manager, cost: sessionId => sessionCostOf(usage.session(sessionId)), usage: () => usage, fuse: () => gate });
-  const feedStore = new FeedStore(evidence, manager);
+  const feedStore = config.feed?.surface === "off" ? undefined : new FeedStore(evidence, manager);
   const fuse = new FuseService({ config, key, store: evidence, spend: withFeedSpend(evidence, createFuseSpendReader(() => usage)), sessionExists: id => {
     try { manager.meta(id); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
   } });
@@ -395,8 +388,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   ownerServices.missions = missions;
   const sweepEvidence = () => {
     lateReceipts();
-    const goalIds = new Set(goals.statuses().map(goal => feedGoalKey(goal.id)));
-    evidence.sweep(id => teams.hasRecordFile(id) || missions.hasRecordFile(id) || goalIds.has(id));
+    const goalIds = feedStore && new Set(goals.statuses().map(goal => feedGoalKey(goal.id)));
+    evidence.sweep(id => teams.hasRecordFile(id) || missions.hasRecordFile(id) || Boolean(goalIds?.has(id)));
     sweepExpiredOutcomes(evidence, new Date().toISOString(), undefined, config.teams?.outcomes?.retentionDays);
     sweepExpiredVerdicts(evidence, new Date().toISOString());
     sweepExpiredDecisions(evidence, new Date().toISOString());
@@ -446,8 +439,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const intake = config.intake && intakeStore ? new IntakeService(config, intakeStore, missions, new IntakeLinear(linear), { create: createMission, threads: intakeSlackClient, audience: intakeAudience, ...(config.intake.slack?.classify ? { router: text => readings.requestRoute(text) } : {}) }) : undefined;
   const mcp = config.mcp && intakeStore && intake ? createMcpServer(config, new McpRequestService(config, intakeStore, intake, missions, projectGroups)) : undefined;
   const intakeSlack = intakeStore && intakeSlackClient && intake ? new IntakeSlackSurface(config, intakeStore, missions, teams, intakeSlackClient, { audience: intakeAudience, direct: input => intake.requestFromSlack(input) }) : undefined;
-  const resumable = (session: { status: string; provider: string; workspace?: unknown; team?: unknown; nativeSession?: unknown; resumeNativeSession?: unknown }) =>
-    session.status === "exited" && !session.workspace && !session.team && Boolean(session.nativeSession || (session.provider !== "antigravity" && session.resumeNativeSession)) && ["claude", "codex", "opencode", "antigravity"].includes(session.provider);
+  const resumable = (session: { status: string; provider: string; runtime?: Session["runtime"]; workspace?: unknown; team?: unknown; nativeSession?: unknown; resumeNativeSession?: unknown }) =>
+    session.status === "exited" && session.runtime?.transport !== "headless" && !session.workspace && !session.team && Boolean(session.nativeSession || (session.provider !== "antigravity" && session.resumeNativeSession)) && ["claude", "codex", "opencode", "antigravity"].includes(session.provider);
   const executionLocation = (session: { executionLocation?: "cloud" | "laptop"; workspace?: unknown }): "cloud" | "laptop" =>
     session.executionLocation ?? (session.workspace ? "laptop" : "cloud");
   const usageRow = (id: string) => { const row = usage.session(id); return row.measured ? { usage: row } : {}; };
@@ -486,6 +479,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const live = new LiveFeed({
     sessions: async () => ({ sessions: await listSessions() }),
     teams: () => ({ teams: teams.list() }),
+    version: teamSnapshotVersion,
     session: sessionDetail,
     events: (sessionId, after) => sessionEvents(sessionId, after),
   });
@@ -706,6 +700,10 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   };
   const refuseManagedClaim: express.RequestHandler = (req, res, next) =>
     req.body?.action === "claim" || req.body?.action === "renew" ? refuseManagedOutsideProviderPrompt(req, res, next) : next();
+  const providers = options.providers ?? new ProviderRegistry(config.customDrivers, options.hostVerifier);
+  registerProviderRoutes(app, { config, requireRole, providers });
+  const swarms = new SwarmRunService({ config, key, halt, fuse, manager, providers });
+  registerSwarmRoutes(app, { swarms, requireRole });
   app.get("/api/me", (_req, res) =>
     res.json({
       role: res.locals.role,
@@ -729,6 +727,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       providerLimits: teams.providerLimits(),
       projects: config.projects.map(({ id, name, path, team, linear }) => ({ id, name, path, ...(team ? { team } : {}), ...(linear ? { linear: { enabled: true } } : {}) })),
       capabilities: {
+        headlessTransport: 1,
         ...(mirroredProjects ? { workspaceMirror: 1, mirrorForget: 1, projectSetup: 1 } : {}),
         signals: true,
         answer: ["owner", "controller"].includes(res.locals.role),
@@ -738,7 +737,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
         ...(repositoryBriefings ? { repositoryBriefings: { model: repositoryBriefings.model, automatic: config.repositoryBriefings!.automatic } } : {}),
         ...(config.remote?.enabled ? { remoteTerminal: 1 } : {}),
         desktop: { resources: 1, files: 1, fileTransfer: 1, chunkBytes: DESKTOP_LIMITS.chunkBytes, maxFileBytes: DESKTOP_LIMITS.maxFileBytes },
-        swarmContext: 1, feed: 1,
+        swarmContext: 1, ...(feedStore ? { feed: 1 } : {}),
       },
     }),
   );
@@ -1073,7 +1072,10 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
       ...permissionDelegation.statusFor(res.locals.role), rates, rateFlags: permissionRateFlags(journal, now),
       ...agentStatus, headless: await headlessChannel.status().catch(() => null) });
   });
-  registerPermissionAgentRoutes(app, { requireRole, jobs: permissionReplays });
+  registerPermissionAgentRoutes(app, {
+    requireRole, jobs: permissionReplays,
+    migration: { requireRole, config, delegation: permissionDelegation, permissionAgentReady: () => permissionAgentState() === "active" },
+  });
   app.get("/api/permissions/rates", requireRole(["owner", "controller"]), (req, res) => {
     if (!permissionJournal) return res.status(503).json({ error: "The permission journal is unavailable on this host." });
     const query = permissionRatesQuerySchema.parse(req.query);
@@ -1137,8 +1139,11 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     return res.json(missionBoard(missions.list(), teams.list(), goals.list(), config.projects, id => memberships.get(id)));
   });
   app.get("/api/decision-queue", async (_req, res) => res.json(await readDecisionQueue({ manager, cmux, permissions: sessionPermissions, teams, goals, missions })));
-  const feedSubsystem = createFeedSubsystem({ app, config, manager, cmux, permissions: sessionPermissions, teams, goals, missions, blackboard,
-    store: feedStore, halt, fuse, requireRole, startInProject, assertNoHandoff, inputAuthority, missionManagedSession });
+  const answers = { manager, inputAuthority, missionManagedSession };
+  const feedSubsystem = feedStore && createFeedSubsystem({ ...answers, app, config, cmux, permissions: sessionPermissions,
+    teams, goals, missions, blackboard, store: feedStore, halt, fuse, requireRole, startInProject, assertNoHandoff });
+  if (!feedSubsystem) app.use("/api/feed", (_req, res) =>
+    res.status(503).json({ error: "Feed is disabled on this host.", code: "feed-disabled" }));
   registerDigestRoute(app, { teams, goals, missions, fuse, halt });
   app.get("/api/teams/:id", (req, res) => res.json(teams.get(id.parse(req.params.id))));
   const contextTouches = new ContextTouches({
@@ -1466,6 +1471,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     const parsed = createSchema.safeParse(req.body);
     if (!parsed.success) return void res.status(400).json({ code: "invalid-create", error: "Invalid session details", details: parsed.error.issues.map(issue => ({ path: issue.path.join("."), message: issue.message })) });
     const request = parsed.data;
+    if (request.backend === "cmux" && (request.transport === "headless" || request.protocol !== undefined))
+      throw new ContentError("cmux does not support headless transport or protocol", 400);
     assertNoHandoff(request.projectId);
     if (request.workspace && runtimeSecurity(config.deployment).tenancy !== "single-tenant")
       return void res.status(403).json({ error: "Laptop execution requires an owner device key and a single-tenant host" });
@@ -1482,7 +1489,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   app.use("/api/sessions/:id", async (req, res, next) => {
     if (!cmux) return next();
     const sessionId = id.parse(req.params.id);
-    if (existsSync(join(config.stateDir, "sessions", sessionId, "meta.sealed"))) return next();
+    if (!externalSession(config, cmux, sessionId)) return next();
     const action = req.path;
     if ((req.method === "POST" && action === "/archive") || req.method === "DELETE") {
       if (res.locals.role !== "owner") return void res.status(403).json({ error: "This device is not allowed to perform that action" });
@@ -1522,7 +1529,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
         return void (normalized.ok ? res.json({ control: await cmux.call(sessionId, normalized.request) }) : (cmux.requireStored(sessionId), res.status(409).json({ code: normalized.code, error: "Control changed or expired. This input was not sent. Refresh and take control again." })));
       }
       if (action === "/input") return void res.json(await cmux.call(sessionId, { op: "input", ...inputSchema.parse(req.body), ...authority }));
-      if (action === "/answer") return void res.json(await cmux.call(sessionId, { op: "answer", ...answerSchema.parse(req.body), ...authority }));
+      if (action === "/answer") return void res.json(await deliverSessionAnswer(answers, cmux, res, sessionId, req.body, "receipt"));
       if (action === "/key") {
         const body = z.object({ requestId: id, key: z.enum(["interrupt", "enter", "escape", "up", "down", "tab"]) }).strict().parse(req.body);
         return void res.json(await cmux.call(sessionId, { op: "key", ...body, ...authority }));
@@ -1758,17 +1765,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     async (req, res) => {
       const sessionId = id.parse(req.params.id);
       manager.meta(sessionId);
-      const body = answerSchema.parse(req.body);
-      const authority = missionManagedSession(sessionId) ? { missionManaged: true as const } : await inputAuthority(sessionId, res);
       try {
-        res.json(
-          await workerCall(
-            manager.socketTarget,
-            sessionId,
-            { op: "answer", ...body, ...authority },
-            12000,
-          ),
-        );
+        res.json(await deliverSessionAnswer(answers, undefined, res, sessionId, req.body, "receipt"));
       } catch (error) {
         const code = (error as WorkerError).code;
         if (code && ANSWER_REFUSALS.has(code))
@@ -2022,7 +2020,7 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   );
   const server = createServer(app);
   server.once("listening", () => {
-    feedSubsystem.start();
+    feedSubsystem?.start();
     linear.start();
     teams.start();
     goals.start();
@@ -2047,8 +2045,9 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
     void mainCheck?.start().catch(() => {});
   });
   let evidenceClosed: Promise<void> | undefined;
-  const stopFeed = () => evidenceClosed ??= feedSubsystem.stop().finally(closeEvidence);
+  const stopFeed = () => evidenceClosed ??= (feedSubsystem?.stop() ?? Promise.resolve()).finally(closeEvidence);
   server.once("close", () => {
+    void swarms.close();
     void stopFeed();
     headlessChannel.close();
     void mcp?.close();
@@ -2074,8 +2073,8 @@ export function createApp(config: Config, key: Buffer, options: { configFile?: s
   const closeTerminals = connectTerminals(server, manager, authenticate, missionManagedSession);
   const closeNative = connectNativeFrontends(server, manager, authenticate, missionManagedSession);
   const closeRemote = connectRemoteAccess(server, config);
-  const closeConnections = () => { const feedClosed = stopFeed(); const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); live.close(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); halt.stop(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([feedClosed, teamsClosed, mainCheckClosed, sprites?.close(), projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
-  return { app, manager, projectSync, feed: feedSubsystem.feed, teams, goals, routines, missions, readings, sessions: { list: listSessions }, pushStore, server, mcpServer: mcp?.server, closeConnections, fuse, halt, mainCheck, sprites,
+  const closeConnections = () => { const feedClosed = stopFeed(); const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); live.close(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); halt.stop(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([swarms.close(), feedClosed, teamsClosed, mainCheckClosed, sprites?.close(), projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
+  return { app, manager, projectSync, feed: feedSubsystem?.feed, teams, swarms, goals, routines, missions, readings, sessions: { list: listSessions }, pushStore, server, mcpServer: mcp?.server, closeConnections, fuse, halt, mainCheck, sprites,
     permissions: { holder: (sessionId: string, promptId: number) => sessionPermissions.holder(sessionId, promptId),
       ownerClass: (sessionId: string, promptId: number) => permissionDelivery.ownerClass(sessionId, promptId) }, permissionAgent };
 }

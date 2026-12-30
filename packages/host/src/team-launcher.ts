@@ -55,7 +55,6 @@ import { cancelledSearchLaunch, challengerSlots, eligibleChallenger, primaryPlac
 import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import { assertTeamExecutionIdentity } from "./team-creator.js";
 import type { StartInProject, Stored, TeamServiceOptions } from "./teams.js";
-import { plannerMemoryForRun } from "./memory/planner-context.js";
 import { assertRelayLaunch, relayStartGuard, requireSpriteConnector } from "./goal-relay-isolation.js";
 import type { RelayPermissionHost } from "./goal-relay-authority.js";
 import { assertRelayPlan, relayWorkspaceSetup, separableProjectContext } from "./goal-relay-placement.js";
@@ -63,7 +62,6 @@ import { assertRelayPlan, relayWorkspaceSetup, separableProjectContext } from ".
 export type LimitSwitch = LimitObservation & { at: string; seq: number };
 const stopRefused = (error: unknown) => error instanceof TeamStopRefused ||
   (error instanceof Error && ["control-busy", "control-lost"].includes((error as WorkerError).code ?? ""));
-
 async function checkReadWorkspace(member: TeamMember, prefix: TeamCommand | undefined, signal: AbortSignal, poolRead: boolean) {
   try { await assertMemberReadOnly(member.cwd, member.baseCommit, prefix, signal); }
   catch (error) {
@@ -71,7 +69,6 @@ async function checkReadWorkspace(member: TeamMember, prefix: TeamCommand | unde
     throw error;
   }
 }
-
 const occupiesSlot = (member: TeamMember) =>
   (!isDeferredWorkerMember(member) && ["queued", "running", "unavailable"].includes(member.status)) ||
   (member.status === "reported" && !member.exitConfirmedAt);
@@ -85,7 +82,6 @@ const configuredData = (data: MemberConfiguration) => ({
   ...(data.model == null ? {} : { model: data.model }), ...(data.effort == null ? {} : { effort: data.effort }),
   promptVersion: data.promptVersion, guidance: data.guidance, knowledge: data.knowledge, routing: data.routing, shape: data.shape,
 });
-
 export type LauncherHost = RelayPermissionHost & Pick<TeamKernel, "records" | "manager" | "config" | "save" | "event" | "operation" | "assertRunPath" | "assertBudget" | "block"> & {
   readonly options: TeamServiceOptions | undefined;
   readonly limits: Pick<ProviderLimits, "active" | "limited" | "history" | "observe">;
@@ -118,7 +114,6 @@ export type LauncherHost = RelayPermissionHost & Pick<TeamKernel, "records" | "m
   stallWindowFor(member: TeamMember): number;
   stopped(member: TeamMember): Promise<WorkerState | undefined>;
 };
-
 type PreparedWorkspace = { cwd: string; pins?: SearchPins };
 type PreparedChallenger = { member: TeamMember; promptDraft: MemberPromptSectionStore; workspace: PreparedWorkspace };
 export type ChallengerLaunch = {
@@ -131,11 +126,9 @@ export type ChallengerLaunch = {
 type LaunchMember = TeamMember & { spriteHold?: string };
 type Route = { start?: Parameters<RoutingRecorder["recordStart"]>[0]; profile?: TeamModelProfile };
 type Image = Extract<GoldenResult, { status: "ready" }>;
-
 function spriteOwner(member: TeamMember): LaunchOwner {
   return { kind: "team-member", runId: member.runId, memberId: member.memberId };
 }
-
 function predecessor(run: TeamRun, member: TeamMember) {
   const index = run.members.indexOf(member);
   if (index < 1) return;
@@ -158,8 +151,15 @@ export class TeamLauncher {
   private permissionHistory(run: TeamRun) {
     return run.relayApplied ? [] : this.host.permissionRecoveryHistory(run);
   }
-  private roleMemory(run: TeamRun, role: TeamMember["role"]) {
-    return !run.relayApplied && role === "project-manager" ? plannerMemoryForRun(this.host.options?.memory, run) : undefined;
+  private roleMemory(run: TeamRun, role: TeamMember["role"]): string | undefined {
+    if (run.relayApplied || role !== "project-manager") return undefined;
+    try {
+      const value = this.host.options?.memory?.(run)?.trim();
+      if (!value) return undefined;
+      const bytes = Buffer.alloc(2048);
+      const length = bytes.write(value, "utf8");
+      return bytes.toString("utf8", 0, length);
+    } catch { return undefined; }
   }
   holdAutomaticMerge(stored: Stored, queued?: TeamMember): boolean {
     const { run } = stored;

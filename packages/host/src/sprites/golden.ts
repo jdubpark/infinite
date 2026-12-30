@@ -97,7 +97,7 @@ export class GoldenSprites {
     const checkpoint = "golden-" + key.slice(0, 16);
     const { commit } = spec;
     const present = async (name: string) => (await api.listCheckpoints(name)).some(item => item.id === checkpoint);
-    const cached = ledger.records().flatMap(({ name, owner, state, golden }) =>
+    const cached = ledger.activeRecords().flatMap(({ name, owner, state, golden }) =>
       owner.kind === "golden" && owner.key === key && state === "live" && golden?.checkpoint === checkpoint
         ? [{ name, golden }] : []);
     cached.sort((a, b) => Number(a.golden.superseded ?? false) - Number(b.golden.superseded ?? false));

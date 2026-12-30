@@ -103,7 +103,7 @@ export class SpriteLaunches {
     const { ledger, launches } = this.host;
     const operations = this.store.recoverable(ledger);
     const names = new Set(operations.map(op => op.name));
-    for (const record of ledger.records()) {
+    for (const record of ledger.activeRecords()) {
       if (record.state === "creating" && record.owner.kind !== "check" && !names.has(record.name) && !launches.active.has(record.name)
         && !(record.owner.kind === "team-member" && this.store.quarantined(record.owner)))
         ledger.retire(record.name, new Date().toISOString());

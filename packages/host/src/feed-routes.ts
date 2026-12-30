@@ -1,11 +1,9 @@
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 import { Router, type Express, type RequestHandler, type Response, type ErrorRequestHandler } from "express";
 import { z } from "zod";
 import {
   FEED_MAX_POST_LENGTH, FEED_OWNER_PROFILE_ID, FEED_SPACE_TOPIC_LIMIT, FEED_SPEEDS, FEED_TABS, type FeedProfilesResponse,
 } from "@infinite/attention/feed";
-import type { AnswerResult } from "@infinite/attention";
+import { AnswerUnconfirmed, deliverSessionAnswer, externalSession } from "./decision-answer.js";
 import type { CmuxSessions } from "./cmux/index.js";
 import { FeedEngine, type FeedControls } from "./feed-engine.js";
 import { FeedProjector } from "./feed-projector.js";
@@ -13,9 +11,8 @@ import { createFeedRunner, feedKeyCheck } from "./feed-runner.js";
 import { FeedError, type FeedStore } from "./feed-store.js";
 import type { FuseService } from "./fuse/service.js";
 import type { HaltService } from "./halt/service.js";
-import { workerCall } from "./ipc.js";
 import type { Manager } from "./manager.js";
-import type { ControlActor, Receipt, Role } from "./types.js";
+import type { InputControl, Role } from "./types.js";
 
 interface Dependencies extends FeedControls {
   app: Express;
@@ -25,7 +22,7 @@ interface Dependencies extends FeedControls {
   halt: HaltService;
   fuse: FuseService;
   requireRole(roles: Role[]): RequestHandler;
-  inputAuthority(id: string, response: Response): Promise<{ actor?: ControlActor; leaseId?: string }>;
+  inputAuthority(id: string, response: Response): Promise<InputControl>;
 }
 
 const requestId = z.uuid();
@@ -72,45 +69,6 @@ const spaceAction = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("end"), requestId, spaceId: z.uuid() }),
 ]);
 const role = (res: Response) => z.enum(["owner", "controller", "viewer"]).parse(res.locals.role);
-
-function sessionAnswer(deps: Dependencies, res: Response) {
-  return async (id: string, input: { requestId: string; promptId: number; option?: number; text?: string }, verifyOnly: boolean) => {
-    const { config, manager, cmux } = deps;
-    const body = z.strictObject({
-      requestId, promptId: z.number().int().positive(), option: z.number().int().min(0).max(50).optional(),
-      text: safeText(32000).optional(),
-    }).parse(input);
-    const request = { op: "answer" as const, ...body };
-    type AnswerReceipt = Receipt & { result?: AnswerResult };
-    let receipt: AnswerReceipt;
-    const external = cmux && !existsSync(join(config.stateDir, "sessions", id, "meta.sealed")) ? cmux : undefined;
-    if (verifyOnly) {
-      const types = new Set(["input-intent", "input-result"]);
-      let cursor = 0;
-      let matches = false;
-      for (;;) {
-        const page = (external ?? manager).events(id, cursor, 200, types);
-        for (const { type, data } of page.events) {
-          if (data.requestId !== body.requestId) continue;
-          if (type === "input-intent") matches = data.op === "answer" && data.promptId === body.promptId &&
-            data.option === body.option && data.text === body.text && !data.delegation;
-          if (type === "input-result" && matches && data.state === "delivered" && data.result === "closed") return;
-        }
-        if (!page.more || page.cursor <= cursor) break;
-        cursor = page.cursor;
-      }
-      throw new FeedError("answer-unconfirmed", "There is no matching closed prompt receipt.", 409);
-    }
-    if (external) {
-      receipt = await external.call<AnswerReceipt>(id, { ...request, actor: res.locals.actor, leaseId: res.locals.leaseId });
-    } else {
-      const authority = deps.missionManagedSession(id) ? { missionManaged: true as const } : await deps.inputAuthority(id, res);
-      receipt = await workerCall<AnswerReceipt>(manager.socketTarget, id, { ...request, ...authority }, 12000);
-    }
-    if (receipt.state !== "delivered" || receipt.result !== "closed")
-      throw new FeedError("answer-unconfirmed", "The host did not confirm that the prompt closed.", 409);
-  };
-}
 
 export function createFeedSubsystem(deps: Dependencies) {
   const { store } = deps;
@@ -167,7 +125,9 @@ export function createFeedSubsystem(deps: Dependencies) {
   router.post("/posts/:id/engage", mutate, async (req, res) =>
     res.json(await feed.engagePost(role(res), z.uuid().parse(req.params.id), engagement.parse(req.body))));
   router.post("/decisions/:postId/answer", mutate, async (req, res) =>
-    res.json(await feed.answerDecision(role(res), z.uuid().parse(req.params.postId), answer.parse(req.body), sessionAnswer(deps, res))));
+    res.json(await feed.answerDecision(role(res), z.uuid().parse(req.params.postId), answer.parse(req.body), async (id, input, verifyOnly) => {
+      await deliverSessionAnswer(deps, externalSession(deps.config, deps.cmux, id), res, id, input, verifyOnly ? "verify" : "confirm");
+    })));
   router.post("/profiles/:id/action", mutate, async (req, res) =>
     res.json(await feed.profileAction(role(res), profileId.parse(req.params.id), profileAction.parse(req.body))));
   router.post("/arena/config", deps.requireRole(["owner"]), async (req, res) =>
@@ -175,7 +135,7 @@ export function createFeedSubsystem(deps: Dependencies) {
   router.post("/notifications/read", mutate, async (req, res) =>
     res.json(await feed.markNotificationsRead(role(res), read.parse(req.body))));
   const errors: ErrorRequestHandler = (error, _req, res, next) => {
-    if (error instanceof FeedError) return res.status(error.status).json({ code: error.code, error: error.message });
+    if (error instanceof FeedError || error instanceof AnswerUnconfirmed) return res.status(error.status).json({ code: error.code, error: error.message });
     next(error);
   };
   router.use(errors);

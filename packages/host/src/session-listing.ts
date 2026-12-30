@@ -1,6 +1,5 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
-import { applyLifecycle, initialAttention, oneShotPermissionOption, type Attention } from "@infinite/attention";
+import { readFileSync, statSync } from "node:fs";
+import { applyLifecycle, initialAttention, oneShotPermissionOption, PROVIDER_NAMES, type Attention } from "@infinite/attention";
 import { TEAM_ROLE_VALUES } from "./team-role.js";
 import { teamCommandSchema, teamLineupSchema, teamModelProfileSchema, teamProjectSchema } from "./team-types.js";
 import { EXECUTION_IDENTITIES, SESSION_PURPOSES, sessionHeadlessSchema, sessionRuntimeSchema, type Session, type WorkerState } from "./types.js";
@@ -38,7 +37,7 @@ export interface StoredSession {
   fingerprint: string;
 }
 
-const PROVIDERS = new Set<string>(["claude", "codex", "grok", "opencode", "antigravity", "demo"]);
+const PROVIDERS = new Set(Object.keys(PROVIDER_NAMES));
 const STATUSES = new Set<string>(["starting", "running", "exited", "unavailable", "recording-error"]);
 const PURPOSES = new Set<string>(SESSION_PURPOSES);
 const IDENTITIES = new Set<string>(EXECUTION_IDENTITIES);
@@ -280,6 +279,10 @@ interface Entry<T> {
   value: T;
 }
 
+export function fileIdentity(info: { dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number }) {
+  return `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
+}
+
 export class SealedFileCache<T> {
   private readonly entries = new Map<string, Entry<T>>();
   private lastNow = -Infinity;
@@ -287,24 +290,37 @@ export class SealedFileCache<T> {
   constructor(private readonly parse: (id: string, raw: string, mtimeMs: number) => T) {}
 
   read(id: string, file: string, now: number): T | undefined {
+    const value = this.readShared(id, file, now);
+    return this.entries.has(id) ? structuredClone(value) : value;
+  }
+
+  readShared(id: string, file: string, now: number): T | undefined {
     const info = statSync(file, { throwIfNoEntry: false });
     if (!info) {
       this.entries.delete(id);
       return undefined;
     }
-    const key = `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
+    const key = fileIdentity(info);
     const hit = this.entries.get(id);
-    if (hit && hit.key === key) return structuredClone(hit.value);
+    if (hit && hit.key === key) return hit.value;
     this.entries.delete(id);
     const value = this.parse(id, readFileSync(file, "utf8"), info.mtimeMs);
     if (now - Math.max(info.mtimeMs, info.ctimeMs) >= SETTLED_MS) {
       this.entries.set(id, { key, value });
-      return structuredClone(value);
     }
     return value;
   }
 
-  retain(ids: ReadonlySet<string>, now: number) {
+  invalidate(id: string) { this.entries.delete(id); }
+
+  matches(id: string, file: string, value: T): boolean {
+    const entry = this.entries.get(id);
+    if (!entry || entry.value !== value) return false;
+    const info = statSync(file, { throwIfNoEntry: false });
+    return !!info && entry.key === fileIdentity(info);
+  }
+
+  retain(ids: Pick<ReadonlySet<string>, "has">, now: number) {
     if (now < this.lastNow) this.entries.clear();
     this.lastNow = now;
     for (const id of this.entries.keys()) if (!ids.has(id)) this.entries.delete(id);
@@ -329,22 +345,4 @@ export function isWorkerStateLive(state: WorkerState): boolean {
   return state.status === "running"
     || state.status === "starting"
     || ((state.status === "unavailable" || state.status === "recording-error") && (isPidAlive(state.pid) || isPidAlive(state.workerPid)));
-}
-
-export async function collectUnreadableActiveStates(
-  sessionsDir: string,
-  hasDeletedReceipt: (id: string) => boolean,
-  readMeta: (id: string, file: string, now: number) => ListedSession | undefined,
-  readState: (id: string, dirTrustCache: Map<string, boolean>) => Promise<WorkerState>,
-): Promise<{ id: string; state: WorkerState }[]> {
-  const now = Date.now();
-  const dirTrustCache = new Map<string, boolean>();
-  const out: { id: string; state: WorkerState }[] = [];
-  for (const id of readdirSync(sessionsDir).filter(name => /^[a-f0-9-]{36}$/i.test(name) && !hasDeletedReceipt(name))) {
-    try {
-      if (readMeta(id, join(sessionsDir, id, "meta.sealed"), now) !== undefined) continue;
-    } catch {}
-    out.push({ id, state: await readState(id, dirTrustCache).catch(() => unavailableState("")) });
-  }
-  return out;
 }

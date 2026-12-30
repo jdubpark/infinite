@@ -12,7 +12,7 @@ For a separately commissioned second service instance with its own accounts, wor
 
 - **Isolation & proxies:** [provider ceilings](ceilings.md) · [agent egress proxy & nftables](egress.md) · [GitHub App refresher](github-app.md) · [GitHub credential proxy](github-proxy.md)
 - **Evaluation accounts:** [isolated eval trial account](eval.md) · [isolated grader account](grader.md)
-- **Access, backups & instances:** [public phone relay](public-relay.md) · [encrypted backups](backups.md) · [secondary instances & boundary timer](instances.md) · [Honcho memory qualification](memory/README.md)
+- **Access, backups & instances:** [public phone relay](public-relay.md) · [encrypted backups](backups.md) · [secondary instances & boundary timer](instances.md)
 
 ## Prepare the host
 

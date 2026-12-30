@@ -8,14 +8,15 @@ import { prepareAntigravityMissionMcp } from "./antigravity-launch.js";
 import { assertFreshAntigravityProfile, assertFreshNativeContext, launchModel, nativeResumeArgs } from "./context-continuation.js";
 import { handoffNativePrompt, handoffPathsOverlap } from "./handoff-types.js";
 import { spawn } from "node:child_process";
-import { readFileSync, mkdirSync, readdirSync, existsSync, rmSync, realpathSync, statSync } from "node:fs";
+import { readFileSync, mkdirSync, readdirSync, existsSync, rmdirSync, rmSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import { unseal, unsealWith, writeSealed } from "./vault.js";
 import { readIndexedEvents } from "./signal-index.js";
-import { canonicalOrResolved, collectLivePermissionSockets, ensureSocketDir, existingWorkerSocket, readRecordedSocketPath, removeWorkerSockets, trustedWorkerSocket, workerCall, workerCallAt, type SocketTarget } from "./ipc.js";
-import { SealedFileCache, collectUnreadableActiveStates, listedSavedState, listedSession, parseStoredSession, publicAttention, savedState, unavailableState, withDefaultAttention, withPromptOwner, type ListedSession, type SavedStatus, type StoredSession } from "./session-listing.js";
+import { canonicalOrResolved, collectLivePermissionSockets, ensureSocketDir, readRecordedSocketPath, removeWorkerSockets, workerCall, type SocketTarget } from "./ipc.js";
+import { SessionIndex } from "./session-index.js";
+import { parseStoredSession, publicAttention, savedState, unavailableState, withDefaultAttention, withPromptOwner, type StoredSession } from "./session-listing.js";
 import { assertRunnerDeployment } from "./deployment.js";
 import { DEFAULT_HOOKS } from "./config.js";
 import { codeModeEnabled } from "./code-mode.js";
@@ -30,6 +31,7 @@ import { fuseReason, workLaunch } from "./fuse/rules.js";
 import type { FuseGate } from "./fuse/types.js";
 import { haltReason } from "./halt/rules.js";
 import { agentAcceptOption, oneShotRejectOption, permissionEvidenceHash, oneShotPermissionOption } from "./team-permissions.js";
+import { TEAM_ROLE_VALUES } from "./team-role.js";
 import { lineupProfiles, nativeContinuationSchema, teamModelProfileSchema, type NativeContinuation, type TeamAssignment, type TeamModelProfile, type TeamPermissionDecision } from "./team-types.js";
 import { composeLaunchPrompt, hasHostLaunchFields, headlessLaunch, missionCoordinatorLaunch, parseMissionCoordinatorProvider, permissionCoordinatorLaunch, scoutCodeModeEnabled, scoutLaunch, sessionAgentProfile, sessionRequestFingerprint, stripHostLaunchFields, teamModelLaunch, withoutSharedContext } from "./launch.js";
 import { withNativeContinuation } from "./native-continuation.js";
@@ -57,6 +59,8 @@ export interface CreateSession {
   prompt: string;
   nativeArgs?: string[];
   localUi?: boolean;
+  transport?: "pty" | "headless";
+  protocol?: "jsonl" | "text";
   cwd?: string;
   workspace?: LaptopWorkspace & { token: string };
   resumedFrom?: string;
@@ -64,6 +68,10 @@ export interface CreateSession {
   continuation?: NativeContinuation;
 }
 type ManagedCreateSession = CreateSession & { recordedCodeMode?: true };
+type LaunchRequest = ManagedCreateSession & {
+  team?: TeamAssignment; teamCwd?: string; teamModelProfile?: TeamModelProfile;
+  purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity; configId?: string;
+};
 interface StoredTeamRetirement {
   state: "stopping" | "retired";
   requestId: string;
@@ -108,7 +116,7 @@ const validAssignment = (value: unknown): value is TeamMemberAssignment => {
   const candidate = value as Partial<TeamAssignment>;
   return typeof candidate.runId === "string" && typeof candidate.memberId === "string" &&
     Number.isInteger(candidate.revision) &&
-    ["permission-coordinator", "project-manager", "scout", "implementer", "integrator", "reviewer", "delivery", "intent-checker", "evaluator", "judge"].includes(candidate.role ?? "") &&
+    (TEAM_ROLE_VALUES as readonly string[]).includes(candidate.role ?? "") &&
     (candidate.taskId === undefined || typeof candidate.taskId === "string");
 };
 const sameAssignment = (left: TeamAssignment | undefined, right: TeamAssignment) =>
@@ -134,11 +142,9 @@ export class Manager {
       this.startWorker({ ...input, prompt: "", executionIdentity: "production" }));
   }
   readonly socketDir: string; readonly socketTarget: Exclude<SocketTarget, string>;
-  private readonly staticSocketTarget: Exclude<SocketTarget, string>;
+  private readonly index: SessionIndex;
   private readonly handoffProjects = new Map<string, string>();
   private fuse?: FuseGate;
-  private readonly listedMeta = new SealedFileCache<ListedSession>((id, raw) => listedSession(unsealWith(this.key, `${id}:meta`, raw, parseStoredSession(id)).session));
-  private readonly savedStatus = new SealedFileCache<SavedStatus>((id, raw, mtimeMs) => { const state = unseal<WorkerState>(this.key, `${id}:status`, raw); return { state, savedAt: new Date(mtimeMs).toISOString(), ...(state.socketPath ? { socketPath: state.socketPath } : {}), ...(state.permissionSocketPath ? { permissionSocketPath: state.permissionSocketPath } : {}) }; });
   useFuse(fuse: FuseGate) { this.fuse = fuse; }
   headlessChannel?: Pick<HeadlessPermissionChannel, "admit"> & Partial<Pick<HeadlessPermissionChannel, "primarySocketPath">>;
   useHeadlessChannel(channel: Pick<HeadlessPermissionChannel, "admit">) { this.headlessChannel = channel; }
@@ -170,6 +176,7 @@ export class Manager {
     }
     if (state.status !== "running") throw new ContentError("The source runtime has not confirmed a controllable state");
     await workerCall(this.socketTarget, sessionId, { op: "handoff-stop", requestId }, 10000);
+    this.index.changed(sessionId);
     return this.state(sessionId);
   }
   constructor(
@@ -183,8 +190,9 @@ export class Manager {
     const configuredSocketDir = options?.socketDir ?? config.socketDir;
     this.socketDir = ensureSocketDir(configuredSocketDir ?? config.runDir, configuredSocketDir !== undefined ? "socketDir" : "runDir");
     const hostKey = canonicalOrResolved(config.runDir);
-    this.staticSocketTarget = { runDir: config.runDir, socketDir: this.socketDir, hostKey };
-    this.socketTarget = { ...this.staticSocketTarget, recordedSocket: id => readRecordedSocketPath(this.config.stateDir, this.key, id) };
+    const target = { runDir: config.runDir, socketDir: this.socketDir, hostKey };
+    this.index = new SessionIndex(config.stateDir, key, target);
+    this.socketTarget = { ...target, recordedSocket: id => readRecordedSocketPath(this.config.stateDir, this.key, id) };
     this.hostLoad = new HostLoadGate(config.hostLoad, hostProbe);
     mkdirSync(join(config.stateDir, "sessions"), { recursive: true, mode: 0o700 });
     removeAbandonedOpenCodePreflights(join(config.stateDir, "sessions"));
@@ -211,15 +219,6 @@ export class Manager {
     observer(this.recoveredDeletions);
     this.recoveredDeletions.clear();
   }
-  private sessionDirEntry(id: string): string | undefined {
-    const lower = id.toLowerCase();
-    return readdirSync(join(this.config.stateDir, "sessions")).find(name => name.toLowerCase() === lower);
-  }
-  private deletedReceiptEntry(id: string): string | undefined {
-    const lower = id.toLowerCase();
-    const entry = readdirSync(join(this.config.stateDir, "deleted-sessions")).find(name => name.endsWith(".sealed") && name.slice(0, -7).toLowerCase() === lower);
-    return entry ? entry.slice(0, -7) : undefined;
-  }
   private resumptionReceiptEntry(requestId: string): string | undefined {
     const dir = join(this.config.stateDir, "resumptions");
     if (!existsSync(dir)) return undefined;
@@ -242,18 +241,30 @@ export class Manager {
   }
   private serializeSession<T>(id: string, fn: () => Promise<T>): Promise<T> { return this.serializeKeyed(this.sessionQueues, id.toLowerCase(), fn); }
   private serializeConversation<T>(key: string, task: () => Promise<T>): Promise<T> { return this.serializeKeyed(this.conversationQueues, key, task); }
-  private reserveCreateSlot(id: string, permissionCoordinator = false, owner?: LaunchOwner): Promise<void> {
-    const key = id.toLowerCase();
+  private withSessionSlotCount<T>(use: (active: number) => T, owner?: LaunchOwner): Promise<T> {
     const operation = this.createAdmission.then(async () => {
       const pendingBeforeList = new Map(this.pendingCreates);
-      const listed = await this.list({ admission: true }), unreadable = await this.unreadableActiveStates();
-      const active = sessionSlotCount(listed, unreadable.map(({ id, state }) => ({ id, ...state })), pendingBeforeList, this.sprites, owner);
-      if (this.pendingCreates.has(key) || active >= (permissionCoordinator && this.config.maxSessions > 0 ? this.config.maxSessions + 1 : this.config.maxSessions))
-        throw new Error("The configured session limit has been reached");
-      this.pendingCreates.set(key, owner);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const rows = await this.list({ admission: true }), unreadable = await this.unreadableActiveStates();
+        const listed = this.index.admission(rows, unreadable, pendingBeforeList);
+        if (!listed) continue;
+        return use(sessionSlotCount(listed, unreadable.map(({ id, state }) => ({ id, ...state })), pendingBeforeList, this.sprites, owner));
+      }
+      throw new Error("Session membership changed before the host could confirm the configured session limit");
     });
     this.createAdmission = operation.catch(() => {});
     return operation;
+  }
+  freeSessionSlots() {
+    return this.withSessionSlotCount(active => Math.max(0, this.config.maxSessions - active));
+  }
+  private reserveCreateSlot(id: string, permissionCoordinator = false, owner?: LaunchOwner): Promise<void> {
+    const key = id.toLowerCase();
+    return this.withSessionSlotCount(active => {
+      const limit = permissionCoordinator && this.config.maxSessions > 0 ? this.config.maxSessions + 1 : this.config.maxSessions;
+      if (this.pendingCreates.has(key) || active >= limit) throw new Error("The configured session limit has been reached");
+      this.pendingCreates.set(key, owner);
+    }, owner);
   }
   async withSpriteSlot<T>(id: string, launch: () => Promise<T>, owner?: LaunchOwner): Promise<T> {
     await this.reserveCreateSlot(id, false, owner);
@@ -275,6 +286,7 @@ export class Manager {
         ? { ...stored.session, archivedAt: stored.session.archivedAt ?? new Date().toISOString() }
         : unarchived;
       writeSealed(join(this.config.stateDir, "sessions", id, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint: stored.fingerprint });
+      this.index.changed(id);
       return session;
     });
   }
@@ -298,6 +310,7 @@ export class Manager {
         throw new ContentError("Only an exited session with unavailable worker state can be removed", 409);
 
       writeSealed(this.deletedReceiptPath(id), this.key, `deleted:${id}`, { id, fingerprint: stored.fingerprint } satisfies DeletedSessionReceipt);
+      this.index.changed(id, "removed");
       this.onDeletion?.(new Set([id]));
       rmSync(join(this.config.stateDir, "sessions", id), { recursive: true });
       removeWorkerSockets(this.socketTarget, id, saved.socketPath);
@@ -328,43 +341,9 @@ export class Manager {
       return state;
     }
   }
-  private async listedState(id: string, createdAt: string, dirTrustCache: Map<string, boolean>, recovery?: SpriteWorkerRecovery): Promise<WorkerState> {
-    const direct = existingWorkerSocket(this.staticSocketTarget, id, undefined, dirTrustCache);
-    if (direct) try { return withDefaultAttention(await workerCallAt(direct, { op: "state", screen: false })); } catch {}
-    const saved = this.savedStatus.read(id, join(this.config.stateDir, "sessions", id, "status.sealed"), Date.now());
-    const recorded = saved?.socketPath ? trustedWorkerSocket(saved.socketPath, dirTrustCache) : undefined;
-    if (recorded) try { return withDefaultAttention(await workerCallAt(recorded, { op: "state", screen: false })); } catch {}
-    const state = saved === undefined ? unavailableState(createdAt) : listedSavedState(saved);
-    void recovery?.detect(id, state);
-    return state;
-  }
-  unreadableActiveStates() { return collectUnreadableActiveStates(join(this.config.stateDir, "sessions"), id => existsSync(this.deletedReceiptPath(id)), (id, file, now) => this.listedMeta.read(id, file, now), (id, cache) => this.listedState(id, "", cache)); }
+  unreadableActiveStates() { return this.index.unreadableActiveStates(); }
   async list(options: { includeFullMessage?: boolean; admission?: true } = {}) {
-    const recovery = options.admission ? undefined : this.spriteWorkers;
-    const now = Date.now(), dirTrustCache = new Map<string, boolean>();
-    const ids = readdirSync(join(this.config.stateDir, "sessions")).filter(
-      (n) => /^[a-f0-9-]{36}$/i.test(n) && !existsSync(this.deletedReceiptPath(n)),
-    );
-    this.listedMeta.retain(new Set(ids), now);
-    this.savedStatus.retain(new Set(ids), now);
-    const rows = await Promise.allSettled(
-      ids.map(async (id) => {
-        if (existsSync(this.deletedReceiptPath(id))) throw new Error("Session not found");
-        const summary = this.listedMeta.read(id, join(this.config.stateDir, "sessions", id, "meta.sealed"), now);
-        if (summary === undefined) throw new Error("Session not found");
-        const { screen: _screen, ...state } = withPromptOwner(await this.listedState(id, summary.createdAt, dirTrustCache, recovery).catch(
-          () => { void recovery?.detect(id); return unavailableState(summary.createdAt); },
-        ), summary.provider);
-        return {
-          ...summary,
-          ...state,
-          attention: options.includeFullMessage ? state.attention : publicAttention(state.attention),
-        };
-      }),
-    );
-    const listed = rows.flatMap((row) =>
-      row.status === "fulfilled" ? [row.value] : [],
-    );
+    const listed = await this.index.list(options, this.spriteWorkers);
     for (const observer of this.listingObservers) try { observer(listed); } catch { }
     return listed;
   }
@@ -374,7 +353,7 @@ export class Manager {
     return () => { this.listingObservers.delete(observer); };
   }
 
-  metaRevision(id: string): string | undefined { return this.listedMeta.revision(id); }
+  metaRevision(id: string): string | undefined { return this.index.metaRevision(id); }
   create(request: CreateSession, startedBy?: "owner"): Promise<Session & WorkerState> {
     if (request.continuation !== undefined)
       throw new ContentError("Native continuation is only available for managed coordinator team sessions", 400);
@@ -384,6 +363,7 @@ export class Manager {
   }
   createTeamSession(request: CreateSession, team: TeamAssignment, cwd: string, modelProfile?: TeamModelProfile, workspaceRoot?: string, workspaceTrusted = false,
     header: TeamLaunchScope & { purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity; configId?: string } = {}, github?: GithubGrantScope): Promise<Session & WorkerState> {
+    if (header.sprite) try { this.fuse?.started(request.requestId); } catch {}
     if (!this.config.teams || request.nativeArgs !== undefined || request.localUi || request.workspace || request.resumedFrom)
       throw new ContentError("Team sessions require a configured team workspace and managed launch", 400);
     if (hasHostLaunchFields(request))
@@ -444,14 +424,14 @@ export class Manager {
       ...(state.attention?.since ? { since: state.attention.since } : {}), agentUid, processes: tree, identity };
   }
   retireTeamRuntime(sessionId: string, requestId: string, team: TeamAssignment, identity: string): Promise<TeamRuntimeRetirement> {
-    return this.serializeSession(sessionId, () => this.retireTeamRuntimeOnce(sessionId, requestId, team, identity));
+    return this.serializeSession(sessionId, () => this.retireTeamRuntimeOnce(sessionId, requestId, team, identity).finally(() => this.index.changed(sessionId)));
   }
   controlSession(sessionId: string, request: Extract<WorkerRequest, { op: "control" }>): Promise<ControlLease | null> {
     return this.serializeSession(sessionId, async () => {
       this.meta(sessionId);
       if (request.action !== "release" && existsSync(join(this.config.stateDir, "sessions", sessionId, "retirement.sealed")))
         throw new TeamError(409, "runtime-retiring", "This runtime is being retired; its retained journal remains available read-only.");
-      return workerCall<ControlLease | null>(this.socketTarget, sessionId, request);
+      return workerCall<ControlLease | null>(this.socketTarget, sessionId, request).finally(() => this.index.changed(sessionId));
     });
   }
   private async retireTeamRuntimeOnce(sessionId: string, requestId: string, team: TeamAssignment, identity: string): Promise<TeamRuntimeRetirement> {
@@ -516,7 +496,9 @@ export class Manager {
     const stored = session.team;
     if (!stored || stored.runId !== team.runId || stored.memberId !== team.memberId || stored.revision !== team.revision) return undefined;
     const current = state ?? await this.state(sessionId);
-    return confirmDeadTeamRuntime({ stateDir: this.config.stateDir, key: this.key, socketTarget: this.socketTarget, sessionId, session, sprites: this.sprites, state: current });
+    const confirmed = await confirmDeadTeamRuntime({ stateDir: this.config.stateDir, key: this.key, socketTarget: this.socketTarget, sessionId, session, sprites: this.sprites, state: current });
+    if (confirmed) this.index.changed(sessionId);
+    return confirmed;
   }
   async stopTeamSession(sessionId: string, requestId: string, team: TeamAssignment): Promise<WorkerState> {
     const stored = this.meta(sessionId).session.team;
@@ -530,6 +512,7 @@ export class Manager {
     }
     if (state.status !== "running") throw new TeamStopRefused("The team member has not confirmed a controllable runtime");
     await workerCall(this.socketTarget, sessionId, { op: "stop", requestId });
+    this.index.changed(sessionId);
     return this.state(sessionId);
   }
   expandTeamPermission(
@@ -538,7 +521,7 @@ export class Manager {
     team: TeamAssignment,
     expected: TeamPermissionExpansionExpectation,
   ): Promise<Receipt> {
-    return this.serializeSession(sessionId, () => this.expandTeamPermissionOnce(sessionId, requestId, team, expected));
+    return this.serializeSession(sessionId, () => this.expandTeamPermissionOnce(sessionId, requestId, team, expected).finally(() => this.index.changed(sessionId)));
   }
   private async expandTeamPermissionOnce(
     sessionId: string,
@@ -655,6 +638,7 @@ export class Manager {
         try { await workerCall(this.socketTarget, sessionId, { op: "control", action: "release", actor, leaseId: lease.id }); }
         catch { }
       }
+      this.index.changed(sessionId);
     }
   }
   async answerSessionPermission(sessionId: string, input: SessionPermissionAnswer): Promise<Receipt & { result?: import("@infinite/attention").AnswerResult }> {
@@ -701,6 +685,7 @@ export class Manager {
         try { await workerCall(this.socketTarget, sessionId, { op: "control", action: "release", actor, leaseId: lease.id }); }
         catch { }
       }
+      this.index.changed(sessionId);
     }
   }
   async answerAgentPermission(
@@ -763,12 +748,14 @@ export class Manager {
         try { await workerCall(this.socketTarget, sessionId, { op: "control", action: "release", actor, leaseId: lease.id }); }
         catch { }
       }
+      this.index.changed(sessionId);
     }
   }
   async invalidateSessionPermission(sessionId: string, decisionId: string): Promise<"invalidated" | "uncertain"> {
     try {
       if (this.meta(sessionId).session.team || !/^[A-Za-z0-9._:-]{1,100}$/.test(decisionId)) return "uncertain";
       const result = await workerCall<{ invalidated: boolean }>(this.socketTarget, sessionId, { op: "session-permission-invalidate", decisionId }, 4000);
+      this.index.changed(sessionId);
       return result.invalidated === true ? "invalidated" : "uncertain";
     } catch { return "uncertain"; }
   }
@@ -776,6 +763,7 @@ export class Manager {
     if (!this.meta(sessionId).session.team || !/^[a-f0-9-]{36}$/i.test(decisionId)) return "uncertain";
     try {
       const result = await workerCall<{ invalidated: boolean }>(this.socketTarget, sessionId, { op: "team-answer-invalidate", decisionId }, 4000);
+      this.index.changed(sessionId);
       return result.invalidated === true ? "invalidated" : "uncertain";
     } catch { return "uncertain"; }
   }
@@ -783,7 +771,7 @@ export class Manager {
     if (requestId.toLowerCase() === sessionId.toLowerCase()) throw new ContentError("Resumption needs a new request identity", 400);
     const [first, second] = sessionId.toLowerCase() < requestId.toLowerCase() ? [sessionId, requestId] : [requestId, sessionId];
     return this.serializeSession(first, () => this.serializeSession(second, () =>
-      this.resumeOnce(sessionId, requestId, startedBy),
+      this.resumeOnce(sessionId, requestId, startedBy).finally(() => this.index.changed(sessionId)),
     )).then(outcome => "aliasedTargetId" in outcome ? this.serializeSession(outcome.aliasedTargetId, async () => {
       const target = this.meta(outcome.aliasedTargetId).session;
       if (target.projectId !== outcome.projectId || (target.projectRoot ?? target.cwd) !== outcome.projectPath)
@@ -826,6 +814,8 @@ export class Manager {
     if (session.headless?.channel && deferredCallOpen((after, limit) => this.events(sessionId, after, limit, new Set(["lifecycle"]))))
       throw new ContentError("This session ended while a call waited for the owner's answer. Start a new session instead of resuming it.", 409);
     if (state.status === "running" || state.status === "starting") return remember({ ...session, ...state });
+    if (session.runtime?.transport === "headless")
+      throw new ContentError("Headless sessions cannot be resumed interactively", 409);
     const native = state.nativeSession ?? (session.provider === "antigravity" ? undefined : session.resumeNativeSession);
     if (state.status !== "exited") throw new ContentError("The previous process has not confirmed exit. Reconnect before resuming.");
     const args = native && nativeResumeArgs(session.provider, native.id);
@@ -838,7 +828,7 @@ export class Manager {
       if (cwd) request.cwd = cwd;
     }
     return this.serializeConversation(`${session.provider}:${native.id}`, async () => {
-      const existingTarget = this.sessionDirEntry(requestId);
+      const existingTarget = this.index.lookup(requestId).existing;
       if (existingTarget && existsSync(join(this.config.stateDir, "sessions", existingTarget, "meta.sealed")))
         return remember(await this.createOnce(request, false, github));
       const ids = readdirSync(join(this.config.stateDir, "sessions")).filter(id => /^[a-f0-9-]{36}$/i.test(id) && id.toLowerCase() !== sessionId.toLowerCase());
@@ -862,14 +852,20 @@ export class Manager {
       return remember(await this.createOnce(request, false, github));
     });
   }
-  private async createOnce(request: ManagedCreateSession & { team?: TeamAssignment; teamCwd?: string; teamModelProfile?: TeamModelProfile; purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity; configId?: string }, workspaceTrusted = false, github?: SessionGithubOrigin, scope?: TeamLaunchScope) {
-    try { return await this.createRecorded(request, workspaceTrusted, github, scope); }
+  private async createOnce(request: LaunchRequest, workspaceTrusted = false, github?: SessionGithubOrigin, scope?: TeamLaunchScope) {
+    const reservation = { owned: Boolean(request.team) };
+    try { return await this.createRecorded(request, reservation, workspaceTrusted, github, scope); }
     catch (error) {
-      if (request.team) try { this.fuse?.release(request.requestId); } catch { }
+      if (reservation.owned) try { this.fuse?.release(request.requestId); } catch { }
       throw error;
     }
   }
-  private async createRecorded(request: ManagedCreateSession & { team?: TeamAssignment; teamCwd?: string; teamModelProfile?: TeamModelProfile; purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity; configId?: string }, workspaceTrusted = false, github?: SessionGithubOrigin, scope?: TeamLaunchScope) {
+  private async createRecorded(request: LaunchRequest, reservation: { owned: boolean }, workspaceTrusted: boolean, github?: SessionGithubOrigin, scope?: TeamLaunchScope) {
+    const sprite = scope?.sprite, plan = scope?.spritePlan;
+    if (request.protocol !== undefined && request.transport !== "headless")
+      throw new ContentError("Headless protocol requires headless transport", 400);
+    if (request.transport === "headless" && (request.localUi || request.workspace || request.resumedFrom !== undefined || sprite))
+      throw new ContentError("Headless transport requires a new direct host process", 400);
     const resolvedIdentity = resolveLaunchExecutionIdentity(request);
     if (!resolvedIdentity.ok) throw new ContentError(resolvedIdentity.message, 400);
     const executionIdentity = resolvedIdentity.identity;
@@ -882,18 +878,16 @@ export class Manager {
       if (request.provider === "codex") validateNativeCodexArgs(request.nativeArgs ?? [], request.nativeArgs === undefined ? request.prompt : "", Boolean(request.workspace));
       else nativeOpenCode = validateNativeOpenCodeArgs(request.nativeArgs ?? [], request.nativeArgs === undefined ? request.prompt : "");
     }
-    const sprite = scope?.sprite, plan = scope?.spritePlan;
     const id = request.requestId;
     const fingerprint = sessionRequestFingerprint(request, id);
     const dir = join(this.config.stateDir, "sessions", id);
-    const deletedId = this.deletedReceiptEntry(id);
+    const { existing: existingId, deleted: deletedId } = this.index.lookup(id);
     if (deletedId !== undefined) {
       const deleted = unseal<DeletedSessionReceipt>(this.key, `deleted:${deletedId}`, readFileSync(this.deletedReceiptPath(deletedId), "utf8"));
       if (deleted.id !== deletedId) throw new Error("Invalid deleted session receipt");
       if (deleted.fingerprint !== sessionRequestFingerprint(request, deletedId)) throw new Error("Request ID already belongs to a different session");
       throw new ContentError("This session was deleted and cannot be started again", 410);
     }
-    const existingId = this.sessionDirEntry(id);
     if (existingId !== undefined && existsSync(join(this.config.stateDir, "sessions", existingId, "meta.sealed"))) {
       const stored = this.meta(existingId);
       const savedSprite = stored.session.runtime?.transport === "sprite" ? stored.session.runtime.sprite.name : undefined;
@@ -911,15 +905,20 @@ export class Manager {
     let openCodeMemberEnv: OpenCodeMemberBootstrap["openCodeMemberEnv"];
     try {
       assertHostLoad();
-      if (request.team && this.fuse) {
+      if ((request.team || request.transport === "headless") && this.fuse) {
         const spanning = scope?.haltScope?.length ? this.fuse.held?.(scope.haltScope) : undefined;
         const admission = spanning ? { ok: false as const, launchId: id, halted: spanning }
-          : this.fuse.admit(workLaunch({ launchId: id, projectId: request.projectId, provider: request.provider, team: request.team, profile: request.teamModelProfile, purpose: request.purpose }));
+          : this.fuse.admit(request.team
+            ? workLaunch({ launchId: id, projectId: request.projectId, provider: request.provider, team: request.team, profile: request.teamModelProfile, purpose: request.purpose })
+            : { launchId: id, projectId: request.projectId, purpose: "work", role: "implementer", profileId: request.provider });
         if (!admission.ok && "halted" in admission) {
           this.fuse.refund?.(id);
           throw new TeamError(409, "halted", haltReason(admission.halted));
         }
         if (!admission.ok) throw new TeamError(409, "fuse-open", fuseReason("open" in admission ? admission.open : "write-failed"));
+        if (!request.team && admission.repeat) throw new TeamError(409, "request-conflict", "This request ID already belongs to another launch.");
+        reservation.owned = true;
+        if (sprite && !admission.repeat) try { this.fuse.started(id); } catch {}
       }
       if (!request.team && [...this.handoffProjects.values()].some(path => handoffPathsOverlap(path, realpathSync(project.path)))) throw new ContentError("This project is capturing an accepted team handoff");
       if (sprite && (!request.team || !plan || !this.sprites || plan.provider !== request.provider || executionIdentity !== "production"))
@@ -967,6 +966,7 @@ export class Manager {
         context: context.text,
         initialPrompt: request.prompt,
         runtime: sprite ? { id: randomUUID(), location: "cloud", transport: "sprite", sprite: { name: sprite.name, cwd: sprite.cwd, scratch: sprite.scratch } }
+          : request.transport === "headless" ? { id: randomUUID(), location: this.config.environment, transport: "headless", protocol: request.protocol ?? "jsonl" }
           : { id: randomUUID(), location: this.config.environment, transport: "pty", ...(request.localUi ? { nativeUi: request.provider as "codex" | "opencode" } : {}) },
         ...(request.nativeArgs !== undefined ? { nativeArgs: request.nativeArgs } : {}),
         ...(request.workspace ? { workspace: { cwd: request.workspace.cwd, roots: request.workspace.roots } } : {}),
@@ -976,7 +976,7 @@ export class Manager {
         let reason = "This project has not enabled automatic team handoff.";
         if (project.team?.handoff === "auto") {
           reason = "Handoff requires a new Claude or Codex PTY session at the project root, a supported prompt up to 12000 characters, and only supported model flags.";
-          if (!request.localUi && !request.workspace && !request.resumedFrom && ["claude", "codex"].includes(request.provider) && userRequest !== undefined && userRequest.length <= 12000 && session.cwd === realpathSync(project.path)) {
+          if (session.runtime?.transport === "pty" && !request.localUi && !request.workspace && !request.resumedFrom && ["claude", "codex"].includes(request.provider) && userRequest !== undefined && userRequest.length <= 12000 && session.cwd === realpathSync(project.path)) {
             reason = "Handoff requires configured checks or authorization to establish them, and a reviewed model lineup.";
             if (this.config.teams?.lineup && (project.team.checks.length || project.team.establishChecks)) {
               if (missingTeamExecutionIdentity(this.config, [request.provider, ...lineupProfiles(this.config.teams.lineup).map(item => item.provider)])) reason = "Configure a team command prefix using the provider's execution identity before enabling handoff.";
@@ -999,7 +999,7 @@ export class Manager {
       if (request.team?.role === "mission-coordinator" && request.provider === "antigravity") prepareAntigravityMissionMcp(session.cwd, scope?.missionReadPaths);
       if (openCode?.major === 2 && openCodeLaunch)
         openCodeMemberEnv = await prepareOpenCodeMemberIsolation(openCodeLaunch, cwd, dir);
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      if (remote || !request.team) mkdirSync(dir, { recursive: true, mode: 0o700 });
       const githubScope = remote ? undefined : sessionGithubScopeFor({ team: Boolean(request.team), origin: github, repository: projectGithubRepository(project), executionIdentity });
       const githubGrant = remote ? undefined : sessionGithubGrant(this.config, githubScope, { sessionId: id, projectId: request.projectId }), codexTraceRoot = remote ? undefined : prepareMemberTrace(this.config, id, request.provider, request.team, launchProfile);
       const input = {
@@ -1010,10 +1010,18 @@ export class Manager {
         ...(headless?.bootstrap ? { permissionChannel: { socket: this.headlessChannel?.primarySocketPath?.() ?? headless.bootstrap.socket } } : {}),
         ...(githubGrant ? { github: githubGrant } : {}), ...(codexTraceRoot ? { codexTraceRoot } : {}),
       };
-      const start = () => {
-        writeSealed(join(dir, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint });
-        if (request.team) try { this.fuse?.started(id); } catch {}
-        return this.startWorker(input);
+      const start = async () => {
+        const publish = () => {
+          this.index.changed(id, "created");
+          writeSealed(join(dir, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint });
+        };
+        if ((request.team || request.transport === "headless") && !sprite) {
+          await this.startWorker(input, publish);
+          try { this.fuse?.started(id); } catch {}
+        } else {
+          publish();
+          await this.startWorker(input);
+        }
       };
       if (remote) await new SpriteWorkerStarts(dir, this.key, id).launch(input, start);
       else await start();
@@ -1025,11 +1033,17 @@ export class Manager {
       }
       return { ...session, ...(await this.state(id)) };
     } finally {
+      this.index.changed(id);
       if (!sprite) this.pendingCreates.delete(id.toLowerCase());
       removeOpenCodeMemberConfig(openCodeMemberEnv);
+      if (openCodeMemberEnv && request.team && !sprite && !existingId) {
+        try { rmdirSync(dir); this.index.changed(id, "removed"); } catch {}
+      }
     }
   }
-  private async startWorker({ hooks, ...input }: Omit<OpenCodeMemberBootstrap, "stateDir" | "runDir" | "socketDir" | "key" | "codeMode" | "attention"> & { hooks: OpenCodeMemberBootstrap["attention"]["hooks"] }) {
+  private async startWorker({ hooks, ...input }: Omit<OpenCodeMemberBootstrap, "stateDir" | "runDir" | "socketDir" | "key" | "codeMode" | "attention"> & { hooks: OpenCodeMemberBootstrap["attention"]["hooks"] },
+    beforeBootstrap?: () => void) {
+    this.index.changed(input.session.id);
     const { stateDir, runDir, attention } = this.config;
     const bootstrap: OpenCodeMemberBootstrap = {
       ...input, stateDir, runDir, ...(this.socketDir !== runDir ? { socketDir: this.socketDir } : {}),
@@ -1044,16 +1058,18 @@ export class Manager {
       cwd: fileURLToPath(new URL("../../../", import.meta.url)),
     });
     child.on("error", () => {});
+    if (!child.pid) throw new Error(input.sprite ? "The Sprite worker did not start" : "The worker did not start");
     child.stdin.on("error", () => {});
     child.unref();
     if (input.openCodeMemberEnv) child.once("close", removeOpenCodeMemberConfig.bind(null, input.openCodeMemberEnv));
     try {
       if (input.sprite) {
-        if (!child.pid) throw new Error("The Sprite worker did not start");
         const id = input.session.id;
         await new SpriteWorkerStarts(join(stateDir, "sessions", id), this.key, id).starting(child.pid, bootstrap);
       }
-      child.stdin.end(JSON.stringify(bootstrap));
+      const body = JSON.stringify(bootstrap);
+      beforeBootstrap?.();
+      child.stdin.end(body);
     } catch (error) { child.stdin.destroy(); throw error; }
   }
   handoffRequest(id: string) {

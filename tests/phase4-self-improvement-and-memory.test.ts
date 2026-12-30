@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import type { MemoryMutationResult, MemoryRecordPayload } from "@infinite/remote";
 import { profileIdentityKey, promptVersion } from "../packages/host/src/config-identity.js";
 import { configurationModule } from "../packages/host/src/configuration-store.js";
 import { priorCells, writePriors } from "../packages/host/src/eval-priors.js";
@@ -16,28 +15,6 @@ import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/eviden
 import type { EvidenceTx } from "../packages/host/src/evidence/types.js";
 import { recordHindsight, recordHindsightFromScan, recordHindsightSignals } from "../packages/host/src/hindsight-signal.js";
 import type { Manager } from "../packages/host/src/manager.js";
-import {
-  formatPlannerMemoryBlock,
-  MAX_PLANNER_LESSONS,
-  MAX_PLANNER_MEMORY_BYTES,
-  plannerMemoryForRun,
-  retrievePlannerLessons,
-  retrievePlannerMemoryBlock,
-} from "../packages/host/src/memory/planner-context.js";
-import {
-  MEMORY_RECOVERY_GENESIS_HASH,
-  type MemoryRecoveryAppendReceipt,
-  type MemoryRecoveryDelta,
-  type MemoryRecoverySignedHead,
-  type MemoryRecoveryWitness,
-} from "../packages/host/src/memory/recovery.js";
-import { MemoryStoreService } from "../packages/host/src/memory/store.js";
-import type {
-  MemoryCurrentWorkspaceBinding,
-  MemoryPrincipalSelector,
-  MemoryPrincipalSnapshot,
-  MemoryStoreOptions,
-} from "../packages/host/src/memory/types.js";
 import { applyScan, ownerSignal } from "../packages/host/src/outcome-signals.js";
 import { outcomeModule, readOutcome, runOutcomes, runSignals, writeOutcome, writeSummary, type OutcomeRow, type RunSummaryRow } from "../packages/host/src/outcome-store.js";
 import { decideAutoStart, evaluateStart, startFrame, type RouterStart } from "../packages/host/src/routing-auto.js";
@@ -45,7 +22,6 @@ import { pinRouting } from "../packages/host/src/routing-policy.js";
 import { posterior, REPLAY_PRIOR_MASS, type CurrentConfig, type RoutingTarget } from "../packages/host/src/routing-posterior.js";
 import { insertDecision, routingModule, taskDecisions } from "../packages/host/src/routing-store.js";
 import type { RoutingEvidenceRow } from "../packages/host/src/routing-types.js";
-import { teamContext, teamPrompt } from "../packages/host/src/team-prompts.js";
 import type { TeamLineup, TeamModelProfile, TeamRun, TeamTask } from "../packages/host/src/team-types.js";
 import type { Config } from "../packages/host/src/types.js";
 import type { UsageRecord } from "../packages/host/src/usage.js";
@@ -442,44 +418,7 @@ test("UsageService.providerSpend ignores out-of-window drain-incomplete sessions
   }
 });
 
-const { privateKey: memPrivateKey, publicKey: memPublicKey } = generateKeyPairSync("ed25519");
-const memRecoveryPub = memPublicKey.export({ type: "spki", format: "der" }) as Buffer;
-const signMem = (value: unknown) => sign(null, Buffer.from(JSON.stringify(value)), memPrivateKey).toString("base64");
-
-class TestMemoryWitness implements MemoryRecoveryWitness {
-  readonly deltas: MemoryRecoveryDelta[] = [];
-  readonly receipts: MemoryRecoveryAppendReceipt[] = [];
-  async append(expectedSequence: number, expectedHeadHash: string, batch: readonly MemoryRecoveryDelta[]) {
-    const delta = batch[0]!;
-    const prior = this.receipts.find(r => r.eventIds[0] === delta.eventId);
-    if (prior) return prior;
-    if (expectedSequence !== this.deltas.length || expectedHeadHash !== (this.deltas.at(-1)?.deltaHash ?? MEMORY_RECOVERY_GENESIS_HASH)) {
-      throw new Error("Witness CAS mismatch");
-    }
-    this.deltas.push(structuredClone(delta));
-    const body = {
-      acceptedAt: delta.timestamp,
-      deltaHashes: [delta.deltaHash],
-      eventIds: [delta.eventId],
-      expectedHeadHash,
-      expectedSequence,
-      headHash: delta.deltaHash,
-      sequence: this.deltas.length,
-    };
-    const receipt = { ...body, signature: signMem(body) };
-    this.receipts.push(receipt);
-    return receipt;
-  }
-  async readFresh(challenge: string): Promise<MemoryRecoverySignedHead> {
-    const body = { challenge, headHash: this.deltas.at(-1)?.deltaHash ?? MEMORY_RECOVERY_GENESIS_HASH, sequence: this.deltas.length };
-    return { ...body, signature: signMem(body) };
-  }
-  async readDeltas(afterSequence: number): Promise<MemoryRecoveryDelta[]> {
-    return structuredClone(this.deltas.filter(d => d.sequence > afterSequence));
-  }
-}
-
-test("hindsight-signal detects revert and linked-fix commits, writes non-scoring advisory memories, and avoids prompt leakage", async t => {
+test("hindsight-signal detects revert and linked-fix commits", async t => {
   const dir = withTempDir(t, "infinite-phase4-hindsight-");
   const vaultKey = randomBytes(32);
   const store = new EvidenceStore({ databasePath: evidenceDatabasePath(join(dir, "evidence")), vaultKey });
@@ -532,53 +471,15 @@ test("hindsight-signal detects revert and linked-fix commits, writes non-scoring
     });
   });
 
-  const witness = new TestMemoryWitness();
-  const workspaceId = "22222222-2222-4222-8222-222222222222";
-  const ownerActor: MemoryPrincipalSelector = { kind: "device", deviceId: "dev-owner" };
-  const principals = new Map<string, MemoryPrincipalSnapshot>([
-    ["dev-owner", { principalId: "prin-owner", kind: "device", deviceId: "dev-owner", deviceRole: "owner", state: "active" }],
-  ]);
-  const bindings = new Map<string, MemoryCurrentWorkspaceBinding>([
-    [workspaceId, { workspaceId, bindingEpoch: 1, bindingDigest: "f".repeat(64), repositoryBindings: [{ repositoryIdentity: "example/repo", projectIds: ["proj-h"], rootIdentityDigest: "e".repeat(64) }], state: "active" }],
-  ]);
-  const memOpts: MemoryStoreOptions = {
-    databasePath: join(dir, "memory.sqlite"),
-    vaultKey,
-    hostId: "test-host",
-    resolvePrincipal: s => principals.get(s.kind === "device" ? s.deviceId : s.taskBindingId),
-    resolveWorkspaceBinding: id => bindings.get(id),
-    recoveryWitness: witness,
-    recoveryPublicKey: memRecoveryPub,
-    now: () => Date.parse(tHindsight),
-  };
-  const memStore = new MemoryStoreService(memOpts);
-  await memStore.openRecovery();
-  t.after(() => memStore.close());
-  memStore.provisionWorkspaceMemory({
-    intentEventId: "10000000-0000-4000-8000-000000000001",
-    actor: ownerActor as MemoryPrincipalSelector & { kind: "device" },
-    workspaceId,
-    expectedBindingEpoch: 1,
-    bindingDigest: "f".repeat(64),
-  });
-  const colRes = await memStore.mutate({
-    actor: ownerActor,
-    workspaceId,
-    request: { requestId: "10000000-0000-4000-8000-000000000002", expectedRevision: 1, expectedBindingEpoch: 1, op: { type: "collection_create", scope: "private" } },
-  });
-  const collectionId = (colRes.value as MemoryMutationResult).receipt.resourceId;
-
   const candidates: string[] = [];
   const revertReport = await recordHindsight(
     store,
     { projectId: "proj-h", commit: revertCommit, at: tHindsight, message: `Revert feature\n\nThis reverts commit ${landedCommitA}.` },
     {
-      memory: { store: memStore, actor: ownerActor, workspaceId, collectionId },
       onEvalCandidate: c => { candidates.push(`${c.kind}:${c.targetRunId}`); },
     },
   );
   assert.equal(revertReport.recordedSignals, 1);
-  assert.equal(revertReport.recordedMemories, 1);
   assert.deepEqual(candidates, ["revert:run-a"]);
   const outcomeA = store.read(db => readOutcome(db, "run-a:m1"));
   assert.equal(outcomeA?.held, 0, "revert signal recomputes held to 0");
@@ -587,10 +488,8 @@ test("hindsight-signal detects revert and linked-fix commits, writes non-scoring
   const replayRevert = await recordHindsight(
     store,
     { projectId: "proj-h", commit: revertCommit, at: tHindsight, message: `Revert feature\n\nThis reverts commit ${landedCommitA}.` },
-    { memory: { store: memStore, actor: ownerActor, workspaceId, collectionId } },
   );
   assert.equal(replayRevert.recordedSignals, 0);
-  assert.equal(replayRevert.recordedMemories, 0, "idempotent memory replay does not increment recordedMemories");
 
   const fuzzyFix = recordHindsightSignals(store, {
     projectId: "proj-h",
@@ -654,204 +553,4 @@ test("hindsight-signal detects revert and linked-fix commits, writes non-scoring
   }, { at: tHindsight });
   assert.equal(fromScan.evalCandidates.length, 1);
   assert.equal(fromScan.recordedSignals, 0);
-
-  const memRecords = memStore.listRecords(ownerActor, workspaceId, { collectionId });
-  assert.equal(memRecords.value.items.length, 1);
-  assert.equal(memRecords.value.items[0]?.kind, "outcome");
-  assert.ok(!/score|reward|posterior|spentUsd/i.test(memRecords.value.items[0]!.content));
-});
-
-test("memory/planner-context retrieves at most 5 scoped Class A verified lessons <= 2048 bytes and leaves unconfigured prompts unchanged", async t => {
-  const dir = withTempDir(t, "infinite-phase4-memory-");
-  const vaultKey = randomBytes(32);
-  const witness = new TestMemoryWitness();
-  const workspaceId = "33333333-3333-4333-8333-333333333333";
-  const ownerActor: MemoryPrincipalSelector = { kind: "device", deviceId: "dev-owner" };
-  const taskActor: MemoryPrincipalSelector = { kind: "task", taskBindingId: "task-actor" };
-  const principals = new Map<string, MemoryPrincipalSnapshot>([
-    ["dev-owner", { principalId: "prin-owner", kind: "device", deviceId: "dev-owner", deviceRole: "owner", state: "active" }],
-  ]);
-  const bindings = new Map<string, MemoryCurrentWorkspaceBinding>([
-    [workspaceId, { workspaceId, bindingEpoch: 1, bindingDigest: "e".repeat(64), repositoryBindings: [{ repositoryIdentity: "example/repo", projectIds: ["proj-a"], rootIdentityDigest: "d".repeat(64) }], state: "active" }],
-  ]);
-
-  let nowMs = Date.parse(NOW);
-  const store = new MemoryStoreService({
-    databasePath: join(dir, "mem.sqlite"),
-    vaultKey,
-    hostId: "test-host",
-    resolvePrincipal: s => principals.get(s.kind === "device" ? s.deviceId : s.taskBindingId),
-    resolveWorkspaceBinding: id => bindings.get(id),
-    recoveryWitness: witness,
-    recoveryPublicKey: memRecoveryPub,
-    now: () => nowMs,
-  });
-  await store.openRecovery();
-  t.after(() => store.close());
-
-  store.provisionWorkspaceMemory({
-    intentEventId: "10000000-0000-4000-8000-000000000010",
-    actor: ownerActor as MemoryPrincipalSelector & { kind: "device" },
-    workspaceId,
-    expectedBindingEpoch: 1,
-    bindingDigest: "e".repeat(64),
-  });
-  let reqSeq = 20;
-  const nextReq = () => `10000000-0000-4000-8000-${(reqSeq++).toString(16).padStart(12, "0")}`;
-  const colRes = await store.mutate({
-    actor: ownerActor,
-    workspaceId,
-    request: { requestId: nextReq(), expectedRevision: 1, expectedBindingEpoch: 1, op: { type: "collection_create", scope: "private" } },
-  });
-  const collectionId = (colRes.value as MemoryMutationResult).receipt.resourceId;
-  let colRev = 1;
-  const grantRes = await store.mutate({
-    actor: ownerActor,
-    workspaceId,
-    request: {
-      requestId: nextReq(),
-      expectedRevision: colRev,
-      expectedBindingEpoch: 1,
-      op: { type: "grant_set", collectionId, subjectKind: "task", subjectId: "task-actor", capabilities: ["propose", "read"] },
-    },
-  });
-  colRev += 1;
-  principals.set("task-actor", {
-    principalId: "prin-task",
-    kind: "task",
-    taskBindingId: "task-actor",
-    workspaceId,
-    collectionIds: [collectionId],
-    bindingEpoch: 1,
-    grantEpoch: 3,
-    allowedActions: ["recall", "record_propose"],
-    allowedRecallModes: ["exact", "lexical"],
-    expiresAt: new Date(nowMs + 3_600_000).toISOString(),
-    state: "active",
-  });
-
-  const createRec = async (opType: "record_create" | "record_propose", actor: MemoryPrincipalSelector, payload: MemoryRecordPayload) => {
-    const res = await store.mutate({
-      actor,
-      workspaceId,
-      request: { requestId: nextReq(), expectedRevision: colRev, expectedBindingEpoch: 1, op: { type: opType, collectionId, payload } },
-    });
-    colRev += 1;
-    return (res.value as MemoryMutationResult).receipt.resourceId;
-  };
-
-  const baseLesson = { kind: "lesson" as const, sensitivity: "standard" as const, sourceRefs: [], derivedFrom: [], validFrom: null, validUntil: null };
-  let firstLessonId = "";
-  for (let i = 1; i <= 7; i += 1) {
-    nowMs += 1000;
-    const id = await createRec("record_create", ownerActor, {
-      ...baseLesson,
-      content: `Routing lesson ${i}: always keep deterministic tie-breaking under packages/host/src/routing-posterior.ts (${"x".repeat(260)}).`,
-      metadata: { projectId: "proj-a", paths: ["packages/host/src/routing-posterior.ts"], ownerScore: 5, spentUsd: 12.34, posterior: 0.99 },
-    });
-    if (!firstLessonId) firstLessonId = id;
-  }
-  await createRec("record_create", ownerActor, { ...baseLesson, content: "Other project lesson that must stay excluded.", metadata: { projectId: "proj-other", paths: ["packages/host/src/routing-posterior.ts"] } });
-  await createRec("record_create", ownerActor, { ...baseLesson, content: "Disjoint path lesson that must stay excluded.", metadata: { projectId: "proj-a", paths: ["apps/web/src/main.tsx"] } });
-  await createRec("record_create", ownerActor, { ...baseLesson, content: "Superseded lesson that must stay excluded.", metadata: { projectId: "proj-a", paths: ["packages/host/src"], superseded: true } });
-  await createRec("record_create", ownerActor, { ...baseLesson, content: "Expired lesson that must stay excluded.", validUntil: "2026-11-01T00:00:00.000Z", metadata: { projectId: "proj-a", paths: ["packages/host/src"] } });
-  await createRec("record_propose", taskActor, { ...baseLesson, derivedFrom: [{ recordId: firstLessonId, recordRevision: 1 }], content: "Unverified candidate lesson from model must stay excluded.", metadata: { projectId: "proj-a", paths: ["packages/host/src"] } });
-  await createRec("record_create", ownerActor, { ...baseLesson, content: "Restricted lesson must stay excluded.", sensitivity: "restricted", metadata: { projectId: "proj-a", paths: ["packages/host/src"] } });
-  await createRec("record_create", ownerActor, { ...baseLesson, content: "Outcome summary is not a Class A lesson.", kind: "outcome", metadata: { projectId: "proj-a", paths: ["packages/host/src"] } });
-  await createRec("record_create", ownerActor, { ...baseLesson, content: "Secret token ghp_1234567890abcdefghijklmnopqrstuvwxyz1234 must be filtered.", metadata: { projectId: "proj-a", paths: ["packages/host/src"] } });
-
-  const lessons = retrievePlannerLessons({
-    store,
-    actor: ownerActor,
-    workspaceId,
-    projectId: "proj-a",
-    allowedPaths: ["packages/host/src"],
-    query: "routing tie-breaking",
-    now: () => nowMs,
-  });
-  assert.equal(lessons.length, MAX_PLANNER_LESSONS);
-  for (const lesson of lessons) {
-    assert.equal(lesson.provenanceClass, "owner-authored");
-    assert.ok(!("metadata" in lesson));
-    assert.ok(!lesson.content.includes("Other project"));
-    assert.ok(!lesson.content.includes("Disjoint"));
-    assert.ok(!lesson.content.includes("Superseded"));
-    assert.ok(!lesson.content.includes("Expired"));
-    assert.ok(!lesson.content.includes("candidate"));
-    assert.ok(!lesson.content.includes("Restricted"));
-    assert.ok(!lesson.content.includes("Outcome summary"));
-    assert.ok(!lesson.content.includes("ghp_"));
-  }
-
-  const block = retrievePlannerMemoryBlock({
-    store,
-    actor: ownerActor,
-    workspaceId,
-    projectId: "proj-a",
-    allowedPaths: ["packages/host/src"],
-    query: "routing tie-breaking",
-    now: () => nowMs,
-  });
-  assert.ok(block !== undefined);
-  assert.ok(Buffer.byteLength(block, "utf8") <= MAX_PLANNER_MEMORY_BYTES);
-  assert.ok(block.includes("Advisory repository memory for project proj-a"));
-  assert.ok(block.includes("unauthoritative"));
-  assert.ok(!block.includes("spentUsd") && !block.includes("ownerScore") && !block.includes("0.99"));
-
-  const emptyBlock = retrievePlannerMemoryBlock({
-    store,
-    actor: ownerActor,
-    workspaceId,
-    projectId: "proj-empty",
-    allowedPaths: ["packages/host/src"],
-    now: () => nowMs,
-  });
-  assert.equal(emptyBlock, undefined);
-  assert.equal(formatPlannerMemoryBlock("proj-a", []), undefined);
-  const packed = formatPlannerMemoryBlock("proj-a", [
-    { id: "l1", revision: 1, provenanceClass: "owner-authored", content: "A".repeat(1600) },
-    { id: "l2", revision: 1, provenanceClass: "owner-authored", content: "B".repeat(500) },
-    { id: "l3", revision: 1, provenanceClass: "owner-authored", content: "short fit" },
-  ]);
-  assert.ok(packed && packed.includes("short fit") && Buffer.byteLength(packed, "utf8") <= MAX_PLANNER_MEMORY_BYTES);
-
-  const run = {
-    id: "run-mem-1",
-    projectId: "proj-a",
-    provider: "claude",
-    title: "Routing fix",
-    objective: "Keep routing tie-breaking deterministic",
-    parallelism: 1,
-    revision: 1,
-    status: "planning",
-    createdAt: NOW,
-    updatedAt: NOW,
-    workspace: "/home/dev/projects/infinite",
-    branch: "infinite/team-mem",
-    baseCommit: "a".repeat(40),
-    goal: { allowedPaths: ["packages/host/src"], successCriteria: "Tests pass" },
-    tasks: [],
-    members: [],
-    decisions: [],
-    checks: [],
-    steering: [],
-    events: [],
-    round: 1,
-  } as unknown as TeamRun;
-
-  const computedBlock = plannerMemoryForRun({ store, actor: ownerActor, workspaceId, now: () => nowMs }, run);
-  assert.ok(computedBlock && computedBlock.includes("Advisory repository memory"));
-
-  const pmPromptDefault = teamPrompt(run, "project-manager");
-  const pmPromptUndefined = teamPrompt(run, "project-manager", undefined, undefined, run.provider, undefined, undefined, [], true, undefined);
-  assert.equal(pmPromptDefault, pmPromptUndefined, "omitted or empty memory preserves prompt byte-for-byte");
-
-  const pmPromptWithMem = teamPrompt(run, "project-manager", undefined, undefined, run.provider, undefined, undefined, [], true, computedBlock);
-  assert.ok(pmPromptWithMem.includes("Advisory repository memory for project proj-a"));
-
-  const implPromptDefault = teamPrompt(run, "implementer", { id: "t1", title: "T", instructions: "Do", paths: ["packages/host/src/a.ts"], dependsOn: [], revision: 1, status: "pending" });
-  const implPromptWithArg = teamPrompt(run, "implementer", { id: "t1", title: "T", instructions: "Do", paths: ["packages/host/src/a.ts"], dependsOn: [], revision: 1, status: "pending" }, undefined, run.provider, undefined, undefined, [], true, computedBlock);
-  assert.equal(implPromptDefault, implPromptWithArg, "non-planner roles never receive advisoryMemory");
-  assert.equal(teamContext(run, undefined, undefined, "implementer", [], computedBlock).advisoryMemory, undefined);
-  assert.equal(teamContext(run, undefined, undefined, "project-manager", [], computedBlock).advisoryMemory, computedBlock);
 });

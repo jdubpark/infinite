@@ -95,6 +95,7 @@ export class EvalHost implements EvalHostApi {
   private readonly bundle: BundleState = { spawn: () => { throw new Error("No bundle is set."); }, job: null, sha256: null, restreamedFor: null, tooLarge: null };
   private probed: Probed | undefined;
   private validation: Promise<void> | undefined;
+  private comparisonInFlight?: Promise<void>;
   private cleaned = false;
   private cooldown = 0;
   private closed = false;
@@ -150,7 +151,10 @@ export class EvalHost implements EvalHostApi {
     try { this.groups.run(); } catch {}
     try { this.miner.pump(); } catch {}
     try { this.validate(); } catch {}
-    try { this.comparison.step(); } catch {}
+    if (!this.comparisonInFlight) {
+      this.comparisonInFlight = this.comparison.stepAsync().then(() => undefined)
+        .finally(() => { this.comparisonInFlight = undefined; });
+    }
     void this.trials?.watch();
   }
 
@@ -172,11 +176,13 @@ export class EvalHost implements EvalHostApi {
     await this.capture.idle();
     await this.miner.idle();
     await this.validation;
+    await this.comparisonInFlight;
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.comparison.close();
     for (const timer of this.timers) clearInterval(timer);
     this.timers = [];
     this.capture.close();

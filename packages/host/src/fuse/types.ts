@@ -21,6 +21,7 @@ export type FuseSpendSample = {
   unmeasuredSessions: number;
   unmeasuredListSessions?: number;
   unmeasuredSpentSessions?: number;
+  recordedSessionIds?: ReadonlySet<string>;
   available: boolean;
 };
 export type FuseSpendReader = (input: {

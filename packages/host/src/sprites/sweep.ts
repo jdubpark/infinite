@@ -16,6 +16,7 @@ export function assertSpriteOwner(sprite: SpriteSummary, ownerLabel: string): vo
 }
 
 const MEMBER_RECONCILE_CONCURRENCY = 4;
+const DELETE_CONCURRENCY = 8;
 
 export class SpriteSweep {
   private timer?: NodeJS.Timeout;
@@ -57,8 +58,8 @@ export class SpriteSweep {
       if (this.closed) return;
       const present = new Set(sprites.map(sprite => sprite.name));
       const remove = new Set<string>();
-      const records = this.ledger.records();
-      const inUse = new Set(records.filter(record => record.state !== "deleted").map(record => record.source));
+      const records = this.ledger.activeRecords();
+      const inUse = new Set(records.map(record => record.source));
       for (const record of records) {
         const supersededGolden = record.state === "live" && record.golden?.superseded && !inUse.has(record.name);
         const idleCheck = record.owner.kind === "check" && (record.state === "creating" || record.state === "live");
@@ -101,7 +102,7 @@ export class SpriteSweep {
         const record = this.ledger.get(name);
         if (!record || record.state === "deleted") remove.add(name);
       }
-      for (const name of remove) {
+      await mapConcurrent([...remove], DELETE_CONCURRENCY, async name => {
         if (this.closed) return;
         try {
           const sprite = await this.api.getSprite(name);
@@ -112,10 +113,10 @@ export class SpriteSweep {
           }
           if (!this.closed && this.ledger.get(name)?.state === "retiring") this.ledger.markDeleted(name);
         } catch (error) {
-          if (error instanceof SpriteOwnershipError) continue;
+          if (error instanceof SpriteOwnershipError) return;
           console.warn("The host could not confirm a Sprite deletion. It will retry at the next sweep.");
         }
-      }
+      });
     } finally {
       await members;
       this.running = false;

@@ -7,6 +7,69 @@ type ViewMember = TeamView["members"][number];
 type ViewTask = TeamView["tasks"][number];
 type ViewPermissionDecision = NonNullable<TeamView["permissionDecisions"]>[number];
 
+type ViewVersion = {
+  snapshot: TeamView | TeamListItem;
+  version: number;
+  keys: string[];
+  getters: Map<string, () => unknown>;
+};
+
+const viewVersions = new WeakMap<object, ViewVersion>();
+const compactViews = new WeakMap<TeamView, TeamListItem>();
+
+function untouched(view: object): ViewVersion | undefined {
+  const entry = viewVersions.get(view);
+  if (!entry) return undefined;
+  const keys = Object.keys(view);
+  if (keys.length !== entry.keys.length) return undefined;
+  const unchanged = entry.keys.every((key, index) => {
+    if (key !== keys[index]) return false;
+    const property = Object.getOwnPropertyDescriptor(view, key);
+    if (!property) return false;
+    if ("value" in property) return Object.is(property.value, Reflect.get(entry.snapshot, key));
+    const get = entry.getters.get(key);
+    return get !== undefined && property.get === get;
+  });
+  return unchanged ? entry : undefined;
+}
+
+export function teamSnapshotVersion(topic: string, data: unknown): string | undefined {
+  if (topic !== "teams" || !data || typeof data !== "object" || !("teams" in data) || !Array.isArray(data.teams)) return;
+  const versions: number[] = [];
+  for (const view of data.teams) {
+    const entry = untouched(view);
+    if (!entry) return;
+    versions.push(entry.version);
+  }
+  return versions.join(",");
+}
+
+export function copyTeamView<T extends TeamView | TeamListItem>(snapshot: T, version: number): T {
+  const view = { ...snapshot };
+  const keys = Object.keys(view) as (keyof T & string)[];
+  const getters = new Map<string, () => unknown>();
+  for (const key of keys) {
+    const value = snapshot[key];
+    if (value === null || typeof value !== "object") continue;
+    const detach = (next: unknown) => {
+      viewVersions.delete(view);
+      Object.defineProperty(view, key, { value: next, writable: true, enumerable: true, configurable: true });
+    };
+    let materialized: object | undefined;
+    const get = () => {
+      viewVersions.delete(view);
+      materialized ??= structuredClone(value);
+      const property = Object.getOwnPropertyDescriptor(view, key);
+      if (property?.configurable && property.get === get) detach(materialized);
+      return materialized;
+    };
+    getters.set(key, get);
+    Object.defineProperty(view, key, { get, set: detach, enumerable: true, configurable: true });
+  }
+  viewVersions.set(view, { snapshot, version, keys, getters });
+  return view;
+}
+
 export const LIST_CHANGED_PATHS = 20;
 export const LIST_WAIT_REASONS = 16;
 
@@ -64,7 +127,18 @@ function listWaitReasons(waitReasons: TeamView["waitReasons"]): TeamView["waitRe
   return ordered.length > LIST_WAIT_REASONS ? ordered.slice(0, LIST_WAIT_REASONS) : ordered;
 }
 
-export function teamListItem(view: TeamView): TeamListItem {
+export function teamListItem(view: Pick<TeamView, keyof TeamListItem>): TeamListItem {
+  const cached = untouched(view);
+  if (!cached || !("objective" in cached.snapshot)) return projectItem(view);
+  let row = compactViews.get(cached.snapshot);
+  if (!row) {
+    row = projectItem(cached.snapshot);
+    compactViews.set(cached.snapshot, row);
+  }
+  return copyTeamView(row, -cached.version);
+}
+
+function projectItem(view: Pick<TeamView, keyof TeamListItem>): TeamListItem {
   const { id, projectId, provider, title, status, revision, parallelism, createdAt, updatedAt, lastActivityAt, workspace, branch, baseCommit, headCommit, reason,
     missionId, permissionsRevokedAt, decisions, workers, waitReasons, resumable, continuable, lineup, goal, linear, review, discovery, deliveryReceipt, pullRequest,
     permissions, permissionDecisions, usage } = view;

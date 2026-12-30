@@ -846,7 +846,7 @@ test("The HTTP runner sends bounded Responses calls and never sends a turn while
       };
       config.autonomy = { fuse: {
         project: { launchesPerHour: 1 },
-        host: { launchesPerHour: 2, week: { tokens: 300 }, unmeasuredTokenEstimate: 100 },
+        host: { launchesPerHour: 2, week: { tokens: 400 }, unmeasuredTokenEstimate: 100 },
       } };
     } });
     try {
@@ -907,7 +907,7 @@ test("The HTTP runner sends bounded Responses calls and never sends a turn while
       assert.equal(first.burstPosts.length + last.burstPosts.length, calls.length);
       const tripped = host.fuse.view().host;
       assert.equal(tripped.trip?.cause, "tokens");
-      assert.equal(tripped.week?.unmeasuredSessions, 3);
+      assert.equal(tripped.week?.unmeasuredSessions, 4);
       assert.equal(tripped.hour.launches, 1);
       assert.deepEqual((await burst()).burstPosts, []);
       assert.equal(calls.length, 3);

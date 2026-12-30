@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config, Provider, SessionPurpose } from "./types.js";
 import type { Manager } from "./manager.js";
+import { defaultProviderRegistry } from "./provider-registry.js";
 import { writeSealed, unseal } from "./vault.js";
 import {
   accountOf, listPriceUsage, periodEnd, periodStart, priceUsage, sumUsage,
@@ -36,8 +37,9 @@ export const USAGE_RECONCILE_STALE_MS = 15_000;
 type Row = Pick<LedgerState, "exited" | "cursor" | "seen" | "refused" | "journaled"> & { lastActiveAt?: string };
 type UsageServiceOptions = { now?: () => number; reconcileStaleMs?: number };
 
-const PROVIDERS: Provider[] = ["claude", "codex", "grok", "opencode", "antigravity", "demo"];
-const COVERED: ReadonlySet<Provider> = new Set<Provider>(["claude", "codex", "antigravity", "demo"]);
+const PROVIDERS = defaultProviderRegistry.sessionProviders;
+const COVERED: ReadonlySet<Provider> = new Set(PROVIDERS.filter(id => defaultProviderRegistry.isUsageCovered(id)));
+const METERED: ReadonlySet<Provider> = new Set(PROVIDERS.filter(id => defaultProviderRegistry.isMetered(id)));
 const PAGE = 200;
 const MAX_PAGES = 20;
 const EXIT_GRACE_MS = 60_000;
@@ -105,6 +107,7 @@ export class UsageService {
   private ticking = false;
   private imported = false;
   private tickFailed = false;
+  private usageRevision = 0;
   private lastReconciledAt?: number;
   private backlogOffset = 0;
   private readonly clock: () => number;
@@ -149,13 +152,14 @@ export class UsageService {
   onUpdated(listener: () => void) { this.onWritten = listener; }
 
   available(): boolean { return this.storeReady() && !this.tickFailed; }
+  get revision(): number { return this.usageRevision; }
   markReconciliationFailed(): void { this.tickFailed = true; }
   readable(): boolean {
     if (!this.available()) return false;
     try { this.store.read(db => importState(db)); return true; } catch { return false; }
   }
   private write<T>(fn: (tx: EvidenceTx) => T): T {
-    try { return this.store.write(fn); } finally { this.queries.invalidate(); }
+    try { return this.store.write(fn); } finally { this.queries.invalidate(); this.usageRevision++; }
   }
   private writeUsagePage(fn: (tx: EvidenceTx) => "changed" | "unchanged" | "refused") {
     try { return this.write(fn); } catch (error) {
@@ -430,7 +434,7 @@ export class UsageService {
   }
 
   private price(record: UsageRecord): { cost: number; pricing: Pricing } {
-    return record.provider === "opencode" ? priceUsage(record, this.config.usage?.prices) : { cost: 0, pricing: "unknown" };
+    return METERED.has(record.provider) ? priceUsage(record, this.config.usage?.prices) : { cost: 0, pricing: "unknown" };
   }
   private listMoney(records: UsageRecord[]): Money {
     return this.money(records.map(record => listPriceUsage(record, this.config.usage?.prices)));
@@ -668,7 +672,7 @@ export class UsageService {
     const startMs = start.getTime();
     const endMs = end.getTime();
     const nowMs = now.getTime();
-    const observed = provider === "opencode";
+    const observed = METERED.has(provider);
     const baseSessions = projectId === undefined ? data.sessions : (data.byProject.get(projectId) ?? []);
     const briefings = provider === "opencode"
       ? (projectId === undefined ? data.briefings : (data.briefingsByProject.get(projectId) ?? []))
@@ -859,8 +863,10 @@ export class UsageService {
   }
 
   spendWindow(input: { scope: "host" | "project"; projectId?: string; sinceMs: number; now: number }): FuseSpendSample {
-    if (!this.available()) return { tokens: 0, listUsd: 0, spentUsd: 0, unmeasuredSessions: 0, available: false };
     const { scope, projectId, sinceMs, now } = input;
+    if (!this.available() || this.lastReconciledAt === undefined || now - this.lastReconciledAt > this.reconcileStaleMs) {
+      return { tokens: 0, listUsd: 0, spentUsd: 0, unmeasuredSessions: 0, available: false };
+    }
     let data: Snapshot;
     try {
       const selection = scope === "host" ? {} : projectId === undefined ? { sessionIds: [] } : { projectId };
@@ -881,21 +887,24 @@ export class UsageService {
       spentUsd += spent.cost;
       return {
         listUnknown: listed.pricing === "unknown",
-        spentUnknown: record.provider === "opencode" && spent.pricing === "unknown",
+        spentUnknown: METERED.has(record.provider) && spent.pricing === "unknown",
       };
     };
     const seen = new Set<string>();
+    const recordedSessionIds = new Set<string>();
     for (const s of sessions) {
       seen.add(s.sessionId);
       const records = data.bySession.get(s.sessionId);
       if (!sessionOverlaps(s, sinceMs, now + 1)) continue;
       const sessionUnmeasured = !measured(s) || partial(s) || this.ingestionGaps.has(s.sessionId);
+      if (s.exited || sessionUnmeasured) recordedSessionIds.add(s.sessionId);
       if (sessionUnmeasured) unmeasuredSessions++;
       if (!measured(s) || !records) continue;
       let unpricedList = false, unpricedSpent = false;
       for (const record of records) {
         const res = add(record);
         if (!res) continue;
+        recordedSessionIds.add(s.sessionId);
         if (res.listUnknown) unpricedList = true;
         if (res.spentUnknown) unpricedSpent = true;
       }
@@ -905,7 +914,10 @@ export class UsageService {
       }
     }
     for (const [sessionId, gap] of this.ingestionGaps) {
-      if ((scope === "host" || gap.projectId === projectId) && !seen.has(sessionId)) unmeasuredSessions++;
+      if ((scope === "host" || gap.projectId === projectId) && !seen.has(sessionId)) {
+        recordedSessionIds.add(sessionId);
+        unmeasuredSessions++;
+      }
     }
     for (const briefing of briefings) {
       const at = Date.parse(briefing.at);
@@ -924,6 +936,7 @@ export class UsageService {
       listUsd: roundUsd(listUsd),
       spentUsd: roundUsd(spentUsd),
       unmeasuredSessions,
+      recordedSessionIds,
       ...(unmeasuredListSessions > 0 ? { unmeasuredListSessions } : {}),
       ...(unmeasuredSpentSessions > 0 ? { unmeasuredSpentSessions } : {}),
       available: true,

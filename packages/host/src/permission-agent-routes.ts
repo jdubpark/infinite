@@ -5,6 +5,7 @@ import type { PermissionMeasurements } from "./evidence/permission-measurements.
 import { REPLAY_SET_BYTES, replaySetSchema, type PermissionReplayJobs, type ReplayJob } from "./permission-replay.js";
 import type { PermissionReadiness } from "./permission-agent-types.js";
 import type { DecisionMonitor } from "./permission-decision-monitor.js";
+import { registerPermissionMigrationRoutes } from "./permission-migration.js";
 import { decisionProfile } from "./permission-decision-review.js";
 import { PILOT_CASES, requiresPilot, type PermissionPilotReport } from "./permission-pilot.js";
 
@@ -66,7 +67,9 @@ export function permissionAgentStatus(core: PermissionAgentCoreService | undefin
 export function registerPermissionAgentRoutes(app: express.Express, deps: {
   requireRole: (roles: ("owner" | "controller" | "viewer")[]) => express.RequestHandler;
   jobs: PermissionReplayJobs | undefined;
+  migration?: Parameters<typeof registerPermissionMigrationRoutes>[1];
 }) {
+  if (deps.migration) registerPermissionMigrationRoutes(app, deps.migration);
   const unavailable = (res: express.Response) => res.status(503).json({ code: "permission-replay-unavailable", error: "Permission replays are unavailable on this host." });
   app.post("/api/permissions/replays", deps.requireRole(["owner"]), express.json({ limit: REPLAY_SET_BYTES }), async (req, res) => {
     if (!deps.jobs) return unavailable(res);

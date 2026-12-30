@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,7 +12,9 @@ import { fuseReason, isFuseReason } from "../packages/host/src/fuse/rules.js";
 import { createFuseSpendReader } from "../packages/host/src/fuse/usage-reader.js";
 import type { FuseLaunch, FuseSpendReader, FuseSpendSample } from "../packages/host/src/fuse/types.js";
 import { fuseLines } from "../packages/host/src/client.js";
-import type { Manager } from "../packages/host/src/manager.js";
+import { Manager } from "../packages/host/src/manager.js";
+import { SpriteLedger } from "../packages/host/src/sprites/ledger.js";
+import type { SpritesService } from "../packages/host/src/sprites/service.js";
 import { UsageService, type UsageSessionRow } from "../packages/host/src/usage-service.js";
 import { writeRecord, writeSession } from "../packages/host/src/usage-store.js";
 
@@ -142,6 +144,36 @@ test("spend fuse trips on tokens, list-usd, and spent-usd across day/week and ho
   } finally { r.close(); }
 });
 
+test("admission and reconciliation each read a spend window once even when pruning old reservations", () => {
+  const limits = { day: { tokens: 1_000 }, week: { tokens: 2_000 }, unmeasuredTokenEstimate: 10 };
+  const reads: string[] = [];
+  const recordedSessionIds = new Set<string>();
+  let tokens = 0;
+  const r = setupRig({ host: limits, projects: { p: limits } }, ({ scope, projectId, window }) => {
+    reads.push(`${projectId ?? scope}/${window}`);
+    return { tokens, listUsd: 0, spentUsd: 0, unmeasuredSessions: 0, available: true, recordedSessionIds };
+  });
+  const once = () => assert.deepEqual(reads.splice(0).sort(), ["host/day", "host/week", "p/day", "p/week"]);
+  const age = (id: string) => {
+    r.service.started(id);
+    recordedSessionIds.add(id);
+    r.clock.now += 3_600_001;
+  };
+  try {
+    assert.ok(r.service.admit(launch("first")).ok);
+    once();
+    age("first");
+    assert.ok(r.service.admit(launch("second")).ok);
+    once();
+    age("second");
+    tokens = 1_000;
+    assert.ok(r.service.tick());
+    once();
+    assert.ok(r.service.view().host.trip?.tripId);
+    once();
+  } finally { r.close(); }
+});
+
 test("unmeasured sessions count at estimates and never as zero", () => {
   const sample: FuseSpendSample = { tokens: 10_000, listUsd: 0.1, spentUsd: 0.1, unmeasuredSessions: 1, available: true };
   const r = setupRig({
@@ -154,6 +186,42 @@ test("unmeasured sessions count at estimates and never as zero", () => {
     assert.equal(view.day?.tokens, 60_000);
     assert.equal(view.day?.listUsd, 0.6);
     assert.equal(view.day?.unmeasuredSessions, 1);
+  } finally { r.close(); }
+});
+
+for (const failure of ["a recording worker failure", "an owner halt"] as const) test(`a started Sprite stays charged after ${failure} during attachment`, async () => {
+  const r = setupRig({ host: { day: { tokens: 100_000 } } },
+    () => ({ tokens: 0, listUsd: 0, spentUsd: 0, unmeasuredSessions: 0, available: true }));
+  try {
+    const requestId = randomUUID(), cwd = join(r.config.stateDir, "workspace");
+    mkdirSync(cwd);
+    const sprites = {
+      ledger: new SpriteLedger(r.config.stateDir, r.key, "inf-"),
+      workerBootstrap: async ({ name, dir }) => ({ name, dir, epoch: 1, token: "", apiUrl: "", apiVersion: "" }),
+    } satisfies Pick<SpritesService, "ledger" | "workerBootstrap">;
+    const manager = new Manager({ ...r.config, teams: { workspaceDir: r.config.stateDir } }, r.key, undefined,
+      { sprites: sprites as SpritesService });
+    manager.useFuse(r.service);
+    manager["startWorker"] = async () => { throw new Error("recording worker failed"); };
+    const team = { runId: randomUUID(), memberId: randomUUID(), role: "implementer" as const, revision: 1 };
+    const sprite = { name: "inf-member", dir: "runner", cwd, scratch: cwd };
+    if (failure === "an owner halt") {
+      assert.ok(r.service.admit(launch(requestId)).ok);
+      r.service.admit = ({ launchId }) => ({ ok: false, launchId,
+        halted: { state: "halted", scope: "host", haltId: randomUUID(), at: r.clock.now } });
+    }
+    await assert.rejects(manager.withSpriteSlot(requestId, () => manager.createTeamSession(
+      { requestId, projectId: "p", provider: "claude", title: "Test", prompt: "Test" },
+      team, cwd, undefined, undefined, false, {
+        sprite, spritePlan: {
+          provider: "claude", profile: { command: "claude", args: [] }, prompt: "Test", context: manager.projectContexts.snapshot("p"),
+          headless: undefined, codeMode: false, hooks: { claude: false, codex: false },
+        },
+      },
+    )), failure === "an owner halt" ? { code: "halted" } : /recording worker failed/);
+    r.service.release(requestId);
+    if (failure !== "an owner halt") assert.equal(manager.meta(requestId).session.runtime?.transport, "sprite");
+    assert.equal(r.service.view().host.day?.unmeasuredSessions, 1);
   } finally { r.close(); }
 });
 
@@ -342,6 +410,7 @@ test("tick emits at-most-once-per-UTC-day unmeasurable interrupt and clears on r
     assert.equal(nextDay[0]!.cause, "unmeasurable");
 
     available = true;
+    assert.equal(r.service.interrupts().length, 0);
     assert.equal(r.service.tick(), true);
     assert.equal(r.service.interrupts().length, 0);
   } finally { r.close(); }
@@ -393,8 +462,10 @@ test("UsageService.spendWindow marks partial sessions, ingestion gaps, and unpri
       });
     });
 
+    await usage.tick([]);
     const sample = usage.spendWindow({ scope: "project", projectId: "p", sinceMs: START - DAY, now: START });
     assert.equal(sample.available, true);
+    assert.deepEqual(sample.recordedSessionIds, new Set(["s-partial", "s-drain", "s-claude-known", "s-claude-unknown", "s-oc-unknown"]));
     assert.equal(sample.unmeasuredSessions, 2);
     assert.equal(sample.unmeasuredListSessions, 2);
     assert.equal(sample.unmeasuredSpentSessions, 1);
@@ -410,6 +481,7 @@ test("UsageService.spendWindow marks partial sessions, ingestion gaps, and unpri
     } as unknown as UsageSessionRow]);
     const withGap = usage.spendWindow({ scope: "project", projectId: "p", sinceMs: START - DAY, now: START });
     assert.equal(withGap.unmeasuredSessions, 3);
+    assert.ok(withGap.recordedSessionIds?.has("s-gap"));
     usage.close();
   } finally { r.close(); }
 });
@@ -417,7 +489,7 @@ test("UsageService.spendWindow marks partial sessions, ingestion gaps, and unpri
 test("closing a spend fuse preserves active launch-rate count and ignores future-skewed timestamps", () => {
   const futureRecords = [{ at: START + 30_000, tokens: 2_000, listUsd: 5, spentUsd: 5 }];
   const r = setupRig({
-    project: { launchesPerHour: 10, day: { tokens: 1_000 } },
+    project: { launchesPerHour: 10, day: { tokens: 1_000 }, unmeasuredTokenEstimate: 100 },
   }, ({ sinceMs, now }) => {
     let tokens = 0, listUsd = 0, spentUsd = 0;
     for (const rec of futureRecords) {
@@ -432,6 +504,7 @@ test("closing a spend fuse preserves active launch-rate count and ignores future
   try {
     for (let i = 0; i < 4; i++) assert.equal(r.service.admit(launch(`L${i}`, "p")).ok, true);
     assert.equal(r.service.view().projects[0]!.hour.launches, 4);
+    assert.equal(r.service.view().projects[0]!.day?.tokens, 400);
 
     futureRecords.push({ at: START, tokens: 1_500, listUsd: 1, spentUsd: 1 });
     assert.equal(r.service.tick(), true);
@@ -443,5 +516,30 @@ test("closing a spend fuse preserves active launch-rate count and ignores future
     assert.equal(r.service.view().projects[0]!.day?.tokens, 0);
     assert.equal(r.service.admit(launch("after-spend-close", "p")).ok, true);
     assert.equal(r.service.view().projects[0]!.hour.launches, 5);
+    assert.equal(r.service.view().projects[0]!.day?.tokens, 100);
+    r.clock.now++;
+    assert.equal(r.service.view().projects[0]!.day?.tokens, 100);
+  } finally { r.close(); }
+});
+
+test("a provisional daily hold cannot hide a weekly trip that needs the owner", () => {
+  let weekly = 0;
+  const r = setupRig({
+    host: { day: { tokens: 100 }, week: { tokens: 500 }, unmeasuredTokenEstimate: 100 },
+  }, ({ window }) => ({
+    available: true, tokens: window === "week" ? weekly : 0, listUsd: 0, spentUsd: 0, unmeasuredSessions: 0,
+  }));
+  try {
+    assert.ok(r.service.admit(launch("pending")).ok);
+    assert.equal(r.service.view().host.trip?.ownerClose, false);
+    weekly = 500;
+    assert.equal(r.service.view().host.trip?.window, "week");
+    assert.ok(r.service.tick());
+    r.service.refund("pending");
+    weekly = 0;
+    r.clock.now += 8 * DAY;
+    assert.equal(r.service.view().host.trip?.ownerClose, true);
+    assert.equal(r.service.close({ scope: "host" }), "closed");
+    assert.equal(r.service.check({}).state, "closed");
   } finally { r.close(); }
 });

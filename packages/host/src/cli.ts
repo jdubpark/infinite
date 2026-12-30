@@ -430,7 +430,7 @@ else if (command === "plan-fleet") {
   throw new Error("Host-local session creation is retired. Pair an owner laptop with `infinite pair https://HOST --token-file FILE`, then launch with `infinite --project ID --title \"Task\" codex`.");
 } else {
   if (dev && !existsSync(configFile)) initialize();
-  const { config, key } = readConfig(configFile);
+  const { config, key, providerRegistry: registry } = readConfig(configFile);
   installHostEgress(config);
   if (command === "serve" || dev) {
     mkdirSync(config.runDir, { recursive: true, mode: 0o700 });
@@ -451,7 +451,7 @@ else if (command === "plan-fleet") {
     closeSync(fd);
     const unlock = () => { try { unlinkSync(lock); } catch {} };
     let host: ReturnType<typeof createApp>;
-    try { host = createApp(config, key, { configFile }); }
+    try { host = createApp(config, key, { configFile, providers: registry }); }
     catch (error) { unlock(); throw error; }
     const { sessions, teams, goals, pushStore, server, mcpServer, closeConnections, fuse, permissions, mainCheck } = host;
     let stopping: Promise<void> | undefined;

@@ -292,7 +292,7 @@ export class SpriteChecks {
 
   recover(): void {
     const { ledger, launches } = this.host;
-    for (const record of ledger.records()) {
+    for (const record of ledger.activeRecords()) {
       if (record.owner.kind === "check" && (record.state === "creating" || record.state === "live") && !launches.active.has(record.name))
         ledger.retire(record.name, new Date().toISOString());
     }

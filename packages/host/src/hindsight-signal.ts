@@ -3,8 +3,6 @@ import type { EvidenceStore } from "./evidence/store.js";
 import type { EvidenceDb } from "./evidence/types.js";
 import { isRevert } from "./eval-mine-rules.js";
 import type { CapturedPayload } from "./eval-types.js";
-import { MemoryStoreError } from "./memory/policy.js";
-import type { MemoryPrincipalSelector, MemoryStore } from "./memory/types.js";
 import { COMMIT_ID, landedIds, revertPattern } from "./outcome-hold.js";
 import type { AppliedScan } from "./outcome-scan.js";
 import { recomputeRun, revertSignalId, SignalUnreadableError } from "./outcome-signals.js";
@@ -66,13 +64,6 @@ export type HindsightEvalCandidate = {
   at: string;
 };
 
-export type HindsightMemorySink = {
-  store: MemoryStore;
-  actor: MemoryPrincipalSelector;
-  workspaceId: string;
-  collectionId: string;
-};
-
 export type HindsightReport = {
   detections: HindsightDetection[];
   recordedSignals: number;
@@ -82,11 +73,6 @@ export type HindsightReport = {
 
 function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
-}
-
-function deterministicUuid(seed: string): string {
-  const hex = sha256(seed);
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
 }
 
 export function hindsightFixSignalId(landingSignalId: string, commit: string): string {
@@ -373,81 +359,12 @@ export function recordHindsightSignals(
   return { detections, recordedSignals, recordedMemories: 0, evalCandidates };
 }
 
-async function writeAdvisoryMemory(
-  sink: HindsightMemorySink,
-  detection: HindsightDetection,
-): Promise<boolean> {
-  if (!sink.store.recoveryReady || sink.actor.kind !== "device") return false;
-  try {
-    const ws = sink.store.getWorkspace(sink.actor, sink.workspaceId);
-    sink.store.revalidateResponse(sink.actor, ws.fence);
-    const cols = sink.store.listCollections(sink.actor, sink.workspaceId, { collectionId: sink.collectionId });
-    sink.store.revalidateResponse(sink.actor, cols.fence);
-    const collection = cols.value.items.find(item => item.collectionId === sink.collectionId);
-    if (!collection) return false;
-    const requestId = deterministicUuid(`hindsight-mem:${detection.projectId}:${detection.runId}:${detection.kind}:${detection.commit}`);
-    let alreadyMutated = false;
-    try {
-      const prior = sink.store.getMutationStatus(sink.actor, sink.workspaceId, requestId);
-      sink.store.revalidateResponse(sink.actor, prior.fence);
-      alreadyMutated = true;
-    } catch (error) {
-      if (!(error instanceof MemoryStoreError && error.error === "not_found")) return false;
-    }
-    if (alreadyMutated) return false;
-    const pathText = detection.matchedPaths.length > 0 ? `; paths: ${detection.matchedPaths.slice(0, 8).join(", ")}` : "";
-    const content = `Host observed ${detection.kind} commit ${detection.commit} for prior landed run ${detection.runId} (landed commit ${detection.targetCommit}${pathText}). Advisory host signal only.`;
-    const result = await sink.store.mutate({
-      actor: sink.actor,
-      workspaceId: sink.workspaceId,
-      request: {
-        requestId,
-        expectedRevision: collection.revision,
-        expectedBindingEpoch: ws.value.workspace.bindingEpoch,
-        op: {
-          type: "record_create",
-          collectionId: sink.collectionId,
-          payload: {
-            content,
-            kind: "outcome",
-            sensitivity: "standard",
-            sourceRefs: [],
-            derivedFrom: [],
-            validFrom: detection.at,
-            validUntil: null,
-            metadata: {
-              projectId: detection.projectId,
-              signalKind: detection.kind,
-              reason: detection.reason,
-              commit: detection.commit,
-              targetRunId: detection.runId,
-              targetCommit: detection.targetCommit,
-              paths: detection.matchedPaths.slice(0, 16),
-            },
-          },
-        },
-      },
-    });
-    sink.store.revalidateResponse(sink.actor, result.fence);
-    return "receipt" in result.value;
-  } catch {
-    return false;
-  }
-}
-
 export async function recordHindsight(
   store: EvidenceStore,
   input: HindsightInput,
-  options: { memory?: HindsightMemorySink; onEvalCandidate?: (candidate: HindsightEvalCandidate) => void } = {},
+  options: { onEvalCandidate?: (candidate: HindsightEvalCandidate) => void } = {},
 ): Promise<HindsightReport> {
-  const report = recordHindsightSignals(store, input, { onEvalCandidate: options.onEvalCandidate });
-  let recordedMemories = 0;
-  if (options.memory && report.detections.length > 0) {
-    for (const detection of report.detections) {
-      if (await writeAdvisoryMemory(options.memory, detection)) recordedMemories += 1;
-    }
-  }
-  return { ...report, recordedMemories };
+  return recordHindsightSignals(store, input, options);
 }
 
 export function recordHindsightFromScan(

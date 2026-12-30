@@ -148,7 +148,9 @@ export class TeamCreator {
           try { teamModelLaunch(this.host.config.agents[selection.provider]!, selection); }
           catch { throw new TeamError(409, "team-model-profile-conflict", "Move model, effort, and fallback-model arguments from provider profiles into the team lineup before starting this team."); }
         }
-        if (project.team.permissions && (!lineup || !lineup.permissionReviewer && (lineup.coordinator.tier !== "strong" ||
+        const legacyPermissionsRetired = this.host.config.permissionAgent?.retireLegacyCoordinator === true;
+        const legacyPermissions = legacyPermissionsRetired ? undefined : project.team.permissions;
+        if (legacyPermissions && (!lineup || !lineup.permissionReviewer && (lineup.coordinator.tier !== "strong" ||
             lineup.coordinator.limitFallback !== undefined && lineupProfiles(lineup).find(profile => profile.id === lineup.coordinator.limitFallback)?.tier !== "strong")))
           throw new TeamError(409, "permission-lineup-required", "Delegated permissions require a strong coordinator fallback unless a permission reviewer profile is configured.");
         const parentId = goal?.parentRunId ?? internal?.baseRunId;
@@ -190,10 +192,12 @@ export class TeamCreator {
         const initialParallelism = internal?.missionId ? parsed.parallelism : ceiling;
         if (initialParallelism > ceiling)
           throw new TeamError(409, "team-parallelism-limit", "The initial worker limit exceeds this run's capacity ceiling.");
-        const run: TeamRun = { linearTracking: internal ? linearTracking : Boolean(project.linear), id: parsed.requestId, projectId: parsed.projectId, provider: parsed.provider, ...(lineup ? { lineup } : {}), ...(project.team.permissions ? { permissions: currentPermissions(structuredClone(project.team.permissions)), permissionDecisions: [] } : {}), ...(goal ? { goal } : {}), ...(internal?.missionId ? { missionId: internal.missionId } : {}), ...(internal?.requestSource ? { requestSource: internal.requestSource } : {}), ...(internal?.handoff ? { handoff: structuredClone(internal.handoff) } : {}), ...(titleSource ? { titleSource } : {}), title: parsed.title, objective: parsed.objective, parallelismCeiling: ceiling, parallelism: initialParallelism, revision: 1, status: "planning", createdAt: at, updatedAt: at, lastActivityAt: at, workspace: teamWorkspacePath(root, directoryName), branch, baseCommit: "", tasks: [], members: [], decisions: [], checks: [], steering: [], events: [], round: 0 };
+        const run: TeamRun = { linearTracking: internal ? linearTracking : Boolean(project.linear), id: parsed.requestId, projectId: parsed.projectId, provider: parsed.provider, ...(lineup ? { lineup } : {}),
+          ...(legacyPermissions ? { permissions: currentPermissions(structuredClone(legacyPermissions)), permissionDecisions: [] } : {}),
+          ...(goal ? { goal } : {}), ...(internal?.missionId ? { missionId: internal.missionId } : {}), ...(internal?.requestSource ? { requestSource: internal.requestSource } : {}), ...(internal?.handoff ? { handoff: structuredClone(internal.handoff) } : {}), ...(titleSource ? { titleSource } : {}), title: parsed.title, objective: parsed.objective, parallelismCeiling: ceiling, parallelism: initialParallelism, revision: 1, status: "planning", createdAt: at, updatedAt: at, lastActivityAt: at, workspace: teamWorkspacePath(root, directoryName), branch, baseCommit: "", tasks: [], members: [], decisions: [], checks: [], steering: [], events: [], round: 0 };
         const relay = goal && gate?.(source.head, source.startCommit);
         const binding = goal && relayBinding(this.host.config, run.projectId, this.host.relayPermissions);
-        if (goal?.record && relay?.clean && relay.register && binding?.ready) {
+        if (goal?.record && relay?.clean && relay.register && binding?.ready && (!legacyPermissionsRetired || !project.team.permissions)) {
           const placement = lineup && relayPlacement({ config: this.host.config, sprites: this.host.options?.sprites, relayPermissions: this.host.relayPermissions,
             projectId: run.projectId, lineup, autonomy: autonomyOf(internal) });
           if (placement?.isolationDigest && placement.isolationDigest === relay.isolationDigest && placement.authorityDigest === binding.digest) {

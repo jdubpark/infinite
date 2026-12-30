@@ -4,37 +4,17 @@ import { handoffEnvelopeSchema, handoffObjective } from "./handoff-types.js";
 import { cleanTeamCheckpoint } from "./team-workspace.js";
 import { createServer } from "node:net";
 import { chmodSync, realpathSync, unlinkSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { spawn } from "node-pty";
-import headless from "@xterm/headless";
+import type { IPty } from "node-pty";
+import { HeadlessProcessRuntime, type HeadlessExit } from "./headless-runtime.js";
 import {
-  applyLifecycle,
-  applySignal,
-  blockDestructive,
-  claudeAgent,
-  correlates,
-  describeNow,
-  detectPrompt,
-  dropsPrompt,
-  initialAttention,
-  isIdleScreen,
-  mapClaudeHook,
-  mapCodexHook,
-  mapCodexNotify,
-  mapCodexOsc,
-  mapCodexOsc777,
-  mergeHookIntoPrompt,
-  mergeScreenIntoPrompt,
-  recoveryTurnEnd,
-  screenDecision,
-  type AnswerResult,
-  type Attention,
-  type Prompt,
-  type Signal,
-  type SignalData,
-  type SignalEvent,
+  applyLifecycle, applySignal, blockDestructive, claudeAgent, correlates, describeNow, detectPrompt, dropsPrompt,
+  initialAttention, isIdleScreen, mapClaudeHook, mapCodexHook, mapCodexNotify, mapCodexOsc, mapCodexOsc777,
+  mergeHookIntoPrompt, mergeScreenIntoPrompt, recoveryTurnEnd, screenDecision, type AnswerResult, type Attention,
+  type Prompt, type Signal, type SignalData, type SignalEvent,
 } from "@infinite/attention";
 import { Journal, writeSealed } from "./vault.js";
 import { ensureSocketDir, socketPath } from "./ipc.js";
@@ -45,6 +25,7 @@ import { evidenceDatabasePath } from "./evidence/store.js";
 import { BLACKBOARD_READ_VERSION } from "./evidence/blackboard.js";
 import { createEntryRoute, ENTRY_REFUSALS } from "./team-entry-route.js";
 import { sessionCredentials } from "./evidence/secret-scan.js";
+import { TEAM_ROLE_VALUES } from "./team-role.js";
 import type { TeamAssignment } from "./team-types.js";
 import { createTeamReportRoute, recordMissionReport } from "./worker-team-report.js";
 import { workerReadReportGuard } from "./team-read-pool.js";
@@ -60,12 +41,11 @@ import { SpritePty, type SpriteExit } from "./sprites/member-pty.js";
 import { spriteKeyEcho, SpriteInputs, type StoredReceipt } from "./sprites/worker-input.js";
 import { attachSprite, restoreSprite } from "./sprites/worker-recording.js";
 import { spriteArgv } from "./sprites/member-spec.js";
-import { TerminalSnapshots } from "./terminal-snapshot.js";
 import { DEFAULT_TERMINAL_SIZE, isPtyTerminalSize, TERMINAL_SIZE_INDEX_FILE, TerminalBarrier, TerminalSizeIndex } from "./terminal-size.js";
 import { ptyTails } from "./pty-tail.js";
 import { describePtySpawnError } from "./pty-preflight.js";
 import { sameRevision, staleRevision, withPromptRevision } from "./prompt-revision.js";
-import { SignalIndex } from "./signal-index.js";
+import { readIndexedEvents, SignalIndex } from "./signal-index.js";
 import { CODEX_ENVIRONMENT_STATE_FILE, nativeCodexObserverArgs, prepareCodexWorkerExecution, startNativeCodex } from "./native-codex.js";
 import { startNativeOpenCode, validateNativeOpenCodeArgs } from "./native-opencode.js";
 import { removeOpenCodeMemberConfig, type OpenCodeMemberBootstrap } from "./opencode-isolation.js";
@@ -74,15 +54,10 @@ import { assertAntigravityMissionHome } from "./antigravity-mission-home.js";
 import { workerLifecycle, type WorkerLifecycleStatus } from "./state-machine.js";
 import { createHybridWorkspace } from "./hybrid-workspace.js";
 import { WorkerLimitWatch, WorkerScreenActivity } from "./worker-screen-activity.js";
-import { normalizeWorkerControlRequest, resolveBootstrapExecutionIdentity, teamAnswerWorkerRequestSchema, workerControlRequestSchema, workerWorkspaceExportRequestSchema,
-  type ControlActor,
-  type ControlLease,
-  type Event,
-  type InputControl,
-  type Receipt,
-  type TerminalSnapshot,
-  type WorkerRequest,
-  type WorkerState,
+import {
+  normalizeWorkerControlRequest, resolveBootstrapExecutionIdentity, sessionRuntimeSchema, teamAnswerWorkerRequestSchema,
+  workerControlRequestSchema, workerWorkspaceExportRequestSchema, type ControlActor, type ControlLease, type Event,
+  type InputControl, type Receipt, type TerminalSnapshot, type WorkerRequest, type WorkerState,
 } from "./types.js";
 
 let bootstrap = "";
@@ -103,9 +78,24 @@ const dir = join(stateDir, "sessions", session.id);
 let signalIndex: SignalIndex | undefined;
 const journal = new Journal(join(dir, "events"), key, session.id, { onAppend: (event, meta) => { signalIndex?.observe(event, meta); } });
 const sizeIndex = new TerminalSizeIndex(join(dir, TERMINAL_SIZE_INDEX_FILE), key, session.id);
-const terminal = new headless.Terminal({ ...DEFAULT_TERMINAL_SIZE, scrollback: 5000, allowProposedApi: true });
-const snapshots = new TerminalSnapshots(terminal);
-const recovery = await restoreSprite(config, dir, journal, terminal, snapshots, requestDigest);
+const structured = session.runtime?.transport === "headless" ? session.runtime : undefined;
+async function ensureTerminal() {
+  type CommonJS<T> = Partial<T> & { default?: T };
+  const require = createRequire(import.meta.url);
+  const xtermMod: CommonJS<typeof import("@xterm/headless")> = require("@xterm/headless");
+  const ptyMod: CommonJS<typeof import("node-pty")> = require("node-pty");
+  const Terminal = xtermMod.Terminal ?? xtermMod.default?.Terminal;
+  const spawn = ptyMod.spawn ?? ptyMod.default?.spawn;
+  if (typeof Terminal !== "function" || typeof spawn !== "function") throw new Error("Missing terminal or PTY implementation");
+  const { TerminalSnapshots } = await import("./terminal-snapshot.js");
+  const terminal = new Terminal({ ...DEFAULT_TERMINAL_SIZE, scrollback: 5000, allowProposedApi: true });
+  return { terminal, snapshots: new TerminalSnapshots(terminal), spawn };
+}
+const display = structured ? undefined : await ensureTerminal();
+const terminal = display?.terminal;
+if (!display && (journal.seq || config.sprite || session.workspace || !sessionRuntimeSchema.safeParse(structured).success))
+  throw new Error("A headless session requires a new journal and a direct process");
+const recovery = display ? await restoreSprite(config, dir, journal, display.terminal, display.snapshots, requestDigest) : undefined;
 let spriteJournalSeq = recovery?.boundary ?? 0;
 signalIndex = new SignalIndex(dir, key, session.id, journal.seq);
 type AnswerRequest = Extract<WorkerRequest, { op: "answer" }>;
@@ -117,27 +107,28 @@ const inputs = recovery?.inputs ?? new SpriteInputs();
 const receipts = inputs.receipts;
 const invalidatedTeamPermissionDecisions = new Set<string>();
 const invalidatedSessionPermissionDecisions = new Set<string>();
-const publicReceipt = ({ digest: _digest, ...receipt }: StoredReceipt) =>
-  receipt;
+const publicReceipt = ({ digest: _digest, ...receipt }: StoredReceipt) => receipt;
 const initial = recovery?.state.attention ?? initialAttention(new Date().toISOString(), Boolean(config.prompt));
 let attention: Attention = withPromptRevision({ ...initial, now: describeNow(initial, provider) });
 let state: WorkerState & { status: WorkerLifecycleStatus } = recovery?.state ?? {
   status: "starting", seq: 0, screen: "", attention,
-  capabilities: { terminalSnapshot: 1, inputControl: 1 },
   control: null,
-  terminalSize: { cols: terminal.cols, rows: terminal.rows },
+  capabilities: terminal ? { terminalSnapshot: 1, inputControl: 1 } : { inputControl: 1, headlessStream: 1 },
+  ...(terminal ? { terminalSize: { cols: terminal.cols, rows: terminal.rows } } : {}),
   runtime: session.runtime ?? { id: randomUUID(), location: "local", transport: "pty" },
   ...(session.resumeNativeSession ? { nativeSession: session.resumeNativeSession } : {}),
   ...(session.workspace ? { execution: { location: "laptop", state: "connecting", cloudReady: false } as const } : {}),
 };
-let child: ReturnType<typeof spawn> | SpritePty | undefined;
+let child: IPty | SpritePty | undefined;
+let stream: HeadlessProcessRuntime | undefined;
+let streamStopped = false;
 let spriteOfflineAt = session.runtime?.transport === "sprite" ? Date.now() : undefined;
 let resumingSprite = Boolean(recovery);
 let native: Awaited<ReturnType<typeof startNativeCodex>> | Awaited<ReturnType<typeof startNativeOpenCode>> | undefined;
 let nativeRestartHold = false, heldExit: { pty: NonNullable<typeof child>; exitCode: number } | undefined, flushHeldExit: (() => void) | undefined;
 let executor: ExecutorTunnel | undefined;
 let hybrid: Awaited<ReturnType<typeof createHybridWorkspace>> | undefined;
-terminal.onData((data) => {
+terminal?.onData((data) => {
   if (state.status === "running") child?.write(data);
 });
 let oscScreenCheckPending = false;
@@ -150,10 +141,10 @@ const recordCodexOsc = (signals: Signal[]) => {
   }
   if (!check || oscScreenCheckPending) return;
   oscScreenCheckPending = true;
-  terminal.write("", () => { oscScreenCheckPending = false; checkScreen(); });
+  terminal?.write("", () => { oscScreenCheckPending = false; checkScreen(); });
 };
 for (const [code, map] of [[9, mapCodexOsc], [777, mapCodexOsc777]] as const) {
-  terminal.parser.registerOscHandler(code, (data) => {
+  terminal?.parser.registerOscHandler(code, (data) => {
     if (provider === "codex" && state.status === "running") try { recordCodexOsc(map(data)); } catch {}
     return false;
   });
@@ -162,7 +153,7 @@ let pending = "";
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
 const terminalBarrier = new TerminalBarrier();
 let lastPersistedCoverage = 0;
-const persist = () => {
+const writeStatus = () => {
   const covered = sizeIndex.coveredSeq(journal.seq);
   if (covered !== undefined) lastPersistedCoverage = covered;
   writeSealed(join(dir, "status.sealed"), key, `${session.id}:status`, {
@@ -174,6 +165,9 @@ const persist = () => {
     workerPid: process.pid, socketPath: workerSocket, ...(config.permissionChannel?.socket ? { permissionSocketPath: config.permissionChannel.socket } : {}),
   });
 };
+function persist() {
+  try { writeStatus(); } catch (error) { if (structured) recordingFailure(); throw error; }
+}
 function append(type: Event["type"], data: Event["data"]): Event {
   return appendAll(type, [data])[0];
 }
@@ -186,7 +180,12 @@ function flush() {
   const startSeq = journal.seq;
   const flushedBytes = pending.length;
   const chunks: Event["data"][] = [];
-  for (let at = 0; at < pending.length; at += 8192) chunks.push({ text: pending.slice(at, at + 8192) });
+  for (let at = 0; at < pending.length;) {
+    let end = at + 8192;
+    if (structured && end < pending.length && /[\uD800-\uDBFF]/.test(pending[end - 1])) end--;
+    chunks.push({ text: pending.slice(at, end) });
+    at = end;
+  }
   pending = "";
   appendAll("output", chunks);
   if (journal.seq - startSeq >= 32 || flushedBytes >= 64 * 1024) signalIndex?.checkpoint(journal.seq);
@@ -196,6 +195,7 @@ function flush() {
 
 function withTerminalBarrier<T>(fn: () => T, beforeDrain?: () => void, refused?: () => void): Promise<T> {
   if (state.status === "recording-error") return Promise.reject(new Error("Recording failed"));
+  if (!terminal) throw new Refusal("unsupported");
   return terminalBarrier.run(flush, done => terminal.write("", done), () => {
     if ((state as WorkerState).status === "recording-error") throw new Error("Recording failed during snapshot");
     return fn();
@@ -203,10 +203,10 @@ function withTerminalBarrier<T>(fn: () => T, beforeDrain?: () => void, refused?:
 }
 
 async function snapshot(): Promise<TerminalSnapshot> {
-  if (state.status === "recording-error") throw new Refusal("snapshot-unavailable");
+  if (!terminal || !display || state.status === "recording-error") throw new Refusal("snapshot-unavailable");
   try {
     return await withTerminalBarrier(() => ({
-      ansi: snapshots.capture(), seq: journal.seq, cols: terminal.cols, rows: terminal.rows, capturedAt: new Date().toISOString(),
+      ansi: display.snapshots.capture(), seq: journal.seq, cols: terminal.cols, rows: terminal.rows, capturedAt: new Date().toISOString(),
     }));
   } catch { throw new Refusal("snapshot-unavailable"); }
 }
@@ -220,6 +220,11 @@ function recordingFailure() {
   if (state.status === "recording-error") return;
   state = { ...state, status: workerLifecycle.transition(state.status, "recording-error") };
   publish(applyLifecycle(attention, "recording-error", new Date().toISOString()));
+  if (structured) {
+    void stream?.stop(0);
+    try { writeStatus(); } catch {}
+    return;
+  }
   try {
     if (!resumingSprite) child?.kill("SIGSTOP");
     native?.suspend();
@@ -227,6 +232,7 @@ function recordingFailure() {
   }
 }
 function screen() {
+  if (!terminal) return "";
   const buffer = terminal.buffer.active;
   const lines = [];
   for (let i = buffer.baseY; i < buffer.baseY + terminal.rows; i++)
@@ -245,18 +251,10 @@ function record(
   const open = attention.prompt;
   if (open && dropsPrompt(attention, signal))
     record({ kind: "prompt-closed", promptId: open.id, reason: "resolved" }, source);
-  const data = {
-    ...signal,
-    source,
-    provider,
-    ...(agent ? { agent } : {}),
-  } as SignalData;
-  const event = append(
-    "signal",
-    data as unknown as Record<string, unknown>,
-  ) as unknown as SignalEvent;
+  const data = { ...signal, source, provider, ...(agent ? { agent } : {}) } as SignalData;
+  const event = append("signal", data as unknown as Record<string, unknown>) as unknown as SignalEvent;
   publish(applySignal(attention, event));
-  if (signal.kind === "turn-end") screenActivity.markTurnEnd(screen().split("\n"), provider, Date.parse(event.at));
+  if (terminal && signal.kind === "turn-end") screenActivity.markTurnEnd(screen().split("\n"), provider, Date.parse(event.at));
   if (recoveryTurnEnd(data) || (signal.kind === "notice" && signal.type === "quota_auto_resume_fired")) limitTracker.reset();
   return event;
 }
@@ -336,7 +334,7 @@ const MESSAGE_FIELDS = new Set(["id", "role", "text", "toolName", "ts"]);
 function recordMessages(messages: readonly TranscriptMessage[]) {
   if (!messages.length) return;
   appendAll("message", messages.map(message => Object.fromEntries(Object.entries(message).filter(([key, value]) => MESSAGE_FIELDS.has(key) && value !== undefined))));
-  if (state.capabilities?.transcript !== 1) {
+  if (!structured && state.capabilities?.transcript !== 1) {
     state = { ...state, capabilities: { ...state.capabilities, transcript: 1 } };
     persist();
   }
@@ -424,6 +422,7 @@ async function onHook(route: HookRoute, body: unknown, run?: string): Promise<Ho
   let reply: HookReply | void = started ? { transcript: started } : undefined;
   telemetry.ready(event, linkOnly);
   for (const signal of linkOnly ? [] : signals) {
+    if (structured && (signal.kind === "prompt-open" || signal.kind === "prompt-closed")) continue;
     if (signal.kind === "prompt-closed") {
       const open = attention.prompt;
       if (!open || answering === open.id || blockShown(open)) continue;
@@ -518,7 +517,7 @@ function checkScreen() {
   } catch {
   }
 }
-setInterval(checkScreen, 1000).unref();
+if (terminal) setInterval(checkScreen, 1000).unref();
 
 let serial: Promise<unknown> = Promise.resolve();
 function serialize<T>(task: () => T | Promise<T>): Promise<T> {
@@ -608,37 +607,62 @@ async function serializeInput(enqueue: () => InputReply | Promise<InputReply>) {
   return typeof reply === "function" ? reply() : reply;
 }
 
+function stopStream(graceMs?: number) {
+  streamStopped = true;
+  transcriptWatch.stopRequested();
+  void stream?.stop(graceMs);
+}
+
 function deliver(request: DeliveryRequest, generation?: number): InputReply {
   const digest = requestDigest(request);
   const previous = receipts.get(request.requestId);
   if (previous) {
-    if (previous.digest !== digest)
-      throw new Error("Request ID already belongs to different input");
+    if (previous.digest !== digest) throw new Error("Request ID already belongs to different input");
     if (request.op !== "stop" || !inputs.retryStop(request.requestId)) return publicReceipt(previous);
   }
   checkControl(request);
   if (handoffReceipt && request.op !== "stop") throw new Error("This session yielded to a team; further input is disabled");
   if (permissionChannel?.waiting() && request.op !== "stop") throw new Refusal("prompt-open");
   if (nativeRestartHold && request.op !== "stop") throw new Refusal("unsupported");
-  if (state.status !== "running" || !child)
-    throw new Error("Session is not running");
+  const target = child ?? stream;
+  if (state.status !== "running" || !target) throw new Error("Session is not running");
   if (child instanceof SpritePty && request.op !== "stop" && (generation === undefined || child.inputGeneration !== generation))
     throw new Refusal("unsupported", "The Sprite terminal has not caught up. Check the screen before sending input.");
   if (request.op === "input" && !request.force && attention.state === "needs-you" && attention.prompt && blockShown(attention.prompt))
     throw new Refusal("prompt-open");
-  if (request.op === "input" && request.text.includes("\n") && !terminal.modes.bracketedPasteMode)
+  if (terminal && request.op === "input" && request.text.includes("\n") && !terminal.modes.bracketedPasteMode)
     throw new Error("This terminal has not enabled multiline paste. Send one line or use native attach.");
   flush();
-  const pty = child;
-  const intent = append("input-intent", { ...request, ...(pty instanceof SpritePty ? { spriteDigest: digest } : {}) });
+  const intent = append("input-intent", { ...request, ...(target instanceof SpritePty ? { spriteDigest: digest } : {}) });
   const receipt: StoredReceipt = { requestId: request.requestId, state: "uncertain", seq: intent.seq, digest };
   receipts.set(request.requestId, receipt);
   const message = request.op === "input" && request.submit ? request.text : undefined;
-  const { write, stop, delivery } = inputWriter(pty, receipt, message);
+  const finish = (status: Receipt["state"]) => {
+    const result = append("input-result", { requestId: request.requestId, state: status, ...(status === "delivered" ? { message } : {}) });
+    receipt.state = status;
+    receipt.seq = result.seq;
+  };
+  if (target instanceof HeadlessProcessRuntime) {
+    refreshControl(request);
+    if (request.op === "stop") {
+      stopStream();
+      finish("delivered");
+      if (permissionChannel?.waiting()) permissionChannel.retire("stopped");
+      return publicReceipt(receipt);
+    }
+    if (request.op !== "input") throw new Refusal("unsupported");
+    const written = target.writeInput(request.text + (request.submit ? "\n" : ""));
+    return async () => {
+      const status = await written.then(() => "delivered" as const, () => "uncertain" as const);
+      finish(status);
+      return publicReceipt(receipt);
+    };
+  }
+  const { write, stop, delivery } = inputWriter(target, receipt, message);
   let retireWaiting = false;
   let endFencedNative = false;
   if (request.op === "input") {
-    write(terminal.modes.bracketedPasteMode ? `\x1b[200~${request.text}\x1b[201~` : request.text, !request.submit);
+    write(terminal?.modes.bracketedPasteMode ? `\x1b[200~${request.text}\x1b[201~` : request.text, !request.submit);
     if (request.submit) write("\r");
   } else if (request.op === "raw") write(request.text);
   else if (request.op === "key") {
@@ -651,17 +675,13 @@ function deliver(request: DeliveryRequest, generation?: number): InputReply {
     transcriptWatch.stopRequested();
     stop();
   }
-  if (!delivery) {
-    const result = append("input-result", { requestId: request.requestId, state: "delivered", message });
-    receipt.state = "delivered";
-    receipt.seq = result.seq;
-  }
+  if (!delivery) finish("delivered");
   refreshControl(request);
   if (retireWaiting) permissionChannel!.retire("stopped");
   if (endFencedNative) endSession?.();
   if (!delivery) return publicReceipt(receipt);
   return async () => {
-    const online = () => pty instanceof SpritePty && pty.online;
+    const online = () => target instanceof SpritePty && target.online;
     const wait = online() && (request.op === "stop" || request.op === "input");
     await delivery.finish(undefined, wait);
     const queued = (!wait || !online()) && receipt.state === "uncertain";
@@ -669,16 +689,8 @@ function deliver(request: DeliveryRequest, generation?: number): InputReply {
   };
 }
 
-type RefusalCode =
-  | "prompt-open"
-  | "prompt-changed"
-  | "unsupported"
-  | "invalid-option"
-  | "text-not-accepted"
-  | "control-busy"
-  | "control-lost"
-  | "snapshot-unavailable"
-  | "resize-refused";
+type RefusalCode = "prompt-open" | "prompt-changed" | "unsupported" | "invalid-option" | "text-not-accepted"
+  | "control-busy" | "control-lost" | "snapshot-unavailable" | "resize-refused";
 class Refusal extends Error {
   constructor(readonly code: RefusalCode, message: string = code) {
     super(message);
@@ -686,10 +698,11 @@ class Refusal extends Error {
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const arrow = (key: "up" | "down") =>
-  (terminal.modes.applicationCursorKeysMode ? "\x1bO" : "\x1b[") +
+  (terminal?.modes.applicationCursorKeysMode ? "\x1bO" : "\x1b[") +
   (key === "up" ? "A" : "B");
 
 async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<InputReply> {
+  if (!terminal) throw new Refusal("unsupported");
   const teamRequest = request.op === "team-answer" ? request : undefined;
   const answerText = request.op === "answer" ? request.text : teamRequest?.choice === "reject" ? teamRequest.text : undefined;
   const digest = requestDigest(request);
@@ -942,7 +955,7 @@ function validTeamPermissionExpansion(request: TeamPermissionExpansionRequest) {
     request.targetSessionId === session.id &&
     /^[a-f0-9-]{36}$/i.test(assignment.runId) && /^[a-f0-9-]{36}$/i.test(assignment.memberId) &&
     Number.isInteger(assignment.revision) && assignment.revision > 0 &&
-    ["permission-coordinator", "project-manager", "scout", "implementer", "integrator", "reviewer", "delivery", "intent-checker", "evaluator", "judge"].includes(assignment.role) &&
+    (TEAM_ROLE_VALUES as readonly string[]).includes(assignment.role) &&
     (assignment.taskId === undefined || typeof assignment.taskId === "string") &&
     Number.isInteger(screen.promptId) && screen.promptId >= 1 &&
     /^[a-f0-9]{64}$/i.test(screen.promptHash) && /^[a-f0-9]{64}$/i.test(screen.evidenceHash) &&
@@ -1068,7 +1081,7 @@ async function answerSessionPermission(request: SessionPermissionAnswerRequest):
       await sleep(150);
       const noDialog = () => { assertTarget(); if (screenPrompt()) throw new Refusal("prompt-changed"); };
       noDialog();
-      pty!.write(terminal.modes.bracketedPasteMode ? `\x1b[200~${text}\x1b[201~` : text);
+      pty!.write(terminal?.modes.bracketedPasteMode ? `\x1b[200~${text}\x1b[201~` : text);
       noDialog();
       pty!.write("\r");
     }
@@ -1121,6 +1134,9 @@ const server = createServer((socket) => {
     try {
       const request = JSON.parse(data.slice(0, end)) as WorkerRequest;
       if (resumingSprite && request.op !== "state" && request.op !== "snapshot") throw new Refusal("unsupported");
+      if (structured && (["resize", "snapshot", "raw", "key", "team-answer", "session-permission-answer", "team-permission-expand"].includes(request.op) ||
+          (request.op === "answer" && !permissionChannel?.owns(request.promptId, request.requestId))))
+        throw new Refusal("unsupported", "Headless sessions do not provide a terminal screen");
       let result: unknown;
       if (request.op === "state") {
         currentControl();
@@ -1133,6 +1149,14 @@ const server = createServer((socket) => {
           seq: journal.seq,
           screen: request.screen ? screen() : "",
         };
+      } else if (request.op === "events") {
+        if (!structured) throw new Refusal("unsupported");
+        if (state.status === "recording-error") throw new Error("Recording failed");
+        const { after = 0, limit = 200, types } = request;
+        if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 200 ||
+            (types !== undefined && (!Array.isArray(types) || !types.every(type => typeof type === "string"))))
+          throw new Error("Invalid event page");
+        result = readIndexedEvents(dir, key, session.id, after, limit, types && new Set(types));
       } else if (request.op === "handoff-stop") {
         result = await serialize(async () => {
           if (child instanceof SpritePty || !handoffReceipt || !session.handoff?.policy || !child || !/^[a-f0-9-]{36}$/.test(request.requestId)) throw new Refusal("unsupported");
@@ -1192,7 +1216,7 @@ const server = createServer((socket) => {
         }
         result = { invalidated: true };
       } else if (request.op === "resize") {
-        if (!isPtyTerminalSize(request.cols, request.rows)) throw new Error("Invalid terminal size");
+        if (!terminal || !isPtyTerminalSize(request.cols, request.rows)) throw new Error("Invalid terminal size");
         result = await serialize(async () => {
           checkControl(request);
           if (state.status === "exited" || state.status === "recording-error") throw new Error("Session is not running");
@@ -1267,12 +1291,9 @@ const server = createServer((socket) => {
       }
       socket.end(JSON.stringify({ result }) + "\n");
     } catch (error) {
-      socket.end(
-        JSON.stringify({
-          error: (error as Error).message,
-          ...(error instanceof Refusal ? { code: error.code } : {}),
-        }) + "\n",
-      );
+      socket.end(JSON.stringify({
+        error: (error as Error).message, ...(error instanceof Refusal ? { code: error.code } : {}),
+      }) + "\n");
     }
   });
 });
@@ -1323,18 +1344,25 @@ async function exitWorker(code: number) {
   hookServer?.close();
   evidenceReader?.close();
   await workspaceClosing?.catch(() => {});
-  try {
-    unlinkSync(workerSocket);
-  } catch {
-  }
+  try { unlinkSync(workerSocket); } catch {}
   process.exit(code);
 }
 
-server.on("error", () => process.exit(1));
+function fatalExit(reason?: unknown) {
+  try {
+    const message = (reason instanceof Error ? reason.message : typeof reason === "string" ? reason : "The worker terminated unexpectedly").slice(0, 4000);
+    record({ kind: "error", where: "host", message }, "protocol");
+    persist();
+  } catch {}
+  if (!stream) process.exit(1);
+  streamStopped = true;
+  void stream.stop(0).then(() => process.exit(1));
+}
+server.on("error", fatalExit);
 server.listen(workerSocket, async () => {
   chmodSync(workerSocket, 0o600);
   try {
-    if (!journal.seq) journal.append("lifecycle", { status: "starting", provider, contextVersion: session.contextVersion });
+    if (!journal.seq) append("lifecycle", { status: "starting", provider, contextVersion: session.contextVersion });
     persist();
     const hooks = hookServer ? { url: hookServer.url, token: hookToken } : null;
     const remote = session.runtime?.transport === "sprite";
@@ -1442,45 +1470,16 @@ server.listen(workerSocket, async () => {
       env.OPENCODE_SERVER_USERNAME = "infinite";
       launch = { command: profile.command, args: [...profile.args, ...(settings.pure ? ["--pure"] : []), "attach", native.url, "--session", native.info().sessionId, "--dir", session.cwd] };
     }
-    const spawnPty: typeof spawn = (file, args, options) => {
-      try {
-        return spawn(file, args, options);
-      } catch (error) {
-        const message = describePtySpawnError(error);
-        if (error instanceof Error && message === error.message) throw error;
-        throw new Error(message, { cause: error });
-      }
-    };
     if (provider === "antigravity" && session.team?.role === "mission-coordinator" && !/(^|\/)sudo$/.test(profile.command))
       assertAntigravityMissionHome(env);
     for (const credential of sessionCredentials(env)) issuedCredentials.add(credential);
-    const sprite = remote ? await attachSprite(config, {
-      dir, journal, inputs, hooks: hooks!, channelRun: () => permissionChannel?.run, recovery, terminal, terminalBarrier,
-      state: () => state, append, flush, checkScreen, persist, recordingFailure, publish, exit: exitWorker,
-      checkpoint: () => { spriteJournalSeq = journal.seq; },
-      offline: at => { spriteOfflineAt = at; if (at === undefined) resumingSprite = false; },
-    }) : undefined;
-    child = sprite ?? spawnPty(launch.command, launch.args, {
-      cwd: session.cwd,
-      env,
-      cols: terminal.cols,
-      rows: terminal.rows,
-      name: "xterm-256color",
-    });
-    const identity = sprite ? { spriteEpoch: config.sprite!.epoch, spriteOutSeq: config.sprite!.outFrom ?? 0 } : { pid: child.pid };
-    state = { ...state, status: workerLifecycle.transition(state.status, "running"), ...identity, terminalSize: { cols: terminal.cols, rows: terminal.rows } };
-    publish(attention);
-    if (!recovery?.recordedRunning) {
-      const runningEvent = journal.append("lifecycle", { status: "running", ...identity, cols: terminal.cols, rows: terminal.rows });
-      sizeIndex.append(runningEvent.seq, { cols: terminal.cols, rows: terminal.rows });
-    }
-    persist();
+    let tails: ReturnType<typeof ptyTails> | undefined;
     const output = (data: string) => {
       const arrivedAt = Date.now();
       pending += data;
-      try {
+      if (display && terminal) try {
         telemetry.output(data);
-        snapshots.observe(data);
+        display.snapshots.observe(data);
         terminal.write(data, () => {
           if (state.status === "running") screenActivity.noteRenderedOutput(screen().split("\n"), provider, arrivedAt);
         });
@@ -1488,24 +1487,16 @@ server.listen(workerSocket, async () => {
         recordingFailure();
       }
       const flushed = pending.length >= 256 * 1024;
-      if (flushed) try { flush(); } catch {}
-      if (!flushTimer)
-        flushTimer = setTimeout(() => {
-          try {
-            flush();
-          } catch {
-            return;
-          }
-          terminal.write("", () => checkScreen());
-        }, 40);
+      if (flushed) try { flush(); } catch { return true; }
+      if (!flushTimer) flushTimer = setTimeout(() => {
+        try { flush(); } catch { return; }
+        terminal?.write("", checkScreen);
+      }, 40);
       return flushed;
     };
-    const onData = (data: string) => terminalBarrier.dispatch(() => output(data), Buffer.byteLength(data, "utf8"));
-    child.onData(onData);
-    const tails = child instanceof SpritePty ? undefined : ptyTails(child, onData);
     const finalDrain = async () => {
       try {
-        if (sprite || !hookServer || !transcriptWatch.reading) return;
+        if (remote || !hookServer || !transcriptWatch.reading) return;
         const launch = drainLaunch(profile, relayPath);
         if (!launch) return;
         const drainEnv: Record<string, string> = {};
@@ -1519,18 +1510,20 @@ server.listen(workerSocket, async () => {
         try { await runFinalDrain(launch, drainEnv); } finally { drainOpen = false; }
       } catch {}
     };
-    const exited = (exitCode: number, forced = false, remoteExit?: SpriteExit) => {
-      if (state.status === "exited" || (state.status === "recording-error" && state.exitCode !== undefined) || (state.status !== "recording-error" && permissionChannel?.exited(exitCode))) return;
-      native?.stop();
-      void hybrid?.close().catch(() => {}); executor?.close();
+    const exited = (exitCode: number, forced = false, remoteExit?: SpriteExit, processExit?: HeadlessExit) => {
+      if (state.status === "exited" || (state.status === "recording-error" && state.exitCode !== undefined)) return;
       try {
+        if (streamStopped && state.status !== "recording-error") permissionChannel?.retire("stopped");
+        if (state.status !== "recording-error" && permissionChannel?.exited(exitCode)) return;
+        native?.stop();
+        void hybrid?.close().catch(() => {}); executor?.close();
         flush();
         controller = null;
         const tail = tails?.marker(forced && !(child instanceof SpritePty) ? child : undefined)
-          ?? (remoteExit?.lost || remoteExit?.tailComplete === false ? { outputTailIncomplete: true as const } : {});
+          ?? (processExit?.outputTailIncomplete || remoteExit?.lost || remoteExit?.tailComplete === false ? { outputTailIncomplete: true as const } : {});
         state = { ...state, status: workerLifecycle.transition(state.status, "exited"), exitCode, control: null, ...tail };
         publish(applyLifecycle(attention, "exited", new Date().toISOString()));
-        if (!recovery?.recordedExit) append("lifecycle", { status: "exited", ...tail, ...(remoteExit ?? { exitCode }) });
+        if (!recovery?.recordedExit) append("lifecycle", { status: "exited", ...tail, ...(remoteExit ?? { exitCode }), ...(processExit ? { signal: processExit.signal, oversizedLines: stream?.oversizedLines } : {}) });
         signalIndex?.checkpoint(journal.seq);
         persist();
       } catch {
@@ -1542,7 +1535,7 @@ server.listen(workerSocket, async () => {
       void (async () => {
         await finalDrain();
         try {
-          telemetry.finish();
+          if (!structured) telemetry.finish();
           signalIndex?.checkpoint(journal.seq);
           persist();
         } catch {}
@@ -1550,6 +1543,63 @@ server.listen(workerSocket, async () => {
         setTimeout(finish, 1500);
       })();
     };
+    if (structured) {
+      env.TERM = "dumb";
+      const run = (command: typeof launch) => {
+        stream = new HeadlessProcessRuntime({
+          command: command.command, args: command.args, cwd: session.cwd, env, protocol: structured.protocol,
+          provider, model: session.teamModelProfile?.model ?? session.model, onOutput: output,
+          allowPromptSignals: false,
+          onSignal: signal => { flush(); record(signal, "protocol"); persist(); },
+          onMessage: message => { flush(); recordMessages([message]); },
+          onUsage: usage => { flush(); append("usage", { ...usage }); },
+          onExit: exit => exited(exit.exitCode, false, undefined, exit),
+        });
+        if (!stream.pid) return;
+        state = { ...state, status: workerLifecycle.transition(state.status, "running"), pid: stream.pid };
+        append("lifecycle", { status: "running", pid: stream.pid });
+        persist();
+      };
+      resumeProvider = id => run(localLaunch(headlessResumeProfile(profile, id), ""));
+      endSession = () => exited(0, true);
+      for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const)
+        process.on(signal, () => { stopStream(); if (permissionChannel?.waiting()) permissionChannel.retire("stopped"); });
+      process.on("uncaughtException", fatalExit);
+      process.on("unhandledRejection", fatalExit);
+      run(launch);
+      return;
+    }
+    if (!display || !terminal) throw new Error("The terminal is unavailable");
+    const { spawn } = display;
+    const spawnPty: typeof spawn = (file, args, options) => {
+      try {
+        return spawn(file, args, options);
+      } catch (error) {
+        const message = describePtySpawnError(error);
+        if (error instanceof Error && message === error.message) throw error;
+        throw new Error(message, { cause: error });
+      }
+    };
+    const sprite = remote ? await attachSprite(config, {
+      dir, journal, inputs, hooks: hooks!, channelRun: () => permissionChannel?.run, recovery, terminal, terminalBarrier,
+      state: () => state, append, flush, checkScreen, persist, recordingFailure, publish, exit: exitWorker,
+      checkpoint: () => { spriteJournalSeq = journal.seq; },
+      offline: at => { spriteOfflineAt = at; if (at === undefined) resumingSprite = false; },
+    }) : undefined;
+    child = sprite ?? spawnPty(launch.command, launch.args, {
+      cwd: session.cwd, env, cols: terminal.cols, rows: terminal.rows, name: "xterm-256color",
+    });
+    const identity = sprite ? { spriteEpoch: config.sprite!.epoch, spriteOutSeq: config.sprite!.outFrom ?? 0 } : { pid: child.pid };
+    state = { ...state, status: workerLifecycle.transition(state.status, "running"), ...identity, terminalSize: { cols: terminal.cols, rows: terminal.rows } };
+    publish(attention);
+    if (!recovery?.recordedRunning) {
+      const runningEvent = journal.append("lifecycle", { status: "running", ...identity, cols: terminal.cols, rows: terminal.rows });
+      sizeIndex.append(runningEvent.seq, { cols: terminal.cols, rows: terminal.rows });
+    }
+    persist();
+    const onData = (data: string) => terminalBarrier.dispatch(() => output(data), Buffer.byteLength(data, "utf8"));
+    child.onData(onData);
+    tails = child instanceof SpritePty ? undefined : ptyTails(child, onData);
     flushHeldExit = () => { if (heldExit && child && heldExit.pty === child) { const exit = heldExit; heldExit = undefined; terminalBarrier.dispatch(() => exited(exit.exitCode)); } };
     const bindExit = (pty: typeof child) => ({ exitCode }: { exitCode: number }) => {
       if (pty !== child) return;
@@ -1603,6 +1653,8 @@ server.listen(workerSocket, async () => {
       try { append("lifecycle", { status: "unavailable", error: "Sprite attachment failed" }); persist(); } catch {}
       return void exitWorker(1);
     }
+    if (stream) await stream.stop(0);
+    if (structured && state.status === "recording-error") return void exitWorker(1);
     try { child?.kill("SIGTERM"); } catch {}
     if (state.status !== "recording-error" && state.status !== "exited") {
       state = { ...state, status: workerLifecycle.transition(state.status, "exited"), exitCode: 1 };

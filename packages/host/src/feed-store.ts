@@ -14,8 +14,9 @@ import { feedRunIds, removeFeedMaterial, type Deletion } from "./feed-retention.
 export { feedGoalKey } from "./feed-retention.js";
 import { feedEntityId } from "./feed-projector.js";
 import { canonicalJson } from "./evidence/crypto.js";
-import { HOUR_MS, utcDay } from "./fuse/rules.js";
-import type { FuseSpendReader } from "./fuse/types.js";
+import { HOUR_MS } from "./fuse/rules.js";
+import { countModelTurns, spendKey, type ModelTurn } from "./feed-spend.js";
+export { withFeedSpend } from "./feed-spend.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import { count, feedModule } from "./feed-schema.js";
 import type { FeedOpportunityDraft } from "@infinite/attention/feed";
@@ -81,32 +82,6 @@ function meta<T>(db: EvidenceDb, key: string): T | undefined {
 function setMeta(tx: EvidenceTx, key: string, value: unknown): void {
   tx.run(`INSERT INTO feed_meta (meta_key, sealed) VALUES (?, ?)
     ON CONFLICT(meta_key) DO UPDATE SET sealed=excluded.sealed`, key, tx.seal("feed_meta", key, value));
-}
-
-type ModelTurn = { at: number; projectId?: string };
-type TurnWindow = Omit<Parameters<FuseSpendReader>[0], "window">;
-const spendKey = (at: number) => `model-turns:${utcDay(at)}`;
-
-function countModelTurns(db: EvidenceDb, { sinceMs, now, scope, projectId }: TurnWindow): number {
-  const buckets = db.all<{ meta_key: string; sealed: string }>(
-    "SELECT meta_key, sealed FROM feed_meta WHERE meta_key BETWEEN ? AND ?", spendKey(sinceMs), spendKey(now));
-  let total = 0;
-  for (const bucket of buckets) {
-    const rows = db.open<ModelTurn[]>("feed_meta", bucket.meta_key, bucket.sealed);
-    for (const row of rows) {
-      if (row.at >= sinceMs && row.at <= now && (scope === "host" || projectId && row.projectId === projectId)) total++;
-    }
-  }
-  return total;
-}
-
-export function withFeedSpend(evidence: EvidenceStore, read: FuseSpendReader): FuseSpendReader {
-  return input => {
-    const sample = read(input);
-    if (!sample.available || evidence.status().modules.feed !== "ready") return sample;
-    const turns = evidence.read(db => countModelTurns(db, input));
-    return { ...sample, unmeasuredSessions: sample.unmeasuredSessions + turns };
-  };
 }
 
 function pending(db: EvidenceDb): string[] {

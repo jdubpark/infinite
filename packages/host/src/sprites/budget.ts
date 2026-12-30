@@ -111,7 +111,7 @@ export class SpriteBudget implements SpriteGate {
   status() {
     const now = this.now();
     const { maxSprites, monthlyBudgetUsd } = this.config;
-    const liveCount = this.ledger.records().filter(record => record.state !== "deleted").length;
+    const liveCount = this.ledger.activeRecords().length;
     const sample = this.measured;
     const current = sample && sample.at >= monthStart(now) && sample.at <= now ? sample : undefined;
     const cause = liveCount >= maxSprites ? "count"

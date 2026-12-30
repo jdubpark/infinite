@@ -1,12 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { recordObservations, reviewedObservationsOf, type CheckObservation, type ObservationHolder } from "../packages/host/src/check-observations.js";
-import { goalMetricsRead, GOAL_METRICS, pruneMetrics, settleMetrics, type GoalMetrics, type GoalMetricsView } from "../packages/host/src/goal-metrics.js";
+import { fillBounds, goalMetricsRead, GOAL_METRICS, pruneMetrics, settleMetrics, type GoalMetrics, type GoalMetricsView } from "../packages/host/src/goal-metrics.js";
 import { commandDigest } from "../packages/host/src/objective-input.js";
 import type { TeamCheck } from "../packages/host/src/team-types.js";
 import type { Counts } from "./outcome-sim-script.js";
 import { simulate, type Variant, Violation } from "./fixtures/goal-metrics-sim.js";
-import { simulateSurvival, type Mutation as SurvivalMutation } from "./fixtures/goal-survival-sim.js";
+import { settleBest } from "../packages/host/src/goal-parent.js";
+import { latestReviewed } from "../packages/host/src/goal-standing.js";
+import { simulateBase } from "./fixtures/goal-base-sim.js";
+import { type Internals, simulateSurvival, type Mutation as SurvivalMutation } from "./fixtures/goal-survival-sim.js";
 
 const DEFAULT_SEEDS = 200;
 const ONLY = process.env.GOAL_METRICS_SIM_SEED;
@@ -216,16 +219,16 @@ const SURVIVAL_MUTATIONS: readonly { name: string; kind: "finite" | "standing"; 
   } },
   { name: "a number counts although its receipt is unknown", kind: "standing", invariant: "I10", reference: false, mutate: service => {
     const tests = service.teams.objectiveTests;
-    const reviewedReceipts: typeof tests.reviewedReceipts = run => {
-      const found = tests.reviewedReceipts(run);
+    const reviewedReceipts: typeof tests.reviewedReceipts = (run, head) => {
+      const found = tests.reviewedReceipts(run, head);
       return typeof found === "object" ? found.map(item => ({ ...item, outcome: item.outcome === "unknown" ? "fail" as const : item.outcome })) : found;
     };
     service.teams = { ...service.teams, objectiveTests: { ...tests, reviewedReceipts } };
   } },
   { name: "a number counts although its receipt belongs to an older measurement", kind: "standing", invariant: "I10", reference: false, mutate: service => {
     const { objectiveTests: tests, reviewedObservations } = service.teams;
-    const reviewedReceipts: typeof tests.reviewedReceipts = run => {
-      const found = tests.reviewedReceipts(run);
+    const reviewedReceipts: typeof tests.reviewedReceipts = (run, head) => {
+      const found = tests.reviewedReceipts(run, head);
       return typeof found === "object" ? found.map(item => {
         if (item.outcome === "unknown" || item.detail.kind !== "metric") return item;
         const { command, name, bound: { atMost = Infinity, atLeast = -Infinity } } = item.detail;
@@ -237,8 +240,8 @@ const SURVIVAL_MUTATIONS: readonly { name: string; kind: "finite" | "standing"; 
   } },
   { name: "a number counts although a pinned file changed", kind: "standing", invariant: "I10", reference: false, mutate: service => {
     const tests = service.teams.objectiveTests;
-    const reviewedPins: typeof tests.reviewedPins = run => {
-      const found = tests.reviewedPins(run);
+    const reviewedPins: typeof tests.reviewedPins = (run, head) => {
+      const found = tests.reviewedPins(run, head);
       return typeof found === "object" ? { ...found, criteria: Object.fromEntries(Object.entries(found.criteria).map(([id, item]) => [id, { ...item, entries: item.entries.map(entry => ({ ...entry, state: "holds" as const })) }])) } : found;
     };
     service.teams = { ...service.teams, objectiveTests: { ...tests, reviewedPins } };
@@ -253,6 +256,137 @@ const SURVIVAL_MUTATIONS: readonly { name: string; kind: "finite" | "standing"; 
     };
   } },
 ];
+
+const BASE_SEEDS = SEEDS.slice(0, 48);
+const BASE_FLOORS: Readonly<Record<string, number>> = {
+  "start:first": 48, "start:earlier": 200, "start:best-gone": 39, "start:withdrawn-after-a-loss": 16, "start:latest-best": 290, "start:latest-latest": 115, "start:latest-unset": 71,
+  "winner:first": 46, "winner:closer": 11, "winner:tie": 8, "winner:kept": 63, "pass:late": 45, "pass:late-for-an-older-cycle": 15, "pass:late-after-a-newer-value": 38,
+  "loss-seen:policy": 24, "loss-seen:delivered": 5, "loss-seen:older-host": 12, "loss-seen:folded": 2, "loss-seen:criterion": 7, "loss-seen:removed": 2, "loss-seen:directory": 2, "loss-seen:forgotten": 3, "loss-seen:moved": 1, "loss-seen:receipts": 3, "loss-seen:pins": 2,
+  "policy:added": 49, "policy:removed": 46, "host:older": 32, "cycle:merged": 34, "metric:redefined": 149, "kept:cycle-beyond-50": 53, "host:crashed-in-step": 540, "host:restarted": 300,
+  "absent:later": 2000, "absent:earlier": 260, "absent:unchanged": 250, "absent:not-known": 310,
+};
+
+test("a standing goal starts each cycle from the parent its setting names, only under its invariants, across host stops", async t => {
+  const counts: Counts = {}, started = performance.now(), violation = await simulateBase(t, BASE_SEEDS, counts);
+  if (violation) throw violation;
+  t.diagnostic(`goal base sim: ${BASE_SEEDS.length} seeds from ${BASE_SEEDS[0]} in ${((performance.now() - started) / 1000).toFixed(1)} s, ${JSON.stringify(Object.fromEntries(sortedCounts(counts)))}`);
+  if (!DEFAULT_CORPUS) return;
+  for (const [name, floor] of Object.entries(BASE_FLOORS)) {
+    assert.ok((counts[name] ?? 0) >= floor, `${name} ran ${counts[name] ?? 0} times, under its floor of ${floor}: the generator stopped producing it`);
+  }
+});
+
+type Stored = Parameters<Internals["launch"]>[0];
+function aroundLaunch(service: Internals, after: (stored: Stored) => void, before: (stored: Stored) => void = () => {}) {
+  const launch = service.launch.bind(service);
+  service.launch = async stored => {
+    before(stored);
+    await launch(stored);
+    after(stored);
+  };
+}
+function aroundSettlement(service: Internals, after: (stored: Stored, best: Stored["best"], run: string, head?: string) => void) {
+  const settle = service.settleCycle.bind(service);
+  service.settleCycle = (stored, cycle, team) => {
+    const { best } = stored;
+    settle(stored, cycle, team);
+    after(stored, best, cycle.teamId, team?.headCommit);
+  };
+}
+function withoutPolicy(config: Internals["config"]): Internals["config"] {
+  return { ...config, projects: config.projects.map(project => ({ ...project, team: { ...project.team!, delivery: undefined } })) };
+}
+
+const BASE_MUTATIONS: readonly { name: string; invariant: string; mutate: SurvivalMutation }[] = [
+  { name: "a cycle starts from the newest cycle, reviewed or not", invariant: "I15", mutate: service =>
+    aroundLaunch(service, () => {}, ({ launch, goal }) => { if (launch && !service.runCreated(launch.request.requestId)) launch.context.parentRunId = goal.cycles.at(-1)?.teamId; }) },
+  { name: "a tie stays with the older cycle", invariant: "I16", mutate: service =>
+    aroundSettlement(service, (stored, best) => { if (best && stored.best?.digest === best.digest && stored.best.gap === best.gap) stored.best = best; }) },
+  { name: "a pass that ends after the settlement makes no winner", invariant: "I16", mutate: service => {
+    service.teams = { ...service.teams, reviewedMetricBounds: () => undefined };
+  } },
+  { name: "a pass that ends after a newer cycle was reviewed counts for its own cycle", invariant: "I16", mutate: service => {
+    const step = service.step.bind(service);
+    service.step = async stored => {
+      const filled = fillBounds(stored, service.teams.reviewedMetricBounds), { goal } = stored;
+      if (filled) {
+        const holder = { ...stored, goal: { ...goal, cycles: goal.cycles.slice(0, goal.cycles.findIndex(cycle => cycle.teamId === filled.run) + 1) } };
+        settleBest(holder, service.teams, filled.run, filled.head);
+        stored.best = holder.best;
+      }
+      await step(stored);
+    };
+  } },
+  { name: "retention forgets the run of the best cycle", invariant: "I16", mutate: service => {
+    service.retainsTeamRun = run => [...service.records.values()].some(({ goal }) => goal.activeTeamId === run || latestReviewed(goal.cycles)?.teamId === run);
+  } },
+  { name: "a lost winner stays in the goal's record", invariant: "I16", mutate: service => {
+    const step = service.step.bind(service);
+    service.step = async stored => {
+      const { best } = stored;
+      await step(stored);
+      stored.best ??= best;
+    };
+  } },
+  { name: "a best cycle that an older host folded stays in the goal's record", invariant: "I16", mutate: service => {
+    const step = service.step.bind(service);
+    service.step = async stored => {
+      const { best } = stored;
+      await step(stored);
+      if (best && !stored.goal.cycles.some(cycle => cycle.teamId === best.run)) stored.best ??= best;
+    };
+  } },
+  { name: "the fold takes the best cycle", invariant: "I16", mutate: service => aroundLaunch(service, ({ goal }) => {
+    const newest = goal.cycles.length - 50;
+    goal.cycles = goal.cycles.filter((cycle, index) => index >= newest || cycle === latestReviewed(goal.cycles));
+  }) },
+  { name: "a run starts from another parent than its relay decision names", invariant: "I17", mutate: service => {
+    const { createForGoal } = service.teams;
+    service.teams = { ...service.teams, createForGoal: (request, context, ...rest) =>
+      createForGoal(request, { ...context, parentRunId: latestReviewed(service.records.get(context.id)!.goal.cycles)?.teamId }, ...rest) };
+  } },
+  { name: "a goal without the setting starts from its best cycle", invariant: "I18", mutate: service => aroundSettlement(service, (stored, _best, run, head) => {
+    const { goal } = stored, holder = { ...stored, goal: { ...goal, standing: { ...goal.standing!, base: "best" as const } } };
+    settleBest(holder, service.teams, run, head);
+    stored.best = holder.best;
+  }) },
+  { name: "a goal does not see that its project has a delivery policy", invariant: "I19", mutate: service => {
+    const { config } = service;
+    Object.defineProperty(service, "config", { get: () => withoutPolicy(config) });
+  } },
+  { name: "a goal does not see that a newer cycle ran under a delivery policy or on an older host", invariant: "I19", mutate: service => aroundLaunch(service, ({ goal }) => {
+    for (const [index, cycle] of goal.cycles.entries()) if (index) cycle.startedFrom ??= latestReviewed(goal.cycles.slice(0, index))?.cycle;
+  }) },
+  { name: "a cycle starts from a best cycle whose workspace is gone", invariant: "I20", mutate: service => {
+    const { get } = service.teams;
+    service.teams = { ...service.teams, get: run => ({ ...get(run), workspace: ".", workspaceRemovedAt: undefined }) };
+  } },
+  { name: "a goal trusts the proof that it saw when the best cycle settled", invariant: "I20", mutate: service => {
+    const { reviewedObservations, objectiveTests } = service.teams, seen = new Map<string, unknown>();
+    const once = <T>(name: string, read: (run: string, head: string) => T) => (run: string, head = ""): T => {
+      const found = read(run, head), key = `${name} ${run}`;
+      if (found && found !== "pending") seen.set(key, found);
+      return ((service.runCreated(run) ? seen.get(key) : undefined) ?? found) as T;
+    };
+    service.teams = { ...service.teams, reviewedObservations: once("observations", reviewedObservations),
+      objectiveTests: { reviewedReceipts: once("receipts", objectiveTests.reviewedReceipts), reviewedPins: once("pins", objectiveTests.reviewedPins) } };
+  } },
+  { name: "a goal loses its best cycle without an event", invariant: "I20", mutate: service =>
+    aroundLaunch(service, ({ goal }) => { goal.events = goal.events.filter(event => !event.text.includes("is no longer a base")); }) },
+  { name: "a goal forgets which cycle each of its cycles started from", invariant: "I21", mutate: service =>
+    aroundLaunch(service, ({ goal }) => { for (const cycle of goal.cycles) delete cycle.startedFrom; }) },
+  { name: "the note names a cycle without a commit of its own", invariant: "I21", mutate: service =>
+    aroundLaunch(service, ({ goal }) => { for (const cycle of goal.cycles) delete cycle.baseCommit; }) },
+];
+
+for (const mutation of BASE_MUTATIONS) {
+  test(`the base simulator catches a mutant: ${mutation.name} (${mutation.invariant})`, { skip: ONLY !== undefined && "GOAL_METRICS_SIM_SEED reruns one corpus seed" }, async t => {
+    const violation = await simulateBase(t, BASE_SEEDS, {}, { mutate: mutation.mutate, watch: mutation.invariant });
+    assert.ok(violation, `none of ${BASE_SEEDS.length} seeds caught it`);
+    assert.match(violation.message, new RegExp(`: ${mutation.invariant}: `), `caught by another invariant first: ${violation.message}`);
+    t.diagnostic(`caught at ${violation.message.split("; rerun")[0]}`);
+  });
+}
 
 for (const mutation of SURVIVAL_MUTATIONS) {
   test(`the survival simulator catches a mutant: ${mutation.name} (${mutation.invariant})`, { skip: ONLY !== undefined && "GOAL_METRICS_SIM_SEED reruns one corpus seed" }, async t => {

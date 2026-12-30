@@ -1,35 +1,43 @@
 import { randomUUID } from "node:crypto";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
 import type { TestContext } from "node:test";
-import type { CheckObservation } from "../../packages/host/src/check-observations.js";
-import type { BestGap } from "../../packages/host/src/goal-metrics.js";
+import { reviewedObservationsOf, type CheckObservation } from "../../packages/host/src/check-observations.js";
+import type { PendingLaunch } from "../../packages/host/src/goal-cycle-launch.js";
+import type { BestCycle, BestGap, CycleBound, GoalMetrics } from "../../packages/host/src/goal-metrics.js";
+import type { RelayJournal } from "../../packages/host/src/goal-relay-launch.js";
 import { GoalService } from "../../packages/host/src/goals.js";
 import type { GoalCycle, ProductGoal } from "../../packages/host/src/goal-types.js";
 import { definitionDigest, type ObjectiveReceipt } from "../../packages/host/src/objective-receipts.js";
 import type { Criterion, ObjectiveRecord } from "../../packages/host/src/objective-types.js";
 import { pinDigest, pinPlans, pinResultOf, type PinOutcome, type PinResult } from "../../packages/host/src/pin-result.js";
+import { TeamRegister, type RegisterHolder, type RegisterHost, type RegisterPass } from "../../packages/host/src/team-register.js";
 import type { TeamView } from "../../packages/host/src/team-types.js";
 import type { TeamService } from "../../packages/host/src/teams.js";
-import type { Project } from "../../packages/host/src/types.js";
+import type { Config, Project } from "../../packages/host/src/types.js";
 import { promotedSeal } from "../objective-v2-fixture.js";
 import { bump, type Counts, type Rand, rand } from "../outcome-sim-script.js";
 import { RERUN, Violation } from "./goal-metrics-sim.js";
 import { assessmentOf, finite, standing, stubFixture } from "./verdict-goals.js";
 
-type Held = { goal: ProductGoal; launch?: unknown; objectiveRecord?: unknown; bestGaps?: BestGap[] };
+export type Held = { goal: ProductGoal; launch?: PendingLaunch; relay?: RelayJournal; metrics?: GoalMetrics; objectiveRecord?: unknown; bestGaps?: BestGap[]; best?: BestCycle };
 type After = { next: "continue" | "wait" | "block"; reason?: string };
 type Pins = PinResult | "pending" | undefined;
 type Receipts = ObjectiveReceipt[] | "pending" | undefined;
 export type Internals = {
+  config: Config;
   records: Map<string, Held>;
   step(stored: Held): Promise<void>;
   save(stored: Held): void;
-  teams: { reviewedObservations(run: string): CheckObservation[] | undefined; objectiveTests: { reviewedReceipts(run: string): Receipts; reviewedPins(run: string): Pins } };
+  launch(stored: Held): Promise<void>;
+  retainsTeamRun(run: string): boolean;
+  teams: Pick<TeamService, "createForGoal"> & { get(run: string): TeamView; reviewedMetricBounds(run: string, head?: string): CycleBound[] | undefined; reviewedObservations(run: string): CheckObservation[] | undefined; objectiveTests: Pick<TeamRegister, "reviewedReceipts" | "reviewedPins"> };
   runCreated(requestId: string): boolean;
   afterFailure(stored: Held, team: TeamView | undefined): After;
   settleCycle(stored: Held, cycle: GoalCycle, team?: TeamView): void;
 };
 export type Mutation = (service: Internals) => void;
-type Options = { mutate?: Mutation; reference?: false };
+export type Options = { mutate?: Mutation; reference?: false; watch?: string };
 
 class Crash extends Error {}
 
@@ -63,12 +71,20 @@ const SETTLED: Partial<TeamView> = fields({ publishing: undefined, linear: undef
 
 function world(t: TestContext) {
   const f = stubFixture(t);
-  const observations = new Map<string, CheckObservation[]>(), pins = new Map<string, Pins>(), receipts = new Map<string, Receipts>();
-  Object.assign(f.teams, {
-    reviewedObservations: (id: string) => structuredClone(observations.get(id)),
-    objectiveTests: { reviewedPins: (id: string) => structuredClone(pins.get(id)), reviewedReceipts: (id: string) => structuredClone(receipts.get(id)) },
-  });
-  return { ...f, observations, pins, receipts };
+  const observations = new Map<string, CheckObservation[]>(), pins = new Map<string, Pins>(), receipts = new Map<string, Receipts>(), approved = new Map<string, string>();
+  const holder = (id: string): RegisterHolder | undefined => {
+    const head = approved.get(id);
+    if (head === undefined || f.teams.goalIdOf(id) === undefined) return undefined;
+    const team = f.teams.get(id), found = structuredClone(receipts.get(id)), proof = structuredClone(pins.get(id)), pending = found === "pending" || proof === "pending";
+    const pass: RegisterPass | undefined = found && { revision: 1, kind: "reviewed", commit: head, markedAt: team.updatedAt, ...(pending ? { state: "pending" } : { state: "done", receipts: found, ...(proof ? { pins: proof } : {}) }) };
+    return { run: { ...team, checks: [{ revision: 1, round: 0 }], review: { revision: 1, verdict: "approved" } } as unknown as RegisterHolder["run"], checkHead: head,
+      checkObservations: structuredClone(observations.get(id)), ...(pass ? { register: { pass } } : {}) };
+  };
+  const register = new TeamRegister({ holder } as unknown as RegisterHost);
+  const readers: Omit<Internals["teams"], "createForGoal" | "get"> = { reviewedMetricBounds: (id, head) => register.reviewedBounds(id, head), reviewedObservations: id => reviewedObservationsOf(holder(id)),
+    objectiveTests: { reviewedReceipts: (id, head) => register.reviewedReceipts(id, head), reviewedPins: (id, head) => register.reviewedPins(id, head) } };
+  Object.assign(f.teams, readers);
+  return { ...f, create: f.teams.createForGoal, observations, pins, receipts, approved };
 }
 type World = ReturnType<typeof world>;
 
@@ -76,12 +92,14 @@ abstract class Sim {
   protected readonly r: Rand;
   protected id = "";
   protected fuse = false;
+  protected rounds = ROUNDS;
+  protected sealed = false;
   private service!: GoalService;
   private disk = "";
   private savesLeft = Infinity;
   private stopAtLaunch = false;
 
-  constructor(protected readonly seed: number, protected readonly counts: Counts, protected readonly w: World, private readonly options: Options) {
+  constructor(protected readonly seed: number, protected readonly counts: Counts, protected readonly w: World, protected readonly options: Options) {
     this.r = rand(seed * 2654435761);
   }
 
@@ -106,12 +124,14 @@ abstract class Sim {
   private open() {
     this.service = new GoalService(this.w.config, Buffer.alloc(32), this.w.teams as unknown as TeamService);
     this.service.useFuse({ check: () => this.fuse ? { state: "open", scope: "host", window: "hour", cause: "launch-rate", ownerClose: false } : { state: "closed" } } as unknown as Parameters<GoalService["useFuse"]>[0]);
+    const seal = this.internals.save.bind(this.service);
     this.internals.save = stored => {
       if (--this.savesLeft < 0) throw new Crash("The host stopped before a save.");
+      if (this.sealed) seal(stored);
       this.disk = JSON.stringify(stored);
       if (this.stopAtLaunch && stored.launch) throw new Crash("The host stopped before it created a run.");
     };
-    if (this.disk) this.internals.records.set(this.id, JSON.parse(this.disk) as Held);
+    if (this.disk && !this.sealed) this.internals.records.set(this.id, JSON.parse(this.disk) as Held);
     this.options.mutate?.(this.internals);
   }
 
@@ -141,10 +161,11 @@ abstract class Sim {
     this.open();
     this.id = (await this.service.create(this.create())).id;
     await this.step("start");
-    for (let round = 1; round <= ROUNDS; round++) {
+    for (let round = 1; round <= this.rounds; round++) {
       await this.events();
       await this.step(`round ${round}`);
     }
+    rmSync(join(this.w.config.stateDir, "goals", `${this.id}.sealed`), { force: true });
   }
 }
 
@@ -308,11 +329,19 @@ class FiniteSim extends Sim {
 
 type Metric = { id: string; command: string; name: string; limit: number; up: boolean; blob: string };
 type Best = { key: string; gap: number };
+type Pass = { state: "ready" | "pending" | undefined; receipts: ObjectiveReceipt[]; gaps: Map<string, Best> };
 
-class StandingSim extends Sim {
-  private metrics: Metric[] = [];
-  private base!: ObjectiveRecord;
+export class StandingSim extends Sim {
+  protected metrics: Metric[] = [];
+  protected readonly passes = new Map<string, Pass>();
+  protected readonly amounts: readonly number[] = [0, 1, 1, 2, 2, 2];
+  protected readonly slowPass: number = 0.03;
+  protected readonly stray: number = 0.15;
+  protected steady = false;
+  protected drift: readonly number[] = [-1, -1, 0, 0, 1];
+  protected leap = 0.96;
   private readonly best = new Map<string, Best>();
+  private record!: ObjectiveRecord;
   private round = 0;
   private status = "running";
   private row = 0;
@@ -320,7 +349,13 @@ class StandingSim extends Sim {
 
   protected create() { return standing(CADENCE); }
 
-  private keyOf(metric: Metric) { return JSON.stringify(metric); }
+  protected headOf(_run: string) { return HEAD; }
+
+  protected silent() { return false; }
+
+  protected approval(_run: string): Partial<TeamView> { return {}; }
+
+  protected keyOf(metric: Metric) { return JSON.stringify(metric); }
 
   private metric(id: string): Metric {
     return { id, command: this.r.pick(COMMANDS), name: this.r.pick(NAMES), limit: this.r.int(40, 41), up: this.r.chance(0.5), blob: this.r.chance(0.8) ? BLOBS[0]! : BLOBS[1]! };
@@ -332,19 +367,19 @@ class StandingSim extends Sim {
   }
 
   private redefine() {
-    this.base ??= structuredClone(this.held.objectiveRecord) as ObjectiveRecord;
-    this.metrics = ["m1", "m2"].slice(0, this.r.pick([0, 1, 1, 2, 2, 2])).map(id => {
+    this.record ??= structuredClone(this.held.objectiveRecord) as ObjectiveRecord;
+    this.metrics = ["m1", "m2"].slice(0, this.r.pick(this.amounts)).map(id => {
       const kept = this.metrics.find(item => item.id === id);
       return kept && this.r.chance(0.5) ? kept : this.metric(id);
     });
     const stored = this.held;
-    stored.objectiveRecord = this.metrics.length ? promotedSeal(this.base, { criteria: [...this.base.criteria, ...this.metrics.map(item => this.criterion(item))] }) : structuredClone(this.base);
+    stored.objectiveRecord = this.metrics.length ? promotedSeal(this.record, { criteria: [...this.record.criteria, ...this.metrics.map(item => this.criterion(item))] }) : structuredClone(this.record);
     this.internals.save(stored);
   }
 
   protected async events() {
     this.round++;
-    if (this.round === 1 || this.r.chance(0.12)) { this.redefine(); bump(this.counts, "metric:redefined"); }
+    if (this.round === 1 || (!this.steady && this.r.chance(0.12))) { this.redefine(); bump(this.counts, "metric:redefined"); }
     if (this.goal.status === "paused") {
       if (this.r.chance(0.3)) return;
       await this.owner.resume(this.id, this.act());
@@ -354,12 +389,12 @@ class StandingSim extends Sim {
     }
     const run = this.launched.at(-1)!;
     if (this.w.teams.get(run).status !== "planning") { this.w.advance(CADENCE); return; }
-    const roll = this.r.next();
+    const roll = this.steady ? 1 : this.r.next();
     if (roll < 0.1) { this.w.teams.settle(run, "blocked", {}, 1); this.count(false); }
     else if (roll < 0.14) { this.w.teams.settle(run, "no-change", {}, 1); this.count(true); }
     else {
       const met = this.r.chance(0.06), closer = this.measure(run);
-      this.w.teams.settle(run, "ready-for-review", { headCommit: HEAD, assessment: met ? assessmentOf(2, 0) : assessmentOf(0, 2) }, 1);
+      this.w.teams.settle(run, "ready-for-review", { headCommit: this.headOf(run), assessment: met ? assessmentOf(2, 0) : assessmentOf(0, 2), ...this.approval(run) }, 1);
       this.count(met || closer);
     }
   }
@@ -370,24 +405,28 @@ class StandingSim extends Sim {
   }
 
   private measure(run: string): boolean {
-    this.distance = Math.max(-1, this.distance + this.r.pick([-1, -1, 0, 0, 1]));
+    const head = this.headOf(run), silent = this.silent();
+    this.w.approved.set(run, head);
+    this.distance = Math.max(-1, this.distance + this.r.pick(this.drift));
     const values = new Map<string, { value?: number; head: string }>();
     for (const command of COMMANDS) for (const name of NAMES) {
       const roll = this.r.next(), up = this.metrics.some(item => item.command === command && item.name === name && item.up);
-      if (roll < 0.1) continue;
-      values.set(`${command} ${name}`, { head: roll < 0.15 ? OTHER : HEAD, ...(roll < 0.2 ? {} : { value: roll >= 0.96 ? up ? 45 : 36 : up ? 40 - this.distance : 41 + this.distance }) });
+      if (roll < 0.1 || silent) continue;
+      values.set(`${command} ${name}`, { head: roll < this.stray ? OTHER : head, ...(roll < 0.2 ? {} : { value: roll >= this.leap ? up ? 45 : 36 : up ? 40 - this.distance : 41 + this.distance }) });
     }
     this.w.observations.set(run, [...values].map(([key, item]) => ({ command: key.split(" ")[0]!, name: key.split(" ")[1]!, revision: 1, round: 0, head: item.head, at: new Date().toISOString(),
       state: item.value === undefined ? "invalid" : "value", ...(item.value === undefined ? {} : { value: item.value }) })));
-    const proven = this.prove(run), known = this.receipt(run, values);
+    const proven = this.prove(run), known = this.receipt(run, values), pass = this.passes.get(run)!;
     let closer = false;
     for (const id of this.best.keys()) if (!this.metrics.some(item => item.id === id && this.keyOf(item) === this.best.get(id)!.key)) { this.best.delete(id); bump(this.counts, "gap:dropped"); }
     for (const metric of this.metrics) {
       const found = values.get(`${metric.command} ${metric.name}`), best = this.best.get(metric.id);
-      if (found?.value === undefined || found.head !== HEAD) { bump(this.counts, "gap:unmeasured"); continue; }
+      if (found?.value === undefined || found.head !== head) { bump(this.counts, "gap:unmeasured"); continue; }
       if (!proven.has(metric.id)) { bump(this.counts, "gap:unproven"); continue; }
       if (!known.has(metric.id)) { bump(this.counts, "gap:no-receipt"); continue; }
       const gap = Math.max(0, metric.up ? metric.limit - found.value : found.value - metric.limit);
+      pass.gaps.set(metric.id, { key: this.keyOf(metric), gap });
+      if (pass.state !== "ready") { bump(this.counts, "gap:no-receipt"); continue; }
       bump(this.counts, best === undefined ? "gap:first" : gap < best.gap ? "gap:closer" : gap === best.gap ? "gap:tie" : "gap:farther");
       if (best && gap < best.gap) closer = true;
       this.best.set(metric.id, { key: this.keyOf(metric), gap: Math.min(gap, best?.gap ?? gap) });
@@ -396,11 +435,11 @@ class StandingSim extends Sim {
   }
 
   private receipt(run: string, values: ReadonlyMap<string, { value?: number; head: string }>): Set<string> {
-    const known = new Set<string>(), receipts: ObjectiveReceipt[] = [];
+    const head = this.headOf(run), known = new Set<string>(), receipts: ObjectiveReceipt[] = [];
     for (const metric of this.metrics) {
-      const found = values.get(`${metric.command} ${metric.name}`), fault = this.r.next(), criterion = this.criterion(metric), value = found?.head === HEAD ? found.value : undefined;
+      const found = values.get(`${metric.command} ${metric.name}`), fault = this.r.next(), criterion = this.criterion(metric), value = found?.head === head ? found.value : undefined;
       if (fault < 0.03) continue;
-      const commit = fault < 0.06 ? OTHER : HEAD, digest = fault >= 0.06 && fault < 0.1 ? "0".repeat(64) : definitionDigest(criterion), configured = fault < 0.1 || fault >= 0.2;
+      const commit = fault < 0.06 ? OTHER : head, digest = fault >= 0.06 && fault < 0.1 ? "0".repeat(64) : definitionDigest(criterion), configured = fault < 0.1 || fault >= 0.2;
       const holds = value !== undefined && (metric.up ? value >= metric.limit : value <= metric.limit), older = fault >= 0.2 && fault < (holds ? 0.7 : 0.27);
       const outcome = value === undefined || !configured ? "unknown" : holds !== older ? "pass" : "fail";
       if (older && value !== undefined) bump(this.counts, `receipt:older-${outcome}`);
@@ -408,9 +447,10 @@ class StandingSim extends Sim {
       receipts.push({ handle: `receipt:${run}:1:${metric.id}`, kind: "metric", subject: "criterion", id: metric.id, commit, outcome, at: new Date().toISOString(), digest,
         detail: { kind: "metric", observed: !configured ? "not-configured" : value === undefined ? "absent" : "value", name: metric.name, command: metric.command, bound: { kind: "bound", ...(metric.up ? { atLeast: metric.limit } : { atMost: metric.limit }) } } });
     }
-    const pass = this.r.next();
-    this.w.receipts.set(run, pass < 0.03 ? "pending" : pass < 0.05 ? undefined : receipts);
-    return pass < 0.05 ? new Set() : known;
+    const pass = this.r.next(), state = pass < this.slowPass ? "pending" : pass < this.slowPass + 0.02 ? undefined : "ready";
+    this.w.receipts.set(run, state === "ready" ? receipts : state);
+    this.passes.set(run, { state, receipts, gaps: new Map() });
+    return known;
   }
 
   private prove(run: string): Set<string> {
@@ -423,13 +463,13 @@ class StandingSim extends Sim {
       live.set(metric.id, verified ? pinDigest(criteria[index]!.pinned!) : "stale");
       if (verified && outcome.state === "regular" && blob === metric.blob && roll >= 0.12) proven.add(metric.id);
     }
-    this.w.pins.set(run, pinResultOf(roll < 0.12 ? OTHER : HEAD, pinPlans(criteria), new Map([[PATH, outcome]]), live));
+    this.w.pins.set(run, pinResultOf(roll < 0.12 ? OTHER : this.headOf(run), pinPlans(criteria), new Map([[PATH, outcome]]), live));
     return proven;
   }
 
   protected tick() {}
 
-  protected outside() {}
+  protected outside(_saved: Held) {}
 
   protected invariants(goal: ProductGoal, where: string) {
     if (this.row >= LIMIT && goal.status === "running") this.fail("I10", where, `the goal still runs after ${this.row} cycles without a met criterion or a closer number`);
@@ -443,8 +483,11 @@ class StandingSim extends Sim {
   }
 }
 
-export async function simulateSurvival(t: TestContext, kind: "finite" | "standing", seeds: readonly number[], counts: Counts, options: Options = {}): Promise<Violation | undefined> {
-  const w = world(t), Kind = kind === "finite" ? FiniteSim : StandingSim;
+export const simulateSurvival = (t: TestContext, kind: "finite" | "standing", seeds: readonly number[], counts: Counts, options: Options = {}) =>
+  simulateKind(t, kind === "finite" ? FiniteSim : StandingSim, seeds, counts, options);
+
+export async function simulateKind(t: TestContext, Kind: new (...args: ConstructorParameters<typeof Sim>) => Sim, seeds: readonly number[], counts: Counts, options: Options = {}): Promise<Violation | undefined> {
+  const w = world(t);
   for (const seed of seeds) {
     try { await new Kind(seed, counts, w, options).run(); }
     catch (error) {

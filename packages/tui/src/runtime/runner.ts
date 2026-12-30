@@ -229,7 +229,8 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   let escapeTimer: ReturnType<typeof setTimeout> | undefined;
   const loopAbort = new AbortController();
   const dispatchedAttempts = new Map<string, string>();
-  const submittedDrafts = new Map<string, { targetKey: string; scopeKey: string }>();
+  const submittedDrafts = new Map<string, ComposerController>();
+  let briefNotice: string | null = null;
   const xtermPanes = new Map<string, XtermPane>();
   const previewState: { sessionId: string | null; abort: AbortController | null } = { sessionId: null, abort: null };
   const previewSource = options.previewSource ?? createStreamXtermPreviewSource(options.api);
@@ -338,6 +339,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     onSignal: () => requestExit("signal"),
     onBeforeSuspend: () => {
       suspended = true;
+      details.suspend(true);
       clearEscapeTimer();
       stdin.off("data", onStdinData);
       decoder.reset();
@@ -346,6 +348,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
       buffer.invalidate();
       buffer.resize(currentCols(), currentRows());
       suspended = false;
+      details.suspend(false);
       stdin.on("data", onStdinData);
       stdin.resume?.();
       scheduler.requestFrame();
@@ -383,13 +386,15 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     composer.dispose();
     composerScopeKey = nextScope;
     composer = openComposer(nextScope);
+    const held = composer.getState().uncertainRequestId;
+    if (held && submittedDrafts.has(held)) submittedDrafts.set(held, composer);
+    if (briefNotice && state.statusMessage === briefNotice) setStatus(null);
   };
 
   const settleDraft = (requestId: string, outcome: "confirmDelivered" | "confirmRefused") => {
-    const sent = submittedDrafts.get(requestId);
-    if (!sent) return;
+    const owner = submittedDrafts.get(requestId);
+    if (!owner) return;
     submittedDrafts.delete(requestId);
-    const owner = sent.scopeKey === composerScopeKey ? composer : openComposer(sent.scopeKey);
     owner[outcome](requestId);
     if (owner !== composer) owner.dispose();
   };
@@ -557,8 +562,9 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     }
     if (plan.kind === "brief-refresh") {
       const asked = composerScopeKey;
-      setStatus("Asking the host for a new Brief. This can take a few minutes.");
-      void details.refreshBrief(state, loopAbort.signal).catch(readErrorText).then(text => { if (!exited && composerScopeKey === asked) setStatus(text); });
+      const notify = (text: string) => { briefNotice = text; setStatus(text); };
+      notify("Asking the host for a new Brief. This can take a few minutes.");
+      void details.refreshBrief(state, loopAbort.signal).catch(readErrorText).then(text => { if (!exited && composerScopeKey === asked) notify(text); });
       return;
     }
     if (plan.needsRevision) {
@@ -603,19 +609,19 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
       setStatus(planned.ok ? DECISION_DRIFT_NOTICE : planned.message);
       return;
     }
-    submittedDrafts.set(submitted.requestId, { targetKey: planned.mutation.targetKey, scopeKey: composerScopeKey });
+    submittedDrafts.set(submitted.requestId, composer);
     const releaseUnstartedSubmit = (targetKey: string, requestId: string) => {
       if (state.mutations.entries[targetKey]?.requestId !== requestId) settleDraft(requestId, "confirmRefused");
     };
     if (planned.needsRevision) {
       void resolveMissingRevision(options.api, planned.needsRevision.targetKind, planned.needsRevision.id, loopAbort.signal).then(
         revision => {
-          if (exited) return;
+          if (exited || !submittedDrafts.has(submitted.requestId)) return;
           dispatch({ type: "mutation-begin", mutation: { ...planned.mutation, revision } });
           releaseUnstartedSubmit(planned.mutation.targetKey, submitted.requestId);
         },
         err => {
-          if (exited) return;
+          if (exited || !submittedDrafts.has(submitted.requestId)) return;
           settleDraft(submitted.requestId, "confirmRefused");
           setStatus(readErrorText(err));
         },
@@ -696,12 +702,11 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         if (effect.action.type === "composer.submit") { handleComposerSubmit(); return; }
         if (effect.action.type === "composer.mark-unsent" || effect.action.type === "composer.discard") {
           const reqId = composer.getState().uncertainRequestId;
+          const sent = Object.values(state.mutations.entries).find(entry => entry.requestId === reqId);
+          if (sent?.state === "in-flight") { setStatus("The host has not answered yet. This message stays locked until it does."); return; }
           if (effect.action.type === "composer.mark-unsent") composer.markUnsentAfterReview(); else composer.discard();
-          if (reqId) {
-            const targetKey = submittedDrafts.get(reqId)?.targetKey;
-            submittedDrafts.delete(reqId);
-            if (targetKey) dispatch({ type: "mutation-discard", targetKey });
-          }
+          if (reqId) submittedDrafts.delete(reqId);
+          if (sent) dispatch({ type: "mutation-discard", targetKey: sent.targetKey });
           syncComposerTriggerOverlay();
           dispatch({ type: "set-status-message", message: effect.action.type === "composer.mark-unsent" ? "Draft marked unsent after review." : "Draft discarded." });
           return;

@@ -41,7 +41,7 @@ TypeScript checks the records that host code constructs. The host uses Zod where
 
 - `createGoalSchema` rejects a standing goal with an explicit `maxRuns`. It remains a Zod object so routine inputs can reuse its shape and `parseCreateGoal` can insert the finite goal default in fingerprint order.
 - `GoalOutcomeInput` and `goalOutcomeSchema` allow `continue: true` only with `result: "not-achieved"` and a `verdictId`. All other submissions omit `continue`. Section 2 gives the key order for receipt replay.
-- `GoalCycle` records finish time separately from settlement. Planning can start with an empty base commit. A finite cycle can finish without a classification. When `GoalService` settles a standing cycle, it sets both `class` and `settledAt` even if the cycle lacks `finishedAt`.
+- `GoalCycle` records finish time separately from settlement. Planning can start with an empty base commit. A finite cycle can finish without a classification. `GoalService` sets `class: "failed"`, without `settledAt`, on a finite cycle whose failure it counted before the goal went on. When `GoalService` settles a standing cycle, it sets both `class` and `settledAt` even if the cycle lacks `finishedAt`.
 - `GoalCycleUsage` allows totals with a stored rollup or legacy totals alone. A stored rollup can omit `partialMembers`. Legacy totals can omit `pricing.catalog` or carry `incomplete`. `snapshotRollup` supplies zero for a missing catalog count when it converts legacy totals.
 
 #### Sessions and worker requests

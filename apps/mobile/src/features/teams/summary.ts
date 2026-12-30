@@ -1,3 +1,12 @@
+import { briefText, type TeamBriefStatus } from "@infinite/attention";
+
+export type BriefRow = { sessionId: string; status: TeamBriefStatus };
+
+export function withAskedBrief(polled: BriefRow[], asked: BriefRow | null): BriefRow[] {
+  const keep = asked && !briefText(polled.find(row => row.sessionId === asked.sessionId)?.status);
+  return keep ? [...polled.filter(row => row.sessionId !== asked.sessionId), asked] : polled;
+}
+
 export function plainScreen(value: unknown, maxLines = 24): string {
   const raw = String(value ?? "");
   const plain = raw

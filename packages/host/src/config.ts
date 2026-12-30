@@ -5,7 +5,10 @@ import { dirname, resolve, relative, isAbsolute } from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { FEED_SPEEDS } from "@infinite/attention/feed";
+import { HEX_32, isValidEd25519PublicKeyHex, LOWER_UUID } from "@infinite/remote/protocol";
 import { agentProfileSchema, hostUsesSplitIdentity, missingTeamExecutionIdentity, profileUsesSplitIdentity, resolveEnvCommand, splitIdentityLauncher, type AgentProfile, type Config } from "./types.js";
+import { ensureHostIdentityKey, readHostIdentityKey } from "./remote-host-key.js";
+import { nodeRemoteCrypto } from "./remote-crypto.js";
 import { assertRunnerDeployment, parseDeployment, runtimeSecurity } from "./deployment.js";
 import { machineIdentity } from "./machine.js";
 import { autonomyModeSchema } from "./autonomy.js";
@@ -123,7 +126,14 @@ const configSchema = z
     permissionAgent: permissionAgentConfigSchema.optional(),
     autonomy: z.object({ defaultMode: autonomyModeSchema.optional(), fuse: fuseConfigSchema.optional(), continuity: continuityConfigSchema.optional(), boundary: z.object({ egress: egressConfigSchema.optional(), github: githubBoundarySchema.optional() }).strict().optional() }).strict().optional(),
     cmux: z.object({ enabled: z.boolean(), command: z.string().min(1).optional(), hooksDir: z.string().refine(isAbsolute).optional() }).strict().optional(),
-    remote: z.object({ enabled: z.boolean(), relay: z.object({ url: z.url(), tokenFile: z.string().refine(isAbsolute) }).strict().optional() }).strict().optional(),
+    remote: z.object({
+      enabled: z.boolean(),
+      hostKeyFile: z.string().refine(isAbsolute, "Remote host key file must be absolute").optional(),
+      minProtocolVersion: z.union([z.literal(1), z.literal(2)]).optional(),
+      allowLegacyV1: z.boolean().optional(),
+      checkpointPublicKey: z.string().regex(HEX_32).refine(value => isValidEd25519PublicKeyHex(value, nodeRemoteCrypto), "Invalid checkpoint Ed25519 public key").optional(),
+      relay: z.object({ url: z.url(), publicUrl: z.url().optional(), tokenFile: z.string().refine(isAbsolute) }).strict().optional(),
+    }).strict().optional(),
     deployment: z.unknown().optional(),
     usage: usageConfigSchema.optional(),
     sync: z.object({ sharedGroup: z.boolean().optional(), homeDir: z.string().refine(isAbsolute).optional() }).strict().optional(),
@@ -185,9 +195,24 @@ const configSchema = z
           label: z.string(),
           role: z.enum(["owner", "controller", "viewer"]),
           hash: z.string().regex(/^[a-f0-9]{64}$/),
+          directOnly: z.boolean().optional(),
         }),
       )
-      .min(1),
+      .default([]),
+    devices: z
+      .array(
+        z.object({
+          id: z.string().regex(LOWER_UUID),
+          label: z.string().trim().min(1).max(80).regex(/^[^\x00-\x1f\x7f-\x9f]+$/),
+          role: z.enum(["owner", "controller", "viewer"]),
+          publicKey: z.string().regex(HEX_32).refine(value => isValidEd25519PublicKeyHex(value, nodeRemoteCrypto), "Invalid Ed25519 public key"),
+          minProtocolVersion: z.union([z.literal(1), z.literal(2)]),
+          createdAt: z.string().refine(value => Number.isFinite(Date.parse(value)), "Invalid createdAt timestamp"),
+          enrolledVia: z.enum(["cli", "ticket", "v1-upgrade"]).optional(),
+          ticketId: z.string().regex(LOWER_UUID).optional(),
+        }).strict(),
+      )
+      .optional(),
     projects: z
       .array(
         z.object({
@@ -231,6 +256,22 @@ const configSchema = z
   })
   .strict()
   .superRefine((config, context) => {
+    const owners = config.tokens.filter(t => t.role === "owner").length + (config.devices ?? []).filter(d => d.role === "owner").length;
+    if (owners < 1) {
+      context.addIssue({ code: "custom", path: ["tokens"], message: "Configure at least one owner device in tokens or devices" });
+    }
+    const seenIds = new Set<string>();
+    for (const token of config.tokens) {
+      if (seenIds.has(token.id)) context.addIssue({ code: "custom", path: ["tokens"], message: `Duplicate device id: ${token.id}` });
+      seenIds.add(token.id);
+    }
+    const seenKeys = new Set<string>();
+    for (const device of config.devices ?? []) {
+      if (seenIds.has(device.id)) context.addIssue({ code: "custom", path: ["devices"], message: `Duplicate device id: ${device.id}` });
+      seenIds.add(device.id);
+      if (seenKeys.has(device.publicKey)) context.addIssue({ code: "custom", path: ["devices"], message: "Duplicate device publicKey" });
+      seenKeys.add(device.publicKey);
+    }
     const user = config.permissionAgent?.isolation?.user;
     if (!user) return;
     const reject = (message: string) => context.addIssue({ code: "custom", path: ["permissionAgent", "isolation", "user"], message });
@@ -422,7 +463,7 @@ export function configuredClaudeCodeMode(value: unknown) {
   return configSchema.parse(value).codeMode?.claude ?? "off";
 }
 type LoadedConfig = Config & { customDrivers?: z.infer<typeof customDriversSchema> };
-export function readConfig(file: string): { config: LoadedConfig; key: Buffer; providerRegistry?: ProviderRegistry } {
+export function readConfig(file: string, options?: { generateHostKey?: boolean; allowMissingHostKey?: boolean }): { config: LoadedConfig; key: Buffer; providerRegistry?: ProviderRegistry } {
   const parsed = configSchema.parse(JSON.parse(readFileSync(file, "utf8")));
   for (const id of Object.keys(parsed.autonomy?.fuse?.projects ?? {})) {
     if (!parsed.projects.some(project => project.id === id)) throw new Error("Fuse limits name a project that is not configured");
@@ -483,12 +524,22 @@ export function readConfig(file: string): { config: LoadedConfig; key: Buffer; p
   config.machine = machineIdentity(config, key);
   if ((config.cmux?.enabled || config.remote?.enabled) && config.deployment?.mode !== "single-tenant")
     throw new Error("Machine access and cmux require a single-tenant host");
+  if (config.remote?.enabled) {
+    if (options?.generateHostKey) ensureHostIdentityKey(config);
+    else if (!options?.allowMissingHostKey) readHostIdentityKey(config);
+  }
   if (config.remote?.relay) {
     if (!config.remote.enabled) throw new Error("Enable remote access before configuring a relay");
     const relay = new URL(config.remote.relay.url);
     const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(relay.hostname);
     if (!(relay.protocol === "https:" || (loopback && relay.protocol === "http:")) || relay.username || relay.password || relay.search || relay.hash || relay.pathname !== "/")
       throw new Error("Relay must be a bare HTTPS origin (HTTP is allowed for loopback development)");
+    if (config.remote.relay.publicUrl) {
+      const publicRelay = new URL(config.remote.relay.publicUrl);
+      const publicLoopback = ["127.0.0.1", "localhost", "[::1]"].includes(publicRelay.hostname);
+      if (!(publicRelay.protocol === "https:" || (publicLoopback && publicRelay.protocol === "http:")) || publicRelay.username || publicRelay.password || publicRelay.search || publicRelay.hash || publicRelay.pathname !== "/")
+        throw new Error("Relay publicUrl must be a bare HTTPS origin (HTTP is allowed for loopback development)");
+    }
     const file = config.remote.relay.tokenFile;
     const rel = relative(resolve(config.stateDir), resolve(file));
     if ((!rel.startsWith("..") && !isAbsolute(rel)) || (statSync(file).mode & 0o777) !== 0o600)

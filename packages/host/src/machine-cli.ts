@@ -7,9 +7,22 @@ import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { z } from "zod";
 import { hashToken, readConfig } from "./config.js";
+import { SealedDeviceAuditLog } from "./device-audit.js";
+import { HostDeviceRegistry } from "./device-registry.js";
+import {
+  runDeviceAddPublicKey,
+  runDeviceEnrollInteractive,
+  runDeviceKeygen,
+  runDeviceList,
+  runDeviceScrubV1,
+} from "./machine-enrollment-cli.js";
 import { createRelayServer } from "./relay.js";
+import { defaultHostKeyFile, ensureHostIdentityKey, readHostIdentityKey } from "./remote-host-key.js";
 
-const commands = new Set(["machine-info", "project-add", "device-add", "device-revoke", "connect-relay", "relay-init", "relay-add", "relay-serve", "install-service", "uninstall-service"]);
+const commands = new Set([
+  "machine-info", "host-key-init", "project-add", "device-add", "device-revoke", "device-keygen", "device-list", "device-scrub-v1",
+  "connect-relay", "relay-init", "relay-add", "relay-serve", "install-service", "uninstall-service",
+]);
 function writePrivate(file: string, value: unknown) {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const temporary = `${file}.${randomUUID()}.tmp`;
@@ -28,10 +41,17 @@ export async function handleMachineCommand(argv: string[]) {
   if (!commands.has(argv[0])) return false;
   const { values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: {
     config: { type: "string" }, name: { type: "string" }, role: { type: "string" },
-    "token-file": { type: "string" }, machine: { type: "string" }, port: { type: "string" },
+    "token-file": { type: "string" }, "public-key-file": { type: "string" }, out: { type: "string" }, "public-out": { type: "string" },
+    enroll: { type: "boolean" }, "public-origin": { type: "string" },
+    machine: { type: "string" }, port: { type: "string" },
     "proxy-socket": { type: "string" }, "client-address-header": { type: "string" },
   } });
   const command = positionals[0];
+  if (command === "device-keygen") {
+    if (!values.out) throw new Error("Supply --out FILE for the new device Ed25519 keypair");
+    runDeviceKeygen(values.out, values["public-out"]);
+    return true;
+  }
   const file = resolve(values.config ?? process.env.INFINITE_CONFIG ?? join(homedir(), ".config/infinite", command.startsWith("relay-") ? "relay.json" : "config.json"));
   if (command === "relay-init") {
     if (existsSync(file)) throw new Error("Relay configuration already exists");
@@ -70,9 +90,38 @@ export async function handleMachineCommand(argv: string[]) {
     }
     return true;
   }
-  const { config } = readConfig(file);
+  const { config, key } = readConfig(file, {
+    generateHostKey: command === "connect-relay",
+    allowMissingHostKey: command === "host-key-init",
+  });
+  if (command === "host-key-init") {
+    const keyPath = config.remote?.hostKeyFile ?? defaultHostKeyFile(config);
+    if (existsSync(keyPath)) throw new Error("Remote host identity key already exists; refusing to overwrite");
+    const hostKey = ensureHostIdentityKey(config);
+    console.log(JSON.stringify({
+      machineId: hostKey.machineId,
+      hostPublicKey: hostKey.publicKey,
+      hostKeyFile: keyPath,
+    }, null, 2));
+    return true;
+  }
   if (command === "machine-info") {
-    console.log(JSON.stringify({ ...config.machine, environment: config.environment, projects: config.projects.map(({ id, name }) => ({ id, name })), cmux: Boolean(config.cmux?.enabled), remote: Boolean(config.remote?.enabled), relay: config.remote?.relay?.url }, null, 2));
+    const hostKey = config.remote?.enabled ? readHostIdentityKey(config) : undefined;
+    const remoteProtocols = !config.remote?.enabled
+      ? []
+      : config.remote.minProtocolVersion === 2 || config.remote.allowLegacyV1 === false
+        ? [2]
+        : [1, 2];
+    console.log(JSON.stringify({
+      ...config.machine,
+      environment: config.environment,
+      projects: config.projects.map(({ id, name }) => ({ id, name })),
+      cmux: Boolean(config.cmux?.enabled),
+      remote: Boolean(config.remote?.enabled),
+      ...(hostKey ? { hostPublicKey: hostKey.publicKey } : {}),
+      ...(config.remote?.enabled ? { remoteProtocols } : {}),
+      relay: config.remote?.relay?.url,
+    }, null, 2));
   } else if (command === "project-add") {
     const id = z.string().regex(/^[a-z0-9-]{1,80}$/).parse(positionals[1]);
     if (!positionals[2]) throw new Error("Supply a project id and directory");
@@ -82,32 +131,91 @@ export async function handleMachineCommand(argv: string[]) {
     config.projects.push({ id, name: z.string().trim().min(1).max(100).parse(values.name ?? id), path });
     writePrivate(file, config);
     console.log("Project added. Restart the host API to apply it; running workers stay alive.");
+  } else if (command === "device-list") {
+    runDeviceList(config, key);
+  } else if (command === "device-scrub-v1") {
+    runDeviceScrubV1(config, key, next => writePrivate(file, next));
   } else if (command === "device-add") {
     const role = z.enum(["owner", "controller", "viewer"]).parse(values.role ?? "controller");
     const label = z.string().trim().min(1).max(80).parse(values.name ?? "Paired device");
-    if (!values["token-file"]) throw new Error("Supply --token-file for the new device key");
-    const tokenFile = resolve(values["token-file"]);
-    if (existsSync(tokenFile)) throw new Error("Device key output already exists");
-    const token = randomBytes(32).toString("base64url");
-    const id = randomUUID();
-    mkdirSync(dirname(tokenFile), { recursive: true, mode: 0o700 });
-    writeFileSync(tokenFile, token + "\n", { mode: 0o600, flag: "wx" });
-    config.tokens.push({ id, label, role, hash: hashToken(token) });
-    writePrivate(file, config);
-    console.log(`Added device ${id} (${role}). Restart the host API before pairing with its private key file.`);
+    if (values.enroll) {
+      await runDeviceEnrollInteractive({
+        config,
+        key,
+        role,
+        label,
+        ...(values["public-origin"] ? { publicOrigin: values["public-origin"] } : {}),
+      });
+    } else if (values["public-key-file"]) {
+      runDeviceAddPublicKey({ config, key, role, label, publicKeyFile: values["public-key-file"] });
+    } else {
+      if (!values["token-file"]) throw new Error("Supply --public-key-file FILE, --enroll, or legacy --token-file FILE");
+      const tokenFile = resolve(values["token-file"]);
+      if (existsSync(tokenFile)) throw new Error("Device key output already exists");
+      const token = randomBytes(32).toString("base64url");
+      const id = randomUUID();
+      mkdirSync(dirname(tokenFile), { recursive: true, mode: 0o700 });
+      writeFileSync(tokenFile, token + "\n", { mode: 0o600, flag: "wx" });
+      config.tokens.push({ id, label, role, hash: hashToken(token) });
+      writePrivate(file, config);
+      console.log(`Added device ${id} (${role}). Restart the host API before pairing with its private key file.`);
+    }
   } else if (command === "device-revoke") {
-    const device = config.tokens.find(t => t.id === positionals[1]);
-    if (!device) throw new Error("Unknown device id");
-    if (config.tokens.length < 2 || (device.role === "owner" && config.tokens.filter(t => t.role === "owner").length < 2)) throw new Error("Keep at least one owner device");
-    config.tokens = config.tokens.filter(t => t !== device);
-    writePrivate(file, config);
-    console.log("Device removed from configuration. Restart the host API now to revoke its active connections.");
+    const targetId = positionals[1];
+    if (!targetId) throw new Error("Supply the device id to revoke");
+    const audit = new SealedDeviceAuditLog(config, key);
+    const registry = new HostDeviceRegistry(config, key, { audit: event => audit.append(event) });
+    registry.revokeDevice(targetId, "host-cli", "host-cli");
+    const inTokens = config.tokens.some(t => t.id === targetId);
+    const inDevices = (config.devices ?? []).some(d => d.id === targetId);
+    if (inTokens || inDevices) {
+      config.tokens = config.tokens.filter(t => t.id !== targetId);
+      if (config.devices) config.devices = config.devices.filter(d => d.id !== targetId);
+      const remainingOwners = config.tokens.filter(t => t.role === "owner").length
+        + (config.devices ?? []).filter(d => d.role === "owner").length;
+      if (remainingOwners < 1) {
+        const promoted = [...(config.devices ?? [])];
+        for (const owner of registry.listActive().filter(device => device.role === "owner" && device.publicKey)) {
+          if (!promoted.some(device => device.id === owner.id)) {
+            promoted.push({
+              id: owner.id,
+              label: owner.label,
+              role: "owner",
+              publicKey: owner.publicKey!,
+              minProtocolVersion: 2,
+              createdAt: owner.createdAt ?? new Date().toISOString(),
+              enrolledVia: owner.enrolledVia ?? "cli",
+            });
+          }
+        }
+        config.devices = promoted;
+      }
+      writePrivate(file, config);
+    }
+    console.log("Device revoked in host registry. Active remote connections disconnect within 1 second.");
   } else if (command === "connect-relay") {
     if (!positionals[1] || !values["token-file"]) throw new Error("Supply the relay HTTPS origin and --token-file");
     const tokenFile = realpathSync(resolve(values["token-file"]));
-    const next = { ...config, remote: { enabled: true, relay: { url: positionals[1], tokenFile } } };
+    const next = {
+      ...config,
+      remote: {
+        ...config.remote,
+        enabled: true,
+        relay: {
+          url: positionals[1],
+          ...(values["public-origin"] ? { publicUrl: values["public-origin"] } : {}),
+          tokenFile,
+        },
+      },
+    };
     const check = `${file}.${randomUUID()}.check`;
-    try { writePrivate(check, next); readConfig(check); } finally { if (existsSync(check)) unlinkSync(check); }
+    try {
+      ensureHostIdentityKey(next);
+      writePrivate(check, next);
+      readConfig(check);
+    } finally {
+      if (existsSync(check)) unlinkSync(check);
+    }
     writePrivate(file, next);
     console.log("Relay configured. Restart the host API to connect; pairing still requires a device key.");
   } else {

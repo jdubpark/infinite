@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
-import { api, ApiError, connectionKey, watchRefusals, type Connection, type ProjectGroupList } from "../../api/client";
+import { api, ApiError, connectionCredentialKey, connectionKey, watchRefusals, type Connection, type ProjectGroupList } from "../../api/client";
 import { Button } from "../../components/Button";
 import { TopBar } from "../../components/Glass";
 import { theme } from "../../theme";
@@ -13,7 +13,7 @@ const listeners = new Set<(closure: Closure) => void>();
 
 export function machineScope(connection: Connection) {
   return JSON.stringify([connectionKey(connection), connection.url, connection.machineId, connection.relay?.machineId,
-    connection.token, connection.access?.clientId, connection.access?.clientSecret]);
+    connectionCredentialKey(connection), connection.access?.clientId, connection.access?.clientSecret]);
 }
 
 export function workspaceScope(connection: Connection, workspaceId: string) {

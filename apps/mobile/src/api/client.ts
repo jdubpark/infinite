@@ -13,18 +13,33 @@ import {
   type PreparedOperation,
   type ReconciliationState,
   type RemoteAccessToken,
+  type RemoteAuthV2,
   type RemoteEvents,
   type RemoteEventsOptions,
   type RemoteRequestOptions,
 } from "@infinite/remote";
-import { MAX_PENDING_REQUESTS } from "@infinite/remote/protocol";
+import { generateEd25519KeyPair, LOWER_UUID, MAX_PENDING_REQUESTS, signUpgradeV2 } from "@infinite/remote/protocol";
 import * as Crypto from "expo-crypto";
-import { loadClientId } from "../store/connection";
+import { loadClientId, updateSavedConnection } from "../store/connection";
 import type { TeamLineup, TeamProject, TeamRole, TeamStatus } from "../features/teams/model";
 import { APP_BACKGROUND_GRACE_MS, inForeground, onForegroundChange } from "./foreground";
 import { createLimiter, type Limiter } from "./limiter";
 
-export type Connection = { id?: string; machineId?: string; label?: string; url: string; token: string; relay?: { machineId: string }; access?: RemoteAccessToken };
+export type Connection = {
+  id?: string;
+  machineId?: string;
+  label?: string;
+  url: string;
+  token?: string;
+  auth?: RemoteAuthV2;
+  enrollmentState?: "active" | "pending-verify";
+  relay?: { machineId: string };
+  access?: RemoteAccessToken;
+};
+export const connectionCredentialKey = (connection: Connection) =>
+  connection.auth
+    ? `v2:${connection.auth.deviceId}:${connection.auth.publicKey}:${connection.auth.hostPublicKey}`
+    : (connection.token ?? "");
 export const connectionKey = (connection: Connection) => connection.id ?? `${connection.url}/${connection.relay?.machineId ?? "direct"}`;
 export function connectionHost(connection: Pick<Connection, "url">) {
   try { return new URL(connection.url).host || "Machine"; } catch { return "Machine"; }
@@ -67,18 +82,21 @@ function clearHostCapabilities(connection: Connection | string) {
   const key = typeof connection === "string" ? connection : remoteKey(connection);
   hostCapabilities.delete(key);
 }
+function notifyConnectionClosed(connection: Connection) {
+  for (const listener of connectionCloseListeners) listener(connection);
+}
 export function closeConnection(connection: Connection) {
   limiters.get(remoteKey(connection))?.refuse(new ApiError("Machine connection is closed", 0, "closed"));
   remotes.get(remoteKey(connection))?.client.close();
   remotes.delete(remoteKey(connection));
   sessionReaders.delete(remoteKey(connection));
   clearHostCapabilities(connection);
-  for (const listener of connectionCloseListeners) listener(connection);
+  notifyConnectionClosed(connection);
 }
 function remote(connection: Connection) {
   const key = remoteKey(connection);
   let saved = remotes.get(key);
-  const secrets = JSON.stringify([connection.token, connection.access?.clientId, connection.access?.clientSecret]);
+  const secrets = JSON.stringify([connectionCredentialKey(connection), connection.access?.clientId, connection.access?.clientSecret]);
   if (!saved || saved.secrets !== secrets) {
     saved?.client.close();
     const hadCapabilities = hostCapabilities.delete(key);
@@ -140,7 +158,7 @@ export class ApiError extends Error {
   }
 }
 
-const accessKey = (connection: Connection) => JSON.stringify([remoteKey(connection), connection.token, connection.access?.clientId, connection.access?.clientSecret]);
+const accessKey = (connection: Connection) => JSON.stringify([remoteKey(connection), connectionCredentialKey(connection), connection.access?.clientId, connection.access?.clientSecret]);
 const refusals = new Map<string, symbol>();
 const accessListeners = new Set<() => void>();
 export function watchAccess(listener: () => void) {
@@ -169,7 +187,8 @@ export function registerMeAuditObserver(observer: MeAuditObserver): () => void {
   return () => { meAuditObservers.delete(observer); };
 }
 export function deviceRefused(error: unknown) {
-  return (error instanceof ApiError || error instanceof RemoteError) && (error.status === 401 || error.code === "device-refused");
+  return (error instanceof ApiError || error instanceof RemoteError)
+    && (error.status === 401 || error.code === "device-refused" || error.code === "downgrade-refused");
 }
 export function reportRefusal(connection: Connection, error: unknown) {
   if (!deviceRefused(error)) return;
@@ -233,6 +252,12 @@ export async function api<T>(
         const me = answer as unknown as Me;
         if (me.audit && me.role) {
           for (const observer of meAuditObservers) observer(connection, me.role, me.audit);
+        }
+      }
+      if (read && path === "/me" && connection.id && connection.token && connection.enrollmentState !== "pending-verify") {
+        const me = answer as Me;
+        if (connection.auth || me.capabilities?.remoteProtocolV2) {
+          void upgradeConnectionToV2(connection, me).catch(() => {});
         }
       }
       return answer;
@@ -379,6 +404,66 @@ export async function reconcilePreparedOperation<T>(
   }
 }
 
+const upgradesInFlight = new Map<string, Promise<Connection>>();
+
+export async function upgradeConnectionToV2(connection: Connection, me: Me): Promise<Connection> {
+  if (!connection.token) return connection;
+  const key = connectionKey(connection);
+  const existing = upgradesInFlight.get(key);
+  if (existing) return existing;
+  const task = (async (): Promise<Connection> => {
+    if (connection.auth) {
+      const finalized: Connection = { ...connection, enrollmentState: "active" };
+      delete finalized.token;
+      if (finalized.id) await updateSavedConnection(finalized);
+      return finalized;
+    }
+    if (!me.capabilities?.remoteProtocolV2) return connection;
+    const machineId = me.machine?.id?.toLowerCase();
+    const deviceId = me.deviceId?.toLowerCase();
+    if (!machineId || !deviceId || !LOWER_UUID.test(machineId) || !LOWER_UUID.test(deviceId)) return connection;
+    const keyPair = generateEd25519KeyPair(Crypto.getRandomBytes);
+    const requestId = Crypto.randomUUID().toLowerCase();
+    const signature = signUpgradeV2({
+      machineId,
+      deviceId,
+      publicKey: keyPair.publicKey,
+      requestId,
+      privateKeySeed: keyPair.privateKeySeed,
+    });
+    const upgraded = await api<{
+      deviceId: string;
+      machineId: string;
+      hostPublicKey: string;
+      checkpointPublicKey?: string;
+      minProtocolVersion: 1 | 2;
+    }>(connection, "/devices/self/upgrade-v2", {
+      method: "POST",
+      body: { requestId, publicKey: keyPair.publicKey, signature },
+    });
+    const auth: RemoteAuthV2 = {
+      version: 2,
+      deviceId: upgraded.deviceId,
+      privateKeySeed: keyPair.privateKeySeed,
+      publicKey: keyPair.publicKey,
+      hostPublicKey: upgraded.hostPublicKey,
+      ...(upgraded.checkpointPublicKey ? { checkpointPublicKey: upgraded.checkpointPublicKey } : {}),
+    };
+    const staged: Connection = { ...connection, machineId: upgraded.machineId, auth };
+    if (staged.id) await updateSavedConnection(staged);
+    await api<Me>(staged, "/me");
+    notifyConnectionClosed(connection);
+    const finalized: Connection = { ...staged, enrollmentState: "active" };
+    delete finalized.token;
+    if (finalized.id) await updateSavedConnection(finalized);
+    return finalized;
+  })().finally(() => {
+    upgradesInFlight.delete(key);
+  });
+  upgradesInFlight.set(key, task);
+  return task;
+}
+
 export type ControlLease = { id: string; label: string; expiresAt: number };
 export type SessionRow = {
   id: string;
@@ -422,6 +507,7 @@ export type AnswerReceipt = {
 };
 export type Me = {
   role: "owner" | "controller" | "viewer";
+  deviceId?: string;
   environment: string;
   audit?: MeAudit;
   machine?: { id: string; label: string; environment: string };
@@ -438,6 +524,8 @@ export type Me = {
     projectSetup?: number;
     liveEvents?: 2;
     operationCorrelation?: 1;
+    remoteProtocolV2?: number;
+    deviceEnrollment?: number;
   };
   teams?: { enabled: boolean; lineup?: TeamLineup; evaluatorOverlaps?: string[] };
   goals?: { enabled: boolean };

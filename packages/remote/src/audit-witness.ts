@@ -11,7 +11,7 @@ import type {
   WitnessRecord,
   WitnessRequest,
 } from "./audit-types.js";
-import { verifyCheckpointSignature, verifyProofRows } from "./audit-hash.js";
+import { normalizeCheckpointPublicKey, verifyCheckpointSignature, verifyProofRows } from "./audit-hash.js";
 
 export type WitnessTransport = {
   fetchProof(afterSeq: number, limit: number): Promise<AuditProofPage>;
@@ -30,6 +30,7 @@ export type WitnessEvaluationOptions = {
   persistRecord?: (record: WitnessRecord) => Promise<void> | void;
   maxProofRowsPerRefresh?: number;
   now?: () => string;
+  expectedPublicKey?: string;
   acceptSeqRegression?: boolean;
   acceptUnackedRestoreEpoch?: boolean;
 };
@@ -83,10 +84,16 @@ export type HeaderCompareResult =
 export function compareCheckpointHeader(
   stored: WitnessRecord | undefined,
   incoming: SignedCheckpoint,
-  options?: { acceptSeqRegression?: boolean },
+  options?: { acceptSeqRegression?: boolean; expectedPublicKey?: string },
 ): HeaderCompareResult {
   if (!verifyCheckpointSignature(incoming)) {
     return { kind: "alarm", code: "signature-invalid" };
+  }
+  if (options?.expectedPublicKey !== undefined) {
+    const expected = normalizeCheckpointPublicKey(options.expectedPublicKey);
+    if (!expected || incoming.publicKey !== expected || (stored && stored.publicKey !== expected)) {
+      return { kind: "alarm", code: "identity-changed" };
+    }
   }
   if (!stored) return { kind: "first-contact" };
   const w = stored.signed.checkpoint;
@@ -212,7 +219,10 @@ export async function evaluateWitnessCheckpoint(options: WitnessEvaluationOption
   const { connection, stored, incoming, role, transport, persistRecord } = options;
   const maxRows = options.maxProofRowsPerRefresh ?? 200_000;
   const now = (options.now ?? (() => new Date().toISOString()))();
-  const header = compareCheckpointHeader(stored, incoming, { acceptSeqRegression: options.acceptSeqRegression });
+  const header = compareCheckpointHeader(stored, incoming, {
+    acceptSeqRegression: options.acceptSeqRegression,
+    expectedPublicKey: options.expectedPublicKey,
+  });
 
   const loadVerifiedUnackedRestorePrompt = async (
     currentRecord: WitnessRecord,

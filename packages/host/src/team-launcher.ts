@@ -36,7 +36,7 @@ import { projectGithubRepository, sessionGithubScope } from "./github-grants.js"
 import type { RepositoryGraphResult } from "./repository-graphs.js";
 import { CommandStopUnconfirmed, TeamError, assertMemberReadOnly, assertMemberScope, memberContextPath, prepareMemberScratch, prepareMemberWorkspace, removeMemberWorkspace, teamOperationCommand, type CommandResult } from "./team-workspace.js";
 import { writeLaunchContext } from "./team-launch-context.js";
-import { hostProcesses, type ProcessIdentity, type ProcessWitness } from "./process-census.js";
+import { hostProcesses, type ProcessTable, type ProcessWitness } from "./process-census.js";
 import { isReadOnlyPinnedScoutProvider, isSharedReadWorkspace, prepareSharedReadWorkspace, sharedReadStagingPath } from "./scout-workspace.js";
 import { LaunchHeldError } from "./host-load.js";
 import { assignment, canReuseMemberPrompt, digest, permissionCoordinatorDecision, teamRunDirectory, timestamp, type TeamKernel } from "./team-kernel.js";
@@ -554,7 +554,7 @@ export class TeamLauncher {
     return this.finishMemberWorkspace(stored, member, "implementer", cwd, signal, promptDraft, task, challengerOperation);
   }
   private discardChallengerDrafts(stored: Stored, unused: PreparedChallenger[], workspace: string, prefix: TeamCommand | undefined,
-    witness?: ProcessWitness, earlier?: ProcessIdentity[]) {
+    witness?: ProcessWitness, earlier?: ProcessTable) {
     const { run } = stored;
     const current = () => this.host.records.get(run.id) === stored && stored.run === run && run.workspace === workspace &&
       !stored.halt && !stored.leftover && isDeepStrictEqual(prefix, this.host.prefixFor(run));
@@ -598,7 +598,7 @@ export class TeamLauncher {
       const prepared: PreparedChallenger[] = [];
       this.host.assertRunPath(stored, run.workspace);
       const processes = this.host.options?.processes ?? hostProcesses;
-      const earlier = await processes.table().then(table => table.rows.map(({ pid, start }) => ({ pid, start }))).catch(() => undefined);
+      const earlier = await processes.table().catch(() => undefined);
       for (const { member, promptDraft } of drafts) {
         if (signal.aborted) break;
         if (member.pendingLimit || !eligible().some(profile => isDeepStrictEqual(profile, member.modelProfile))) continue;

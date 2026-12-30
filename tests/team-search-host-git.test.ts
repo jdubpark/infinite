@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
-import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -718,6 +718,39 @@ test("a command that leaves a process using its checkout cannot pass or lose tha
     await waitFor(() => existsSync(done));
   }
   assert.equal(readFileSync(done, "utf8"), join(root, "verification", copies()[0]!));
+});
+
+test("a gate finishes while a hidden process that another parent started during it still runs", { skip: process.platform !== "linux" || process.getuid?.() === 0 }, async t => {
+  const { root, good, capture, gate, copies } = await fixture(t, "live", false, true, dir => ({
+    command: process.execPath, args: ["-e", `
+      const fs = require("node:fs"), [go, hidden] = process.argv.slice(1);
+      if (fs.readFileSync("value", "utf8") === "base") process.exit(1);
+      fs.writeFileSync(go, "");
+      const until = Date.now() + 20000;
+      const look = () => fs.existsSync(hidden) ? process.exit(0) : Date.now() > until ? process.exit(1) : setTimeout(look, 10);
+      look();
+    `, join(dir, "go"), join(dir, "hidden")],
+  }));
+  const commit = await capture(good), hidden = join(root, "hidden");
+  const login = spawn("python3", ["-c", `
+import ctypes, os, sys, time
+while not os.path.exists(sys.argv[1]): time.sleep(0.01)
+if os.fork() == 0:
+    assert ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0
+    with open(sys.argv[2] + ".new", "w") as file: file.write(str(os.getpid()))
+    os.rename(sys.argv[2] + ".new", sys.argv[2])
+for _ in range(3000):
+    if not os.path.exists(sys.argv[1]): break
+    time.sleep(0.02)
+`, join(root, "go"), hidden], { stdio: "ignore" });
+  try {
+    await once(login, "spawn");
+    assert.equal(await gate(commit, good), "pass");
+    assert.throws(() => readlinkSync(`/proc/${readFileSync(hidden, "utf8")}/cwd`), { code: "EACCES" });
+    assert.deepEqual(copies(), []);
+  } finally {
+    login.kill("SIGKILL");
+  }
 });
 
 async function challengerFixture(t: TestContext, fault?: "failure" | "edit" | "wait" | "prefix" | "prefix-wait") {

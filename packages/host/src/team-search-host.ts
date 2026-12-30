@@ -13,7 +13,7 @@ import { commandDigest } from "./objective-input.js";
 import { readSearchPins, searchPinsHold, type SearchPins } from "./team-search-pins.js";
 import { activeTeamRun, commitId, teamRunDirectory } from "./team-kernel.js";
 import type { ChallengerLaunch } from "./team-launcher.js";
-import { newWitness, operationCensus, readProcessTable, recordCommand, type ProcessIdentity, type ProcessWitness } from "./process-census.js";
+import { newWitness, operationCensus, readProcessTable, recordCommand, type ProcessTable, type ProcessWitness } from "./process-census.js";
 import { ANCHOR_SETTLE_MS } from "./team-command-fence.js";
 import type { SearchHost, SearchHolder, TeamSearchRuntime } from "./team-search-runtime.js";
 import type { TeamCommand, TeamMember, TeamReport, TeamRun, TeamTask } from "./team-types.js";
@@ -139,7 +139,7 @@ function gateExit(code: number, prefixed: boolean): GateOutcome {
   return "fail";
 }
 
-async function gateHoldReason(witness: ProcessWitness, destination: string, prefix?: TeamCommand, earlier?: ProcessIdentity[]) {
+async function gateHoldReason(witness: ProcessWitness, destination: string, prefix?: TeamCommand, earlier?: ProcessTable) {
   for (const wait of [0, 250, 500, 1000]) {
     if (wait) await delay(wait);
     const census = await operationCensus(witness, destination, prefix, earlier);
@@ -348,7 +348,7 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
         const timer = setTimeout(() => preparation.abort(), prepareMs).unref();
         const preparing = AbortSignal.any([signal, preparation.signal]);
         const expired = () => preparation.signal.aborted || adapter.nowMs() - started >= prepareMs;
-        let earlier: ProcessIdentity[] | undefined;
+        let earlier: ProcessTable | undefined;
         let destination: string | undefined;
         let outcome: GateOutcome = "setup-failed";
         let stage: "identity" | "pins" | "setup" | "command" = "identity";
@@ -365,7 +365,7 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
             stage = "pins";
             throw new TeamError(409, "invalid-search-pins", "The search criterion changed while the gate waited.");
           }
-          earlier = (await readProcessTable()).rows.map(({ pid, start }) => ({ pid, start }));
+          earlier = await readProcessTable();
           const verification = await prepareVerificationWorkspace(workspace, verificationId, baseCommit, prefix, preparing, path => {
             adapter.assertRunPath(holder, path);
             destination = path;

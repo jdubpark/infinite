@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { WITNESS_LIMIT, directLauncherCensus, directoryCensus, excuseEarlier, extendWitness, newWitness, operationCensus, processStart, readProcessTable, recordCommand, statusRunsAs, witnessFindings,
+import { WITNESS_LIMIT, directLauncherCensus, directoryCensus, excuseEarlier, excuseForeign, extendWitness, mergeFindings, newWitness, operationCensus, processStart, readProcessTable, recordCommand, statusRunsAs, witnessFindings,
   type CensusFinding, type EarlierProcesses, type ProcessRow, type ProcessTable, type ProcessWitness } from "../packages/host/src/process-census.js";
 
 const censusFile = fileURLToPath(new URL("../packages/host/src/process-census.ts", import.meta.url));
@@ -98,6 +98,50 @@ test("only a process that refused inspection and still has the start token recor
   let asked = 0;
   assert.deepEqual(await excuseEarlier(mixed, "all", async () => { asked += 1; return undefined; }), [mixed[1], mixed[2]], "all excuses every unreadable finding and nothing else");
   assert.equal(asked, 0);
+});
+
+test("a hidden process is excused only when its parent chain reaches an earlier process that cannot adopt the operation's processes (INF-748)", async () => {
+  const init = row(1, 0, 1, 1, "a"), manager = row(20, 1, 20, 20, "b"), host = row(30, 20, 30, 30, "c"), login = row(40, 1, 40, 40, "d"), sibling = row(50, 30, 50, 50, "e");
+  const before = [init, manager, host, login, sibling];
+  const hidden: CensusFinding = { pid: 90, reason: "unreadable" };
+  type Change = { earlier?: EarlierProcesses; first?: ProcessRow[]; second?: ProcessRow[]; hiddenFrom?: number | "self"; unavailable?: boolean; findings?: CensusFinding[] };
+  const left = async (added: ProcessRow[], change: Change = {}) => {
+    const now = [...before, ...added], tables = [table(change.first ?? now), table(change.second ?? now)];
+    return excuseForeign(change.findings ?? [hidden], change.earlier ?? table(before), async () => change.unavailable ? Promise.reject(new Error("unavailable")) : tables.shift()!, async pid => pid !== change.hiddenFrom, host.pid);
+  };
+  const session = row(80, login.pid, 80, 80, "h"), process = row(90, session.pid, 80, 80, "i"), child = (parent: ProcessRow) => row(90, parent.pid, 90, 90, "i");
+  assert.deepEqual(await left([session, process]), [], "a login that started later");
+  assert.deepEqual(await left([child(sibling)]), [], "a child of another command that the host started before");
+  const moved = [init, manager, row(30, 1, 30, 30, "c"), login, sibling];
+  const kept: [string, Promise<CensusFinding[]>][] = [
+    ["a child of the host", left([child(host)])],
+    ["a child of a command that the host started later", left([row(80, host.pid, 80, 80, "h"), process])],
+    ["a process handed to an ancestor of the host", left([child(manager)])],
+    ["a process handed to the first process", left([child(init)])],
+    ["a process handed to the first process of a container that the host entered", left([], { earlier: table([init, row(30, 0, 30, 30, "c")]), first: [init, row(30, 0, 30, 30, "c"), child(init)], second: [init, row(30, 0, 30, 30, "c"), child(init)] })],
+    ["a parent that is not in the table", left([process])],
+    ["a process that has gone", left([session])],
+    ["a parent whose id another process took over", left([session, process], { first: [...before, row(80, login.pid, 80, 80, "z"), process] })],
+    ["a parent that changed between the two reads", left([session, process], { first: [...before, session, child(host)] })],
+    ["an earlier process whose id another process took over", left([session, process], { earlier: table([init, manager, host, row(40, 1, 40, 40, "other"), sibling]) })],
+    ["a host that changed its parent between the two reads", left([], { first: [...before, session, process], second: [...moved, session, process] })],
+    ["a process handed to a former ancestor that still runs", left([], { first: [...moved, child(manager)], second: [...moved, child(manager)] })],
+    ["a process table that cannot be read", left([session, process], { unavailable: true })],
+    ["a table that does not show every ancestor of the host", left([], { first: [init, host, login, session, process], second: [init, host, login, session, process] })],
+    ["a process in another namespace", left([session, process], { hiddenFrom: hidden.pid })],
+    ["a host whose process table belongs to another namespace", left([session, process], { hiddenFrom: "self" })],
+    ["an earlier list without parents", left([session, process], { earlier: before.map(({ pid, start }) => ({ pid, start })) })],
+  ];
+  for (const [name, result] of kept) assert.deepEqual(await result, [hidden], name);
+  const holder: CensusFinding = { pid: session.pid, reason: "working-directory" };
+  assert.deepEqual(await left([session, process], { findings: [hidden, holder] }), [holder], "a process that holds the directory stays reported");
+});
+
+test("a finding that names what a process holds wins over one that could not inspect it (INF-748)", () => {
+  const unreadable: CensusFinding = { pid: 7, reason: "unreadable" }, holds: CensusFinding = { pid: 7, reason: "working-directory" };
+  assert.deepEqual(mergeFindings([[unreadable], [holds]]), [holds]);
+  assert.deepEqual(mergeFindings([[holds], [unreadable]]), [holds]);
+  assert.deepEqual(mergeFindings([[{ pid: 7, reason: "recorded-process" }], [holds, { pid: 8, reason: "unreadable" }]]), [{ pid: 7, reason: "recorded-process" }, { pid: 8, reason: "unreadable" }]);
 });
 
 test("a witness that reached its limit drops nothing and cannot say that no process is left", async () => {
@@ -249,6 +293,42 @@ test("a hidden process recorded with its start token is excused, and one started
   } finally {
     for (const child of children) try { process.kill(child.pid!, "SIGKILL"); } catch { }
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("a hidden process of another parent is excused, and one that the operation started stays reported after it loses its parent (INF-748)", { skip: !canHideFromItsAccount }, async () => {
+  const directory = mkdtempSync(join(tmpdir(), "census-")), alive = mkdtempSync(join(tmpdir(), "alive-"));
+  const script = ["import ctypes, os, sys, time", "def wait():", "    for _ in range(3000):", "        if not os.path.exists(sys.argv[2]): break", "        time.sleep(0.02)", "sys.stdin.readline()", "out, into = os.pipe()", "if os.fork() == 0:", "    os.setsid()",
+    "    assert ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0", "    os.write(into, b'%d' % os.getpid())", "    os.close(into)", "    wait()", "    os._exit(0)",
+    "os.close(into)", "print(os.read(out, 32).decode(), flush=True)", "if sys.argv[1] == 'stay': wait()", ""].join("\n");
+  const hidden: number[] = [];
+  const start = (mode: string) => spawn("python3", ["-c", script, mode, alive], { detached: true, stdio: ["pipe", "pipe", "ignore"] });
+  const hide = async (child: ReturnType<typeof start>) => {
+    child.stdin!.write("go\n");
+    const pid = Number((await createInterface({ input: child.stdout! })[Symbol.asyncIterator]().next()).value);
+    assert.ok(pid > 1);
+    hidden.push(pid);
+    return pid;
+  };
+  const other = start("stay"), children = [other];
+  try {
+    await once(other, "spawn");
+    const earlier = await readProcessTable();
+    const attached = start("stay"), orphaned = start("leave");
+    children.push(attached, orphaned);
+    const left = once(orphaned, "exit");
+    const foreign = await hide(other), own = [await hide(attached), await hide(orphaned)];
+    await left;
+    const reported = async (list: EarlierProcesses) => {
+      const census = await operationCensus(newWitness(), directory, undefined, list);
+      assert.equal(census.ok, true, census.ok ? "" : census.problem);
+      return census.ok ? census.findings.filter(finding => hidden.includes(finding.pid)).map(finding => finding.pid).sort((a, b) => a - b) : [];
+    };
+    assert.deepEqual(await reported(earlier.rows.map(({ pid, start: at }) => ({ pid, start: at }))), [foreign, ...own].sort((a, b) => a - b));
+    assert.deepEqual(await reported(earlier), own.sort((a, b) => a - b));
+  } finally {
+    for (const child of children) child.kill("SIGKILL");
+    for (const path of [directory, alive]) rmSync(path, { recursive: true, force: true });
   }
 });
 

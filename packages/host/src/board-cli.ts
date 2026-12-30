@@ -5,14 +5,13 @@ import type { MissionProgressPage } from "./mission-progress.js";
 import type { ProjectGroup, ProjectGroupList } from "./project-group-types.js";
 import type { TeamRun } from "./team-types.js";
 import { recommendationLine } from "./question-recommendation.js";
-import type { ClientApi as Api } from "./client-api.js";
+import type { ClientApi as Api, ClientConfig } from "./client-api.js";
 import { boundTeamProject } from "./team-cli.js";
 import { assertOnlyOptions, confirmed } from "./goal-cli.js";
 import { teamWatchFrame } from "./team-watch.js";
 import { runMissionWatch } from "./mission-watch.js";
 import { tryLaunchBoardTui } from "./tui-bridge.js";
 
-type ClientConfig = { origin: string; token: string };
 type Options = Record<string, string | boolean>;
 const safe = (value: unknown) => String(value ?? "").replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim();
 const short = (value: unknown, max: number) => {

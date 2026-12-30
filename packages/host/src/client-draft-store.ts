@@ -1,5 +1,5 @@
 import { createHash, hkdfSync, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { unsealWith, writeSealed } from "./vault.js";
 
@@ -37,9 +37,23 @@ const alive = (pid: number) => {
   try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
 };
 
-export function localDraftStore(configFile: string, identity: { origin: string; token: string; sessionId: string; projectId: string; runtimeId?: string }, report: (message: string) => void) {
+export function localDraftStore(
+  configFile: string,
+  identity: {
+    origin: string;
+    token?: string;
+    secretMaterial?: string;
+    auth?: { privateKeySeed: string };
+    sessionId: string;
+    projectId: string;
+    runtimeId?: string;
+  },
+  report: (message: string) => void,
+) {
+  const secretMaterial = identity.secretMaterial ?? identity.token ?? identity.auth?.privateKeySeed;
+  if (!secretMaterial) throw new Error("Local draft store requires device secret material");
   const scope = JSON.stringify(["cli-draft-v1", identity.origin, identity.sessionId, identity.projectId, identity.runtimeId ?? null]);
-  const key = Buffer.from(hkdfSync("sha256", identity.token, scope, "infinite-local-draft", 32));
+  const key = Buffer.from(hkdfSync("sha256", secretMaterial, scope, "infinite-local-draft", 32));
   const bucket = createHash("sha256").update(key).digest("hex");
   const parent = join(dirname(configFile), "drafts"), directory = join(parent, bucket);
   const file = join(directory, `${randomUUID()}.sealed`);
@@ -99,4 +113,96 @@ export function localDraftStore(configFile: string, identity: { origin: string; 
     clear() { value = undefined; return flush(); },
     close() { return flush(0); },
   };
+}
+
+export function migrateCliLocalStateToV2(params: {
+  configPath: string;
+  origin: string;
+  legacyToken: string;
+  v2PublicKey: string;
+  v2PrivateKeySeed: string;
+  sessions?: readonly { id: string; projectId?: string; runtime?: { id?: string } }[];
+  projectIds?: readonly string[];
+  teamIds?: readonly string[];
+  missionIds?: readonly string[];
+  decisionKeys?: readonly string[];
+}): { migrated: number; failed: number } {
+  const baseDir = dirname(params.configPath);
+  const normalizedOrigin = new URL(params.origin).origin;
+  const oldTeamDir = join(baseDir, "team-cli", createHash("sha256").update(`${normalizedOrigin}\n${params.legacyToken}`).digest("hex"));
+  const newTeamDir = join(baseDir, "team-cli", createHash("sha256").update(`${normalizedOrigin}\n${params.v2PublicKey}`).digest("hex"));
+  const copyTreeIfMissing = (srcDir: string, dstDir: string) => {
+    mkdirSync(dstDir, { recursive: true, mode: 0o700 });
+    for (const name of readdirSync(srcDir)) {
+      const src = join(srcDir, name);
+      const dst = join(dstDir, name);
+      const stat = lstatSync(src);
+      if (stat.isDirectory()) {
+        copyTreeIfMissing(src, dst);
+      } else if (stat.isFile() && !existsSync(dst)) {
+        copyFileSync(src, dst);
+        chmodSync(dst, 0o600);
+      }
+    }
+  };
+  if (oldTeamDir !== newTeamDir && existsSync(oldTeamDir)) {
+    copyTreeIfMissing(oldTeamDir, newTeamDir);
+  }
+
+  let migrated = 0;
+  let failed = 0;
+  const draftsRoot = join(baseDir, "drafts");
+  if (!existsSync(draftsRoot)) return { migrated, failed };
+  const scopes = new Set<string>();
+  const addScope = (origin: string, sessionId: string, projectId: string, runtimeId?: string) => {
+    scopes.add(JSON.stringify(["cli-draft-v1", origin, sessionId, projectId, runtimeId ?? null]));
+  };
+  const addOriginScopes = (sessionKey: string, projectId: string, runtimeId?: string) => {
+    addScope(params.origin, sessionKey, projectId, runtimeId);
+    if (normalizedOrigin !== params.origin) addScope(normalizedOrigin, sessionKey, projectId, runtimeId);
+  };
+  const projectCandidates = new Set<string>(["workbench", ...(params.projectIds ?? [])]);
+  for (const session of params.sessions ?? []) {
+    if (session.projectId) projectCandidates.add(session.projectId);
+    for (const projectId of session.projectId ? [session.projectId, "workbench"] : ["workbench"]) {
+      addOriginScopes(session.id, projectId, session.runtime?.id);
+      addOriginScopes(session.id, projectId, undefined);
+    }
+  }
+  for (const projectId of projectCandidates) {
+    for (const key of ["board", `board:${projectId}`, "mission", "team", "create", "create-team", "create-mission"]) {
+      addOriginScopes(key, projectId, undefined);
+    }
+    for (const teamId of params.teamIds ?? []) addOriginScopes(`team:${teamId}`, projectId, undefined);
+    for (const missionId of params.missionIds ?? []) addOriginScopes(`mission:${missionId}`, projectId, undefined);
+    for (const decisionKey of params.decisionKeys ?? []) addOriginScopes(`decision:${decisionKey}`, projectId, undefined);
+  }
+  for (const scope of scopes) {
+    const oldKey = Buffer.from(hkdfSync("sha256", params.legacyToken, scope, "infinite-local-draft", 32));
+    const oldBucket = createHash("sha256").update(oldKey).digest("hex");
+    const oldDir = join(draftsRoot, oldBucket);
+    if (!existsSync(oldDir)) continue;
+    const newKey = Buffer.from(hkdfSync("sha256", params.v2PrivateKeySeed, scope, "infinite-local-draft", 32));
+    const newBucket = createHash("sha256").update(newKey).digest("hex");
+    if (oldBucket === newBucket) continue;
+    const newDir = join(draftsRoot, newBucket);
+    let files: string[];
+    try { files = readdirSync(oldDir); } catch { failed += 1; continue; }
+    for (const name of files) {
+      if (!/^[a-f0-9-]{36}\.sealed$/.test(name)) continue;
+      const src = join(oldDir, name);
+      const dst = join(newDir, name);
+      if (existsSync(dst)) continue;
+      try {
+        const draft = unsealWith(oldKey, scope, readFileSync(src, "utf8"), parseStoredDraft);
+        mkdirSync(newDir, { recursive: true, mode: 0o700 });
+        writeSealed(dst, newKey, scope, draft);
+        unlinkSync(src);
+        migrated += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+  }
+  return { migrated, failed };
 }

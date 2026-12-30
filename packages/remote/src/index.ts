@@ -1,11 +1,49 @@
 import {
-  acceptServerHello, canonicalLiveTopic, createCipherChannel, createClientHello, HANDSHAKE_TIMEOUT_MS,
-  isLiveResyncReason, isLiveTopicV1, isLiveTopicV2, isRefusal, isValidLiveCursor, MAX_FRAME_BYTES,
-  MAX_PENDING_REQUESTS, MAX_REQUEST_BYTES, MAX_TERMINAL_STREAMS, MAX_TERMINAL_BUFFERED_BYTES, MAX_EVENTS_STREAMS,
-  object, remoteSocketUrl, systemRandomBytes, tokenKey, UUID,
-  type CipherAead, type CipherChannel, type LiveCursorMap, type LiveResyncReason, type LiveTopicCursor,
-  type LiveTopicV1, type LiveTopicV2, type RandomBytes, type RemoteEventsCommand,
-  type RemoteMethod, type RemoteRequest, type RemoteTerminalCommand, type TerminalInput,
+  acceptServerHello,
+  acceptServerHelloV2,
+  canonicalLiveTopic,
+  createCipherChannel,
+  createClientHello,
+  createClientHelloV2,
+  ed25519PublicKeyFromSeed,
+  HANDSHAKE_TIMEOUT_MS,
+  HEX_32,
+  isLiveResyncReason,
+  isLiveTopicV1,
+  isLiveTopicV2,
+  isValidLiveCursor,
+  LOWER_UUID,
+  MAX_EVENTS_STREAMS,
+  MAX_FRAME_BYTES,
+  MAX_PENDING_REQUESTS,
+  MAX_REQUEST_BYTES,
+  MAX_TERMINAL_BUFFERED_BYTES,
+  MAX_TERMINAL_STREAMS,
+  nobleRemoteCrypto,
+  object,
+  parseRefusal,
+  remoteSocketUrl,
+  systemRandomBytes,
+  tokenKey,
+  UUID,
+  type CipherAead,
+  type CipherChannel,
+  type LiveCursorMap,
+  type LiveResyncReason,
+  type LiveTopicCursor,
+  type LiveTopicV1,
+  type LiveTopicV2,
+  type RandomBytes,
+  type RefusalV2,
+  type RemoteCryptoProvider,
+  type RemoteEventsCommand,
+  type RemoteEventsCommandV2,
+  type RemoteMethod,
+  type RemoteRequest,
+  type RemoteRequestV2,
+  type RemoteTerminalCommand,
+  type RemoteTerminalCommandV2,
+  type TerminalInput,
 } from "./protocol.js";
 
 export * from "./operation.js";
@@ -27,6 +65,7 @@ export type * from "./understanding-diagrams.js";
 export type * from "./understanding-behavior.js";
 export type * from "./understanding-work.js";
 export * from "./diagram-layout.js";
+export * from "./enrollment.js";
 export { sessionListReader } from "./session-list.js";
 export * from "./ed25519.js";
 export * from "./audit-types.js";
@@ -34,11 +73,31 @@ export * from "./audit-hash.js";
 export * from "./audit-witness.js";
 
 export interface RemoteAccessToken { clientId: string; clientSecret: string }
-export interface RemoteConnection { url: string; token: string; relay?: { machineId: string }; access?: RemoteAccessToken }
+export interface RemoteAuthV2 {
+  version: 2;
+  deviceId: string;
+  privateKeySeed: string;
+  publicKey: string;
+  hostPublicKey: string;
+  checkpointPublicKey?: string;
+}
+export interface RemoteConnection {
+  url: string;
+  token?: string;
+  auth?: RemoteAuthV2;
+  machineId?: string;
+  relay?: { machineId: string };
+  access?: RemoteAccessToken;
+}
 export interface RemoteRequestOptions {
   method?: RemoteMethod; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal;
 }
-export interface RemoteClientOptions { randomBytes?: RandomBytes; requestTimeoutMs?: number; aead?: CipherAead }
+export interface RemoteClientOptions {
+  randomBytes?: RandomBytes;
+  requestTimeoutMs?: number;
+  aead?: CipherAead;
+  crypto?: RemoteCryptoProvider;
+}
 export interface RemoteTerminalOptions {
   clientId: string;
   after?: number;
@@ -61,7 +120,7 @@ export interface RemoteEventsOptions {
   onClose(event: { code: number; reason?: string; error?: RemoteError }): void;
 }
 export interface RemoteEvents { close(): void }
-export type { CipherAead, TerminalInput } from "./protocol.js";
+export type { CipherAead, RemoteCryptoProvider, TerminalInput } from "./protocol.js";
 export interface RemoteClient {
   request<T = unknown>(path: string, options?: RemoteRequestOptions): Promise<T>;
   openTerminal(sessionId: string, options: RemoteTerminalOptions): Promise<RemoteTerminal>;
@@ -70,8 +129,15 @@ export interface RemoteClient {
 }
 
 export class RemoteError extends Error {
-  constructor(message: string, public status = 0, public body: unknown = undefined, public code = "connection-failed") {
-    super(message); this.name = "RemoteError";
+  status: number;
+  body: unknown;
+  code: string;
+  constructor(message: string, status = 0, body: unknown = undefined, code = "connection-failed") {
+    super(message);
+    this.name = "RemoteError";
+    this.status = status;
+    this.body = body;
+    this.code = code;
   }
 }
 
@@ -81,16 +147,71 @@ type Pending = { mutation: boolean; resolve: (value: unknown) => void; reject: (
 
 type ClientConnection =
   | { state: "idle" }
-  | { state: "connecting"; socket: WebSocket; ready: Promise<void>; fail: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
-  | { state: "open"; socket: WebSocket; channel: CipherChannel }
+  | {
+      state: "connecting";
+      socket: WebSocket;
+      ready: Promise<void>;
+      fail: (error: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+      cleanup?: () => void;
+    }
+  | { state: "open"; socket: WebSocket; channel: CipherChannel; openedResponses: number }
   | { state: "closed" };
+
+function refusalError(refusal: RefusalV2): RemoteError {
+  if (refusal.reason === "unsupported-version") {
+    return new RemoteError("This machine requires a newer Infinite client. Update the app.", 0, undefined, "unsupported-version");
+  }
+  if (refusal.reason === "downgrade-refused") {
+    return new RemoteError("This device is upgraded to v2 encrypted transport. Reconnect with v2 credentials.", 0, undefined, "downgrade-refused");
+  }
+  return new RemoteError("This machine does not recognize this device key. Pair this device again.", 0, undefined, "device-refused");
+}
+
+function isRefusalError(error: Error): error is RemoteError {
+  return error instanceof RemoteError
+    && (error.code === "device-refused" || error.code === "downgrade-refused" || error.code === "unsupported-version");
+}
 
 export function createRemoteClient(connection: RemoteConnection, options: RemoteClientOptions = {}): RemoteClient {
   const random = options.randomBytes ?? systemRandomBytes;
-  const key = tokenKey(connection.token), token = connection.token;
-  const machineId = connection.relay?.machineId ?? "";
-  if (machineId && !UUID.test(machineId)) throw new Error("Invalid machine identifier");
-  const endpoint = remoteSocketUrl(connection.url, connection.relay ? `/relay/clients/${machineId}` : "/api/remote");
+  const crypto = options.crypto ?? nobleRemoteCrypto;
+  const authV2 = connection.auth;
+  const relayMachineId = connection.relay?.machineId ?? "";
+  if (relayMachineId && !UUID.test(relayMachineId)) throw new Error("Invalid machine identifier");
+  const resolvedMachineId = relayMachineId || connection.machineId || "";
+  let key: Uint8Array | undefined;
+  let token: string | undefined;
+  let v2DeviceId = "";
+  let v2PrivateKeySeed = "";
+  let v2PublicKey = "";
+  let v2HostPublicKey = "";
+  if (authV2) {
+    if (
+      authV2.version !== 2
+      || !LOWER_UUID.test(authV2.deviceId)
+      || !LOWER_UUID.test(resolvedMachineId)
+      || !HEX_32.test(authV2.privateKeySeed)
+      || !HEX_32.test(authV2.publicKey)
+      || !HEX_32.test(authV2.hostPublicKey)
+      || (connection.machineId && relayMachineId && connection.machineId !== relayMachineId)
+    ) {
+      throw new Error("Invalid v2 device credentials");
+    }
+    if (ed25519PublicKeyFromSeed(authV2.privateKeySeed, crypto) !== authV2.publicKey) {
+      throw new Error("Device public key does not match private key seed");
+    }
+    v2DeviceId = authV2.deviceId;
+    v2PrivateKeySeed = authV2.privateKeySeed;
+    v2PublicKey = authV2.publicKey;
+    v2HostPublicKey = authV2.hostPublicKey;
+  } else {
+    if (typeof connection.token !== "string") throw new Error("Use a high-entropy paired device key");
+    key = tokenKey(connection.token);
+    token = connection.token;
+  }
+  const useV2 = Boolean(authV2);
+  const endpoint = remoteSocketUrl(connection.url, connection.relay ? `/relay/clients/${relayMachineId}` : "/api/remote");
   const access = connection.access;
   if (access && ![access.clientId, access.clientSecret].every(value => /^[\x21-\x7e]{8,200}$/.test(value))) throw new Error("Invalid access token");
   const headers = access ? { "CF-Access-Client-Id": access.clientId, "CF-Access-Client-Secret": access.clientSecret } : undefined;
@@ -122,15 +243,17 @@ export function createRemoteClient(connection: RemoteConnection, options: Remote
     if (prev.state === "connecting") {
       previousSocket = prev.socket;
       clearTimeout(prev.timer);
+      prev.cleanup?.();
       prev.fail(error);
     } else if (prev.state === "open") {
       previousSocket = prev.socket;
       prev.channel.destroy();
     }
-    for (const item of pending.values()) { item.cleanup(); item.reject(interrupted(item.mutation)); }
+    const failure = isRefusalError(error) ? error : undefined;
+    for (const item of pending.values()) { item.cleanup(); item.reject(failure ?? interrupted(item.mutation)); }
     pending.clear();
-    for (const streamId of terminals.keys()) notifyClosed(streamId, 1006, interrupted(true));
-    for (const streamId of eventStreams.keys()) notifyEventsClosed(streamId, 1006, interrupted(false));
+    for (const streamId of terminals.keys()) notifyClosed(streamId, failure ? 1008 : 1006, failure ?? interrupted(true));
+    for (const streamId of eventStreams.keys()) notifyEventsClosed(streamId, failure ? 1008 : 1006, failure ?? interrupted(false));
     try { previousSocket?.close(); } catch {}
   };
   const connect = () => {
@@ -140,13 +263,17 @@ export function createRemoteClient(connection: RemoteConnection, options: Remote
       disconnect(new RemoteError("Machine connection is closing", 0, undefined, "disconnected"));
     }
     if (conn.state === "connecting") return conn.ready;
-    const hello = createClientHello(key, machineId, random);
+    const v1Hello = useV2 ? undefined : createClientHello(key!, relayMachineId, random);
+    const v2State = useV2
+      ? createClientHelloV2({ machineId: resolvedMachineId, deviceId: v2DeviceId, random, crypto })
+      : undefined;
     let current: WebSocket;
     try {
       current = headers
         ? new (WebSocket as unknown as new (url: string, init: object, options: object) => WebSocket)(endpoint, { headers }, { headers })
         : new WebSocket(endpoint);
     } catch {
+      v2State?.ephemeralPrivateKey.fill(0);
       return Promise.reject(new RemoteError("Could not open the machine connection"));
     }
     let resolveReady!: () => void;
@@ -160,16 +287,23 @@ export function createRemoteClient(connection: RemoteConnection, options: Remote
         disconnect(new RemoteError("Machine did not authenticate in time. Check that encrypted remote access is enabled on the host.", 0, undefined, "handshake-timeout"));
       }
     }, HANDSHAKE_TIMEOUT_MS);
-    conn = { state: "connecting", socket: current, ready, fail: rejectReady, timer };
+    conn = {
+      state: "connecting",
+      socket: current,
+      ready,
+      fail: rejectReady,
+      timer,
+      cleanup: v2State ? () => v2State.ephemeralPrivateKey.fill(0) : undefined,
+    };
     let helloSent = false;
     current.onopen = () => {
       if (conn.state !== "connecting" || conn.socket !== current) return;
-      current.send(JSON.stringify(hello));
+      current.send(JSON.stringify(useV2 ? v2State!.hello : v1Hello!));
       helloSent = true;
     };
     const lost = (message: string) => {
       if ((conn.state !== "connecting" && conn.state !== "open") || conn.socket !== current) return;
-      if (machineId && helloSent && conn.state === "connecting")
+      if (relayMachineId && helloSent && conn.state === "connecting")
         disconnect(new RemoteError("Machine closed the connection during authentication.", 0, undefined, "handshake-closed"));
       else disconnect(new RemoteError(message, 0, undefined, "offline"));
     };
@@ -181,18 +315,45 @@ export function createRemoteClient(connection: RemoteConnection, options: Remote
         if (typeof event.data !== "string" || event.data.length > MAX_FRAME_BYTES) throw new Error("Invalid remote frame");
         const frame: unknown = JSON.parse(event.data);
         if (conn.state === "connecting") {
-          if (isRefusal(frame)) {
-            disconnect(new RemoteError("This machine does not recognize this device key. Pair this device again.", 0, undefined, "device-refused"));
+          const refusal = parseRefusal(frame);
+          if (refusal) {
+            disconnect(refusalError(refusal));
             return;
           }
-          const welcome = acceptServerHello(key, hello, frame);
-          const channel = createCipherChannel(key, hello, welcome, "client", options.aead ? { aead: options.aead } : undefined);
+          if (useV2) {
+            const accepted = acceptServerHelloV2({
+              clientHello: v2State!.hello,
+              clientEphemeralPriv: v2State!.ephemeralPrivateKey,
+              serverHello: frame,
+              machineId: resolvedMachineId,
+              hostPublicKey: v2HostPublicKey,
+              devicePrivateKeySeed: v2PrivateKeySeed,
+              devicePublicKey: v2PublicKey,
+              crypto,
+              aead: options.aead,
+            });
+            current.send(JSON.stringify(accepted.auth));
+            clearTimeout(conn.timer);
+            conn = { state: "open", socket: current, channel: accepted.channel, openedResponses: 0 };
+            resolveReady();
+            return;
+          }
+          const welcome = acceptServerHello(key!, v1Hello!, frame);
+          const channel = createCipherChannel(key!, v1Hello!, welcome, "client", options.aead ? { aead: options.aead } : undefined);
           clearTimeout(conn.timer);
-          conn = { state: "open", socket: current, channel };
+          conn = { state: "open", socket: current, channel, openedResponses: 0 };
           resolveReady();
           return;
         }
+        if (conn.openedResponses === 0) {
+          const refusal = parseRefusal(frame);
+          if (refusal) {
+            disconnect(refusalError(refusal));
+            return;
+          }
+        }
         const response = object(conn.channel.open(frame));
+        conn.openedResponses++;
         if (response.type === "terminal-event" || response.type === "terminal-closed") {
           if (typeof response.streamId !== "string" || !/^[1-9][0-9]{0,15}$/.test(response.streamId)) throw new Error("Invalid terminal stream");
           if (response.type === "terminal-closed") {
@@ -258,7 +419,9 @@ export function createRemoteClient(connection: RemoteConnection, options: Remote
     if (!Number.isSafeInteger(counter + 1)) throw new RemoteError("Reconnect this machine before sending another request", 0, undefined, "closed");
     return `${++counter}`;
   };
-  const send = (message: RemoteRequest | RemoteTerminalCommand | RemoteEventsCommand) => {
+  const send = (
+    message: RemoteRequest | RemoteRequestV2 | RemoteTerminalCommand | RemoteTerminalCommandV2 | RemoteEventsCommand | RemoteEventsCommandV2,
+  ) => {
     if (conn.state !== "open" || conn.socket.readyState !== WebSocket.OPEN) throw new RemoteError("Machine disconnected before delivery", 0, undefined, "disconnected");
     if (utf8Encoder.encode(JSON.stringify(message)).length > MAX_REQUEST_BYTES) throw new RemoteError("Request is too large", 413, undefined, "request-too-large");
     const frame = JSON.stringify(conn.channel.seal(message));
@@ -288,7 +451,9 @@ export function createRemoteClient(connection: RemoteConnection, options: Remote
       if (init.signal?.aborted) throw new RemoteError("Request canceled before delivery", 0, undefined, "aborted");
       if (conn.state !== "open" || conn.socket.readyState !== WebSocket.OPEN) throw new RemoteError("Machine disconnected before delivery", 0, undefined, "disconnected");
       if (pending.size >= MAX_PENDING_REQUESTS) throw new RemoteError("Too many pending machine requests", 429, undefined, "busy");
-      const request: RemoteRequest = { type: "request", id: nextId(), token, method, path: apiPath, headers: init.headers, body: init.body };
+      const request: RemoteRequest | RemoteRequestV2 = useV2
+        ? { type: "request", id: nextId(), method, path: apiPath, headers: init.headers, body: init.body }
+        : { type: "request", id: nextId(), token: token!, method, path: apiPath, headers: init.headers, body: init.body };
       if (utf8Encoder.encode(JSON.stringify(request)).length > MAX_REQUEST_BYTES) throw new RemoteError("Request is too large", 413, undefined, "request-too-large");
       const mutation = method !== "GET", activeSocket = conn.socket, activeChannel = conn.channel;
       return new Promise<T>((resolve, reject) => {
@@ -315,7 +480,9 @@ export function createRemoteClient(connection: RemoteConnection, options: Remote
       if (terminals.size >= MAX_TERMINAL_STREAMS || pending.size >= MAX_PENDING_REQUESTS)
         throw new RemoteError("Too many open terminals or requests", 429, undefined, "busy");
       const streamId = nextId();
-      const request: RemoteTerminalCommand = { type: "terminal-open", id: streamId, token, sessionId, clientId: init.clientId, after: init.after ?? 0, snapshot: init.snapshot ?? true };
+      const request: RemoteTerminalCommand | RemoteTerminalCommandV2 = useV2
+        ? { type: "terminal-open", id: streamId, sessionId, clientId: init.clientId, after: init.after ?? 0, snapshot: init.snapshot ?? true }
+        : { type: "terminal-open", id: streamId, token: token!, sessionId, clientId: init.clientId, after: init.after ?? 0, snapshot: init.snapshot ?? true };
       terminals.set(streamId, init);
       try {
         await new Promise<void>((resolve, reject) => {
@@ -336,12 +503,16 @@ export function createRemoteClient(connection: RemoteConnection, options: Remote
       return {
         send(message) {
           if (!terminals.has(streamId)) throw new RemoteError("Terminal is disconnected. Reattach before sending input.", 0, undefined, "disconnected");
-          send({ type: "terminal-send", id: nextId(), token, streamId, message });
+          send(useV2
+            ? { type: "terminal-send", id: nextId(), streamId, message }
+            : { type: "terminal-send", id: nextId(), token: token!, streamId, message });
         },
         close() {
           if (!terminals.has(streamId)) return;
           terminals.delete(streamId);
-          send({ type: "terminal-close", id: nextId(), token, streamId });
+          send(useV2
+            ? { type: "terminal-close", id: nextId(), streamId }
+            : { type: "terminal-close", id: nextId(), token: token!, streamId });
         },
       };
     },
@@ -397,16 +568,26 @@ export function createRemoteClient(connection: RemoteConnection, options: Remote
       if (eventStreams.size >= MAX_EVENTS_STREAMS || pending.size >= MAX_PENDING_REQUESTS)
         throw new RemoteError("Too many open event streams or requests", 429, undefined, "busy");
       const streamId = nextId();
-      const request: RemoteEventsCommand = version === 2
-        ? {
-            type: "events-open",
-            id: streamId,
-            token,
-            version: 2,
-            topics: canonicalTopics,
-            ...(normalizedCursors && Object.keys(normalizedCursors).length > 0 ? { cursors: normalizedCursors } : {}),
-          }
-        : { type: "events-open", id: streamId, token, topics: canonicalTopics as LiveTopicV1[], after };
+      const request: RemoteEventsCommand | RemoteEventsCommandV2 = useV2
+        ? (version === 2
+            ? {
+                type: "events-open",
+                id: streamId,
+                version: 2,
+                topics: canonicalTopics,
+                ...(normalizedCursors && Object.keys(normalizedCursors).length > 0 ? { cursors: normalizedCursors } : {}),
+              }
+            : { type: "events-open", id: streamId, topics: canonicalTopics as LiveTopicV1[], after })
+        : (version === 2
+            ? {
+                type: "events-open",
+                id: streamId,
+                token: token!,
+                version: 2,
+                topics: canonicalTopics,
+                ...(normalizedCursors && Object.keys(normalizedCursors).length > 0 ? { cursors: normalizedCursors } : {}),
+              }
+            : { type: "events-open", id: streamId, token: token!, topics: canonicalTopics as LiveTopicV1[], after });
       eventStreams.set(streamId, init);
       try {
         await new Promise<void>((resolve, reject) => {
@@ -425,10 +606,17 @@ export function createRemoteClient(connection: RemoteConnection, options: Remote
       return { close() {
         if (!eventStreams.has(streamId)) return;
         eventStreams.delete(streamId);
-        try { send({ type: "events-close", id: nextId(), token, streamId }); } catch {}
+        try {
+          send(useV2
+            ? { type: "events-close", id: nextId(), streamId }
+            : { type: "events-close", id: nextId(), token: token!, streamId });
+        } catch {}
       } };
     },
-    close() { disconnect(new RemoteError("Machine connection closed", 0, undefined, "closed"), "closed"); key.fill(0); },
+    close() {
+      disconnect(new RemoteError("Machine connection closed", 0, undefined, "closed"), "closed");
+      key?.fill(0);
+    },
   };
 }
 export { parseMarkdown } from "./markdown.js";

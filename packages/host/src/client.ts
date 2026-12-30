@@ -7,7 +7,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ControlLease, Receipt, Session, Status, WorkerState } from "./types.js";
-import { createClientApi, DIRECT_REQUIRED, HttpError, NoAnswerError, originOf, pairingConfig, requireDirect, type ClientApi, type ClientConfig, type ClientTransport } from "./client-api.js";
+import { createClientApi, DIRECT_REQUIRED, HttpError, NoAnswerError, pairingConfig, requireDirect, upgradeCliRelayConfigToV2, validateClientConfig, type ClientApi, type ClientConfig, type ClientTransport } from "./client-api.js";
 import { terminalConnection, TerminalAccessError, TerminalControlError, type TerminalPage } from "./client-transport.js";
 import { draftTerminal } from "./client-draft.js";
 import { localDraftStore } from "./client-draft-store.js";
@@ -47,7 +47,7 @@ import { handleUsageInterruptedCommand, handleUsageRepairsCommand } from "./repa
 import { formatFuseLines } from "./fuse/format.js";
 import { handleTuiClientCommand } from "./tui-bridge.js";
 
-type Me = { role: string; audit?: MeAudit; capabilities?: { workspaceMirror?: number; mirrorForget?: number }; machine?: { label?: string }; nativeUi?: string[]; execution?: { laptop: boolean; cloudHandoff: boolean }; terminal?: { stream: boolean; raw: boolean; duplex?: boolean; snapshot?: boolean; control?: boolean }; projects: { id: string; name: string }[] };
+type Me = { role: string; deviceId?: string; audit?: MeAudit; capabilities?: { workspaceMirror?: number; mirrorForget?: number; remoteProtocolV2?: number }; machine?: { id?: string; label?: string }; nativeUi?: string[]; execution?: { laptop: boolean; cloudHandoff: boolean }; terminal?: { stream: boolean; raw: boolean; duplex?: boolean; snapshot?: boolean; control?: boolean }; projects: { id: string; name: string }[] };
 const providers = new Set(["claude", "codex", "grok", "opencode", "antigravity"]);
 const providerNames: Record<string, string> = { claude: "Claude Code", codex: "Codex", grok: "Grok", opencode: "OpenCode", antigravity: "Antigravity" };
 const PROJECT_ID = /^[a-z0-9-]{1,80}$/;
@@ -74,9 +74,7 @@ function writeClientConfig(path: string, config: ClientConfig) {
 function loadConfig(path: string): ClientConfig {
   if (!existsSync(path)) throw new Error(`Pair this laptop first: infinite pair https://HOST --token-file FILE\nClient configuration: ${path}`);
   if (process.platform !== "win32" && (statSync(path).mode & 0o077)) throw new Error(`Client credentials must be private: chmod 600 ${path}`);
-  const config = JSON.parse(readFileSync(path, "utf8"));
-  if (typeof config.token !== "string" || !/^[\x21-\x7e]{32,200}$/.test(config.token)) throw new Error("Invalid device key in client configuration");
-  return { ...config, origin: originOf(config.origin, config.relay !== undefined) };
+  return validateClientConfig(JSON.parse(readFileSync(path, "utf8")));
 }
 function sessionCwd(session: Session & Partial<WorkerState>) {
   return (session.execution?.location ?? session.executionLocation) === "laptop" ? session.workspace?.cwd : session.cwd;
@@ -785,17 +783,38 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
     const [positional, nativeArgs] = providers.has(command) ? [[], args] : [args, []];
     const path = resolve(String(options["--client-config"] ?? process.env.INFINITE_CLIENT_CONFIG ?? join(homedir(), ".config/infinite/client.json")));
     if (command === "list" && !existsSync(path) && !options["--client-config"] && !process.env.INFINITE_CLIENT_CONFIG) return false;
-    const config = command === "pair" ? await pairingConfig(positional, options) : loadConfig(path);
-    const rawApi = createClientApi(config);
-    transport = rawApi.transport;
-    const api = command === "audit" ? rawApi : {
-      ...rawApi,
+    let config = command === "pair" ? await pairingConfig(positional, options) : loadConfig(path);
+    let current = createClientApi(config);
+    let attemptedV2Upgrade = false;
+    transport = current.transport;
+    const api: ReturnType<typeof createClientApi> = {
+      get clientId() { return current.clientId; },
+      get transport() { return current.transport; },
+      request: (...reqArgs) => current.request(...reqArgs),
       json: async <T>(reqPath: string, body?: unknown, signal?: AbortSignal, headers?: Record<string, string>, method?: string, timeoutMs?: number): Promise<T> => {
-        const result = await rawApi.json<T>(reqPath, body, signal, headers, method, timeoutMs);
-        if (reqPath === "/me" && result && typeof result === "object" && "audit" in result) {
+        const result = await current.json<T>(reqPath, body, signal, headers, method, timeoutMs);
+        if (command !== "audit" && reqPath === "/me" && result && typeof result === "object" && "audit" in result) {
           const meRes = result as unknown as { role?: "owner" | "controller" | "viewer"; audit?: MeAudit };
           if (meRes.role && meRes.audit) {
-            await verifyCliWitness({ configPath: path, config, api: rawApi, role: meRes.role, audit: meRes.audit }).catch(() => {});
+            await verifyCliWitness({ configPath: path, config, api: current, role: meRes.role, audit: meRes.audit }).catch(() => {});
+          }
+        }
+        if (command !== "pair" && !attemptedV2Upgrade && reqPath === "/me" && config.relay && config.token && result && typeof result === "object") {
+          const meRes = result as unknown as Me;
+          if (meRes.capabilities?.remoteProtocolV2) {
+            attemptedV2Upgrade = true;
+            try {
+              const migrated = await upgradeCliRelayConfigToV2({
+                configPath: path,
+                config,
+                api: current,
+                me: meRes,
+                persist: next => writeClientConfig(path, next),
+              });
+              config = migrated.config;
+              current = migrated.api;
+              transport = current.transport;
+            } catch {}
           }
         }
         return result;
@@ -808,6 +827,20 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
       if (!me.projects.some(p => p.id === config.projectId)) throw new Error("Unknown project ID");
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       writeClientConfig(path, config);
+      if (config.relay) {
+        try {
+          const migrated = await upgradeCliRelayConfigToV2({
+            configPath: path,
+            config,
+            api: current,
+            me,
+            persist: next => writeClientConfig(path, next),
+          });
+          config = migrated.config;
+          current = migrated.api;
+          transport = current.transport;
+        } catch {}
+      }
       console.log(`Paired ${config.origin} as ${me.role}. Credentials saved privately at ${path}`);
       return true;
     }

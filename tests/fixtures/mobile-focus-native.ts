@@ -159,6 +159,12 @@ export function openEvents(connection: unknown, options: EventOptions) {
   return monitor.openEvents(connection, options);
 }
 
+export function connectionCredentialKey(connection: { token?: string; auth?: { deviceId: string; publicKey: string; hostPublicKey: string } }) {
+  return connection.auth
+    ? `v2:${connection.auth.deviceId}:${connection.auth.publicKey}:${connection.auth.hostPublicKey}`
+    : (connection.token ?? "");
+}
+
 export function connectionKey(connection: { id?: string; url?: string; relay?: { machineId?: string } }) {
   return connection.id ?? `${connection.url ?? ""}/${connection.relay?.machineId ?? "direct"}`;
 }

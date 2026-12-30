@@ -6,7 +6,7 @@ import { autonomyOf } from "./autonomy.js";
 import { autonomyStartEvent, startMode } from "./evaluator-profiles.js";
 import { TeamService, TeamError } from "./teams.js";
 import { deliverControl, holdForStoppedCommand, supersedeWaiting } from "./goal-waiting-control.js";
-import { goalActionSchema, goalExtendSchema, goalOutcomeSchema, goalSteerSchema, parseCreateGoal, type CreateGoal, type CycleClass, type GoalCycle, type GoalOutcomeInput, type GoalReasonCode, type ProductGoal } from "./goal-types.js";
+import { goalActionSchema, goalExtendSchema, goalOutcomeSchema, goalSteerSchema, parseCreateGoal, type CreateGoal, type GoalCycle, type GoalOutcomeInput, type GoalReasonCode, type ProductGoal } from "./goal-types.js";
 import { SHARED_INPUT_LIMITS } from "./schema-primitives.js";
 import type { Config } from "./types.js";
 import { DEFAULT_TEAM_RETENTION, hostClosedBlockedReason, readMemberAttempts, type TeamView } from "./team-types.js";
@@ -20,7 +20,7 @@ import type { FuseGate } from "./fuse/types.js";
 import { KeyedQueue, PendingCreates, mapConcurrent, pauseWithPendingCreates } from "./keyed-queue.js";
 import { readSignals } from "./signals/consume.js";
 import { addToPendingWake, type SignalReader } from "./signals/types.js";
-import { afterFailedRun, cadenceDue, classifyCycle, cycleWakeOf, defaultWakeMinGapMinutes, foldedCycles, hasDrained, keptCycles, latestReviewed, maxFailedCycles, restoreWake, runObjectiveLimitBytes, unresolvedOperation, retryableCreationFailure } from "./goal-standing.js";
+import { afterFailedRun, cadenceDue, classifyCycle, cycleWakeOf, defaultWakeMinGapMinutes, foldedCycles, hasDrained, latestReviewed, maxFailedCycles, restoreWake, runObjectiveLimitBytes, unresolvedOperation, retryableCreationFailure } from "./goal-standing.js";
 import { KEPT_PAUSED, LEFT_AS_IS, LEFT_PAUSED, STILL_HALTED, isHaltReason, pauseFailure, releaseRefusal, type HaltCovers, type HaltHeldBy, type HaltMark, type HaltOutcome } from "./halt/rules.js";
 import { correctionGate, correctionPins, creationGate, creationPins, correctGoalObjective, createGoalObjective, goalObjectiveNote, goalObjectiveView, goalRecordPort, loadGoalObjective, ratingStamp, steerGoalObjective, type ObjectiveUnavailable } from "./objective-goals.js";
 import { cycleMembers } from "@infinite/attention";
@@ -31,7 +31,8 @@ import { correctionPinPaths, correctionSchema, inputPinPaths, type CriterionInpu
 import type { PinResolution } from "./objective-ops.js";
 import type { PinReader } from "./pin-reader.js";
 import { objectiveError, recordView, type ObjectiveRecordView } from "./objective-record.js";
-import { fillBounds, goalMetricsRead, pruneMetrics, settleBestGaps, settleMetrics } from "./goal-metrics.js";
+import { fillBounds, goalMetricsRead, pruneMetrics, settleBestGaps, settleMetrics, type BestCycle } from "./goal-metrics.js";
+import { foldCycles, parentCycle, settleBest } from "./goal-parent.js";
 import { cancelReleasedGoalRun } from "./goal-released-run.js";
 
 type Action = { requestId: string; revision: number };
@@ -54,7 +55,7 @@ type Stored = {
   objectiveRecord?: unknown;
   objectiveNotice?: ObjectiveUnavailable;
   metrics?: unknown; digestOrigin?: GoalDigestOrigin;
-  bestGaps?: unknown;
+  bestGaps?: unknown; best?: BestCycle;
 };
 const now = () => new Date().toISOString();
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -154,13 +155,13 @@ export class GoalService {
   statuses() { return [...this.records.values()].map(({ goal }) => ({ id: goal.id, title: goal.title, status: goal.status, reason: goal.reason, ...(goal.autonomy ? { autonomy: goal.autonomy } : {}) })); }
   ownsActiveTeam(teamId: string) { return [...this.records.values()].some(({ goal }) => !terminal.has(goal.status) && goal.activeTeamId === teamId); }
   retainsTeamRun(teamId: string) {
-    return [...this.records.values()].some(({ goal, launch }) => !terminal.has(goal.status) && (goal.standing
-      ? goal.activeTeamId === teamId || launch?.request.requestId === teamId || latestReviewed(goal.cycles)?.teamId === teamId
+    return [...this.records.values()].some(({ goal, launch, best }) => !terminal.has(goal.status) && (goal.standing
+      ? goal.activeTeamId === teamId || launch?.request.requestId === teamId || latestReviewed(goal.cycles)?.teamId === teamId || best?.run === teamId
       : goal.activeTeamId === teamId || goal.cycles.some(cycle => cycle.teamId === teamId)));
   }
   understandingRecords() { return [...this.records.values()].map(stored => withValidGoalDigest(stored.goal, stored.digestOrigin)); }
-  list() { return [...this.records.values()].map(({ goal }) => this.get(goal.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)); }
-  get(id: string) {
+  list() { return [...this.records.values()].map(({ goal }) => this.read(goal.id)).sort((a, b) => b.createdAt.localeCompare(a.createdAt)); }
+  private read(id: string) {
     const stored = this.record(id), goal = withValidGoalDigest(stored.goal, stored.digestOrigin);
     const tracking = this.linear?.updateGoal(goal, goal.linearTracking === true);
     goal.linear = this.linear?.getGoal(id) ?? tracking ?? goal.linear;
@@ -182,6 +183,10 @@ export class GoalService {
     if (goal.standing && last && !goal.activeTeamId && !terminal.has(goal.status) && goal.status !== "paused")
       goal.nextCycleAt = new Date(cadenceDue(last, goal.standing.cadenceMinutes, Date.now())).toISOString();
     return { ...goal, tasks };
+  }
+  get(id: string) {
+    const goal = this.read(id), next = goal.nextCycleAt && goal.standing?.base === "best" ? parentCycle(this.record(id), this.config, this.teams) : undefined;
+    return { ...goal, ...(next?.cycle ? { nextBase: { cycle: next.cycle.cycle, reason: next.reason } } : {}) };
   }
   private acceptsDecision(goal: ProductGoal, teamId: string, held: boolean) {
     const live = ["running", "needs-input"].includes(goal.status) || held && goal.status === "paused";
@@ -232,6 +237,8 @@ export class GoalService {
         throw new TeamError(409, "standing-requires-autonomy", start.reason ? "A standing goal needs an evaluator: no lineup profile of a model family other than the coordinator's can evaluate it. Add one to the lineup's evaluators, or start a finite goal." : "A standing goal needs an autonomous project. Start a finite goal, or make the project autonomous first.");
       if (request.standing && Buffer.byteLength(request.objective) > runObjectiveLimitBytes)
         throw new TeamError(400, "standing-objective-too-large", `A standing goal's objective must fit in ${runObjectiveLimitBytes.toLocaleString("en-US")} bytes of UTF-8. Shorten it and start the goal again.`);
+      if (request.standing?.base === "best" && project.team.delivery)
+        throw new TeamError(409, "best-base-delivery", "This project has a delivery policy, so a goal here cannot start from its best cycle. Leave the base at latest, or set the project's delivery to review first.");
       if (criteria !== undefined) creationGate(project, criteria, promote);
       const { requestId, parallelism: _legacyParallelism, ...fields } = request;
       const createdAt = now();
@@ -632,7 +639,7 @@ export class GoalService {
   private async launch(stored: Stored) {
     const pending = stored.launch!;
     const existing = this.runCreated(pending.request.requestId);
-    if (!existing) { pending.context.previousWork = formatPreviousWork(stored.goal, stored.digestOrigin); this.save(stored); }
+    if (!existing) { pending.context.previousWork = formatPreviousWork(stored.goal, stored.digestOrigin, pending.context.parentRunId); this.save(stored); }
     const gate = existing ? undefined : prepareRelay(stored, pending, this.config, this.teams, () => this.save(stored), id => this.records.get(id));
     let team: TeamView;
     try { team = await this.teams.createForGoal(pending.request, pending.context, stored.goal.lineup, stored.goal.linearTracking === true, autonomyOf(pending), gate); }
@@ -650,7 +657,7 @@ export class GoalService {
     if (stored.relay && pending.relay) confirmRelay(stored.relay, pending.relay, team);
     if (!stored.goal.cycles.some(cycle => cycle.teamId === team.id)) {
       stored.goal.cycles.push(this.cycleEntry(stored.goal, team, pending));
-      if (stored.goal.standing) this.fold(stored.goal);
+      if (stored.goal.standing) foldCycles(stored, cycle => this.foldedRollup(cycle));
     }
     stored.goal.activeTeamId = team.id; stored.goal.stopReason = undefined; stored.goal.deadlineContinuation = false; stored.launch = undefined;
     this.event(stored, `Started feature ${pending.context.cycle}. The coordinator will inspect evidence before choosing work.`);
@@ -667,7 +674,8 @@ export class GoalService {
       this.block(stored, reason); this.setControl(stored, "cancel"); this.event(stored, reason);
     }
     this.save(stored);
-    if (fillBounds(stored, (run, head) => this.teams.reviewedMetricBounds?.(run, head))) this.save(stored);
+    const filled = fillBounds(stored, (run, head) => this.teams.reviewedMetricBounds?.(run, head));
+    if (filled) { settleBest(stored, this.teams, filled.run, filled.head); this.save(stored); }
     const inbox = goal.standing ? this.readWake(stored) : "current";
     const trackingReady = !goal.linear || goal.linear.status === "synced";
     if (trackingReady && goal.reason?.startsWith(trackingHoldPrefix)) { goal.reason = undefined; this.save(stored); }
@@ -837,7 +845,7 @@ export class GoalService {
     return afterFailedRun(stored.goal, project, team, Date.now());
   }
   private async prepare(stored: Stored, cycle: number, maxMembers: number, useWake = true) {
-    stored.launch = cycleLaunch(stored, this.config, cycle, maxMembers, useWake, text => this.event(stored, text));
+    stored.launch = cycleLaunch(stored, this.config, cycle, maxMembers, useWake, this.teams, text => this.event(stored, text));
     this.save(stored); await this.launch(stored);
   }
   private async startStandingCycle(stored: Stored, trackingReady: boolean, inbox: InboxState) {
@@ -943,6 +951,7 @@ export class GoalService {
       return;
     }
     const closer = cycle.class === "reviewed" && settleBestGaps(stored, this.teams, cycle.teamId, team?.headCommit);
+    settleBest(stored, this.teams, cycle.teamId, team?.headCommit);
     if (cycle.class === "failed" || (cycle.class === "reviewed" && verdictFailed(cycle) && !closer)) goal.failedCycles = (goal.failedCycles ?? 0) + 1;
     else if (cycle.class !== "excluded") goal.failedCycles = 0;
     if (!["running", "needs-input"].includes(goal.status)) return;
@@ -974,21 +983,9 @@ export class GoalService {
     return state;
   }
   private cycleEntry(goal: ProductGoal, team: TeamView, pending: PendingLaunch): GoalCycle {
+    const startedFrom = goal.standing?.base === "best" && !team.delivery ? goal.cycles.find(cycle => cycle.teamId === pending.context.parentRunId)?.cycle : undefined;
     return { teamId: team.id, cycle: pending.context.cycle, goalRevision: pending.context.revision, status: team.status, startedAt: team.createdAt, memberCount: team.members.length - readMemberAttempts(team), autonomy: autonomyOf(pending),
-      ...(goal.standing ? { lineup: structuredClone(goal.lineup) } : {}), ...(pending.wake ? { wake: cycleWakeOf(pending.wake) } : {}) };
-  }
-  private fold(goal: ProductGoal) {
-    const cutoff = goal.cycles.length - keptCycles;
-    if (cutoff <= 0) return;
-    const keep = new Set([latestReviewed(goal.cycles)?.teamId, goal.activeTeamId]);
-    const folded = goal.cycles.slice(0, cutoff).filter(cycle => !keep.has(cycle.teamId));
-    if (!folded.length) return;
-    const totals: Record<CycleClass, number> = { reviewed: 0, "no-change": 0, failed: 0, excluded: 0, ...goal.cycleTotals };
-    for (const cycle of folded) totals[cycle.class ?? classifyCycle({ status: cycle.status, fuseOpen: false, ownerStop: false })]++;
-    goal.cycleTotals = totals;
-    goal.foldedUsage = addRollups([...(goal.foldedUsage ? [goal.foldedUsage] : []), ...folded.map(cycle => this.foldedRollup(cycle))]);
-    goal.foldedMembers = (goal.foldedMembers ?? 0) + folded.reduce((sum, cycle) => sum + cycle.memberCount, 0);
-    goal.cycles = goal.cycles.filter(cycle => !folded.includes(cycle));
+      ...(startedFrom ? { startedFrom } : {}), ...(goal.standing ? { lineup: structuredClone(goal.lineup) } : {}), ...(pending.wake ? { wake: cycleWakeOf(pending.wake) } : {}) };
   }
   private foldedRollup(cycle: GoalCycle): StoredRollup {
     try {

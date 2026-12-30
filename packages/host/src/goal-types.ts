@@ -15,6 +15,7 @@ export const goalStandingSchema = z.object({
   shape: z.literal("objective"),
   cadenceMinutes: z.number().int().min(30).max(10080).default(1440),
   wakeOn: z.array(z.enum(signalKinds)).min(1).max(signalKinds.length).refine(kinds => new Set(kinds).size === kinds.length, "List each signal kind once").optional(),
+  base: z.enum(["latest", "best"]).optional(),
 }).strict();
 export const createGoalSchema = z.object({
   requestId: z.uuid(),
@@ -94,6 +95,7 @@ export interface GoalCycle {
   autonomy?: AutonomyMode;
   teamId: string;
   cycle: number;
+  startedFrom?: number;
   goalRevision: number;
   status: string;
   startedAt: string;
@@ -142,6 +144,7 @@ export interface ProductGoal extends Omit<CreateGoal, "requestId"> {
   signalCursor?: number;
   pendingWake?: PendingWake;
   nextCycleAt?: string;
+  nextBase?: { cycle: number; reason: string };
   steering: { text: string; revision: number; at: string }[];
   events: { at: string; text: string }[];
   outcomes: { result: "achieved" | "not-achieved" | "inconclusive"; summary: string; evidence: string; at: string; revision: number; verdictId?: string }[];

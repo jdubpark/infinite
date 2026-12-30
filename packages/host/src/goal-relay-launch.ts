@@ -5,7 +5,7 @@ import { relayPlacement } from "./goal-relay-placement.js";
 import { calibrationPreview, relayEvidence, type RelayEvidence, type RelayEvidenceInput } from "./goal-relay-evidence.js";
 import { goalRelayIsolation } from "./goal-relay-isolation.js";
 import { relayProfileDigest, type OptimizationRelay } from "./goal-relay-policy.js";
-import { keptCycles, latestReviewed } from "./goal-standing.js";
+import { keptCycles } from "./goal-standing.js";
 import { objectivePromptsOn, objectiveRegisterOn, registerDigestFor, relayAssumptions } from "./objective-digest.js";
 import { goalRecordDigest, type GoalHolder } from "./objective-goals.js";
 import { readStoredRecord } from "./objective-record.js";
@@ -133,7 +133,7 @@ export function prepareRelay(owner: Holder, pending: Launch, config: Config, tea
   const { relay: journal, goal } = owner;
   if (!journal) return;
   const decide = () => {
-    const parent = latestReviewed(goal.cycles);
+    const parent = goal.cycles.find(cycle => cycle.teamId === pending.context.parentRunId);
     const merged = parent?.status === "merged";
     const baseCommit = merged ? teams.get(parent.teamId).deliveryReceipt?.mergeCommit : parent?.headCommit;
     const identity = { goalId: goal.id, revision: goal.revision, cycle: pending.context.cycle, requestId: pending.request.requestId,

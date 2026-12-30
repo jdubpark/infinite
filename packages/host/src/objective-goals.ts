@@ -1,3 +1,4 @@
+import type { BestCycle } from "./goal-metrics.js";
 import type { ProductGoal } from "./goal-types.js";
 import {
   goalRecord,
@@ -24,7 +25,7 @@ import { TeamError } from "./team-workspace.js";
 
 export type { ObjectiveUnavailable } from "./objective-record.js";
 
-export type GoalHolder = { goal: ProductGoal; objectiveRecord?: unknown; objectiveNotice?: ObjectiveUnavailable };
+export type GoalHolder = { goal: ProductGoal; objectiveRecord?: unknown; objectiveNotice?: ObjectiveUnavailable; best?: BestCycle };
 export type GoalObjectiveResult = "built" | "synced" | "unchanged" | ObjectiveUnavailable;
 
 export const GOAL_OBJECTIVE_EVENTS: Record<ObjectiveUnavailable, string> = {

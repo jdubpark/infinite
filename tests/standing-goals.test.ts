@@ -163,6 +163,18 @@ test("a cycle past its time limit fails without stopping the goal; three failed 
   assert.equal(after.status, "running", "The owner's resume reset the failure count");
 });
 
+test("a goal cannot start from its best cycle in a project with a delivery policy", async t => {
+  const { f, goals } = fixture(t), team = f.config.projects[0]!.team!;
+  const from = (base: "latest" | "best") => goals.create({ ...standing(), standing: { ...standing().standing!, base } });
+  for (const mode of ["merge", "pr"]) {
+    team.delivery = { mode } as typeof team.delivery;
+    await assert.rejects(from("best"), (error: unknown) => error instanceof TeamError && error.status === 409 && error.code === "best-base-delivery");
+    assert.equal((await from("latest")).standing?.base, "latest");
+  }
+  delete team.delivery;
+  assert.equal((await from("best")).standing?.base, "best");
+});
+
 test("a standing goal needs an autonomous project at creation and at each cycle boundary", async t => {
   const { f, teams, goals, advance } = fixture(t, "supervised");
   await assert.rejects(goals.create(standing()), (error: unknown) => error instanceof TeamError && error.code === "standing-requires-autonomy");

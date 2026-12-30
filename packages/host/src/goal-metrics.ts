@@ -5,6 +5,7 @@ import type { GoalCycle } from "./goal-types.js";
 import { definitionDigest, type ObjectiveReceipt } from "./objective-receipts.js";
 import { commandDigest } from "./objective-input.js";
 import { readStoredRecord } from "./objective-record.js";
+import type { Criterion } from "./objective-types.js";
 import { pinReason } from "./pin-result.js";
 import type { TeamRegister } from "./team-register.js";
 import type { TeamCommand } from "./team-types.js";
@@ -20,9 +21,10 @@ export type MetricPoint = { cycle: number; run: string; revision: number; head: 
 export type MetricSeries = { command: string; label?: string; name: string; configured: boolean; points: MetricPoint[] };
 export type GoalMetricsView = { series: MetricSeries[]; omittedSeries: number; omittedValues: number; dropped: number };
 export type BestGap = { criterion: string; digest: string; gap: number };
+export type BestCycle = BestGap & { run: string };
 type Cycles = readonly Pick<GoalCycle, "teamId">[];
 type MetricsHolder = { goal: { cycles: Cycles }; metrics?: unknown };
-type ReviewedRuns = { reviewedObservations?(run: string): readonly CheckObservation[] | undefined; objectiveTests?: Pick<TeamRegister, "reviewedReceipts" | "reviewedPins"> };
+export type ReviewedRuns = { reviewedObservations?(run: string): readonly CheckObservation[] | undefined; objectiveTests?: Pick<TeamRegister, "reviewedReceipts" | "reviewedPins"> };
 
 const byteOrder = (a: string, b: string) => Buffer.compare(Buffer.from(a), Buffer.from(b));
 const identity = (command: string, name: string) => createHash("sha256").update(canonicalJson({ command, name })).digest("hex");
@@ -96,11 +98,21 @@ const isGap = (value: unknown): value is BestGap => record(value, ["criterion", 
 const gapOf = (bound: Pick<CycleBound, "atMost" | "atLeast">, value: number) =>
   Math.min(Number.MAX_VALUE, Math.max(0, value - (bound.atMost ?? Infinity), (bound.atLeast ?? -Infinity) - value));
 
+export function provenGap(criterion: Criterion, runs: ReviewedRuns, run: string, head = ""): number | undefined {
+  const { id, check, threshold } = criterion;
+  if (check.kind !== "metric" || threshold.kind !== "bound") return undefined;
+  const receipts = runs.objectiveTests?.reviewedReceipts(run, head), pins = runs.objectiveTests?.reviewedPins(run, head);
+  const digest = definitionDigest(criterion);
+  const receipt = receipts === "pending" ? undefined : receipts?.find(item => item.subject === "criterion" && item.id === id && item.digest === digest && item.commit === head);
+  const value = pins !== "pending" && pinReason(criterion, head, pins) === undefined ? runs.reviewedObservations?.(run)?.find(item => item.head === head && item.command === check.command && item.name === check.name)?.value : undefined;
+  const measured = value === undefined ? undefined : gapOf(threshold, value);
+  return receipt?.outcome === (measured === 0 ? "pass" : "fail") ? measured : undefined;
+}
+
 export function settleBestGaps(holder: { goal: { id: string }; objectiveRecord?: unknown; bestGaps?: unknown }, runs: ReviewedRuns, run: string, head = ""): boolean {
   const state = readStoredRecord(holder.objectiveRecord, { kind: "goal", goalId: holder.goal.id });
   if (state.kind !== "ready") return false;
   const stored = Array.isArray(holder.bestGaps) ? holder.bestGaps.filter(isGap) : [];
-  const receipts = runs.objectiveTests?.reviewedReceipts(run, head), pins = runs.objectiveTests?.reviewedPins(run, head);
   const next: BestGap[] = [];
   let closer = false;
   for (const criterion of state.record.criteria) {
@@ -108,10 +120,7 @@ export function settleBestGaps(holder: { goal: { id: string }; objectiveRecord?:
     if (criterion.state !== "active" || check.kind !== "metric" || threshold.kind !== "bound") continue;
     const digest = definitionDigest(criterion);
     const best = stored.find(row => row.criterion === id && row.digest === digest)?.gap;
-    const receipt = receipts === "pending" ? undefined : receipts?.find(item => item.subject === "criterion" && item.id === id && item.digest === digest && item.commit === head);
-    const value = pins !== "pending" && pinReason(criterion, head, pins) === undefined ? runs.reviewedObservations?.(run)?.find(item => item.head === head && item.command === check.command && item.name === check.name)?.value : undefined;
-    const measured = value === undefined ? undefined : gapOf(threshold, value);
-    const gap = receipt?.outcome === (measured === 0 ? "pass" : "fail") ? measured : undefined;
+    const gap = provenGap(criterion, runs, run, head);
     if (gap !== undefined && best !== undefined && gap < best) closer = true;
     const known = [best, gap].filter(item => item !== undefined);
     if (known.length) next.push({ criterion: id, digest, gap: Math.min(...known) });
@@ -121,7 +130,7 @@ export function settleBestGaps(holder: { goal: { id: string }; objectiveRecord?:
   return closer;
 }
 
-export function fillBounds(holder: MetricsHolder, bounds: (run: string, head: string) => readonly CycleBound[] | undefined): boolean {
+export function fillBounds(holder: MetricsHolder, bounds: (run: string, head: string) => readonly CycleBound[] | undefined): CycleMetrics | false {
   const state = holder.metrics;
   if (!isGoalMetrics(state)) return false;
   const newest = [...holder.goal.cycles].reverse().map(cycle => state.entries.find(item => item.run === cycle.teamId)).find(item => item !== undefined);
@@ -130,7 +139,7 @@ export function fillBounds(holder: MetricsHolder, bounds: (run: string, head: st
   if (found === undefined || found.length === 0) return false;
   const held = found.slice(0, GOAL_METRICS.bounds).map(item => ({ ...item }));
   holder.metrics = { ...state, entries: state.entries.map(item => (item === newest ? { ...item, bounds: held } : item)) };
-  return true;
+  return newest;
 }
 
 export function pruneMetrics(holder: MetricsHolder) {

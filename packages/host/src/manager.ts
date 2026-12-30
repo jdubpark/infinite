@@ -266,7 +266,7 @@ export class Manager {
     const key = id.toLowerCase();
     return this.withSessionSlotCount(active => {
       const limit = permissionCoordinator && this.config.maxSessions > 0 ? this.config.maxSessions + 1 : this.config.maxSessions;
-      if (this.pendingCreates.has(key) || active >= limit) throw Object.assign(new Error("The configured session limit has been reached"), { code: "session-limit" });
+      if (this.pendingCreates.has(key) || active >= limit) throw Object.assign(new ContentError("The configured session limit has been reached"), { code: "session-limit" });
       this.pendingCreates.set(key, owner);
     }, owner);
   }
@@ -931,19 +931,19 @@ export class Manager {
     if (deletedId !== undefined) {
       const deleted = unseal<DeletedSessionReceipt>(this.key, `deleted:${deletedId}`, readFileSync(this.deletedReceiptPath(deletedId), "utf8"));
       if (deleted.id !== deletedId) throw new Error("Invalid deleted session receipt");
-      if (deleted.fingerprint !== sessionRequestFingerprint(request, deletedId)) throw new Error("Request ID already belongs to a different session");
+      if (deleted.fingerprint !== sessionRequestFingerprint(request, deletedId)) throw new ContentError("Request ID already belongs to a different session");
       throw new ContentError("This session was deleted and cannot be started again", 410);
     }
     if (existingId !== undefined && existsSync(join(this.config.stateDir, "sessions", existingId, "meta.sealed"))) {
       const stored = this.meta(existingId);
       const savedSprite = stored.session.runtime?.transport === "sprite" ? stored.session.runtime.sprite.name : undefined;
       if (savedSprite !== sprite?.name || stored.fingerprint !== sessionRequestFingerprint(request, existingId) || sessionExecutionIdentity(stored.session) !== executionIdentity)
-        throw new Error("Request ID already belongs to a different session");
+        throw new ContentError("Request ID already belongs to a different session");
       return { ...stored.session, ...(await this.state(existingId)) };
     }
     const project = this.config.projects.find(p => p.id === request.projectId);
-    if (!project) throw new Error("Unknown project");
-    if (request.provider === "demo" && !this.config.enableDemo) throw new Error("Demo is disabled");
+    if (!project) throw new ContentError("Unknown project");
+    if (request.provider === "demo" && !this.config.enableDemo) throw new ContentError("Demo is disabled");
     const assertHostLoad = () => { const hold = (request.team || request.swarmCwd) && !sprite ? this.hostLoad.held() : undefined; if (hold) throw new LaunchHeldError(hold); };
     assertHostLoad();
     if (sprite && !this.pendingCreates.has(id.toLowerCase())) throw new Error("The Sprite session has no reserved slot");
@@ -970,7 +970,7 @@ export class Manager {
       if (sprite && (!request.team || !plan || !this.sprites || plan.provider !== request.provider || executionIdentity !== "production"))
         throw new Error("Missing Sprite team launch");
       const configuredProfile = resolved?.profile ?? plan?.profile ?? sessionAgentProfile(this.config, provider, executionIdentity);
-      if (!configuredProfile) throw new Error("Provider is not configured on this host");
+      if (!configuredProfile) throw new ContentError("Provider is not configured on this host");
       if (request.provider === "antigravity") assertFreshAntigravityProfile(configuredProfile);
       const openCodeLaunch = provider === "opencode" ? reviewerCommand("opencode", configuredProfile) : undefined;
       const openCode = request.provider === "opencode" && (request.localUi || request.team || request.teamModelProfile) ? await readOpenCodeVersion(openCodeLaunch) : undefined;

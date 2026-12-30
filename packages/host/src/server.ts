@@ -2014,7 +2014,12 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
           : ["invalid-cursor", "invalid-control"].includes(error.code) ? 400 : 409;
         return res.status(status).json({ code: error.code, error: error.message });
       }
-      return res.status(409).json({
+      const { code = "", message } = error as WorkerError;
+      if (code === "prompt-open" || ANSWER_REFUSALS.has(code))
+        return res.status(409).json({ code, error: message === code ? "This session refused the request. Nothing was sent." : message });
+      const read = req.method === "GET";
+      return res.status(read ? 409 : 502).json({
+        ...(read ? {} : { code: "delivery-unknown" }),
         error:
           "Operation could not be completed. Refresh the session before retrying. Input delivery may be uncertain.",
       });

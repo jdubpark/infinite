@@ -230,7 +230,7 @@ export function parseStoredSession(expectedId: string): (raw: unknown) => Stored
 
 export const SETTLED_MS = 2000;
 
-export type ListedSession = Omit<Session, "context" | "initialPrompt" | "generatedTitle" | "nativeArgs" | "model" | "handoff" | "codeMode">;
+export type ListedSession = Omit<Session, "context" | "initialPrompt" | "generatedTitle" | "nativeArgs" | "model" | "handoff" | "codeMode" | "authorityStamp" | "provenance">;
 
 export function withoutCodeMode<T extends Session>(session: T): Omit<T, "codeMode"> {
   const { codeMode: _codeMode, ...visible } = session;
@@ -245,6 +245,8 @@ export function listedSession(session: Session): ListedSession {
     nativeArgs: _nativeArgs,
     model: _model,
     handoff: _handoff,
+    authorityStamp: _authorityStamp,
+    provenance: _provenance,
     ...summary
   } = withoutCodeMode(session);
   return summary;

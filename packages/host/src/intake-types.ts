@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
 import { z } from "zod";
+import type { AuthorityStamp } from "./authority/types.js";
 import type { CreateMission } from "./mission-types.js";
 import { projectGroupIdSchema } from "./project-group-types.js";
 import type { IntakeRoute } from "./intake-route.js";
@@ -114,6 +115,8 @@ interface IntakeRecordBase {
   identifier: string;
   url: string;
   slackAudienceId?: string;
+  authorityStamp?: AuthorityStamp;
+  retiredReason?: string;
   title: string;
   description: string;
   issueCreatedAt: string;

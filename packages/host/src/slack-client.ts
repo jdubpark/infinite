@@ -65,14 +65,15 @@ export class SlackClient implements IntakeThreadReader {
     return { teamId: data.team_id, userId: data.user_id, botId: data.bot_id };
   }
 
-  async organizationChannelAllowed(channelId: string): Promise<boolean> {
+  async organizationChannelAllowed(channelId: string, signal?: AbortSignal): Promise<boolean> {
     const scope = this.options.organizationScope;
     const workspaceAllowed = this.options.workspaceAllowed;
     if (!scope?.workspaces?.length || typeof workspaceAllowed !== "function" || !workspaceAllowed()) return false;
     const teamId = this.options.teamId;
     if (!teamId || (scope.channelIds !== undefined && !scope.channelIds.includes(channelId))) return false;
+    if (signal?.aborted) throw new SlackError("network", true);
     let data: Record<string, any>;
-    try { data = await this.call("conversations.info", "bot", { channel: channelId }); }
+    try { data = await this.call("conversations.info", "bot", { channel: channelId }, signal); }
     catch (error) {
       if (error instanceof SlackError && (error.transient || AUTH_ERRORS.has(error.code))) throw error;
       return false;
@@ -122,13 +123,22 @@ export class SlackClient implements IntakeThreadReader {
     return root === undefined ? [] : [root, ...recent];
   }
 
-  async post(binding: IntakeThread, text: string, key: string, blocks?: Record<string, unknown>[]): Promise<{ ts: string }> {
-    await this.requireOrganizationChannel(binding.channelId);
+  async post(
+    binding: IntakeThread,
+    text: string,
+    key: string,
+    blocks?: Record<string, unknown>[],
+    signal?: AbortSignal,
+    beforeSend?: () => AbortSignal | undefined | Promise<AbortSignal | undefined>,
+  ): Promise<{ ts: string }> {
+    await this.requireOrganizationChannel(binding.channelId, signal);
+    const sendSignal = (await beforeSend?.()) ?? signal;
+    if (sendSignal?.aborted) throw new SlackError("network", true);
     const data = await this.call("chat.postMessage", "bot", {
       channel: binding.channelId, thread_ts: binding.threadTs, text, mrkdwn: false, parse: "none",
       blocks: blocks ?? [{ type: "markdown", text }],
       metadata: { event_type: "infinite_intake", event_payload: { key } },
-    });
+    }, sendSignal);
     if (typeof data.ts !== "string") throw new SlackError("invalid_response", false);
     return { ts: data.ts };
   }
@@ -149,8 +159,10 @@ export class SlackClient implements IntakeThreadReader {
     }
   }
 
-  private async requireOrganizationChannel(channelId: string): Promise<void> {
-    if (!await this.organizationChannelAllowed(channelId)) throw new SlackError("organization_scope_denied", false);
+  private async requireOrganizationChannel(channelId: string, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw new SlackError("network", true);
+    if (!await this.organizationChannelAllowed(channelId, signal)) throw new SlackError("organization_scope_denied", false);
+    if (signal?.aborted) throw new SlackError("network", true);
   }
 
   connect(handle: (envelope: SlackEnvelope) => Promise<void>): { close(): void; connected(): boolean } {
@@ -250,6 +262,7 @@ export class SlackClient implements IntakeThreadReader {
   }
 
   private async call(method: string, kind: "bot" | "app", body: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, any>> {
+    if (signal?.aborted) throw new SlackError("network", true);
     const secret = this.token(kind);
     const timeout = AbortSignal.timeout(this.options.timeoutMs ?? 10_000);
     const form = FORM_METHODS.has(method);

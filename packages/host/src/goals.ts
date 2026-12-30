@@ -74,6 +74,7 @@ export class GoalService {
   private fuse?: FuseGate;
   private signals?: SignalReader;
   private pinReader?: PinReader;
+  private onCreated?: (goal: ProductGoal) => void;
 
   constructor(private readonly config: Config, private readonly key: Buffer, private readonly teams: TeamService, private readonly linear?: LinearService) {
     this.directory = join(config.stateDir, "goals");
@@ -107,6 +108,7 @@ export class GoalService {
   useFuse(fuse: FuseGate) { this.fuse = fuse; }
   useSignals(reader: SignalReader) { this.signals = reader; }
   usePinReader(reader: PinReader) { this.pinReader = reader; }
+  useOnCreated(fn: (goal: ProductGoal) => void) { this.onCreated = fn; }
   private wakeGapMinutes() { return this.config.autonomy?.continuity?.wakeMinGapMinutes ?? defaultWakeMinGapMinutes; }
   private signalHead() {
     try { const head = this.signals?.head(); return Number.isInteger(head) && head! >= 0 ? head : undefined; }
@@ -259,6 +261,7 @@ export class GoalService {
         : "Goal approved. The coordinator can select and build work within its scope and limits.");
       this.records.set(requestId, stored); this.save(stored);
       stored.goal.linear = this.linear?.updateGoal(stored.goal, stored.goal.linearTracking === true); this.save(stored);
+      this.onCreated?.(stored.goal);
       return withValidGoalDigest(stored.goal, stored.digestOrigin);
     });
     return this.pendingCreates.track(request.requestId, [request.projectId], resolving ? resolving.then(queued) : queued());

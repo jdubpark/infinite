@@ -6,7 +6,7 @@ import {
 import { AnswerUnconfirmed, deliverSessionAnswer, externalSession } from "./decision-answer.js";
 import type { CmuxSessions } from "./cmux/index.js";
 import { FeedEngine, type FeedControls } from "./feed-engine.js";
-import { FeedProjector } from "./feed-projector.js";
+import { FeedProjector, type FeedAuthorityDeps } from "./feed-projector.js";
 import { createFeedRunner, feedKeyCheck } from "./feed-runner.js";
 import { FeedError, type FeedStore } from "./feed-store.js";
 import type { FuseService } from "./fuse/service.js";
@@ -23,6 +23,7 @@ interface Dependencies extends FeedControls {
   fuse: FuseService;
   requireRole(roles: Role[]): RequestHandler;
   inputAuthority(id: string, response: Response): Promise<InputControl>;
+  authority?: FeedAuthorityDeps;
 }
 
 const requestId = z.uuid();

@@ -24,9 +24,13 @@ import { projectStart } from "./team-project-hooks.js";
 import { registerPin } from "./team-register.js";
 import { autonomyStartEvent, intentCheckPin, startMode, verdictPin } from "./evaluator-profiles.js";
 import { deliveryReviewLineageAtBase, inheritDeliveryReviewLineage } from "./delivery-review.js";
+import { mergeEntityProjectProvenance, recordInitialEntityProvenance } from "./authority/egress-provenance.js";
+import type { SessionAuthorityDeps } from "./authority/session-provenance.js";
+import type { ProjectContexts } from "./project-context.js";
 import type { MissionReservationLookup, StartInProject, Stored, TeamServiceOptions } from "./teams.js";
 
 export type CreatorHost = RelayPermissionHost & Pick<TeamKernel, "records" | "config" | "closed" | "save" | "event" | "record" | "enqueue" | "operation" | "assertRunPath" | "assertBudget"> & {
+  readonly manager?: { authority?: SessionAuthorityDeps; projectContexts?: ProjectContexts };
   readonly options: TeamServiceOptions | undefined;
   readonly diag: Pick<TeamDiagnostics, "warnUnexpected">;
   readonly router: Pick<RoutingRecorder, "pin"> | undefined;
@@ -242,6 +246,12 @@ export class TeamCreator {
           missionId: internal?.missionId, handoff: Boolean(internal?.handoff), parentRunId: internal?.baseRunId, lineup: Boolean(lineup), deliveryMode: run.delivery?.mode, ...(run.relayApplied && { relayApplied: true }) });
         if (run.relayApplied) this.host.emit(stored, "relay.applied", [], { revision: 1 }, { v: 1 });
         this.host.save(stored);
+        if (this.host.manager?.authority) {
+          recordInitialEntityProvenance(this.host.manager.authority, this.host.manager.projectContexts, "team-run", run.id, [run.projectId]);
+          if (internal?.missionId) {
+            mergeEntityProjectProvenance(this.host.manager.authority, this.host.manager.projectContexts, "mission", internal.missionId, [run.projectId]);
+          }
+        }
         if (run.titleSource === "request" && this.host.titler) void this.nameRequest(run.id, parsed.objective).catch(error => console.warn("Best-effort team naming failed.", error));
         this.host.operation(stored, "prepare", async signal => {
           const assertParent = () => {

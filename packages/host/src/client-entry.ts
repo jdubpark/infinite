@@ -39,6 +39,7 @@ infinite repo init [--permissions coordinator|off] [--permission-scope TEXT] [--
 infinite repo init --permissions off        Disable delegation for future runs
 infinite repo init [--routing off|shadow|auto] [--routing-value cost|balanced|quality|USD] [--routing-contributor allow|deny] [--routing-points start[,escalation][,scout]]
 infinite repo init [--search off|measure|live] [--search-start after-fail|together] [--search-share N] [--optimization-relay off|shadow|auto]
+infinite repo init [--goal-metrics on|off] [--main-check on|off] [--frozen PATH,...|none]
 infinite team revoke-permissions TEAM_ID    Revoke delegation for an active run
 infinite team revoke-routing TEAM_ID    Stop host routing for the run's new tasks
 infinite permissions status [--json]        Show workspace permission delegation

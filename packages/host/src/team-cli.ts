@@ -13,7 +13,7 @@ import { beginSourceUploadAttempt, writePrivateJsonFile, type SourceUploadAttemp
 import { assertRoutingSupport, requestedRouting, ROUTING_AUTO_NOTE } from "./routing-cli.js";
 import { autonomyModeSchema } from "./autonomy.js";
 import { addedProjectLines, detectedProjectConfig, inferredProjectConfig, projectConfigSchema, type ManifestReader } from "./repo-init-config.js";
-import { assertPilotSupport, notePilotEnrollment, pilotPolicyPatch, PILOT_INIT_USAGE, PILOT_OPTIONS, enrollmentTeamSummary, requestedPilotSettings } from "./search-cli.js";
+import { assertPilotSupport, notePilotConsequences, notePilotEnrollment, pilotPolicyPatch, PILOT_INIT_USAGE, PILOT_OPTIONS, enrollmentTeamSummary, requestedPilotSettings } from "./search-cli.js";
 import type { EntryPage } from "./evidence/blackboard.js";
 import type { EntryHead } from "./evidence/entry-types.js";
 import type { ProjectSourceStatus } from "./project-source.js";
@@ -630,7 +630,6 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
       scope: String(options["--permission-scope"] ?? DEFAULT_PERMISSION_SCOPE),
       maxDecisions: Number(options["--permission-limit"] ?? DEFAULT_PERMISSION_LIMIT),
     }) : target.team?.permissions;
-
     if (projectConfig.establishChecks && me.teams?.establishChecks !== 1)
       throw new Error("This host does not support establishing team checks for an empty repository. Upgrade the host before running repo init.");
     const uploadKey = `${key}:source-upload:${selected}:${sourceRevision}`;
@@ -683,6 +682,7 @@ export async function handleTeamClientCommand(command: "repo" | "team", position
     const routing = routingChoice ? { ...(target.team?.routing ?? {}), ...routingChoice } : undefined;
     const permissionOptOut = permissionMode === "off" && me.permissions?.onboardingCoverage === 1;
     const body: Record<string, any> = { requestId, revision: target.revision, team: { ...carriedTeamSettings(target.team), ...projectConfig, ...(handoff !== undefined ? { handoff } : {}), ...(delivery ? { delivery } : {}), ...(permissions ? { permissions } : {}), ...(routing ? { routing } : {}), ...pilotPolicyPatch(target.team, pilotChoice) }, ...(sourceSupported && enrolledSource ? { source: enrolledSource } : {}), ...(sendLinear && effectiveLinear ? { linear: effectiveLinear } : {}), ...(teamwork !== undefined ? { teamwork } : {}), ...(autonomy ? { autonomy } : {}), ...(permissionOptOut ? { permissionOptOut: true } : {}) };
+    notePilotConsequences(target.team, body.team);
     const linearIntent = (request: Record<string, any>) => request.linear === undefined ? targetLinear ?? null : request.linear;
     const teamworkIntent = (request: Record<string, any>) => request.teamwork === undefined ? target.teamwork ?? null : request.teamwork;
     requestId = body.requestId = resumePendingIntent(receiptsPath, `${key}:repo-init:`, `/projects/${selected}/team`, prior => JSON.stringify(prior.team) === JSON.stringify(body.team) && JSON.stringify(prior.source) === JSON.stringify(body.source) && JSON.stringify(linearIntent(prior)) === JSON.stringify(linearIntent(body)) && JSON.stringify(teamworkIntent(prior)) === JSON.stringify(teamworkIntent(body)) && prior.autonomy === body.autonomy && prior.permissionOptOut === body.permissionOptOut, requestId, options["--request-id"] !== undefined, rawArgs);

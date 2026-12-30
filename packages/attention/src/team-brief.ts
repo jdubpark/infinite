@@ -45,7 +45,8 @@ export function orderedTeamMembers<Member extends TeamBriefMember>(team: Team<Me
 export function teamBriefMembers<Member extends TeamBriefMember>(team: Team<Member> | undefined): Member[] {
   const ordered = orderedTeamMembers(team).filter(member => member.sessionId);
   const current = ordered.filter(member => member.revision === team?.revision);
-  return (current.length ? current : ordered).slice(0, TEAM_BRIEF_READS);
+  const eligible = current.length ? current : ordered, coordinator = eligible.find(member => member.role === "project-manager");
+  return (coordinator ? [coordinator, ...eligible.filter(member => member !== coordinator)] : eligible).slice(0, TEAM_BRIEF_READS);
 }
 
 export function summaryMember<Member extends TeamBriefMember>(team: Team<Member> | undefined): Member | undefined {

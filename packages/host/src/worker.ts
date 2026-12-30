@@ -588,7 +588,8 @@ function refreshControl(request: InputControl) {
     controller.lease.expiresAt = Date.now() + CONTROL_TTL_MS;
 }
 function requestDigest(request: DeliveryRequest | AnswerRequest | TeamAnswerRequest | TeamPermissionExpansionRequest | Event["data"]) {
-  const { actor: _actor, leaseId: _leaseId, ...input } = request;
+  const { actor: _actor, leaseId: _leaseId, operationIdentity: _operationIdentity, ...raw } = request as Record<string, unknown>;
+  const input = typeof raw.requestId === "string" ? { ...raw, requestId: raw.requestId.toLowerCase() } : raw;
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
 
@@ -615,6 +616,7 @@ function stopStream(graceMs?: number) {
 }
 
 function deliver(request: DeliveryRequest, generation?: number): InputReply {
+  const reqId = request.requestId.toLowerCase();
   const digest = requestDigest(request);
   const previous = lookupExistingReceipt(receipts, request, digest, id => inputs.retryStop(id));
   if (previous) return publicReceipt(previous);
@@ -631,12 +633,12 @@ function deliver(request: DeliveryRequest, generation?: number): InputReply {
   if (terminal && request.op === "input" && request.text.includes("\n") && !terminal.modes.bracketedPasteMode)
     throw new Error("This terminal has not enabled multiline paste. Send one line or use native attach.");
   flush();
-  const intent = append("input-intent", { ...request, ...(target instanceof SpritePty ? { spriteDigest: digest } : {}) });
-  const receipt: StoredReceipt = { requestId: request.requestId, state: "uncertain", seq: intent.seq, digest };
-  receipts.set(request.requestId, receipt);
+  const intent = append("input-intent", { ...request, requestId: reqId, ...(target instanceof SpritePty ? { spriteDigest: digest } : {}) });
+  const receipt: StoredReceipt = { requestId: reqId, state: "uncertain", seq: intent.seq, digest };
+  receipts.set(reqId, receipt);
   const message = request.op === "input" && request.submit ? request.text : undefined;
   const finish = (status: Receipt["state"]) => {
-    const result = append("input-result", { requestId: request.requestId, state: status, ...(status === "delivered" ? { message } : {}) });
+    const result = append("input-result", { requestId: reqId, state: status, ...(status === "delivered" ? { message } : {}) });
     receipt.state = status;
     receipt.seq = result.seq;
   };
@@ -701,10 +703,11 @@ const arrow = (key: "up" | "down") =>
 
 async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<InputReply> {
   if (!terminal) throw new Refusal("unsupported");
+  const reqId = request.requestId.toLowerCase();
   const teamRequest = request.op === "team-answer" ? request : undefined;
   const answerText = request.op === "answer" ? request.text : teamRequest?.choice === "reject" ? teamRequest.text : undefined;
   const digest = requestDigest(request);
-  const previous = receipts.get(request.requestId);
+  const previous = receipts.get(reqId);
   if (previous) {
     if (previous.digest !== digest || (previous.result === undefined && !teamRequest && session.runtime?.transport !== "sprite"))
       throw new Error("Request ID already belongs to different input");
@@ -796,11 +799,12 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
   const intent = append("input-intent", {
     op: "answer",
     ...(pty instanceof SpritePty ? { spriteDigest: digest } : {}),
-    requestId: request.requestId,
+    requestId: reqId,
     promptId: prompt.id,
     option: chosen.index,
     keys,
     ...(answerText !== undefined ? { text: answerText } : {}),
+    ...("operationIdentity" in request && request.operationIdentity ? { operationIdentity: request.operationIdentity } : {}),
     ...(teamRequest ? { delegation: {
       decisionId: teamRequest.decisionId,
       ...(teamRequest.coordinatorMemberId ? { coordinatorMemberId: teamRequest.coordinatorMemberId } : {}),
@@ -815,13 +819,13 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     } } : {}),
   });
   const receipt: StoredReceipt = {
-    requestId: request.requestId,
+    requestId: reqId,
     state: "uncertain",
     seq: intent.seq,
     digest,
     ...(teamRequest || pty instanceof SpritePty ? {} : { result: "refused" as AnswerResult }),
   };
-  receipts.set(request.requestId, receipt);
+  receipts.set(reqId, receipt);
   const { write, delivery } = inputWriter(pty, receipt, undefined, false);
   const unchanged = () => {
     const now = screenPrompt();
@@ -905,7 +909,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
           if (!(error instanceof Refusal) || !plainClaudeNotice && (teamRequest || delivery)) throw error;
           if (!plainClaudeNotice) {
             receipt.result = result;
-            record({ kind: "answer", promptId: prompt.id, requestId: request.requestId,
+            record({ kind: "answer", promptId: prompt.id, requestId: reqId,
               option: { index: chosen.index, label: chosen.label }, text: false, result }, "host");
             return publicReceipt(receipt);
           }
@@ -916,12 +920,12 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
       if (receipt.state === "delivered" || !delivery) {
         if (delivery && result === "closed") closePrompt();
         record({
-          kind: "answer", promptId: prompt.id, requestId: request.requestId,
+          kind: "answer", promptId: prompt.id, requestId: reqId,
           option: { index: chosen.index, label: chosen.label }, text: typed, result,
         }, "host");
       }
       if (!delivery) {
-        const done = append("input-result", { requestId: request.requestId, state: "delivered", result });
+        const done = append("input-result", { requestId: reqId, state: "delivered", result });
         receipt.state = "delivered";
         receipt.seq = done.seq;
         receipt.result = result;
@@ -963,8 +967,9 @@ function validTeamPermissionExpansion(request: TeamPermissionExpansionRequest) {
 }
 
 function expandTeamPermission(request: TeamPermissionExpansionRequest): Receipt {
+  const reqId = request.requestId.toLowerCase();
   const digest = requestDigest(request);
-  const previous = receipts.get(request.requestId);
+  const previous = receipts.get(reqId);
   if (previous) {
     if (previous.digest !== digest) throw new Error("Request ID already belongs to different input");
     return publicReceipt(previous);
@@ -988,9 +993,11 @@ function validSessionPermissionAnswer(request: SessionPermissionAnswerRequest) {
 }
 
 async function answerSessionPermission(request: SessionPermissionAnswerRequest): Promise<Receipt & { result?: AnswerResult }> {
-  const { actor: _actor, leaseId: _leaseId, ...input } = request;
+  const reqId = request.requestId.toLowerCase();
+  const { actor: _actor, leaseId: _leaseId, ...rawInput } = request;
+  const input = { ...rawInput, requestId: reqId };
   const digest = createHash("sha256").update(JSON.stringify(input)).digest("hex");
-  const previous = receipts.get(request.requestId);
+  const previous = receipts.get(reqId);
   if (previous) {
     if (previous.digest !== digest) throw new Error("Request ID already belongs to different input");
     return publicReceipt(previous);
@@ -1034,13 +1041,13 @@ async function answerSessionPermission(request: SessionPermissionAnswerRequest):
   const keys = [...Array<string>(Math.abs(chosen.index - from)).fill(chosen.index > from ? "down" : "up"), "enter"];
   flush();
   const intent = append("input-intent", {
-    op: "session-permission-answer", requestId: request.requestId, promptId: prompt.id, option: chosen.index, keys,
+    op: "session-permission-answer", requestId: reqId, promptId: prompt.id, option: chosen.index, keys,
     ...(text !== undefined ? { text } : {}),
     delegation: { decisionId: request.decisionId, targetSessionId: request.targetSessionId, targetCwd: request.targetCwd,
       promptHash: request.promptHash, evidenceHash: request.evidenceHash },
   });
-  const receipt: StoredReceipt = { requestId: request.requestId, state: "uncertain", seq: intent.seq, digest };
-  receipts.set(request.requestId, receipt);
+  const receipt: StoredReceipt = { requestId: reqId, state: "uncertain", seq: intent.seq, digest };
+  receipts.set(reqId, receipt);
   const unchanged = () => {
     const now = screenPrompt();
     return now && hashOf(now.fingerprint) === prompt.hash ? now : null;

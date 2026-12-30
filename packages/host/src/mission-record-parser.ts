@@ -1,4 +1,5 @@
 import { TeamError } from "./team-workspace.js";
+import { isSealedReceiptsMap } from "./operation-receipt-helpers.js";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -87,7 +88,7 @@ export function parseStoredMission<T>(expectedId: string): (raw: unknown) => T {
     if (!isRecord(raw) || !isValidMission(raw.mission, expectedId)) invalidMissionRecord();
     if (
       typeof raw.fingerprint !== "string"
-      || !isStringRecord(raw.receipts)
+      || !isSealedReceiptsMap(raw.receipts)
       || typeof raw.folder !== "string"
       || !isRecordArray(raw.repos)
       || !isRecordArray(raw.attempts)

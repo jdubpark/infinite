@@ -68,7 +68,7 @@ test("the module registers once and creates its tables", () => {
     const version = reopened.read(db => db.get<{ version: number; read_version: number }>(
       "SELECT version, read_version FROM schema_modules WHERE name='blackboard'",
     ));
-    assert.deepEqual({ ...version }, { version: 3, read_version: 2 });
+    assert.deepEqual({ ...version }, { version: 4, read_version: 2 });
     reopened.close();
   } finally {
     f.close();

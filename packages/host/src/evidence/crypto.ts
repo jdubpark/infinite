@@ -8,7 +8,7 @@ export type EvidenceKeyPurpose = "row-encryption" | "blind-index" | "event-key" 
 const indexClasses = [
   "project", "task", "area", "goal", "mission", "model", "usage-record", "signal", "feature-map",
   "eval-commit", "eval-path", "eval-set", "feed-source", "feed-request", "feed-fingerprint",
-  "authority-scope", "provenance-entity", "run", "device",
+  "authority-scope", "provenance-entity", "run", "device", "effect-dedup", "operation-scope",
 ] as const;
 export type EvidenceIndexClass = typeof indexClasses[number];
 

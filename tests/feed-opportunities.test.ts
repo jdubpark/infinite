@@ -415,6 +415,7 @@ async function mountPhoneFeed(t: TestContext) {
   t.after(() => host.stop());
   page.setDefaultTimeout(6_000);
   const writes: FeedCreatePostRequest[] = [];
+  const operationLookups: string[] = [];
   const errors: string[] = [];
   page.on("pageerror", err => errors.push(err.message));
   let role: "owner" | "viewer" = "owner";
@@ -425,7 +426,14 @@ async function mountPhoneFeed(t: TestContext) {
     if (!url.pathname.startsWith("/api/")) return route.abort();
     const input = req.postDataJSON();
     const path = url.pathname.slice(4);
-    const { body, status } = await host.fetchApi(path + url.search, role, input);
+    const opHeader = req.headers()["x-infinite-operation-id"];
+    if (path.startsWith("/operations/")) operationLookups.push(path);
+    const { body, status } = await host.fetchApi(
+      path + url.search,
+      role,
+      input,
+      opHeader ? { "X-Infinite-Operation-Id": opHeader } : undefined,
+    );
     if (path === "/me") {
       body.projects[0].team = { checks: ["test"] };
       body.teams.enabled = body.goals.enabled = true;
@@ -462,7 +470,7 @@ async function mountPhoneFeed(t: TestContext) {
         && Array.from(document.querySelectorAll("div")).some(div => div.contains(button) && div.style.backgroundColor === paint.backgroundColor);
     }, feedColors[scheme]);
   }
-  return { host, page, button, open, chooseFeedAction, checkAppearance, errors, writes, asViewer: () => { role = "viewer"; } };
+  return { host, page, button, open, chooseFeedAction, checkAppearance, errors, writes, operationLookups, asViewer: () => { role = "viewer"; } };
 }
 
 test("Phone Spaces starts from a suggestion or typed topic, speaks the live transcript and lets viewers listen", { timeout: 40_000 }, async t => {
@@ -518,7 +526,7 @@ test("Phone Spaces starts from a suggestion or typed topic, speaks the live tran
 });
 
 test("Phone Feed previews work, restores a saved idea and retries a lost discussion receipt once", { timeout: 45_000 }, async t => {
-  const { host, page, button, open, chooseFeedAction, checkAppearance, errors, writes, asViewer } = await mountPhoneFeed(t);
+  const { host, page, button, open, chooseFeedAction, checkAppearance, errors, writes, operationLookups, asViewer } = await mountPhoneFeed(t);
   await page.emulateMedia({ colorScheme: "light" });
   await open();
   await checkAppearance("light");
@@ -559,8 +567,8 @@ test("Phone Feed previews work, restores a saved idea and retries a lost discuss
   await button("Reply").click();
   await page.getByRole("dialog").getByRole("button", { name: "Retry" }).click();
   await page.getByRole("dialog").waitFor({ state: "hidden" });
-  assert.equal(writes.length, 2);
-  assert.deepEqual(writes[0], writes[1]);
+  assert.equal(writes.length, 1);
+  assert.ok(operationLookups.some(path => path.startsWith(`/operations/feed-post/${writes[0]!.requestId}/${writes[0]!.requestId}`)));
   assert.equal(writes[0].dispatchMode, "broadcast");
   assert.ok(writes[0].opportunityId);
   const replies = host.feed.store.recentPosts(100).filter(post => post.parentId === writes[0].replyToId);

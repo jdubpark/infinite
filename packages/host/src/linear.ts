@@ -12,6 +12,7 @@ import type { LinearBridgeStatus, LinearIssueView, LinearLimitView, LinearTracki
 import { unsealWith, writeSealed } from "./vault.js";
 import { recommendationLine } from "./question-recommendation.js";
 import { markdownNormalized } from "./linear-markdown.js";
+import type { WorkChangeBus } from "./work-change-bus.js";
 
 const endpoint = "https://api.linear.app/graphql";
 const freshnessMs = 30000;
@@ -44,7 +45,7 @@ type Stored = {
   attempted: boolean; issue?: Issue; baseline?: string; checkedAt?: string;
   blocked?: string; error?: string; failures: number; retryAt: number;
   terminal: boolean; comments: Record<string, Comment>; deliveredComments?: string[];
-  label?: "add" | "added" | "remove"; labelVersion?: number; labelFailures?: number; labelRetryAt?: number; labelProviderRetryAt?: number;
+  label?: "add" | "added" | "remove"; labelVersion?: number; labelAttemptedVersion?: number; labelFailures?: number; labelRetryAt?: number; labelProviderRetryAt?: number;
   retitle?: string; retitleFailures?: number; retitleRetryAt?: number;
   retitleWanted?: string;
   retitleSent?: { id: string; title: string }[];
@@ -94,6 +95,7 @@ function parseStoredLinear(expectedRecordKey: string): (raw: unknown) => Stored 
       || (raw.deliveredComments !== undefined && (!Array.isArray(raw.deliveredComments) || !raw.deliveredComments.every(x => typeof x === "string")))
       || (raw.label !== undefined && raw.label !== "add" && raw.label !== "added" && raw.label !== "remove")
       || (raw.labelVersion !== undefined && (typeof raw.labelVersion !== "number" || !Number.isSafeInteger(raw.labelVersion) || raw.labelVersion < 0))
+      || (raw.labelAttemptedVersion !== undefined && (typeof raw.labelAttemptedVersion !== "number" || !Number.isSafeInteger(raw.labelAttemptedVersion) || raw.labelAttemptedVersion < 0))
       || (raw.labelFailures !== undefined && (typeof raw.labelFailures !== "number" || !Number.isSafeInteger(raw.labelFailures) || raw.labelFailures < 0))
       || (raw.labelRetryAt !== undefined && (typeof raw.labelRetryAt !== "number" || !Number.isFinite(raw.labelRetryAt) || raw.labelRetryAt < 0))
       || (raw.labelProviderRetryAt !== undefined && (typeof raw.labelProviderRetryAt !== "number" || !Number.isFinite(raw.labelProviderRetryAt) || raw.labelProviderRetryAt < 0))
@@ -152,6 +154,8 @@ export class LinearService {
   private limitStreak = 0;
   private recovering = false;
   private probe?: Promise<void>;
+  private unsubscribeBus?: () => void;
+  private wakeScheduled = false;
 
   constructor(private readonly config: Config, private readonly key: Buffer) {
     this.directory = join(config.stateDir, "linear");
@@ -164,12 +168,29 @@ export class LinearService {
     }
   }
 
+  useChangeBus(bus: WorkChangeBus) {
+    this.unsubscribeBus?.();
+    this.unsubscribeBus = bus.subscribe(() => { this.wakePump(); }, { kinds: ["team", "goal"] });
+  }
+
+  private wakePump() {
+    if (!this.timer || this.closed || this.pumping || this.wakeScheduled || Date.now() < this.retryUntil) return;
+    this.wakeScheduled = true;
+    queueMicrotask(() => {
+      this.wakeScheduled = false;
+      if (!this.timer || this.closed || this.pumping || Date.now() < this.retryUntil) return;
+      this.pumping = true;
+      void this.pump().catch(() => {}).finally(() => { this.pumping = false; });
+    });
+  }
+
   private save(stored: Stored) {
     if (this.closed) return;
     const recordKey = keyOf(stored.kind, stored.id), fingerprint = hash(stored);
     if (this.saved.get(recordKey) === fingerprint) return;
     writeSealed(join(this.directory, `${stored.kind}-${stored.id}.sealed`), this.key, `linear:${recordKey}`, stored);
     this.saved.set(recordKey, fingerprint);
+    this.wakePump();
   }
   private clock(stored: Stored) { return this.fresh.get(keyOf(stored.kind, stored.id))!; }
   private force(stored: Stored) { this.clock(stored).requested++; }
@@ -369,7 +390,7 @@ export class LinearService {
     };
     this.timer = setInterval(tick, 500); this.timer.unref(); tick();
   }
-  close() { this.closed = true; if (this.timer) clearInterval(this.timer); for (const request of this.requests) request.abort(); }
+  close() { this.closed = true; this.unsubscribeBus?.(); this.unsubscribeBus = undefined; if (this.timer) clearInterval(this.timer); for (const request of this.requests) request.abort(); }
   private failure(stored: Stored, error: unknown) {
     if (this.closed) return;
     stored.failures++; stored.error = new LinearFailure().message;
@@ -537,6 +558,23 @@ export class LinearService {
     this.accept(stored, updated, generation);
     stored.retitleSent = stored.retitleSent?.filter(value => value.id !== attempt.id); this.save(stored);
   }
+  private async issueHasBlockedLabel(issueId: string, expectedLabelId?: string): Promise<boolean> {
+    const data = await this.graphql(
+      "InfiniteLinearIssueLabels",
+      "query InfiniteLinearIssueLabels($id: String!) { issue(id: $id) { labels { nodes { id name } } } }",
+      { id: issueId },
+      false,
+    );
+    const parsed = z.object({
+      labels: z.object({
+        nodes: z.array(z.object({ id: z.uuid(), name: z.string().max(200) })).max(100),
+      }),
+    }).parse(data.issue);
+    return parsed.labels.nodes.some(node =>
+      (expectedLabelId !== undefined && node.id === expectedLabelId)
+      || node.name.toLowerCase() === BLOCKED_LABEL.toLowerCase());
+  }
+
   private async applyLabel(stored: Stored, intent: "add" | "remove", version: number) {
     const adding = intent === "add", teamId = stored.issue!.team.id, cached = this.labels.has(teamId);
     const current = () => stored.label === intent && (stored.labelVersion ?? 0) === version;
@@ -545,9 +583,32 @@ export class LinearService {
       const data = await this.graphql(operation, `mutation ${operation}($id: String!, $labelId: String!) { ${mutation}(id: $id, labelId: $labelId) { success } }`, { id: stored.issue!.id, labelId }, false);
       z.object({ success: z.literal(true) }).parse(data[mutation]);
     };
+    const settle = () => {
+      if (!current()) return;
+      stored.label = adding ? "added" : undefined;
+      stored.labelAttemptedVersion = undefined;
+      stored.labelFailures = 0;
+      stored.labelRetryAt = 0;
+      if ((stored.labelProviderRetryAt ?? 0) <= Date.now()) stored.labelProviderRetryAt = undefined;
+      this.save(stored);
+    };
+    const reconcileMembership = async (expectedLabelId?: string): Promise<boolean> => {
+      const hasBlocked = await this.issueHasBlockedLabel(stored.issue!.id, expectedLabelId);
+      if (this.closed || !current()) return true;
+      if ((adding && hasBlocked) || (!adding && !hasBlocked)) {
+        settle();
+        return true;
+      }
+      return false;
+    };
+    if (stored.labelAttemptedVersion === version && await reconcileMembership(this.labels.get(teamId))) {
+      return;
+    }
     let labelId = await this.blockedLabel(teamId, adding);
     if (this.closed || !current()) return;
     if (labelId) {
+      stored.labelAttemptedVersion = version;
+      this.save(stored);
       try { await change(labelId); }
       catch (error) {
         if (error instanceof LinearFailure && error.retryAfterMs > 0) throw error;
@@ -556,14 +617,16 @@ export class LinearService {
         if (!cached || this.closed) throw error;
         labelId = await this.blockedLabel(teamId, adding);
         if (this.closed || !current()) return;
-        if (labelId) await change(labelId);
+        if (await reconcileMembership(labelId)) return;
+        if (labelId) {
+          stored.labelAttemptedVersion = version;
+          this.save(stored);
+          await change(labelId);
+        }
       }
       if (this.closed || !current()) return;
     }
-    if (!current()) return;
-    stored.label = adding ? "added" : undefined; stored.labelFailures = 0; stored.labelRetryAt = 0;
-    if ((stored.labelProviderRetryAt ?? 0) <= Date.now()) stored.labelProviderRetryAt = undefined;
-    this.save(stored);
+    settle();
   }
   private async blockedLabel(teamId: string, create: boolean) {
     const cached = this.labels.get(teamId);

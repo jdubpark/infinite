@@ -888,6 +888,7 @@ export class AuthorityCoordinator implements ProvenanceAuthorityView {
     }
 
     for (const ref of stamp.scopes) {
+      if (options.ignoreHaltEpoch && ref.kind === "project-halt") continue;
       const resolved = this.resolveScope({ kind: ref.kind, scopeId: ref.scopeId });
       if (!resolved.ok) {
         return {

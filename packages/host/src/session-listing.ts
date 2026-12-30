@@ -2,6 +2,7 @@ import { readFileSync, statSync } from "node:fs";
 import { applyLifecycle, initialAttention, oneShotPermissionOption, PROVIDER_NAMES, type Attention, type Prompt } from "@infinite/attention";
 import { TEAM_ROLE_VALUES } from "./team-role.js";
 import { teamCommandSchema, teamLineupSchema, teamModelProfileSchema, teamProjectSchema } from "./team-types.js";
+import { isSealedReceiptsMap, type SealedReceiptsMap } from "./operation-receipt-helpers.js";
 import { EXECUTION_IDENTITIES, SESSION_PURPOSES, sessionHeadlessSchema, sessionRuntimeSchema, type Session, type WorkerState } from "./types.js";
 
 export function withPromptOwner<T extends { attention: Attention }>(state: T, provider: Session["provider"]): T {
@@ -36,6 +37,7 @@ export function withDefaultAttention(state: Omit<WorkerState, "attention"> & { a
 export interface StoredSession {
   session: Session;
   fingerprint: string;
+  receipts?: SealedReceiptsMap;
 }
 
 const PROVIDERS = new Set(Object.keys(PROVIDER_NAMES));
@@ -221,9 +223,13 @@ export function parseStoredSession(expectedId: string): (raw: unknown) => Stored
     if (!isValidSession(session, expectedId)) {
       invalidSessionMetadata();
     }
+    if (raw.receipts !== undefined && !isSealedReceiptsMap(raw.receipts)) {
+      invalidSessionMetadata();
+    }
     return {
       session: session as unknown as Session,
       fingerprint: raw.fingerprint,
+      ...(raw.receipts ? { receipts: raw.receipts as SealedReceiptsMap } : {}),
     };
   };
 }

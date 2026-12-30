@@ -20,6 +20,9 @@ public struct RemoteHandshake {
         hello = .object(["type": .string("hello"), "version": .number(1), "machineId": .string(machineID), "nonce": .string(random.hex), "proof": .string(Data(proof).hex)])
     }
     public func accept(_ welcome: JSON, pinnedMachineID: String? = nil) throws -> RemoteCipher {
+        if welcome.object.count == 2, welcome["type"].string == "refused", welcome["version"].int == 1 {
+            throw DesktopError("This machine does not recognize this device key. Pair this device again.", code: "device-refused", status: 401)
+        }
         let serverID = welcome["machineId"].string
         guard welcome.object.count == 5, welcome["type"].string == "welcome", welcome["version"].int == 1,
               UUID(uuidString: serverID) != nil, welcome["nonce"].string.count == 64,

@@ -209,6 +209,14 @@ function parseStoredTeam(expectedId: string): (raw: unknown) => Stored {
       || !isOptionalRecordWithTimestamp(run.assessment, "at")
       || !isOptionalRecord(run.blackboard) || !isOptionalRecord(run.linear)
       || (run.publication !== undefined && !(isRecordWithTimestamps(run.publication, "publishedAt") && isOptionalRecordWithTimestamp(run.publication.failure, "at")))
+      || (run.publicationIntent !== undefined && !(isRecordWithTimestamps(run.publicationIntent, "startedAt")
+        && typeof run.publicationIntent.operationId === "string"
+        && typeof run.publicationIntent.repository === "string"
+        && typeof run.publicationIntent.branch === "string"
+        && typeof run.publicationIntent.commit === "string"
+        && (run.publicationIntent.expectedRemoteCommit === undefined
+          || run.publicationIntent.expectedRemoteCommit === null
+          || typeof run.publicationIntent.expectedRemoteCommit === "string")))
       || (run.recovery !== undefined && !(isRecord(run.recovery) && isRecordWithTimestamps(run.recovery.source, "at") && typeof run.recovery.source.reason === "string"))
       || (raw.pending !== undefined && !isValidPending(raw.pending))
       || ![raw.census, raw.verificationRecovery, raw.memberPromptSections, raw.readFindings, raw.readSpecs].every(isOptionalRecord)

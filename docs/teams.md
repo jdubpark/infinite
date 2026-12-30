@@ -2338,7 +2338,9 @@ save. Paused,
 ready-for-review, no-opportunity, limit-reached, and achieved goals do not expire
 under this rule.
 
-A reviewed cycle supplies the next cycle's source commit. The host checks that
+A reviewed cycle supplies the next cycle's source commit. It is the latest
+reviewed cycle, except in a standing goal that starts from its best cycle (see
+[Where a cycle starts](#where-a-cycle-starts)). The host checks that
 the earlier workspace still matches that recorded head before cloning it.
 Unreviewed or failed changes do not become the next cycle's base, and the
 original project checkout remains unchanged. A conflict or an
@@ -2882,13 +2884,13 @@ When the goal settles a cycle at a reviewed head, it also copies at most 8 bound
 
 **What a number means.** The host observed that a configured check ran at the head, passed, and printed the line. It does not establish that the quantity was measured or that the name means what it says. The check runs on the head the team wrote, so the team's code decides what it prints. Read a curve as what the checks reported, not as evidence of an outcome. A closer number only keeps a standing goal from counting a failure. It never makes a criterion `met` or a goal `achieved`.
 
-**Rollback.** An older host loads both holders without a schema and writes them back whole, so it keeps the two fields and ignores them. Its clients have no curve route. In the other direction, this version reads `checkObservations` and `metrics` only in the exact shape it writes. A value of any other shape, such as a later release's, is left as stored: a passed check records no numbers over it, the goal neither prunes nor replaces it, and the curve reads empty. That keeps the later release's history across a rollback to this one, with two limits. A run whose stored numbers this version cannot read counts as a run without numbers, so a goal that settles it again removes its entry for that run. A value in this version's shape is treated as its own, also when it holds more than this version keeps: the run's numbers are cut to 64 and the goal's entries to 50. An older host also keeps and ignores `bestGaps`. It does not repeat the check of a failed run before the next launch. Before a rollback, pause each running finite goal whose newest cycle has `class: "failed"`, and inspect that cycle's run before you resume the goal.
+**Rollback.** An older host loads both holders without a schema and writes them back whole, so it keeps the two fields and ignores them. Its clients have no curve route. In the other direction, this version reads `checkObservations` and `metrics` only in the exact shape it writes. A value of any other shape, such as a later release's, is left as stored: a passed check records no numbers over it, the goal neither prunes nor replaces it, and the curve reads empty. That keeps the later release's history across a rollback to this one, with two limits. A run whose stored numbers this version cannot read counts as a run without numbers, so a goal that settles it again removes its entry for that run. A value in this version's shape is treated as its own, also when it holds more than this version keeps: the run's numbers are cut to 64 and the goal's entries to 50. An older host also keeps and ignores `bestGaps`. A host from before `standing.base` starts every cycle from the latest reviewed one and keeps `best` as it was, so after an update the goal can go on from the cycle that was best before the rollback. It does not repeat the check of a failed run before the next launch. Before a rollback, pause each running finite goal whose newest cycle has `class: "failed"`, and inspect that cycle's run before you resume the goal.
 
 ### Standing objectives
 
 A goal can be a standing objective. It runs one cycle after another on a
 cadence and has no cycle limit. Create it with
-`standing: { shape: "objective", cadenceMinutes, wakeOn }`. The project must be
+`standing: { shape: "objective", cadenceMinutes, wakeOn, base }`. The project must be
 autonomous: a supervised project refuses it with `standing-requires-autonomy`.
 A routine cannot start a standing goal, and a standing goal refuses `maxRuns`.
 Every cycle passes the whole objective, so a standing goal's objective must fit
@@ -2906,7 +2908,8 @@ screen shows when the next cycle starts, or that it is due.
 
 From the terminal, `infinite goal start "SENTENCE" --every MINUTES` creates a
 standing goal in the repository bound to the current directory, or in the one
-that `--project` names. `--wake KIND,...` sets `wakeOn`. The command prints the
+that `--project` names. `--wake KIND,...` sets `wakeOn`, and `--base best` sets
+`base`. The command prints the
 host's reason when the project is supervised, and after a start it prints the
 daily and weekly spend ceilings or says that none is set. `infinite goal status`,
 `steer`, `pause`, `resume`, `cancel`, `extend` and `outcome` control the goal over
@@ -2938,7 +2941,7 @@ When a cycle's members have stopped, the host records its `class`:
 
 | Class | The cycle ended | Effect |
 | --- | --- | --- |
-| `reviewed` | `ready-for-review`, or `merged` with a validated baseline | It is the parent of the next cycle |
+| `reviewed` | `ready-for-review`, or `merged` with a validated baseline | It is the parent of the next cycle, unless the goal starts from an earlier best cycle |
 | `no-change` | `no-change` | Normal. The next cycle starts from the same parent |
 | `failed` | Blocked, or stopped at its time or attempt limit | Counts toward the failure stop |
 | `excluded` | Owner pause or cancel, a provider limit with no fallback, or a time stop while the spend fuse was open | Counts neither way |
@@ -2978,12 +2981,72 @@ starts no cycle. While Linear tracking holds new work, the goal also stays
 `running` and starts no cycle, and shows the tracking reason (see
 [Linear tracking](#linear-tracking)).
 
-The goal record keeps the newest 50 cycles and the parent of the next cycle.
-Older cycles fold into `cycleTotals` (a count per class), `foldedUsage`, and
-`foldedMembers`, so the goal's usage and attempt totals still cover every
-cycle. While the goal is live, workspace retention keeps only the active cycle's
-run and the next cycle's parent; older runs follow the normal retention
-windows. Each cycle receives the 16 newest reviewed cycles as previous work.
+The goal record keeps the newest 50 cycles, the latest reviewed cycle, and the
+cycle in `best`. Older cycles fold into
+`cycleTotals` (a count per class), `foldedUsage`, and `foldedMembers`, so the goal's usage and attempt totals still cover every
+cycle. While the goal is live, workspace retention keeps the active cycle's run,
+the latest reviewed cycle's run, and the run in `best`. Older runs follow
+the normal retention windows. Each cycle receives the 16 newest reviewed cycles
+as previous work.
+
+#### Where a cycle starts
+
+`standing.base` names the reviewed cycle whose commit the next cycle starts
+from. The owner sets it when the goal is created, and it does not change later.
+
+- `latest`, or no value: the latest reviewed cycle. A cycle that passed review
+  and made the owner's number worse is then the base of every later cycle.
+- `best`: the reviewed cycle whose trusted value is closest to the bound. A
+  trusted value has the same proof as a closer number: a receipt that agrees with
+  it, pins that hold at the cycle's head, and the present definition of the
+  criterion. The distance is 0 for every value inside the bound, and the newer
+  cycle wins a tie. Among the cycles that meet the bound, the newest one is
+  therefore the base. A register pass that finishes after its cycle settled still
+  counts while that cycle is the latest reviewed one. After that, workspace
+  retention no longer keeps its run, so it cannot become the base.
+
+The goal's holder keeps that cycle in `best`: the criterion, the digest of its
+definition, the distance, and the run. Only a goal with `best` has the field. A
+cycle can take it only while the goal has exactly one active metric criterion.
+
+The host proves the value again each time it chooses the base. The next cycle
+starts from the latest reviewed cycle, and the goal records one event with the
+reason, when one of these is true of an older best cycle:
+
+- The project has a delivery policy, or a later reviewed cycle has no
+  `startedFrom`. The base branch can then hold work that the older cycle does not
+  contain.
+- The goal no longer lists the cycle, because an older host version folded it.
+- The metric criterion changed, or the goal no longer has exactly one.
+- The run's review, receipt, pins or number no longer give the same distance.
+- The run's workspace is gone.
+
+The goal then forgets that cycle. The next cycle that settles with a trusted
+value takes its place, also when the value is worse.
+
+A project with a delivery policy refuses `best` at creation with
+`best-base-delivery`, for the modes `merge` and `pr`. The host cannot see every
+merge that the owner makes by hand. When you merge a cycle yourself, a later
+cycle that started from an older commit does not contain it, and no later cycle
+of that goal takes the base branch in. To go on from the base branch, start a new
+goal.
+
+When the previous work of a cycle lists a reviewed cycle whose changes are not
+in the checkout, it begins with one line. The line names the cycle that the
+checkout starts from and each listed cycle that is missing from it. A cycle that
+was left behind once stays named in every later start that does not contain it.
+A cycle whose run made no commit of its own is never missing. The line gives no
+value, bound or reason.
+
+Each cycle of a goal with `best` records in `startedFrom` the number of the cycle
+that it started from. A cycle that ran under a delivery policy or on an older
+host version does not have the field, because the host does not know what the
+base branch in it holds. The line says nothing about a cycle that is older than
+such a cycle, or than a folded cycle, when the checkout descends from that one.
+
+Between cycles, the goal's read has `nextBase` with the cycle number and the
+reason, for a goal whose base is `best`. `infinite goal status` prints it. The
+list of goals does not have it.
 
 #### Wake on signals
 
@@ -5009,16 +5072,20 @@ use the limits above. Legacy creation requests may include `parallelism`, but
 it does not select worker capacity.
 Optional `standing` makes the goal a standing objective (see
 [Standing objectives](#standing-objectives)):
-`{ shape: "objective", cadenceMinutes, wakeOn }`, with `cadenceMinutes`
-30–10,080 (default 1,440) and `wakeOn` holding one to five distinct signal
-kinds. A standing request must omit `maxRuns`. In a supervised project it
+`{ shape: "objective", cadenceMinutes, wakeOn, base }`, with `cadenceMinutes`
+30–10,080 (default 1,440), `wakeOn` holding one to five distinct signal
+kinds, and `base` as `latest` (the default) or `best`. `best` returns `409` with
+`code: "best-base-delivery"` in a project with a delivery policy. A
+standing request must omit `maxRuns`. In a supervised project it
 returns `409` with `code: "standing-requires-autonomy"`; an objective over
 24,000 bytes returns `400` with `code: "standing-objective-too-large"`. A standing goal record
 adds `reasonCode` (`supervised-mode`, `repeated-failures`, or
 `external-operation`), `failedCycles`, `cycleTotals`, `foldedUsage`,
 `foldedMembers`, `signalCursor`, `pendingWake`, and, between cycles, the
-computed `nextCycleAt`. A paused goal, also one the owner's halt paused, has no
-`nextCycleAt` until it resumes. Its cycles add `class`, `settledAt`, `lineup`,
+computed `nextCycleAt` and, for base `best` and only in the read of one goal,
+`nextBase` (`cycle` and `reason`). A
+paused goal, also one the owner's halt paused, has neither until it resumes. Its
+cycles add `class`, `settledAt`, `lineup`,
 `deadlineStop`, and `wake`. A finite goal's cycle has `class: "failed"`,
 without `settledAt`, when the host counted its failure and the goal went on. Its
 other cycles have no `class`.

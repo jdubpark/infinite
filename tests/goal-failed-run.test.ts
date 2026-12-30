@@ -61,6 +61,7 @@ const CASES: readonly Case[] = [
   { name: "a delivery agent of an earlier revision asked for a repair", extra: { revision: 2, members: [...members("stopped", "delivery"), ...members("stopped")] } },
   { name: "a permission answer may have been sent", extra: fields({ permissionDecisions: [{ status: "uncertain" }] }) },
   { name: "a permission request went to the owner", extra: fields({ permissionDecisions: [{ status: "escalated" }] }) },
+  { name: "an answer of the permission agent may have been sent", extra: fields({ permissionAgentDecisions: [{ result: "undeliverable", delivery: "uncertain" }] }) },
   { name: "a reported merge is not validated", extra: fields({ deliveryReceipt: { revision: 1 } }) },
   { name: "the head did not reach GitHub", extra: unpublished },
   { name: "the run's Linear issue changed", extra: fields({ linear: { status: "blocked", reason: refused } }), reason: refused },
@@ -78,7 +79,8 @@ test("a failed run ends its goal as before when any item of the allow list does 
     f.teams.settle(first, item.status ?? "blocked", { reason: failed, blockCode: "repair-limit", ...item.extra }, item.members ?? 1);
   }
   for (const { blockCode, id, first } of controls) {
-    f.block(first, { blockCode, ...fields({ permissionDecisions: [{ status: "answered" }, { status: "stale" }] }) });
+    f.block(first, { blockCode, ...fields({ permissionDecisions: [{ status: "answered" }, { status: "stale" }],
+      permissionAgentDecisions: [{ result: "allowed", delivery: "receipt" }, { result: "stale", delivery: "refusal" }, { result: "owner" }] }) });
     await f.run(id, 2);
     assert.equal(f.service().get(id).cycles[0]!.class, "failed", blockCode);
   }

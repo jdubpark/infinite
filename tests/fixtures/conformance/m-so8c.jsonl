@@ -1,0 +1,3 @@
+{"schemaVersion":1,"seq":1,"machine":"sprite-ownership","entity":"sess-m8c","kind":"sprite.input-intent","source":"product","payload":{"epoch":1,"final":true,"requestId":"in-x"}}
+{"schemaVersion":1,"seq":2,"machine":"sprite-ownership","entity":"sess-m8c","kind":"sprite.input-send","source":"product","payload":{"epoch":1,"frame":3,"requestId":"in-x"}}
+{"schemaVersion":1,"seq":3,"machine":"sprite-ownership","entity":"sess-m8c","kind":"sprite.input-replay","source":"product","payload":{"lastOut":12,"replayed":true,"requestId":"in-x","screenCursor":11}}

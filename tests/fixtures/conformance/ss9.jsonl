@@ -1,0 +1,9 @@
+{"schemaVersion":1,"seq":1,"machine":"sprite-ownership","entity":"sess-0009","kind":"sprite.input-intent","source":"product","payload":{"epoch":1,"final":true,"requestId":"in-1"}}
+{"schemaVersion":1,"seq":2,"machine":"sprite-ownership","entity":"sess-0009","kind":"sprite.input-send","source":"product","payload":{"epoch":1,"frame":5,"requestId":"in-1"}}
+{"schemaVersion":1,"seq":3,"machine":"sprite-ownership","entity":"sess-0009","kind":"sprite.input-result","source":"product","payload":{"frame":5,"requestId":"in-1","retired":false,"state":"uncertain"}}
+{"schemaVersion":1,"seq":4,"machine":"host","entity":"host","kind":"host.crash","source":"harness","payload":{"point":"after-input-intent"}}
+{"schemaVersion":1,"seq":5,"machine":"host","entity":"host","kind":"host.restart","source":"harness","payload":{}}
+{"schemaVersion":1,"seq":6,"machine":"sprite-ownership","entity":"sess-0009","kind":"sprite.runner-observed","source":"harness","payload":{"lastApplied":4,"lastOut":10}}
+{"schemaVersion":1,"seq":7,"machine":"sprite-ownership","entity":"sess-0009","kind":"sprite.input-restored","source":"product","payload":{"final":true,"frame":5,"requestId":"in-1","state":"uncertain"}}
+{"schemaVersion":1,"seq":8,"machine":"sprite-ownership","entity":"sess-0009","kind":"sprite.input-result","source":"product","payload":{"frame":5,"requestId":"in-1","retired":true,"state":"uncertain"}}
+{"schemaVersion":1,"seq":9,"machine":"sprite-ownership","entity":"sess-0009","kind":"sprite.input-welcome","source":"product","payload":{"final":true,"frame":5,"lastApplied":4,"requestId":"in-1","retired":true,"state":"uncertain"}}

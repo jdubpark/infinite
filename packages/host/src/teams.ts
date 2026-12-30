@@ -78,8 +78,8 @@ import { TeamVerdicts, type VerdictState } from "./team-verdicts.js";
 import type { DeliveryFact } from "./verdict-types.js";
 import { SpriteMemberWork } from "./sprites/member-work.js";
 import type { SpritesService } from "./sprites/service.js";
-export { TeamError } from "./team-workspace.js";
-export { changeIndex } from "./team-changes.js";
+import type { ConformanceTracer } from "./conformance/trace.js";
+export { TeamError } from "./team-workspace.js"; export { changeIndex } from "./team-changes.js";
 
 export type Mutation = { requestId: string; revision: number; text: string };
 export type VerificationMutation = TeamVerificationReconcile;
@@ -99,7 +99,7 @@ export type TeamServiceOptions = {
   volumeUsage?: (path: string) => Promise<VolumeUsage>;
   events?: EventOutbox;
   entries?: Blackboard;
-  capture?: CaptureSink; memory?: (run: TeamRun) => string | undefined;
+  capture?: CaptureSink; memory?: (run: TeamRun) => string | undefined; tracer?: ConformanceTracer;
   delivery?: (runId: string, head: string, since: string) => DeliveryFact | undefined; replayLaunchGate?: ReplayLaunchGate;
   sprites?: SpritesService;
 };
@@ -561,7 +561,7 @@ export class TeamService {
       assertRunPath: (stored, path, create) => service.assertRunPath(stored, path, create),
       assertBudget: (run, addingMember) => service.assertBudget(run, addingMember),
       block: (stored, error, sourceMember) => service.block(stored, error, sourceMember),
-      get linear() { return service.linear; }, get removingRuns() { return service.removingRuns; }, get sprites() { return service.options?.sprites; },
+      get linear() { return service.linear; }, get removingRuns() { return service.removingRuns; }, get sprites() { return service.options?.sprites; }, get options() { return service.options; },
       confirmed: id => service.confirmed(id), replay: (stored, operation, body) => service.replay(stored, operation, body),
       mutation: (stored, operation, body) => service.mutation(stored, operation, body), view: stored => service.view(stored),
       emit: (stored, kind, keyParts, ids, data) => service.emit(stored, kind, keyParts, ids, data),
@@ -790,7 +790,7 @@ export class TeamService {
   }
   private recorderOf(...args: Parameters<TeamOperations["recorderOf"]>) { return this.operations.recorderOf(...args); }
   private replaceCheck(...args: Parameters<TeamOperations["replaceCheck"]>) { return this.operations.replaceCheck(...args); }
-  private operation<T>(stored: Stored, kind: NonNullable<Stored["pending"]>["kind"], perform: (signal: AbortSignal) => Promise<T>, complete: (value: T) => void, sourceMember?: TeamMember, sourceWorkspace?: "member" | "integration") {
+  private operation<T>(stored: Stored, kind: NonNullable<Stored["pending"]>["kind"], perform: (signal: AbortSignal) => Promise<T>, complete: (value: T) => void | (() => void), sourceMember?: TeamMember, sourceWorkspace?: "member" | "integration") {
     return this.operations.operation(stored, kind, kind === "result" ? this.memberWork.result(stored, sourceMember, perform) : perform, complete, sourceMember, sourceWorkspace);
   }
   private block(...args: Parameters<TeamOperations["block"]>) { return this.operations.block(...args); }

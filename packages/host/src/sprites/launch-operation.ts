@@ -1,3 +1,4 @@
+import type { ConformanceTracer } from "../conformance/trace.js";
 import { retrySprite, SpritesHttpError } from "./api.js";
 import { GoldenBuildError } from "./golden-recipe.js";
 import { memberCommands, SpriteLockdownError, unlockFork } from "./guest-boot.js";
@@ -20,6 +21,7 @@ export interface LaunchOptions {
   onLockdownFailure?: (owner: LaunchOwner, name: string) => void;
   startedTimeoutMs?: number;
   smoke?: true;
+  tracer?: ConformanceTracer;
 }
 
 export type LaunchResult =

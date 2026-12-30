@@ -1,3 +1,4 @@
+import { NOOP_TRACER } from "./conformance/trace.js";
 import { randomUUID } from "node:crypto";
 import { captureWitnessDescendants } from "./host-processes.js";
 import { extendWitness, hostProcesses, liveWitness, newWitness, recordCommand, WITNESS_LIMIT } from "./process-census.js";
@@ -140,7 +141,7 @@ export class TeamOperations {
       this.host.save(stored);
     });
   }
-  operation<T>(stored: Stored, kind: NonNullable<Stored["pending"]>["kind"], perform: (signal: AbortSignal) => Promise<T>, complete: (value: T) => void,
+  operation<T>(stored: Stored, kind: NonNullable<Stored["pending"]>["kind"], perform: (signal: AbortSignal) => Promise<T>, complete: (value: T) => void | (() => void),
     sourceMember?: TeamMember, sourceWorkspace: "member" | "integration" = "member", search?: PendingOperation["search"]) {
     if (stored.pending) throw new TeamError(409, "team-operation-running", "A team workspace operation is already running.");
     if ((kind === "gate") !== (search?.effect === "gate") ||
@@ -176,11 +177,16 @@ export class TeamOperations {
       if (stored.run.stopReason) { this.block(stored, new TeamError(409, "goal-budget-exhausted", "The goal exhausted its execution budget.")); return; }
       const held = ["paused", "cancelled", "blocked"].includes(stored.run.status) ? stored.run.status : undefined;
       stored.pending = undefined;
+      let afterSave: (() => void) | undefined;
       try {
-        if (!search || (!held && !stored.halt && !controller.signal.aborted && pending.revision === stored.run.revision)) complete(value);
+        if (!search || (!held && !stored.halt && !controller.signal.aborted && pending.revision === stored.run.revision)) {
+          const hook = complete(value);
+          if (typeof hook === "function") afterSave = hook;
+        }
       } catch (error) { this.block(stored, error); }
       if (held) stored.run.status = held;
       this.host.save(stored);
+      afterSave?.();
     });
     }, error => this.host.enqueue(stored.run.id, async () => {
       if (this.host.closed || stored.pending !== pending) return;
@@ -275,6 +281,10 @@ export class TeamOperations {
         : error instanceof TeamError ? error.message : genericOperationFailureReason;
     if (this.host.options?.events) stored.ledgerBlockSource = sourceMember?.memberId ?? pending?.source?.memberId;
     this.host.event(stored, stored.run.reason); this.host.save(stored); this.trackBlocked(stored);
+    if (code === "delivery-reconciliation-required" || code === "delivery-recovery-exhausted" || code === "relay-publication-refused") {
+      const tracer = this.host.options?.tracer ?? NOOP_TRACER;
+      if (tracer.enabled) tracer.record("git-delivery", stored.run.id, "git.blocked", { code });
+    }
   }
   trackBlocked(stored: Stored) {
     if (stored.run.status === "blocked") this.host.linear?.updateTeam(stored.run, stored.run.linearTracking === true, this.host.canResume(stored));

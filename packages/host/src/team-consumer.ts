@@ -31,7 +31,9 @@ import { evaluateAutonomousQuestion } from "./autonomous-questions.js";
 import { integrationGauge } from "./outcome-gauges.js";
 import { extractFindingCitations, resolveTaskFindingRefs, verifyFindingCitations } from "./outcome-findings.js";
 import type { TeamReplay } from "./team-replay.js";
-import { sameModel } from "./permission-families.js";
+import { armSeam, NOOP_TRACER } from "./conformance/trace.js";
+import { pullRequestNumber } from "./team-delivery-gate.js";
+import { familyOf, sameModel } from "./permission-families.js";
 import type { TeamIntent } from "./team-intent.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
 import { deniedReadCredentials, readStepTaskId, type ReadPoolAdmitResult, type TeamReadPool } from "./team-read-pool.js";
@@ -72,7 +74,7 @@ export type ConsumerHost = RelayPermissionHost & Pick<TeamKernel, "records" | "c
   linkReplacement(stored: Stored, next: TeamMember, previous: TeamMember, cause: ReplacementCause): void;
   prepareMember(stored: Stored, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, onPrepared?: (member: TeamMember) => void, pinnedProfile?: TeamModelProfile): void;
   assertDelivery(stored: Stored): void;
-  queueDeliveryRetryAfterEvidence(stored: Stored, member: TeamMember, report: DeliveryReconciliationReport): void;
+  queueDeliveryRetryAfterEvidence(stored: Stored, member: TeamMember, report: DeliveryReconciliationReport): boolean;
   memberProfile(run: TeamRun, role: TeamMember["role"], task?: TeamTask | TeamScout): TeamModelProfile | undefined;
   captureApproved(stored: Stored, reviewedHead: string): void;
   captureIntegrated(stored: Stored, member: TeamMember, task: TeamTask, commit: string, head: string): void;
@@ -416,35 +418,82 @@ export class TeamConsumer {
         }
       }, member); return;
     }
-    if (run.relayApplied && (report.kind === "delivery-reconciliation" || report.kind === "delivery-repair"))
-      throw new TeamError(409, "delivery-reconciliation-required", "Keep the isolated delivery attempt for owner inspection.");
+    if (report.kind === "delivery-reconciliation" || report.kind === "delivery" || report.kind === "delivery-repair" || report.kind === "pull-request") {
+      const seam = armSeam(this.host.options?.tracer ?? NOOP_TRACER, "git-delivery", run.id, "git.delivery-report");
+      const tracer = seam.tracer;
+      try {
+        if (run.relayApplied && (report.kind === "delivery-reconciliation" || report.kind === "delivery-repair"))
+          throw new TeamError(409, "delivery-reconciliation-required", "Keep the isolated delivery attempt for owner inspection.");
+        if (report.kind === "delivery-reconciliation") {
+          const { run } = stored;
+          const attempt = stored.deliveryAttempt;
+          if (!run.delivery || report.repository !== run.delivery.repository || !deliveryBranchMatches(run, report.branch) ||
+              report.headCommit !== run.headCommit || member.baseCommit !== run.headCommit || attempt?.memberId !== member.memberId ||
+              attempt.revision !== run.revision || attempt.headCommit !== run.headCommit ||
+              run.deliveryRecovery && (run.deliveryRecovery.status !== "planning" || run.deliveryRecovery.revision !== run.revision ||
+                run.deliveryRecovery.headCommit !== run.headCommit || run.deliveryRecovery.policyHash !== digest(run.delivery)))
+            throw new TeamError(409, "delivery-reconciliation-stale", "Structured delivery inspection must identify the current pinned repository, branch, and reviewed head for this attempt.");
+          this.host.assertDelivery(stored);
+          if (report.disposition === "no-publication" && (report.remoteHeadCommit !== undefined || report.pullRequestUrl !== undefined) ||
+              report.disposition === "owned-branch" && (report.remoteHeadCommit !== report.headCommit || report.pullRequestUrl !== undefined) ||
+              report.disposition === "pull-request" && (report.remoteHeadCommit !== report.headCommit || !report.pullRequestUrl))
+            throw new TeamError(409, "delivery-remote-head-mismatch", "The inspected remote branch or pull request does not identify the exact reviewed head.");
+          if (run.pullRequest && (report.disposition !== "pull-request" || report.pullRequestUrl?.toLowerCase() !== run.pullRequest.pullRequestUrl.toLowerCase()))
+            throw new TeamError(409, "delivery-pull-request-recorded", "This run delivers only to its recorded pull request; report that pull request at the reviewed head, or report blocked.");
+          if (run.delivery.mode === "merge" && run.observedPullRequest && (report.disposition !== "pull-request" || report.pullRequestUrl?.toLowerCase() !== run.observedPullRequest.pullRequestUrl.toLowerCase()))
+            throw new TeamError(409, "delivery-pull-request-recorded", `This run carried pull request ${run.observedPullRequest.pullRequestUrl}; report that pull request at the reviewed head, or report blocked.`);
+          if (report.disposition === "pull-request") {
+            const reconciliationPullRequestUrl = report.pullRequestUrl;
+            if (!reconciliationPullRequestUrl) throw new TeamError(409, "delivery-target-mismatch", "The inspected pull request URL is missing.");
+            let url: URL;
+            try { url = new URL(reconciliationPullRequestUrl); } catch { throw new TeamError(409, "delivery-target-mismatch", "The inspected pull request URL is invalid."); }
+            const prefix = `/${run.delivery.repository}/pull/`.toLowerCase();
+            if (url.origin !== "https://github.com" || url.username || url.password || url.search || url.hash || !url.pathname.toLowerCase().startsWith(prefix) || !/^[1-9][0-9]*$/.test(url.pathname.slice(prefix.length)))
+              throw new TeamError(409, "delivery-target-mismatch", "The inspected pull request must belong to the configured repository.");
+          }
+          if (tracer.enabled) tracer.record("git-delivery", run.id, "git.report", {
+            kind: "delivery-reconciliation", memberId: member.memberId, revision: run.revision, head: report.headCommit,
+            mergeCommit: null, pr: pullRequestNumber(report.pullRequestUrl), disposition: report.disposition, remoteHead: report.remoteHeadCommit ?? null,
+          });
+        } else {
+          if ((report.kind === "delivery" && run.delivery?.mode !== "merge") || (report.kind === "pull-request" && run.delivery?.mode !== "pr"))
+            throw new TeamError(409, "delivery-mode-mismatch", "The delivery report kind does not match the configured delivery mode.");
+          this.host.assertDelivery(stored);
+          if (report.headCommit !== run.headCommit || member.baseCommit !== run.headCommit || stored.deliveryAttempt?.memberId !== member.memberId)
+            throw new TeamError(409, "stale-delivery", "Delivery evidence must name the checked and independently reviewed commit for this attempt.");
+          if (run.deliveryRecovery && (run.deliveryRecovery.status !== "planning" || run.deliveryRecovery.revision !== run.revision ||
+              run.deliveryRecovery.headCommit !== run.headCommit || run.deliveryRecovery.policyHash !== digest(run.delivery)))
+            throw new TeamError(409, "delivery-recovery-stale", "The active automatic recovery no longer matches the delivery policy, revision, and reviewed head.");
+          if (report.kind === "delivery" || report.kind === "pull-request") {
+            let url: URL;
+            try { url = new URL(report.pullRequestUrl); } catch { throw new TeamError(409, "delivery-target-mismatch", "The delivery report must name a valid pull request URL."); }
+            const prefix = `/${run.delivery!.repository}/pull/`.toLowerCase();
+            if (url.origin !== "https://github.com" || url.username || url.password || url.search || url.hash || !url.pathname.toLowerCase().startsWith(prefix) || !/^[1-9][0-9]*$/.test(url.pathname.slice(prefix.length)))
+              throw new TeamError(409, "delivery-target-mismatch", "The pull request must belong to the configured repository.");
+            if (report.kind === "pull-request" && run.pullRequest && report.pullRequestUrl.toLowerCase() !== run.pullRequest.pullRequestUrl.toLowerCase())
+              throw new TeamError(409, "delivery-target-mismatch", "A continued delivery updates the run's recorded pull request; it cannot open another.");
+            if (report.kind === "delivery" && run.observedPullRequest && report.pullRequestUrl.toLowerCase() !== run.observedPullRequest.pullRequestUrl.toLowerCase())
+              throw new TeamError(409, "delivery-target-mismatch", "A carried delivery merges the run's observed pull request; it cannot open another.");
+          }
+          if (tracer.enabled) tracer.record("git-delivery", run.id, "git.report", {
+            kind: report.kind, memberId: member.memberId, revision: run.revision, head: report.headCommit,
+            mergeCommit: report.kind === "delivery" ? report.mergeCommit : null,
+            pr: report.kind === "delivery" || report.kind === "pull-request" ? pullRequestNumber(report.pullRequestUrl) : null,
+            disposition: null, remoteHead: null,
+          });
+        }
+      } catch (error) {
+        if (error instanceof TeamError) {
+          if (tracer.enabled) tracer.record("git-delivery", run.id, "git.report-refused", { kind: report.kind, code: error.code });
+        }
+        throw error;
+      } finally {
+        seam.close();
+      }
+    }
     if (report.kind === "delivery-reconciliation") {
       const { run } = stored;
-      const attempt = stored.deliveryAttempt;
-      if (!run.delivery || report.repository !== run.delivery.repository || !deliveryBranchMatches(run, report.branch) ||
-          report.headCommit !== run.headCommit || member.baseCommit !== run.headCommit || attempt?.memberId !== member.memberId ||
-          attempt.revision !== run.revision || attempt.headCommit !== run.headCommit ||
-          run.deliveryRecovery && (run.deliveryRecovery.status !== "planning" || run.deliveryRecovery.revision !== run.revision ||
-            run.deliveryRecovery.headCommit !== run.headCommit || run.deliveryRecovery.policyHash !== digest(run.delivery)))
-        throw new TeamError(409, "delivery-reconciliation-stale", "Structured delivery inspection must identify the current pinned repository, branch, and reviewed head for this attempt.");
-      this.host.assertDelivery(stored);
-      if (report.disposition === "no-publication" && (report.remoteHeadCommit !== undefined || report.pullRequestUrl !== undefined) ||
-          report.disposition === "owned-branch" && (report.remoteHeadCommit !== report.headCommit || report.pullRequestUrl !== undefined) ||
-          report.disposition === "pull-request" && (report.remoteHeadCommit !== report.headCommit || !report.pullRequestUrl))
-        throw new TeamError(409, "delivery-remote-head-mismatch", "The inspected remote branch or pull request does not identify the exact reviewed head.");
-      if (run.pullRequest && (report.disposition !== "pull-request" || report.pullRequestUrl?.toLowerCase() !== run.pullRequest.pullRequestUrl.toLowerCase()))
-        throw new TeamError(409, "delivery-pull-request-recorded", "This run delivers only to its recorded pull request; report that pull request at the reviewed head, or report blocked.");
-      if (run.delivery.mode === "merge" && run.observedPullRequest && (report.disposition !== "pull-request" || report.pullRequestUrl?.toLowerCase() !== run.observedPullRequest.pullRequestUrl.toLowerCase()))
-        throw new TeamError(409, "delivery-pull-request-recorded", `This run carried pull request ${run.observedPullRequest.pullRequestUrl}; report that pull request at the reviewed head, or report blocked.`);
-      if (report.disposition === "pull-request") {
-        const reconciliationPullRequestUrl = report.pullRequestUrl;
-        if (!reconciliationPullRequestUrl) throw new TeamError(409, "delivery-target-mismatch", "The inspected pull request URL is missing.");
-        let url: URL;
-        try { url = new URL(reconciliationPullRequestUrl); } catch { throw new TeamError(409, "delivery-target-mismatch", "The inspected pull request URL is invalid."); }
-        const prefix = `/${run.delivery.repository}/pull/`.toLowerCase();
-        if (url.origin !== "https://github.com" || url.username || url.password || url.search || url.hash || !url.pathname.toLowerCase().startsWith(prefix) || !/^[1-9][0-9]*$/.test(url.pathname.slice(prefix.length)))
-          throw new TeamError(409, "delivery-target-mismatch", "The inspected pull request must belong to the configured repository.");
-      }
+      const runTracer = this.host.options?.tracer ?? NOOP_TRACER;
       this.host.operation(stored, "result", async signal => {
         await assertMemberReadOnly(member.cwd, member.baseCommit, this.host.prefixFor(run), signal);
         await assertMemberReadOnly(run.workspace, member.baseCommit, this.host.prefixFor(run), signal, "integration");
@@ -499,7 +548,13 @@ export class TeamConsumer {
           if (run.recovery) run.recovery.status = "complete";
           if (run.deliveryRecovery) run.deliveryRecovery.status = "complete";
           this.host.event(stored, "The delivery coordinator reported an existing pull request for the exact reviewed head. Its repository state remains agent evidence; the owner can review it on GitHub.");
-          return;
+          if (!runTracer.enabled) return;
+          return () => {
+            if (runTracer.enabled) runTracer.record("git-delivery", run.id, "git.recorded", {
+              method: "pull-request", head: report.headCommit, mergeCommit: null, pr: pullRequestNumber(report.pullRequestUrl), claim: "agent-report",
+            });
+            if (runTracer.enabled) runTracer.record("git-delivery", run.id, "git.attempt-cleared", { cause: "reconciled" });
+          };
         }
         if (result) {
           const previousRevision = run.revision, oldBase = run.baseCommit, oldHead = run.headCommit!;
@@ -526,6 +581,15 @@ export class TeamConsumer {
           run.revision++; run.tasks = []; run.review = undefined; run.round = 0; stored.checkHead = undefined;
           this.host.emit(stored, "run.revision-advanced", [run.revision], {}, { cause: "moved-base", fromRevision: previousRevision, baseChanged: true });
           run.noChange = undefined; stored.deliveryAttempt = undefined;
+          const nextRevision = run.revision, lineage = stored.deliveryReviewLineage;
+          const emitMovedBase = runTracer.enabled ? () => {
+            if (runTracer.enabled) runTracer.record("git-delivery", run.id, "git.rebase", { revision: previousRevision, previousHead: oldHead, newBase: newHead });
+            if (runTracer.enabled) runTracer.record("git-delivery", run.id, "git.lineage", {
+              head: lineage.headCommit, families: lineage.families.join("+"), unknown: lineage.unknown,
+            });
+            if (runTracer.enabled) runTracer.record("git-delivery", run.id, "git.revision", { from: previousRevision, to: nextRevision, head: newHead, cause: "moved-base" });
+            if (runTracer.enabled) runTracer.record("git-delivery", run.id, "git.attempt-cleared", { cause: "revision-advanced" });
+          } : undefined;
           if (observed) run.observedPullRequest = { revision: previousRevision, headCommit: observed.remoteHeadCommit!, pullRequestUrl: observed.pullRequestUrl!, branch: observed.branch, summary: observed.summary, reportedAt: timestamp() };
           if (merged) {
             if (result.changes) run.changes = result.changes;
@@ -535,7 +599,7 @@ export class TeamConsumer {
             if (result.recoveryBefore) run.recovery = result.recoveryBefore; else delete run.recovery;
             run.status = "implementing"; run.reason = undefined; run.blockCode = undefined;
             this.host.event(stored, `The configured base moved to ${base}; the host merged it into reviewed head ${oldHead} without conflicts and produced ${merged.head}${observedUrl ? ` for ${observedUrl}` : ""}. Checks and review run again before delivery.`);
-            return;
+            return emitMovedBase;
           }
           const attempts = run.deliveryRecovery?.attempts ?? run.recovery?.attempts ?? 0;
           const carried = carry.status === "conflict" || carry.status === "unavailable";
@@ -558,31 +622,13 @@ export class TeamConsumer {
           this.host.prepareMember(stored, "integrator", undefined, feedback);
           run.status = "planning"; run.reason = undefined; run.blockCode = undefined;
           this.host.event(stored, `The configured base moved to ${base}; the old implementation copy remains preserved at ${originalPath}. An integrator must carry the authorized delta into the new base before checks and review run again.`);
-          return;
+          return emitMovedBase;
         }
         this.host.queueDeliveryRetryAfterEvidence(stored, member, report);
       }, member); return;
     }
     if (report.kind === "delivery" || report.kind === "delivery-repair" || report.kind === "pull-request") {
-      if ((report.kind === "delivery" && run.delivery?.mode !== "merge") || (report.kind === "pull-request" && run.delivery?.mode !== "pr"))
-        throw new TeamError(409, "delivery-mode-mismatch", "The delivery report kind does not match the configured delivery mode.");
-      this.host.assertDelivery(stored);
-      if (report.headCommit !== run.headCommit || member.baseCommit !== run.headCommit || stored.deliveryAttempt?.memberId !== member.memberId)
-        throw new TeamError(409, "stale-delivery", "Delivery evidence must name the checked and independently reviewed commit for this attempt.");
-      if (run.deliveryRecovery && (run.deliveryRecovery.status !== "planning" || run.deliveryRecovery.revision !== run.revision ||
-          run.deliveryRecovery.headCommit !== run.headCommit || run.deliveryRecovery.policyHash !== digest(run.delivery)))
-        throw new TeamError(409, "delivery-recovery-stale", "The active automatic recovery no longer matches the delivery policy, revision, and reviewed head.");
-      if (report.kind === "delivery" || report.kind === "pull-request") {
-        let url: URL;
-        try { url = new URL(report.pullRequestUrl); } catch { throw new TeamError(409, "delivery-target-mismatch", "The delivery report must name a valid pull request URL."); }
-        const prefix = `/${run.delivery!.repository}/pull/`.toLowerCase();
-        if (url.origin !== "https://github.com" || url.username || url.password || url.search || url.hash || !url.pathname.toLowerCase().startsWith(prefix) || !/^[1-9][0-9]*$/.test(url.pathname.slice(prefix.length)))
-          throw new TeamError(409, "delivery-target-mismatch", "The pull request must belong to the configured repository.");
-        if (report.kind === "pull-request" && run.pullRequest && report.pullRequestUrl.toLowerCase() !== run.pullRequest.pullRequestUrl.toLowerCase())
-          throw new TeamError(409, "delivery-target-mismatch", "A continued delivery updates the run's recorded pull request; it cannot open another.");
-        if (report.kind === "delivery" && run.observedPullRequest && report.pullRequestUrl.toLowerCase() !== run.observedPullRequest.pullRequestUrl.toLowerCase())
-          throw new TeamError(409, "delivery-target-mismatch", "A carried delivery merges the run's observed pull request; it cannot open another.");
-      }
+      const runTracer = this.host.options?.tracer ?? NOOP_TRACER;
       this.host.operation(stored, "result", async signal => {
         await assertMemberReadOnly(member.cwd, member.baseCommit, this.host.prefixFor(run), signal);
         await assertMemberReadOnly(run.workspace, member.baseCommit, this.host.prefixFor(run), signal, "integration");
@@ -597,6 +643,9 @@ export class TeamConsumer {
             this.host.emitWith(stored, "delivery.recorded", [member.revision, member.memberId], { memberId: member.memberId, revision: member.revision }, () => ({
               method: "merge", headCommit: report.headCommit, mergeCommit: report.mergeCommit }));
             this.host.save(stored);
+            if (runTracer.enabled) runTracer.record("git-delivery", run.id, "git.recorded", {
+              method: "merge", head: report.headCommit, mergeCommit: report.mergeCommit, pr: pullRequestNumber(report.pullRequestUrl), claim: "agent-report",
+            });
           });
           let sourcePath = member.cwd;
           if (run.relayApplied) {
@@ -621,6 +670,9 @@ export class TeamConsumer {
             throw new TeamError(409, "delivery-reconciliation-required", "An automatic recovery requires structured remote evidence before a delivery repair can change the reviewed head.");
           stored.deliveryAttempt = undefined;
           this.repair(stored, `Delivery requires a scoped repair before checks and independent review run again. No merge was reported.\n${report.summary}`, "delivery");
+          if (runTracer.enabled) return () => {
+            if (runTracer.enabled) runTracer.record("git-delivery", run.id, "git.attempt-cleared", { cause: "repair" });
+          };
         } else if (report.kind === "pull-request") {
           stored.deliveryAttempt = undefined;
           run.pullRequest = { revision: run.revision, headCommit: report.headCommit, pullRequestUrl: report.pullRequestUrl, summary: report.summary, reportedAt: timestamp(), ...(run.pullRequest && !run.pullRequest.branch ? {} : { branch: teamDeliveryBranch(run) }) };
@@ -630,6 +682,12 @@ export class TeamConsumer {
           if (run.recovery) run.recovery.status = "complete";
           if (run.deliveryRecovery) run.deliveryRecovery.status = "complete";
           this.host.event(stored, "The delivery agent reported an open pull request for the reviewed commit. Review and merge it on GitHub; the host refreshes the project after the merge.");
+          if (runTracer.enabled) return () => {
+            if (runTracer.enabled) runTracer.record("git-delivery", run.id, "git.recorded", {
+              method: "pull-request", head: report.headCommit, mergeCommit: null, pr: pullRequestNumber(report.pullRequestUrl), claim: "agent-report",
+            });
+            if (runTracer.enabled) runTracer.record("git-delivery", run.id, "git.attempt-cleared", { cause: "pr-recorded" });
+          };
         } else {
           stored.deliveryAttempt = undefined;
           run.status = "merged"; run.reason = undefined;
@@ -637,6 +695,9 @@ export class TeamConsumer {
           if (run.deliveryRecovery) run.deliveryRecovery.status = "complete";
           this.host.event(stored, "The delivery agent reported a merged pull request for the reviewed commit. This is agent-reported delivery evidence, not proof of product impact.");
           try { this.host.options?.onMerged?.(run.projectId); } catch (error) { this.host.diag.warnUnexpected("on-merged", error); }
+          if (runTracer.enabled) return () => {
+            if (runTracer.enabled) runTracer.record("git-delivery", run.id, "git.attempt-cleared", { cause: "merge-recorded" });
+          };
         }
       }, member); return;
     }
@@ -655,6 +716,7 @@ export class TeamConsumer {
       }, () => {
         run.review = { verdict: report.verdict, summary: report.summary, revision: run.revision, ...(report.uiEvidence ? { uiEvidence: report.uiEvidence } : {}), ...(report.acceptance ? { acceptance: report.acceptance } : {}) };
         stored.deliveryReviewApproval = report.verdict === "approved" ? { reviewerMemberId: member.memberId, revision: member.revision, round: run.round, headCommit: member.baseCommit } : undefined;
+        const reviewTracer = this.host.options?.tracer ?? NOOP_TRACER, reviewRound = run.round;
         const rubricKept: { taskId: string; correctness: number; cleanliness: number; extensibility: number; docs: number }[] = [];
         if (report.verdict === "approved" && report.rubric?.length) {
           const reviewer = member.modelProfile ?? this.host.memberProfile(run, "reviewer");
@@ -688,6 +750,12 @@ export class TeamConsumer {
           return tree === undefined ? undefined : () => this.host.emitWith(stored, "review.tree", [reviewed.revision, reviewed.memberId],
             { memberId: reviewed.memberId, revision: reviewed.revision }, () => ({ headCommit: reviewed.headCommit, tree }));
         });
+        if (reviewTracer.enabled) return () => {
+          if (reviewTracer.enabled) reviewTracer.record("git-delivery", run.id, "git.review", {
+            head: member.baseCommit, revision: member.revision, round: reviewRound, verdict: report.verdict, reviewerMemberId: member.memberId,
+            reviewerFamily: (member.modelProfile ?? this.host.memberProfile(run, "reviewer")) ? (familyOf((member.modelProfile ?? this.host.memberProfile(run, "reviewer"))!) ?? "unknown") : "unknown",
+          });
+        };
       }, member); return;
     }
     if (report.kind !== "result") throw new TeamError(409, "wrong-agent-report", "The member did not submit an implementation result.");
@@ -725,9 +793,9 @@ export class TeamConsumer {
         signal,
         at: timestamp(),
       });
-    }, ({ commit, head, diff, changes, changedPaths, tree }) => {
-      this.applyTaskIntegration(stored, member, task, { commit, head, diff, changes, changedPaths, reportSummary: report.summary, report, tree });
-    }, member, "integration");
+    }, ({ commit, head, diff, changes, changedPaths, tree }) =>
+      this.applyTaskIntegration(stored, member, task, { commit, head, diff, changes, changedPaths, reportSummary: report.summary, report, tree }),
+    member, "integration");
   }
   applyTaskIntegration(
     stored: Stored,
@@ -743,12 +811,13 @@ export class TeamConsumer {
       report?: Extract<TeamReport, { kind: "result" }>;
       tree?: string;
     },
-  ) {
+  ): (() => void) | undefined {
     const { run } = stored, { commit, head, diff, changes, changedPaths, reportSummary, report, tree } = data;
     const headBefore = run.headCommit;
     stored.deliveryReviewLineage = advanceDeliveryReviewLineage(stored.deliveryReviewLineage, { headBefore: headBefore ?? "", headAfter: head,
       contributorFamilies: commit ? workspaceContributorFamilies(run, member) : [] });
     run.headCommit = head; stored.checkHead = undefined; run.review = undefined;
+    const integrateTracer = this.host.options?.tracer ?? NOOP_TRACER, lineage = stored.deliveryReviewLineage, rev = run.revision;
     if (commit) { if (changes) run.changes = changes; else delete run.changes; }
     if (member.role === "integrator" && run.deliveryRecovery?.status === "replanning" && run.deliveryRecovery.revision === run.revision)
       run.deliveryRecovery.integratedHeadCommit = head;
@@ -784,6 +853,15 @@ export class TeamConsumer {
     if (member.role === "implementer" || member.role === "integrator") this.host.retentionState(stored).integratedAt[member.memberId] = this.host.retentionNow();
     this.host.event(stored, `${member.title} reported a result; its validated changes were integrated.`);
     run.status = "implementing";
+    if (!integrateTracer.enabled) return undefined;
+    return () => {
+      if (headBefore && head !== headBefore) {
+        if (integrateTracer.enabled) integrateTracer.record("git-delivery", run.id, "git.integrate", { revision: rev, headBefore, headAfter: head });
+      }
+      if (integrateTracer.enabled) integrateTracer.record("git-delivery", run.id, "git.lineage", {
+        head: lineage.headCommit, families: lineage.families.join("+"), unknown: lineage.unknown,
+      });
+    };
   }
   private correctPlan(stored: Stored, member: TeamMember, error: unknown) {
     const { run } = stored;
@@ -897,12 +975,16 @@ export class TeamConsumer {
         }));
       }
       if (revision !== run.revision || stored.halt || run.status === "paused" || run.status === "cancelled") return;
+      const checkTracer = this.host.options?.tracer ?? NOOP_TRACER, checkRound = run.round;
       if (results.length === commands.length && results.every(result => result.status === "passed")) {
         stored.checkHead = head; this.host.event(stored, "All configured verification commands passed against the integrated commit."); run.status = "reviewing";
+        if (checkTracer.enabled) return () => { if (checkTracer.enabled) checkTracer.record("git-delivery", run.id, "git.check", { head, revision, round: checkRound, passed: true }); };
       } else if (spriteFailed) {
         this.host.block(stored, new TeamError(409, "check-sprite-failed", checkSpriteFailedReason));
+        if (checkTracer.enabled) return () => { if (checkTracer.enabled) checkTracer.record("git-delivery", run.id, "git.check", { head, revision, round: checkRound, passed: false }); };
       } else if (results.some(result => result.status === "interrupted")) {
         this.host.block(stored, new TeamError(409, "check-timeout", checkTimeoutReason));
+        if (checkTracer.enabled) return () => { if (checkTracer.enabled) checkTracer.record("git-delivery", run.id, "git.check", { head, revision, round: checkRound, passed: false }); };
       } else {
         const repeated = results.find(result => result.status === "failed" && result.phase !== "setup" && run.checks.some(prior => prior !== result &&
           prior.status === "failed" && prior.revision === revision && prior.round !== undefined && prior.round < run.round &&
@@ -910,6 +992,7 @@ export class TeamConsumer {
           prior.command.command === result.command.command && JSON.stringify(prior.command.args) === JSON.stringify(result.command.args)));
         if (repeated) this.host.block(stored, new TeamError(409, "repeated-check-failure", repeatedCheckFailureReason));
         else this.repair(stored, run.relayApplied ? "Required verification failed. Inspect the command statuses and fix the implementation within the assigned scope. Preserve all required checks." : checkFeedback(results), "check");
+        if (checkTracer.enabled) return () => { if (checkTracer.enabled) checkTracer.record("git-delivery", run.id, "git.check", { head, revision, round: checkRound, passed: false }); };
       }
     });
   }

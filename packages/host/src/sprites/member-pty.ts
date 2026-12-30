@@ -1,3 +1,4 @@
+import { NOOP_TRACER, type ConformanceTracer } from "../conformance/trace.js";
 import { request } from "node:http";
 import { Duplex } from "node:stream";
 import type { CodexReviewLink } from "./codex-link.js";
@@ -138,6 +139,13 @@ function attach(bootstrap: SpriteBootstrap, ledger: HostLedger, runId: string, e
 export class SpritePty {
   private readonly client: SpriteLinkClient;
   private readonly review?: CodexReviewLink;
+  private readonly tracer: ConformanceTracer;
+  private readonly sessionId: string;
+  private readonly epoch: number;
+  private readonly workerPid: number;
+  private readonly replayExpectedBytes: number;
+  private replayMatchedBytes = 0;
+  private replayMatchedEmitted = false;
   private data!: (data: string) => void;
   private exit!: (exit: SpriteExit) => void;
   private disconnected?: number;
@@ -148,10 +156,22 @@ export class SpritePty {
   pid = 0;
 
   constructor(bootstrap: SpriteBootstrap, hooks: WorkerHooks, private readonly events: WorkerEvents,
-    source: SpriteLinkOptions["open"] | HostLedger, private replay?: Replay) {
+    source: SpriteLinkOptions["open"] | HostLedger, private replay?: Replay,
+    tracer: ConformanceTracer = NOOP_TRACER, sessionId = bootstrap.name, workerPid = process.pid) {
+    this.tracer = tracer;
+    this.sessionId = sessionId;
+    this.epoch = bootstrap.epoch;
+    this.workerPid = workerPid;
+    this.replayExpectedBytes = replay && this.tracer.enabled ? Buffer.byteLength(replay.pendingOutput, "utf8") : 0;
     if (replay) {
       this.disconnected = this.lastRecord = replay.from;
       this.pid = replay.pid ?? 0;
+      if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.replay", {
+        epoch: this.epoch,
+        expectedBytes: this.replayExpectedBytes,
+        matchedBytes: 0,
+        result: "pending",
+      });
     }
     const ready = replay ? new Promise<void>(resolve => { this.releaseHooks = resolve; }) : undefined;
     this.review = hooks.review;
@@ -160,9 +180,11 @@ export class SpritePty {
       open: typeof source === "function" ? source : attach(bootstrap, source, hooks.teamRunId, async retired => {
         this.close();
         if (retired) {
+          if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.missing", { epoch: this.epoch, reason: "retired" });
           await this.finish({ exitCode: 1, lost: true, tailComplete: false }, Date.now());
         } else {
           this.connection({ state: "down" });
+          if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.missing", { epoch: this.epoch, reason: "down" });
           this.events.missing();
         }
       }),
@@ -173,6 +195,7 @@ export class SpritePty {
         if (this.review) return { status: 403, type: "", body: "" };
         if (this.replay) await ready;
         signal.throwIfAborted();
+        if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.hook-forwarded", { epoch: this.epoch });
         return forward(frame, signal, hooks);
       },
     });
@@ -196,11 +219,24 @@ export class SpritePty {
 
   private admit() {
     if (this.welcomed === undefined || this.replay?.pendingOutput || this.replay?.pendingStart !== undefined) return;
+    const wasReplaying = Boolean(this.replay);
     if (this.disconnected !== undefined) this.events.link({ from: this.disconnected, to: this.welcomed, lost: false });
     this.disconnected = undefined;
     this.welcomed = undefined;
     this.events.connected(true);
     this.replay = undefined;
+    if (wasReplaying) {
+      if (!this.replayMatchedEmitted) {
+        this.replayMatchedEmitted = true;
+        if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.replay", {
+          epoch: this.epoch,
+          expectedBytes: this.replayExpectedBytes,
+          matchedBytes: this.replayMatchedBytes,
+          result: "match",
+        });
+      }
+      if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.admit", { epoch: this.epoch });
+    }
     this.releaseHooks?.();
     this.releaseHooks = undefined;
   }
@@ -217,7 +253,10 @@ export class SpritePty {
         this.events.connected(false);
       }
       if (event.state === "failed") {
-        if (this.replay) this.events.missing();
+        if (this.replay) {
+          if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.missing", { epoch: this.epoch, reason: "down" });
+          this.events.missing();
+        }
         else if (event.code === "cursor") this.events.link({ from: this.lastRecord, to: Date.now(), lost: true });
       }
     }
@@ -225,6 +264,7 @@ export class SpritePty {
 
   private mismatch(): never {
     this.close();
+    if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.missing", { epoch: this.epoch, reason: "mismatch" });
     this.events.missing("mismatch");
     throw new Error("Sprite replay does not match the journal");
   }
@@ -232,8 +272,26 @@ export class SpritePty {
   private async output(text: string) {
     if (this.replay?.pendingOutput) {
       const length = Math.min(text.length, this.replay.pendingOutput.length);
-      if (!this.replay.pendingOutput.startsWith(text.slice(0, length))) this.mismatch();
+      const slice = text.slice(0, length);
+      if (!this.replay.pendingOutput.startsWith(slice)) {
+        if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.replay", {
+          epoch: this.epoch,
+          expectedBytes: this.replayExpectedBytes,
+          matchedBytes: this.replayMatchedBytes,
+          result: "mismatch",
+        });
+        this.mismatch();
+      }
       this.replay.pendingOutput = this.replay.pendingOutput.slice(length);
+      if (this.tracer.enabled) this.replayMatchedBytes += Buffer.byteLength(slice, "utf8");
+      const complete = this.replay.pendingOutput.length === 0;
+      if (complete) this.replayMatchedEmitted = true;
+      if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.replay", {
+        epoch: this.epoch,
+        expectedBytes: this.replayExpectedBytes,
+        matchedBytes: this.replayMatchedBytes,
+        result: complete ? "match" : "pending",
+      });
       text = text.slice(length);
       this.admit();
     }
@@ -245,11 +303,28 @@ export class SpritePty {
 
   private async record(record: OutRecord) {
     if (this.replay?.pendingStart !== undefined) {
-      if (record.k !== "started" || record.pid !== this.replay.pendingStart) this.mismatch();
+      const expectedPid = this.replay.pendingStart;
+      const observedPid = record.k === "started" ? record.pid : 0;
+      const matched = record.k === "started" && record.pid === expectedPid;
+      if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.replay-start", {
+        epoch: this.epoch,
+        expectedPid,
+        observedPid,
+        result: matched ? "match" : "mismatch",
+      });
+      if (!matched) this.mismatch();
       delete this.replay.pendingStart;
       this.admit();
     } else if (record.k === "started") {
-      if (this.replay?.pendingOutput) this.mismatch();
+      if (this.replay?.pendingOutput) {
+        if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.replay", {
+          epoch: this.epoch,
+          expectedBytes: this.replayExpectedBytes,
+          matchedBytes: this.replayMatchedBytes,
+          result: "mismatch",
+        });
+        this.mismatch();
+      }
       this.pid = record.pid;
       this.events.started(record.pid);
     }
@@ -270,6 +345,7 @@ export class SpritePty {
     }
     if (this.partial.length || this.replay?.pendingOutput) return;
     this.events.checkpoint(record.n);
+    if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.write", { epoch: this.epoch, pid: this.workerPid, n: record.n });
     this.lastRecord = record.t;
   }
 

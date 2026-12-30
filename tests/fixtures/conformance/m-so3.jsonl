@@ -1,0 +1,2 @@
+{"schemaVersion":1,"seq":1,"machine":"sprite-ownership","entity":"sess-m3","kind":"sprite.lock","source":"product","payload":{"attempt":1,"held":true}}
+{"schemaVersion":1,"seq":2,"machine":"sprite-ownership","entity":"sess-m3","kind":"sprite.lock","source":"product","payload":{"attempt":2,"held":true}}

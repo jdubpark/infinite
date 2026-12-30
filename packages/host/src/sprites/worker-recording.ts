@@ -1,3 +1,4 @@
+import { NOOP_TRACER, type ConformanceTracer } from "../conformance/trace.js";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -36,7 +37,7 @@ function previousStatus({ session, sprite }: Bootstrap, dir: string, journal: Jo
   if ((epoch === undefined) !== (cursor === undefined) ||
       epoch !== undefined && (!Number.isSafeInteger(epoch) || epoch < 1) ||
       cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 0) ||
-      !Number.isSafeInteger(sprite.epoch) || sprite.epoch !== (epoch ?? 0) + 1 || sprite.outFrom !== (cursor ?? 0) ||
+      !Number.isSafeInteger(sprite.epoch) || sprite.epoch < (epoch ?? 0) + 1 || sprite.outFrom !== (cursor ?? 0) ||
       !Number.isSafeInteger(saved.seq) || saved.seq < 0 || saved.seq > journal.seq ||
       saved.seq === 0 && (saved.status !== "starting" || epoch !== undefined) ||
       !Number.isSafeInteger(boundary) || boundary < 0 || boundary > saved.seq)
@@ -48,7 +49,7 @@ function previousStatus({ session, sprite }: Bootstrap, dir: string, journal: Jo
 }
 
 export async function restoreSprite(config: Bootstrap, dir: string, journal: Journal, terminal: Terminal,
-  snapshots: TerminalSnapshots, digest: (data: Event["data"]) => string) {
+  snapshots: TerminalSnapshots, digest: (data: Event["data"]) => string, tracer: ConformanceTracer = NOOP_TRACER) {
   if (config.sprite?.resume !== true) {
     if (journal.seq !== 0) throw new Error("Refusing to start a second process for an existing session");
     return;
@@ -58,7 +59,7 @@ export async function restoreSprite(config: Bootstrap, dir: string, journal: Jou
   const telemetry = new SpriteWorkerTelemetry(session);
   const channel = { run: 1, epoch: config.sprite.epoch, consumed: new Set<string>(), view: saved.permissionChannel };
   const deferred = new Set<string>();
-  const inputs = new SpriteInputs();
+  const inputs = new SpriteInputs(tracer, session.id, config.sprite.epoch);
   const entries = { posts: new Map<string, unknown>(), readCalls: 0, servedBytes: 0 };
   let report: { requestId: string; digest: string } | undefined;
   let pendingOutput = "", pendingStart: number | undefined;
@@ -159,6 +160,7 @@ interface RecordingHost {
   offline(at: number | undefined): void;
   publish(attention: Attention): void;
   exit(code: number): Promise<void>;
+  tracer?: ConformanceTracer;
 }
 
 export async function attachSprite(config: Bootstrap, host: RecordingHost) {
@@ -168,7 +170,8 @@ export async function attachSprite(config: Bootstrap, host: RecordingHost) {
   const key = journal.key;
   let disconnected = recovery?.replay.from ?? Date.now();
   const stop = () => { void host.exit(1); };
-  const watch = recovery ? watchSpriteResume(new SpriteWorkerStarts(host.dir, key, session.id), sprite.epoch, stop) : undefined;
+  const tracer = host.tracer ?? NOOP_TRACER;
+  const watch = recovery ? watchSpriteResume(new SpriteWorkerStarts(host.dir, key, session.id, tracer), sprite.epoch, stop) : undefined;
   let review: CodexReviewLink | undefined;
   if (session.provider === "codex") {
     requireReviewModel(session.teamModelProfile);
@@ -240,6 +243,6 @@ export async function attachSprite(config: Bootstrap, host: RecordingHost) {
       }
       host.offline(undefined);
     },
-  }, { stateDir, key, memberId: session.team.memberId }, recovery?.replay);
+  }, { stateDir, key, memberId: session.team.memberId }, recovery?.replay, tracer, session.id);
   return pty;
 }

@@ -1,3 +1,4 @@
+import { NOOP_TRACER } from "./conformance/trace.js";
 import type { TeamMember } from "./team-types.js";
 import type { Config } from "./types.js";
 import { mirrorRemoteUrl } from "./project-source.js";
@@ -116,6 +117,17 @@ export class TeamPublisher {
         }
         try { this.host.save(stored); }
         catch (error) { run.publication = previousPublication; run.events = previousEvents; throw error; }
+        const tracer = this.host.options?.tracer ?? NOOP_TRACER;
+        if (tracer.enabled) tracer.record("git-delivery", id, "git.publish", {
+          head: commit,
+          branchKind: branch !== runBranch ? (checkpoint ? "checkpoint" : "sibling") : "run",
+          result: outcome.published ? "published" : "failed",
+          category: outcome.published ? "ok" : outcome.category,
+        });
+        if (tracer.enabled) tracer.record("git-delivery", id, "git.publication", {
+          commit: run.publication?.commit ?? null,
+          failureCommit: run.publication?.failure?.commit ?? null,
+        });
       });
     })().catch(() => {
       console.warn("Could not record the result of a background team head publication.");

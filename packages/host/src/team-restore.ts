@@ -1,3 +1,4 @@
+import { NOOP_TRACER } from "./conformance/trace.js";
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { unsealWith, writeSealed } from "./vault.js";
@@ -320,6 +321,12 @@ export class TeamRestore {
       const id = file.slice(0, -7);
       const stored = unsealWith(this.host.key, `team:${id}`, readFileSync(join(this.host.directory, file), "utf8"), parseStoredTeam(id));
       pruneMemberPromptSections(stored, stored.run.members); this.host.records.set(id, stored); this.host.activity.seed(stored);
+      const tracer = this.host.options?.tracer ?? NOOP_TRACER;
+      if (tracer.enabled) tracer.record("git-delivery", id, "git.attempt-observed", {
+        present: Boolean(stored.deliveryAttempt),
+        memberId: stored.deliveryAttempt?.memberId ?? null,
+        head: stored.deliveryAttempt?.headCommit ?? null,
+      });
       if (this.host.options?.events && stored.ledgerStatus === undefined) stored.ledgerStatus = stored.run.status;
       let screened = false;
       for (const member of stored.run.members) {

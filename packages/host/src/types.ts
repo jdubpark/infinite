@@ -4,6 +4,16 @@ import { z } from "zod";
 import type { CodeModeLevel } from "./code-mode.js";
 export type Role = "owner" | "controller" | "viewer";
 export type { Provider } from "@infinite/attention";
+export interface PublicDeviceEntry {
+  id: string;
+  label: string;
+  role: Role;
+  publicKey: string;
+  minProtocolVersion: 1 | 2;
+  createdAt: string;
+  enrolledVia?: "cli" | "ticket" | "v1-upgrade";
+  ticketId?: string;
+}
 export type Status =
   | "starting"
   | "running"
@@ -450,7 +460,14 @@ export interface Config {
   permissionAgent?: import("./permission-agent-config.js").PermissionAgentConfig;
   autonomy?: { defaultMode?: import("./autonomy.js").AutonomyMode; fuse?: import("./config.js").FuseConfig; continuity?: import("./config.js").ContinuityConfig; boundary?: { egress?: import("./egress.js").EgressConfig; github?: import("./github-grants.js").GithubBoundary } };
   cmux?: { enabled: boolean; command?: string; hooksDir?: string };
-  remote?: { enabled: boolean; relay?: { url: string; tokenFile: string } };
+  remote?: {
+    enabled: boolean;
+    hostKeyFile?: string;
+    minProtocolVersion?: 1 | 2;
+    allowLegacyV1?: boolean;
+    checkpointPublicKey?: string;
+    relay?: { url: string; publicUrl?: string; tokenFile: string };
+  };
   usage?: import("./config.js").UsageConfig;
   feed?: import("./config.js").FeedConfig;
   sprites?: import("./sprites/config.js").SpritesConfig;
@@ -471,7 +488,8 @@ export interface Config {
   runDir: string;
   socketDir?: string;
   keyFile: string;
-  tokens: { id: string; label: string; role: Role; hash: string }[];
+  tokens: { id: string; label: string; role: Role; hash: string; directOnly?: boolean }[];
+  devices?: PublicDeviceEntry[];
   projects: Project[];
   agents: Partial<Record<Provider, AgentProfile>>;
   environment: "local" | "cloud";

@@ -16,6 +16,7 @@ import {
   computeDesiredConfigScopes,
   isScopeSourceReadable,
   resolveLiveScope,
+  type AuthorityDeviceAuthSource,
   type ScopeResolverDeps,
 } from "./scope-resolver.js";
 import {
@@ -56,9 +57,10 @@ export type RecoverRollbackResult =
   | { recovered: true; scope: ScopeKey; generation: number };
 
 export interface AuthorityCoordinatorOptions {
-  config: Pick<Config, "stateDir" | "projects" | "tokens" | "intake" | "mcp">;
+  config: Pick<Config, "stateDir" | "projects" | "tokens" | "devices" | "intake" | "mcp">;
   key: Buffer;
   halt: HaltService;
+  deviceAuth?: AuthorityDeviceAuthSource;
   enrollment?: RepoEnrollmentService;
   mirroredProjects?: MirroredProjects;
   delegation?: PermissionDelegationService;
@@ -84,6 +86,7 @@ export type ResolveScopeResult =
 export class AuthorityCoordinator implements ProvenanceAuthorityView {
   private readonly config: AuthorityCoordinatorOptions["config"];
   private readonly halt: HaltService;
+  private readonly deviceAuth?: AuthorityDeviceAuthSource;
   private readonly enrollment?: RepoEnrollmentService;
   private readonly mirroredProjects?: MirroredProjects;
   private readonly delegation?: PermissionDelegationService;
@@ -105,6 +108,7 @@ export class AuthorityCoordinator implements ProvenanceAuthorityView {
   constructor(options: AuthorityCoordinatorOptions) {
     this.config = options.config;
     this.halt = options.halt;
+    this.deviceAuth = options.deviceAuth;
     this.enrollment = options.enrollment;
     this.mirroredProjects = options.mirroredProjects;
     this.delegation = options.delegation;
@@ -124,6 +128,7 @@ export class AuthorityCoordinator implements ProvenanceAuthorityView {
     return {
       config: this.config,
       halt: this.halt,
+      deviceAuth: this.deviceAuth,
       enrollment: this.enrollment,
       delegation: this.delegation,
       projectContexts: this.projectContexts,

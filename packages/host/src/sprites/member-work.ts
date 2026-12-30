@@ -1,3 +1,4 @@
+import { NOOP_TRACER, type ConformanceTracer } from "../conformance/trace.js";
 import { KeyedQueue } from "../keyed-queue.js";
 import { appendRunEvent } from "../run-events.js";
 import { activeTeamRun, type TeamKernel } from "../team-kernel.js";
@@ -17,6 +18,7 @@ type Host = {
   ledger: Pick<SpriteLedger, "get" | "retire" | "markDeleted">;
   lockdownStops?: LockdownStops;
   ownerLabel: string;
+  tracer?: ConformanceTracer;
 };
 type Holder = { run: TeamRun };
 export const spriteFinished = (member: TeamMember) => member.status === "stopped" ||
@@ -89,8 +91,18 @@ export class SpriteMemberWork {
 
   bind(sprites: SpritesService) {
     sprites.reconcileMember = (name, missing) => this.reconcile(name, missing);
+    sprites.memberSessionId = name => this.sessionIdFor(name);
     sprites.stopForLockdown = name => this.stopForLockdown(name);
     sprites.stopReview = (stored, member, current) => this.stopReview(stored, member, current);
+  }
+
+  sessionIdFor(name: string): string | undefined {
+    const record = this.sprites?.ledger.get(name);
+    if (!record || record.owner.kind !== "team-member") return undefined;
+    const { runId, memberId } = record.owner;
+    const stored = this.host?.records.get(runId);
+    const member = stored?.run.members.find(item => item.memberId === memberId);
+    return member?.sprite?.name === name ? member.sessionId : undefined;
   }
 
   private save(run: TeamRun, member?: TeamMember, failure?: TeamError) {
@@ -160,6 +172,8 @@ export class SpriteMemberWork {
         const sprite = await api.getSprite(name, signal);
         signal.throwIfAborted();
         if (!sprite) {
+          const tracer = this.sprites?.tracer ?? NOOP_TRACER;
+          if (tracer.enabled) tracer.record("sprite-ownership", member.sessionId, "sprite.lookup", { attempt: 0, name, result: "absent" });
           this.absent(stored, member, name);
           throw lost();
         }
@@ -230,7 +244,11 @@ export class SpriteMemberWork {
     if (!stored.run.events.some(event => event.text === text)) appendRunEvent(stored.run, text);
     try {
       const sprite = await api.getSprite(name);
-      if (!sprite) return this.absent(stored, member, name);
+      if (!sprite) {
+        const tracer = this.sprites?.tracer ?? NOOP_TRACER;
+        if (tracer.enabled) tracer.record("sprite-ownership", member.sessionId, "sprite.lookup", { attempt: 0, name, result: "absent" });
+        return this.absent(stored, member, name);
+      }
       if (sprite.name !== name) throw unavailable();
       assertSpriteOwner(sprite, ownerLabel);
       if (!["stopped", "cold"].includes(sprite.status) && this.owned(stored, member, name).state === "live")
@@ -281,7 +299,11 @@ export class SpriteMemberWork {
         status = await readStopStatus();
       }
       if (!current()) return false;
-      if (status === "missing") this.absent(stored, member, name);
+      if (status === "missing") {
+        const tracer = this.sprites?.tracer ?? NOOP_TRACER;
+        if (tracer.enabled) tracer.record("sprite-ownership", member.sessionId, "sprite.lookup", { attempt: 0, name, result: "absent" });
+        this.absent(stored, member, name);
+      }
       return status === "stopped";
     });
   }
@@ -303,6 +325,8 @@ export class SpriteMemberWork {
     if (state !== "live") return;
     this.lose(stored, member, "missing");
     ledger.markDeleted(name);
+    const tracer = this.sprites?.tracer ?? NOOP_TRACER;
+    if (tracer.enabled) tracer.record("sprite-ownership", member.sessionId, "sprite.absent-recorded", { name });
   }
 
   private async finish(name: string, stored?: Holder, member?: TeamMember, discard = false): Promise<Retirement> {
@@ -350,6 +374,8 @@ export class SpriteMemberWork {
       if (state !== "live" || !(spriteFinished(member) || discard && member.status === "unavailable") ||
           !discard && !member.sprite?.collected && member.savedWork?.state !== "lost") throw unavailable();
       if (await this.finish(name, stored, member, discard) !== "missing") return;
+      const tracer = this.sprites?.tracer ?? NOOP_TRACER;
+      if (tracer.enabled) tracer.record("sprite-ownership", member.sessionId, "sprite.lookup", { attempt: 0, name, result: "absent" });
       try { this.absent(stored, member, name); } catch { throw retirementFailed(discard); }
     });
   }
@@ -371,8 +397,14 @@ export class SpriteMemberWork {
       const member = stored.run.members.find(item => item.memberId === memberId);
       if (!member || member.sprite?.name !== name || member.runId !== runId) return;
       if (confirmed) this.absent(stored, member, name);
-      else if (spriteFinished(member) && (member.sprite.collected || member.savedWork?.state === "lost"))
-        return this.finish(name, stored, member);
+      else if (spriteFinished(member) && (member.sprite.collected || member.savedWork?.state === "lost")) {
+        const result = await this.finish(name, stored, member);
+        if (result === "missing") {
+          const tracer = this.sprites?.tracer ?? NOOP_TRACER;
+          if (tracer.enabled) tracer.record("sprite-ownership", member.sessionId, "sprite.lookup", { attempt: 0, name, result: "absent" });
+        }
+        return result;
+      }
     });
     if (!missing && await settle(false) !== "missing") return;
     await host.enqueue(owner.runId, async () => {

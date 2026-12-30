@@ -81,7 +81,7 @@ export interface TeamSearchServiceAdapter {
     holder: SearchHolder,
     kind: "result" | "gate",
     perform: (signal: AbortSignal) => Promise<T>,
-    complete: (value: T) => void,
+    complete: (value: T) => void | (() => void),
     sourceMember?: TeamMember,
     sourceWorkspace?: "member" | "integration",
     search?: SearchOperation,
@@ -100,7 +100,7 @@ export interface TeamSearchServiceAdapter {
       reportSummary?: string;
       report?: Extract<TeamReport, { kind: "result" }>;
     },
-  ): void;
+  ): void | (() => void);
   onReleaseResult(holder: SearchHolder, member: TeamMember): void;
   runtime(): TeamSearchRuntime;
 }
@@ -627,12 +627,10 @@ export function createTeamSearchHost(adapter: TeamSearchServiceAdapter): SearchH
           return collectIntegrationData(run, member, commit, head, {
             hasTask: true, prefix, signal, at: new Date(adapter.nowMs()).toISOString(),
           });
-        }, value => {
-          adapter.recordIntegrated(holder, member, task, {
-            ...value,
-            ...(member.report?.kind === "result" ? { reportSummary: member.report.summary, report: member.report } : {}),
-          });
-        }, member, "integration");
+        }, value => adapter.recordIntegrated(holder, member, task, {
+          ...value,
+          ...(member.report?.kind === "result" ? { reportSummary: member.report.summary, report: member.report } : {}),
+        }), member, "integration");
       };
       integrate();
     },

@@ -1,3 +1,4 @@
+import { NOOP_TRACER, type ConformanceTracer } from "../conformance/trace.js";
 import { mapConcurrent } from "../keyed-queue.js";
 import type { SpritesConfig } from "./config.js";
 import { isGeneratedSpriteName, type SpriteLedger } from "./ledger.js";
@@ -23,6 +24,9 @@ export class SpriteSweep {
   private running = false;
   private closed = false;
 
+  private readonly tracer: ConformanceTracer;
+  private readonly sessionIdFor?: (name: string) => string | undefined;
+
   constructor(
     private readonly config: SpritesConfig,
     private readonly ledger: SpriteLedger,
@@ -31,7 +35,12 @@ export class SpriteSweep {
     private readonly now: () => number = Date.now,
     private readonly held: (name: string) => boolean = () => false,
     private readonly reconcileMember?: (name: string, missing: boolean) => Promise<void>,
-  ) {}
+    tracer: ConformanceTracer = NOOP_TRACER,
+    sessionIdFor?: (name: string) => string | undefined,
+  ) {
+    this.tracer = tracer;
+    this.sessionIdFor = sessionIdFor;
+  }
 
   start() {
     if (this.timer || this.closed) return;
@@ -76,6 +85,9 @@ export class SpriteSweep {
             if (this.closed || this.held(name)) return;
             const missing = !present.has(name) && await this.api.getSprite(name) === undefined;
             if (this.closed) return;
+            if (missing) {
+              if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionIdFor?.(name) ?? name, "sprite.lookup", { attempt: 0, name, result: "absent" });
+            }
             if (!this.held(name)) await reconcileMember(name, missing);
           } catch {
             console.warn("The host could not settle a member Sprite. It will retry at the next sweep.");

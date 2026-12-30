@@ -1,6 +1,7 @@
 import type { ConnectorSource } from "./mcp-types.js";
 import { inputSourceLabel, type TeamContinuation, type TeamContinue, teamContinueSchema, type TeamDeliveryReconcile, teamDeliveryReconcileSchema, type TeamMember, type TeamReport, type TeamRun, type TeamScout, type TeamTask, teamVerificationReconcileSchema, type TeamView } from "./team-types.js";
 import { includeDeliveryReviewContributors, potentialRecoveryContributorFamilies } from "./delivery-review.js";
+import { NOOP_TRACER } from "./conformance/trace.js";
 import { randomUUID } from "node:crypto";
 import { dirname, join, relative } from "node:path";
 import { commandDigest } from "./objective-input.js";
@@ -13,9 +14,10 @@ import { runObjectiveNote, steerRunObjective } from "./objective-runs.js";
 import type { SpriteMemberWork } from "./sprites/member-work.js";
 import type { SpritesService } from "./sprites/service.js";
 import { searchBackendMatches, searchForkRetired } from "./team-search-backend.js";
-import type { Action, PendingOperation, Stored, VerificationMutation } from "./teams.js";
+import type { Action, PendingOperation, Stored, TeamServiceOptions, VerificationMutation } from "./teams.js";
 
 export type RecoveryHost = Pick<TeamKernel, "commands" | "config" | "save" | "event" | "record" | "enqueue" | "assertRunPath" | "assertBudget" | "block"> & {
+  readonly options?: TeamServiceOptions;
   readonly memberWork: Pick<SpriteMemberWork, "collect">;
   readonly sprites?: SpritesService;
   readonly linear: LinearService | undefined;
@@ -26,7 +28,7 @@ export type RecoveryHost = Pick<TeamKernel, "commands" | "config" | "save" | "ev
   view(stored: Stored): TeamView;
   emit(stored: Stored, kind: string, keyParts: readonly (string | number)[], ids: { memberId?: string; taskId?: string; revision?: number }, data: Record<string, unknown>): void;
   assertDelivery(stored: Stored): void;
-  prepareMember(stored: Stored, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, onPrepared?: (member: TeamMember) => void): void;
+  prepareMember(stored: Stored, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, onPrepared?: (member: TeamMember) => void | (() => void)): void;
   refreshOperationCensus(stored: Stored, force?: boolean): Promise<NonNullable<Stored["census"]>["state"] | undefined>;
   verificationCommands(run: TeamRun): { command: { command: string; args: string[] }; phase?: "setup" }[];
   canContinue(stored: Stored, linearStatus?: NonNullable<TeamRun["linear"]>["status"], allowRemovedWorkspace?: boolean): boolean;
@@ -611,7 +613,7 @@ export class TeamRecovery {
     }
     return true;
   }
-  queueDeliveryRetryAfterEvidence(stored: Stored, member: TeamMember, report: DeliveryReconciliationReport) {
+  queueDeliveryRetryAfterEvidence(stored: Stored, member: TeamMember, report: DeliveryReconciliationReport): boolean {
     const { run } = stored, policyHash = digest(run.delivery ?? null), prior = run.deliveryRecovery;
     const evidenceHash = deliveryInspectionHash(report);
     const attempts = recoveriesUsed(run);
@@ -624,7 +626,10 @@ export class TeamRecovery {
       run.reason = "Delivery inspection found no new remote evidence after the bounded recovery attempts. Review the retained reports before continuing.";
       stored.halt = "block";
       this.host.event(stored, "Automatic delivery recovery stopped after repeated unchanged remote evidence; no publication was inferred or repeated.");
-      this.host.save(stored); this.host.trackBlocked(stored); return;
+      this.host.save(stored); this.host.trackBlocked(stored);
+      const tracer = this.host.options?.tracer ?? NOOP_TRACER;
+      if (tracer.enabled) tracer.record("git-delivery", run.id, "git.blocked", { code: "delivery-reconciliation-required" });
+      return false;
     }
     this.host.assertBudget(run, true);
     run.deliveryRecovery = { attempts: attempts + 1, status: "planning", revision: run.revision, headCommit: report.headCommit, policyHash,
@@ -642,8 +647,18 @@ export class TeamRecovery {
       run.deliveryRecovery!.sourceMemberId = next.memberId;
       run.reason = undefined; run.blockCode = undefined;
       this.host.event(stored, `A bounded delivery retry is queued for the unchanged reviewed head ${report.headCommit}; it must inspect remote state again.`);
+      const tracer = this.host.options?.tracer ?? NOOP_TRACER;
+      if (!tracer.enabled) return;
+      const head = report.headCommit, revision = next.revision, round = run.round, memberId = next.memberId;
+      const mode = run.delivery?.mode === "pr" ? "pr" : "merge";
+      return () => {
+        if (tracer.enabled) tracer.record("git-delivery", run.id, "git.attempt-cleared", { cause: "reconciled" });
+        if (tracer.enabled) tracer.record("git-delivery", run.id, "git.gate", { head, revision, round, policyDigest: policyHash, result: "pass" });
+        if (tracer.enabled) tracer.record("git-delivery", run.id, "git.dispatch", { memberId, revision, head, policyDigest: policyHash, mode });
+      };
     });
     run.status = "planning";
     this.host.save(stored);
+    return true;
   }
 }

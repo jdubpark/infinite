@@ -4,9 +4,11 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { checkGitDeliveryTrace } from "../../packages/host/src/conformance/check.js";
+import { MemoryTraceSink } from "../../packages/host/src/conformance/trace.js";
 import { automaticMergeReviewReason, deliveryReviewLineageAtBase, REVIEWER_FAMILY_REQUIRED } from "../../packages/host/src/delivery-review.js";
 import { familyOf } from "../../packages/host/src/permission-families.js";
-import { recoveriesUsed } from "../../packages/host/src/team-kernel.js";
+import { digest, recoveriesUsed } from "../../packages/host/src/team-kernel.js";
 import { teamDeliveryBranch } from "../../packages/host/src/team-prompts.js";
 import type { TeamBrief, TeamMember, TeamModelProfile, TeamReport } from "../../packages/host/src/team-types.js";
 import type { Stored, TeamService } from "../../packages/host/src/teams.js";
@@ -31,24 +33,42 @@ type Scheduler = {
   record(id: string): Stored;
   consume(record: Stored, member: TeamMember): void;
   check(record: Stored): void;
+  launch(record: Stored, member: TeamMember): Promise<void>;
 };
 const scheduler = (service: TeamService) => service as unknown as Scheduler;
 
-async function simulateDelivery(seed: number, fault?: Fault) {
+async function simulateDelivery(seed: number, fault?: Fault, mode: "invariants" | "trace" = "invariants") {
   const random = rand(seed);
   const f = schedulerFixture();
   const sourceMember = f.run.members[0]!;
   f.run.members = [];
   f.run.headCommit = f.run.baseCommit;
-  f.config.projects[0]!.team = { checks: [{ command: process.execPath, args: ["-e", "0"] }] };
+  const delivery = { mode: "merge" as const, repository: "example/app", baseBranch: "main" };
+  f.run.branch = `infinite/team-sim-${f.run.id.slice(0, 8)}`;
+  f.run.delivery = structuredClone(delivery);
+  f.config.agents = { codex: { command: "codex", args: [] }, claude: { command: "claude", args: [] } };
+  f.config.projects[0]!.team = { checks: [{ command: process.execPath, args: ["-e", "0"] }], delivery: structuredClone(delivery) };
+  (f.config.teams as { publishHeads?: boolean }).publishHeads = false;
+  const sink = new MemoryTraceSink();
+  let pendingAuthorFamily: Family | undefined;
+  const origRecord = sink.record.bind(sink);
+  sink.record = (machine, entity, kind, payload) => {
+    if (kind === "git.integrate" && pendingAuthorFamily) {
+      sink.harness("git-delivery", entity, "git.authored", { head: payload.headAfter as string, family: pendingAuthorFamily });
+      pendingAuthorFamily = undefined;
+    }
+    origRecord(machine, entity, kind, payload);
+  };
   f.writeTeam({ deliveryReviewLineage: deliveryReviewLineageAtBase(f.run.baseCommit) });
-  let service = f.openTeam();
+  sink.harness("git-delivery", f.run.id, "git.policy-set", { policyDigest: digest(delivery), mode: "merge" });
+  let service = f.openTeam({ tracer: sink });
   let record = scheduler(service).record(f.run.id);
   const authors = new Set<Family>();
   let accepted: { id: string; head: string; family: Family } | undefined;
   let checked: string | undefined;
   let step = 0;
   function invariants() {
+    if (mode === "trace") return;
     const message = (name: string) => `seed=${seed} step=${step} invariant=${name}`;
     const lineage = record.deliveryReviewLineage;
     const head = record.run.headCommit!;
@@ -78,10 +98,27 @@ async function simulateDelivery(seed: number, fault?: Fault) {
     if (fault === "drop-writer" || fault === "change-reviewer") {
       const saved = f.readRecord<Stored>("team", f.run.id);
       if (fault === "drop-writer" && saved.deliveryReviewLineage?.families.length) saved.deliveryReviewLineage.families = [];
-      if (fault === "change-reviewer" && saved.deliveryReviewApproval) saved.deliveryReviewApproval.reviewerMemberId = "unaccepted-reviewer";
+      if (fault === "change-reviewer" && saved.deliveryReviewApproval) {
+        if (mode === "trace") {
+          const otherFamily: Family = accepted?.family === "claude" ? "gpt" : "claude";
+          saved.run.members.push({
+            ...sourceMember,
+            memberId: "unaccepted-reviewer",
+            sessionId: randomUUID(),
+            role: "reviewer",
+            status: "stopped",
+            revision: saved.run.revision,
+            provider: profiles[otherFamily].provider,
+            modelProfile: profiles[otherFamily],
+            baseCommit: saved.run.headCommit!,
+            report: { kind: "review", verdict: "approved", summary: "Forged approval." },
+          });
+        }
+        saved.deliveryReviewApproval.reviewerMemberId = "unaccepted-reviewer";
+      }
       f.writeRecord("team", f.run.id, saved);
     }
-    service = f.openTeam();
+    service = f.openTeam({ tracer: sink });
     record = scheduler(service).record(f.run.id);
     invariants();
   }
@@ -104,16 +141,31 @@ async function simulateDelivery(seed: number, fault?: Fault) {
       member.report = { kind: "review", verdict: "approved", summary: "Reviewed the checked revision." };
       accepted = { id, head: base, family };
     }
+    if (role === "implementer") pendingAuthorFamily = family;
     scheduler(service).consume(record, member);
     await settle();
     invariants();
   }
+  async function launchDeliveryMember() {
+    const run = record.run, id = randomUUID(), base = run.headCommit!;
+    const cwd = await prepareMemberWorkspace(run.workspace, id, base);
+    const del: TeamMember = { ...sourceMember, memberId: id, sessionId: randomUUID(), role: "delivery", status: "queued", revision: run.revision,
+      provider: profiles.gpt.provider, modelProfile: profiles.gpt, cwd, baseCommit: base };
+    run.members.push(del);
+    await scheduler(service).launch(record, del);
+  }
   try {
     const turns = random.int(2, 3);
+    let firstAuthor: Family = "claude";
     for (step = 1; step <= turns; step++) {
-      const author: Family = step === 1 ? random.pick(["claude", "gpt"] as const) : random.pick(["claude", "gpt", "unknown"] as const);
+      const drawn: Family = step === 1 ? random.pick(["claude", "gpt"] as const) : random.pick(["claude", "gpt", "unknown"] as const);
+      if (step === 1) firstAuthor = drawn;
+      const author: Family = mode === "trace" && fault === "drop-writer" && step === 2
+        ? (firstAuthor === "claude" ? "gpt" : "claude")
+        : drawn;
       await report("implementer", author);
       if (random.chance(0.5)) await reopen();
+      if (mode === "trace" && fault === "drop-writer" && step === 2) break;
       scheduler(service).check(record);
       await settle();
       checked = record.run.headCommit;
@@ -121,7 +173,36 @@ async function simulateDelivery(seed: number, fault?: Fault) {
       invariants();
       const reviewer: Family = step === 1 ? author : random.pick(["claude", "gpt"] as const);
       await report("reviewer", reviewer);
+      if (mode === "trace" && fault === "skip-family-gate" && step === 1) {
+        record.deliveryReviewLineage = { headCommit: record.run.headCommit!, families: ["unrelated"], unknown: false };
+        await launchDeliveryMember();
+        break;
+      }
       await reopen();
+      if (mode === "trace" && fault === "change-reviewer" && step === 1) {
+        await launchDeliveryMember();
+        break;
+      }
+    }
+    const checkedTrace = checkGitDeliveryTrace(sink.steps(), {
+      name: fault ? `team-run-sim-delivery-${seed}-${fault}` : `team-run-sim-delivery-${seed}`,
+      outcome: "terminal",
+      required: fault
+        ? [{ kind: fault === "drop-writer" ? "git.lineage" : "git.gate" }]
+        : [
+            { kind: "git.integrate" },
+            { kind: "git.lineage" },
+            { kind: "git.check", where: { passed: true } },
+            { kind: "git.review", where: { verdict: "approved" } },
+            { kind: "git.attempt-observed", where: { present: false } },
+          ],
+    });
+    if (!fault) {
+      assert.equal(checkedTrace.ok, true, `seed=${seed} git trace conformance failed: ${JSON.stringify(checkedTrace)}`);
+    } else {
+      assert.equal(checkedTrace.ok, false, `seed=${seed} fault=${fault} unexpectedly passed trace conformance`);
+      assert.equal(checkedTrace.failure.class, "StateMismatch", JSON.stringify(checkedTrace.failure));
+      assert.equal(checkedTrace.failure.rule, fault === "drop-writer" ? "GD1a" : "GD1", JSON.stringify(checkedTrace.failure));
     }
   } finally {
     await service.close();
@@ -317,6 +398,11 @@ test("seeded team delivery preserves exact authorship and review across restarts
 for (const [fault, invariant] of [["drop-writer", "writer-history"], ["change-reviewer", "accepted-review"], ["skip-family-gate", "independent-checked-head"]] as const) {
   test(`delivery simulator catches ${fault} through ${invariant}`, { skip: process.env.TEAM_SIM_SEED !== undefined }, async () => {
     await assert.rejects(simulateDelivery(1, fault), new RegExp(`seed=1 step=1 invariant=${invariant}`));
+  });
+}
+for (const fault of ["drop-writer", "change-reviewer", "skip-family-gate"] as const) {
+  test(`git delivery trace checker catches ${fault} in seeded delivery simulator`, { skip: process.env.TEAM_SIM_SEED !== undefined }, async () => {
+    await simulateDelivery(1, fault, "trace");
   });
 }
 

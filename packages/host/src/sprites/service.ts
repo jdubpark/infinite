@@ -1,3 +1,4 @@
+import { NOOP_TRACER, type ConformanceTracer } from "../conformance/trace.js";
 import { fileURLToPath } from "node:url";
 import { SpriteAlertFeed } from "./alerts.js";
 import { HttpSpritesApi } from "./api.js";
@@ -35,6 +36,7 @@ export class SpritesService {
   readonly feed: SpriteAlertFeed;
   readonly ownerLabel: string;
   readonly smoke?: true;
+  readonly tracer: ConformanceTracer;
   readonly launches = { recovered: false, active: new Set<string>() };
   readonly golden: GoldenSprites;
   readonly operations: SpriteLaunches;
@@ -45,12 +47,14 @@ export class SpritesService {
   private readonly launchOptions: LaunchOptions;
   private readonly sweep: SpriteSweep;
   reconcileMember?: (name: string, missing: boolean) => Promise<void>;
+  memberSessionId?: (name: string) => string | undefined;
   stopForLockdown?: (name: string) => Promise<void>;
   stopReview?: SpriteMemberWork["stopReview"];
   private closed = false;
 
   constructor(readonly config: SpritesConfig, stateDir: string, key: Buffer, options?: LaunchOptions) {
     this.smoke = options?.smoke;
+    this.tracer = options?.tracer ?? NOOP_TRACER;
     this.api = new HttpSpritesApi(config, readSpritesToken(config.tokenPath));
     this.ledger = new SpriteLedger(stateDir, key, config.namePrefix);
     this.lockdownStops = new LockdownStops(stateDir, key);
@@ -61,7 +65,7 @@ export class SpritesService {
     this.launchOptions = { ...options, assertRuntime: source => this.golden.assertCurrent(source) };
     this.operations = new SpriteLaunches(this, new SpriteLaunchStore(stateDir, key), this.launchOptions);
     this.sweep = new SpriteSweep(config, this.ledger, this.api, this.ownerLabel, Date.now, name => this.operations.held(name) || this.images.held(name),
-      async (name, missing) => this.reconcileMember?.(name, missing));
+      async (name, missing) => this.reconcileMember?.(name, missing), this.tracer, name => this.memberSessionId?.(name));
     if (config.codexReviewer && config.members?.projects.length && config.members.roles.some(role => role === "reviewer" || role === "intent-checker"))
       this.codex = new CodexReviewer(config.codexReviewer);
     const { agyCloudCode, agyUserInfo } = config.connectors;

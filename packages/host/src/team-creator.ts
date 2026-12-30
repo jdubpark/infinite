@@ -1,4 +1,5 @@
 import { missingTeamExecutionIdentity, type Config, type Provider } from "./types.js";
+import { NOOP_TRACER } from "./conformance/trace.js";
 import type { ConnectorSource } from "./mcp-types.js";
 import { withoutMainCheck, type HandoffPolicy, type TeamHandoffContext } from "./handoff-types.js";
 import { existsSync, realpathSync } from "node:fs";
@@ -308,7 +309,13 @@ export class TeamCreator {
             : internal?.handoff || (parent && parent.status !== "merged")
             ? inheritDeliveryReviewLineage(parent && this.host.record(parent.id).deliveryReviewLineage, workspace.baseCommit)
             : deliveryReviewLineageAtBase(workspace.baseCommit);
+          const tracer = this.host.options?.tracer ?? NOOP_TRACER, lineage = stored.deliveryReviewLineage;
           this.host.emit(stored, "run.prepared", [], {}, { baseCommit: run.baseCommit }); this.host.event(stored, "Isolated project ready. Starting the project manager.");
+          if (tracer.enabled) return () => {
+            if (tracer.enabled) tracer.record("git-delivery", run.id, "git.lineage", {
+              head: lineage.headCommit, families: lineage.families.join("+"), unknown: lineage.unknown,
+            });
+          };
         });
         return this.host.view(stored);
       });

@@ -1,0 +1,5 @@
+{"schemaVersion":1,"seq":1,"machine":"permission-delivery","entity":"req-0005","kind":"perm.request","source":"harness","payload":{"destructive":false,"requestClass":"none"}}
+{"schemaVersion":1,"seq":2,"machine":"permission-delivery","entity":"req-0005","kind":"perm.prior","source":"product","payload":{"state":"none","unknown":false}}
+{"schemaVersion":1,"seq":3,"machine":"permission-delivery","entity":"req-0005","kind":"perm.check","source":"product","payload":{"ok":false,"phase":"before","stale":true}}
+{"schemaVersion":1,"seq":4,"machine":"permission-delivery","entity":"req-0005","kind":"perm.refused-before-intent","source":"product","payload":{"decisionId":null,"kind":"none","reason":"before-stale"}}
+{"schemaVersion":1,"seq":5,"machine":"permission-delivery","entity":"req-0005","kind":"perm.observed","source":"harness","payload":{"journal":"none","ledger":"refusal"}}

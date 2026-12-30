@@ -1,0 +1,5 @@
+{"schemaVersion":1,"seq":1,"machine":"sprite-ownership","entity":"sess-0005","kind":"sprite.lock","source":"product","payload":{"attempt":1,"held":true}}
+{"schemaVersion":1,"seq":2,"machine":"sprite-ownership","entity":"sess-0005","kind":"sprite.lock","source":"product","payload":{"attempt":2,"held":false}}
+{"schemaVersion":1,"seq":3,"machine":"sprite-ownership","entity":"sess-0005","kind":"sprite.answering","source":"product","payload":{"answering":true,"attempt":1}}
+{"schemaVersion":1,"seq":4,"machine":"sprite-ownership","entity":"sess-0005","kind":"sprite.recover-exit","source":"product","payload":{"attempt":1,"reason":"answering"}}
+{"schemaVersion":1,"seq":5,"machine":"sprite-ownership","entity":"sess-0005","kind":"sprite.unlock","source":"product","payload":{"attempt":1}}

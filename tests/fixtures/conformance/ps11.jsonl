@@ -1,0 +1,16 @@
+{"schemaVersion":1,"seq":1,"machine":"permission-delivery","entity":"req-0011","kind":"perm.request","source":"harness","payload":{"destructive":false,"requestClass":"none"}}
+{"schemaVersion":1,"seq":2,"machine":"permission-delivery","entity":"req-0011","kind":"perm.authority","source":"harness","payload":{"authorityHash":"auth-0001"}}
+{"schemaVersion":1,"seq":3,"machine":"permission-delivery","entity":"req-0011","kind":"perm.prior","source":"product","payload":{"state":"none","unknown":false}}
+{"schemaVersion":1,"seq":4,"machine":"permission-delivery","entity":"req-0011","kind":"perm.check","source":"product","payload":{"ok":true,"phase":"before","stale":false}}
+{"schemaVersion":1,"seq":5,"machine":"permission-delivery","entity":"req-0011","kind":"perm.decision","source":"product","payload":{"authorityHash":"auth-0001","decisionId":"dec-0011","interruptClass":null,"outcome":"allow","strongTier":false}}
+{"schemaVersion":1,"seq":6,"machine":"permission-delivery","entity":"req-0011","kind":"perm.check","source":"product","payload":{"ok":true,"phase":"live","stale":false}}
+{"schemaVersion":1,"seq":7,"machine":"permission-delivery","entity":"req-0011","kind":"perm.applicable","source":"product","payload":{"applicable":true,"authorityHash":"auth-0001","decisionId":"dec-0011","site":"gate"}}
+{"schemaVersion":1,"seq":8,"machine":"permission-delivery","entity":"req-0011","kind":"perm.commit1","source":"product","payload":{"audit":false,"authorityHash":"auth-0001","decisionId":"dec-0011","journal":"intent","ledger":"intent"}}
+{"schemaVersion":1,"seq":9,"machine":"permission-delivery","entity":"req-0011","kind":"perm.send","source":"product","payload":{"authorityHash":"auth-0001","choice":"accept","decisionId":"dec-0011"}}
+{"schemaVersion":1,"seq":10,"machine":"permission-delivery","entity":"req-0011","kind":"perm.answer","source":"product","payload":{"answered":"delivered","decisionId":"dec-0011","refusedBeforeSend":false}}
+{"schemaVersion":1,"seq":11,"machine":"host","entity":"host","kind":"host.crash","source":"harness","payload":{"point":"after-answer"}}
+{"schemaVersion":1,"seq":12,"machine":"host","entity":"host","kind":"host.restart","source":"harness","payload":{}}
+{"schemaVersion":1,"seq":13,"machine":"permission-delivery","entity":"req-0011","kind":"perm.observed","source":"harness","payload":{"journal":"intent","ledger":"intent"}}
+{"schemaVersion":1,"seq":14,"machine":"permission-delivery","entity":"req-0011","kind":"perm.prior","source":"product","payload":{"state":"intent","unknown":false}}
+{"schemaVersion":1,"seq":15,"machine":"permission-delivery","entity":"req-0011","kind":"perm.check","source":"product","payload":{"ok":true,"phase":"live","stale":false}}
+{"schemaVersion":1,"seq":16,"machine":"permission-delivery","entity":"req-0011","kind":"perm.recovered","source":"product","payload":{"live":"open","prior":"intent","result":"undeliverable"}}

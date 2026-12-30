@@ -1,0 +1,4 @@
+{"schemaVersion":1,"seq":1,"machine":"sprite-ownership","entity":"sess-0008","kind":"sprite.journal-observed","source":"harness","payload":{"bytes":8,"epoch":2,"outSeq":2}}
+{"schemaVersion":1,"seq":2,"machine":"sprite-ownership","entity":"sess-0008","kind":"sprite.replay","source":"product","payload":{"epoch":2,"expectedBytes":8,"matchedBytes":0,"result":"pending"}}
+{"schemaVersion":1,"seq":3,"machine":"sprite-ownership","entity":"sess-0008","kind":"sprite.replay","source":"product","payload":{"epoch":2,"expectedBytes":8,"matchedBytes":0,"result":"mismatch"}}
+{"schemaVersion":1,"seq":4,"machine":"sprite-ownership","entity":"sess-0008","kind":"sprite.missing","source":"product","payload":{"epoch":2,"reason":"mismatch"}}

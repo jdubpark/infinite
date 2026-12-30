@@ -38,7 +38,7 @@ import { buildLaunch, headlessResumeProfile, localWorkerEnvironment } from "./la
 import { channelToken } from "./permission-headless.js";
 import { claudeTurnSignals, HeadlessChannelWorker } from "./permission-headless-worker.js";
 import { SpritePty, type SpriteExit } from "./sprites/member-pty.js";
-import { spriteKeyEcho, SpriteInputs, type StoredReceipt } from "./sprites/worker-input.js";
+import { lookupExistingReceipt, spriteKeyEcho, SpriteInputs, type StoredReceipt } from "./sprites/worker-input.js";
 import { attachSprite, restoreSprite } from "./sprites/worker-recording.js";
 import { spriteArgv } from "./sprites/member-spec.js";
 import { DEFAULT_TERMINAL_SIZE, isPtyTerminalSize, TERMINAL_SIZE_INDEX_FILE, TerminalBarrier, TerminalSizeIndex } from "./terminal-size.js";
@@ -616,11 +616,8 @@ function stopStream(graceMs?: number) {
 
 function deliver(request: DeliveryRequest, generation?: number): InputReply {
   const digest = requestDigest(request);
-  const previous = receipts.get(request.requestId);
-  if (previous) {
-    if (previous.digest !== digest) throw new Error("Request ID already belongs to different input");
-    if (request.op !== "stop" || !inputs.retryStop(request.requestId)) return publicReceipt(previous);
-  }
+  const previous = lookupExistingReceipt(receipts, request, digest, id => inputs.retryStop(id));
+  if (previous) return publicReceipt(previous);
   checkControl(request);
   if (handoffReceipt && request.op !== "stop") throw new Error("This session yielded to a team; further input is disabled");
   if (permissionChannel?.waiting() && request.op !== "stop") throw new Refusal("prompt-open");

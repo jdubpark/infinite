@@ -1,0 +1,6 @@
+{"schemaVersion":1,"seq":1,"machine":"git-delivery","entity":"run-0007","kind":"git.publish","source":"product","payload":{"branchKind":"run","category":"ok","head":"c0ffee0000000000000000000000000000000001","result":"published"}}
+{"schemaVersion":1,"seq":2,"machine":"git-delivery","entity":"run-0007","kind":"git.publication","source":"product","payload":{"commit":"c0ffee0000000000000000000000000000000001","failureCommit":null}}
+{"schemaVersion":1,"seq":3,"machine":"git-delivery","entity":"run-0007","kind":"git.publish","source":"product","payload":{"branchKind":"run","category":"network","head":"c0ffee0000000000000000000000000000000002","result":"failed"}}
+{"schemaVersion":1,"seq":4,"machine":"git-delivery","entity":"run-0007","kind":"git.publication","source":"product","payload":{"commit":"c0ffee0000000000000000000000000000000001","failureCommit":"c0ffee0000000000000000000000000000000002"}}
+{"schemaVersion":1,"seq":5,"machine":"git-delivery","entity":"run-0007","kind":"git.publish","source":"product","payload":{"branchKind":"run","category":"ok","head":"c0ffee0000000000000000000000000000000002","result":"published"}}
+{"schemaVersion":1,"seq":6,"machine":"git-delivery","entity":"run-0007","kind":"git.publication","source":"product","payload":{"commit":"c0ffee0000000000000000000000000000000002","failureCommit":null}}

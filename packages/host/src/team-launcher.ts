@@ -39,15 +39,14 @@ import { writeLaunchContext } from "./team-launch-context.js";
 import { hostProcesses, type ProcessTable, type ProcessWitness } from "./process-census.js";
 import { isReadOnlyPinnedScoutProvider, isRenamedReadBase, isSharedReadWorkspace, prepareSharedReadWorkspace, sharedReadStagingPath } from "./scout-workspace.js";
 import { LaunchHeldError } from "./host-load.js";
-import { assignment, canReuseMemberPrompt, digest, permissionCoordinatorDecision, teamRunDirectory, timestamp, type TeamKernel } from "./team-kernel.js";
+import { assignment, canReuseMemberPrompt, permissionCoordinatorDecision, teamRunDirectory, timestamp, type TeamKernel } from "./team-kernel.js";
 import { applyLaunchHoldReason, commitProviderLimitSwitch, evaluateLaunchAdmission, evaluateLaunchAdmissionAsync, isDeferredWorkerMember, limitFallbackEligibility, resolveLaunchHoldReason, resolveProviderLimitLaunch, retargetForFallback, roleRoutingOptions } from "./team-diagnostics.js";
 import type { TeamReviewFeedback } from "./team-review-feedback.js";
 import type { TeamIntent } from "./team-intent.js";
 import { objectivePromptOf } from "./team-register.js";
 import type { TeamReplay } from "./team-replay.js";
 import { capacityCeiling, memberScope, promptProject } from "./team-planning.js";
-import { deliveryAttempt } from "./relay-delivery.js";
-import { automaticMergeReviewReason } from "./delivery-review.js";
+import { holdAutomaticMergeGate, launchDeliveryGate } from "./team-delivery-gate.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
 import { READ_POOL_LIMITS, recordReadEvidence, type TeamReadPool } from "./team-read-pool.js";
 import type { SearchPins } from "./team-search-pins.js";
@@ -162,17 +161,7 @@ export class TeamLauncher {
     } catch { return undefined; }
   }
   holdAutomaticMerge(stored: Stored, queued?: TeamMember): boolean {
-    const { run } = stored;
-    if (run.delivery?.mode !== "merge") return false;
-    const reason = automaticMergeReviewReason({ run: { headCommit: run.headCommit, revision: run.revision, round: run.round, review: run.review, checkHead: stored.checkHead },
-      lineage: stored.deliveryReviewLineage, approval: stored.deliveryReviewApproval, members: run.members });
-    if (!reason) return false;
-    if (stored.deliveryAttempt) throw new TeamError(409, "delivery-reconciliation-required", "An earlier delivery attempt requires reconciliation before any new merge attempt.");
-    if (queued) { queued.status = "stopped"; queued.stoppedReason = reason; }
-    run.status = "ready-for-review"; run.reason = reason;
-    if (run.recovery) run.recovery.status = "complete";
-    this.host.event(stored, "Ready for human review. Automatic merge requires an exact-head approval from a known model family independent of every contributing family.");
-    this.host.save(stored); return true;
+    return holdAutomaticMergeGate(this.host, stored, queued);
   }
   memberProfile(run: TeamRun, role: TeamMember["role"], task?: TeamTask | TeamScout): TeamModelProfile | undefined {
     if (!run.lineup) return undefined;
@@ -442,7 +431,7 @@ export class TeamLauncher {
     const sprites = this.host.options?.sprites;
     return Boolean(sprites && !stored.run.replay && spritePlacement(sprites.config, sprites.agy?.ready() === true, stored.run, { role, provider: member.provider ?? stored.run.provider }));
   }
-  prepareMember(stored: Stored, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, onPrepared?: (member: TeamMember) => void, prebuilt?: { prompt: string; promptSections?: TeamPromptSection[]; profile: TeamModelProfile }, onFailed?: () => void, pinnedProfile?: TeamModelProfile) {
+  prepareMember(stored: Stored, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, onPrepared?: (member: TeamMember) => void | (() => void), prebuilt?: { prompt: string; promptSections?: TeamPromptSection[]; profile: TeamModelProfile }, onFailed?: () => void, pinnedProfile?: TeamModelProfile) {
     assertTeamExecutionIdentity(this.host.config, stored.run, prebuilt?.profile.provider ?? pinnedProfile?.provider);
     if (this.host.publicationGate(stored, role)) return;
     const run = stored.run, { member, promptDraft } = this.draftMember(stored, role, task, this.routing(stored, role, task, prebuilt?.profile ?? pinnedProfile), prebuilt);
@@ -490,7 +479,7 @@ export class TeamLauncher {
       if (prepared === undefined) { this.host.event(stored, `${member.title}'s working copy could not be prepared (${failure}). The run goes on without it.`); onFailed?.(); return; }
       if (continuationHead && stored.continuationHead?.revision === continuationHead.revision && stored.continuationHead.headCommit === continuationHead.headCommit)
         delete stored.continuationHead;
-      this.commitMember(stored, member, promptDraft, prepared, task, onPrepared);
+      return this.commitMember(stored, member, promptDraft, prepared, task, onPrepared);
     }, readSource);
   }
   private routing(stored: Stored, role: TeamMember["role"], task?: TeamTask | TeamScout, pinnedProfile?: TeamModelProfile): Route {
@@ -508,13 +497,14 @@ export class TeamLauncher {
   private queuePreparedMember(stored: Stored, member: TeamMember, promptDraft: MemberPromptSectionStore, cwd: string) {
     member.cwd = cwd; stored.run.members.push(member); commitMemberPromptStore(stored, promptDraft, member);
   }
-  private commitMember(stored: Stored, member: TeamMember, promptDraft: MemberPromptSectionStore, { cwd, pins }: PreparedWorkspace, task?: TeamTask | TeamScout, onPrepared?: (member: TeamMember) => void) {
+  private commitMember(stored: Stored, member: TeamMember, promptDraft: MemberPromptSectionStore, { cwd, pins }: PreparedWorkspace, task?: TeamTask | TeamScout, onPrepared?: (member: TeamMember) => void | (() => void)): (() => void) | undefined {
     this.queuePreparedMember(stored, member, promptDraft, cwd);
     if (task) { task.status = "running"; task.memberId = member.memberId; }
-    onPrepared?.(member);
+    const afterSave = onPrepared?.(member);
     if (member.role === "implementer" && task && primaryPlacementReady(this.host, stored.run, member))
       this.host.searchRuntime.admitTaskSearch(stored, member, task as TeamTask, { pins });
     this.host.event(stored, isSharedReadWorkspace(stored.run.workspace, cwd) ? `${member.title} queued in a shared read-only checkout.` : `${member.title} queued in an isolated working copy.`);
+    return typeof afterSave === "function" ? afterSave : undefined;
   }
   private async finishMemberWorkspace(stored: Stored, member: TeamMember, role: TeamMember["role"], cwd: string, signal: AbortSignal, promptDraft: MemberPromptSectionStore, task?: TeamTask | TeamScout, challengerOperation?: AbortSignal): Promise<PreparedWorkspace> {
     const run = stored.run;
@@ -841,20 +831,7 @@ export class TeamLauncher {
         this.host.save(stored);
       }
     }
-    if (member.role === "delivery") {
-      this.host.assertDelivery(stored);
-      if (!this.host.hasLaunch(member) && this.holdAutomaticMerge(stored, member)) return;
-      await assertMemberReadOnly(stored.run.workspace, member.baseCommit, this.host.prefixFor(run), undefined, "integration");
-      stored.deliveryAttempt = deliveryAttempt(run, member, stored.deliveryAttempt);
-      if (stored.run.deliveryRecovery && ["planning", "replanning"].includes(stored.run.deliveryRecovery.status)) {
-        stored.run.deliveryRecovery.revision = member.revision;
-        stored.run.deliveryRecovery.headCommit = member.baseCommit;
-        stored.run.deliveryRecovery.policyHash = digest(stored.run.delivery!);
-        stored.run.deliveryRecovery.sourceMemberId = member.memberId;
-        stored.run.deliveryRecovery.status = "planning";
-      }
-      this.host.save(stored);
-    }
+    if (member.role === "delivery" && await launchDeliveryGate(this.host, stored, member)) return;
     const firstLaunch = !member.sprite && !member.scratchDirectory && !member.startedAt && !this.host.hasLaunch(member);
     const proposed = run.relayApplied && pendingSwitch ? { ...member, provider: pendingSwitch.fallback.provider, modelProfile: pendingSwitch.fallback } : member;
     assertRelayLaunch(stored, proposed, this.host.config, sprites, this.host.relayPermissions);

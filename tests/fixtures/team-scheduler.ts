@@ -120,7 +120,7 @@ export function schedulerFixture(options: { activeLaunches?: true } = {}) {
       return () => { rmdirSync(file); renameSync(backup, file); };
     },
     writeTeam: (extra: object = {}) => writeRecord("team", id, { run, prepared: true, fingerprint: "fixture", receipts: {}, ...extra }),
-    openTeam: (options?: { events?: EventOutbox; entries?: Blackboard; linear?: LinearService; delivery?: TeamServiceOptions["delivery"]; sprites?: TeamServiceOptions["sprites"] }) => {
+    openTeam: (options?: { events?: EventOutbox; entries?: Blackboard; linear?: LinearService; delivery?: TeamServiceOptions["delivery"]; sprites?: TeamServiceOptions["sprites"]; tracer?: TeamServiceOptions["tracer"]; source?: TeamServiceOptions["source"]; now?: TeamServiceOptions["now"] }) => {
       const { linear, ...serviceOptions } = options ?? {};
       const service = new TeamService(config, key, manager as unknown as Manager, (_project, start) => start(), linear, undefined, options ? serviceOptions : undefined);
       services.push(service); return service;

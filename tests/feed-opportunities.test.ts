@@ -348,7 +348,7 @@ test("Restored ideas survive the recent window and a launch survives a lost Feed
   try {
     db.exec("CREATE TRIGGER interrupt_receipt BEFORE INSERT ON feed_requests BEGIN SELECT RAISE(ABORT, 'lost receipt'); END");
     const interrupted = await host.fetchApi("/feed/posts", "owner", launch);
-    assert.equal(interrupted.status, 409, JSON.stringify(interrupted.body));
+    assert.equal(interrupted.status, 502, JSON.stringify(interrupted.body));
     assert.match(interrupted.body.error, /delivery may be uncertain/);
     assert.equal((await host.fetchApi(`/goals/${launch.requestId}`)).status, 200);
     await host.stopApi();

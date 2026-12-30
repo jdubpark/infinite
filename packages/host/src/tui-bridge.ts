@@ -17,12 +17,13 @@ import type {
   XtermPreviewSource,
 } from "@infinite/tui";
 import { chooseTeamBrief, summaryMember, teamBriefMembers } from "@infinite/attention";
-import { createClientApi, originOf, requireDirect, type ClientApi, type ClientConfig, type ClientTransport } from "./client-api.js";
+import { createClientApi, originOf, requestSlots, requireDirect, type ClientApi, type ClientConfig, type ClientTransport } from "./client-api.js";
 import { localDraftStore } from "./client-draft-store.js";
 import { attachNativeCodex } from "./client-native.js";
 import { attachNativeOpenCode } from "./client-opencode.js";
 import { terminalConnection, TerminalControlError } from "./client-transport.js";
 import type { ProjectGroupList } from "./project-group-types.js";
+import { readSwarm } from "./swarm-cli.js";
 import { boundTeamProject } from "./team-cli.js";
 import type { Session } from "./types.js";
 
@@ -177,6 +178,12 @@ export function adaptClientApiToWorkbenchApi(api: ClientApi): WorkbenchApi {
       return data as T;
     },
   };
+}
+
+export function swarmReader(api: ClientApi): NonNullable<RunWorkbenchOptions["readSwarm"]> {
+  const slots = requestSlots(6);
+  const limited: ClientApi = { request: api.request, json: (path, body, signal) => slots(() => api.json(path, body, signal), signal) };
+  return async signal => (await readSwarm(limited, limited.json("/me", undefined, signal), signal)).model;
 }
 
 export function resolveBoundProjectForCwd(
@@ -482,6 +489,7 @@ export async function launchWorkbench(options: LaunchWorkbenchOptions): Promise<
     env: options.env ?? process.env,
     draftStoreFactory,
     teamBriefs,
+    readSwarm: swarmReader(api),
     onPtyHandoff,
     onTeamPull,
     ...(previewSource ? { previewSource } : {}),

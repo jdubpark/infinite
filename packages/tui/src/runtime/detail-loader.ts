@@ -1,14 +1,17 @@
+import type { SwarmModel } from "@infinite/attention/swarm";
 import { currentDeepView } from "../state/store.js";
 import type { LiveUpdate, SystemSubTab, WorkbenchApi, WorkbenchState } from "../state/types.js";
 import type {
   InspectorDataBundle, RepositoryBriefData, SessionDetailData, SystemUnderstandingData, TeamInspectorData, TeamMemberView,
 } from "../views/inspector-helpers.js";
+import { swarmRows, type SwarmViewData } from "../views/swarm-rows.js";
 import { loadChat, type ChatData } from "./chat-loader.js";
 import {
   mapBehaviors, mapBrief, mapFiles, mapFuse, mapHalt, mapPermissionLog, mapPermissionStatus, mapProjectUsage, mapRepositoryBrief, mapSession,
   mapUnderstanding, mapUsage,
 } from "./detail-mapping.js";
 import { asNumber, asRecord, asString, mapRawTeamToInspectorData, readErrorText, readHttpErrorStatus } from "./runner-helpers.js";
+import { loadSwarmContext } from "./swarm-context.js";
 
 const INSPECTOR_REST_MS = 2_000;
 const SYSTEM_REST_MS = 10_000;
@@ -21,10 +24,12 @@ export interface TeamBriefRules {
   readonly choose: <Row extends { readonly sessionId: string; readonly status: object }>(team: TeamInspectorData, rows: readonly Row[]) => Row | undefined;
 }
 
+export type SwarmReader = (signal: AbortSignal) => Promise<SwarmModel>;
+
 interface Panel {
   readonly path: string;
   readonly label: string;
-  readonly into: "team" | "sessionDetail" | "briefs" | "usage" | "fuseHalt" | "permissions" | "understanding";
+  readonly into: "team" | "sessionDetail" | "briefs" | "usage" | "fuseHalt" | "permissions" | "understanding" | "swarm";
   readonly topics: readonly string[];
   readonly restMs: number;
   readonly polls?: boolean;
@@ -50,7 +55,8 @@ export class DetailLoader {
   private readonly refreshing = new Set<string>();
   private suspended = false;
 
-  constructor(private readonly api: WorkbenchApi, private readonly onChange: () => void, private readonly teamBriefs?: TeamBriefRules) {}
+  constructor(private readonly api: WorkbenchApi, private readonly onChange: () => void, private readonly teamBriefs?: TeamBriefRules,
+    private readonly readSwarm?: SwarmReader) {}
 
   show(state: WorkbenchState, entryVisible: boolean): void {
     const panels = this.visiblePanels(state, entryVisible);
@@ -89,7 +95,7 @@ export class DetailLoader {
       if (data) parts[panel.into] = { ...parts[panel.into], ...data };
       if (error) problems.push(data ? `Could not refresh ${panel.label}. The last loaded data is shown. ${error}` : `Could not load ${panel.label}: ${error}`);
     }
-    const { team, sessionDetail, briefs, understanding, ...system } = parts;
+    const { team, sessionDetail, briefs, understanding, swarm, ...system } = parts;
     const deep = currentDeepView(state), run = team as TeamInspectorData | undefined, loaded = (briefs ?? {}) as Record<string, object>;
     const workspace = understanding as SystemUnderstandingData | undefined, status = deep?.kind === "session" ? loaded[deep.sessionId] : undefined;
     return {
@@ -100,6 +106,7 @@ export class DetailLoader {
         ...system,
         ...(workspace ? { understanding: { ...workspace, repositories: workspace.repositories?.map(repository => ({ ...repository, ...loaded[repository.id] })) } } : {}),
       },
+      ...(swarm ? { swarm } : {}),
       ...(problems.length > 0 ? { notice: problems.join(" · ") } : {}),
     };
   }
@@ -187,6 +194,18 @@ export class DetailLoader {
     ];
   }
 
+  private swarmPanels(state: WorkbenchState): Panel[] {
+    const { readSwarm } = this;
+    if (!readSwarm) return [];
+    const common = { into: "swarm", topics: [], polls: true } as const;
+    const model = (this.slots.get("swarm")?.data as SwarmViewData | undefined)?.model;
+    const own: Panel = { ...common, path: "swarm", label: "the swarm", restMs: INSPECTOR_REST_MS, read: signal => readSwarm(signal), map: value => ({ model: value }) };
+    return model && state.swarm.subView === "areas" ? [own, {
+      ...common, path: "swarm/areas", label: "the code areas", restMs: SYSTEM_REST_MS, map: context => ({ context }),
+      read: (signal, last) => loadSwarmContext(this.api, swarmRows(state, model), signal, (last as SwarmViewData | undefined)?.context),
+    }] : [own];
+  }
+
   private visiblePanels(state: WorkbenchState, entryVisible: boolean): Panel[] {
     const deep = currentDeepView(state);
     if (deep?.kind === "team") {
@@ -215,6 +234,7 @@ export class DetailLoader {
         path: `/projects/${encodeURIComponent(session.projectId)}/files?limit=200`, label: "the project files", into: "sessionDetail", topics: [], restMs: INSPECTOR_REST_MS, map: mapFiles,
       }] : [own];
     }
+    if (!deep && state.activeWorkspace === "swarm") return this.swarmPanels(state);
     if (deep || state.activeWorkspace !== "system") return [];
     const read = (path: string, label: string, into: Panel["into"], map: Panel["map"], topics = ["sessions"]): Panel => ({ path, label, into, topics, restMs: SYSTEM_REST_MS, map });
     const zone = `tz=${encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC")}`;

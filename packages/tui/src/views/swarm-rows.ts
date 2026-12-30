@@ -1,0 +1,109 @@
+import type { Agent, Swarm, SwarmModel, Unit } from "@infinite/attention/swarm";
+import type { WorkbenchState } from "../state/types.js";
+
+export interface SwarmTouches {
+  readonly sessionId: string;
+  readonly observable: boolean;
+  readonly files: readonly { readonly path: string; readonly reads: number; readonly edits: number }[];
+}
+
+export interface SwarmContext {
+  readonly areas: Readonly<Record<string, ReadonlySet<string>>>;
+  readonly touches: Readonly<Record<string, SwarmTouches>>;
+}
+
+export interface SwarmViewData {
+  readonly model?: SwarmModel;
+  readonly context?: SwarmContext;
+}
+
+export interface SwarmRow {
+  readonly key: string;
+  readonly parent?: string;
+  readonly title: string;
+  readonly detail: string;
+  readonly agents: readonly Agent[];
+  readonly unit?: Unit;
+  readonly waiting: number;
+  readonly note?: string;
+  readonly costUsd?: number;
+  readonly unmeasured: number;
+}
+
+const words = (status: string) => status.replaceAll("-", " ");
+const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
+const needsYou = (agents: readonly Agent[]) => agents.filter(agent => agent.state === "needs-you").length;
+
+function projectScope(state: WorkbenchState) {
+  const filterId = state.board.projectFilterId;
+  const repositories = state.projects.find(project => project.id === filterId)?.repoProjectIds ?? [filterId];
+  const missions = new Set(state.board.snapshot.items.flatMap(item => item.kind === "mission" && item.groupId === filterId ? [item.id] : []));
+  return {
+    project: (projectId: string | undefined) => !filterId || (projectId !== undefined && repositories.includes(projectId)),
+    mission: (missionId: string) => !filterId || missions.has(missionId),
+  };
+}
+
+export function shownSwarms(state: WorkbenchState, model: SwarmModel): Swarm[] {
+  const scope = projectScope(state);
+  return model.live.flatMap((swarm): Swarm[] => {
+    if (swarm.kind === "solo") {
+      const loose = swarm.loose.filter(agent => scope.project(agent.projectId));
+      return loose.length > 0 ? [{ ...swarm, loose }] : [];
+    }
+    const shown = swarm.units.some(unit => scope.project(unit.projectId)) || (swarm.kind === "mission" && scope.mission(swarm.id));
+    return shown ? [swarm] : [];
+  });
+}
+
+function unitRow(unit: Unit, parent?: string): SwarmRow {
+  const agents = [...unit.agents, ...unit.side];
+  return {
+    key: `team:${unit.id}`, parent, title: unit.title, detail: words(unit.terminal ?? unit.status), agents, unit,
+    waiting: unit.waiting + needsYou(agents), note: unit.waitReasons[0]?.summary ?? unit.blockReason,
+    costUsd: unit.costUsd, unmeasured: unit.unmeasured,
+  };
+}
+
+function rowsOf(swarm: Swarm): SwarmRow[] {
+  if (swarm.kind === "team") return swarm.units.map(unit => unitRow(unit));
+  if (swarm.kind === "solo") {
+    const measured = swarm.loose.flatMap(agent => agent.costUsd ?? []);
+    return [{
+      key: "solo", title: "Solo sessions", detail: plural(swarm.loose.length, "session"), agents: swarm.loose, waiting: needsYou(swarm.loose),
+      costUsd: measured.length > 0 ? measured.reduce((sum, cost) => sum + cost, 0) : undefined, unmeasured: swarm.loose.length - measured.length,
+    }];
+  }
+  const key = `mission:${swarm.id}`;
+  const units = swarm.units.map(unit => unitRow(unit, key));
+  const queued = swarm.ghosts.map(ghost => `${ghost.title} (${ghost.status}${ghost.after.length > 0 ? ` after ${ghost.after.join(", ")}` : ""})`);
+  return [{
+    key, title: swarm.title, detail: `mission, ${plural(units.length, "team")}`, agents: swarm.coordinator ? [swarm.coordinator] : [],
+    waiting: swarm.waiting - units.reduce((sum, unit) => sum + unit.waiting, 0), note: queued.length > 0 ? `next: ${queued.join(", ")}` : undefined,
+    costUsd: swarm.costUsd, unmeasured: swarm.unmeasured,
+  }, ...units];
+}
+
+export function swarmRows(state: WorkbenchState, model: SwarmModel): SwarmRow[] {
+  const scope = projectScope(state);
+  const held = model.held.filter(mission => scope.mission(mission.id)).map((mission): SwarmRow => ({
+    key: `mission:${mission.id}`, title: mission.title, detail: `mission, ${mission.stopReason === "deadline" ? "stopped at time limit" : words(mission.status)}`,
+    agents: [], waiting: 0, unmeasured: 0,
+  }));
+  const rows = [...shownSwarms(state, model).flatMap(rowsOf), ...held];
+  const query = state.swarm.filterQuery.trim().toLowerCase();
+  if (!query) return rows;
+  return rows.filter(row => [
+    row.title, row.detail, row.unit?.projectId, ...row.agents.flatMap(agent => [agent.title, agent.role, agent.tool]),
+  ].some(text => text?.toLowerCase().includes(query)));
+}
+
+export function quietRuns(state: WorkbenchState, model: SwarmModel): number {
+  const scope = projectScope(state);
+  const older = state.board.projectFilterId ? 0 : model.quietOlder;
+  return model.quiet.filter(unit => scope.project(unit.projectId)).length + older;
+}
+
+export function selectedSwarmRow(state: WorkbenchState, rows: readonly SwarmRow[]): SwarmRow | undefined {
+  return rows.find(row => row.key === state.swarm.selectedUnitKey) ?? rows[0];
+}

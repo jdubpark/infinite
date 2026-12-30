@@ -107,9 +107,9 @@ what the host has seen, not what the agent did, and such an agent keeps its
 planned and integrated links.
 
 The code map comes from the repository graph checkpoints described in
-[repository graphs](repository-graphs.md). The phone's Swarm view reads each
-project's shared graph lane and the context endpoints below. The CLI and the
-Mac app read no code context.
+[repository graphs](repository-graphs.md). The phone's Swarm view and the Areas
+tab of the workbench's Swarm view read each project's shared graph lane and the
+context endpoints below. `infinite swarm` and the Mac app read no code context.
 
 ## Host endpoints
 

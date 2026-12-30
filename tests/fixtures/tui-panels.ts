@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { TestContext } from "node:test";
-import { teamBriefs } from "../../packages/host/src/tui-bridge.js";
+import { swarmReader, teamBriefs } from "../../packages/host/src/tui-bridge.js";
 import { runWorkbenchLoop } from "../../packages/tui/src/runtime/runner.js";
 import type { DeepView, DeviceRole, SystemSubTab, WorkbenchApi, WorkbenchState } from "../../packages/tui/src/state/types.js";
 import { makeMockApi, MockTtyInput, MockTtyOutput, waitForCondition } from "./tui-runtime.js";
@@ -17,6 +17,7 @@ export async function openPanels(t: TestContext, options: { view?: DeepView; get
   let state: WorkbenchState | null = null;
   const run = runWorkbenchLoop({
     api: options.api ?? mock.api, stdin, stdout, role: options.role ?? "owner", activeProjectId: options.project === undefined ? "proj-1" : options.project, teamBriefs,
+    readSwarm: swarmReader(options.api ?? mock.api),
     projects: [{ id: "proj-1", name: "Alpha", repoProjectIds: ["repo-1"] }],
     ...(options.view ? { initialDeepView: options.view } : {}), onPtyHandoff: options.onPtyHandoff, onOpenPager: options.onOpenPager,
     probeAppearance: false, installSignalHandlers: false, signal: abort.signal, env: {},

@@ -18,6 +18,7 @@ import type { XtermPane } from "../render/xterm-pane.js";
 import type { ComposerState } from "../state/composer.js";
 import type { EntryHead, SessionSummary, WorkbenchState } from "../state/types.js";
 import { formatAgentState, type AgentState, type Theme } from "../theme/tokens.js";
+import type { SwarmViewData } from "./swarm-rows.js";
 
 export type ThemeTokens = Theme;
 
@@ -293,6 +294,7 @@ export interface InspectorDataBundle {
   readonly sessionMetaById?: Readonly<Record<string, SessionMetaExtraView>>;
   readonly sessionDetail?: SessionDetailData;
   readonly system?: SystemInspectorData;
+  readonly swarm?: SwarmViewData;
   readonly notice?: string;
 }
 
@@ -489,10 +491,10 @@ export function mapStatusToAgentState(status: string): AgentState {
 
 export function formatStatusBadge(status: string, theme: Theme): { readonly text: string; readonly style: Style } {
   const formatted = formatAgentState(mapStatusToAgentState(status), theme);
-  const cleanStatus = sanitizeControlChars(status) || formatted.mark.label;
+  const cleanStatus = sanitizeControlChars(status) || "stopped";
   const text = theme.colorEnabled
-    ? `${formatted.mark.glyph} ${cleanStatus}`
-    : `${formatted.mark.glyph} [${cleanStatus.toUpperCase()}]`;
+    ? `${formatted.glyph} ${cleanStatus}`
+    : `${formatted.glyph} [${cleanStatus.toUpperCase()}]`;
   return { text, style: formatted.style };
 }
 

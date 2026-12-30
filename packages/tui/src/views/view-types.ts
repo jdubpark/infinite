@@ -1,3 +1,4 @@
+import { STAGES, type Stage } from "@infinite/attention/swarm";
 import {
   Attr,
   CellGrid,
@@ -16,34 +17,11 @@ import type { XtermPane } from "../render/xterm-pane.js";
 import type { UncertainReceipt } from "../runtime/decision-frames.js";
 import type { ComposerState } from "../state/composer.js";
 import type { QueueDecision, WorkbenchState } from "../state/types.js";
-import {
-  type AgentState,
-  type Theme,
-} from "../theme/tokens.js";
+import type { Theme } from "../theme/tokens.js";
 
 export type ThemeTokens = Theme;
 
-export type SwarmStageId = "plan" | "scout" | "build" | "integrate" | "check" | "review" | "ship";
-
-export const SWARM_STAGE_ORDER: readonly SwarmStageId[] = [
-  "plan",
-  "scout",
-  "build",
-  "integrate",
-  "check",
-  "review",
-  "ship",
-];
-
-export const SWARM_STAGE_LABELS: Readonly<Record<SwarmStageId, { readonly full: string; readonly compact: string }>> = {
-  plan: { full: "PLAN", compact: "P" },
-  scout: { full: "SCOUT", compact: "S" },
-  build: { full: "BUILD", compact: "B" },
-  integrate: { full: "INTEG", compact: "I" },
-  check: { full: "CHECK", compact: "C" },
-  review: { full: "REV", compact: "R" },
-  ship: { full: "SHIP", compact: "D" },
-};
+const STAGE_LETTER: Readonly<Record<Stage, string>> = { plan: "P", scout: "S", build: "B", integrate: "I", check: "C", review: "R", ship: "D" };
 
 export interface HostStatusSummary {
   readonly hostName?: string;
@@ -55,87 +33,13 @@ export interface HostStatusSummary {
 
 export interface BoardItemMeta {
   readonly revision?: number;
-  readonly activeStage?: SwarmStageId;
-  readonly reachedStage?: SwarmStageId;
+  readonly activeStage?: Stage;
+  readonly reachedStage?: Stage;
   readonly waitReasons?: readonly string[];
   readonly waitingCount?: number;
   readonly provider?: string;
   readonly executionLocation?: "cloud" | "laptop";
   readonly openDecisionCount?: number;
-}
-
-export interface SwarmWaitReasonView {
-  readonly kind: string;
-  readonly summary: string;
-  readonly memberId?: string;
-  readonly taskId?: string;
-  readonly since?: string;
-}
-
-export interface SwarmAgentView {
-  readonly id: string;
-  readonly sessionId?: string;
-  readonly unitKey?: string;
-  readonly role: string;
-  readonly stage?: SwarmStageId;
-  readonly state: AgentState;
-  readonly title: string;
-  readonly provider: string;
-  readonly model?: string;
-  readonly tool?: string;
-  readonly stalled?: boolean;
-  readonly spinnerOnly?: boolean;
-  readonly limited?: boolean;
-  readonly earlier?: boolean;
-  readonly observable?: boolean;
-  readonly costUsd?: number;
-  readonly unmeasured?: boolean;
-  readonly sparklineBuckets?: readonly number[];
-  readonly lastActivityAt?: string;
-}
-
-export interface SwarmUnitView {
-  readonly key: string;
-  readonly kind: "team" | "mission" | "solo";
-  readonly id: string;
-  readonly title: string;
-  readonly projectName?: string;
-  readonly status: string;
-  readonly revision?: number;
-  readonly activeStage?: SwarmStageId;
-  readonly reachedStage?: SwarmStageId;
-  readonly agents: readonly SwarmAgentView[];
-  readonly waitReasons: readonly SwarmWaitReasonView[];
-  readonly waitingCount?: number;
-  readonly costUsd?: number;
-  readonly unmeasured?: number;
-  readonly live: boolean;
-  readonly updatedAt?: string;
-}
-
-export type SwarmAreaLinkKind = "planned" | "read" | "edit" | "integrated";
-
-export interface SwarmCodeAreaLink {
-  readonly agentId: string;
-  readonly agentRole: string;
-  readonly unitTitle: string;
-  readonly kind: SwarmAreaLinkKind;
-  readonly observable: boolean;
-}
-
-export interface SwarmCodeAreaView {
-  readonly id: string;
-  readonly projectName?: string;
-  readonly files?: number;
-  readonly symbols?: number;
-  readonly links: readonly SwarmCodeAreaLink[];
-}
-
-export interface SwarmRenderData {
-  readonly units: readonly SwarmUnitView[];
-  readonly areas?: readonly SwarmCodeAreaView[];
-  readonly codeGraphOff?: boolean;
-  readonly contextStale?: boolean;
 }
 
 export interface ViewRenderContext {
@@ -147,7 +51,6 @@ export interface ViewRenderContext {
   host?: HostStatusSummary;
   boardMeta?: ReadonlyMap<string, BoardItemMeta>;
   boardPreviewOpen?: boolean;
-  swarmData?: SwarmRenderData;
   mentionFiles?: readonly string[];
   receiptText?: string | null;
 }
@@ -253,7 +156,7 @@ export function dimStyleIfStale(style: Style, theme: ThemeTokens, stale: boolean
   });
 }
 
-export function inferStageFromStatus(status: string): SwarmStageId | undefined {
+export function inferStageFromStatus(status: string): Stage | undefined {
   const normalized = status.toLowerCase();
   if (normalized === "planning" || normalized === "plan") return "plan";
   if (normalized === "discovering" || normalized === "scout") return "scout";
@@ -267,30 +170,8 @@ export function inferStageFromStatus(status: string): SwarmStageId | undefined {
   return undefined;
 }
 
-export function inferAgentStateFromStatus(status: string, column?: string): AgentState {
-  if (column === "needs-input") return "needs-you";
-  if (column === "review") return "in-review";
-  if (column === "ended") return "stopped";
-  const normalized = status.toLowerCase();
-  if (normalized === "needs-input" || normalized === "needs-you" || normalized === "awaiting-input") return "needs-you";
-  if (normalized === "in-review" || normalized === "ready-for-review" || normalized === "reviewing") return "in-review";
-  if (normalized === "queued" || normalized === "pending") return "queued";
-  if (normalized === "waiting" || normalized === "paused" || normalized === "idle") return "waiting";
-  if (normalized === "reported") return "reported";
-  if (normalized === "fault" || normalized === "failed" || normalized === "error" || normalized === "blocked") {
-    return "fault";
-  }
-  if (normalized === "stopped" || normalized === "cancelled" || normalized === "merged" || normalized === "done" || normalized === "no-change") {
-    return "stopped";
-  }
-  return "working";
-}
-
-export function formatSevenStageTrack(activeStage: SwarmStageId | undefined): string {
-  return SWARM_STAGE_ORDER.map(stage => {
-    if (stage === activeStage) return "●";
-    return SWARM_STAGE_LABELS[stage].compact;
-  }).join("·");
+export function formatSevenStageTrack(activeStage: Stage | undefined): string {
+  return STAGES.map(stage => stage === activeStage ? "●" : STAGE_LETTER[stage]).join("·");
 }
 
 export function resolveActiveProjectName(state: WorkbenchState): string {

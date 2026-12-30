@@ -814,6 +814,7 @@ test("notifier holds a delegated member's complete hook prompt for the review gr
     const redactedRow = (await app.sessions.list()).find(row => row.id === member.sessionId);
     assert.deepEqual(redactedRow?.attention.prompt?.tool, { name: "Bash", input: {} });
     assert.equal(redactedRow?.attention.prompt?.tool?.inputComplete, undefined);
+    assert.equal(redactedRow?.attention.prompt?.owner, "undecided", "the list names the holder from the complete prompt, which it does not send");
     assert.equal(redactedRow?.attention.lastMessage?.includes(unredactedTail), false);
   } finally {
     Date.now = originalNow;

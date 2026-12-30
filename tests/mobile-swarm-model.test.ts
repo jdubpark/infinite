@@ -489,7 +489,7 @@ test("a failed missions read keeps mission teams under their mission, without mi
   const standalone = (source: SwarmModel) => source.live.filter(swarm => swarm.kind === "team" && owned.includes(swarm.id)).length;
   const read = build(fixture.missions), regrouped = build([]);
   assert.deepEqual([standalone(read), standalone(regrouped)], [0, 3]);
-  assert.equal(regrouped.totals.waitingOnPerson, read.totals.waitingOnPerson + 1);
+  assert.equal(regrouped.totals.waitingOnPerson, read.totals.waitingOnPerson);
 
   const input = missionInput([], teams, false);
   assert.deepEqual([...input.unread], [missionId]);
@@ -544,7 +544,7 @@ test("the team board keeps a mission-owned team under its mission, so a decision
   const payments = fixture.teams.find(team => team.title === "payments")!, login = fixture.teams.find(team => team.title === "fix-login")!;
   const team: SwarmTeamRow = { ...payments, decisions: [{ id: "open", revision: payments.revision }] };
   const unitOf = (record: SwarmTeamRow, missions: typeof fixture.missions) => findUnit(buildSwarm({ sessions: fixture.sessions, teams: [record], missions, now: fixture.now }), record.id)!;
-  assert.deepEqual([unitOf(team, []).waiting, unitOf(team, []).hold], [1, "input"]);
+  assert.deepEqual([unitOf(team, []).waiting, unitOf(team, []).hold], [0, undefined]);
   const kept = unitOf(team, missionInput([], [team], false).missions);
   assert.deepEqual([kept.waiting, kept.hold, kept.agents.length], [0, undefined, unitOf(team, []).agents.length]);
   assert.deepEqual(missionInput([], [login], false).missions, []);

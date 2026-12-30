@@ -91,6 +91,22 @@ test("prompt ownership", () => {
   assert.equal(approvalOwner(team1, "s-api", { ...p, multiSelect: true }), "person");
 });
 
+test("the host's own answer says who holds a prompt, for a member, a coordinator and a solo session", () => {
+  const states = (owner: string | undefined) => {
+    const asks = attention("needs-you", { prompt: prompt(7, { kind: "permission", delegable: true, ...(owner ? { owner } : {}) }) });
+    const model = buildSwarm(input({
+      sessions: [session("s-api", { attention: asks }), session("s-coord", { attention: asks }), session("s-solo", { attention: asks })],
+      teams: [team("checkout-v2", { ...DELEGATED, status: "paused", members: [member("api", { sessionId: "s-api" })] })],
+      missions: [mission("m-1", { coordinator: { memberId: "c", sessionId: "s-coord", status: "running" } })],
+    }));
+    return [...["api", "s-coord", "s-solo"].map(id => findAgent(model, id)?.state), model.totals.waitingOnPerson];
+  };
+  assert.deepEqual(states("user"), ["needs-you", "needs-you", "needs-you", 3]);
+  assert.deepEqual(states("coordinator"), ["in-review", "in-review", "in-review", 0]);
+  assert.deepEqual(states("undecided"), ["in-review", "in-review", "in-review", 0]);
+  assert.deepEqual(states(undefined), ["in-review", "needs-you", "needs-you", 2], "an older host sends no answer");
+});
+
 test("waiting on a person", () => {
   const model = buildSwarm(input({
     sessions: [
@@ -279,6 +295,10 @@ test("a blocked run waits on the owner only outside a mission or goal, and count
   assert.deepEqual([gone.live, gone.totals.waitingOnPerson], [[], 0], "the owner cannot answer a team of a mission, also before its mission arrives");
   assert.equal(findUnit(gone, "run")?.blockReason, reason);
 
+  const lost = buildSwarm(input({ teams: [team("run", { missionId: "M-gone", decisions: [{ id: "d1", revision: 1 }] })] }));
+  const lostUnit = findUnit(lost, "run");
+  assert.deepEqual([lost.live.length, lost.totals.waitingOnPerson, lostUnit?.waiting, lostUnit?.live && lostUnit.hold], [1, 0, 0, undefined], "its mission holds the decision, also before the mission arrives");
+
   const blank = buildSwarm(input({ teams: [blocked("run", { reason: "   " })] }));
   assert.equal(findUnit(blank, "run")?.blockReason, undefined);
   assert.ok(!Object.hasOwn(findUnit(blank, "run") ?? {}, "blockReason"));
@@ -358,8 +378,8 @@ test("held missions stay reachable while live missions keep their lane", () => {
   const model = buildSwarm(input({ missions: [paused, deadlineStopped, working, cancelled, ready] }));
   const liveMissionIds = model.live.filter(swarm => swarm.kind === "mission").map(swarm => swarm.id);
   assert.deepEqual(model.held, [
-    { id: "M-deadline", title: "Deadline mission", status: "blocked", repoProjectIds: ["api"], stopReason: "deadline" },
-    { id: "M-paused", title: "M-paused title", status: "paused", repoProjectIds: [] },
+    { id: "M-deadline", title: "Deadline mission", status: "blocked", repoProjectIds: ["api"], waiting: 0, costUsd: undefined, unmeasured: 0, stopReason: "deadline" },
+    { id: "M-paused", title: "M-paused title", status: "paused", repoProjectIds: [], waiting: 0, costUsd: undefined, unmeasured: 0 },
   ]);
   assert.ok(!liveMissionIds.includes("M-deadline"), "a stopped coordinator without subtasks is not live");
   assert.ok(liveMissionIds.includes("M-working"), "a working coordinator remains live");
@@ -367,6 +387,20 @@ test("held missions stay reachable while live missions keep their lane", () => {
   for (const id of ["M-cancelled", "M-ready"]) {
     assert.ok(!liveMissionIds.includes(id), id + " is not live");
     assert.ok(!model.held.some(item => item.id === id), id + " is not held");
+  }
+});
+
+test("a mission counts the open decisions that the host takes an answer for, and a held mission keeps its waits and its cost", () => {
+  const decisions = [{ id: "d1" }, { id: "d2", answer: "Yes" }], usage = { total: { cost: 2.25 }, unmeasuredMembers: 1 };
+  const coordinator = (status: string) => ({ memberId: "c", sessionId: "s-coord", status });
+  const read = (over: Record<string, unknown>) => buildSwarm(input({ missions: [mission("m-1", { decisions, usage, coordinator: coordinator("stopped"), ...over })] }));
+  const halted = read({ status: "paused", canAnswerPaused: true });
+  assert.deepEqual(halted.held, [{ id: "m-1", title: "m-1 title", status: "paused", repoProjectIds: [], waiting: 1, costUsd: 2.25, unmeasured: 1 }]);
+  assert.deepEqual([halted.live, halted.totals.waitingOnPerson, halted.totals.costUsd, halted.totals.unmeasured], [[], 1, 2.25, 1]);
+  for (const [over, waiting] of [[{ status: "paused" }, 0], [{ status: "blocked" }, 0], [{ status: "needs-input" }, 1], [{ status: "working" }, 1]] as const) {
+    assert.equal(read(over).held[0]?.waiting, waiting, over.status);
+    const live = read({ ...over, coordinator: coordinator("running") });
+    assert.deepEqual([live.live[0]?.waiting, live.totals.waitingOnPerson], [waiting, waiting], `${over.status}, live`);
   }
 });
 
@@ -440,6 +474,32 @@ test("unmeasured agent counts reach every cost, and costs stay as measured", () 
   assert.equal(swarm("solo")?.unmeasured, 1);
   assert.equal(model.totals.costUsd, 0 + 1.5 + 2 + 0.4);
   assert.equal(model.totals.unmeasured, 6 + 2 + 3 + 4 + 1);
+});
+
+test("a usage without a price is not measured, a mixed total is a lower bound, and a real zero stays zero", () => {
+  const usage = (cost: number, messages: number, unknown: number) => ({ cost, messages, pricing: { configured: messages - unknown, catalog: 0, provider: 0, unknown } });
+  const run = (id: string, usages: (object | undefined)[], total: object, over: Record<string, unknown> = {}) =>
+    team(id, { members: usages.map((item, index) => member(`${id}-${index}`, { usage: item })), usage: { total, unmeasuredMembers: usages.filter(item => !item).length }, ...over });
+  const model = buildSwarm(input({
+    sessions: [session("s-free", { usage: usage(0, 4, 0) }), session("s-unpriced", { usage: usage(0, 4, 4) }), session("s-coord", { usage: usage(0, 2, 2) })],
+    teams: [
+      run("free", [usage(0, 4, 0)], usage(0, 4, 0)),
+      run("unpriced", [usage(0, 3, 3), usage(0, 2, 2)], usage(0, 5, 5)),
+      run("mixed", [usage(1.5, 4, 0), usage(0.5, 4, 1), usage(0, 3, 3), undefined], usage(2, 11, 4)),
+      run("sub", [usage(1, 4, 0), usage(0, 3, 3)], usage(1, 7, 3), { missionId: "m-1" }),
+      run("old-host", [{ cost: 1.5 }, { cost: 0 }], { cost: 1.5 }),
+    ],
+    missions: [mission("m-1", { coordinator: { memberId: "c", sessionId: "s-coord", status: "running" }, usage: { total: usage(1, 9, 5), unmeasuredMembers: 0 } })],
+  }));
+  const swarm = (id: string) => { const found = model.live.find(item => item.id === id); return [found?.costUsd, found?.unmeasured]; };
+  const agents = (id: string) => ["0", "1", "2", "3"].flatMap(index => { const agent = findAgent(model, `${id}-${index}`); return agent ? [[agent.costUsd, agent.unmeasured]] : []; });
+  assert.deepEqual([swarm("free"), agents("free")], [[0, 0], [[0, 0]]]);
+  assert.deepEqual([swarm("unpriced"), agents("unpriced")], [[0, 2], [[undefined, 1], [undefined, 1]]]);
+  assert.deepEqual([swarm("mixed"), agents("mixed")], [[2, 3], [[1.5, 0], [0.5, 1], [undefined, 1], [undefined, 1]]]);
+  assert.deepEqual([swarm("m-1"), findUnit(model, "sub")?.unmeasured], [[1, 2], 1], "the mission counts the member of its team and its coordinator");
+  assert.deepEqual([swarm("old-host"), agents("old-host")], [[1.5, 0], [[1.5, 0], [0, 0]]], "an older host sends no pricing");
+  assert.deepEqual([swarm("solo"), findAgent(model, "s-free")?.costUsd, findAgent(model, "s-unpriced")?.costUsd], [[0, 1], 0, undefined]);
+  assert.deepEqual([model.totals.costUsd, model.totals.unmeasured], [4.5, 2 + 3 + 2 + 1]);
 });
 
 test("an evaluator member is drawn with its code in the review stage", () => {

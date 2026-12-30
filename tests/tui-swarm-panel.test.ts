@@ -4,10 +4,12 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { STAGE_LABEL, STAGES, STATE_LABEL, STATE_MARK, type Agent, type SwarmModel } from "@infinite/attention/swarm";
+import { STAGE_LABEL, STAGES, STATE_LABEL, STATE_MARK, buildSwarm, type Agent, type SwarmModel } from "@infinite/attention/swarm";
+import { buildLanes } from "../apps/mobile/src/features/swarm/lanes.ts";
+import { buildTrees, heldRows, heroLine, monkeyFacts } from "../apps/mobile/src/features/swarm/model.ts";
 import { createClientApi } from "../packages/host/src/client-api.js";
 import { readSwarm } from "../packages/host/src/swarm-cli.js";
-import { boardFrame } from "../packages/host/src/swarm-render.js";
+import { boardFrame, homeFrame } from "../packages/host/src/swarm-render.js";
 import { swarmBoard, swarmHome } from "../packages/host/src/swarm-view.js";
 import { adaptClientApiToWorkbenchApi } from "../packages/host/src/tui-bridge.js";
 import { writeSealed } from "../packages/host/src/vault.js";
@@ -147,6 +149,70 @@ test("the whole fixture's missions, teams and solo sessions keep the model's age
   await ui.tab("wall");
   await ui.shows("tool: Edit");
   assert.deepEqual(tiles(ui.screen()).map(tile => tile[0]), agents.map(agent => tileOf(agent)[0]));
+});
+
+const priced = (cost: number, messages: number, unknown = 0) => ({ cost, messages, pricing: { configured: messages - unknown, catalog: 0, provider: 0, unknown } });
+
+async function everyClient(t: Parameters<typeof openPanels>[0]) {
+  const fixture = smallSwarm(), now = Date.now(), run = fixture.teams[0]!, solo = fixture.sessions.find(session => session.title === "flaky test")!;
+  const asking = fixture.sessions.find(session => session.id === run.members[2]!.sessionId)!;
+  Object.assign(asking.attention!.prompt!, { kind: "permission", delegable: true, owner: "user" });
+  [priced(1.5, 4), priced(0.25, 4, 1), priced(0, 3, 3), priced(0, 4)].forEach((usage, index) => Object.assign(run.members[index]!, { usage }));
+  Object.assign(run, { status: "paused", usage: { total: priced(1.75, 15, 4), unmeasuredMembers: 0 } });
+  Object.assign(solo, { usage: priced(0, 2) });
+  const question = { question: "Proceed?", options: [], createdAt: new Date(now).toISOString() };
+  fixture.teams.push({ ...run, id: randomUUID(), title: "lost-subteam", missionId: randomUUID(), status: "implementing", members: [], decisions: [{ ...question, id: "d-sub", revision: run.revision }], usage: { total: priced(0, 0) } });
+  fixture.missions.push({ ...heldMission(), canAnswerPaused: true, decisions: [{ ...question, id: "d-held" }], usage: { total: priced(2.25, 4), unmeasuredMembers: 0 } });
+  fixture.missions.push({ ...heldMission("parked-rollout"), decisions: [{ ...question, id: "d-parked" }] });
+
+  const snapshot = await modelOf(fixture);
+  const command = homeFrame(snapshot, swarmHome(snapshot, now, "owner"), { width: 160, color: "none", now }).join("\n");
+  const model = buildSwarm({ sessions: fixture.sessions, teams: fixture.teams, missions: fixture.missions, now });
+  const context = { teams: fixture.teams, projectName: (id: string) => id, now };
+  const ui = await openSwarm(t, answer(fixture), { rows: 60, cols: 160 });
+  const phone = { hero: heroLine("current", model), held: heldRows(model), tree: buildTrees(model, context).find(tree => tree.id === run.id)!, lanes: buildLanes(model, context) };
+  return { command, ui, phone, run, missions: fixture.missions };
+}
+
+test("a prompt that the host leaves to the owner of a paused run needs you in every client", async t => {
+  const { command, ui, phone } = await everyClient(t);
+  assert.match(command, /^2 waiting on you {3}◆ 1 needs you /m);
+  assert.ok(command.includes("[RV ◆ needs you]"), command);
+  await ui.shows("· 2 waiting on you ·");
+  await ui.tab("wall");
+  await ui.shows("tool: Edit");
+  assert.equal(tiles(ui.screen()).find(tile => tile[0]!.startsWith("RV"))?.[1], "◆ needs you");
+  assert.match(phone.hero, / · 2 waiting on you$/);
+  assert.deepEqual([phone.tree.waiting, phone.tree.branches[0]!.monkeys.find(monkey => monkey.agent.role === "RV")?.status], [1, "needs you"]);
+});
+
+test("a usage without a price is not measured, and its totals are a lower bound, in every client", async t => {
+  const { command, ui, phone, run } = await everyClient(t);
+  assert.ok(command.includes("cost $4.00+ (2 not measured)"), command);
+  assert.match(command, /search-index.*\$1\.75\+/);
+  await ui.shows("$4.00+ (2 not measured)");
+  await ui.select(`team:${run.id}`, "search-index");
+  await ui.shows("$1.75+ (2 not measured)");
+  await ui.tab("wall");
+  await ui.shows("tool: Edit");
+  const costs = (role: string) => tiles(ui.screen()).find(tile => tile[0]!.startsWith(role))![2]!;
+  for (const [role, cost] of [["PM", " $1.50"], ["IM", " $0.25+"], ["RV", " not measured"], ["SC", " $0.00"], ["SO", " $0.00"]] as const) assert.ok(costs(role).endsWith(cost), `${role}\n${ui.screen()}`);
+  assert.equal(phone.tree.cost?.text, "≥ $1.75");
+  const facts = phone.tree.branches[0]!.monkeys.map(monkey => [monkey.agent.role, monkeyFacts(monkey).find(fact => fact.label === "Cost")?.value]);
+  assert.deepEqual(Object.fromEntries(facts), { PM: "$1.50", IM: "≥ $0.25", RV: "not measured", SC: "$0.00" });
+});
+
+test("a held mission and a team of an unread mission count only the decisions that the owner can answer, in every client", async t => {
+  const { command, ui, phone, missions } = await everyClient(t), [held, parked] = missions;
+  const lines = command.split("\n"), line = (title: string) => lines.findIndex(text => text.includes(title));
+  assert.match(lines[line("held-rollout")]!, /\$2\.25/);
+  assert.ok(line("held-rollout") < line("lost-subteam") && line("held-rollout") < line("parked-rollout"), command);
+  assert.equal(command.split("Proceed?").length, 2, "only the question that takes an answer is shown");
+  await ui.shows("· 2 waiting on you ·");
+  await ui.select(`mission:${held!.id}`, "held-rollout (mission, paused) · 1 waiting on you · $2.25");
+  await ui.select(`mission:${parked!.id}`, "parked-rollout (mission, paused) · cost not measured");
+  assert.deepEqual(phone.held.map(row => row.detail), ["Paused · 1 waiting on you · $2.25", "Paused"]);
+  assert.equal(phone.lanes.sections.flatMap(section => section.units).find(unit => unit.title === "lost-subteam")?.waiting, 0);
 });
 
 test("the Swarm view says that it loads, shows the host's reason, and keeps the last swarm after a failed read", async t => {

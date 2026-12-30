@@ -11,7 +11,7 @@ import {
 import type { Connection, Me } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
 import { teamReady } from "../teams/model";
-import { getFeedOpportunities, isFeedUnsupported, runFeedOpportunityAction } from "./api";
+import { getFeedOpportunities, isFeedUnsupported } from "./api";
 import { FeedComposeModal, type OpportunityDraft } from "./FeedComposeModal";
 import { formatFeedError, isUncertainError } from "./parts";
 import { feedStyles, useFeedTheme } from "./theme";
@@ -72,14 +72,10 @@ export function FeedOpportunities({ connection, feed, onOpenPost, onReceipt }: {
     changing.current = true;
     setBusy(id);
     setError("");
-    const key = JSON.stringify(["opportunity", id, action]);
-    const requestId = requests.acquire(key);
     try {
-      const result = await runFeedOpportunityAction(connection, id, { action, requestId });
-      requests.release(key, requestId);
+      const result = await requests.opportunityAction(id, action);
       onReceipt(result.receipt.detail);
     } catch (err) {
-      requests.settleError(key, requestId, err);
       setError(isUncertainError(err)
         ? "The host did not confirm the change. Check the list before trying again."
         : formatFeedError(err, "Could not update the suggestion."));

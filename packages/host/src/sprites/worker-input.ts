@@ -46,10 +46,11 @@ export function lookupExistingReceipt(
   digest: string,
   retryStop: (id: string) => boolean,
 ): StoredReceipt | undefined {
-  const previous = receipts.get(request.requestId);
+  const reqId = request.requestId.toLowerCase();
+  const previous = receipts.get(reqId) ?? receipts.get(request.requestId);
   if (!previous) return undefined;
   if (previous.digest !== digest) throw new Error("Request ID already belongs to different input");
-  if (request.op !== "stop" || !retryStop(request.requestId)) return previous;
+  if (request.op !== "stop" || !retryStop(reqId)) return previous;
   return undefined;
 }
 
@@ -73,8 +74,9 @@ export class SpriteInputs {
   }
 
   restore({ type, data, seq }: Event, digest: (data: Event["data"]) => string) {
-    const { requestId, spriteFrame, result } = data;
-    if (typeof requestId !== "string") return;
+    const { requestId: rawRequestId, spriteFrame, result } = data;
+    if (typeof rawRequestId !== "string") return;
+    const requestId = rawRequestId.toLowerCase();
     if (type === "input-intent") {
       const receipt: StoredReceipt = {
         requestId, seq, state: "uncertain",
@@ -146,10 +148,10 @@ export class SpriteInputs {
     }
   }
 
-  retryStop(id: string) { return this.stops.has(id); }
+  retryStop(id: string) { return this.stops.has(id.toLowerCase()); }
 
   begin(receipt: StoredReceipt, append: Append, message?: string, screenCursor?: number, intentFinal = true) {
-    this.stops.delete(receipt.requestId);
+    this.stops.delete(receipt.requestId.toLowerCase());
     const waiting = this.waiting;
     const tracer = this.tracer;
     const sessionId = this.sessionId;

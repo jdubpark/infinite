@@ -122,9 +122,13 @@ import InfiniteCore
     }
 
     let summaryModel: String?
+    var supportsOperationCorrelation = false
+    var isLiveTopicActive: @MainActor () -> Bool = { false }
     private var messagesCursor = ""
     private var chatTask: Task<Void, Never>?
     private var chatGeneration = UUID()
+    private var chatPolling = false
+    private var chatPollQueued = false
     private var displayVisible = false
     private var readCursor: String
     private static let readCursorsKey = "readCursors"
@@ -185,23 +189,52 @@ import InfiniteCore
     func showScreen() { screenShown = true; view = .screen }
     func setDisplayVisible(_ visible: Bool) { guard displayVisible != visible else { return }; displayVisible = visible; if visible, observing { startChat() } else { stopChat() } }
 
+    func wakeChat() {
+        guard displayVisible, observing else { return }
+        let generation = chatGeneration
+        Task { [weak self] in await self?.pollChat(generation) }
+    }
+
+    func liveStateChanged() {
+        guard displayVisible, observing, !isLiveTopicActive() else { return }
+        startChat()
+    }
+
     private func startChat() {
         guard displayVisible, observing else { return }
         chatTask?.cancel()
         chatGeneration = UUID(); let generation = chatGeneration
+        chatPolling = false
+        chatPollQueued = false
         chatTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self, self.displayVisible, self.observing, generation == self.chatGeneration else { break }
                 await self.pollChat(generation)
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                let intervalNs: UInt64 = self.isLiveTopicActive() ? 15_000_000_000 : 2_000_000_000
+                try? await Task.sleep(nanoseconds: intervalNs)
             }
             guard let self, generation == self.chatGeneration else { return }
             self.chatTask = nil
         }
     }
-    private func stopChat() { chatTask?.cancel(); chatTask = nil; chatGeneration = UUID() }
+    private func stopChat() { chatTask?.cancel(); chatTask = nil; chatGeneration = UUID(); chatPolling = false; chatPollQueued = false }
     private func pollChat(_ generation: UUID) async {
         guard generation == chatGeneration, displayVisible, observing else { return }
+        if chatPolling {
+            chatPollQueued = true
+            return
+        }
+        chatPolling = true
+        defer {
+            if generation == chatGeneration {
+                chatPolling = false
+                if chatPollQueued {
+                    chatPollQueued = false
+                    let nextGeneration = chatGeneration
+                    Task { [weak self] in await self?.pollChat(nextGeneration) }
+                }
+            }
+        }
         var pages = 0, more = false
         repeat {
             guard generation == chatGeneration, displayVisible, observing else { return }
@@ -218,7 +251,14 @@ import InfiniteCore
                 if next.count > 600 { next.removeFirst(next.count - 600) }
                 if next != messages { messages = next }
             }
-            messagesCursor = page["cursor"].string
+            let nextCursor = page["cursor"].string
+            if !nextCursor.isEmpty {
+                if let currentInt = Int(messagesCursor), let nextInt = Int(nextCursor) {
+                    if nextInt > currentInt { messagesCursor = nextCursor }
+                } else {
+                    messagesCursor = nextCursor
+                }
+            }
             if messageSource != page["source"].string { messageSource = page["source"].string }
             let note = messages.isEmpty ? (messageSource == "transcript" ? "No messages yet." : "No chat is recorded for this session yet. Open Screen for its output.") : ""
             if note != chatNote { chatNote = note }

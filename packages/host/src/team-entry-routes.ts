@@ -8,7 +8,9 @@ import {
   runSyncResyncResponse,
 } from "./evidence/blackboard-sync.js";
 import { ENTRY_KINDS } from "./evidence/entry-types.js";
+import type { OperationReceiptStore } from "./evidence/operation-receipts.js";
 import { EvidenceError } from "./evidence/types.js";
+import { currentOperationContext } from "./operation-context.js";
 import { TeamError } from "./team-workspace.js";
 import type { TeamService } from "./teams.js";
 import type { Role } from "./types.js";
@@ -37,6 +39,7 @@ export type TeamEntryRouteDeps = {
     "list" | "get" | "withdraw" | "contextUsage" | "verifyRunToken" | "syncRun" | "currentRunEntries"
   >;
   requireRole(roles: Role[]): RequestHandler;
+  operationReceipts?: OperationReceiptStore;
 };
 
 function handleEntryError(res: Response, error: unknown): Response | undefined {
@@ -186,9 +189,29 @@ export function registerTeamEntryRoutes(app: Pick<Express, "get" | "post">, deps
       if (!entryWithdrawBodySchema.safeParse(req.body).success) {
         throw new TeamError(400, "entry-withdraw-invalid", "The withdrawal request is invalid.");
       }
-      const changed = blackboard.withdraw(runId, entryId);
+      const ctx = currentOperationContext();
+      const responseBody = { entryId, state: "withdrawn", changed: false };
+      const changed = blackboard.withdraw(runId, entryId, (tx, state) => {
+        if (state === undefined) return;
+        responseBody.changed = state === "withdrawn";
+        if (ctx?.requestDigest && deps.operationReceipts?.available()) {
+          const rec = deps.operationReceipts.recordInTx(tx, {
+            scope: ctx.target,
+            operationId: ctx.operationId,
+            requestDigest: ctx.requestDigest,
+            action: ctx.action,
+            state: "applied",
+            subject: ctx.subject,
+            role: ctx.role,
+            statusCode: 200,
+            response: responseBody,
+          });
+          res.locals.operationRecordedInTx = true;
+          if (rec.replayed) res.locals.operationReplayed = true;
+        }
+      });
       if (changed === undefined) throw new TeamError(404, "entry-not-found", "Entry not found.");
-      return { entryId, state: "withdrawn", changed: changed === "withdrawn" };
+      return responseBody;
     });
   });
 

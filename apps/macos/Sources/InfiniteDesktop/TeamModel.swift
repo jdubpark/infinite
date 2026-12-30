@@ -6,6 +6,15 @@ struct TeamMutation: Equatable {
     let path: String
     let body: JSON
     let label: String
+    let prepared: PreparedOperation?
+
+    init(requestID: String, path: String, body: JSON, label: String, prepared: PreparedOperation? = nil) {
+        self.requestID = requestID
+        self.path = path
+        self.body = body
+        self.label = label
+        self.prepared = prepared
+    }
 }
 
 enum MutationState: Equatable {
@@ -171,6 +180,8 @@ enum TeamLoadState: Equatable, Sendable {
     var pending: TeamMutation? { mutationState.pending }
 
     let role: String
+    var supportsOperationCorrelation = false
+    var isLiveTopicActive: @MainActor () -> Bool = { false }
     private let client: RemoteClient
     private let sendRequest: @Sendable (RemoteClient, String, JSON?) async throws -> JSON
     private var pollTask: Task<Void, Never>?
@@ -205,7 +216,10 @@ enum TeamLoadState: Equatable, Sendable {
         seed: TeamSeed,
         client: RemoteClient,
         role: String,
-        sendRequest: @escaping @Sendable (RemoteClient, String, JSON?) async throws -> JSON = { try await $0.request($1, body: $2) }
+        sendRequest: @escaping @Sendable (RemoteClient, String, JSON?) async throws -> JSON = {
+            let opID = $2?["requestId"].string
+            return try await $0.request($1, body: $2, operationID: opID?.isEmpty == false ? opID : nil)
+        }
     ) {
         self.loadState = .loading(seed: seed, error: nil)
         self.client = client
@@ -217,7 +231,10 @@ enum TeamLoadState: Equatable, Sendable {
         run: TeamRun,
         client: RemoteClient,
         role: String,
-        sendRequest: @escaping @Sendable (RemoteClient, String, JSON?) async throws -> JSON = { try await $0.request($1, body: $2) }
+        sendRequest: @escaping @Sendable (RemoteClient, String, JSON?) async throws -> JSON = {
+            let opID = $2?["requestId"].string
+            return try await $0.request($1, body: $2, operationID: opID?.isEmpty == false ? opID : nil)
+        }
     ) {
         self.loadState = .listSeed(run, error: nil)
         self.client = client
@@ -294,6 +311,13 @@ enum TeamLoadState: Equatable, Sendable {
         updatePolling()
     }
 
+    func liveStateChanged() {
+        guard pageShown && displayVisible, !isLiveTopicActive() else { return }
+        pollTask?.cancel()
+        pollTask = nil
+        updatePolling()
+    }
+
     func setDisplayVisible(_ visible: Bool) {
         guard displayVisible != visible else { return }
         displayVisible = visible
@@ -325,7 +349,8 @@ enum TeamLoadState: Equatable, Sendable {
             while !Task.isCancelled {
                 guard let self, self.pollGeneration == generation, self.pageShown, self.displayVisible else { break }
                 await self.poll(generation)
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                let intervalNs: UInt64 = self.isLiveTopicActive() ? 15_000_000_000 : 2_000_000_000
+                try? await Task.sleep(nanoseconds: intervalNs)
             }
             guard let self, self.pollGeneration == generation else { return }
             self.pollTask = nil
@@ -457,12 +482,115 @@ enum TeamLoadState: Equatable, Sendable {
         let requestID = UUID().uuidString.lowercased()
         var fields: [String: JSON] = ["requestId": .string(requestID), "revision": .number(Double(run.revision))]
         if let text { fields["text"] = .string(text) }
-        await send(TeamMutation(requestID: requestID, path: path, body: .object(fields), label: label), retrying: false)
+        let body: JSON = .object(fields)
+        let action = Self.actionName(for: path)
+        let prepared = try? PreparedOperation(
+            operationID: requestID,
+            action: action,
+            method: "POST",
+            path: path,
+            target: OperationTarget(kind: "team", id: id, subresourceID: Self.subresourceID(for: path)),
+            body: body,
+            expectedRevision: run.revision
+        )
+        await send(TeamMutation(requestID: requestID, path: path, body: body, label: label, prepared: prepared), retrying: false)
+    }
+
+    private static func subresourceID(for path: String) -> String? {
+        let parts = path.split(separator: "/").map(String.init)
+        if parts.count == 5 && parts[0] == "teams" && parts[2] == "decisions" && parts[4] == "answer" && !parts[3].isEmpty {
+            return parts[3]
+        }
+        if parts.count == 5 && parts[0] == "teams" && parts[2] == "tasks" && parts[4] == "rating" && !parts[3].isEmpty {
+            return parts[3]
+        }
+        if parts.count == 5 && parts[0] == "teams" && parts[2] == "entries" && parts[4] == "withdraw" && !parts[3].isEmpty {
+            return parts[3]
+        }
+        return nil
+    }
+
+    private static func actionName(for path: String) -> String {
+        if path.hasSuffix("/steer") { return "steer" }
+        if path.hasSuffix("/answer") { return "answer" }
+        if path.hasSuffix("/pause") { return "pause" }
+        if path.hasSuffix("/resume") { return "resume" }
+        if path.hasSuffix("/continue") { return "continue" }
+        if path.hasSuffix("/cancel") { return "cancel" }
+        return "mutate"
     }
 
     func retry() async {
         guard case .unconfirmed(let pending) = mutationState else { return }
-        await send(pending, retrying: true)
+        mutationState = .sending(pending: pending)
+        let reconciliation = await reconcile(pending)
+        switch reconciliation {
+        case .settled(let latest):
+            if let latest {
+                let next = TeamRun(latest)
+                if next.id == id { observe(next) }
+            } else {
+                await poll()
+            }
+            mutationState = .idle
+            notice = "\(pending.label) was already recorded."
+            noticeIsError = false
+            clearDraftIfMatched(pending)
+        case .superseded(let reason):
+            await poll()
+            mutationState = .idle
+            notice = "\(reason) The team was refreshed; review it before sending again."
+            noticeIsError = true
+        case .heldUncertain(let reason):
+            mutationState = .unconfirmed(pending)
+            notice = "Delivery is still unconfirmed (\(reason)). Reconcile again when connected."
+            noticeIsError = true
+        case .replayable:
+            await send(pending, retrying: true)
+        }
+    }
+
+    private func reconcile(_ mutation: TeamMutation) async -> OperationReconciliationOutcome {
+        if supportsOperationCorrelation, let prepared = mutation.prepared {
+            do {
+                let lookup = try await sendRequest(client, prepared.lookupPath(), nil)
+                return prepared.evaluateLookup(lookup)
+            } catch let error as DesktopError where error.status != 404 {
+                return .heldUncertain(error.message)
+            } catch {
+            }
+        }
+        do {
+            let value = try await sendRequest(client, "/teams/\(id)", nil)
+            guard let fetchedRevision = value["revision"].exactNonNegativeInt else {
+                return .heldUncertain("missing or invalid team revision")
+            }
+            let fetched = TeamRun(value)
+            guard fetched.id == id else { return .heldUncertain("mismatched team response") }
+            observe(fetched)
+            guard let expected = mutation.prepared?.expectedRevision ?? mutation.body["revision"].exactNonNegativeInt else {
+                return .heldUncertain("missing expected team revision")
+            }
+            if fetchedRevision == expected {
+                return .replayable
+            }
+            if mutation.path.hasSuffix("/steer") {
+                let text = mutation.body["text"].string
+                if fetched.steering.contains(where: { $0["text"].string == text && ($0["revision"].exactNonNegativeInt ?? -1) > expected }) {
+                    return .settled(value)
+                }
+            }
+            return .superseded("The team advanced to revision \(fetchedRevision).")
+        } catch {
+            return .heldUncertain(error.localizedDescription)
+        }
+    }
+
+    private func clearDraftIfMatched(_ mutation: TeamMutation) {
+        if mutation.path.hasSuffix("/steer") { direction = "" }
+        if mutation.path.hasSuffix("/continue") && direction.trimmingCharacters(in: .whitespacesAndNewlines) == mutation.body["text"].string {
+            direction = ""
+        }
     }
 
     func rate(task: String, score: Int) async {
@@ -491,34 +619,43 @@ enum TeamLoadState: Equatable, Sendable {
         mutationState = .sending(pending: retrying ? mutation : nil)
         do {
             let result = try await sendRequest(client, mutation.path, mutation.body)
+            if let prepared = mutation.prepared {
+                let disposition = prepared.validateResponse(result, legacyHost: !supportsOperationCorrelation)
+                if case .indeterminate(_, let reason) = disposition {
+                    mutationState = .unconfirmed(mutation)
+                    notice = "\(reason) Tap retry to reconcile before resending."
+                    noticeIsError = true
+                    return
+                }
+            }
             let next = TeamRun(result)
             if next.id == id { observe(next) } else { await poll() }
             mutationState = .idle
             let revision = next.id == id ? next.revision : (run?.revision ?? next.revision)
             notice = "\(mutation.label) recorded · revision \(revision)."
             noticeIsError = false
-            if mutation.path.hasSuffix("/steer") { direction = "" }
-            if mutation.path.hasSuffix("/continue") && direction.trimmingCharacters(in: .whitespacesAndNewlines) == mutation.body["text"].string { direction = "" }
-        } catch let error as DesktopError where error.code == "delivery-unknown" {
-            mutationState = .unconfirmed(mutation)
-            notice = "Delivery unconfirmed. Retry sends this exact request."
-            noticeIsError = true
-        } catch let error as DesktopError where (400...499).contains(error.status) {
-            let outcome = await runPoll(pollGeneration, mode: .forced)
-            mutationState = .idle
-            switch outcome {
-            case .updated:
-                notice = error.message + " The team was refreshed; review it before sending again."
-            case .skipped:
-                notice = error.message
-            case .failed(let refreshError):
-                notice = "\(error.message) Could not refresh the team: \(refreshError)"
-            }
-            noticeIsError = true
+            clearDraftIfMatched(mutation)
         } catch {
-            mutationState = .idle
-            notice = error.localizedDescription
-            noticeIsError = true
+            switch PreparedOperation.classifyError(error) {
+            case .indeterminate:
+                mutationState = .unconfirmed(mutation)
+                notice = "Delivery unconfirmed. Retry reconciles with the host before sending."
+                noticeIsError = true
+            case .failed(_, _, let message):
+                let outcome = await runPoll(pollGeneration, mode: .forced)
+                mutationState = .idle
+                switch outcome {
+                case .updated:
+                    notice = message + " The team was refreshed; review it before sending again."
+                case .skipped:
+                    notice = message
+                case .failed(let refreshError):
+                    notice = "\(message) Could not refresh the team: \(refreshError)"
+                }
+                noticeIsError = true
+            case .succeeded:
+                mutationState = .idle
+            }
         }
     }
 }

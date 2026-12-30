@@ -41,17 +41,46 @@ function redactReceipts(tx: EvidenceTx, references: Set<string>): void {
     if (typeof value === "string") return references.has(value);
     return !!value && typeof value === "object" && Object.values(value).some(contains);
   }
+  const hasOpReceipts = Boolean(tx.get("SELECT 1 AS n FROM sqlite_master WHERE type='table' AND name='operation_receipts'"));
+  const deleteOpReceipt = (opId: string | undefined) => {
+    if (!hasOpReceipts || !opId) return;
+    tx.run("DELETE FROM operation_receipts WHERE operation_id=?", opId.toLowerCase());
+  };
   for (const row of tx.all<{ request_id: string; sealed: string }>("SELECT request_id, sealed FROM feed_requests")) {
-    if (!contains(tx.open("feed_requests", row.request_id, row.sealed))) continue;
+    const opened = tx.open<{ response?: unknown; removed?: boolean; op?: { operationId?: string } }>("feed_requests", row.request_id, row.sealed);
+    if (!contains(opened)) continue;
+    deleteOpReceipt(opened.op?.operationId);
     tx.run("UPDATE feed_requests SET sealed=? WHERE request_id=?",
       tx.seal("feed_requests", row.request_id, { removed: true }), row.request_id);
   }
   for (const row of tx.all<{ meta_key: string; sealed: string }>(
     "SELECT meta_key, sealed FROM feed_meta WHERE length(meta_key)=64")) {
-    const saved = tx.open<{ fingerprint: string; value?: unknown }>("feed_meta", row.meta_key, row.sealed);
+    const saved = tx.open<{ fingerprint: string; value?: unknown; op?: { operationId?: string } }>("feed_meta", row.meta_key, row.sealed);
     if (!contains(saved.value)) continue;
+    deleteOpReceipt(saved.op?.operationId);
     tx.run("UPDATE feed_meta SET sealed=? WHERE meta_key=?",
       tx.seal("feed_meta", row.meta_key, { fingerprint: saved.fingerprint, prepared: true, removed: true }), row.meta_key);
+  }
+  if (hasOpReceipts) {
+    const feedRows = tx.all<{ scope_hmac: string; operation_id: string; encrypted_response: string }>(
+      "SELECT scope_hmac, operation_id, encrypted_response FROM operation_receipts "
+      + "WHERE action IN ('create-post','engage','answer','opportunity-action','profile-action','arena-config','notifications-read','space')",
+    );
+    for (const row of feedRows) {
+      try {
+        const opened = tx.open<{ target?: { kind?: string; id?: string }; response?: unknown }>(
+          "operation_receipts",
+          `${row.scope_hmac}:${row.operation_id}`,
+          row.encrypted_response,
+        );
+        if (
+          (opened.target?.kind === "feed-post" || opened.target?.kind === "feed-opportunity" || opened.target?.kind === "feed-space")
+          && (contains(opened.response) || (opened.target.id && references.has(opened.target.id)))
+        ) {
+          tx.run("DELETE FROM operation_receipts WHERE scope_hmac=? AND operation_id=?", row.scope_hmac, row.operation_id);
+        }
+      } catch {}
+    }
   }
 }
 

@@ -81,7 +81,7 @@ export class FeedSpaces {
     const prior = this.requests.get(request.requestId);
     const payload = JSON.stringify(request);
     if (prior) {
-      if (prior !== payload) throw new FeedError("request-id-conflict", "That request already has a different action.", 409);
+      if (prior !== payload) throw new FeedError("request-conflict", "That request already has a different action.", 409);
       return this.read();
     }
     const space = this.space;

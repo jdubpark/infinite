@@ -1,7 +1,13 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import type { FeedSpaceRequest, FeedSpacesResponse } from "@infinite/attention/feed";
-import { ApiError, type Connection } from "../../api/client";
-import { getFeedSpaces, isFeedUnsupported, runFeedSpaceAction } from "./api";
+import { OperationReconciler, prepareOperation } from "@infinite/remote";
+import {
+  ApiError,
+  dispatchPreparedOperation,
+  reconcilePreparedOperation,
+  type Connection,
+} from "../../api/client";
+import { getFeedSpaces, isFeedUnsupported } from "./api";
 
 const POLL_MS = 1500;
 const FRESH_MS = 4500;
@@ -48,6 +54,7 @@ export function useFeedSpaces(connection: Connection, active: boolean) {
     let freshUntil = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let expiry: ReturnType<typeof setTimeout> | undefined;
+    const pendingOps = new Map<string, { prepared: ReturnType<typeof prepareOperation>; reconciler: OperationReconciler<FeedSpacesResponse> }>();
 
     const offline = () => {
       fresh = false;
@@ -107,15 +114,70 @@ export function useFeedSpaces(connection: Connection, active: boolean) {
       revision++;
       clearTimeout(timer);
       setBusy(true);
+      const opKey = body.requestId.toLowerCase();
       try {
-        const response = await runFeedSpaceAction(connection, body);
-        if (!alive) return null;
-        if (!supported(response)) {
-          unsupported();
-          return null;
+        let entry = pendingOps.get(opKey);
+        if (entry) {
+          const outcome = await reconcilePreparedOperation(connection, entry.reconciler, {
+            readLegacyEntity: async () => {
+              const latest = await getFeedSpaces(connection);
+              if (!supported(latest)) return { exists: false };
+              if (body.action === "end") return { exists: true, settled: latest.space === null || latest.space.id !== body.spaceId };
+              if (body.action === "start") return { exists: true, settled: latest.space !== null && latest.lobbyId !== body.lobbyId };
+              return { exists: latest.space?.id === body.spaceId };
+            },
+          });
+          if (outcome === "Settled") {
+            pendingOps.delete(opKey);
+            const latest = await getFeedSpaces(connection);
+            if (!alive) return null;
+            if (!supported(latest)) {
+              unsupported();
+              return null;
+            }
+            accept(latest);
+            return latest;
+          }
+          if (outcome === "Superseded") {
+            pendingOps.delete(opKey);
+            throw new ApiError("This space changed before your request could be retried.", 409, "stale-space");
+          }
+          if (outcome !== "Replayable") {
+            throw new ApiError("Delivery is still unconfirmed. Reconcile again when connected.", 0, "delivery-unknown");
+          }
+        } else {
+          const targetId = body.action === "start" ? body.lobbyId : body.spaceId;
+          const prepared = prepareOperation({
+            operationId: body.requestId,
+            action: body.action,
+            method: "POST",
+            path: "/feed/spaces",
+            target: { kind: "feed-space", id: targetId },
+            body,
+          });
+          entry = { prepared, reconciler: new OperationReconciler<FeedSpacesResponse>(prepared) };
+          pendingOps.set(opKey, entry);
         }
-        accept(response);
-        return response;
+        entry.reconciler.beginDispatch();
+        const disposition = await dispatchPreparedOperation<FeedSpacesResponse>(connection, entry.prepared);
+        const nextState = entry.reconciler.recordResponse(disposition);
+        if (nextState === "Settled" && disposition.status === "succeeded") {
+          pendingOps.delete(opKey);
+          if (!alive) return null;
+          if (!supported(disposition.data)) {
+            unsupported();
+            return null;
+          }
+          accept(disposition.data);
+          return disposition.data;
+        }
+        if (nextState === "FailedNoEffect" && disposition.status === "failed") {
+          pendingOps.delete(opKey);
+          throw new ApiError(disposition.message, disposition.httpStatus, disposition.code);
+        }
+        const message = disposition.status === "indeterminate" ? disposition.message : "Delivery is unconfirmed.";
+        const code = disposition.status === "indeterminate" ? disposition.code : "delivery-unknown";
+        throw new ApiError(message, 0, code);
       } catch (error) {
         const rejected = error instanceof ApiError && (error.status === 400 ||
           error.status === 409 && error.code !== "stale-space");

@@ -158,6 +158,12 @@ private actor SessionRequestLog {
             clearDraftIfMatching: { id, key in await drafts.clearIfMatching(id, key: key) },
             sendRequest: { _, path, body, controlID in
                 await requestLog.record(path, body, controlID)
+                if path.contains("/events?") {
+                    return .object(["events": .array([]), "cursor": .number(0), "more": .bool(false)])
+                }
+                if path == "/sessions/sess-1" {
+                    return .object(["id": .string("sess-1"), "status": .string("running")])
+                }
                 return .object(["state": .string("delivered")])
             },
             openTerminal: { _, _, _ in "stream-1" },
@@ -203,6 +209,12 @@ private actor SessionRequestLog {
             clearDraftIfMatching: { id, key in await drafts.clearIfMatching(id, key: key) },
             sendRequest: { _, path, body, controlID in
                 await requestLog.record(path, body, controlID)
+                if path.contains("/events?") {
+                    return .object(["events": .array([]), "cursor": .number(0), "more": .bool(false)])
+                }
+                if path == "/sessions/sess-1" {
+                    return .object(["id": .string("sess-1"), "status": .string("running")])
+                }
                 return .object(["state": .string("delivered")])
             },
             openTerminal: { _, _, _ in "stream-1" },
@@ -376,6 +388,12 @@ private actor SessionRequestLog {
             clearDraftIfMatching: { id, key in await drafts.clearIfMatching(id, key: key) },
             sendRequest: { _, path, body, controlID in
                 await requestLog.record(path, body, controlID)
+                if path.contains("/events?") {
+                    return .object(["events": .array([]), "cursor": .number(0), "more": .bool(false)])
+                }
+                if path == "/sessions/sess-1" {
+                    return .object(["id": .string("sess-1"), "status": .string("running")])
+                }
                 return .object(["state": .string("delivered")])
             },
             openTerminal: { _, _, _ in "stream-1" },

@@ -2,8 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { StyleSheet, Text, TextInput, View } from "react-native";
 import { useRouter } from "expo-router";
 import * as Crypto from "expo-crypto";
+import { prepareOperation } from "@infinite/remote";
 import { creationCriteria, CYCLE_MEMBERS, cycleMembers, draftNeedsPromotion, draftOfInput, objectiveRefusal } from "@infinite/attention";
-import { api, ApiError, connectionKey, type Connection, type Me, type ProjectGroupList } from "../../api/client";
+import { api, ApiError, connectionKey, dispatchPreparedOperation, type Connection, type Me, type ProjectGroupList } from "../../api/client";
+import { reconcileEntityCreate } from "../../api/operations";
 import { usePoll } from "../../api/usePoll";
 import { checkoutsOf, groupContaining, preferredCheckout, visibleGroups } from "../projects/model";
 import { Button } from "../../components/Button";
@@ -91,8 +93,9 @@ export function GoalCreate({ connection }: { connection: Connection }) {
   async function submit() {
     if (busy || !allowed) return;
     setError("");
+    const isRetry = Boolean(pending);
     let request = pending;
-    setRetrying(Boolean(pending));
+    setRetrying(isRetry);
     if (!request) {
       if (!projectId) return;
       const run = runFields(limits, keepGoing ? cadence : undefined);
@@ -118,11 +121,41 @@ export function GoalCreate({ connection }: { connection: Connection }) {
     inFlight.add(request.requestId);
     setSending(true);
     try {
-      const goal = await api<ProductGoal>(connection, "/goals", { body: request });
-      if (goalCreations.complete(machine, request.requestId, { id: goal.id }) && mounted.current) router.replace({ pathname: "/goal/[id]", params: { id: goal.id, machine } });
-    } catch (failure) {
-      const rejected = failure instanceof ApiError && failure.status >= 400 && failure.status < 500;
-      goalCreations.fail(machine, request.requestId, `${objectiveRefusal(failure)}${rejected ? " Correct the goal and try again." : " Delivery is unconfirmed. Check Goals or retry the same request."}`, rejected);
+      const prepared = prepareOperation({
+        operationId: request.requestId,
+        action: "create",
+        method: "POST",
+        path: "/goals",
+        target: { kind: "goal", id: request.requestId },
+        body: request,
+      });
+      if (isRetry) {
+        const reconciled = await reconcileEntityCreate<ProductGoal>(connection, "/goals", prepared);
+        if (reconciled.outcome === "settled") {
+          const id = reconciled.entity?.id ?? request.requestId;
+          if (goalCreations.complete(machine, request.requestId, { id }) && mounted.current) router.replace({ pathname: "/goal/[id]", params: { id, machine } });
+          return;
+        }
+        if (reconciled.outcome === "superseded") {
+          goalCreations.fail(machine, request.requestId, `${reconciled.reason} Correct the goal and try again.`, true);
+          return;
+        }
+        if (reconciled.outcome === "held") {
+          goalCreations.fail(machine, request.requestId, reconciled.reason, false);
+          return;
+        }
+      }
+      const disposition = await dispatchPreparedOperation<ProductGoal>(connection, prepared);
+      if (disposition.status === "succeeded") {
+        const goal = disposition.data;
+        if (goalCreations.complete(machine, request.requestId, { id: goal.id }) && mounted.current) router.replace({ pathname: "/goal/[id]", params: { id: goal.id, machine } });
+      } else if (disposition.status === "failed") {
+        const err = new ApiError(disposition.message, disposition.httpStatus, disposition.code);
+        goalCreations.fail(machine, request.requestId, `${objectiveRefusal(err)} Correct the goal and try again.`, true);
+      } else {
+        const err = new ApiError(disposition.message, 0, disposition.code);
+        goalCreations.fail(machine, request.requestId, `${objectiveRefusal(err)} Delivery is unconfirmed. Check Goals or retry the same request.`, false);
+      }
     } finally { inFlight.delete(request.requestId); if (mounted.current) setSending(false); }
   }
   const field = (label: string, value: string, change: (text: string) => void, options: { placeholder?: string; multiline?: boolean; maxLength?: number; note?: string; literal?: boolean; dictation?: Dictation } = {}) => <>

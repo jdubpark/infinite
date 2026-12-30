@@ -13,6 +13,9 @@ import { KeyedQueue, PendingCreates, mapConcurrent, pauseWithPendingCreates } fr
 import { readSignals } from "./signals/consume.js";
 import { addToPendingWake, signalRunIds, type SignalReader } from "./signals/types.js";
 import { KEPT_PAUSED, LEFT_AS_IS, STILL_HALTED, pauseFailure, releaseRefusal, type HaltCovers, type HaltHeldBy, type HaltMark, type HaltOutcome } from "./halt/rules.js";
+import type { WorkChangeBus } from "./work-change-bus.js";
+import { wireRoutineChangeBus } from "./work-change-wiring.js";
+import { isSealedReceiptsMap, putSealedReceipt, sealedReceiptDigest, type SealedReceiptEntry } from "./operation-receipt-helpers.js";
 
 type HookSet = {
   isProjectBusy(projectId: string): Promise<boolean>;
@@ -24,7 +27,7 @@ type Stored = {
   routine: Routine;
   fingerprint: string;
   authority: string;
-  receipts: Record<string, string>;
+  receipts: Record<string, SealedReceiptEntry>;
   launch?: LaunchIntent;
   ownerHalt?: { haltId: string };
 };
@@ -68,7 +71,7 @@ function parseStoredRoutine(expectedId: string): (raw: unknown) => Stored {
       || raw.routine.occurrences.length > raw.routine.maxOccurrences
       || typeof raw.fingerprint !== "string"
       || typeof raw.authority !== "string"
-      || !isRecord(raw.receipts)
+      || !isSealedReceiptsMap(raw.receipts)
       || (raw.launch !== undefined && !isRecord(raw.launch))
       || (raw.ownerHalt !== undefined && (!isRecord(raw.ownerHalt) || typeof raw.ownerHalt.haltId !== "string"))
     ) {
@@ -90,6 +93,7 @@ export class RoutineService {
   private tickQueued = false;
   private fuse?: FuseGate;
   private signals?: { reader: SignalReader; runsOfGoals: RunsOfGoals };
+  private unsubscribeBus?: () => void;
 
   constructor(private readonly config: Config, private readonly key: Buffer, private readonly goals: GoalService, private readonly hooks: HookSet) {
     this.directory = join(config.stateDir, "routines");
@@ -143,6 +147,26 @@ export class RoutineService {
   }
   useFuse(fuse: FuseGate) { this.fuse = fuse; }
   useSignals(reader: SignalReader, runsOfGoals: RunsOfGoals) { this.signals = { reader, runsOfGoals }; }
+  useChangeBus(bus: WorkChangeBus) {
+    this.unsubscribeBus?.();
+    this.unsubscribeBus = wireRoutineChangeBus(
+      bus,
+      () => [...this.records.values()].map(s => ({ id: s.routine.id, projectId: s.routine.goal.projectId, hasWakeOn: Boolean(s.routine.wakeOn?.length) })),
+      id => {
+        if (this.closed) return;
+        const run = this.enqueue(id, async () => {
+          const stored = this.records.get(id);
+          if (!stored || this.closed) return;
+          try { await this.step(stored); }
+          catch (error) {
+            if (this.closed) return;
+            this.block(stored, error instanceof TeamError ? error.message : "Routine state could not be reconciled. Review it before resuming.");
+          }
+        }).finally(() => { this.activeTicks.delete(run); });
+        this.activeTicks.add(run);
+      },
+    );
+  }
   create(input: CreateRoutine): Promise<Routine> {
     const request = createRoutineSchema.parse(input);
     return this.pendingCreates.track(request.requestId, [request.goal.projectId], this.queues.enqueue("admission", () => {
@@ -178,7 +202,7 @@ export class RoutineService {
     }));
   }
   private replay(stored: Stored, action: string, body: RoutineAction) {
-    const prior = stored.receipts[body.requestId];
+    const prior = sealedReceiptDigest(stored.receipts[body.requestId]);
     if (!prior) return false;
     if (prior !== digest({ action, ...body })) throw new TeamError(409, "request-conflict", "This request ID belongs to a different routine action.");
     return true;
@@ -192,7 +216,8 @@ export class RoutineService {
       if (terminal.has(routine.status)) throw new TeamError(409, "routine-stopped", "This routine has stopped and cannot be changed.");
       if (action === "pause" && routine.status === "paused") throw new TeamError(409, "routine-not-running", "This routine is already paused.");
       if (action === "resume") { const refusal = this.resumeRefusal(stored); if (refusal) throw refusal; }
-      routine.revision++; stored.receipts[body.requestId] = digest({ action, ...body });
+      routine.revision++;
+      putSealedReceipt(stored.receipts, body.requestId, { digest: digest({ action, ...body }), action, revision: routine.revision, at: now() });
       stored.ownerHalt = undefined;
       if (action === "pause") { routine.status = "paused"; routine.reason = routine.activeGoalId ? "Future routine triggers are paused. The active goal retains its own controls and limits." : "Future routine triggers are paused."; }
       else if (action === "cancel") { routine.status = "cancelled"; routine.reason = routine.activeGoalId ? "Future routine triggers are cancelled. The active goal retains its own controls and limits." : "Future routine triggers are cancelled."; }
@@ -277,6 +302,8 @@ export class RoutineService {
   }
   async close() {
     this.closed = true;
+    this.unsubscribeBus?.();
+    this.unsubscribeBus = undefined;
     if (this.timer) clearInterval(this.timer);
     while (this.activeTicks.size > 0) await Promise.allSettled([...this.activeTicks]);
     await this.queues.drain();

@@ -1926,8 +1926,8 @@ the session. It stores nothing from this read.
 - If it finds a report of a finished delivery, it refuses the request and names the
   pull request. Compare that pull request with the run before you cancel the run.
 - If the host cannot read the journal up to the confirmed end of the session, it
-  refuses the request and says so. This includes a session that started and whose
-  record is missing. The run can still be cancelled.
+  refuses the request and says so. This includes a session that the host recorded as
+  started and whose record is missing. The run can still be cancelled.
 - After any other late report, the route continues as after an end without a report.
   The next agent inspects GitHub first.
 

@@ -381,7 +381,6 @@ function renderBoardPreview(
         ? "Session"
         : "Item";
   hints.push(`[Enter] Open ${openTarget}`);
-  if (state.role !== "viewer") hints.push("[s] Steer");
   const hintLine = hints.join("   ");
 
   if (rect.height >= 2) {

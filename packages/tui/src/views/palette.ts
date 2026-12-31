@@ -798,7 +798,7 @@ function contextualHelpRows(state: WorkbenchState, context?: string): readonly [
   }
   return [
     ["j / k / Enter", "Select Board item / open Inspector"],
-    ["a / s / Space", "Answer inline / steer item / toggle Ended group"],
+    ["a / Space", "Answer inline / toggle Ended group"],
     ["Shift+Tab", "Cycle composer mode (Mission / Team / Session)"],
   ];
 }

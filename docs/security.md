@@ -1059,11 +1059,14 @@ Limits that remain:
   A marked release directly below `/` also protects only its own directory,
   because the class rules never protect `/`.
 - A command whose effect the host cannot read (a script file, a remote shell,
-  a command substitution) matches no class rule. It is raised to the strong
-  tier. The host reads a literal shell body (`sh -c '...'`) to three layers
+  a program name that a substitution prints) matches no class rule. It is
+  raised to the strong tier. The host reads a literal shell body
+  (`sh -c '...'`) to three layers
   and applies a wrapper's working directory (`env -C`, `sudo -D`, `cd`). A
   deeper body, a body that the outer shell expands, and a directory that the
-  text does not establish are raised. A wrapper that the host does not know
+  text does not establish are raised. A `cd` that leads to a path of more than
+  4,096 characters counts as such a directory.
+  A wrapper that the host does not know
   is raised when its words contain a command that a class rule names; that
   search is bounded, and a request past its bounds is raised too. Options
   between a program and its subcommand do not hide the subcommand. Interpreter
@@ -1072,8 +1075,10 @@ Limits that remain:
   interpreter, and interpreter code behind a wrapper the host does not know are
   raised. The search
   also raises some routine commands, for example a commit message that reads
-  as a credential command. Those cost a strong turn and never an owner
-  interrupt.
+  as a credential command. Those cost a strong turn. A command in backticks or
+  in `$(...)` is read as a command that runs, also inside single quotes, so a
+  commit message that quotes an owner command this way can cost an owner
+  request.
   Code-running assignments, including append assignments, declaration builtins,
   and wrapper environment options, also raise. Listed inert `NODE_OPTIONS`
   runtime flags are exempt only when every option is on that list. Named
@@ -1094,7 +1099,26 @@ Limits that remain:
   in a document. The host reads about 8,000 lines this way and none that is
   longer than 2,000 characters. The rest of a larger text is only raised. An
   owner command with quotes of its own inside a nested shell command can also be
-  raised without reaching the owner, when an earlier quote misleads the reader.
+  raised without reaching the owner, when it stands in a substitution or when an
+  earlier quote misleads the reader.
+- Shell syntax around a command does not hide it. The host reads a command
+  after a reserved word (`if`, `then`, `do`, `!`, `time`), in a `{ }` group and
+  in a function body a second time without that word. A `cd` in such a place
+  changes the directory of no later command, and the request is raised. A `cd`
+  directly after `time` does change it, as in the shell, and is raised too. The
+  host decodes `$'...'` and `$"..."` and raises every command that holds one.
+  When a text holds a command substitution, a backtick or a process
+  substitution, the request is raised, unless all of them stand in single
+  quotes. In both cases the host reads each part between these openers, closing
+  brackets and line ends on its own. These readings only add classes, share the
+  limits of the raw lines, and start in the directory of the command.
+- Four forms can hide an owner command from the class rules. The host raises
+  them, so they go to the strong reviewer and not to the owner:
+  - a shell body in dollar quotes (`bash -c $'npm login'`);
+  - a substitution among the arguments (`npm --prefix $(pwd) login`);
+  - an escape inside backticks, which is a line that continues, an escaped
+    quote or an escaped dollar sign;
+  - a line that continues inside double quotes.
 - Paths are resolved through symbolic links when the request is read. A link
   that changes between the review and the command's own execution is not
   seen. A path that the host cannot read is raised. The evidence collector

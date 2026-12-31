@@ -144,9 +144,13 @@ async function brokerGh(target, ghArgs) {
     if (branch) argv.push(`--head=${branch}`);
   }
   let stdin;
-  if (argv.some((arg, index) => arg === "--body-file=-" || ((arg === "--body-file" || arg === "-F") && argv[index + 1] === "-"))) {
-    stdin = readFileSync(0, "utf8");
-    if (Buffer.byteLength(stdin, "utf8") > 65536) fail("The pull request body on standard input is larger than 64 KiB.");
+  const at = argv[0] === "pr" ? argv.findIndex(arg => arg === "-F" || /^--body-file(?:=|$)/u.test(arg)) : -1;
+  const inline = argv[at]?.startsWith("--body-file=");
+  const path = inline ? argv[at].slice("--body-file=".length) : argv[at + 1];
+  if (at > 0 && path) {
+    try { stdin = readFileSync(path === "-" ? 0 : path, "utf8"); } catch (error) { fail(`The pull request body file cannot be read (${error.code}).`); }
+    if (Buffer.byteLength(stdin, "utf8") > 65536) fail("The pull request body is larger than 64 KiB.");
+    argv.splice(at, inline ? 1 : 2, "--body-file=-");
   }
   let response;
   try {

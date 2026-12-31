@@ -38,6 +38,9 @@ function matchesRequest(request: DecisionFrame | undefined, entry: MutationEntry
   return request?.targetKey === entry.targetKey && request.revision === entry.payload.revision;
 }
 
+export const isSending = (state: WorkbenchState, { uncertainRequestId: id, heldDrafts }: ComposerState): boolean =>
+  id !== undefined && heldDrafts?.has(id) === true && !getUncertainMutations(state.mutations).some(entry => entry.requestId === id);
+
 export type UncertainReceipt =
   | { kind: "draft"; requestId?: string; elsewhere: boolean; composerFocused: boolean; retryHere: boolean }
   | { kind: "other"; entry: MutationEntry; releaseHere: boolean }

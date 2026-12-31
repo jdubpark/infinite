@@ -20,7 +20,7 @@ import {
 } from "../render/layout.js";
 import { getKeyHints } from "../input/keymap.js";
 import { formatUncertainNotice, getUncertainMutations, isClientRefusalStatus } from "../state/actions.js";
-import { decisionFrame, resolveUncertainReceipt, type DrawnDecision, type UncertainReceipt } from "../runtime/decision-frames.js";
+import { decisionFrame, isSending, resolveUncertainReceipt, type DrawnDecision, type UncertainReceipt } from "../runtime/decision-frames.js";
 import { DECISION_DRIFT_NOTICE } from "../state/decision-queue.js";
 import {
   currentDeepView,
@@ -410,6 +410,7 @@ function formatUncertainReceipt(state: WorkbenchState, receipt: UncertainReceipt
 
 function resolveReceiptSlotContent(ctx: ViewRenderContext, uncertain?: UncertainReceipt): { text: string; style: Style } | null {
   const { state, theme } = ctx;
+  if (isSending(state, ctx.composer)) return { text: `Sending (req ${ctx.composer.uncertainRequestId?.slice(0, 8)}) · waiting for the host to answer`, style: theme.styles.inReview };
   if (uncertain) return { text: `▲ ${formatUncertainReceipt(state, uncertain)}`, style: theme.styles.needsYou };
   if (state.statusMessage && state.statusMessage.trim().length > 0) {
     const lower = state.statusMessage.toLowerCase();
@@ -472,6 +473,7 @@ function renderReceiptSlot(grid: CellGrid, rect: Rect | null, ctx: ViewRenderCon
 
 function resolveComposerTitle(ctx: ViewRenderContext): string {
   const { state, composer } = ctx;
+  if (isSending(state, composer)) return "READ-ONLY LOCK (sending)";
   if (composer.lock === "uncertain") {
     if (state.focus !== "composer") return "READ-ONLY LOCK (uncertain send)";
     return "READ-ONLY LOCK (uncertain send) · Ctrl+R mark unsent · Ctrl+X discard";
@@ -690,6 +692,7 @@ function contextualFooterHints(ctx: ViewRenderContext, shown?: DecisionCard): st
   }
 
   if (state.focus === "composer") {
+    if (isSending(state, composer)) return "Esc navigate";
     const hints = getKeyHints("composer", {
       composerUncertain: composer.lock === "uncertain",
       composerHasCollapsedPaste: composer.hasCollapsedPaste,

@@ -1,4 +1,5 @@
 import type { TestContext } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import type { ProductGoal } from "../../packages/host/src/goal-types.js";
 import { TeamError } from "../../packages/host/src/teams.js";
 import { bump, type Counts } from "../outcome-sim-script.js";
@@ -11,6 +12,7 @@ export const LATE_DIRECTION = /had already started its delivery, so it did not r
 class DeliverySim extends Sim {
   private readonly standing = this.seed % 2 === 0;
   private readonly directions: string[] = [];
+  private readonly received: string[] = [];
   private late = 0;
   private started = 0;
 
@@ -28,15 +30,20 @@ class DeliverySim extends Sim {
   private async direct(run: string | undefined) {
     const text = `Direction ${this.directions.length + 1}.`;
     if (run !== undefined && this.w.teams.hasDeliveryAttempt(run)) {
-      await this.owner.steer(this.id, this.act({ text })).catch((error: unknown) => { if (!(error instanceof TeamError)) throw error; });
+      const before = structuredClone(this.held);
+      const said = await this.owner.steer(this.id, this.act({ text })).then(() => "accepted", (error: unknown) => error instanceof TeamError ? error.code : String(error));
+      if (said !== "delivery-reconciliation-required") this.fail("I24", "a direction during a delivery", `the goal answered ${said}`);
+      if (!isDeepStrictEqual(this.held, before)) this.fail("I24", "a direction during a delivery", "the refused direction changed the goal");
       bump(this.counts, "direction:refused");
       return;
     }
     await this.owner.steer(this.id, this.act({ text }));
     this.directions.push(text);
     if (run === undefined) bump(this.counts, "direction:between-cycles");
-    else if (this.r.chance(0.5)) bump(this.counts, "direction:in-time");
-    else {
+    else if (this.r.chance(0.5)) {
+      this.received.push(text);
+      bump(this.counts, "direction:in-time");
+    } else {
       this.w.teams.deliver(run);
       this.late++;
       bump(this.counts, `direction:too-late-${this.standing ? "standing" : "finite"}`);
@@ -46,9 +53,11 @@ class DeliverySim extends Sim {
   protected invariants(goal: ProductGoal, where: string) {
     const ended = !this.standing && goal.cycles.length === RUNS && goal.activeTeamId === undefined;
     if (goal.status !== (ended ? "ready-for-review" : "running")) this.fail("I22", where, `the goal is ${goal.status} and shows ${JSON.stringify(goal.reason)} while its work goes on`);
+    const { launches, steers } = this.w.teams, runs = launches.filter(item => item.context.id === this.id);
+    const received = steers.filter(item => runs.some(run => run.request.requestId === item.run)).map(item => item.text);
+    if (!isDeepStrictEqual(received, this.received)) this.fail("I25", where, `the runs received ${JSON.stringify(received)} of ${JSON.stringify(this.received)}`);
     const named = goal.events.filter(event => LATE_DIRECTION.test(event.text)).length;
     if (named !== this.late) this.fail("I23", where, `the history names ${named} of ${this.late} directions that came too late`);
-    const runs = this.w.teams.launches.filter(item => item.context.id === this.id);
     for (const { request } of runs.slice(this.started)) {
       const missing = this.directions.find(text => !request.objective.includes(text));
       if (missing) this.fail("I23", where, `a later run does not read "${missing}"`);

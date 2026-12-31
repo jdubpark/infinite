@@ -31,8 +31,9 @@ export function supersedeWaiting(stored: Holder, by: string, sink: Pick<Sink, "e
 
 export function dropLateSteer(stored: Holder, error: TeamError, sink: Sink) {
   if (stored.control?.action !== "steer" || error.code !== "delivery-reconciliation-required") return false;
+  if (stored.control.waiting) stored.goal.reason = undefined;
   stored.control = undefined;
-  sink.event("The goal's active run had already started its delivery, so it did not receive the direction. The direction stays in the goal's steering, and the goal's next run reads it if there is one.");
+  sink.event("The goal's active run had already started its delivery, so it did not receive the direction. The direction stays in the goal's steering. If another run starts, it reads it.");
   sink.save();
   return true;
 }

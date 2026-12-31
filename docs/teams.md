@@ -5216,8 +5216,8 @@ delivery, the host refuses a direction with `delivery-reconciliation-required` a
 does not change the goal. Send the direction again after the delivery if the goal
 still runs, or start a new goal. If the delivery starts after the host accepted a
 direction and before the run received it, the goal goes on and its history says that
-this run did not receive the direction. The direction stays in the goal's steering,
-and the goal's next run reads it if there is one. The host starts no extra run for it.
+this run did not receive the direction. The direction stays in the goal's steering.
+If another run starts, it reads it. The host starts no extra run for it.
 Outcome `result` is `achieved`,
 `not-achieved`, or `inconclusive`; `summary` permits 4,000 characters and
 `evidence` 8,000. An outcome requires a terminal goal with no active cycle or

@@ -420,6 +420,17 @@ const DELIVERY_MUTATIONS: readonly { name: string; invariant: string; mutate: Su
     const { steer } = service.teams;
     service.teams = { ...service.teams, steer: (...args) => steer(...args).catch((error: Error) => { throw new TeamError(409, "code-of-a-later-release", error.message); }) };
   } },
+  { name: "a goal does not ask whether its run delivers before it records a direction", invariant: "I24", mutate: service => {
+    service.teams = { ...service.teams, hasDeliveryAttempt: () => false };
+  } },
+  { name: "a goal drops a direction that its run could still receive", invariant: "I25", mutate: service => {
+    const step = service.step.bind(service);
+    service.step = stored => {
+      const held = stored as typeof stored & { control?: { action: string; teamId: string } };
+      if (held.control?.action === "steer" && !service.teams.hasDeliveryAttempt(held.control.teamId)) held.control = undefined;
+      return step(stored);
+    };
+  } },
   { name: "a direction that came too late leaves the goal", invariant: "I23", mutate: service => {
     const step = service.step.bind(service), late = (goal: { events: { text: string }[] }) => goal.events.filter(event => LATE_DIRECTION.test(event.text)).length;
     service.step = async stored => {

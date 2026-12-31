@@ -478,11 +478,11 @@ export class GoalService {
       if (this.replay(stored, "steer", body)) return withValidGoalDigest(goal, stored.digestOrigin);
       if (!["running", "needs-input"].includes(goal.status)) throw new TeamError(409, "goal-not-running", "Resume the goal before sending direction, or start a new goal if it has stopped.");
       if (stored.launch) throw new TeamError(409, "goal-launch-pending", "The next feature is being attached. Retry this direction after it appears.");
-      if (goal.activeTeamId && this.teams.hasDeliveryAttempt(goal.activeTeamId)) throw new TeamError(409, "delivery-reconciliation-required", "The goal's active run has started its delivery, so this direction cannot change it. If the goal still runs when the delivery has ended, send the direction again. Otherwise start a new goal for further changes.");
       if (goal.steering.length >= SHARED_INPUT_LIMITS.steeringEntries || Buffer.byteLength([goal.objective, ...goal.steering.map(item => `User direction: ${item.text}`), `User direction: ${body.text}`].join("\n\n")) > SHARED_INPUT_LIMITS.goalSteeringBytes)
         throw new TeamError(409, "goal-steering-limit", "Start a new goal with consolidated directions.");
       this.commit(stored, draft => {
         this.admit(draft, "steer", body);
+        if (draft.goal.activeTeamId && this.teams.hasDeliveryAttempt(draft.goal.activeTeamId)) throw new TeamError(409, "delivery-reconciliation-required", "The goal's active run has started its delivery, so this direction cannot change it. If the goal still runs when the delivery has ended, send the direction again. Otherwise start a new goal for further changes.");
         draft.goal.steering.push({ text: body.text, revision: draft.goal.revision, at: now() });
         { const note = goalObjectiveNote(draft, steerGoalObjective(draft, body.requestId, now())); if (note) this.event(draft, note); }
         if (draft.goal.standing && !draft.goal.activeTeamId) draft.goal.pendingWake = { ...(draft.goal.pendingWake ?? { signals: [], dropped: 0, since: now() }), owner: true };

@@ -83,7 +83,6 @@ test("GoalService processes independent goals concurrently, serializes same-goal
     goalIdOf: () => undefined,
     get: () => { throw new Error("unexpected get"); },
     goalExtension: () => undefined,
-    hasDeliveryAttempt: () => false,
     extendGoalTime: async (_teamId: string, _req: string, _min: number, deadlineAt: string, ceilingAt: string) => {
       extendStarted = true;
       await extendGate.promise;

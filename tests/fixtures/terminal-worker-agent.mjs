@@ -13,6 +13,8 @@ const drawFeedback = () => process.stdout.write("\x1b[2J\x1b[HBash command\r\nnp
   (feedbackMarker === 0 ? "❯" : " ") + " 1. Yes\r\n" + (feedbackMarker === 1 ? "❯" : " ") + " 2. No, and tell Claude what to do differently (esc)\r\n");
 let queued;
 let queueMarker = 0;
+let late;
+let turning = false;
 const drawQueued = () => process.stdout.write("\x1b[2J\x1b[H" + queued[0].map(row => /^[› ] \d\. /.test(row) ? (row[2] === String(queueMarker + 1) ? "›" : " ") + row.slice(1) : row).join("\r\n") + "\r\n");
 process.on("SIGUSR2", () => fetch(process.env.INFINITE_HOOK_URL + "/claude", {
   method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + process.env.INFINITE_HOOK_TOKEN },
@@ -20,7 +22,9 @@ process.on("SIGUSR2", () => fetch(process.env.INFINITE_HOOK_URL + "/claude", {
 }));
 process.stdin.on("data", data => {
   if (queued) {
-    if (queued.length === 1) process.stdout.write("QUEUE GOT " + JSON.stringify(data) + "\r\n");
+    if (queued.length === 1 || turning) process.stdout.write("QUEUE GOT " + JSON.stringify(data) + "\r\n");
+    else if (late && data === late.key) { turning = true; setTimeout(() => { turning = false; queued.shift(); drawQueued(); }, late.ms); }
+    else if (late) { if (late.echo) queued[0] = [...queued[0].slice(0, -1), queued[0].at(-1) + " " + data]; drawQueued(); }
     else if (data === "\x1b[B") { queueMarker = 1; drawQueued(); }
     else if (data === "\r" || data === "y") { queued.shift(); queueMarker = 0; drawQueued(); }
     return;
@@ -69,6 +73,8 @@ process.stdin.on("data", data => {
     const command = pending.slice(0, end); pending = pending.slice(end + 1);
     if (command === "burst") {
       for (let i = 1; i <= 320; i++) process.stdout.write("\x1b[32mROW " + i + " café 界\x1b[0m\r\n");
+    } else if (command.startsWith("late ")) {
+      late = JSON.parse(command.slice(5));
     } else if (command.startsWith("queue ")) {
       queued = JSON.parse(command.slice(6));
       drawQueued();

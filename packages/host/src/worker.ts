@@ -800,7 +800,8 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     const now = screenPrompt();
     return now && hashOf(now.fingerprint) === prompt.hash ? now : null;
   };
-  const beforeWrite = (reviewedScreen = true, beforeEcho?: string) => {
+  let beforeLetter: string | undefined;
+  const beforeWrite = (reviewedScreen = true) => {
     if (teamRequest && invalidatedTeamPermissionDecisions.has(teamRequest.decisionId)) throw new Refusal("control-lost");
     if (teamRequest && Date.parse(teamRequest.expiresAt) <= Date.now()) throw new Refusal("prompt-changed");
     if (teamRequest) checkControl(teamRequest);
@@ -810,11 +811,9 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
         session.team.memberId !== teamRequest.assignment.memberId || session.team.revision !== teamRequest.assignment.revision ||
         session.team.role !== teamRequest.assignment.role || session.team.taskId !== teamRequest.assignment.taskId))
       throw new Refusal("unsupported");
-    const echoed = beforeEcho && spriteKeyEcho(beforeEcho, screen(), keys[0]);
-    if (pty instanceof SpritePty) {
-      if (generation === undefined || generation !== pty.answerGeneration || !pty.writesNow) throw new Refusal("prompt-changed");
-      if (reviewedScreen && !unchanged() && !echoed) throw new Refusal("prompt-changed");
-    } else if (beforeEcho && screen() !== beforeEcho && !echoed) throw new Refusal("prompt-changed");
+    if (pty instanceof SpritePty && (generation === undefined || generation !== pty.answerGeneration || !pty.writesNow)) throw new Refusal("prompt-changed");
+    if (reviewedScreen && beforeLetter === undefined && pty instanceof SpritePty && !unchanged()) throw new Refusal("prompt-changed");
+    if (reviewedScreen && beforeLetter !== undefined && screen() !== beforeLetter && !spriteKeyEcho(beforeLetter, screen(), keys[0])) throw new Refusal("prompt-changed");
     if (teamRequest && reviewedScreen && !showsReviewed(screenPrompt())) throw new Refusal("prompt-changed");
     if (!reviewedScreen && screenPrompt()) throw new Refusal("prompt-changed");
   };
@@ -824,11 +823,11 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     let result: AnswerResult = "still-open";
     if (yesNo) {
       beforeWrite();
-      const beforeEcho = screen();
+      beforeLetter = screen();
       chosenKeySent = true;
       write(keys[0], false);
-      await sleep(40);
-      beforeWrite(true, beforeEcho);
+      for (const until = Date.now() + 500; screen() === beforeLetter && Date.now() < until; ) await sleep(40);
+      beforeWrite();
       write("\r", true);
     } else {
       for (const key of keys.slice(0, -1)) {
@@ -854,7 +853,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     if (result !== "changed")
       for (const until = Date.now() + 1500; Date.now() < until; ) {
         await sleep(100);
-        if (!unchanged()) {
+        if (!unchanged() || beforeLetter !== undefined && screen() !== beforeLetter) {
           result = "closed";
           break;
         }

@@ -158,6 +158,7 @@ test("the yes or no prompt can echo the reviewed key but cannot change before En
   const before = "Prompt A [Y/n]";
   assert.equal(spriteKeyEcho(before, before + " n", "n"), true);
   assert.equal(spriteKeyEcho(before, before + "y", "n"), false);
+  assert.equal(spriteKeyEcho(before, before + "\n\n  n", "n"), false);
   assert.equal(spriteKeyEcho(before, "Prompt B [Y/n] n", "n"), false);
 });
 

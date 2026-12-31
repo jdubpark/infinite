@@ -795,6 +795,38 @@ test("feedback waits for a blocked Sprite stream that drains inside the bound, t
 
 const sent = "The answer was sent, but its result is unknown: ";
 
+test("the Enter of a yes-or-no answer is held back when its letter brings up another question with the same last line in a Sprite", { timeout: 60_000 }, t => withMember(t, async env => {
+  const { manager, peer, sessionId, output, send } = env;
+  output("\x1b[2J\x1b[HInstall dependencies\r\nContinue? [Y/n]");
+  const asking = await waitFor(() => manager.state(sessionId), state => state.attention.prompt?.kind === "yes-no", 20_000);
+  const answer = { op: "answer", requestId: randomUUID(), promptId: asking.attention.prompt!.id, option: 0 } as const;
+  const pending = send(answer).then(receipt => [receipt.state, receipt.result], (error: WorkerError) => [error.code, error.message]);
+  await waitFor(async () => peer.inputs.length, count => count > 0);
+  output("\x1b[2J\x1b[HOverwrite configuration\r\nContinue? [Y/n]");
+  assert.deepEqual(await pending, [undefined, sent + "prompt-changed"]);
+  assert.deepEqual(peer.inputs, ["y"], "the Enter reached a question that nobody answered");
+  assert.equal((await send(answer)).state, "uncertain");
+}));
+
+for (const echo of [true, false]) test(`after a yes-or-no answer to a Sprite program that ${echo ? "echoes" : "does not echo"} the letter, the next question with the same last line has its own ID`, { timeout: 60_000 }, t => withMember(t, async env => {
+  const { manager, peer, sessionId, saved, output, send } = env;
+  output("\x1b[2J\x1b[HInstall dependencies\r\nContinue? [Y/n]");
+  const asking = await waitFor(() => manager.state(sessionId), state => state.attention.prompt?.kind === "yes-no", 20_000);
+  const answer = { op: "answer", requestId: randomUUID(), promptId: asking.attention.prompt!.id, option: 0 } as const;
+  const pending = send(answer);
+  await waitFor(async () => peer.inputs.length, count => count > 0);
+  if (echo) output(" y");
+  await waitFor(async () => peer.inputs.length, count => count > 1);
+  await new Promise(resolve => setTimeout(resolve, 500));
+  const next = output("\x1b[2J\x1b[HOverwrite configuration\r\nContinue? [Y/n]");
+  await waitFor(async () => saved().spriteOutSeq, cursor => cursor === next);
+  const receipt = await pending;
+  await assert.rejects(send({ ...answer, requestId: randomUUID() }), { code: "prompt-changed" });
+  assert.deepEqual([receipt.state, receipt.result], ["delivered", "closed"]);
+  await waitFor(() => manager.state(sessionId), state => state.attention.prompt !== undefined && state.attention.prompt.id !== answer.promptId);
+  assert.deepEqual(peer.inputs, ["y", "\r"], "an answer to the first question typed into the second");
+}));
+
 test("feedback is held back and the answer is unknown when the Sprite stream stays blocked past the bound, and nothing follows the option key", { timeout: 90_000 }, t => withMember(t, async env => {
   const { peer, send } = env;
   const { call, pending, closedAt, replies } = await blockAfterOptionKey(t, env);

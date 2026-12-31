@@ -38,6 +38,11 @@ test("a save sends the draft with the version the editor opened from and blocks 
   assert.equal(canSave(state, true), false);
 });
 
+test("a save names the repository binding that the host gave the editor, and an older host gets none", () => {
+  const { body } = beginSave(edit(openEditor({ ...base, bindingId: "first" }), "New text"));
+  assert.deepEqual(body, { text: "New text", expectedVersion: 3, expectedBindingId: "first" });
+});
+
 test("a version conflict keeps the owner's edit and offers the newer text instead of failing", () => {
   const saving = beginSave(edit(openEditor(base), "Mine")).state;
   const refused = saveRefused(saving, { status: 409, message: "Context changed on another device. Reload before saving." });
@@ -118,5 +123,9 @@ test("a repository change invalidates a draft even at the same version and on co
     assert.equal(canSave(conflictLoaded(blocked, newer), true), false);
   }
   assert.equal(canSave(edit(openEditor(review), "New"), true), false);
+  const first = beginSave(edit(openEditor({ version: 0, text: "", bindingId: "first" }), "Only for A")).state;
+  assert.equal(checkBeforeSave(first, { version: 0, text: "", bindingId: "first" }).saving, true);
+  const moved = checkBeforeSave(first, { version: 0, text: "", bindingId: "second" });
+  assert.deepEqual([moved.saving, moved.invalidated, moved.draft], [false, true, "Only for A"], "a new repository invalidates the draft when no context was saved yet");
   assert.equal(canSave(edit(openEditor(newer), "New"), true), true);
 });

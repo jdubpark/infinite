@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { Manager } from "../packages/host/src/manager.js";
@@ -190,6 +190,36 @@ test("project context and links bind to the verified company and repository once
   assert.deepEqual(contexts.setLinks("legacy", { expectedVersion: 4, links: [] }), { version: 5, links: [] });
 });
 
+test("a save is refused when the project moved to another repository after the text was opened", t => {
+  const root = mkdtempSync(join(tmpdir(), "project-context-binding-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const key = randomBytes(32), path = join(root, "app"), moved = join(root, "moved");
+  mkdirSync(path);
+  mkdirSync(moved);
+  const project: Project = { id: "app", name: "App", path, source: { mode: "github", repository: "example/first", baseBranch: "main" } };
+  const config = { stateDir: join(root, "state"), projects: [project] };
+  const open = () => new ProjectContexts(config, key);
+  const opened = open().context("app");
+  assert.ok(opened.bindingId);
+  assert.doesNotMatch(opened.bindingId, /example|first/);
+  assert.equal(open().context("app").bindingId, opened.bindingId, "a restart keeps the ID");
+  const changes: [string, () => void][] = [
+    ["another repository", () => { project.source = { mode: "github", repository: "example/second", baseBranch: "main" }; }],
+    ["another checkout path", () => { project.path = moved; }],
+  ];
+  let earlier = opened.bindingId;
+  for (const [name, change] of changes) {
+    change();
+    const contexts = open(), current = contexts.context("app");
+    assert.notEqual(current.bindingId, earlier, name);
+    assert.deepEqual([current.version, "binding" in current], [0, false], `${name}: neither the version nor the review flag shows the change`);
+    assert.throws(() => contexts.setContext("app", "Written for the earlier repository", 0, earlier), (error: { status?: number }) => error.status === 409, name);
+    assert.deepEqual(contexts.context("app"), current, `${name}: nothing is saved`);
+    earlier = current.bindingId!;
+  }
+  assert.equal(open().setContext("app", "Written for this repository", 0, earlier).bindingId, earlier);
+});
+
 test("project context is isolated, linked explicitly in one direction, and revoked for future sessions", { timeout: 60000 }, async () => {
   const root = mkdtempSync("/tmp/context-scope-");
   for (const name of ["alpha", "beta", "gamma"]) mkdirSync(join(root, name));
@@ -207,9 +237,13 @@ test("project context is isolated, linked explicitly in one direction, and revok
   };
   const links = (project: string, expectedVersion: number, values: { projectId: string; relationship: string }[], role: "owner" | "controller" = "owner") =>
     api(`/projects/${project}/context-links`, role, { expectedVersion, links: values }, {}, "PUT");
+  const save = async (project: string, text: string) => {
+    const { version, bindingId } = (await api(`/projects/${project}/context`)).body;
+    return api(`/projects/${project}/context`, "owner", { text, expectedVersion: version, expectedBindingId: bindingId }, {}, "PUT");
+  };
   try {
     for (const name of ["alpha", "beta", "gamma"]) {
-      assert.equal((await api(`/projects/${name}/context`, "owner", { text: `${name}-private-marker`, expectedVersion: 0 }, {}, "PUT")).status, 200);
+      assert.equal((await save(name, `${name}-private-marker`)).status, 200);
     }
     assert.equal((await launch("alpha")).context, "alpha-private-marker");
     assert.equal((await launch("alias")).context, "", "same directory does not authorize sharing");
@@ -250,7 +284,7 @@ test("project context is isolated, linked explicitly in one direction, and revok
     const withheld = await api("/projects/alpha/context");
     assert.equal(withheld.body.binding, "review-required");
     assert.equal(withheld.body.text, "", "a changed codebase cannot read the old project text");
-    assert.equal((await api("/projects/alpha/context", "owner", { text: "reviewed-new-context", expectedVersion: withheld.body.version }, {}, "PUT")).status, 200);
+    assert.equal((await save("alpha", "reviewed-new-context")).status, 200);
     const staleLinks = JSON.parse((await exec(process.execPath, [...cli, "repo", "links", "--project", "alpha"])).stdout);
     assert.equal(staleLinks.binding, "review-required");
     await exec(process.execPath, [...cli, "repo", "unlink", "beta", "--project", "alpha"]);
@@ -269,8 +303,17 @@ test("HTTP and Manager withhold same-path context after owner GitHub re-enrollme
     writeFileSync(configFile, JSON.stringify(config));
     await host.start();
 
-    const saved = await host.fetchApi("/projects/rehearsal/context", "owner", { text: contextMarker, expectedVersion: 0 }, {}, "PUT");
+    const save = (body: Record<string, unknown>) => host.fetchApi("/projects/rehearsal/context", "owner", { text: contextMarker, ...body }, {}, "PUT");
+    const file = join(config.stateDir, "contexts", "rehearsal.sealed");
+    const { bindingId } = (await host.fetchApi("/projects/rehearsal/context")).body;
+    const unnamed = await save({ expectedVersion: 0 });
+    assert.equal(unnamed.status, 400);
+    assert.match(unnamed.body.error, /did not say which repository this text is for/);
+    assert.equal(existsSync(file), false, "a save that does not name the repository writes nothing");
+    const saved = await save({ expectedVersion: 0, expectedBindingId: bindingId });
     assert.equal(saved.status, 200);
+    assert.equal(saved.body.bindingId, bindingId, "the next edit can start from this answer");
+    const sealed = readFileSync(file, "utf8");
     const firstLaunch = await host.fetchApi("/sessions", "owner", request());
     assert.equal(firstLaunch.status, 201, JSON.stringify(firstLaunch.body));
     assert.equal(firstLaunch.body.context, contextMarker, "a verified same-project launch receives the saved owner note");
@@ -285,6 +328,9 @@ test("HTTP and Manager withhold same-path context after owner GitHub re-enrollme
     const visible = await host.fetchApi("/projects/rehearsal/context");
     assert.equal(visible.body.text, "", "HTTP never discloses text from the previous repository");
     assert.equal(visible.body.binding, "review-required");
+    const stale = await save({ text: "written for the original repository", expectedVersion: visible.body.version, expectedBindingId: bindingId });
+    assert.equal(stale.status, 409, "the version alone does not prove which repository the text is for");
+    assert.equal(readFileSync(file, "utf8"), sealed);
     const blockedLaunch = await host.fetchApi("/sessions", "owner", request());
     assert.equal(blockedLaunch.status, 409, "Manager refuses to construct a worker launch with stale context");
     assert.doesNotMatch(JSON.stringify(blockedLaunch.body), new RegExp(contextMarker));

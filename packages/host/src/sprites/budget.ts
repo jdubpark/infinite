@@ -3,8 +3,9 @@ import { join } from "node:path";
 import { z } from "zod";
 import { unsealWith, writeSealed } from "../vault.js";
 import type { SpritesConfig } from "./config.js";
+import type { SpriteIdleBreaker } from "./idle-breaker.js";
 import type { SpriteLedger } from "./ledger.js";
-import type { SpriteAdmission, SpriteGate, SpriteHoldAlert, SpriteOwner, SpriteRecord, SpritesApi } from "./types.js";
+import type { SpriteAdmission, SpriteAdmissionOptions, SpriteGate, SpriteHoldAlert, SpriteOwner, SpriteRecord, SpritesApi } from "./types.js";
 
 const refreshMs = 10 * 60_000;
 const staleMs = 30 * 60_000;
@@ -58,14 +59,18 @@ export class SpriteBudget implements SpriteGate {
   private applied = 0;
   private floor?: SpendFloor;
 
+  private readonly idleBreaker?: Pick<SpriteIdleBreaker, "isTripped" | "state">;
+
   constructor(
     private readonly config: SpritesConfig,
     private readonly ledger: SpriteLedger,
     private readonly api: SpritesApi,
     private readonly now: () => number = Date.now,
     private readonly floors: SpendFloorStore = memorySpendFloor(),
+    idleBreaker?: Pick<SpriteIdleBreaker, "isTripped" | "state">,
   ) {
     this.floor = floors.load();
+    this.idleBreaker = idleBreaker;
   }
 
   start() {
@@ -108,20 +113,37 @@ export class SpriteBudget implements SpriteGate {
     this.status();
   }
 
+  private idleBreakerHoldActive(): boolean {
+    return Boolean(
+      this.idleBreaker?.isTripped()
+      && this.config.costContainment?.substrateIdle.mode !== "off"
+      && this.config.costContainment?.substrateIdle.onUnexpectedSuspend !== "fallback-watchdog-only",
+    );
+  }
+
+  private coreHoldCause(now: number): "count" | "unmeasured" | "budget" | undefined {
+    const { maxSprites, monthlyBudgetUsd } = this.config;
+    const liveCount = this.ledger.records().filter(record => record.state !== "deleted").length;
+    const sample = this.measured;
+    const current = sample && sample.at >= monthStart(now) && sample.at <= now ? sample : undefined;
+    return liveCount >= maxSprites ? "count"
+      : !current || now - current.at >= staleMs ? "unmeasured"
+      : current.usd >= monthlyBudgetUsd ? "budget" : undefined;
+  }
+
   status() {
     const now = this.now();
     const { maxSprites, monthlyBudgetUsd } = this.config;
     const liveCount = this.ledger.activeRecords().length;
     const sample = this.measured;
     const current = sample && sample.at >= monthStart(now) && sample.at <= now ? sample : undefined;
-    const cause = liveCount >= maxSprites ? "count"
-      : !current || now - current.at >= staleMs ? "unmeasured"
-      : current.usd >= monthlyBudgetUsd ? "budget" : undefined;
+    const cause = this.coreHoldCause(now) ?? (this.idleBreakerHoldActive() ? "idle-policy" : undefined);
     if (!cause) {
       this.hold = undefined;
       this.announced = false;
     } else if (this.hold?.cause !== cause) {
-      const detail = cause === "count" ? "The host reached its Sprite limit."
+      const detail = cause === "idle-policy" ? "An unexpected Sprite suspend tripped the substrate idle circuit breaker."
+        : cause === "count" ? "The host reached its Sprite limit."
         : cause === "budget" ? "The organization reached its monthly Sprite budget."
         : "The host has no recent Sprite usage figures.";
       this.hold = { cause, detail, since: new Date(now).toISOString() };
@@ -134,13 +156,17 @@ export class SpriteBudget implements SpriteGate {
     };
   }
 
-  admit(_owner: SpriteOwner): SpriteAdmission {
+  admit(owner: SpriteOwner, options?: SpriteAdmissionOptions): SpriteAdmission {
     const { hold } = this.status();
-    return hold ? { admitted: false, cause: hold.cause, detail: hold.detail } : { admitted: true };
+    if (!hold) return { admitted: true };
+    if (hold.cause === "idle-policy") {
+      if (owner.kind === "golden" || options?.substrateIdle !== true) return { admitted: true };
+    }
+    return { admitted: false, cause: hold.cause, detail: hold.detail };
   }
 
-  reserve(owner: SpriteOwner): { admitted: true; record: SpriteRecord } | Extract<SpriteAdmission, { admitted: false }> {
-    const admission = this.admit(owner);
+  reserve(owner: SpriteOwner, options?: SpriteAdmissionOptions): { admitted: true; record: SpriteRecord } | Extract<SpriteAdmission, { admitted: false }> {
+    const admission = this.admit(owner, options);
     return admission.admitted ? { admitted: true, record: this.ledger.begin(owner) } : admission;
   }
 

@@ -1,3 +1,4 @@
+import { NOOP_TRACER, traceHash, type ConformanceTracer } from "../conformance/trace.js";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -29,27 +30,48 @@ const record = z.strictObject({
 });
 export type StartRecord = z.infer<typeof record>;
 
+export type ReserveTraceContext = {
+  readonly attempt: number;
+  readonly fromEpoch: number;
+  readonly outFrom: number;
+  readonly tracer: ConformanceTracer;
+};
+
 export class SpriteWorkerStarts {
   private readonly path: string;
   private readonly scope: string;
+  private readonly sessionId: string;
+  private readonly tracer: ConformanceTracer;
 
-  constructor(private readonly dir: string, private readonly key: Buffer, sessionId: string) {
+  constructor(private readonly dir: string, private readonly key: Buffer, sessionId: string, tracer: ConformanceTracer = NOOP_TRACER) {
     this.path = join(dir, "sprite-worker.sealed");
     this.scope = sessionId + ":sprite-worker";
+    this.sessionId = sessionId;
+    this.tracer = tracer;
   }
 
-  async exclusive(work: () => Promise<void>) {
+  async exclusive(work: () => Promise<void>, attempt = 0) {
     const lock = new DatabaseSync(join(this.dir, "sprite-worker.lock"), { timeout: 0 });
+    let acquired = false;
     try {
-      try { lock.exec("BEGIN IMMEDIATE"); }
-      catch (error) {
-        if ((error as { errcode?: number }).errcode === 5) return false;
+      try {
+        lock.exec("BEGIN IMMEDIATE");
+        acquired = true;
+      } catch (error) {
+        if ((error as { errcode?: number }).errcode === 5) {
+          if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.lock", { attempt, held: false });
+          return false;
+        }
         throw error;
       }
+      if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.lock", { attempt, held: true });
       await work();
       return true;
     } finally {
       lock.close();
+      if (acquired) {
+        if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.unlock", { attempt });
+      }
     }
   }
 
@@ -63,8 +85,25 @@ export class SpriteWorkerStarts {
     return unsealWith(this.key, this.scope, raw, value => record.parse(value));
   }
 
+  private writeRecord(value: StartRecord) {
+    const parsed = record.parse(value);
+    writeSealed(this.path, this.key, this.scope, parsed);
+    return parsed;
+  }
+
+  private emitRecorded(value: StartRecord, activeTracer: ConformanceTracer = this.tracer) {
+    if (activeTracer.enabled) activeTracer.record("sprite-ownership", this.sessionId, "sprite.start-recorded", {
+      epoch: value.epoch,
+      phase: value.phase ?? "none",
+      pid: value.worker?.pid ?? null,
+      boot: value.worker ? traceHash(value.worker.boot) : null,
+      born: value.worker ? traceHash(value.worker.born) : null,
+      failure: value.failure ?? null,
+    });
+  }
+
   private save(value: StartRecord) {
-    writeSealed(this.path, this.key, this.scope, record.parse(value));
+    this.emitRecorded(this.writeRecord(value));
   }
 
   async launch(input: Pick<Bootstrap, "session" | "profile" | "permissionChannel"> & Pick<StartRecord, "hooks">,
@@ -85,9 +124,21 @@ export class SpriteWorkerStarts {
     if (!started) throw new Error("A Sprite worker is already starting");
   }
 
-  reserve(previous: StartRecord | undefined, epoch: number, plan: Pick<StartRecord, "profile" | "hooks">) {
+  reserve(previous: StartRecord | undefined, epoch: number, plan: Pick<StartRecord, "profile" | "hooks">, trace?: ReserveTraceContext) {
     if (previous && previous.epoch > epoch) throw new Error("The Sprite resume epoch went backwards");
-    this.save({ version: 1, phase: "reserved", epoch, profile: plan.profile, hooks: plan.hooks });
+    const saved = this.writeRecord({ version: 1, phase: "reserved", epoch, profile: plan.profile, hooks: plan.hooks });
+    if (trace) {
+      const reserveTracer = trace.tracer;
+      if (reserveTracer.enabled) reserveTracer.record("sprite-ownership", this.sessionId, "sprite.reserve", {
+        attempt: trace.attempt,
+        fromEpoch: trace.fromEpoch,
+        epoch,
+        outFrom: trace.outFrom,
+      });
+      this.emitRecorded(saved, reserveTracer);
+    } else {
+      this.emitRecorded(saved);
+    }
   }
 
   async starting(pid: number, bootstrap: Pick<Bootstrap, "sprite" | "profile" | "attention">) {
@@ -96,30 +147,50 @@ export class SpriteWorkerStarts {
     const row = (await inventoryRuntimeProcesses()).find(item => item.pid === pid);
     if (!row || row.state.startsWith("Z")) throw new Error("The Sprite worker did not start");
     const prior = this.read();
-    if (!prior || prior.epoch !== sprite.epoch || prior.worker || prior.phase !== (sprite.resume ? "reserved" : undefined))
+    if (!prior || prior.epoch !== sprite.epoch || prior.worker || prior.phase !== (sprite.resume ? "reserved" : undefined)) {
+      if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.starting-refused", { epoch: sprite.epoch, pid });
       throw new Error("The Sprite worker start changed");
-    this.save({
+    }
+    const boot = bootId();
+    const saved = this.writeRecord({
       version: 1, epoch: sprite.epoch, profile, hooks: attention.hooks,
       ...(sprite.resume ? { phase: "starting" as const, attemptId: randomUUID(), startedAt: Date.now() } : {}),
-      worker: { pid, boot: bootId(), born: row.born },
+      worker: { pid, boot, born: row.born },
     });
+    if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.starting", {
+      epoch: sprite.epoch,
+      pid,
+      boot: traceHash(boot),
+      born: traceHash(row.born),
+    });
+    this.emitRecorded(saved);
   }
 
   private owned(epoch: number) {
     const current = this.read();
-    if (!current?.attemptId || current.epoch !== epoch || current.worker?.pid !== process.pid)
+    if (!current?.attemptId || current.epoch !== epoch || current.worker?.pid !== process.pid) {
+      if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.owner-refused", { epoch, pid: process.pid });
       throw new Error("The Sprite worker no longer owns this start");
+    }
     return current;
   }
 
   attached(epoch: number) {
     const current = this.owned(epoch);
-    if (current.phase === "starting") this.save({ ...current, phase: "attached" });
+    if (current.phase === "starting") {
+      const saved = this.writeRecord({ ...current, phase: "attached" });
+      if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.attached", { epoch, pid: process.pid });
+      this.emitRecorded(saved);
+    }
   }
 
   stable(epoch: number) {
     const current = this.owned(epoch);
-    if (current.phase === "attached" && !current.failure) this.save({ ...current, phase: "stable" });
+    if (current.phase === "attached" && !current.failure) {
+      const saved = this.writeRecord({ ...current, phase: "stable" });
+      if (this.tracer.enabled) this.tracer.record("sprite-ownership", this.sessionId, "sprite.stable", { epoch, pid: process.pid });
+      this.emitRecorded(saved);
+    }
   }
 
   failed(epoch: number, reason: z.infer<typeof failure>) {

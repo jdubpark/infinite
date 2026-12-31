@@ -1,13 +1,45 @@
 import type { Attention, Provider, SessionProvider } from "@infinite/attention";
-import { createRemoteClient, RemoteError, sessionListReader, type RemoteAccessToken, type RemoteEvents, type RemoteRequestOptions } from "@infinite/remote";
-import { MAX_PENDING_REQUESTS } from "@infinite/remote/protocol";
+import {
+  classifyOperationFailure,
+  createRemoteClient,
+  RemoteError,
+  sessionListReader,
+  validateOperationResponse,
+  type MeAudit,
+  type OperationDisposition,
+  type OperationLookupResponse,
+  type OperationReconciler,
+  type OperationTarget,
+  type PreparedOperation,
+  type ReconciliationState,
+  type RemoteAccessToken,
+  type RemoteAuthV2,
+  type RemoteEvents,
+  type RemoteEventsOptions,
+  type RemoteRequestOptions,
+} from "@infinite/remote";
+import { generateEd25519KeyPair, LOWER_UUID, MAX_PENDING_REQUESTS, signUpgradeV2 } from "@infinite/remote/protocol";
 import * as Crypto from "expo-crypto";
-import { loadClientId } from "../store/connection";
+import { loadClientId, updateSavedConnection } from "../store/connection";
 import type { TeamLineup, TeamProject, TeamRole, TeamStatus } from "../features/teams/model";
 import { APP_BACKGROUND_GRACE_MS, inForeground, onForegroundChange } from "./foreground";
 import { createLimiter, type Limiter } from "./limiter";
 
-export type Connection = { id?: string; machineId?: string; label?: string; url: string; token: string; relay?: { machineId: string }; access?: RemoteAccessToken };
+export type Connection = {
+  id?: string;
+  machineId?: string;
+  label?: string;
+  url: string;
+  token?: string;
+  auth?: RemoteAuthV2;
+  enrollmentState?: "active" | "pending-verify";
+  relay?: { machineId: string };
+  access?: RemoteAccessToken;
+};
+export const connectionCredentialKey = (connection: Connection) =>
+  connection.auth
+    ? `v2:${connection.auth.deviceId}:${connection.auth.publicKey}:${connection.auth.hostPublicKey}`
+    : (connection.token ?? "");
 export const connectionKey = (connection: Connection) => connection.id ?? `${connection.url}/${connection.relay?.machineId ?? "direct"}`;
 export function connectionHost(connection: Pick<Connection, "url">) {
   try { return new URL(connection.url).host || "Machine"; } catch { return "Machine"; }
@@ -16,21 +48,63 @@ type Remote = { secrets: string; client: ReturnType<typeof createRemoteClient>; 
 const remotes = new Map<string, Remote>();
 const sessionReaders = new Map<string, ReturnType<typeof sessionListReader<SessionRow>>>();
 const limiters = new Map<string, Limiter>();
+const hostCapabilities = new Map<string, { liveEvents: 1 | 2; operationCorrelation: 0 | 1 }>();
+const capabilityListeners = new Set<(connection: Connection) => void>();
+const connectionCloseListeners = new Set<(connection: Connection) => void>();
 const remoteKey = (connection: Connection) => `${connectionKey(connection)}/${connection.url}/${connection.relay?.machineId ?? "direct"}`;
+export function watchConnectionClose(listener: (connection: Connection) => void) {
+  connectionCloseListeners.add(listener);
+  return () => { connectionCloseListeners.delete(listener); };
+}
+export function watchHostCapabilities(listener: (connection: Connection) => void) {
+  capabilityListeners.add(listener);
+  return () => { capabilityListeners.delete(listener); };
+}
+export function getLiveEventsVersion(connection: Connection): 1 | 2 {
+  return hostCapabilities.get(remoteKey(connection))?.liveEvents ?? 1;
+}
+export function getOperationCorrelationVersion(connection: Connection): 0 | 1 {
+  return hostCapabilities.get(remoteKey(connection))?.operationCorrelation ?? 0;
+}
+export function setHostCapabilities(connection: Connection, capabilities?: Me["capabilities"]) {
+  const key = remoteKey(connection);
+  const prev = hostCapabilities.get(key);
+  const next = {
+    liveEvents: (capabilities?.liveEvents === 2 ? 2 : 1) as 1 | 2,
+    operationCorrelation: (capabilities?.operationCorrelation === 1 ? 1 : 0) as 0 | 1,
+  };
+  hostCapabilities.set(key, next);
+  if (!prev || prev.liveEvents !== next.liveEvents || prev.operationCorrelation !== next.operationCorrelation) {
+    for (const listener of capabilityListeners) listener(connection);
+  }
+}
+function clearHostCapabilities(connection: Connection | string) {
+  const key = typeof connection === "string" ? connection : remoteKey(connection);
+  hostCapabilities.delete(key);
+}
+function notifyConnectionClosed(connection: Connection) {
+  for (const listener of connectionCloseListeners) listener(connection);
+}
 export function closeConnection(connection: Connection) {
   limiters.get(remoteKey(connection))?.refuse(new ApiError("Machine connection is closed", 0, "closed"));
   remotes.get(remoteKey(connection))?.client.close();
   remotes.delete(remoteKey(connection));
   sessionReaders.delete(remoteKey(connection));
+  clearHostCapabilities(connection);
+  notifyConnectionClosed(connection);
 }
 function remote(connection: Connection) {
   const key = remoteKey(connection);
   let saved = remotes.get(key);
-  const secrets = JSON.stringify([connection.token, connection.access?.clientId, connection.access?.clientSecret]);
+  const secrets = JSON.stringify([connectionCredentialKey(connection), connection.access?.clientId, connection.access?.clientSecret]);
   if (!saved || saved.secrets !== secrets) {
     saved?.client.close();
+    const hadCapabilities = hostCapabilities.delete(key);
     saved = { secrets, client: createRemoteClient(connection, { randomBytes: Crypto.getRandomBytes }), calls: 0 };
     remotes.set(key, saved);
+    if (hadCapabilities) {
+      for (const listener of capabilityListeners) listener(connection);
+    }
   }
   return saved;
 }
@@ -41,7 +115,10 @@ function limiter(connection: Connection) {
   return saved;
 }
 function drop(key: string, entry: Remote) {
-  if (remotes.get(key) === entry) remotes.delete(key);
+  if (remotes.get(key) === entry) {
+    remotes.delete(key);
+    clearHostCapabilities(key);
+  }
   entry.client.close();
 }
 let backgroundedAt = 0;
@@ -81,7 +158,7 @@ export class ApiError extends Error {
   }
 }
 
-const accessKey = (connection: Connection) => JSON.stringify([remoteKey(connection), connection.token, connection.access?.clientId, connection.access?.clientSecret]);
+const accessKey = (connection: Connection) => JSON.stringify([remoteKey(connection), connectionCredentialKey(connection), connection.access?.clientId, connection.access?.clientSecret]);
 const refusals = new Map<string, symbol>();
 const accessListeners = new Set<() => void>();
 export function watchAccess(listener: () => void) {
@@ -103,8 +180,15 @@ export function watchRefusals(listener: (connection: Connection) => void) {
   refusalListeners.add(listener);
   return () => { refusalListeners.delete(listener); };
 }
+type MeAuditObserver = (connection: Connection, role: "owner" | "controller" | "viewer", audit: MeAudit | undefined) => void;
+const meAuditObservers = new Set<MeAuditObserver>();
+export function registerMeAuditObserver(observer: MeAuditObserver): () => void {
+  meAuditObservers.add(observer);
+  return () => { meAuditObservers.delete(observer); };
+}
 export function deviceRefused(error: unknown) {
-  return (error instanceof ApiError || error instanceof RemoteError) && (error.status === 401 || error.code === "device-refused");
+  return (error instanceof ApiError || error instanceof RemoteError)
+    && (error.status === 401 || error.code === "device-refused" || error.code === "downgrade-refused");
 }
 export function reportRefusal(connection: Connection, error: unknown) {
   if (!deviceRefused(error)) return;
@@ -130,10 +214,11 @@ export async function api<T>(
     method?: "GET" | "POST" | "PUT" | "DELETE";
     body?: unknown;
     control?: string;
+    operationId?: string;
     timeoutMs?: number;
   } = {},
 ): Promise<T> {
-  const { timeoutMs = 12000, ...options } = init;
+  const { timeoutMs = 12000, operationId, ...options } = init;
   const controller = new AbortController();
   const read = (init.method ?? "GET") === "GET" && init.body === undefined;
   const refusal = refusals.get(accessKey(connection));
@@ -141,14 +226,16 @@ export async function api<T>(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let release: (() => void) | undefined;
   try {
-    const headers = {
-      "X-Infinite-Client": await loadClientId(),
-      ...(init.control ? { "X-Infinite-Control": init.control } : {}),
-    };
-    const request = { ...options, headers, signal: controller.signal };
     release = await limiter(connection).acquire(!read);
     timer = setTimeout(() => controller.abort(), timeoutMs);
     saved = remote(connection);
+    const sendOperationHeader = Boolean(operationId && getOperationCorrelationVersion(connection) === 1);
+    const headers = {
+      "X-Infinite-Client": await loadClientId(),
+      ...(init.control ? { "X-Infinite-Control": init.control } : {}),
+      ...(sendOperationHeader && operationId ? { "X-Infinite-Operation-Id": operationId.toLowerCase() } : {}),
+    };
+    const request = { ...options, headers, signal: controller.signal };
     try {
       let answer: T;
       try {
@@ -157,7 +244,22 @@ export async function api<T>(
         if (!read || !(error instanceof RemoteError) || error.code !== "disconnected" || !inForeground()) throw error;
         answer = await call<T>(saved, path, request);
       }
+      if (read && (path === "/me" || path === "/api/me") && answer && typeof answer === "object" && remotes.get(remoteKey(connection)) === saved) {
+        setHostCapabilities(connection, (answer as { capabilities?: Me["capabilities"] }).capabilities);
+      }
       restoreAccess(connection, refusal);
+      if ((path === "/me" || path === "/api/me") && answer && typeof answer === "object") {
+        const me = answer as unknown as Partial<Me>;
+        if (me.role) {
+          for (const observer of meAuditObservers) observer(connection, me.role, me.audit);
+        }
+      }
+      if (read && path === "/me" && connection.id && connection.token && connection.enrollmentState !== "pending-verify") {
+        const me = answer as Me;
+        if (connection.auth || me.capabilities?.remoteProtocolV2) {
+          void upgradeConnectionToV2(connection, me).catch(() => {});
+        }
+      }
       return answer;
     } catch (error) {
       if (error instanceof RemoteError) {
@@ -190,12 +292,7 @@ export function listSessions(connection: Connection): Promise<SessionRow[]> {
   return read(path => api(connection, path));
 }
 
-export async function openEvents(connection: Connection, options: {
-  topics: string[];
-  after?: number;
-  onEvent(event: { topic: string; data: unknown }): void;
-  onClose(event: { code: number; error?: RemoteError }): void;
-}): Promise<RemoteEvents> {
+export async function openEvents(connection: Connection, options: RemoteEventsOptions): Promise<RemoteEvents> {
   const release = await limiter(connection).acquire();
   try {
     return await remote(connection).client.openEvents(options);
@@ -205,6 +302,166 @@ export async function openEvents(connection: Connection, options: {
   } finally {
     release();
   }
+}
+
+export function lookupOperation(
+  connection: Connection,
+  target: OperationTarget,
+  operationId: string,
+  requestDigest?: string,
+): Promise<OperationLookupResponse> {
+  const suffix = requestDigest ? `?digest=${encodeURIComponent(requestDigest)}` : "";
+  return api<OperationLookupResponse>(
+    connection,
+    `/operations/${encodeURIComponent(target.kind)}/${encodeURIComponent(target.id)}/${encodeURIComponent(operationId)}${suffix}`,
+  );
+}
+
+export async function dispatchPreparedOperation<T>(
+  connection: Connection,
+  prepared: PreparedOperation,
+  options: { control?: string; timeoutMs?: number } = {},
+): Promise<OperationDisposition<T>> {
+  const correlationCapable = getOperationCorrelationVersion(connection) === 1;
+  try {
+    const body = await api<T>(connection, prepared.path, {
+      method: prepared.method,
+      body: JSON.parse(prepared.frozenBodyJson),
+      ...(correlationCapable ? { operationId: prepared.operationId } : {}),
+      control: options.control,
+      timeoutMs: options.timeoutMs,
+    });
+    return validateOperationResponse(prepared, body, {
+      legacyHost: !correlationCapable,
+    });
+  } catch (error) {
+    if (error instanceof ApiError || error instanceof RemoteError) {
+      return classifyOperationFailure(error.status, error.code, error.message);
+    }
+    return classifyOperationFailure(0, "delivery-unknown", error instanceof Error ? error.message : "Operation failed");
+  }
+}
+
+export async function reconcilePreparedOperation<T>(
+  connection: Connection,
+  reconciler: OperationReconciler<T>,
+  options: {
+    readLegacyEntity?: () => Promise<{ exists: boolean; revision?: number; settled?: boolean }>;
+  } = {},
+): Promise<ReconciliationState> {
+  if (reconciler.state === "HeldUncertain") reconciler.beginReconcile();
+  const applyLegacy = async (): Promise<ReconciliationState> => {
+    if (!options.readLegacyEntity) {
+      return reconciler.applyReconciliation({ offline: true, reason: "legacy-reconcile-unavailable" });
+    }
+    try {
+      const state = await options.readLegacyEntity();
+      if (state.settled) {
+        return reconciler.applyReconciliation({
+          found: true,
+          operationId: reconciler.prepared.operationId,
+          digestMatches: true,
+          state: "applied",
+          action: reconciler.prepared.action,
+          target: reconciler.prepared.target,
+          ...(state.revision === undefined ? {} : { entityRevision: state.revision }),
+          recordedAt: new Date().toISOString(),
+        });
+      }
+      return reconciler.applyReconciliation({
+        found: false,
+        operationId: reconciler.prepared.operationId,
+        target: reconciler.prepared.target,
+        entityExists: state.exists,
+        ...(state.revision === undefined ? {} : { currentEntityRevision: state.revision }),
+      });
+    } catch (legacyError) {
+      return reconciler.applyReconciliation({
+        offline: true,
+        reason: legacyError instanceof Error ? legacyError.message : "offline",
+      });
+    }
+  };
+  try {
+    if (getOperationCorrelationVersion(connection) === 1) {
+      const lookup = await lookupOperation(
+        connection,
+        reconciler.prepared.target,
+        reconciler.prepared.operationId,
+        reconciler.prepared.requestDigest,
+      );
+      return reconciler.applyReconciliation(lookup);
+    }
+    return await applyLegacy();
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) {
+      return await applyLegacy();
+    }
+    return reconciler.applyReconciliation({
+      offline: true,
+      reason: error instanceof Error ? error.message : "offline",
+    });
+  }
+}
+
+const upgradesInFlight = new Map<string, Promise<Connection>>();
+
+export async function upgradeConnectionToV2(connection: Connection, me: Me): Promise<Connection> {
+  if (!connection.token) return connection;
+  const key = connectionKey(connection);
+  const existing = upgradesInFlight.get(key);
+  if (existing) return existing;
+  const task = (async (): Promise<Connection> => {
+    if (connection.auth) {
+      const finalized: Connection = { ...connection, enrollmentState: "active" };
+      delete finalized.token;
+      if (finalized.id) await updateSavedConnection(finalized);
+      return finalized;
+    }
+    if (!me.capabilities?.remoteProtocolV2) return connection;
+    const machineId = me.machine?.id?.toLowerCase();
+    const deviceId = me.deviceId?.toLowerCase();
+    if (!machineId || !deviceId || !LOWER_UUID.test(machineId) || !LOWER_UUID.test(deviceId)) return connection;
+    const keyPair = generateEd25519KeyPair(Crypto.getRandomBytes);
+    const requestId = Crypto.randomUUID().toLowerCase();
+    const signature = signUpgradeV2({
+      machineId,
+      deviceId,
+      publicKey: keyPair.publicKey,
+      requestId,
+      privateKeySeed: keyPair.privateKeySeed,
+    });
+    const upgraded = await api<{
+      deviceId: string;
+      machineId: string;
+      hostPublicKey: string;
+      checkpointPublicKey?: string;
+      minProtocolVersion: 1 | 2;
+    }>(connection, "/devices/self/upgrade-v2", {
+      method: "POST",
+      body: { requestId, publicKey: keyPair.publicKey, signature },
+    });
+    const auth: RemoteAuthV2 = {
+      version: 2,
+      deviceId: upgraded.deviceId,
+      privateKeySeed: keyPair.privateKeySeed,
+      publicKey: keyPair.publicKey,
+      hostPublicKey: upgraded.hostPublicKey,
+      ...(upgraded.checkpointPublicKey ? { checkpointPublicKey: upgraded.checkpointPublicKey } : {}),
+    };
+    const staged: Connection = { ...connection, machineId: upgraded.machineId, auth };
+    if (staged.id) await updateSavedConnection(staged);
+    await api<Me>(staged, "/me");
+    notifyConnectionClosed(connection);
+    const finalized: Connection = { ...staged, enrollmentState: "active" };
+    delete finalized.token;
+    if (finalized.id) await updateSavedConnection(finalized);
+    return finalized;
+  })().finally(() => {
+    upgradesInFlight.delete(key);
+  });
+  upgradesInFlight.set(key, task);
+  return task;
 }
 
 export type ControlLease = { id: string; label: string; expiresAt: number };
@@ -251,13 +508,26 @@ export type AnswerReceipt = {
 };
 export type Me = {
   role: "owner" | "controller" | "viewer";
+  deviceId?: string;
   environment: string;
+  audit?: MeAudit;
   machine?: { id: string; label: string; environment: string };
   backends?: ("infinite" | "cmux")[];
   providers?: Provider[];
   backendProviders?: { infinite: Provider[]; cmux?: Provider[] };
   projects?: TeamProject[];
-  capabilities?: { signals: boolean; answer: boolean; push: boolean; dictation?: { model: string }; feed?: number; projectSetup?: number };
+  capabilities?: {
+    signals: boolean;
+    answer: boolean;
+    push: boolean;
+    dictation?: { model: string };
+    feed?: number;
+    projectSetup?: number;
+    liveEvents?: 2;
+    operationCorrelation?: 1;
+    remoteProtocolV2?: number;
+    deviceEnrollment?: number;
+  };
   teams?: { enabled: boolean; lineup?: TeamLineup; evaluatorOverlaps?: string[] };
   goals?: { enabled: boolean };
   usage?: { enabled: boolean; budgets?: Record<string, unknown> };

@@ -195,6 +195,15 @@ test("a host that does not list a project switch receives no write, and the noti
   let absent: string | undefined;
   const proxy = createServer(async (req, res) => {
     res.setHeader("Content-Type", "application/json");
+    if (req.method === "POST" && req.url === "/api/audit/witness") {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const { status, body } = await host.fetchApi("/audit/witness", "owner", raw ? JSON.parse(raw) : undefined);
+      res.statusCode = status;
+      res.end(JSON.stringify(body));
+      return;
+    }
     if (req.method !== "GET") {
       writes.push(`${req.method} ${req.url}`);
       res.statusCode = 409;

@@ -216,7 +216,7 @@ export class MemberImages {
   }
 }
 
-export type SpriteWorkerPlan = Pick<SpritePlan, "profile" | "provider" | "codeMode" | "hooks" | "headless" | "context" | "prompt">;
+export type SpriteWorkerPlan = Pick<SpritePlan, "profile" | "provider" | "codeMode" | "hooks" | "headless" | "context" | "prompt" | "authorityStamp" | "provenance">;
 
 export class MemberPlans {
   constructor(private readonly stateDir: string, private readonly key: Buffer) {}
@@ -226,9 +226,20 @@ export class MemberPlans {
   }
 
   save(owner: LaunchOwner, sessionId: string, plan: SpriteWorkerPlan) {
-    const { profile, provider, codeMode, hooks, headless, context, prompt } = plan;
+    const { profile, provider, codeMode, hooks, headless, context, prompt, authorityStamp, provenance } = plan;
     writeSealed(this.file(owner), this.key, "sprite-plan:" + launchId(owner) + ":" + sessionId,
-      { version: 1, profile, provider, codeMode, hooks, headless, context, prompt });
+      {
+        version: 1,
+        profile,
+        provider,
+        codeMode,
+        hooks,
+        headless,
+        context,
+        prompt,
+        ...(authorityStamp ? { authorityStamp } : {}),
+        ...(provenance ? { provenance } : {}),
+      });
   }
 
   load(owner: LaunchOwner, sessionId: string): SpriteWorkerPlan {

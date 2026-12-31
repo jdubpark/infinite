@@ -1,7 +1,18 @@
 import { canonicalJson } from "./evidence/crypto.js";
-import { getForMember, listForMember, readMemberScope, supersedeTarget, type MemberEntry, type MemberList } from "./evidence/entry-reads.js";
-import type { PendingEntry } from "./evidence/entry-types.js";
-import { MAX_ENTRY_BODY_BYTES, MAX_ENTRY_REQUEST_BYTES, memberEntryEnvelopeSchema, memberEntryId, postAllowed, refusalPath, type MemberEntryPost, type MemberScope } from "./evidence/member-entry.js";
+import { getForMember, listForMember, readMemberScope, supersedeTargetState, type MemberEntry, type MemberList } from "./evidence/entry-reads.js";
+import type { MemberEntryKind, PendingEntry } from "./evidence/entry-types.js";
+import { buildEntryVisibility, type EntryVisibilityPolicy } from "./evidence/entry-visibility.js";
+import {
+  MAX_ENTRY_BODY_BYTES,
+  MAX_ENTRY_REQUEST_BYTES,
+  memberEntryEnvelopeSchema,
+  memberEntryId,
+  postAllowed,
+  refusalPath,
+  type MemberEntryEnvelope,
+  type MemberEntryPost,
+  type MemberScope,
+} from "./evidence/member-entry.js";
 import type { EvidenceReader } from "./evidence/reader.js";
 import { findSecret, type SecretClass } from "./evidence/secret-scan.js";
 import type { EvidenceDb } from "./evidence/types.js";
@@ -9,7 +20,6 @@ import { ENTRY_ROLES } from "./entry-roles.js";
 import { HookPayloadError, type HookReply } from "./hooks.js";
 import { readStepRefusal } from "./team-plan-credentials.js";
 import { assignedReadScout } from "./team-read-pool.js";
-import { privateSearchAuthors, type SearchAuthor } from "./team-search-visibility.js";
 import type { TeamAssignment, TeamRole, TeamRun } from "./team-types.js";
 
 export type { PendingEntry } from "./evidence/entry-types.js";
@@ -50,9 +60,25 @@ const SECRET_CLASSES: Readonly<Record<SecretClass, string>> = {
   "session-credential": "a credential the host gave this session",
 };
 
+export type PendingPostTarget = {
+  entryId: string;
+  kind: MemberEntryKind;
+  author: "member";
+  authorMemberId: string;
+  taskId?: string;
+  bodyBytes: number;
+  reply: HookReply;
+};
+
+export type RestoredEntryHistory = {
+  posts: ReadonlyMap<string, Extract<MemberEntryEnvelope, { op: "post" }>>;
+  readCalls: number;
+  servedBytes: number;
+};
+
 export type EntryRouteOptions = {
   team: TeamAssignment;
-  history?: { posts: ReadonlyMap<string, unknown>; readCalls: number; servedBytes: number };
+  history?: RestoredEntryHistory;
   own: () => { token: string; url: string; credentials?: readonly string[] };
   reader: () => Pick<EvidenceReader, "read">;
   readRun: () => TeamRun | undefined;
@@ -83,27 +109,47 @@ function supersedeAllowed(
 export function createEntryRoute(options: EntryRouteOptions): { handle(body: unknown): HookReply } {
   const { team } = options;
   const binding = { runId: team.runId, memberId: team.memberId, revision: team.revision };
-  const accepted = new Map<string, HookReply>();
+  const accepted = new Map<string, PendingPostTarget>();
   let postBytes = 0;
   let readCalls = options.history?.readCalls ?? 0;
   let servedBytes = options.history?.servedBytes ?? 0;
-  const remember = (requestId: string, size: number) => {
+  const remember = (envelope: Extract<MemberEntryEnvelope, { op: "post" }>): HookReply => {
+    const size = bytesOf(envelope.entry.body);
     postBytes += size;
-    const receipt: PendingEntry = { entryId: requestId, state: "pending" };
-    const answer: HookReply = { entry: receipt };
-    accepted.set(requestId, answer);
-    return answer;
+    const receipt: PendingEntry = { entryId: envelope.requestId, state: "pending" };
+    const reply: HookReply = { entry: receipt };
+    accepted.set(envelope.requestId, {
+      entryId: envelope.requestId,
+      kind: envelope.entry.kind,
+      author: "member",
+      authorMemberId: binding.memberId,
+      ...(envelope.entry.taskId === undefined ? {} : { taskId: envelope.entry.taskId }),
+      bodyBytes: size,
+      reply,
+    });
+    return reply;
   };
-  for (const [requestId, body] of options.history?.posts ?? []) remember(requestId, bytesOf(body));
+  for (const [requestId, rawEnvelope] of options.history?.posts ?? []) {
+    const parsed = memberEntryEnvelopeSchema.safeParse(rawEnvelope);
+    if (!parsed.success || parsed.data.op !== "post"
+      || parsed.data.requestId !== requestId
+      || parsed.data.runId !== binding.runId
+      || parsed.data.memberId !== binding.memberId
+      || parsed.data.revision !== binding.revision
+      || memberEntryId(binding, parsed.data.entry) !== requestId) {
+      throw new Error("Invalid restored entry receipt");
+    }
+    remember(parsed.data);
+  }
 
-  const read = <T>(fn: (db: EvidenceDb, scope: MemberScope, authors: readonly SearchAuthor[]) => T): T => {
+  const read = <T>(fn: (db: EvidenceDb, scope: MemberScope, policy: EntryVisibilityPolicy) => T): T => {
     try {
       return options.reader().read(db => {
         const scope = readMemberScope(db, team.memberId);
         if (scope === undefined || scope.runId !== team.runId) throw new Error("no scope for this member");
         const run = options.readRun();
         if (!run || run.id !== team.runId) throw new Error("no current run for this member");
-        return fn(db, scope, privateSearchAuthors(run));
+        return fn(db, scope, buildEntryVisibility(run, { kind: "member", memberId: team.memberId }));
       });
     } catch (error) {
       if (error instanceof HookPayloadError) throw error;
@@ -146,27 +192,37 @@ export function createEntryRoute(options: EntryRouteOptions): { handle(body: unk
           }
         }
         const first = accepted.get(requestId);
-        if (first) return first;
+        if (first) return first.reply;
         const size = bytesOf(entry.body);
         if (accepted.size >= MAX_ATTEMPT_POSTS || postBytes + size > MAX_ATTEMPT_POST_BYTES) {
           throw refuse(429, ENTRY_REFUSALS["entry-post-limit"]);
         }
         const supersedes = "supersedes" in entry ? entry.supersedes : undefined;
         if (supersedes !== undefined) {
-          const target = read((db, scope, authors) => supersedeTarget(db, scope, supersedes, authors));
-          if (target === undefined) throw refuse(404, ENTRY_REFUSALS["entry-not-found"]);
-          if (!supersedeAllowed(target, entry, binding.memberId)) throw refuse(403, ENTRY_REFUSALS["entry-supersede-forbidden"]);
+          const lookup = read((db, scope, policy) => supersedeTargetState(db, scope, supersedes, policy));
+          if (lookup.status === "withdrawn") throw refuse(404, ENTRY_REFUSALS["entry-not-found"]);
+          if (lookup.status === "visible") {
+            if (!supersedeAllowed(lookup.target, entry, binding.memberId)) {
+              throw refuse(403, ENTRY_REFUSALS["entry-supersede-forbidden"]);
+            }
+          } else {
+            const pending = accepted.get(supersedes);
+            if (pending === undefined) throw refuse(404, ENTRY_REFUSALS["entry-not-found"]);
+            if (!supersedeAllowed(pending, entry, binding.memberId)) {
+              throw refuse(403, ENTRY_REFUSALS["entry-supersede-forbidden"]);
+            }
+          }
         }
         options.append("team-entry", envelope);
-        return remember(requestId, size);
+        return remember(envelope);
       }
 
       if (readCalls >= MAX_ATTEMPT_READ_CALLS) throw refuse(429, ENTRY_REFUSALS["entry-read-limit"]);
       let value: MemberList | MemberEntry;
       if (envelope.op === "list") {
-        value = read((db, scope, authors) => listForMember(db, scope, envelope.query, undefined, authors));
+        value = read((db, scope, policy) => listForMember(db, scope, envelope.query, undefined, policy));
       } else {
-        const found = read((db, scope, authors) => getForMember(db, scope, envelope.entryId, authors));
+        const found = read((db, scope, policy) => getForMember(db, scope, envelope.entryId, policy));
         if (found === undefined) throw refuse(404, ENTRY_REFUSALS["entry-not-found"]);
         if (found === "too-large") throw refuse(413, SERVED_TOO_LARGE);
         value = found;

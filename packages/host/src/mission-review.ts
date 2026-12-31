@@ -8,6 +8,7 @@ import { HALT_CENSUS_MS } from "./team-command-fence.js";
 import { deterministicUuid } from "./intake-types.js";
 import type { TeamService } from "./teams.js";
 import { settleCoordinatorReport, type DeliveredUnappliedBatch } from "./mission-coordinator.js";
+import { putSealedReceipt, sealedReceiptDigest, type SealedReceiptEntry } from "./operation-receipt-helpers.js";
 
 const reopenedMissionMinutes = (mission: Pick<Mission, "maxMinutes">) => mission.maxMinutes;
 const READ_RETRY_MS = 60_000;
@@ -36,7 +37,7 @@ type ForwardRequest = { kind: "none" } | { kind: "refused"; reason: string } | {
 type ForwardRead = { state: "reading" } | { state: "read"; current: boolean; at: number } | { state: "failed"; at: number };
 type MissionReviewStored = {
   mission: Mission;
-  receipts: Record<string, string>;
+  receipts: Record<string, SealedReceiptEntry>;
   inbox: MissionMessage[];
   notes: MissionMessage[];
   deliveredUnapplied?: DeliveredUnappliedBatch[];
@@ -86,7 +87,7 @@ export class MissionReview<S extends MissionReviewStored> implements MissionRevi
     return this.host.enqueue(missionId, (): "applied" | "waiting" => {
       const stored = this.host.records.get(missionId);
       if (!stored) throw new TeamError(404, "mission-not-found", "This mission does not exist.");
-      const mission = stored.mission, fingerprint = directionReceipt(direction), prior = stored.receipts[direction.requestId];
+      const mission = stored.mission, fingerprint = directionReceipt(direction), prior = sealedReceiptDigest(stored.receipts[direction.requestId]);
       if (prior && prior !== fingerprint) throw new TeamError(409, "request-conflict", "This request ID belongs to a different mission action.");
       if (prior) return "applied";
       const subtask = mission.subtasks.find(item => item.id === direction.subtaskId);
@@ -187,8 +188,8 @@ export class MissionReview<S extends MissionReviewStored> implements MissionRevi
 
   private record(stored: S, direction: ReviewDirection, fingerprint: string) {
     const mission = stored.mission, at = new Date().toISOString(), { text, ...fields } = direction;
-    stored.receipts[direction.requestId] = fingerprint;
     mission.revision++;
+    putSealedReceipt(stored.receipts, direction.requestId, { digest: fingerprint, action: "review-direction", revision: mission.revision, at });
     mission.steering.push({ text, revision: mission.revision, at, source: githubReviewSource(direction.reviewId) });
     stored.ownerInputs = (stored.ownerInputs ?? 0) + 1;
     stored.inbox.push({ type: "review-direction", subtaskId: direction.subtaskId, teamId: direction.runId, reviewId: direction.reviewId, pullRequestUrl: direction.pullRequestUrl, text });

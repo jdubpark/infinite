@@ -1,16 +1,19 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Alert } from "react-native";
 import { useIsFocused } from "expo-router";
 import * as Crypto from "expo-crypto";
+import { prepareOperation } from "@infinite/remote";
 import { terminalOnlyPrompt, type Prompt } from "@infinite/attention";
 import {
   api,
-  ApiError,
-  ControlRefusal,
+  dispatchPreparedOperation,
   type AnswerReceipt,
   type Connection,
   type Me,
   type SessionDetail,
 } from "../../api/client";
+import { isConnectionAlarmed, observeMeAudit } from "../../api/witness";
+import { reconcileSessionAnswer } from "../../api/operations";
 import { inForeground, onForegroundChange } from "../../api/foreground";
 import type { DecisionStatus } from "../../components/DecisionCard";
 import { ownerPrompt } from "../queue/model";
@@ -109,72 +112,83 @@ export function useAnswer(
 
   async function deliver(request: PendingAnswer, retrying: boolean, lease: string | undefined) {
     const { body } = request;
+    const prepared = prepareOperation({
+      operationId: body.requestId,
+      action: "answer",
+      method: "POST",
+      path: `/sessions/${id}/answer`,
+      target: { kind: "session", id },
+      body,
+    });
     setNotice(null);
     setCard({ promptId: body.promptId, status: { kind: "sending" } });
-    try {
-      const receipt = await api<AnswerReceipt>(
-        connection,
-        `/sessions/${id}/answer`,
-        { body, control: lease },
-      );
-      if (receipt.state !== "delivered")
-        throw new ApiError(
-          "Delivery is uncertain. Check the terminal before answering again.",
-          0,
-        );
-      if (receipt.result === "closed")
-        setCard({ promptId: body.promptId, status: { kind: "sent" } });
-      else if (receipt.result === "changed") {
-        setCard(IDLE);
-        setNotice({ kind: "changed", promptId: body.promptId });
-      } else
-        setCard({ promptId: body.promptId, status: { kind: "still-open" } });
-    } catch (error) {
-      if (error instanceof ControlRefusal) {
-        control.refused();
-        if (retrying) setCard(unconfirmed(request, error.message));
-        else {
-          setCard(IDLE);
-          setNotice({ kind: error.code, promptId: body.promptId });
-        }
-      } else if (
-        error instanceof ApiError &&
-        error.status === 409 &&
-        error.attention &&
-        error.code !== undefined &&
-        REFUSALS.has(error.code)
-      ) {
-        setCard(IDLE);
-        setNotice({
-          kind: TERMINAL_ONLY.has(error.code) ? "terminal" : "reloaded",
-          promptId: body.promptId,
-        });
-      } else if (retrying && error instanceof ApiError && (error.status === 401 || error.status === 403)) {
-        setCard(unconfirmed(request, "Your access changed."));
-      } else if (error instanceof ApiError && error.status === 403) {
-        setForbidden(true);
-        setCard(IDLE);
-      } else {
-        const retry =
-          !(error instanceof ApiError) ||
-          error.status === 0 ||
-          error.status >= 500 ||
-          error.status === 409;
+    const disposition = await dispatchPreparedOperation<AnswerReceipt>(connection, prepared, { control: lease });
+    if (disposition.status === "succeeded") {
+      const receipt = disposition.data;
+      if (receipt.state !== "delivered") {
         setCard({
           promptId: body.promptId,
-          pending: retry ? request : undefined,
+          pending: request,
           status: {
             kind: "error",
             option: body.option,
-            message:
-              error instanceof ApiError
-                ? error.status >= 500 ? `${error.message} Delivery is unconfirmed.` : error.message
-                : "Could not reach the host. The answer may not have been delivered.",
-            retry,
+            message: "Delivery is uncertain. Check the terminal before answering again.",
+            retry: true,
           },
         });
+        return;
       }
+      if (receipt.result === "closed") setCard({ promptId: body.promptId, status: { kind: "sent" } });
+      else if (receipt.result === "changed") {
+        setCard(IDLE);
+        setNotice({ kind: "changed", promptId: body.promptId });
+      } else setCard({ promptId: body.promptId, status: { kind: "still-open" } });
+      return;
     }
+    if (disposition.status === "failed") {
+      if (disposition.code === "control-busy" || disposition.code === "control-lost") {
+        control.refused();
+        if (retrying) setCard(unconfirmed(request, disposition.message));
+        else {
+          setCard(IDLE);
+          setNotice({ kind: disposition.code, promptId: body.promptId });
+        }
+        return;
+      }
+      if (disposition.httpStatus === 409 && REFUSALS.has(disposition.code)) {
+        setCard(IDLE);
+        setNotice({
+          kind: TERMINAL_ONLY.has(disposition.code) ? "terminal" : "reloaded",
+          promptId: body.promptId,
+        });
+        return;
+      }
+      if (retrying && (disposition.httpStatus === 401 || disposition.httpStatus === 403)) {
+        setCard(unconfirmed(request, "Your access changed."));
+        return;
+      }
+      if (disposition.httpStatus === 403) {
+        setForbidden(true);
+        setCard(IDLE);
+        return;
+      }
+      setCard({
+        promptId: body.promptId,
+        pending: undefined,
+        status: { kind: "error", option: body.option, message: disposition.message, retry: false },
+      });
+      return;
+    }
+    setCard({
+      promptId: body.promptId,
+      pending: request,
+      status: {
+        kind: "error",
+        option: body.option,
+        message: `${disposition.message} Delivery is unconfirmed.`,
+        retry: true,
+      },
+    });
   }
 
   async function submit(request: PendingAnswer, retrying: boolean) {
@@ -188,6 +202,54 @@ export function useAnswer(
     setChecking(true);
     let acquired: string | undefined;
     try {
+      if (retrying) {
+        const prepared = prepareOperation({
+          operationId: request.body.requestId,
+          action: "answer",
+          method: "POST",
+          path: `/sessions/${id}/answer`,
+          target: { kind: "session", id },
+          body: request.body,
+        });
+        const reconciled = await reconcileSessionAnswer(connection, id, prepared);
+        if (!current()) return;
+        if (reconciled.outcome === "settled") {
+          if (reconciled.answerResult === "closed") {
+            setCard({ promptId: request.body.promptId, status: { kind: "sent" } });
+            return;
+          }
+          if (reconciled.answerResult === "changed") {
+            setCard(IDLE);
+            setNotice({ kind: "changed", promptId: request.body.promptId });
+            return;
+          }
+          if (reconciled.answerResult === "still-open" || reconciled.answerResult === "refused") {
+            setCard({ promptId: request.body.promptId, status: { kind: "still-open" } });
+            return;
+          }
+          try {
+            const verified = await api<SessionDetail>(connection, `/sessions/${id}`);
+            if (!current()) return;
+            const livePrompt = verified.attention.state === "needs-you" ? verified.attention.prompt : undefined;
+            if (!livePrompt || !samePrompt(request.prompt, livePrompt)) {
+              setCard({ promptId: request.body.promptId, status: { kind: "sent" } });
+            } else {
+              setCard({ promptId: request.body.promptId, status: { kind: "still-open" } });
+            }
+          } catch {
+            if (current()) setCard(unconfirmed(request, "Could not confirm whether the prompt closed."));
+          }
+          return;
+        }
+        if (reconciled.outcome === "superseded") {
+          setCard({ promptId, status: { kind: "stale" } });
+          return;
+        }
+        if (reconciled.outcome === "held") {
+          setCard(unconfirmed(request, reconciled.reason));
+          return;
+        }
+      }
       if (requiresControl && !control.leaseId()) {
         if (!claim) return;
         acquired = await control.claim(false);
@@ -197,6 +259,7 @@ export function useAnswer(
       const [fresh, me] = await Promise.all([
         api<SessionDetail>(connection, `/sessions/${id}`), api<Me>(connection, "/me"),
       ]);
+      await observeMeAudit(connection, me.role, me.audit);
       if (!current()) return;
       const live = fresh.attention.state === "needs-you" ? fresh.attention.prompt : undefined;
       if (fresh.id !== id || fresh.status !== "running" || !live || !samePrompt(request.prompt, live) || terminalOnlyPrompt(live, fresh.backend)) {
@@ -211,6 +274,20 @@ export function useAnswer(
       if ((fresh.capabilities?.inputControl === 1 && !fresh.managedBy) !== requiresControl ||
           (requiresControl && (!held || held !== fresh.control?.id || held !== control.leaseId()))) {
         return refuse("Control changed.");
+      }
+      if (isConnectionAlarmed(connection)) {
+        const confirmed = await new Promise<boolean>(resolve => {
+          Alert.alert(
+            "Host audit alarm active",
+            "This host failed an audit checkpoint check. Confirm that you still want to send this answer.",
+            [
+              { text: "Cancel", style: "cancel", onPress: () => resolve(false) },
+              { text: "Send answer", style: "destructive", onPress: () => resolve(true) },
+            ],
+            { cancelable: true, onDismiss: () => resolve(false) },
+          );
+        });
+        if (!confirmed || !current()) return;
       }
       setChecking(false);
       await deliver(request, retrying, held);
@@ -233,7 +310,8 @@ export function useAnswer(
       ...(option !== undefined ? { option } : {}),
       ...(text ? { text } : {}),
     };
-    return submit({ prompt, body }, false);
+    const request = { prompt, body };
+    return submit(request, false);
   }
 
   function retry() {

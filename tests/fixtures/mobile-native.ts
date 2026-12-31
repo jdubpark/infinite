@@ -23,6 +23,7 @@ export function setAppState(state: AppStateStatus) {
 
 export const getRandomBytes = (length: number) => new Uint8Array(randomBytes(length));
 export const randomUUID = () => nodeUUID();
+export const scheduleNotificationAsync = async () => "notif-1";
 
 const store = new Map<string, string>();
 export const WHEN_UNLOCKED_THIS_DEVICE_ONLY = 0;
@@ -41,16 +42,44 @@ export type OpenedEventStream = { options: EventOptions; closed: boolean };
 const eventStreams: OpenedEventStream[] = [];
 const eventOpenOptions: EventOptions[] = [];
 const eventHistory: Event[] = [];
+const openedConnections = new Set<unknown>();
+const closeWatchers = new Set<(connection: unknown) => void>();
+const capabilityWatchers = new Set<(connection: unknown) => void>();
 let eventOpenAttempts = 0;
 let eventStreamsUnavailable = false;
 let nextEventOpenGate: Promise<void> | undefined;
+
+export function connectionCredentialKey(connection: { token?: string; auth?: { deviceId: string; publicKey: string; hostPublicKey: string } }) {
+  return connection.auth
+    ? `v2:${connection.auth.deviceId}:${connection.auth.publicKey}:${connection.auth.hostPublicKey}`
+    : (connection.token ?? "");
+}
+
+export function connectionKey(connection: { id?: string; url?: string; relay?: { machineId?: string } }) {
+  return connection.id ?? `${connection.url ?? ""}/${connection.relay?.machineId ?? "direct"}`;
+}
+
+export function getLiveEventsVersion() {
+  return 1 as const;
+}
+
+export function watchConnectionClose(listener: (connection: unknown) => void) {
+  closeWatchers.add(listener);
+  return () => { closeWatchers.delete(listener); };
+}
+
+export function watchHostCapabilities(listener: (connection: unknown) => void) {
+  capabilityWatchers.add(listener);
+  return () => { capabilityWatchers.delete(listener); };
+}
 
 function eventCursor(event: Event) {
   const data = event.data as { cursor?: unknown } | undefined;
   return typeof data?.cursor === "number" ? data.cursor : undefined;
 }
 
-export async function openEvents(_connection: unknown, options: EventOptions) {
+export async function openEvents(connection: unknown, options: EventOptions) {
+  openedConnections.add(connection);
   eventOpenAttempts++;
   eventOpenOptions.push(options);
   const gate = nextEventOpenGate;
@@ -67,6 +96,10 @@ export async function openEvents(_connection: unknown, options: EventOptions) {
 }
 
 export function resetEventStreams() {
+  for (const connection of [...openedConnections]) {
+    for (const listener of [...closeWatchers]) listener(connection);
+  }
+  openedConnections.clear();
   for (const stream of eventStreams) stream.closed = true;
   eventStreams.length = 0;
   eventOpenOptions.length = 0;

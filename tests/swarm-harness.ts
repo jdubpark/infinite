@@ -138,6 +138,9 @@ export function hostReply(fixture: SwarmFixture, path: string, entries = entries
   const [, teamId, rest] = /^\/teams\/([^/?]+)(.*)$/.exec(path) ?? [];
   const team = fixture.teams.find(item => item.id === teamId) as SwarmTeamRecord | undefined;
   if (team && rest === "") return team;
+  if (team && rest === "/entries/sync") {
+    throw Object.assign(new Error("Not found"), { status: 404 });
+  }
   if (team && rest?.startsWith("/entries?")) {
     const since = Number(new URLSearchParams(rest.slice(9)).get("since") ?? 0);
     return { entries: entries(team).filter(entry => entry.seq > since), cursor: 3, more: false };

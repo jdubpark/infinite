@@ -11,6 +11,7 @@ import { unseal, writeSealed } from "../packages/host/src/vault.js";
 import { startLinearServer } from "./fixtures/linear-server.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { GoalService } from "../packages/host/src/goals.js";
+import { sealedReceiptDigest, type SealedReceiptEntry } from "../packages/host/src/operation-receipt-helpers.js";
 import { TeamError, TeamService } from "../packages/host/src/teams.js";
 import { emptyUsage } from "../packages/host/src/team-usage.js";
 import type { Manager } from "../packages/host/src/manager.js";
@@ -39,8 +40,7 @@ async function fixture(scenario: string, linear?: Awaited<ReturnType<typeof star
   ].join("\n"));
   git(source, "init", "--initial-branch=main"); git(source, "add", "features", "check.mjs");
   git(source, "-c", "user.name=Example Developer", "-c", "user.email=dev@example.invalid", "-c", "core.hooksPath=/dev/null", "commit", "-m", "Initial goal fixture");
-  const base = git(source, "rev-parse", "HEAD");
-  const apiKeyFile = join(root, "linear-key");
+  const base = git(source, "rev-parse", "HEAD"), apiKeyFile = join(root, "linear-key");
   if (linear) writeFileSync(apiKeyFile, linear.apiKey, { mode: 0o600 });
   let host: Host;
   const bootstrapGoal = scenario === "bootstrap-goal";
@@ -825,10 +825,10 @@ test(`an extension cannot acknowledge an unpersisted ${failedWrite} receipt afte
     const retried = await goals.extend(f.goal.id, f.request);
     assert.ok(Date.parse(retried.deadlineAt) > Date.parse(f.goal.deadlineAt));
     const durableTeam = f.readRecord<{ run: TeamView }>("team", f.run.id);
-    const durableGoal = f.readRecord<{ goal: ProductGoal; receipts: Record<string, string>; extensionIntent?: unknown }>("goal", f.goal.id);
+    const durableGoal = f.readRecord<{ goal: ProductGoal; receipts: Record<string, SealedReceiptEntry>; extensionIntent?: unknown }>("goal", f.goal.id);
     assert.equal(durableTeam.run.goal!.deadlineAt, retried.deadlineAt, "A successful retry must survive a team restart");
     assert.equal(durableGoal.goal.deadlineAt, retried.deadlineAt, "A successful retry must survive a goal restart");
-    assert.equal(durableGoal.receipts[f.request.requestId], f.intent.fingerprint);
+    assert.equal(sealedReceiptDigest(durableGoal.receipts[f.request.requestId]), f.intent.fingerprint);
     assert.equal(durableGoal.extensionIntent, undefined);
   } finally { unblock?.(); goals?.close(); f.close(); }
 });

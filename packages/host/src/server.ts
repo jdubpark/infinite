@@ -4,18 +4,18 @@ import { createServer } from "node:http";
 import { connectTerminals, terminalPages } from "./terminal-stream.js";
 import { connectNativeFrontends } from "./native-bridge.js";
 import { proxyNativeHttp } from "./native-http.js";
-import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { existsSync, realpathSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { Manager, publicAttention } from "./manager.js";
 import { MainCheckService, type HostProcesses } from "./main-check.js";
 import { mainCheckRoute } from "./main-check-route.js";
-import { hashToken, validateLinearConfig, validateMcpConfig, validateReviewerDirectory, validateSpritesTokenPath } from "./config.js";
+import { validateLinearConfig, validateMcpConfig, validateReviewerDirectory, validateSpritesTokenPath } from "./config.js";
 import { runtimeSecurity } from "./deployment.js";
 import { ANSWER_REFUSALS, workerCall, type WorkerError } from "./ipc.js";
-import { PushStore, isExpoToken } from "./push.js";
-import { controlActor } from "./device-control.js";
+import { controlActor, devicePrincipalKey } from "./device-control.js";
+import { registerDeviceRoutes } from "./device-routes.js";
+import { createDeviceRuntime, registerPushRoutes } from "./device-runtime.js";
 import { machineIdentity } from "./machine.js";
 import { CmuxSessions } from "./cmux/index.js";
 import { CmuxError } from "./cmux/client.js";
@@ -25,19 +25,32 @@ import { formatSyncFailureLog, parseSyncGeneration, parseSyncPublisherId, Projec
 import { ProjectSourceError, ProjectSourceService } from "./project-source.js";
 import { pinReaderOf } from "./pin-reader.js";
 import { MirroredProjects } from "./mirrored-projects.js";
-import { ProjectSetup, SetupJournal, addProjectRoute } from "./project-setup.js";
-import { RepoEnrollmentService, autonomyChangeSchema, repoEnrollmentRequestSchema, type RepoEnrollmentRequest } from "./repo-enrollment.js";
+import { SetupJournal } from "./project-setup.js";
+import { RepoEnrollmentService } from "./repo-enrollment.js";
+import { registerProjectRoutes } from "./project-routes.js";
 import { evaluatorOverlaps } from "./evaluator-profiles.js";
-import { onboardingPermissions } from "./permission-onboarding.js";
 import { HandoffService } from "./handoffs.js";
 import { handoffPathsOverlap } from "./handoff-types.js";
 import { WORKSPACE_LIMITS } from "./workspace-checkpoint.js";
 import { inspectHybridSessions } from "./workspace-pool-gc.js";
 import { UsageService } from "./usage-service.js";
 import { EvidenceStore, evidenceDatabasePath } from "./evidence/store.js";
+import { AuditChain, permissionAuditPort } from "./evidence/audit-chain.js";
+import { AuditService } from "./audit/service.js";
+import { registerAuditRoutes } from "./audit/routes.js";
 import { EventOutbox } from "./evidence/outbox.js";
+import { DurableEffectQueue } from "./evidence/effect-outbox.js";
+import { OperationConflictError, OperationReceiptStore } from "./evidence/operation-receipts.js";
+import { WorkChangeBus, type WorkChangeHint } from "./work-change-bus.js";
+import { buildEventsAuthorityCheck, registerEventsRoute } from "./live-routes.js";
+import { OperationLookupIncompleteError } from "./operation-context.js";
+import { OperationForbiddenError, workerOperationIdentity } from "./operation-receipt-helpers.js";
+import { registerOperationRoutes } from "./operation-routes.js";
 import { FuseService } from "./fuse/service.js"; import { createFuseSpendReader } from "./fuse/usage-reader.js";
 import { MAX_SIGNAL_PAGE, MAX_SIGNAL_TEXT_LENGTH, SignalService } from "./signals/service.js";
+import { CiSignalIngest } from "./signals/ci-ingest.js";
+import { clearDisabledCi } from "./signals/ci-store.js";
+import { CI_OWNER_PATH, ownerCiRoutes, signedCiRoute } from "./ci-signal-routes.js";
 import { HaltService } from "./halt/service.js";
 import type { HaltTarget } from "./halt/rules.js";
 import { EvidenceError } from "./evidence/types.js";
@@ -55,7 +68,7 @@ import { recordHindsightFromScan } from "./hindsight-signal.js";
 import { COMMIT_ID, HOLD_DAYS_DEFAULT } from "./outcome-hold.js"; import { BaseScanner } from "./outcome-scan.js";
 import { profileKeyOf } from "./config-identity.js";
 import { Blackboard } from "./evidence/blackboard.js";
-import { ENTRY_KINDS } from "./evidence/entry-types.js";
+import { registerTeamEntryRoutes } from "./team-entry-routes.js";
 import { usagePlanSchema } from "./usage-api.js";
 import { registerInterruptedTaskMetricsRoute, registerRepairMetricsRoute } from "./repair-metrics-routes.js";
 import { registerTeamMemberRoutes } from "./team-member-routes.js";
@@ -100,7 +113,7 @@ import { ProjectGroupService } from "./project-groups.js";
 import { PermissionDelegationService } from "./permission-delegation.js";
 import type { PermissionAgentServices } from "./permission-agent-types.js";
 import { SessionPermissionRequests } from "./permission-session-requests.js";
-import { EvidenceDeliveryLedger, InteractivePermissionDelivery, permissionDeliveryModule } from "./permission-delivery.js";
+import { EvidenceDeliveryStore, InteractivePermissionDelivery, permissionDeliveryModule } from "./permission-delivery.js";
 import { HeadlessPermissionChannel } from "./permission-headless.js";
 import { INTERRUPT_CLASSES, PERMISSION_POLICY_VERSION } from "./permission-policy.js";
 import { PermissionJournal, permissionJournalModule } from "./evidence/permission-journal.js";
@@ -113,7 +126,12 @@ import { createPermissionAgentCore } from "./permission-core.js";
 import { realHostPath } from "./permission-shell.js";
 import type { PermissionTurnGate } from "./permission-reviewer.js";
 import { PermissionReplayJobs } from "./permission-replay.js";
-import { permissionWriteFence, type PermissionFence } from "./permission-write-fence.js";
+import { authorityWriteFence, type AuthorityFence } from "./permission-write-fence.js";
+import { createAuthorityAuditHook } from "./authority/audit-hook.js";
+import { attachEntityProvenanceHooks, createAuthorityRuntime } from "./authority/runtime.js";
+import { registerAuthorityRoutes } from "./authority/routes.js";
+import { acquireSpriteDispatchPermit } from "./authority/team-launch-fence.js";
+import { AuthorityFenceError } from "./authority/types.js";
 import { PERMISSION_REPLAY_PATH, permissionAgentStatus, registerPermissionAgentRoutes } from "./permission-agent-routes.js";
 import { DecisionMonitor } from "./permission-decision-monitor.js";
 import { LinearService } from "./linear.js";
@@ -138,9 +156,8 @@ import { WorkNarrativeStore } from "./understanding-work-narrative.js";
 import { BehaviorError, UnderstandingBehaviorService } from "./understanding-behavior.js";
 import { BalanceService } from "./balances.js";
 import { SpritesService } from "./sprites/service.js";
-import { LiveFeed, type LiveTopic } from "./live.js";
+import { LiveFeed } from "./live.js";
 import { teamSnapshotVersion } from "./team-list.js";
-import { MAX_EVENTS_BUFFERED_BYTES, MAX_EVENTS_STREAMS } from "@infinite/remote/protocol";
 import { Readings } from "./readings.js";
 import { EGRESS_PROJECT, egressView } from "./egress.js";
 
@@ -206,6 +223,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   const mirroredProjects = runtimeSecurity(config.deployment).tenancy === "single-tenant" ? new MirroredProjects(config, key) : undefined;
   const enrollment = new RepoEnrollmentService(config, key, { isBusy: async projectId =>
     projectSync.applying(projectId) || projectSource.refreshing(projectId) || await projectRunning(projectId, true) });
+  if (mirroredProjects) for (const pending of enrollment.listPendingRetirements()) { mirroredProjects.ensureForgotten(pending.projectId); enrollment.completeRetire(pending.projectId); }
   validateMcpConfig(config);
   validateReviewerDirectory(config);
   validateSpritesTokenPath(config);
@@ -252,32 +270,68 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   const readings = new Readings(config, key, manager, summarizer);
   const ownerServices: { goals?: GoalService; missions?: MissionService; handoffs?: HandoffService } = {};
   const evidence = new EvidenceStore({ databasePath: evidenceDatabasePath(config.stateDir), vaultKey: key });
+  const auditChain = new AuditChain({ store: evidence, vaultKey: key });
+  const halt = new HaltService({ config, key, deferEpochMint: true });
+  let permissionDelegation: PermissionDelegationService | undefined;
+  const audit = new AuditService({
+    stateDir: config.stateDir, vaultKey: key, store: evidence, chain: auditChain, halt,
+    config: config.audit, delegationDigest: () => permissionDelegation?.stateDigest(),
+  });
+  halt.useAudit(audit.haltAudit());
+  const changeBus = new WorkChangeBus({
+    assertNoActiveTx: () => {
+      if (evidence.hasActiveTx()) throw new EvidenceError("nested-write", "WorkChangeBus.publish cannot run inside an active EvidenceTx.");
+    },
+  });
+  manager.useChangeBus(changeBus);
+  linear.useChangeBus(changeBus);
   const outbox = new EventOutbox(evidence);
+  const effectOutbox = new DurableEffectQueue(evidence);
+  const operationReceipts = new OperationReceiptStore(evidence);
+  manager.useOperationReceipts(operationReceipts);
+  let authorityGeneration = 0;
+  const bumpAuthority = (scope: Extract<WorkChangeHint, { kind: "authority" }>["scope"], targetId?: string) => {
+    authorityGeneration += 1;
+    changeBus.publish({ kind: "authority", scope, ...(targetId ? { targetId } : {}), generation: authorityGeneration });
+  };
+  changeBus.subscribe(batch => {
+    for (const item of batch.changes) {
+      if (item.hint.kind === "authority" && item.hint.generation > authorityGeneration) {
+        authorityGeneration = item.hint.generation;
+      }
+    }
+  }, { kinds: ["authority"] });
   evidence.register(configurationModule());
   outbox.registerProjector(configurationProjector());
   evidence.register(outcomeModule());
   registerRouting(evidence, outbox);
   registerVerdicts(evidence, outbox);
-  const signals = new SignalService({ store: evidence });
+  const signals = new SignalService({ store: evidence, changeBus });
+  const ciSignals = config.ciSignals ? new CiSignalIngest({
+    config, store: evidence, signals, source: projectId => enrollment.get(projectId).source,
+  }) : undefined;
+  if (!ciSignals) clearDisabledCi(evidence);
   let lateReceipts: () => void = () => {};
   baseScanner = new BaseScanner({
     store: evidence, mirrorPath: id => projectSource.mirrorPath(id), prefix: config.teams?.commandPrefix, holdDays: () => config.teams?.outcomes?.holdDays ?? HOLD_DAYS_DEFAULT,
     onApplied: scan => {
       signals.recordScan(scan); try { recordHindsightFromScan(evidence, scan); } catch {}
+      try { ciSignals?.observe(scan); } catch {}
       lateReceipts();
     },
   });
   outbox.registerProjector(outcomeProjector(evidence, { prices: config.usage?.prices }));
   const evalHost: EvalHost = new EvalHost({ config, store: evidence, source: projectSource, hostLoad: manager.hostLoad, halt: () => halt, runs: () => teams.understandingRecords(), teams: () => teams, sessions: manager, cost: sessionId => sessionCostOf(usage.session(sessionId)), usage: () => usage, fuse: () => gate });
   const feedStore = config.feed?.surface === "off" ? undefined : new FeedStore(evidence, manager);
-  const fuse = new FuseService({ config, key, store: evidence, spend: withFeedSpend(evidence, createFuseSpendReader(() => usage)), sessionExists: id => {
+  feedStore?.useOperationReceipts(operationReceipts);
+  const fuse = new FuseService({ config, key, store: evidence, audit: auditChain, spend: withFeedSpend(evidence, createFuseSpendReader(() => usage)), sessionExists: id => {
     try { manager.meta(id); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ENOENT"; }
   } });
-  const blackboard = new Blackboard(evidence);
+  const blackboard = new Blackboard(evidence, { changeBus });
   const teams: TeamService = new TeamService(config, key, manager, startInProject, linear, readings, {
-    sprites, source: projectSource,
+    sprites, source: projectSource, audit: { store: evidence, chain: auditChain, gate: audit.gate, noteChainLag: source => audit.noteChainLag(source), clearChainLag: source => audit.clearChainLag(source) },
     graphs: repositoryGraphs,
-    events: outbox,
+    events: outbox, changeBus,
     capture: evalHost.capture, replayLaunchGate: input => evalHost.replayLaunchWait(input),
     entries: blackboard, ...(options.processCensus ? { processes: options.processCensus } : {}),
     delivery: deliveryPort(evidence),
@@ -306,6 +360,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   usage.useBalances(balances);
   teams.useUsage(usage); const refreshHeadrooms = () => router.refreshHeadrooms(config.teams?.lineup, teams.providerLimitHistory(), config.usage?.prices); refreshHeadrooms(); usage.onUpdated(refreshHeadrooms); teams.onLimitsChanged(refreshHeadrooms);
   const goals = new GoalService(config, key, teams, linear);
+  goals.useChangeBus(changeBus);
   goals.usePinReader(pinReaderOf(projectSource, () => config.teams?.commandPrefix));
   lateReceipts = () => { void teams.settleReceipts().then(() => goals.syncReceipts()).catch(() => {}); };
   ownerServices.goals = goals;
@@ -315,9 +370,9 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     evidence.register(permissionJournalModule);
     permissionJournal = new PermissionJournal(evidence);
   } catch { permissionJournal = undefined; }
-  let permissionDelegation: PermissionDelegationService | undefined;
-  try { permissionDelegation = new PermissionDelegationService(config, key, projectGroups); }
+  try { permissionDelegation = new PermissionDelegationService(config, key, projectGroups, { audit: { store: evidence, chain: auditChain, noteChainLag: () => audit.haltAudit().noteChainLag?.() } }); }
   catch { console.warn("[Infinite] Permission delegation is unavailable on this host."); }
+  const auditReady = audit.reconcileStartup();
   const permissionAgent: PermissionAgentServices = {};
   let permissionMeasurements: PermissionMeasurements | undefined;
   try {
@@ -348,23 +403,27 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
       core: permissionAgent.core, journal: permissionJournal, delegation: permissionDelegation, state: permissionState, monitor: decisionMonitor,
       halted: projectId => halt.check({ projectId }).state === "halted",
       haltEpoch: projectId => halt.epoch(projectId),
+      auditGate: audit.gate,
     });
   const sessionPermissions: SessionPermissionRequests = new SessionPermissionRequests(config, manager, {
     delivery: () => permissionAgent.delivery,
     serves: projectId => permissionAgent.pipeline ? permissionAgent.pipeline.serves(projectId).served : true,
     authority: projectId => { const found = permissionDelegation?.coverage(projectId); return found?.covered ? found.authorityHash : undefined; },
     taskEnded: taskId => permissionAgent.pipeline?.taskEnded(taskId),
-  });
+  }, { changeBus });
   manager.observeListings(rows => sessionPermissions.observe(rows));
-  let permissionDeliveryLedger: EvidenceDeliveryLedger | undefined;
-  try {
-    evidence.register(permissionDeliveryModule);
-    permissionDeliveryLedger = new EvidenceDeliveryLedger(evidence);
-  } catch { permissionDeliveryLedger = undefined; }
-  const permissionDelivery = new InteractivePermissionDelivery({ pipeline: () => permissionAgent.pipeline, ledger: permissionDeliveryLedger });
+  let permissionDeliveryStore: EvidenceDeliveryStore | undefined;
+  const permissionAudit = permissionAuditPort(auditChain);
+  if (permissionJournal) {
+    try {
+      evidence.register(permissionDeliveryModule);
+      permissionDeliveryStore = new EvidenceDeliveryStore({ store: evidence, journal: permissionJournal, audit: permissionAudit });
+    } catch { permissionDeliveryStore = undefined; }
+  }
+  const permissionDelivery = new InteractivePermissionDelivery({ pipeline: () => permissionAgent.pipeline, store: permissionDeliveryStore, auditGate: audit.gate });
   permissionAgent.delivery = permissionDelivery;
   teams.usePermissionAgent(permissionAgent);
-  const settlePermissionAuthority = async (): Promise<PermissionFence> => {
+  const settlePermissionAuthority = async (): Promise<AuthorityFence> => {
     let confirmed = await teams.permissionAuthorityChanged().catch(() => false);
     try { if (!await permissionDelivery.fenceRetired()) confirmed = false; } catch { confirmed = false; }
     return confirmed ? {} : { deliveryFence: "uncertain" };
@@ -376,18 +435,23 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   const headlessChannel = new HeadlessPermissionChannel({ key, target: manager.socketTarget, legacySockets: () => manager.activePermissionSockets(), sessions: manager, services: permissionAgent,
     requiresReceipt: session => teams.relayDelivery.requiresReceipt(session),
     publication: (session, action) => teams.relayDelivery.request(session, action),
-    teamLive: session => teams.permissionAgentLive(session), teamSettled: runId => teams.permissions.authoritySettled(runId), teamTask: session => teams.permissionAgentTask(session) });
+    teamLive: session => teams.permissionAgentLive(session), teamSettled: runId => teams.permissions.authoritySettled(runId), teamTask: session => teams.permissionAgentTask(session),
+    auditGate: audit.gate, audit: { store: evidence, port: permissionAudit } });
   permissionAgent.headless = headlessChannel;
   manager.useHeadlessChannel(headlessChannel);
   const missions = new MissionService(config, key, manager, teams, projectGroups);
+  missions.useChangeBus(changeBus);
   ownerServices.missions = missions;
   const sweepEvidence = () => {
     lateReceipts();
     const goalIds = feedStore && new Set(goals.statuses().map(goal => feedGoalKey(goal.id)));
     evidence.sweep(id => teams.hasRecordFile(id) || missions.hasRecordFile(id) || Boolean(goalIds?.has(id)));
+    blackboard.pruneTombstones();
     sweepExpiredOutcomes(evidence, new Date().toISOString(), undefined, config.teams?.outcomes?.retentionDays);
     sweepExpiredVerdicts(evidence, new Date().toISOString());
     sweepExpiredDecisions(evidence, new Date().toISOString());
+    ciSignals?.sweep();
+    operationReceipts.sweep();
     signals.sweep(); projectSync.scheduleGarbageCollection(true);
   };
   let evidenceSweep: NodeJS.Timeout | undefined;
@@ -399,7 +463,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     backfillOutcomes(); syncCosts();
   };
   let outboxTimer: NodeJS.Timeout | undefined;
-  const closeEvidence = () => { permissionCoreOptions.decisions?.transport.close(); baseScanner?.close(); clearInterval(evidenceSweep); clearInterval(outboxTimer); fuse.stop(); evalHost.close(); evidence.close(); };
+  const closeEvidence = async () => { changeBus.close(); await effectOutbox.close().catch(() => {}); permissionCoreOptions.decisions?.transport.close(); baseScanner?.close(); clearInterval(evidenceSweep); clearInterval(outboxTimer); fuse.stop(); evalHost.close(); evidence.close(); };
   missions.useUsage(usage);
   usage.useResolvers({
     goalOfRun: runId => { const goal = goals.list().find(value => value.cycles.some(cycle => cycle.teamId === runId)); return goal ? { id: goal.id, title: goal.title } : undefined; },
@@ -432,7 +496,8 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   const intakeStore = config.intake ? new IntakeStore(config, key) : undefined;
   const intakeSlackClient = config.intake?.slack ? new SlackClient({ botTokenFile: config.intake.slack.botTokenFile, appTokenFile: config.intake.slack.appTokenFile, endpoint: config.intake.slack.endpoint, teamId: config.intake.slack.teamId, organizationScope: config.intake.slack.organizationScope, workspaceAllowed: intakeAudience.workspacesAllowed }) : undefined;
   const intake = config.intake && intakeStore ? new IntakeService(config, intakeStore, missions, new IntakeLinear(linear), { create: createMission, threads: intakeSlackClient, audience: intakeAudience, ...(config.intake.slack?.classify ? { router: text => readings.requestRoute(text) } : {}) }) : undefined;
-  const mcp = config.mcp && intakeStore && intake ? createMcpServer(config, new McpRequestService(config, intakeStore, intake, missions, projectGroups)) : undefined;
+  const mcpService = config.mcp && intakeStore && intake ? new McpRequestService(config, intakeStore, intake, missions, projectGroups) : undefined;
+  const mcp = mcpService ? createMcpServer(config, mcpService) : undefined;
   const intakeSlack = intakeStore && intakeSlackClient && intake ? new IntakeSlackSurface(config, intakeStore, missions, teams, intakeSlackClient, { audience: intakeAudience, direct: input => intake.requestFromSlack(input) }) : undefined;
   const resumable = (session: { status: string; provider: string; runtime?: Session["runtime"]; workspace?: unknown; team?: unknown; nativeSession?: unknown; resumeNativeSession?: unknown }) =>
     session.status === "exited" && session.runtime?.transport !== "headless" && !session.workspace && !session.team && Boolean(session.nativeSession || (session.provider !== "antigravity" && session.resumeNativeSession)) && ["claude", "codex", "opencode", "antigravity"].includes(session.provider);
@@ -471,13 +536,22 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     }
     return manager.events(sessionId, after, limit, types);
   };
+  let missionProgressService: ReturnType<typeof registerMissionReadRoutes> | undefined;
   const live = new LiveFeed({
     sessions: async () => ({ sessions: await listSessions() }),
     teams: () => ({ teams: teams.list() }),
     version: teamSnapshotVersion,
+    goals: () => ({ goals: goals.list() }),
+    missions: () => ({ missions: missions.list() }),
+    missionProgress: (missionId, cursor) => missionProgressService
+      ? missionProgressService.read(missionId, cursor)
+      : Promise.reject(new Error("Mission progress unavailable")),
+    blackboard: runId => blackboard.liveWatermark(runId),
     session: sessionDetail,
     events: (sessionId, after) => sessionEvents(sessionId, after),
-  });
+    cmuxEnabled: () => Boolean(cmux),
+    authorityGeneration: () => authorityGeneration,
+  }, 750, { changeBus });
   const hasUnreadableLiveSession = async () => (await liveSessions((await manager.unreadableActiveStates()).map(({ state }) => state), sprites)).length > 0;
   async function sessionRunningInProject(projectId: string) {
     if (startsInFlight.has(projectId) || projectFileChanges.has(projectId) || projectConfigChanges.has(projectId)) return true;
@@ -521,7 +595,35 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
       } finally { routineStarts.delete(request.projectId); }
     },
   });
-  const halt = new HaltService({ config, key });
+  let reconcileDeviceAuth: (() => void) | undefined;
+  const checkpointPublicKey = audit.publicKeyHex();
+  if (config.remote?.checkpointPublicKey && config.remote.checkpointPublicKey !== checkpointPublicKey) throw new Error("remote.checkpointPublicKey does not match the host audit signing key");
+  const { pushStore, deviceAudit, deviceRegistry, remoteBridge, hostKey, enrollmentService, hostCliEnrollmentIpc } = createDeviceRuntime(config, key, { onDeviceAuthChanged: () => reconcileDeviceAuth?.(), checkpointPublicKey });
+  const authority = createAuthorityRuntime({
+    config, key, evidence, halt, deviceAuth: deviceRegistry, enrollment, mirroredProjects, delegation: permissionDelegation,
+    projectContexts: manager.projectContexts, groups: projectGroups, audienceGuard: intakeAudience,
+    intakeStore, intake, intakeSlack, migrateLegacyIntake: (_store, record) => intake?.migrateLegacyRecord(record) ?? "deferred",
+    audit: createAuthorityAuditHook(evidence, auditChain, audit),
+    skipInitialReconcile: true,
+  });
+  reconcileDeviceAuth = () => { try { authority.coordinator.reconcileLiveConfig(["device-auth"]); } catch {} };
+  const authorityDeps = { coordinator: authority.coordinator, effectGate: authority.effectGate, ledger: authority.ledger };
+  manager.useAuthority(authorityDeps);
+  cmux?.useAuthority(authorityDeps);
+  sprites?.operations.useBeforeDispatch(op => acquireSpriteDispatchPermit(authorityDeps, op, op.spec.env.INFINITE_PROJECT_ID));
+  permissionAgent.pipeline?.useEnrollmentEpoch?.(projectId => {
+    const resolved = authority.coordinator.resolveScope({ kind: "enrollment", scopeId: projectId });
+    return resolved.ok && resolved.record.active ? `${resolved.record.generation}:${resolved.record.bindingDigest}` : undefined;
+  });
+  permissionDelivery.useAuthority(authorityDeps);
+  headlessChannel.useAuthority(authorityDeps);
+  mcpService?.useAuthority(authorityDeps);
+  intake?.useAuthority(authorityDeps);
+  intakeSlack?.useAuthority(authorityDeps);
+  attachEntityProvenanceHooks({ authority: authorityDeps, projectContexts: manager.projectContexts, missions, goals });
+  authority.hintBus.subscribe("authority.changed", hint => {
+    for (const scope of hint.scopes) bumpAuthority(scope.kind, scope.scopeId);
+  });
   permissionTurnGate.hold = () => { const view = halt.view(); return view.readable && !view.host; };
   halt.useServices({ routines, goals, missions, teams }, teamId => goals.ownsActiveTeam(teamId) || missions.ownsActiveSubteam(teamId));
   const gate = halt.gate(fuse);
@@ -531,6 +633,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   goals.useFuse(gate);
   missions.useFuse(gate);
   routines.useFuse(gate);
+  routines.useChangeBus(changeBus);
   routines.useSignals(signals.reader(), goalIds => {
     const wanted = new Set(goalIds);
     return goals.understandingRecords().filter(goal => wanted.has(goal.id))
@@ -554,7 +657,6 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
       projectFileChanges.delete(projectId);
     }
   };
-  const pushStore = new PushStore(config.stateDir, key);
   const dictationCleaner = config.dictation ? new DictationCleaner(config.dictation) : undefined;
   const repositoryBriefings = config.repositoryBriefings
     ? new RepositoryBriefings(config.repositoryBriefings, manager, config.projects, config.teams?.workspaceDir)
@@ -575,11 +677,13 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     knowledge: { read: workspaceId => ({ schemaVersion: 1, catalog: understandingCatalog.read(workspaceId), ...understandingRuntime.read(workspaceId) }) },
   });
   async function inputAuthority(sessionId: string, res: express.Response) {
+    const op = workerOperationIdentity();
     return (await manager.state(sessionId)).capabilities?.inputControl
-      ? { actor: res.locals.actor, leaseId: res.locals.leaseId } : {};
+      ? { actor: res.locals.actor, leaseId: res.locals.leaseId, ...op } : {};
   }
   const eventStreamCounts = new Map<string, number>();
   const origin = new URL(config.origin);
+  let listeningPort = config.port;
   app.disable("x-powered-by");
   app.use((req, res, next) => {
     res.set({
@@ -591,12 +695,20 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self' wss: ws://127.0.0.1:* ws://localhost:*; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
       "Permissions-Policy": "camera=(), microphone=(self), geolocation=()",
     });
-    if (req.headers.origin && req.headers.origin !== origin.origin)
+    if (req.headers.authorization?.startsWith("InfiniteRemote ")) {
+      if (!remoteBridge.authenticateLoopbackHeader(req))
+        return res.status(401).json({ error: "Connect with a device key" });
+    } else if (req.headers.authorization?.startsWith("InfiniteHostCli ")) {
+      if (!hostCliEnrollmentIpc.authorize(req))
+        return res.status(401).json({ error: "Host CLI enrollment authorization failed" });
+    } else if (req.headers.origin && req.headers.origin !== origin.origin)
       return res.status(403).json({ error: "Origin is not allowed" });
     const allowedHosts = [
       origin.host,
       `127.0.0.1:${config.port}`,
       `localhost:${config.port}`,
+      `127.0.0.1:${listeningPort}`,
+      `localhost:${listeningPort}`,
     ];
     if (!allowedHosts.includes(req.headers.host ?? ""))
       return res.status(403).json({ error: "Host is not allowed" });
@@ -604,17 +716,20 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   });
   app.post("/api/login", (_req, res) =>
     res.status(403).json({ code: "browser-sessions-disabled", error: "Browser sign-in is disabled on this instance" }));
-  app.use((req, res, next) => /^\/api\/projects\/[^/]+\/sync\/commit$/.test(req.path) || PERMISSION_REPLAY_PATH.test(req.path) ? next()
+  signedCiRoute(app, ciSignals);
+  app.use((req, res, next) => /^\/api\/projects\/[^/]+\/sync\/commit$/.test(req.path) || PERMISSION_REPLAY_PATH.test(req.path) || CI_OWNER_PATH.test(req.path) ? next()
     : express.json({ limit: /^\/api\/sessions\/[^/]+\/opencode(?:\/|$)/.test(req.path) ? "8mb" : "96kb" })(req, res, next));
+  hostCliEnrollmentIpc.registerRoutes(app);
   function authenticate(token: string) {
-    const digest = Buffer.from(hashToken(token), "hex");
-    return config.tokens.find((t) =>
-      timingSafeEqual(digest, Buffer.from(t.hash, "hex")),
-    );
+    deviceRegistry.refreshIfChanged();
+    return deviceRegistry.findByToken(token);
   }
   function authenticateRequest(req: express.Request) {
+    deviceRegistry.refreshIfChanged();
+    if (!deviceRegistry.isHealthy()) return undefined;
+    if (req.headers.authorization?.startsWith("InfiniteRemote ")) return remoteBridge.authenticateLoopbackHeader(req);
     const bearer = req.headers.authorization?.match(/^Bearer (.{32,200})$/)?.[1];
-    return bearer ? authenticate(bearer) : undefined;
+    return bearer ? deviceRegistry.findByToken(bearer) : undefined;
   }
   app.use("/api", (req, res, next) => {
     const device = authenticateRequest(req);
@@ -622,13 +737,13 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
       return res.status(401).json({ error: "Connect with a device key" });
     res.locals.role = device.role;
     res.locals.deviceId = device.id;
-    res.locals.authCredentialHash = device.hash;
+    res.locals.authCredentialHash = devicePrincipalKey(device);
     const clientId = req.get("X-Infinite-Client");
     res.locals.actor = controlActor(device, clientId ? id.parse(clientId) : "legacy");
     res.locals.leaseId = id.optional().parse(req.get("X-Infinite-Control"));
     next();
   });
-  app.use("/api", permissionWriteFence(settlePermissionAuthority));
+  app.use("/api", authorityWriteFence(context => authority.settleWriteFence(settlePermissionAuthority, context)));
   const requireRole =
     (roles: Role[]): express.RequestHandler =>
     (_req, res, next) =>
@@ -637,6 +752,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
         : void res.status(403).json({
             error: "This device is not allowed to perform that action",
           });
+  registerOperationRoutes(app, { teams, goals, missions, manager, cmux, receipts: operationReceipts, evidence, requireRole });
   const managedBy = (session: Pick<Session, "team">): Session["managedBy"] => {
     const assignment = session.team;
     if (!assignment) return undefined;
@@ -701,6 +817,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   app.get("/api/me", (_req, res) =>
     res.json({
       role: res.locals.role,
+      deviceId: res.locals.deviceId,
       machine: { ...config.machine, environment: config.environment },
       backends: ["infinite", ...(cmux ? ["cmux"] : [])],
       backendProviders: { infinite: Object.keys(config.agents).filter(p => p !== "demo" || config.enableDemo), cmux: cmux ? ["claude", "codex"].filter(p => p in config.agents) : [] },
@@ -729,12 +846,14 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
         ...(repositoryBriefings || summarizer ? { summaries: { model: repositoryBriefings?.model ?? summarizer!.model } } : {}),
         ...(dictationCleaner ? { dictation: { model: dictationCleaner.config.model } } : {}),
         ...(repositoryBriefings ? { repositoryBriefings: { model: repositoryBriefings.model, automatic: config.repositoryBriefings!.automatic } } : {}),
-        ...(config.remote?.enabled ? { remoteTerminal: 1 } : {}),
+        ...(config.remote?.enabled ? { remoteTerminal: 1, remoteProtocolV2: 1, deviceEnrollment: 1 } : {}),
         desktop: { resources: 1, files: 1, fileTransfer: 1, chunkBytes: DESKTOP_LIMITS.chunkBytes, maxFileBytes: DESKTOP_LIMITS.maxFileBytes },
-        swarmContext: 1, ...(feedStore ? { feed: 1 } : {}),
+        swarmContext: 1, ...(feedStore ? { feed: 1 } : {}), liveEvents: 2, operationCorrelation: 1,
       },
+      audit: audit.meAudit(),
     }),
   );
+  registerAuditRoutes(app, { audit, requireRole });
   const usageUnavailable = { error: "The usage ledger is unavailable" };
   const ledgerUnavailable = (error: unknown) => error instanceof EvidenceError && error.code === "unavailable";
   const requireLedger = () => { if (!usage.readable()) throw new EvidenceError("unavailable", "The usage ledger is unavailable."); };
@@ -781,14 +900,19 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   app.post("/api/halt", requireRole(["owner"]), async (req, res) => {
     const body = haltEngageSchema.parse(req.body), target = haltTarget(body);
     if (target.scope === "project" && !config.projects.some(project => project.id === target.projectId)) throw projectMissing();
-    res.json(await halt.engage(target, { requestId: body.requestId, ...(body.reason === undefined ? {} : { reason: body.reason }) }, haltActor(res)));
+    const out = await halt.engage(target, { requestId: body.requestId, ...(body.reason === undefined ? {} : { reason: body.reason }) }, haltActor(res));
+    bumpAuthority(target.scope === "project" ? "project-halt" : "host-halt", target.scope === "project" ? target.projectId : undefined);
+    res.json(out);
   });
   app.post("/api/halt/release", requireRole(["owner"]), async (req, res) => {
     const body = haltReleaseSchema.parse(req.body), target = haltTarget(body);
     if (target.scope === "project" && !config.projects.some(project => project.id === target.projectId) &&
         !halt.view().projects.some(project => project.projectId === target.projectId)) throw projectMissing();
-    res.json(await halt.release(target, { requestId: body.requestId, ...(body.keepPaused === undefined ? {} : { keepPaused: body.keepPaused }) }, haltActor(res)));
+    const out = await halt.release(target, { requestId: body.requestId, ...(body.keepPaused === undefined ? {} : { keepPaused: body.keepPaused }) }, haltActor(res));
+    bumpAuthority(target.scope === "project" ? "project-halt" : "host-halt", target.scope === "project" ? target.projectId : undefined);
+    res.json(out);
   });
+  registerAuthorityRoutes(app, { requireRole, coordinator: authority.coordinator, actorId: res => String(res.locals.deviceId) });
   const sessionCost: CostLookup = sessionId => sessionCostOf(usage.session(sessionId));
   const profileLabels = (): ((profileId: string) => string | undefined) => {
     const labels = new Map<string, string>();
@@ -1095,15 +1219,18 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     const recorded = <T>(act: () => T) => closeRejectsOnDirectionChange(delegation, permissionJournal, config.projects.map(project => project.id), act);
     if (body.all) {
       const result = recorded(() => delegation.delegateAll(request, actor));
+      bumpAuthority("delegation");
       return res.json({ agent: permissionAgentState(), views: result.views, replacedOptOuts: result.replacedOptOuts });
     }
     const result = recorded(() => delegation.delegate(body.workspaceId!, request, actor));
+    bumpAuthority("delegation", body.workspaceId);
     return res.json({ agent: permissionAgentState(), views: [result.view], replacedOptOuts: result.replacedOptOuts });
   });
   app.post("/api/permissions/revocations", requireRole(["owner"]), async (req, res) => {
     if (!permissionDelegation) return permissionsUnavailable(res);
     const body = permissionRevocationBodySchema.parse(req.body);
     const view = permissionDelegation.revoke(body.workspaceId, { requestId: body.requestId }, { deviceId: String(res.locals.deviceId) });
+    bumpAuthority("delegation", body.workspaceId);
     return res.json({ agent: permissionAgentState(), view });
   });
   registerPermissionControlRoutes(app, { guard: requireRole(["owner"]), controls: permissionControls });
@@ -1118,9 +1245,9 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   for (const action of ["pause", "resume", "cancel"] as const)
     app.post(`/api/goals/:id/${action}`, requireRole(["owner"]), async (req, res) => res.json(await goals[action](id.parse(req.params.id), goalActionSchema.parse(req.body))));
   app.post("/api/goals/:id/extend", requireRole(["owner"]), async (req, res) => res.json(await goals.extend(id.parse(req.params.id), goalExtendSchema.parse(req.body))));
-  registerMissionReadRoutes(app, { missions, teams, manager });
+  missionProgressService = registerMissionReadRoutes(app, { missions, teams, manager, blackboard, config, enrollment, projectContexts: manager.projectContexts });
   app.get("/api/intake", (_req, res) => res.json({ records: intake?.list() ?? [], ...intake?.status(), ...(intakeSlack ? { slack: intakeSlack.status() } : {}) }));
-  app.get("/api/intake/workspace-scope", requireRole(["owner"]), (_req, res) => res.json({ state: !config.intake?.slack ? "unconfigured" : intakeAudience.workspacesAllowed() ? "verified" : "blocked" }));
+  app.get("/api/intake/workspace-scope", requireRole(["owner"]), (_req, res) => { authority.coordinator.reconcileLiveConfig(["audience-slack"]); res.json({ state: !config.intake?.slack ? "unconfigured" : intakeAudience.workspacesAllowed() ? "verified" : "blocked" }); });
   app.post("/api/missions", requireRole(["owner"]), async (req, res) => res.json(await createMission(createMissionSchema.parse(req.body))));
   app.post("/api/missions/:id/steer", requireRole(["owner"]), async (req, res) => res.json(await missions.steer(id.parse(req.params.id), missionTextSchema.parse(req.body))));
   app.post("/api/missions/:id/answer/:decisionId", requireRole(["owner"]), async (req, res) =>
@@ -1135,7 +1262,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   app.get("/api/decision-queue", async (_req, res) => res.json(await readDecisionQueue({ manager, cmux, permissions: sessionPermissions, teams, goals, missions })));
   const answers = { manager, inputAuthority, missionManagedSession };
   const feedSubsystem = feedStore && createFeedSubsystem({ ...answers, app, config, cmux, permissions: sessionPermissions,
-    teams, goals, missions, blackboard, store: feedStore, halt, fuse, requireRole, startInProject, assertNoHandoff });
+    teams, goals, missions, blackboard, store: feedStore, halt, fuse, changeBus, evidence, requireRole, startInProject, assertNoHandoff, authority: authorityDeps });
   if (!feedSubsystem) app.use("/api/feed", (_req, res) =>
     res.status(503).json({ error: "Feed is disabled on this host.", code: "feed-disabled" }));
   registerDigestRoute(app, { teams, goals, missions, fuse, halt });
@@ -1157,51 +1284,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
       ...await sessionTouches({ sessionId: member.sessionId, cwd: member.cwd, provider: member.provider ?? team.provider, projectId: team.projectId }) })));
     res.json({ teamId: team.id, revision: team.revision, members });
   });
-  const entryQuery = z.object({
-    kind: z.union([z.enum(ENTRY_KINDS), z.array(z.enum(ENTRY_KINDS)).min(1).max(8)]).optional(),
-    task: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/).optional(),
-    since: z.string().regex(/^\d{1,15}$/).transform(Number).optional(),
-    limit: z.string().regex(/^\d{1,3}$/).transform(Number).pipe(z.number().int().min(1).max(100)).optional(),
-  }).strict();
-  const entryRead = (req: express.Request, res: express.Response, read: (runId: string) => unknown) => {
-    const runId = id.parse(req.params.id);
-    if (!teams.hasRecordFile(runId)) throw new TeamError(404, "team-not-found", "Team not found.");
-    try { return res.json(read(runId)); }
-    catch (error) {
-      if (error instanceof EvidenceError && error.code === "unavailable")
-        return res.status(503).json({ code: "evidence-unavailable", error: "The evidence store is unavailable." });
-      throw error;
-    }
-  };
-  app.get("/api/teams/:id/entries", (req, res) => {
-    const query = entryQuery.parse(req.query);
-    const kinds = query.kind === undefined ? undefined : Array.isArray(query.kind) ? query.kind : [query.kind];
-    return entryRead(req, res, runId => blackboard.list(runId, {
-      ...(kinds ? { kinds } : {}),
-      ...(query.task ? { taskId: query.task } : {}),
-      ...(query.since !== undefined ? { since: query.since } : {}),
-      ...(query.limit !== undefined ? { limit: query.limit } : {}),
-    }));
-  });
-  app.get("/api/teams/:id/entries/:entryId", (req, res) => {
-    const entryId = id.parse(req.params.entryId);
-    return entryRead(req, res, runId => {
-      const found = blackboard.get(runId, entryId);
-      if (!found) throw new TeamError(404, "entry-not-found", "Entry not found.");
-      return found;
-    });
-  });
-  const entryWithdrawBody = z.object({ requestId: z.uuid() }).strict();
-  app.post("/api/teams/:id/entries/:entryId/withdraw", requireRole(["owner"]), (req, res) => {
-    const entryId = id.parse(req.params.entryId);
-    return entryRead(req, res, runId => {
-      if (!entryWithdrawBody.safeParse(req.body).success) throw new TeamError(400, "entry-withdraw-invalid", "The withdrawal request is invalid.");
-      const changed = blackboard.withdraw(runId, entryId);
-      if (changed === undefined) throw new TeamError(404, "entry-not-found", "Entry not found.");
-      return { entryId, state: "withdrawn", changed: changed === "withdrawn" };
-    });
-  });
-  app.get("/api/teams/:id/context-usage", (req, res) => entryRead(req, res, runId => ({ members: blackboard.contextUsage(runId) })));
+  registerTeamEntryRoutes(app, { teams, blackboard, requireRole, operationReceipts });
   app.delete("/api/teams/:id", requireRole(["owner"]), async (req, res) => {
     const teamId = id.parse(req.params.id);
     if (goals.ownsActiveTeam(teamId)) throw new TeamError(409, "goal-owned-team", "Control this feature from its goal.");
@@ -1210,7 +1293,12 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   });
   app.post("/api/teams/:id/tasks/:taskId/rating", requireRole(["owner"]), (req, res) =>
     res.json(teams.rateTask(id.parse(req.params.id), z.string().regex(/^(?:scout:)?[a-z][a-z0-9-]{0,39}$/).parse(req.params.taskId), teamTaskRatingSchema.parse(req.body))));
-  app.post("/api/teams/:id/permissions/revoke", requireRole(["owner"]), async (req, res) => res.json(await teams.revokePermissions(id.parse(req.params.id), teamActionSchema.parse(req.body))));
+  app.post("/api/teams/:id/permissions/revoke", requireRole(["owner"]), async (req, res) => {
+    const teamId = id.parse(req.params.id);
+    const out = await teams.revokePermissions(teamId, teamActionSchema.parse(req.body));
+    bumpAuthority("delegation", teamId);
+    res.json(out);
+  });
   app.get("/api/teams/:id/bundle", requireRole(["owner"]), async (req, res) => {
     let finished = false, child: ReturnType<typeof spawnTeamBundle> | undefined;
     const stop = () => {
@@ -1284,182 +1372,18 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
       res.json(await (action === "cancel" && teams.get(teamId).goal && !missions.ownsActiveSubteam(teamId) ? goals.cancelReleasedRun(teamId, teamActionSchema.parse(req.body)) : teams[action](standaloneTeam(teamId, action === "cancel"), teamActionSchema.parse(req.body))));
     });
   }
-  app.get("/api/machine/resources", async (_req, res) => res.json(await desktopResources.sample()));
-  app.post("/api/projects/resolve", requireRole(["owner"]), (req, res) => {
-    if (!mirroredProjects) return void res.status(403).json({ error: "Folder mirroring requires a single-tenant host" });
-    const { path } = z.object({ path: z.string().max(4096) }).strict().parse(req.body);
-    const project = mirroredProjects.resolve(path);
-    enrollment.restore(project.id);
-    res.json(project);
+  registerProjectRoutes(app, {
+    config, requireRole, desktopResources, desktopFiles, mirroredProjects, enrollment, projectSchema, id,
+    projectConfigChanges, projectFileChanges, projectSync, assertNoHandoff, teams, goals, projectRunning,
+    authority, permissionDelegation, permissionsUnavailable, bumpAuthority, setupJournal, projectSource, changeProjectFiles,
   });
-  app.delete("/api/projects/:id/mirror", requireRole(["owner"]), async (req, res) => {
-    if (!mirroredProjects || runtimeSecurity(config.deployment).tenancy !== "single-tenant")
-      return void res.status(403).json({ error: "Folder mirroring requires a single-tenant host" });
-    const projectId = projectSchema.parse(req.params.id);
-    if (!mirroredProjects.isMirrored(projectId)) throw new TeamError(409, "project-not-mirrored", "Only mirrored projects can be forgotten.");
-    if (projectConfigChanges.has(projectId)) throw new TeamError(409, "project-config-changing", "Repository setup is being updated. Retry after it finishes.");
-    projectConfigChanges.add(projectId);
-    try {
-      if (projectSync.applying(projectId)) throw new TeamError(409, "sync-applying", "A workspace sync is being applied to this project. Retry after it finishes.");
-      if (projectFileChanges.has(projectId)) throw new TeamError(409, "project-files-changing", "Project files are being changed. Retry after the transfer finishes.");
-      assertNoHandoff(projectId);
-      if (teams.list().some(team => team.projectId === projectId && !["ready-for-review", "merged", "no-change", "cancelled"].includes(team.status)))
-        throw new TeamError(409, "project-team-active", "A team run for this project is still active. Finish or cancel it before forgetting the mirror.");
-      if (goals.list().some(goal => goal.projectId === projectId && ["running", "needs-input", "paused"].includes(goal.status)))
-        throw new TeamError(409, "project-goal-active", "A goal for this project is still active. Finish or cancel it before forgetting the mirror.");
-      if (await projectRunning(projectId, true)) throw new TeamError(409, "session-running", "A session is running or starting in this project. Stop it before forgetting the mirror.");
-      res.json(mirroredProjects.forget(projectId));
-    } finally { projectConfigChanges.delete(projectId); }
-  });
-  app.get("/api/projects/:id/team", requireRole(["owner"]), (req, res) => {
-    res.json(enrollment.get(projectSchema.parse(req.params.id)));
-  });
-  app.put("/api/projects/:id/team", requireRole(["owner"]), async (req, res) => {
-    const body = repoEnrollmentRequestSchema.parse(req.body);
-    const view = await enrollRepository(projectSchema.parse(req.params.id), body, String(res.locals.deviceId));
-    return view ? res.json(view) : permissionsUnavailable(res);
-  });
-  const holdProject = (projectId: string) => {
-    if (projectConfigChanges.has(projectId) || projectFileChanges.has(projectId))
-      throw new TeamError(409, "project-busy", "Repository setup or files are being updated. Retry after the operation finishes.");
-    projectConfigChanges.add(projectId);
-    return () => { projectConfigChanges.delete(projectId); };
-  };
-  const enrollRepository = async (projectId: string, body: RepoEnrollmentRequest, deviceId: string, guard?: () => void) => {
-    if (runtimeSecurity(config.deployment).tenancy !== "single-tenant")
-      throw new TeamError(403, "single-tenant-required", "Repository enrollment requires a single-tenant host.");
-    if (!guard && projectConfigChanges.has(projectId) || projectFileChanges.has(projectId))
-      throw new TeamError(409, "project-busy", "Repository setup or files are being updated. Retry after the operation finishes.");
-    if (body.permissionOptOut && !permissionDelegation) return undefined;
-    const onboarding = onboardingPermissions(permissionDelegation, projectId, body, { deviceId });
-    const release = guard ? undefined : holdProject(projectId);
-    try {
-      const { view, first } = await enrollment.enroll(projectId, body, { beforeWrite: guard ? () => { guard(); onboarding.beforeWrite?.(); } : onboarding.beforeWrite });
-      const coverage = onboarding.after(first);
-      return { ...view, permissionAgent: coverage };
-    } finally { release?.(); }
-  };
-  app.post("/api/projects", requireRole(["owner"]), addProjectRoute(mirroredProjects && setupJournal
-    ? new ProjectSetup({ config, journal: setupJournal, projects: mirroredProjects, source: projectSource, enrollment, enroll: enrollRepository, hold: holdProject }) : undefined));
-  app.put("/api/projects/:id/autonomy", requireRole(["owner"]), async (req, res) => {
-    const projectId = projectSchema.parse(req.params.id);
-    const body = autonomyChangeSchema.parse(req.body);
-    if (runtimeSecurity(config.deployment).tenancy !== "single-tenant")
-      throw new TeamError(403, "single-tenant-required", "Repository enrollment requires a single-tenant host.");
-    res.json(await enrollment.setAutonomy(projectId, body));
-  });
-  app.get("/api/projects/:id/files", async (req, res) => {
-    res.json(await desktopFiles.list(projectSchema.parse(req.params.id), z.string().max(4096).default("").parse(req.query.path),
-      z.coerce.number().int().min(1).max(200).default(100).parse(req.query.limit), z.string().max(512).optional().parse(req.query.cursor)));
-  });
-  app.get("/api/projects/:id/file", async (req, res) => {
-    res.json(await desktopFiles.download(projectSchema.parse(req.params.id), z.string().min(1).max(4096).parse(req.query.path),
-      z.coerce.number().int().min(0).max(DESKTOP_LIMITS.maxFileBytes).default(0).parse(req.query.offset),
-      z.coerce.number().int().min(0).max(DESKTOP_LIMITS.chunkBytes).default(DESKTOP_LIMITS.chunkBytes).parse(req.query.length),
-      z.string().regex(/^[a-f0-9]{64}$/).optional().parse(req.query.sha256)));
-  });
-  app.post("/api/projects/:id/uploads", requireRole(["owner"]), async (req, res) => {
-    const body = z.object({ path: z.string().min(1).max(4096), size: z.number().int().min(0).max(DESKTOP_LIMITS.maxFileBytes),
-      sha256: z.string().regex(/^[a-f0-9]{64}$/), expectedHash: z.string().regex(/^[a-f0-9]{64}$/).nullable() }).strict().parse(req.body);
-    res.json(await desktopFiles.begin(projectSchema.parse(req.params.id), String(res.locals.deviceId), body));
-  });
-  app.put("/api/projects/:id/uploads/:upload", requireRole(["owner"]), async (req, res) => {
-    const body = z.object({ offset: z.number().int().min(0).max(DESKTOP_LIMITS.maxFileBytes), base64: z.string().max(DESKTOP_LIMITS.chunkBytes / 3 * 4) }).strict().parse(req.body);
-    res.json(await desktopFiles.chunk(projectSchema.parse(req.params.id), String(res.locals.deviceId), id.parse(req.params.upload), body.offset, body.base64));
-  });
-  app.post("/api/projects/:id/uploads/:upload/commit", requireRole(["owner"]), async (req, res) => {
-    const project = projectSchema.parse(req.params.id);
-    res.json(await changeProjectFiles(project, () => desktopFiles.commit(project, String(res.locals.deviceId), id.parse(req.params.upload))));
-  });
-  app.delete("/api/projects/:id/uploads/:upload", requireRole(["owner"]), async (req, res) => {
-    res.json(await desktopFiles.abort(projectSchema.parse(req.params.id), String(res.locals.deviceId), id.parse(req.params.upload)));
-  });
-  app.delete("/api/projects/:id/file", requireRole(["owner"]), async (req, res) => {
-    const project = projectSchema.parse(req.params.id), path = z.string().min(1).max(4096).parse(req.query.path);
-    const { expectedHash } = z.object({ expectedHash: z.string().regex(/^[a-f0-9]{64}$/) }).strict().parse(req.body);
-    res.json(await changeProjectFiles(project, () => desktopFiles.remove(project, path, expectedHash)));
-  });
-  app.post("/api/projects/:id/directories", requireRole(["owner"]), async (req, res) => {
-    const project = projectSchema.parse(req.params.id), { path } = z.object({ path: z.string().min(1).max(4096) }).strict().parse(req.body);
-    res.json(await changeProjectFiles(project, () => desktopFiles.directory(project, path)));
-  });
-  app.post("/api/devices/push", (req, res) => {
-    const body = z
-      .object({
-        token: z.string().max(200).refine(isExpoToken, "Not an Expo push token"),
-        platform: z.enum(["android", "ios"]),
-      })
-      .strict()
-      .parse(req.body);
-    pushStore.add(String(res.locals.deviceId), body.token, body.platform);
-    res.json({ ok: true, push: Boolean(config.push?.enabled) });
-  });
-  app.delete("/api/devices/push", (req, res) => {
-    const body = z
-      .object({ token: z.string().max(200) })
-      .strict()
-      .parse(req.body);
-    pushStore.remove(body.token);
-    res.json({ ok: true });
-  });
+  registerPushRoutes(app, config, pushStore);
+  registerDeviceRoutes(app, { config, registry: deviceRegistry, hostKey, enrollment: enrollmentService, checkpointPublicKey, requireRole });
   app.get("/api/sessions", (req, res) => sendSessionList(req, res, () => listSessions()));
-  app.get("/api/events", (req, res) => {
-    const topicValues = z.array(z.union([z.literal("sessions"), z.literal("teams"), z.string().regex(/^session\/[0-9a-f-]{36}$/i)])).min(1).max(16)
-      .parse(z.string().min(1).max(4096).parse(req.query.topics).split(","));
-    const topics = topicValues.map(value => value === "sessions" || value === "teams" ? value : `session/${id.parse(value.slice(8))}`) as LiveTopic[];
-    if (new Set(topics).size !== topics.length) return void res.status(400).json({ error: "Duplicate live topic" });
-    const after = z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0).parse(req.query.after);
-    const credentialHash = res.locals.authCredentialHash as string;
-    const initial = authenticateRequest(req);
-    if (!initial || initial.hash !== credentialHash) return void res.status(401).json({ error: "Connect with a device key" });
-    const streamCounts = eventStreamCounts;
-    const active = streamCounts.get(credentialHash) ?? 0;
-    if (active >= MAX_EVENTS_STREAMS) return void res.status(429).json({ code: "busy", error: "Too many live event streams for this device" });
-    streamCounts.set(credentialHash, active + 1);
-    res.status(200).set({ "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no", Connection: "keep-alive" });
-    let stop = () => {};
-    let closed = false;
-    let heartbeat: ReturnType<typeof setInterval> | undefined;
-    const close = () => {
-      if (closed) return;
-      closed = true;
-      if (heartbeat) clearInterval(heartbeat);
-      stop();
-      const count = (streamCounts.get(credentialHash) ?? 1) - 1;
-      if (count > 0) streamCounts.set(credentialHash, count); else streamCounts.delete(credentialHash);
-    };
-    const stillAuthenticated = () => {
-      const current = authenticateRequest(req);
-      return Boolean(current && current.hash === credentialHash && current.id === initial.id && current.role === initial.role);
-    };
-    const terminate = (reason: "auth-revoked" | "buffer-limit") => {
-      close();
-      if (reason === "buffer-limit") {
-        const frame = `event: close\ndata: {"reason":"buffer-limit"}\n\n`;
-        if (res.writableLength + Buffer.byteLength(frame) <= MAX_EVENTS_BUFFERED_BYTES) return void res.end(frame);
-        res.once("error", () => {});
-        return void res.destroy(new Error("HTTP events buffer limit exceeded"));
-      }
-      res.end();
-    };
-    const writeFrame = (frame: string) => {
-      if (closed || res.destroyed || res.writableEnded) return false;
-      if (!stillAuthenticated()) { terminate("auth-revoked"); return false; }
-      if (res.writableLength + Buffer.byteLength(frame) > MAX_EVENTS_BUFFERED_BYTES) { terminate("buffer-limit"); return false; }
-      res.write(frame);
-      return true;
-    };
-    res.on("close", close);
-    res.flushHeaders();
-    if (!writeFrame(": connected\n\n")) return;
-    const unsubscribe = live.subscribe(topics, after, (_update, json) => {
-      writeFrame(`event: update\ndata: ${json}\n\n`);
-    });
-    if (closed) unsubscribe(); else stop = unsubscribe;
-    if (!closed) {
-      heartbeat = setInterval(() => { writeFrame(": heartbeat\n\n"); }, 15000);
-      heartbeat.unref();
-    }
+  const eventsRoute = registerEventsRoute(app, {
+    live, eventStreamCounts, authenticateRequest, currentAuthorityGeneration: () => authorityGeneration,
+    authority, manager, cmux, config,
+    checkAuthority: buildEventsAuthorityCheck({ teams, missions, manager, currentAuthorityGeneration: () => authorityGeneration }),
   });
   app.post("/api/sessions", requireRole(["owner"]), async (req, res) => {
     const parsed = createSchema.safeParse(req.body);
@@ -1518,7 +1442,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     if (req.method !== "POST") return void res.status(405).json({ error: "Unsupported method" });
     const roles = ["/stop", "/resize", "/resume"].includes(action) ? ["owner"] : ["owner", "controller"];
     if (!roles.includes(res.locals.role)) return void res.status(403).json({ error: "This device is not allowed to perform that action" });
-    const authority = { actor: res.locals.actor, leaseId: res.locals.leaseId };
+    const authority = { actor: res.locals.actor, leaseId: res.locals.leaseId, ...workerOperationIdentity() };
     try {
       if (action === "/control") {
         const normalized = normalizeControlRequest(httpControlRequestSchema.parse(req.body), res.locals.actor);
@@ -1606,15 +1530,19 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   app.post("/api/sessions/:id/archive", requireRole(["owner"]), refuseMissionManaged, async (req, res) => {
     const sessionId = id.parse(req.params.id);
     const body = z.object({ requestId: id, archived: z.boolean() }).strict().parse(req.body);
-    await manager.setArchived(sessionId, body.archived);
+    const archivedResult = await manager.setArchived(sessionId, body.archived);
+    if (archivedResult.replayed) res.locals.operationReplayed = true;
     res.json(await sessionDetail(sessionId));
   });
   app.delete("/api/sessions/:id", requireRole(["owner"]), refuseTeamSessionDeletion, refuseMissionManaged, async (req, res) => {
     const sessionId = id.parse(req.params.id);
     try {
-      if (manager.meta(sessionId).session.team)
+      const alreadyDeleted = manager.deletedReceipt(sessionId);
+      if (!alreadyDeleted && manager.meta(sessionId).session.team)
         return void res.status(409).json({ code: "team-session", error: "Team sessions cannot be deleted individually" });
-      await manager.remove(sessionId); projectSync.scheduleGarbageCollection(true);
+      const removed = await manager.remove(sessionId);
+      if (removed.replayed) res.locals.operationReplayed = true;
+      projectSync.scheduleGarbageCollection(true);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT")
         return void res.status(404).json({ code: "not-found", error: "Session not found" });
@@ -1843,6 +1771,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     res.json({ enabled, state: enabled ? "enabled" : "disabled", receipts: enabled ? repositoryGraphs!.status(projectId) : [] });
   });
   const signalsUnavailable = { code: "evidence-unavailable", error: "The evidence store is unavailable." };
+  if (ciSignals) ownerCiRoutes(app, ciSignals, requireRole(["owner"]));
   const ownerSignalBody = z.object({ requestId: z.uuid(), text: z.string().trim().min(1).max(MAX_SIGNAL_TEXT_LENGTH) }).strict();
   const signalPageQuery = z.object({
     after: z.coerce.number().int().min(0).default(0),
@@ -1929,7 +1858,10 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     return res.json(manager.projectContexts.listLinks(String(req.params.id)));
   });
   app.put("/api/projects/:id/context-links", requireRole(["owner"]), (req, res) => {
-    return res.json(manager.projectContexts.setLinks(String(req.params.id), contextLinksRequest.parse(req.body)));
+    const projectId = String(req.params.id);
+    const out = manager.projectContexts.setLinks(projectId, contextLinksRequest.parse(req.body));
+    bumpAuthority("context-link", projectId);
+    return res.json(out);
   });
   app.get("/api/projects/:id/context", (req, res) => {
     if (!config.projects.some((p) => p.id === req.params.id)) return res.status(404).json({ error: "Unknown project" });
@@ -1945,13 +1877,13 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
       })
       .strict()
       .parse(req.body);
-    return res.json(
-      manager.projectContexts.setContext(
-        String(req.params.id),
-        body.text,
-        body.expectedVersion,
-      ),
+    const out = manager.projectContexts.setContext(
+      String(req.params.id),
+      body.text,
+      body.expectedVersion,
     );
+    bumpAuthority("context-self", String(req.params.id));
+    return res.json(out);
   });
   app.use("/api", (_req, res) =>
     res.status(404).json({ code: "route-not-found", error: "Endpoint not found" }),
@@ -1960,7 +1892,16 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Browser sign-in disabled</title><main><h1>Browser sign-in is disabled</h1><p>Do not enter a device key here. Connect with a paired CLI or native app.</p></main></html>",
   ));
   app.use((error: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
-      if (error instanceof TeamError) return res.status(error.status).json({ code: error.code, error: error.message });
+      if (typeof res.locals.releaseOperationLock === "function") (res.locals.releaseOperationLock as () => void)();
+      if (error instanceof AuthorityFenceError) return res.status(error.status).json({ code: error.code, error: error.message, retryable: error.retryable });
+      if (error instanceof OperationConflictError) return res.status(error.status).json({ code: error.code, operationId: error.operationId, error: error.message });
+      if (error instanceof OperationForbiddenError) return res.status(error.status).json({ code: error.code, error: error.message });
+      if (error instanceof OperationLookupIncompleteError) return res.status(error.status).json({ code: error.code, error: error.message });
+      if (error instanceof TeamError) {
+        const rawOpId = req.get("X-Infinite-Operation-Id") ?? (typeof req.body?.requestId === "string" ? req.body.requestId : undefined);
+        const opId = error.code === "request-conflict" && rawOpId ? rawOpId.toLowerCase() : undefined;
+        return res.status(error.status).json({ code: error.code, ...(opId ? { operationId: opId } : {}), error: error.message });
+      }
       if (error instanceof CatalogError) return res.status(error.statusCode).json({ code: "understanding-catalog", error: error.message });
       if (error instanceof BehaviorError) return res.status(error.statusCode).json({ code: "understanding-behavior", error: error.message });
       if (error instanceof ProjectSyncError) {
@@ -2020,13 +1961,23 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     },
   );
   const server = createServer(app);
+  let startupGeneration = 0;
+  let closing = false;
+  let authorityStarted = false;
+  const startAuthorityOnce = () => {
+    if (closing || authorityStarted) return;
+    authorityStarted = true;
+    authority.startReconciliation();
+  };
+  void auditReady.catch(() => {}).then(startAuthorityOnce);
   server.once("listening", () => {
+    const gen = ++startupGeneration;
+    if (closing) return;
+    const bound = server.address();
+    if (bound && typeof bound !== "string") listeningPort = bound.port;
+    hostCliEnrollmentIpc.publishListening(bound);
     feedSubsystem?.start();
     linear.start();
-    teams.start();
-    goals.start();
-    routines.start();
-    missions.start();
     intake?.start();
     void intakeSlack?.start().catch(() => undefined);
     handoffs.start();
@@ -2036,18 +1987,37 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     void repositoryBriefings?.start().catch(() => {});
     understandingRuntime.start();
     balances.start(); sprites?.start();
-    void headlessChannel.listen().then(() => teams.relayDelivery.open()).catch(() => console.warn("[Infinite] The headless permission channel could not start."));
+    void auditReady.catch(error => {
+      audit.noteStartupFailure();
+      console.warn(`[Infinite] Audit startup reconciliation failed (${error instanceof Error ? error.message : String(error)}).`);
+    }).then(() => {
+      if (closing || gen !== startupGeneration) return;
+      startAuthorityOnce();
+      authority.reconciler.start();
+      audit.start();
+      teams.start();
+      goals.start();
+      routines.start();
+      missions.start();
+      void headlessChannel.listen().then(() => {
+        if (closing || gen !== startupGeneration) { headlessChannel.close(); return; }
+        teams.relayDelivery.open();
+      }).catch(() => console.warn("[Infinite] The headless permission channel could not start."));
+      void halt.start().catch(() => {});
+    });
     sweepEvidence();
     evidenceSweep = setInterval(sweepEvidence, 60 * 60 * 1000).unref();
     advanceOutbox();
     outboxTimer = setInterval(advanceOutbox, 60 * 1000).unref();
     evalHost.start();
-    void halt.start().catch(() => {});
     void mainCheck?.start().catch(() => {});
   });
   let evidenceClosed: Promise<void> | undefined;
-  const stopFeed = () => evidenceClosed ??= (feedSubsystem?.stop() ?? Promise.resolve()).finally(closeEvidence);
+  const stopFeed = () => evidenceClosed ??= (feedSubsystem?.stop() ?? Promise.resolve()).finally(() => closeEvidence());
   server.once("close", () => {
+    closing = true;
+    startupGeneration += 1;
+    hostCliEnrollmentIpc.cleanup();
     void swarms.close();
     void stopFeed();
     headlessChannel.close();
@@ -2068,14 +2038,16 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     handoffs.close();
     readings.stop();
     projectSource.stop(); void projectSync.close();
+    authority.reconciler.stop();
     halt.stop();
+    audit.stop();
     void mainCheck?.close();
   });
-  const closeTerminals = connectTerminals(server, manager, authenticate, missionManagedSession);
+  const closeTerminals = connectTerminals(server, manager, authenticate, missionManagedSession, remoteBridge);
   const closeNative = connectNativeFrontends(server, manager, authenticate, missionManagedSession);
-  const closeRemote = connectRemoteAccess(server, config);
-  const closeConnections = () => { const feedClosed = stopFeed(); const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); live.close(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); halt.stop(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([swarms.close(), feedClosed, teamsClosed, mainCheckClosed, sprites?.close(), projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
-  return { app, manager, projectSync, feed: feedSubsystem?.feed, teams, swarms, goals, routines, missions, readings, sessions: { list: listSessions }, pushStore, server, mcpServer: mcp?.server, closeConnections, fuse, halt, mainCheck, sprites,
+  const closeRemote = connectRemoteAccess(server, config, { registry: deviceRegistry, bridge: remoteBridge, hostKey, enrollment: enrollmentService, authority: { coordinator: authority.coordinator, reconciler: authority.reconciler } });
+  const closeConnections = () => { closing = true; startupGeneration += 1; hostCliEnrollmentIpc.cleanup(); eventsRoute.closeAll(); const feedClosed = stopFeed(); const mainCheckClosed = mainCheck?.close() ?? Promise.resolve(); routines.close(); live.close(); authority.reconciler.stop(); handoffs.close(); missions.close(); intake?.close(); intakeSlack?.close(); readings.stop(); goals.close(); const teamsClosed = teams.close(); halt.stop(); audit.stop(); headlessChannel.close(); usage.close(); balances.close(); linear.close(); repositoryGraphs?.close(); const briefingClosed = Promise.allSettled([swarms.close(), feedClosed, teamsClosed, mainCheckClosed, sprites?.close(), projectSync.close(), mcp?.close(), repositoryBriefings?.close(), understandingRuntime.close(), understandingBehaviors.close(), workNarratives.close()]).then(results => { const failed = results.find(result => result.status === "rejected"); if (failed) throw failed.reason; }); closeTerminals(); closeNative(); closeRemote(); desktopFiles.close(); cmux?.close(); server.closeAllConnections(); return briefingClosed; };
+  return { app, manager, projectSync, feed: feedSubsystem?.feed, teams, swarms, goals, routines, missions, readings, sessions: { list: listSessions }, pushStore, deviceRegistry, deviceAudit, enrollmentService, remoteBridge, hostKey, server, mcpServer: mcp?.server, closeConnections, fuse, halt, authority, audit, auditReady, mainCheck, sprites, changeBus, effectOutbox, operationReceipts, live,
     permissions: { holder: (sessionId: string, promptId: number) => sessionPermissions.holder(sessionId, promptId),
       ownerClass: (sessionId: string, promptId: number) => permissionDelivery.ownerClass(sessionId, promptId) }, permissionAgent };
 }

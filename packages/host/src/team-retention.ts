@@ -70,8 +70,8 @@ export type RetentionHost = Pick<TeamKernel, "records" | "commands" | "manager" 
 
 const REMOVAL_RETRY_MS = 5 * 60_000;
 const SPRITE_REFUSAL_LIMIT = 3;
-const rejectedSpriteWork = new Set(["nested-repository", "sprite-collect-limit", "sprite-collect-invalid", "sprite-workspace-changed",
-  "sprite-workspace-reused", "workspace-operation-failed"]);
+const rejectedSpriteWork = new Set(["nested-repository", "sprite-collect-limit", "sprite-collect-invalid", "sprite-scratch-incomplete",
+  "sprite-workspace-changed", "sprite-workspace-reused", "workspace-operation-failed"]);
 const retireSpriteSchema = z.strictObject({
   revision: z.int().positive(), sessionId: z.uuid(), discardUncollectedWork: z.literal(true),
 });
@@ -341,7 +341,7 @@ export class TeamRetention {
       const name = member.sprite?.name;
       if (!name) continue;
       const state = this.host.options?.sprites?.ledger.get(name)?.state;
-      const settled = () => Boolean(member.sprite?.collected || member.savedWork?.state === "lost");
+      const settled = () => Boolean((member.sprite?.collected && !member.sprite.scratchIssue) || member.savedWork?.state === "lost");
       if (state === "retiring" || state === "deleted" || !state && settled() && this.host.options?.sprites) {
         this.spriteRetries.delete(name);
         continue;
@@ -353,7 +353,8 @@ export class TeamRetention {
       pending = true;
       if (this.retiringSprites.has(name) || this.host.commands.has(run.id) || stored.leftover ||
           stored.pending?.witness && !processesCleared(stored) || this.memberWorkSaveRuns.has(run.id) ||
-          state === "creating" || this.host.options?.sprites?.launches.active.has(name)) continue;
+          state === "creating" || this.host.options?.sprites?.launches.active.has(name) ||
+          this.host.options?.sprites?.operations?.held?.(name)) continue;
       if (run.searches?.some(search => isOpen(search) && search.mode === "live" &&
           search.contestants.some(item => item.memberId === member.memberId && item.resultAt && !item.captured && !item.left))) continue;
       const retry = this.spriteRetries.get(name);
@@ -439,6 +440,8 @@ export class TeamRetention {
       this.host.recorders.delete(id);
       this.host.entryBacklog.delete(id);
       this.host.evidence?.deleteRun(id);
+      this.host.options?.changeBus?.publish({ kind: "teams", projectId: stored.run.projectId });
+      this.host.options?.changeBus?.publish({ kind: "blackboard", runId: id, ...(stored.run.missionId ? { missionId: stored.run.missionId } : {}) });
       return finalView;
     } finally {
       if (!wasDeleting) this.deletingRuns.delete(id);

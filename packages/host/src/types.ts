@@ -4,6 +4,16 @@ import { z } from "zod";
 import type { CodeModeLevel } from "./code-mode.js";
 export type Role = "owner" | "controller" | "viewer";
 export { isBuiltInProvider, type Provider, type SessionProvider } from "@infinite/attention";
+export interface PublicDeviceEntry {
+  id: string;
+  label: string;
+  role: Role;
+  publicKey: string;
+  minProtocolVersion: 1 | 2;
+  createdAt: string;
+  enrolledVia?: "cli" | "ticket" | "v1-upgrade";
+  ticketId?: string;
+}
 export type Status =
   | "starting"
   | "running"
@@ -246,6 +256,8 @@ export interface Session {
   runtime?: SessionRuntime;
   workspace?: LaptopWorkspace;
   headless?: SessionHeadless;
+  authorityStamp?: import("./authority/types.js").AuthorityStamp;
+  provenance?: import("./authority/provenance.js").PersistedProvenanceState;
 }
 export interface PermissionChannelWaiting {
   interruptClass: string;
@@ -454,10 +466,18 @@ export interface Config {
     warmRepair?: boolean;
   };
   machine?: { id: string; label: string };
+  audit?: import("./audit/types.js").AuditConfig;
   permissionAgent?: import("./permission-agent-config.js").PermissionAgentConfig;
   autonomy?: { defaultMode?: import("./autonomy.js").AutonomyMode; fuse?: import("./config.js").FuseConfig; continuity?: import("./config.js").ContinuityConfig; boundary?: { egress?: import("./egress.js").EgressConfig; github?: import("./github-grants.js").GithubBoundary } };
   cmux?: { enabled: boolean; command?: string; hooksDir?: string };
-  remote?: { enabled: boolean; relay?: { url: string; tokenFile: string } };
+  remote?: {
+    enabled: boolean;
+    hostKeyFile?: string;
+    minProtocolVersion?: 1 | 2;
+    allowLegacyV1?: boolean;
+    checkpointPublicKey?: string;
+    relay?: { url: string; publicUrl?: string; tokenFile: string };
+  };
   usage?: import("./config.js").UsageConfig;
   feed?: import("./config.js").FeedConfig;
   sprites?: import("./sprites/config.js").SpritesConfig;
@@ -478,7 +498,8 @@ export interface Config {
   runDir: string;
   socketDir?: string;
   keyFile: string;
-  tokens: { id: string; label: string; role: Role; hash: string }[];
+  tokens: { id: string; label: string; role: Role; hash: string; directOnly?: boolean }[];
+  devices?: PublicDeviceEntry[];
   projects: Project[];
   agents: Partial<Record<Provider, AgentProfile>>;
   customDrivers?: Record<string, import("./provider-registry.js").CustomDriverEntry>;
@@ -497,6 +518,7 @@ export interface Config {
     detail: "minimal" | "full";
     events: ("needs-you" | "turn-finished" | "exited" | "recording-error" | "goal-started" | "goal-finished" | "goal-stuck" | "goal-cancelled" | "team-started" | "team-finished" | "team-stuck" | "team-cancelled" | "team-blocked" | "host-storage" | "autonomy-interrupt" | "main-check" | "sprites-hold")[];
     quietAutonomous?: boolean;
+    registrationDays?: number;
   };
 }
 export interface Receipt {
@@ -509,6 +531,7 @@ export interface TeamLaunchScope {
   teamContextPath?: string;
   sprite?: SpriteSessionPlacement & { dir: string };
   spritePlan?: import("./sprites/member-source.js").SpriteWorkerPlan;
+  preparedProvenance?: import("./authority/session-provenance.js").PreparedSessionProvenance;
   haltScope?: readonly string[];
   missionReadPaths?: readonly string[];
 }
@@ -521,6 +544,9 @@ export interface WorkerState {
   spritePid?: number;
   spriteEpoch?: number;
   spriteOutSeq?: number;
+  spriteWatchdog?: import("./sprites/types.js").SpriteWatchdogState;
+  spriteUnexpectedSuspend?: { spriteName: string; observedStatus: string; idleTimeoutMs?: number; at: string };
+  spriteHaltRequested?: true;
   socketPath?: string;
   permissionSocketPath?: string;
   exitCode?: number;
@@ -537,9 +563,16 @@ export interface WorkerState {
   execution?: ExecutionState;
   permissionChannel?: PermissionChannelView;
 }
+export interface OperationIdentityRecord {
+  requestDigest?: string;
+  subject?: string;
+  role?: string;
+  action?: string;
+}
 export interface InputControl {
   actor?: ControlActor;
   leaseId?: string;
+  operationIdentity?: OperationIdentityRecord;
 }
 export interface TeamPermissionExpansionExpectation {
   promptId: number;

@@ -1,0 +1,8 @@
+{"schemaVersion":1,"seq":1,"machine":"git-delivery","entity":"run-0003","kind":"git.policy-set","source":"harness","payload":{"mode":"merge","policyDigest":"pol-0001"}}
+{"schemaVersion":1,"seq":2,"machine":"git-delivery","entity":"run-0003","kind":"git.authored","source":"harness","payload":{"family":"claude","head":"c0ffee0000000000000000000000000000000001"}}
+{"schemaVersion":1,"seq":3,"machine":"git-delivery","entity":"run-0003","kind":"git.integrate","source":"product","payload":{"headAfter":"c0ffee0000000000000000000000000000000001","headBefore":"c0ffee0000000000000000000000000000000000","revision":1}}
+{"schemaVersion":1,"seq":4,"machine":"git-delivery","entity":"run-0003","kind":"git.lineage","source":"product","payload":{"families":"claude","head":"c0ffee0000000000000000000000000000000001","unknown":false}}
+{"schemaVersion":1,"seq":5,"machine":"git-delivery","entity":"run-0003","kind":"git.check","source":"product","payload":{"head":"c0ffee0000000000000000000000000000000001","passed":true,"revision":1,"round":0}}
+{"schemaVersion":1,"seq":6,"machine":"git-delivery","entity":"run-0003","kind":"git.review","source":"product","payload":{"head":"c0ffee0000000000000000000000000000000001","reviewerFamily":"gpt","reviewerMemberId":"rev-1","revision":1,"round":0,"verdict":"approved"}}
+{"schemaVersion":1,"seq":7,"machine":"git-delivery","entity":"run-0003","kind":"git.policy-set","source":"harness","payload":{"mode":"pr","policyDigest":"pol-0002"}}
+{"schemaVersion":1,"seq":8,"machine":"git-delivery","entity":"run-0003","kind":"git.gate","source":"product","payload":{"head":"c0ffee0000000000000000000000000000000001","policyDigest":"pol-0001","result":"policy-changed","revision":1,"round":0}}

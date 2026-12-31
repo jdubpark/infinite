@@ -1,12 +1,14 @@
-import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 
 export const EVIDENCE_KEY_VERSION = 1;
+export const SYNC_TOKEN_MAX_BYTES = 16_384;
 
-export type EvidenceKeyPurpose = "row-encryption" | "blind-index" | "event-key";
+export type EvidenceKeyPurpose = "row-encryption" | "blind-index" | "event-key" | "sync-token" | "audit-commitment" | "audit-signing";
 
 const indexClasses = [
   "project", "task", "area", "goal", "mission", "model", "usage-record", "signal", "feature-map",
   "eval-commit", "eval-path", "eval-set", "feed-source", "feed-request", "feed-fingerprint",
+  "authority-scope", "provenance-entity", "run", "device", "effect-dedup", "operation-scope",
 ] as const;
 export type EvidenceIndexClass = typeof indexClasses[number];
 
@@ -120,4 +122,38 @@ export function blindIndex(key: Buffer, cls: EvidenceIndexClass, value: string):
   if (!INDEX_CLASSES.has(cls)) throw new TypeError("Invalid evidence index class");
   if (typeof value !== "string") throw new TypeError("An evidence index value must be a string");
   return createHmac("sha256", key).update(`${cls}\u0000${value}`, "utf8").digest("hex");
+}
+
+const STRICT_BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+
+export function signEvidenceToken(key: Buffer, domain: string, payload: unknown): string {
+  if (typeof domain !== "string" || domain.length === 0) throw new TypeError("Invalid evidence token domain");
+  const payloadBytes = Buffer.from(canonicalJson(payload), "utf8");
+  const mac = createHmac("sha256", key).update(domain, "utf8").update("\0", "utf8").update(payloadBytes).digest();
+  const token = `${payloadBytes.toString("base64url")}.${mac.toString("base64url")}`;
+  if (Buffer.byteLength(token, "utf8") > SYNC_TOKEN_MAX_BYTES) throw new RangeError("Evidence token exceeds maximum length");
+  return token;
+}
+
+export function verifyEvidenceToken<T>(key: Buffer, domain: string, token: string): T | undefined {
+  if (typeof domain !== "string" || domain.length === 0) return undefined;
+  if (typeof token !== "string" || token.length === 0 || Buffer.byteLength(token, "utf8") > SYNC_TOKEN_MAX_BYTES) {
+    return undefined;
+  }
+  const dot = token.indexOf(".");
+  if (dot <= 0 || dot >= token.length - 1 || token.indexOf(".", dot + 1) !== -1) return undefined;
+  const payloadPart = token.slice(0, dot);
+  const macPart = token.slice(dot + 1);
+  if (!STRICT_BASE64URL_RE.test(payloadPart) || !STRICT_BASE64URL_RE.test(macPart)) return undefined;
+  try {
+    const payloadBytes = Buffer.from(payloadPart, "base64url");
+    if (payloadBytes.toString("base64url") !== payloadPart) return undefined;
+    const suppliedMac = Buffer.from(macPart, "base64url");
+    if (suppliedMac.length !== 32 || suppliedMac.toString("base64url") !== macPart) return undefined;
+    const expectedMac = createHmac("sha256", key).update(domain, "utf8").update("\0", "utf8").update(payloadBytes).digest();
+    if (!timingSafeEqual(suppliedMac, expectedMac)) return undefined;
+    return JSON.parse(payloadBytes.toString("utf8")) as T;
+  } catch {
+    return undefined;
+  }
 }

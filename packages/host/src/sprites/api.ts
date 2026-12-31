@@ -20,7 +20,10 @@ const sprite = z.object({
   name: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/),
   status: nonempty,
   labels: z.array(z.string()),
-  config: z.object({ auto_idle: z.union([z.boolean(), z.enum(["warm", "suspend"])]).optional() }).optional(),
+  config: z.object({
+    auto_idle: z.union([z.boolean(), z.enum(["warm", "suspend"])]).optional(),
+    idle_timeout_ms: z.int().nonnegative().optional(),
+  }).optional(),
   created_at: timestamp.nullish(),
 });
 const spritePage = z.object({
@@ -55,11 +58,19 @@ const usageResponse = z.object({
 
 function summarize(value: z.infer<typeof sprite>, expectedName?: string): SpriteSummary {
   if (expectedName !== undefined && value.name !== expectedName.toLowerCase()) throw new Error("Unexpected Sprite name in API response");
+  const hasIdleConfig = value.config !== undefined
+    && (value.config.auto_idle !== undefined || value.config.idle_timeout_ms !== undefined);
   return {
     name: value.name,
     status: value.status,
     labels: value.labels,
     ...(value.config?.auto_idle === undefined ? {} : { autoIdle: value.config.auto_idle !== false }),
+    ...(hasIdleConfig ? {
+      idleConfig: {
+        ...(value.config?.auto_idle === undefined ? {} : { autoIdle: value.config.auto_idle }),
+        ...(value.config?.idle_timeout_ms === undefined ? {} : { idleTimeoutMs: value.config.idle_timeout_ms }),
+      },
+    } : {}),
     ...(value.created_at == null ? {} : { createdAt: value.created_at }),
   };
 }
@@ -107,14 +118,16 @@ async function readTerminalEvent(response: Response, operation: string): Promise
   return (await readStreamEvents(response, operation)).at(-1)!;
 }
 
-export async function retrySprite<T>(operation: () => Promise<T>, includeConflict = false): Promise<T> {
+export async function retrySprite<T>(operation: () => Promise<T>, includeConflict = false, signal?: AbortSignal): Promise<T> {
   for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
     try {
       return await operation();
     } catch (error) {
+      signal?.throwIfAborted();
       if (attempt >= 2 || !(error instanceof SpritesHttpError) ||
         !(error.status === 429 || error.status === 503 || (includeConflict && error.status === 409))) throw error;
-      await delay(250 * 2 ** attempt);
+      await delay(250 * 2 ** attempt, undefined, signal ? { signal } : undefined);
     }
   }
 }
@@ -141,6 +154,7 @@ export class HttpSpritesApi implements SpritesApi {
     allowEmpty?: boolean;
   } = {}): Promise<Response> {
     let response: Response;
+    options.signal?.throwIfAborted();
     try {
       const deadline = AbortSignal.timeout(options.timeoutMs ?? REQUEST_TIMEOUT_MS);
       response = await fetch(new URL(path, this.config.apiUrl), {
@@ -155,6 +169,7 @@ export class HttpSpritesApi implements SpritesApi {
         signal: options.signal ? AbortSignal.any([deadline, options.signal]) : deadline,
       });
     } catch {
+      options.signal?.throwIfAborted();
       throw new Error(`Could not send Sprites API request for ${operation}`);
     }
     if (response.status === (options.status ?? 200)) return response;
@@ -206,15 +221,15 @@ export class HttpSpritesApi implements SpritesApi {
     }
   }
 
-  async putService(name: string, service: string, definition: SpriteServiceDefinition): Promise<void> {
+  async putService(name: string, service: string, definition: SpriteServiceDefinition, signal?: AbortSignal): Promise<void> {
     const response = await this.request("put service", `/v1/sprites/${segment(name)}/services/${segment(service)}`, {
-      method: "PUT", body: definition, ndjson: true,
+      method: "PUT", body: definition, ndjson: true, signal,
     });
     await readTerminalEvent(response, "put service");
   }
 
-  async getService(name: string, service: string): Promise<Record<string, unknown> | undefined> {
-    const response = await this.request("get service", `/v1/sprites/${segment(name)}/services/${segment(service)}`, { allowNotFound: true });
+  async getService(name: string, service: string, signal?: AbortSignal): Promise<Record<string, unknown> | undefined> {
+    const response = await this.request("get service", `/v1/sprites/${segment(name)}/services/${segment(service)}`, { allowNotFound: true, signal });
     if (response.status === 404) return undefined;
     return readJson(response, z.record(z.string(), z.unknown()), "get service");
   }
@@ -316,7 +331,7 @@ export class HttpSpritesApi implements SpritesApi {
   async stopSprite(name: string, options?: { cold: true }, signal?: AbortSignal): Promise<void> {
     const response = await this.request("stop", `/v1/sprites/${segment(name)}/stop`, { method: "POST", body: options, ndjson: true, signal });
     const event = await readTerminalEvent(response, "stop");
-    const expected = options?.cold ? ["stopped", "cold"] : ["warm_stopped", "warm"];
+    const expected = options?.cold ? ["stopped", "cold"] : ["warm_stopped", "warm", "suspended"];
     if (event.type !== "sprite_stopped" || typeof event.status !== "string" || !expected.includes(event.status))
       throw new Error("Missing Sprites API stop result");
   }

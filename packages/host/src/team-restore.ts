@@ -1,3 +1,4 @@
+import { NOOP_TRACER } from "./conformance/trace.js";
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { unsealWith, writeSealed } from "./vault.js";
@@ -167,7 +168,7 @@ const storedFields = {
   fingerprint: true, receipts: true, prepared: true, root: true, anchor: true, goalPlanCorrectionRevision: true,
   deliveryReviewLineage: true, deliveryReviewApproval: true, retention: true, census: true, leftover: true,
   outbox: true, ledgerStatus: true, permissionTaskEnded: true, ledgerBlockSource: true, ledgerGap: true,
-  pending: true, verificationRecovery: true, halt: true, ownerHalt: true, unfencedAnswers: true, answersMarked: true,
+  pending: true, verificationRecovery: true, halt: true, ownerHalt: true, unfencedAnswers: true, answersMarked: true, unresolvedSupersedeWarned: true,
   deliveryAttempt: true, continuationHead: true, checkHead: true, checkObservations: true, source: true,
   handoffPolicy: true, goalExtensions: true, ratings: true, ledgerReplaces: true, objectiveRecord: true,
   objectiveNotice: true, intentCheck: true, register: true, verdict: true, reviewIntake: true, memberPromptSections: true,
@@ -208,6 +209,14 @@ function parseStoredTeam(expectedId: string): (raw: unknown) => Stored {
       || !isOptionalRecordWithTimestamp(run.assessment, "at")
       || !isOptionalRecord(run.blackboard) || !isOptionalRecord(run.linear)
       || (run.publication !== undefined && !(isRecordWithTimestamps(run.publication, "publishedAt") && isOptionalRecordWithTimestamp(run.publication.failure, "at")))
+      || (run.publicationIntent !== undefined && !(isRecordWithTimestamps(run.publicationIntent, "startedAt")
+        && typeof run.publicationIntent.operationId === "string"
+        && typeof run.publicationIntent.repository === "string"
+        && typeof run.publicationIntent.branch === "string"
+        && typeof run.publicationIntent.commit === "string"
+        && (run.publicationIntent.expectedRemoteCommit === undefined
+          || run.publicationIntent.expectedRemoteCommit === null
+          || typeof run.publicationIntent.expectedRemoteCommit === "string")))
       || (run.recovery !== undefined && !(isRecord(run.recovery) && isRecordWithTimestamps(run.recovery.source, "at") && typeof run.recovery.source.reason === "string"))
       || (raw.pending !== undefined && !isValidPending(raw.pending))
       || ![raw.census, raw.verificationRecovery, raw.memberPromptSections, raw.readFindings, raw.readSpecs].every(isOptionalRecord)
@@ -320,6 +329,12 @@ export class TeamRestore {
       const id = file.slice(0, -7);
       const stored = unsealWith(this.host.key, `team:${id}`, readFileSync(join(this.host.directory, file), "utf8"), parseStoredTeam(id));
       pruneMemberPromptSections(stored, stored.run.members); this.host.records.set(id, stored); this.host.activity.seed(stored);
+      const tracer = this.host.options?.tracer ?? NOOP_TRACER;
+      if (tracer.enabled) tracer.record("git-delivery", id, "git.attempt-observed", {
+        present: Boolean(stored.deliveryAttempt),
+        memberId: stored.deliveryAttempt?.memberId ?? null,
+        head: stored.deliveryAttempt?.headCommit ?? null,
+      });
       if (this.host.options?.events && stored.ledgerStatus === undefined) stored.ledgerStatus = stored.run.status;
       let screened = false;
       for (const member of stored.run.members) {

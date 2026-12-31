@@ -23,6 +23,8 @@ import {
 } from "./evidence/permission-journal.js";
 import type { EvidenceModule, EvidenceTx } from "./evidence/types.js";
 import type { EvidenceStore } from "./evidence/store.js";
+import type { AuditGate } from "./audit/types.js";
+import type { AuditChainPort } from "./permission-delivery-store.js";
 import {
   HOST_REJECT_CODES,
   INTERRUPT_CLASSES,
@@ -38,6 +40,8 @@ const MODULE = "permission-pipeline";
 const JOURNAL_MODULE = "permission-journal";
 const DECISIONS = "permission_pipeline_decisions";
 const RECEIPTS = "permission_pipeline_receipts";
+const DELIVERY_MODULE = "permission-delivery";
+const DELIVERY_REQUESTS = "permission_delivery_requests";
 const MAX_TEXT = 2_000;
 
 const sha256 = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -151,6 +155,9 @@ export interface HostPermissionPipelineOptions {
   state: PermissionPipelineState;
   halted?: (projectId: string) => boolean;
   haltEpoch?: (projectId: string) => string | undefined;
+  audit?: AuditChainPort | undefined;
+  enrollmentEpoch?: (projectId: string) => string | undefined;
+  auditGate?: AuditGate;
   now?: () => number;
 }
 
@@ -162,7 +169,10 @@ export class HostPermissionPipeline implements PermissionPipeline {
   private readonly state: PermissionPipelineState;
   private readonly haltedOf: ((projectId: string) => boolean) | undefined;
   private readonly haltEpochOf: ((projectId: string) => string | undefined) | undefined;
+  private enrollmentEpochOf: ((projectId: string) => string | undefined) | undefined;
+  private readonly auditGate: AuditGate | undefined;
   private readonly clock: () => number;
+  private readonly audit: AuditChainPort | undefined;
   private readonly inFlight = new Map<string, { taskId: string; work: Promise<PermissionOutcome> }>();
 
   constructor(options: HostPermissionPipelineOptions) {
@@ -173,13 +183,24 @@ export class HostPermissionPipeline implements PermissionPipeline {
     this.state = options.state;
     this.haltedOf = options.halted;
     this.haltEpochOf = options.haltEpoch;
+    this.enrollmentEpochOf = options.enrollmentEpoch;
+    this.auditGate = options.auditGate;
     this.clock = options.now ?? Date.now;
+    this.audit = options.audit;
+  }
+
+  useEnrollmentEpoch(fn: (projectId: string) => string | undefined): void {
+    this.enrollmentEpochOf = fn;
   }
 
   private inForce(coverage: Covered): Covered | undefined {
     const epoch = this.haltEpochOf ? this.haltEpochOf(coverage.projectId) : null;
     if (epoch === undefined) return undefined;
-    return { ...coverage, authorityHash: sha256(["permission-authority", coverage.authorityHash, this.core.binding(), epoch]) };
+    const enrollmentEpoch = this.enrollmentEpochOf ? this.enrollmentEpochOf(coverage.projectId) : null;
+    if (enrollmentEpoch === undefined) return undefined;
+    const parts: unknown[] = ["permission-authority", coverage.authorityHash, this.core.binding(), epoch];
+    if (enrollmentEpoch !== null) parts.push(enrollmentEpoch);
+    return { ...coverage, authorityHash: sha256(parts) };
   }
 
   private read(request: PermissionRequest, coverage: Covered): Reading {
@@ -245,9 +266,20 @@ export class HostPermissionPipeline implements PermissionPipeline {
         if (recorded?.authorityHash !== current.coverage.authorityHash || recorded.projectId !== projectId ||
             recorded.taskId !== taskId) return false;
         const deliveries = this.journal.deliveries(decision.id);
-        return deliveries.at(-1)?.kind === "receipt" && deliveries.every(d => d.kind === "intent" || d.kind === "receipt");
+        return deliveries.at(-1)?.kind === "receipt" && deliveries.every(d => d.kind === "intent" || d.kind === "receipt")
+          && this.interactiveReceipts(decision.id, deliveries);
       });
     } catch { return false; }
+  }
+
+  private interactiveReceipts(decisionId: string, deliveries: PermissionDelivery[]): boolean {
+    const store = this.journal.evidenceStore;
+    const interactive = deliveries.filter(delivery => delivery.requestId !== undefined);
+    if (store.status().modules[DELIVERY_MODULE] !== "ready") return interactive.length === 0;
+    const rows = store.read(db => db.all<{ request_id: string; state: string; attempt: number }>(
+      `SELECT request_id, state, attempt FROM ${DELIVERY_REQUESTS} WHERE decision_id=?`, decisionId));
+    return rows.every(row => row.state === "receipt")
+      && interactive.every(delivery => rows.some(row => row.request_id === delivery.requestId && row.attempt === delivery.attempt));
   }
 
   relayAuthority(projectId: string, previous: readonly string[] = []): string | undefined {
@@ -293,6 +325,7 @@ export class HostPermissionPipeline implements PermissionPipeline {
 
   applicable(decisionId: string, request?: PermissionRequest): boolean {
     try {
+      if (this.auditGate && !this.auditGate.allows("permission-reuse")) return false;
       const row = this.state.decision(decisionId);
       if (!row || this.halted(row.projectId)) return false;
       const current = this.coverage(row.projectId);
@@ -303,12 +336,31 @@ export class HostPermissionPipeline implements PermissionPipeline {
     }
   }
 
-  recordDelivery(decisionId: string, kind: PermissionDelivery["kind"], detail?: string): void {
-    this.journal.appendDelivery({
-      decisionId,
-      at: this.timestamp(),
-      kind,
-      ...(detail === undefined ? {} : { detail: bounded(detail) }),
+  authorityOf(decisionId: string): { recorded: string | null; current: string | null } {
+    try {
+      const row = this.state.decision(decisionId);
+      if (!row) return { recorded: null, current: null };
+      const current = this.coverage(row.projectId);
+      return { recorded: row.authorityHash, current: current.served ? current.coverage.authorityHash : null };
+    } catch {
+      return { recorded: null, current: null };
+    }
+  }
+
+  recordDelivery(decisionId: string, kind: PermissionDelivery["kind"], detail?: string, onTx?: (tx: EvidenceTx) => void): void {
+    const input = { decisionId, at: this.timestamp(), kind, ...(detail === undefined ? {} : { detail: bounded(detail) }) };
+    const audit = this.audit;
+    if (!audit) return this.journal.appendDelivery(input, onTx);
+    this.journal.evidenceStore.write(tx => {
+      this.journal.appendDeliveryInTx(tx, input);
+      if (onTx) {
+        onTx(tx);
+      } else {
+        audit.appendInTx(tx, {
+          action: `permission.delivery.${kind}`, actor: "host:permission-headless", objectId: decisionId,
+          detail: { decisionId, channel: "headless", kind },
+        });
+      }
     });
   }
 
@@ -362,6 +414,10 @@ export class HostPermissionPipeline implements PermissionPipeline {
     const match = reading.match;
     if (match) {
       return this.record({ ...base, at: this.timestamp(), rules: [match.rule.startsWith("class:") ? match.rule : `class:${match.rule}`], tiers: [], verdict: "owner", interruptClass: match.interruptClass }, coverage, false);
+    }
+
+    if (this.auditGate && !this.auditGate.allows("permission-reuse")) {
+      return { kind: "held" };
     }
 
     const qualification = this.core.qualify(request);

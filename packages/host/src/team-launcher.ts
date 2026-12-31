@@ -35,19 +35,18 @@ import type { LinearService } from "./linear.js";
 import { projectGithubRepository, scopeKnownToProxy, sessionGithubScope } from "./github-grants.js";
 import type { RepositoryGraphResult } from "./repository-graphs.js";
 import { CommandStopUnconfirmed, TeamError, assertMemberReadOnly, assertMemberScope, memberContextPath, prepareMemberScratch, prepareMemberWorkspace, removeMemberWorkspace, teamOperationCommand, type CommandResult } from "./team-workspace.js";
-import { writeLaunchContext } from "./team-launch-context.js";
+import { writeFencedLaunchContext } from "./authority/team-launch-fence.js";
 import { hostProcesses, type ProcessTable, type ProcessWitness } from "./process-census.js";
 import { isReadOnlyPinnedScoutProvider, isRenamedReadBase, isSharedReadWorkspace, prepareSharedReadWorkspace, sharedReadStagingPath } from "./scout-workspace.js";
 import { LaunchHeldError } from "./host-load.js";
-import { assignment, canReuseMemberPrompt, digest, permissionCoordinatorDecision, teamRunDirectory, timestamp, type TeamKernel } from "./team-kernel.js";
+import { assignment, canReuseMemberPrompt, permissionCoordinatorDecision, teamRunDirectory, timestamp, type TeamKernel } from "./team-kernel.js";
 import { applyLaunchHoldReason, commitProviderLimitSwitch, evaluateLaunchAdmission, evaluateLaunchAdmissionAsync, isDeferredWorkerMember, limitFallbackEligibility, resolveLaunchHoldReason, resolveProviderLimitLaunch, retargetForFallback, roleRoutingOptions } from "./team-diagnostics.js";
 import type { TeamReviewFeedback } from "./team-review-feedback.js";
 import type { TeamIntent } from "./team-intent.js";
 import { objectivePromptOf } from "./team-register.js";
 import type { TeamReplay } from "./team-replay.js";
 import { capacityCeiling, memberScope, promptProject } from "./team-planning.js";
-import { deliveryAttempt } from "./relay-delivery.js";
-import { automaticMergeReviewReason } from "./delivery-review.js";
+import { holdAutomaticMergeGate, launchDeliveryGate } from "./team-delivery-gate.js";
 import type { TeamVerdicts } from "./team-verdicts.js";
 import { READ_POOL_LIMITS, recordReadEvidence, type TeamReadPool } from "./team-read-pool.js";
 import type { SearchPins } from "./team-search-pins.js";
@@ -109,7 +108,7 @@ export type LauncherHost = RelayPermissionHost & Pick<TeamKernel, "records" | "m
   noteLeftover(stored: Stored, result: CommandResult): Promise<void>;
   permissionRecoveryHistory(run: TeamRun): TeamPermissionRecoveryView[];
   prefixFor(run: TeamRun): TeamCommand | undefined;
-  publicationGate(stored: Stored, role: TeamMember["role"]): boolean;
+  publicationGate(stored: Stored, role: TeamMember["role"]): boolean; recordDeliveryLaunch?: <T>(stored: Stored, member: TeamMember, start: () => Promise<T>) => Promise<T | undefined>;
   publishHeadsEnabled(): boolean;
   stallWindowFor(member: TeamMember): number;
   stopped(member: TeamMember): Promise<WorkerState | undefined>;
@@ -162,17 +161,7 @@ export class TeamLauncher {
     } catch { return undefined; }
   }
   holdAutomaticMerge(stored: Stored, queued?: TeamMember): boolean {
-    const { run } = stored;
-    if (run.delivery?.mode !== "merge") return false;
-    const reason = automaticMergeReviewReason({ run: { headCommit: run.headCommit, revision: run.revision, round: run.round, review: run.review, checkHead: stored.checkHead },
-      lineage: stored.deliveryReviewLineage, approval: stored.deliveryReviewApproval, members: run.members });
-    if (!reason) return false;
-    if (stored.deliveryAttempt) throw new TeamError(409, "delivery-reconciliation-required", "An earlier delivery attempt requires reconciliation before any new merge attempt.");
-    if (queued) { queued.status = "stopped"; queued.stoppedReason = reason; }
-    run.status = "ready-for-review"; run.reason = reason;
-    if (run.recovery) run.recovery.status = "complete";
-    this.host.event(stored, "Ready for human review. Automatic merge requires an exact-head approval from a known model family independent of every contributing family.");
-    this.host.save(stored); return true;
+    return holdAutomaticMergeGate(this.host, stored, queued);
   }
   memberProfile(run: TeamRun, role: TeamMember["role"], task?: TeamTask | TeamScout): TeamModelProfile | undefined {
     if (!run.lineup) return undefined;
@@ -442,7 +431,7 @@ export class TeamLauncher {
     const sprites = this.host.options?.sprites;
     return Boolean(sprites && !stored.run.replay && spritePlacement(sprites.config, sprites.agy?.ready() === true, stored.run, { role, provider: member.provider ?? stored.run.provider }));
   }
-  prepareMember(stored: Stored, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, onPrepared?: (member: TeamMember) => void, prebuilt?: { prompt: string; promptSections?: TeamPromptSection[]; profile: TeamModelProfile }, onFailed?: () => void, pinnedProfile?: TeamModelProfile) {
+  prepareMember(stored: Stored, role: TeamMember["role"], task?: TeamTask | TeamScout, feedback?: string, onPrepared?: (member: TeamMember) => void | (() => void), prebuilt?: { prompt: string; promptSections?: TeamPromptSection[]; profile: TeamModelProfile }, onFailed?: () => void, pinnedProfile?: TeamModelProfile) {
     assertTeamExecutionIdentity(this.host.config, stored.run, prebuilt?.profile.provider ?? pinnedProfile?.provider);
     if (this.host.publicationGate(stored, role)) return;
     const run = stored.run, { member, promptDraft } = this.draftMember(stored, role, task, this.routing(stored, role, task, prebuilt?.profile ?? pinnedProfile), prebuilt);
@@ -490,7 +479,7 @@ export class TeamLauncher {
       if (prepared === undefined) { this.host.event(stored, `${member.title}'s working copy could not be prepared (${failure}). The run goes on without it.`); onFailed?.(); return; }
       if (continuationHead && stored.continuationHead?.revision === continuationHead.revision && stored.continuationHead.headCommit === continuationHead.headCommit)
         delete stored.continuationHead;
-      this.commitMember(stored, member, promptDraft, prepared, task, onPrepared);
+      return this.commitMember(stored, member, promptDraft, prepared, task, onPrepared);
     }, readSource);
   }
   private routing(stored: Stored, role: TeamMember["role"], task?: TeamTask | TeamScout, pinnedProfile?: TeamModelProfile): Route {
@@ -508,13 +497,14 @@ export class TeamLauncher {
   private queuePreparedMember(stored: Stored, member: TeamMember, promptDraft: MemberPromptSectionStore, cwd: string) {
     member.cwd = cwd; stored.run.members.push(member); commitMemberPromptStore(stored, promptDraft, member);
   }
-  private commitMember(stored: Stored, member: TeamMember, promptDraft: MemberPromptSectionStore, { cwd, pins }: PreparedWorkspace, task?: TeamTask | TeamScout, onPrepared?: (member: TeamMember) => void) {
+  private commitMember(stored: Stored, member: TeamMember, promptDraft: MemberPromptSectionStore, { cwd, pins }: PreparedWorkspace, task?: TeamTask | TeamScout, onPrepared?: (member: TeamMember) => void | (() => void)): (() => void) | undefined {
     this.queuePreparedMember(stored, member, promptDraft, cwd);
     if (task) { task.status = "running"; task.memberId = member.memberId; }
-    onPrepared?.(member);
+    const afterSave = onPrepared?.(member);
     if (member.role === "implementer" && task && primaryPlacementReady(this.host, stored.run, member))
       this.host.searchRuntime.admitTaskSearch(stored, member, task as TeamTask, { pins });
     this.host.event(stored, isSharedReadWorkspace(stored.run.workspace, cwd) ? `${member.title} queued in a shared read-only checkout.` : `${member.title} queued in an isolated working copy.`);
+    return typeof afterSave === "function" ? afterSave : undefined;
   }
   private async finishMemberWorkspace(stored: Stored, member: TeamMember, role: TeamMember["role"], cwd: string, signal: AbortSignal, promptDraft: MemberPromptSectionStore, task?: TeamTask | TeamScout, challengerOperation?: AbortSignal): Promise<PreparedWorkspace> {
     const run = stored.run;
@@ -741,7 +731,7 @@ export class TeamLauncher {
     }
     if (!sprites) return;
     if (run.replay || member.runId !== run.id) throw new Error("Invalid Sprite assignment");
-    const projectContext = manager.projectContexts.snapshot(run.projectId);
+    const projectContext = manager.authority ? manager.projectContexts.snapshotWithProvenance(run.projectId, manager.authority.coordinator) : manager.projectContexts.snapshot(run.projectId);
     if (run.relayApplied && !separableProjectContext(projectContext, run.projectId, config.projects.find(p => p.id === run.projectId)!.path))
       throw new TeamError(409, "relay-isolation-required", "The isolated assignment cannot accept shared project context.");
     const plan = spritePlan(config, run, member, assignment(member), projectContext, context, manager.headlessChannel);
@@ -772,21 +762,23 @@ export class TeamLauncher {
     if (existing?.phase === "started") {
       result = { status: "started", name: existing.name, record: existing.record };
     } else if (existing) {
-      const { source, seed, spec, context } = existing;
+      const { source, seed, spec, context, idlePolicy } = existing;
       if (run.relayApplied && existing.phase === "written") requireSpriteConnector(sprites, spec.provider);
-      result = await sprites.operations.launch({ owner, source, seed, spec, context });
+      result = await sprites.operations.launch({ owner, source, seed, spec, context, ...(idlePolicy ? { idlePolicy } : {}) });
     } else {
       if (this.host.hasLaunch(member)) throw new Error("Missing Sprite operation for an existing session");
       if (!prepared) throw new Error("The Sprite launch has no plan or golden image");
       const { launch, image } = prepared;
       requireSpriteConnector(sprites, launch.provider);
-      const spec = memberSpec(launch, image.user, sprites.config.connectors);
+      const spec = memberSpec(launch, image.user, sprites.config.connectors, sprites.config.costContainment);
       const prior = predecessor(run, member);
       const seed = prior ? await memberSeed(member, this.host.prefixFor(run), prior.sprite) : { baseCommit: member.baseCommit };
       if (member.sprite.seed) this.host.save(stored);
       sprites.plans.save(owner, member.sessionId, launch);
       plan = launch;
-      result = await sprites.operations.launch({ owner, source: image.name, seed, ...spec });
+      const idlePolicy = typeof sprites.idlePolicyFor === "function" ? sprites.idlePolicyFor(run.projectId) : { mode: "off" as const };
+      member.sprite.idlePolicy = idlePolicy;
+      result = await sprites.operations.launch({ owner, source: image.name, seed, idlePolicy, ...spec, ...(launch.authorityStamp ? { authorityStamp: launch.authorityStamp } : {}), ...(launch.provenance ? { provenance: launch.provenance } : {}) });
     }
     if (result.status === "failed" || result.status === "held" && result.cause !== "connector") sprites.plans.remove(owner);
     if (result.status === "held") throw new LaunchHeldError(result.reason);
@@ -841,20 +833,7 @@ export class TeamLauncher {
         this.host.save(stored);
       }
     }
-    if (member.role === "delivery") {
-      this.host.assertDelivery(stored);
-      if (!this.host.hasLaunch(member) && this.holdAutomaticMerge(stored, member)) return;
-      await assertMemberReadOnly(stored.run.workspace, member.baseCommit, this.host.prefixFor(run), undefined, "integration");
-      stored.deliveryAttempt = deliveryAttempt(run, member, stored.deliveryAttempt);
-      if (stored.run.deliveryRecovery && ["planning", "replanning"].includes(stored.run.deliveryRecovery.status)) {
-        stored.run.deliveryRecovery.revision = member.revision;
-        stored.run.deliveryRecovery.headCommit = member.baseCommit;
-        stored.run.deliveryRecovery.policyHash = digest(stored.run.delivery!);
-        stored.run.deliveryRecovery.sourceMemberId = member.memberId;
-        stored.run.deliveryRecovery.status = "planning";
-      }
-      this.host.save(stored);
-    }
+    if (member.role === "delivery" && await launchDeliveryGate(this.host, stored, member)) return;
     const firstLaunch = !member.sprite && !member.scratchDirectory && !member.startedAt && !this.host.hasLaunch(member);
     const proposed = run.relayApplied && pendingSwitch ? { ...member, provider: pendingSwitch.fallback.provider, modelProfile: pendingSwitch.fallback } : member;
     assertRelayLaunch(stored, proposed, this.host.config, sprites, this.host.relayPermissions);
@@ -865,7 +844,7 @@ export class TeamLauncher {
       removeRunEvents(run, notes);
       return true;
     };
-    let prepared: { launch: SpritePlan; image: Image } | undefined;
+    let prepared: { launch: SpritePlan; image: Image } | undefined; let preparedProvenance: import("./authority/session-provenance.js").PreparedSessionProvenance | undefined;
     if (!run.relayApplied) assertTeamExecutionIdentity(this.host.config, run, member.provider);
     if (!operation && !this.host.hasLaunch(member) && !pendingSwitch) {
       const taskTrack = member.role === "implementer" ? run.tasks.find(task => task.id === member.taskId)?.track : undefined;
@@ -910,7 +889,7 @@ export class TeamLauncher {
         prepared = { launch, image: ready };
       }
       if (member.sprite) contextPath = undefined;
-      const contextBytes = await writeLaunchContext(stored, member, context, snapshot, this.host.prefixFor(run), sharedRead);
+      const { bytes: contextBytes, prepared: fencedPrepared } = await writeFencedLaunchContext(this.host.manager.authority, this.host.manager.projectContexts, stored, member, context, snapshot, this.host.prefixFor(run), sharedRead); preparedProvenance = fencedPrepared;
       if (this.host.searchRuntime.refuseChallengerLaunch(stored, member)) return;
       this.host.options?.entries?.recordLaunch(stored.run, member, { launchSeq, promptBytes: Buffer.byteLength(promptForLaunch(), "utf8"), contextBytes, digestBytes: digest ? Buffer.byteLength(canonicalJson(digest), "utf8") : 0 }, readStep?.paths);
     } else if (run.relayApplied && !member.sprite) throw new TeamError(409, "relay-isolation-required", "The previous session has no isolated placement.");
@@ -931,9 +910,9 @@ export class TeamLauncher {
       ...(delivery && teamDeliveryBranch(stored.run) ? { delivery: { mode: delivery.mode, repository: delivery.repository, headBranch: teamDeliveryBranch(stored.run)!, baseBranch: delivery.baseBranch } } : {}) });
     try {
       const start = async () => {
-        if (!operation && cancelledSearchLaunch(run, member) && !this.host.hasLaunch(member)) return;
-        const header = member.sprite ? await this.spriteLaunch(stored, member, prepared).catch(spriteLaunchFailure) : this.host.replays.header(run);
-        return this.host.manager.createTeamSession(request, assignment(member), member.cwd, member.modelProfile, stored.root, this.host.replays.trusted(run), { ...header, ...(contextPath ? { teamContextPath: contextPath } : {}) }, github?.base ? await scopeKnownToProxy(this.host.config, github) : github);
+        if (!operation && cancelledSearchLaunch(run, member) && !this.host.hasLaunch(member) || member.role === "delivery" && this.host.options?.audit && !this.host.options.audit.gate.allows("autonomous-release")) return;
+        const launch = async () => { const header = member.sprite ? await this.spriteLaunch(stored, member, prepared).catch(spriteLaunchFailure) : this.host.replays.header(run); return this.host.manager.createTeamSession(request, assignment(member), member.cwd, member.modelProfile, stored.root, this.host.replays.trusted(run), { ...header, ...(contextPath ? { teamContextPath: contextPath } : {}), ...(preparedProvenance ? { preparedProvenance } : {}) }, github?.base ? await scopeKnownToProxy(this.host.config, github) : github); };
+        return member.role === "delivery" && !run.relayApplied && this.host.recordDeliveryLaunch ? this.host.recordDeliveryLaunch(stored, member, launch) : launch();
       };
       result = await this.host.startInProject(run.projectId, () => member.sprite && !this.host.hasLaunch(member)
         ? this.host.manager.withSpriteSlot(member.sessionId, start, spriteOwner(member)) : start());

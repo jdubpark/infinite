@@ -6,6 +6,9 @@ import { INTERRUPT_CLASSES, interruptClassesInForce, PERMISSION_POLICY_VERSION }
 import type { ProjectGroupService } from "./project-groups.js";
 import type { Config, Project } from "./types.js";
 import { unseal, writeSealed } from "./vault.js";
+import { canonicalJson } from "./evidence/crypto.js";
+import type { EvidenceStore } from "./evidence/store.js";
+import type { AuditChain } from "./evidence/audit-chain.js";
 import {
   permissionDelegationActorSchema,
   permissionDelegationBatchIdentitySchema,
@@ -20,6 +23,7 @@ import {
   type PermissionDelegationBatchResult,
   type PermissionDelegationGroup,
   type PermissionOptOut,
+  type PermissionScopeGeneration,
   type WorkspaceDelegationProjectView,
   type WorkspaceDelegationView,
 } from "./permission-delegation-types.js";
@@ -30,15 +34,42 @@ type Stored = {
   optOuts: Record<string, PermissionOptOut>;
   knownProjectIds: string[];
   receipts: Record<string, Receipt>;
+  generations: Record<string, PermissionScopeGeneration>;
+};
+export type DelegationGenerationChange = {
+  projectId: string;
+  generation: number;
+  fromGeneration: number;
+  retiredThrough: number;
+  active: boolean;
+  bindingDigest: string;
+  action: "grant" | "revoke";
+};
+export type DelegationScopeView = {
+  projectId: string;
+  generation: number;
+  retiredThrough: number;
+  active: boolean;
+  bindingDigest: string;
 };
 type StateWriter = (file: string, key: Buffer, scope: string, value: unknown) => void;
 type Groups = Pick<ProjectGroupService, "list" | "containing" | "ownerMoveMark" | "storedHolder">;
-type Options = { now?: () => number; writeState?: StateWriter; policyVersion?: number };
+type DelegationAudit = { store: EvidenceStore; chain: AuditChain; noteChainLag?: () => void };
+type Options = {
+  now?: () => number;
+  writeState?: StateWriter;
+  policyVersion?: number;
+  onAuthorityChanged?: (changes: DelegationGenerationChange[]) => void;
+  audit?: DelegationAudit;
+};
 
 const SCOPE = "permission-delegations";
-const emptyState = (): Stored => ({ entries: {}, optOuts: {}, knownProjectIds: [], receipts: {} });
+const emptyState = (): Stored => ({ entries: {}, optOuts: {}, knownProjectIds: [], receipts: {}, generations: {} });
 const own = <T>(map: Record<string, T>, key: string): T | undefined => Object.hasOwn(map, key) ? map[key] : undefined;
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const delegationStateDigest = (state: Stored) => createHash("sha256")
+  .update(canonicalJson({ entries: state.entries, optOuts: state.optOuts, knownProjectIds: state.knownProjectIds }))
+  .digest("hex");
 const conflict = (message: string) => new TeamError(409, "request-conflict", message);
 const notFound = () => new TeamError(404, "project-group-not-found", "This project group does not exist.");
 const projectIds = (group: PermissionDelegationGroup): string[] =>
@@ -56,7 +87,11 @@ export class PermissionDelegationService {
   private readonly writeState: StateWriter;
   private readonly clock: () => number;
   private readonly policyVersion: number;
+  private onAuthorityChanged?: (changes: DelegationGenerationChange[]) => void;
+  private readonly audit: DelegationAudit | undefined;
   private state: Stored;
+  private storageState: "missing" | "loaded" | "unreadable" = "missing";
+  private pendingRecoveryCheck = false;
   private uncertain = false;
 
   constructor(
@@ -70,8 +105,97 @@ export class PermissionDelegationService {
     this.writeState = options.writeState ?? writeSealed;
     this.clock = options.now ?? Date.now;
     this.policyVersion = options.policyVersion ?? PERMISSION_POLICY_VERSION;
+    this.onAuthorityChanged = options.onAuthorityChanged;
+    this.audit = options.audit;
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     this.state = this.load();
+  }
+
+  useAuthorityHook(onAuthorityChanged: (changes: DelegationGenerationChange[]) => void): void {
+    this.onAuthorityChanged = onAuthorityChanged;
+  }
+
+  stateDigest(): string {
+    this.settle();
+    return delegationStateDigest(this.state);
+  }
+
+  checkDisk(): { ok: true; recovered: boolean } | { ok: false } {
+    if (this.uncertain) return { ok: false };
+    let raw: string;
+    try {
+      raw = readFileSync(this.file, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        if (this.storageState !== "missing") {
+          this.storageState = "unreadable";
+          return { ok: false };
+        }
+        return { ok: true, recovered: false };
+      }
+      this.storageState = "unreadable";
+      return { ok: false };
+    }
+    try {
+      const parsed = permissionDelegationStoredStateSchema.safeParse(unseal<unknown>(this.key, SCOPE, raw));
+      if (!parsed.success) {
+        this.storageState = "unreadable";
+        return { ok: false };
+      }
+      const normalized = this.normalizeGenerations(parsed.data);
+      const wasUnreadable = this.storageState === "unreadable";
+      const changed = JSON.stringify(normalized) !== JSON.stringify(this.state);
+      this.state = normalized;
+      this.storageState = "loaded";
+      if (wasUnreadable || changed) this.pendingRecoveryCheck = true;
+      return { ok: true, recovered: this.pendingRecoveryCheck };
+    } catch {
+      this.storageState = "unreadable";
+      return { ok: false };
+    }
+  }
+
+  markRecoveryChecked(): void {
+    this.pendingRecoveryCheck = false;
+  }
+
+  verifyReadableOnDisk(): boolean {
+    return this.checkDisk().ok;
+  }
+
+  private normalizeGenerations(raw: Omit<Stored, "generations"> & { generations?: Record<string, PermissionScopeGeneration> }): Stored {
+    const generations: Record<string, PermissionScopeGeneration> = {};
+    if (raw.generations) {
+      for (const [projectId, gen] of Object.entries(raw.generations)) {
+        generations[projectId] = { ...gen };
+      }
+    }
+    for (const [projectId, entry] of Object.entries(raw.entries)) {
+      if (!own(generations, projectId)) {
+        const gen = entry.delegationGen ?? 1;
+        generations[projectId] = { generation: gen, active: true, retiredThrough: 0 };
+      }
+      if (entry.delegationGen === undefined) {
+        entry.delegationGen = generations[projectId]!.generation;
+      }
+    }
+    for (const projectId of Object.keys(raw.optOuts)) {
+      if (!own(generations, projectId)) {
+        generations[projectId] = { generation: 1, active: false, retiredThrough: 1 };
+      }
+    }
+    for (const projectId of raw.knownProjectIds) {
+      if (!own(generations, projectId)) {
+        generations[projectId] = { generation: 1, active: false, retiredThrough: 1 };
+      }
+    }
+    return {
+      entries: raw.entries,
+      optOuts: raw.optOuts,
+      knownProjectIds: raw.knownProjectIds,
+      receipts: raw.receipts,
+      generations,
+    };
   }
 
   private load(): Stored {
@@ -79,15 +203,20 @@ export class PermissionDelegationService {
     try {
       raw = readFileSync(this.file, "utf8");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return emptyState();
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        this.storageState = "missing";
+        return emptyState();
+      }
+      this.storageState = "unreadable";
       throw error;
     }
 
     let parsed;
     try { parsed = permissionDelegationStoredStateSchema.safeParse(unseal<unknown>(this.key, SCOPE, raw)); }
-    catch { throw new Error("Invalid permission-delegation state"); }
-    if (!parsed.success) throw new Error("Invalid permission-delegation state");
-    return parsed.data;
+    catch { this.storageState = "unreadable"; throw new Error("Invalid permission-delegation state"); }
+    if (!parsed.success) { this.storageState = "unreadable"; throw new Error("Invalid permission-delegation state"); }
+    this.storageState = "loaded";
+    return this.normalizeGenerations(parsed.data);
   }
 
   private timestamp() { return new Date(this.clock()).toISOString(); }
@@ -103,7 +232,33 @@ export class PermissionDelegationService {
     return entry;
   }
 
-  private newEntry(project: Project, act: PermissionCoverageEntry["act"], workspaceId: string, actor: PermissionDelegationActor, at: string, direction?: string): PermissionCoverageEntry {
+  private allocateGrant(candidate: Stored, projectId: string): { fromGeneration: number; generation: number; retiredThrough: number } {
+    const prev = own(candidate.generations, projectId);
+    const fromGeneration = prev?.generation ?? 0;
+    const generation = fromGeneration + 1;
+    const retiredThrough = prev?.retiredThrough ?? 0;
+    candidate.generations[projectId] = { generation, active: true, retiredThrough };
+    return { fromGeneration, generation, retiredThrough };
+  }
+
+  private allocateRetire(candidate: Stored, projectId: string): { fromGeneration: number; generation: number; retiredThrough: number } {
+    const prev = own(candidate.generations, projectId);
+    const fromGeneration = prev?.generation ?? 0;
+    const generation = fromGeneration + 1;
+    const retiredThrough = generation;
+    candidate.generations[projectId] = { generation, active: false, retiredThrough };
+    return { fromGeneration, generation, retiredThrough };
+  }
+
+  private newEntry(
+    project: Project,
+    act: PermissionCoverageEntry["act"],
+    workspaceId: string,
+    actor: PermissionDelegationActor,
+    at: string,
+    delegationGen: number,
+    direction?: string,
+  ): PermissionCoverageEntry {
     return {
       projectId: project.id,
       act,
@@ -114,8 +269,69 @@ export class PermissionDelegationService {
       policyVersion: this.policyVersion,
       path: resolve(project.path),
       moveMark: this.groups.ownerMoveMark(project.id),
+      delegationGen,
       ...(direction === undefined ? {} : { direction }),
     };
+  }
+
+  private bindingDigestFor(projectId: string, state: Stored): string {
+    const cov = this.coverageFrom(projectId, state);
+    if (cov.covered) return cov.authorityHash;
+    return digest({ projectId, covered: false, reason: cov.reason, generation: own(state.generations, projectId)?.generation ?? 0 });
+  }
+
+  scopeState(projectId: string): DelegationScopeView | undefined {
+    if (!this.verifyReadableOnDisk()) return undefined;
+    const cov = this.coverageFrom(projectId, this.state);
+    const gen = own(this.state.generations, projectId);
+    const generation = cov.covered
+      ? (cov.coverage.delegationGen ?? gen?.generation ?? 1)
+      : (gen?.generation ?? 1);
+    const retiredThrough = gen?.retiredThrough ?? (cov.covered ? 0 : generation);
+    return {
+      projectId,
+      generation,
+      retiredThrough,
+      active: cov.covered && (gen?.active !== false),
+      bindingDigest: this.bindingDigestFor(projectId, this.state),
+    };
+  }
+
+  allScopeStates(): DelegationScopeView[] | undefined {
+    if (!this.verifyReadableOnDisk()) return undefined;
+    const ids = new Set<string>([
+      ...Object.keys(this.state.generations),
+      ...Object.keys(this.state.entries),
+      ...Object.keys(this.state.optOuts),
+      ...this.state.knownProjectIds,
+    ]);
+    const out: DelegationScopeView[] = [];
+    for (const id of [...ids].sort()) {
+      const view = this.scopeState(id);
+      if (view) out.push(view);
+    }
+    return out;
+  }
+
+  private diffChanges(previous: Stored, next: Stored): DelegationGenerationChange[] {
+    const ids = new Set<string>([...Object.keys(previous.generations), ...Object.keys(next.generations)]);
+    const changes: DelegationGenerationChange[] = [];
+    for (const projectId of [...ids].sort()) {
+      const before = own(previous.generations, projectId);
+      const after = own(next.generations, projectId);
+      if (!after) continue;
+      if (before && before.generation === after.generation && before.active === after.active) continue;
+      changes.push({
+        projectId,
+        generation: after.generation,
+        fromGeneration: before?.generation ?? 0,
+        retiredThrough: after.retiredThrough,
+        active: after.active,
+        bindingDigest: this.bindingDigestFor(projectId, next),
+        action: after.active ? "grant" : "revoke",
+      });
+    }
+    return changes;
   }
 
   private remember(candidate: Stored, ids: string[]) {
@@ -123,6 +339,7 @@ export class PermissionDelegationService {
   }
 
   private persist(candidate: Stored) {
+    const previous = this.state;
     try {
       this.writeState(this.file, this.key, SCOPE, candidate);
     } catch (error) {
@@ -130,6 +347,9 @@ export class PermissionDelegationService {
       throw error;
     }
     this.state = candidate;
+    this.storageState = "loaded";
+    const changes = this.diffChanges(previous, candidate);
+    if (changes.length > 0) this.onAuthorityChanged?.(changes);
   }
 
   private settle() {
@@ -145,9 +365,54 @@ export class PermissionDelegationService {
     return structuredClone(receipt.result) as T;
   }
 
-  private record<T>(candidate: Stored, requestId: string, fingerprint: string, result: T): T {
+  private record<T>(
+    candidate: Stored,
+    requestId: string,
+    fingerprint: string,
+    result: T,
+    meta?: { act: string; projectIds: string[]; actorId: string },
+  ): T {
     candidate.receipts[requestId] = { fingerprint, result: structuredClone(result) };
+    const fromDigest = delegationStateDigest(this.state);
+    const toDigest = delegationStateDigest(candidate);
+    const detail = {
+      v: 1,
+      requestId,
+      projectIds: meta?.projectIds ?? [],
+      act: meta?.act ?? "mutate",
+      fromDigest,
+      toDigest,
+    };
+    const actor = meta?.actorId ? { kind: "device" as const, id: meta.actorId } : { kind: "host" as const, id: "host" };
+    if (this.audit) {
+      try {
+        this.audit.store.write(tx => {
+          this.audit!.chain.appendInTx(tx, {
+            action: "permission.delegation.intent",
+            actor,
+            object: { kind: "delegation", id: requestId },
+            detail,
+          });
+        });
+      } catch {
+        throw new TeamError(503, "audit-unavailable", "The host could not record the permission delegation intent. Nothing changed.");
+      }
+    }
     this.persist(candidate);
+    if (this.audit) {
+      try {
+        this.audit.store.write(tx => {
+          this.audit!.chain.appendInTx(tx, {
+            action: "permission.delegation.applied",
+            actor,
+            object: { kind: "delegation", id: requestId },
+            detail,
+          });
+        });
+      } catch {
+        this.audit.noteChainLag?.();
+      }
+    }
     return structuredClone(result);
   }
 
@@ -169,7 +434,11 @@ export class PermissionDelegationService {
   }
 
   private endEntries(candidate: Stored, ids: string[]) {
-    for (const projectId of ids) delete candidate.entries[projectId];
+    for (const projectId of ids) {
+      const had = Boolean(own(candidate.entries, projectId)) || own(candidate.generations, projectId)?.active === true;
+      delete candidate.entries[projectId];
+      if (had) this.allocateRetire(candidate, projectId);
+    }
   }
 
   private members(group: PermissionDelegationGroup) {
@@ -203,7 +472,8 @@ export class PermissionDelegationService {
         delete candidate.optOuts[projectId];
         replaced.push(projectId);
       }
-      candidate.entries[projectId] = this.newEntry(this.enrolled(projectId)!, "delegate", group.id, actor, at, selectedDirection);
+      const { generation } = this.allocateGrant(candidate, projectId);
+      candidate.entries[projectId] = this.newEntry(this.enrolled(projectId)!, "delegate", group.id, actor, at, generation, selectedDirection);
     }
     return replaced;
   }
@@ -241,6 +511,7 @@ export class PermissionDelegationService {
     const holder = entry && this.groups.containing(projectId);
     if (!entry || !holder) return { covered: false, projectId, reason: "not-covered" };
     const classes = interruptClassesInForce(entry.interruptClasses);
+    const delegationGen = entry.delegationGen ?? own(state.generations, projectId)?.generation ?? 1;
     return {
       covered: true,
       projectId,
@@ -248,11 +519,14 @@ export class PermissionDelegationService {
       coverage: structuredClone(entry),
       interruptClasses: classes,
       authorityHash: digest({
+        version: 2,
         pinnedPolicyVersion: entry.policyVersion,
         policyVersionInForce: this.policyVersion,
         interruptClasses: classes,
         direction: entry.direction ?? null,
-        at: entry.at,
+        delegationGen,
+        path: entry.path,
+        moveMark: entry.moveMark,
       }),
     };
   }
@@ -277,7 +551,7 @@ export class PermissionDelegationService {
     return this.record(candidate, request.requestId, fingerprint, {
       view: this.view(group, candidate),
       replacedOptOuts: replacedOptOuts.sort(),
-    });
+    }, { act: "delegate", projectIds: this.members(group), actorId: actor.deviceId });
   }
 
   delegateBatch<M>(
@@ -341,7 +615,7 @@ export class PermissionDelegationService {
     return this.record(candidate, request.requestId, fingerprint, {
       views: groups.map(group => this.view(group, candidate)),
       replacedOptOuts: [...new Set(replacedOptOuts)].sort(),
-    });
+    }, { act: "delegateAll", projectIds: Object.keys(candidate.entries).sort(), actorId: actor.deviceId });
   }
 
   coverProject(
@@ -363,9 +637,11 @@ export class PermissionDelegationService {
       const holder = this.groups.containing(projectId);
       if (!holder) throw new TeamError(409, "project-workspace-unavailable", "The selected project has no current workspace.");
       this.remember(candidate, [projectId]);
-      candidate.entries[projectId] = this.newEntry(project, "onboarding", holder.id, actor, this.timestamp());
+      const { generation } = this.allocateGrant(candidate, projectId);
+      candidate.entries[projectId] = this.newEntry(project, "onboarding", holder.id, actor, this.timestamp(), generation);
     }
-    return this.record(candidate, request.requestId, fingerprint, this.coverageFrom(projectId, candidate));
+    return this.record(candidate, request.requestId, fingerprint, this.coverageFrom(projectId, candidate),
+      { act: "coverProject", projectIds: [projectId], actorId: actor.deviceId });
   }
 
   optOut(projectId: string, input: { requestId: string }, actorInput: { deviceId: string }): CoverageResult {
@@ -380,8 +656,10 @@ export class PermissionDelegationService {
     const candidate = structuredClone(this.state);
     delete candidate.entries[projectId];
     this.remember(candidate, [projectId]);
+    this.allocateRetire(candidate, projectId);
     candidate.optOuts[projectId] = { projectId, by: actor.deviceId, at: this.timestamp() };
-    return this.record(candidate, request.requestId, fingerprint, this.coverageFrom(projectId, candidate));
+    return this.record(candidate, request.requestId, fingerprint, this.coverageFrom(projectId, candidate),
+      { act: "optOut", projectIds: [projectId], actorId: actor.deviceId });
   }
 
   revoke(workspaceId: string, input: { requestId: string }, actorInput: { deviceId: string }): WorkspaceDelegationView {
@@ -398,13 +676,15 @@ export class PermissionDelegationService {
     if (found.length === 0) {
       if (absent.length === 0) throw notFound();
       return this.record<WorkspaceDelegationView>(candidate, request.requestId, fingerprint,
-        { workspaceId, name: workspaceId, state: "not-delegated", projects: [] });
+        { workspaceId, name: workspaceId, state: "not-delegated", projects: [] },
+        { act: "revoke", projectIds: absent, actorId: actor.deviceId });
     }
     const group = { ...found[0]!, repos: found.flatMap(workspace => workspace.repos) };
     const memberIds = this.members(group);
     this.remember(candidate, memberIds);
     this.endEntries(candidate, memberIds);
-    return this.record(candidate, request.requestId, fingerprint, this.view(group, candidate));
+    return this.record(candidate, request.requestId, fingerprint, this.view(group, candidate),
+      { act: "revoke", projectIds: [...new Set([...memberIds, ...absent])].sort(), actorId: actor.deviceId });
   }
 
   coverage(projectId: string): CoverageResult {

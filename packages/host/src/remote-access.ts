@@ -1,20 +1,75 @@
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { IncomingMessage, Server } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
+import type { AuthorityStamp } from "./authority/types.js";
+import type { AuthorityCoordinator } from "./authority/coordinator.js";
+import type { AuthorityReconciler } from "./authority/reconciler.js";
 import {
-  createCipherChannel, createRefusal, createServerHello, equalBytes, HANDSHAKE_TIMEOUT_MS, keyFromHash,
-  matchesClientHello, MAX_FRAME_BYTES, MAX_PENDING_REQUESTS, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
-  MAX_TERMINAL_STREAMS, MAX_TERMINAL_BUFFERED_BYTES, MAX_EVENTS_STREAMS, MAX_EVENTS_BUFFERED_BYTES,
+  acceptClientAuthV2,
+  createCipherChannel,
+  createRefusal,
+  createRefusalV2,
+  createServerHello,
+  createServerHelloV2,
+  equalBytes,
+  HANDSHAKE_TIMEOUT_MS,
+  isLiveResyncReason,
+  keyFromHash,
+  matchesClientHello,
+  MAX_EVENTS_BUFFERED_BYTES,
   MAX_EVENTS_EVENT_BYTES,
-  object, parseClientHello, parseRelayEnvelope, remoteSocketUrl, tokenKey, UUID,
-  type CipherChannel, type RelayEnvelope, type RemoteMethod, type RemoteRequest, type RemoteResponse,
-  type RemoteTerminalCommand, type RemoteTerminalEvent, type RemoteEventsCommand, type RemoteEventsEvent,
+  MAX_EVENTS_STREAMS,
+  MAX_FRAME_BYTES,
+  MAX_PENDING_REQUESTS,
+  MAX_REQUEST_BYTES,
+  MAX_RESPONSE_BYTES,
+  MAX_TERMINAL_BUFFERED_BYTES,
+  MAX_TERMINAL_STREAMS,
+  object,
+  parseClientHello,
+  parseClientHelloV2,
+  parseRelayEnvelope,
+  remoteSocketUrl,
+  tokenKey,
+  UUID,
+  type CipherChannel,
+  type ClientHelloV2,
+  type ProtocolVersion,
+  type RelayEnvelope,
+  type RemoteEventsCommand,
+  type RemoteEventsCommandV2,
+  type RemoteEventsEvent,
+  type RemoteRequest,
+  type RemoteRequestV2,
+  type RemoteResponse,
+  type RemoteTerminalCommand,
+  type RemoteTerminalCommandV2,
+  type RemoteTerminalEvent,
 } from "@infinite/remote/protocol";
 import { runtimeSecurity } from "./deployment.js";
-import { nodeRemoteAead } from "./remote-crypto.js";
+import type { DeviceEnrollmentService } from "./device-enrollment.js";
+import type { HostDeviceRegistry } from "./device-registry.js";
+import { EnrollmentMailbox, type EnrollmentChannel } from "./enrollment-mailbox.js";
+import { nodeRemoteAead, nodeRemoteCrypto } from "./remote-crypto.js";
+import {
+  createEphemeralHostIdentityKey,
+  defaultHostKeyFile,
+  readHostIdentityKey,
+  type HostIdentityKey,
+} from "./remote-host-key.js";
+import type { RemoteLoopbackBridge } from "./remote-loopback-bridge.js";
+import {
+  allowedPath,
+  parseEventsCommand,
+  parseEventsCommandV2,
+  parseRequest,
+  parseRequestV2,
+  parseTerminalCommand,
+  parseTerminalCommandV2,
+} from "./remote-parsers.js";
 import type { Config } from "./types.js";
 
 const MAX_CHANNELS = 32;
@@ -25,251 +80,235 @@ const REQUEST_TIMEOUT_MS = 30000;
 const REFUSAL_LINGER_MS = 1000;
 const TEAM_LIST_RETRY_MS = 5 * 60_000;
 
-const PROJECT_ID = /^[a-z0-9-]{1,80}$/;
-const TASK_ID = /^(?:scout:)?[a-z][a-z0-9-]{0,39}$/;
-const DECISION_ID = /^[A-Za-z0-9_.:-]{1,200}$/;
-const COMPONENT_ID = /^[A-Za-z0-9_-]{1,160}$/;
-const FEED_PROFILE = /^(?:[A-Za-z0-9][A-Za-z0-9._:-]{0,127}|@[A-Za-z0-9_]{2,24})$/;
-const DIAGRAM_ID = /^[A-Za-z0-9_:.-]{1,200}$/;
-const BEHAVIOR_ID = /^[A-Za-z][A-Za-z0-9_.:-]{0,79}$/;
-const WORK_ID = /^(team|mission|goal):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-
-function parsePathSegments(path: string): { rawPathname: string; raw: string[]; decoded: string[] } | undefined {
-  if (path.length > 8192 || !path.startsWith("/api/") || path.includes("\\") || path.includes("#") || /[\x00-\x20\x7f]/.test(path)) return undefined;
-  const queryIndex = path.indexOf("?");
-  const rawPathname = queryIndex === -1 ? path : path.slice(0, queryIndex);
-  let url: URL;
-  try { url = new URL(path, "http://infinite.invalid"); } catch { return undefined; }
-  if (url.origin !== "http://infinite.invalid" || url.pathname !== rawPathname) return undefined;
-  const raw = rawPathname.slice(1).split("/");
-  const decoded: string[] = [];
-  for (const segment of raw) {
-    if (!segment.length || /%(?![0-9A-Fa-f]{2})/.test(segment)) return undefined;
-    let value: string;
-    try { value = decodeURIComponent(segment); } catch { return undefined; }
-    if (!value.length || value === "." || value === ".." || value.includes("/") || value.includes("\\") || /[\x00-\x1f\x7f]/.test(value) || /%[0-9A-Fa-f]{2}/.test(value)) return undefined;
-    decoded.push(value);
-  }
-  return { rawPathname, raw, decoded };
+export interface RemoteAccessOptions {
+  registry?: HostDeviceRegistry;
+  bridge?: RemoteLoopbackBridge;
+  hostKey?: HostIdentityKey;
+  enrollment?: DeviceEnrollmentService;
+  authority?: { coordinator: AuthorityCoordinator; reconciler: AuthorityReconciler };
 }
 
-function allowedPath(method: RemoteMethod, path: string): boolean {
-  const parsed = parsePathSegments(path);
-  if (!parsed) return false;
-  const { rawPathname, raw, decoded } = parsed;
-  if (raw[1] === "feed") {
-    if (method === "GET") {
-      if (raw.length === 3) return ["timeline", "profiles", "notifications", "search", "status", "opportunities", "spaces"].includes(raw[2]);
-      return raw.length === 4 && ((raw[2] === "posts" && UUID.test(decoded[3]))
-        || (raw[2] === "profiles" && FEED_PROFILE.test(decoded[3])));
-    }
-    if (method !== "POST") return false;
-    if (["/api/feed/posts", "/api/feed/spaces", "/api/feed/arena/config", "/api/feed/notifications/read"].includes(rawPathname)) return true;
-    return raw.length === 5 && (
-      (raw[2] === "posts" && UUID.test(decoded[3]) && raw[4] === "engage")
-      || (raw[2] === "opportunities" && /^[a-f0-9]{64}$/.test(raw[3]) && raw[4] === "action")
-      || (raw[2] === "decisions" && UUID.test(decoded[3]) && raw[4] === "answer")
-      || (raw[2] === "profiles" && FEED_PROFILE.test(decoded[3]) && raw[4] === "action")
-    );
+type PendingV2Handshake = {
+  hello: ClientHelloV2;
+  ephemeralPrivateKey: Uint8Array;
+  transcriptHash: Uint8Array;
+  deviceId: string;
+  devicePublicKey: string;
+};
+
+type AnyRequest = RemoteRequest | RemoteRequestV2;
+type AnyTerminalCommand = RemoteTerminalCommand | RemoteTerminalCommandV2;
+type AnyEventsCommand = RemoteEventsCommand | RemoteEventsCommandV2;
+
+function resolveHostKey(config: Config, machineId: string, provided?: HostIdentityKey): HostIdentityKey {
+  if (provided) return provided;
+  if (config.keyFile && (config.remote?.hostKeyFile || existsSync(defaultHostKeyFile(config)))) {
+    return readHostIdentityKey(config);
   }
-  if (method === "GET" && rawPathname === "/api/me") return true;
-  if (method === "GET" && rawPathname === "/api/machine/resources") return true;
-  if (method === "GET" && ["/api/permissions/log", "/api/permissions/candidates", "/api/permissions/status"].includes(rawPathname)) return true;
-  if (method === "GET" && raw.length === 4 && raw[1] === "permissions" && raw[2] === "decisions" && DECISION_ID.test(decoded[3])) return true;
-  if (method === "POST" && rawPathname === "/api/permissions/marks") return true;
-  if (method === "GET" && rawPathname === "/api/halt") return true;
-  if (method === "GET" && rawPathname === "/api/fuse") return true;
-  if (method === "GET" && rawPathname === "/api/routines") return true;
-  if (method === "GET" && ["/api/usage", "/api/usage/daily", "/api/usage/models", "/api/usage/projects", "/api/usage/repair-loops", "/api/usage/interrupted-tasks"].includes(rawPathname)) return true;
-  if (method === "GET" && raw.length === 4 && raw[1] === "usage" && raw[2] === "projects" && PROJECT_ID.test(decoded[3])) return true;
-  if (method === "POST" && rawPathname === "/api/usage/balances/refresh") return true;
-  if (method === "PUT" && raw.length === 5 && raw[1] === "usage" && raw[2] === "accounts" && raw[4] === "plan") return true;
-  if (["GET", "POST"].includes(method) && ["/api/sessions", "/api/teams", "/api/goals", "/api/project-groups", "/api/missions"].includes(rawPathname)) return true;
-  if (raw[1] === "goals" && raw.length >= 3 && raw.length <= 4 && UUID.test(decoded[2])) {
-    if (raw.length === 3) return method === "GET";
-    if (method === "GET") return ["metrics", "record", "verdicts"].includes(raw[3]);
-    return method === "POST" && ["steer", "pause", "resume", "cancel", "outcome", "record", "extend"].includes(raw[3]);
-  }
-  if (method === "GET" && ["/api/board", "/api/decision-queue", "/api/digest"].includes(rawPathname)) return true;
-  if (raw[1] === "project-groups" && raw.length >= 3 && PROJECT_ID.test(decoded[2])) {
-    if (raw.length === 3) return ["GET", "PUT", "DELETE"].includes(method);
-    if (raw[3] === "understanding") {
-      if (raw.length === 4) return method === "GET";
-      if (raw.length === 5 && method === "GET" && ["catalog", "components", "briefs", "planned", "work", "generated", "brief"].includes(raw[4])) return true;
-      if (raw.length === 6 && method === "GET" && raw[4] === "components" && COMPONENT_ID.test(decoded[5])) return true;
-      if (raw.length === 6 && method === "GET" && raw[4] === "diagrams" && DIAGRAM_ID.test(decoded[5])) return true;
-      if (raw[4] === "work" && raw.length >= 6 && WORK_ID.test(decoded[5])) {
-        if (raw.length === 6) return method === "GET";
-        return raw.length === 7 && raw[6] === "refresh" && method === "POST";
-      }
-      if (raw[4] === "behaviors") {
-        if (raw.length === 5) return method === "GET" || method === "POST";
-        if (raw.length === 6 && BEHAVIOR_ID.test(decoded[5])) return method === "GET";
-        if (raw.length === 7 && BEHAVIOR_ID.test(decoded[5])) return (method === "GET" && raw[6] === "suite") || (method === "POST" && raw[6] === "run");
-      }
-      if (method === "POST" && raw.length === 5 && raw[4] === "refresh") return true;
-      if (method === "POST" && raw[4] === "catalog" && ["projects", "features", "plans", "components", "policy"].includes(raw[5] ?? "")) {
-        return raw.length === 6 || (raw.length === 7 && COMPONENT_ID.test(decoded[6]));
-      }
-    }
-    return false;
-  }
-  if (raw[1] === "missions" && raw.length >= 3 && UUID.test(decoded[2])) {
-    if (raw.length === 3) return method === "GET";
-    if (raw.length === 4 && raw[3] === "progress") return method === "GET";
-    if (raw.length === 4) return method === "POST" && ["steer", "pause", "resume", "cancel", "extend"].includes(raw[3]);
-    return raw.length === 5 && method === "POST" && raw[3] === "answer" && UUID.test(decoded[4]);
-  }
-  if (raw[1] === "teams" && raw.length >= 3 && UUID.test(decoded[2])) {
-    if (raw.length === 3) return method === "GET";
-    if (raw.length === 4 && ["context", "context-usage", "entries"].includes(raw[3])) return method === "GET";
-    if (raw.length === 4) return method === "POST" && ["steer", "pause", "resume", "continue", "cancel"].includes(raw[3]);
-    if (raw.length === 5 && raw[3] === "entries" && UUID.test(decoded[4])) return method === "GET";
-    if (raw.length === 6 && raw[3] === "tasks" && TASK_ID.test(decoded[4]) && raw[5] === "rating") return method === "POST";
-    return raw.length === 6 && method === "POST" && raw[3] === "decisions" && UUID.test(decoded[4]) && raw[5] === "answer";
-  }
-  if (["POST", "DELETE"].includes(method) && rawPathname === "/api/devices/push") return true;
-  if (method === "POST" && rawPathname === "/api/projects") return true;
-  if (method === "POST" && rawPathname === "/api/dictation/cleanup") return true;
-  if (raw[1] === "projects" && raw.length >= 3 && PROJECT_ID.test(decoded[2])) {
-    if (raw.length === 3) return method === "GET";
-    if (raw.length === 4 && raw[3] === "context") return ["GET", "PUT"].includes(method);
-    if (raw.length === 4 && raw[3] === "files") return method === "GET";
-    if (raw.length === 4 && raw[3] === "file") return ["GET", "DELETE"].includes(method);
-    if (raw.length === 4 && (raw[3] === "uploads" || raw[3] === "directories")) return method === "POST";
-    if (raw.length === 5 && raw[3] === "graph" && raw[4] === "map") return method === "GET";
-    if (raw.length === 5 && raw[3] === "source" && raw[4] === "refresh") return method === "POST";
-    if (raw.length === 5 && raw[3] === "sync" && raw[4] === "apply") return method === "POST";
-    if (raw.length === 5 && raw[3] === "uploads" && UUID.test(decoded[4])) return ["PUT", "DELETE"].includes(method);
-    return raw.length === 6 && method === "POST" && raw[3] === "uploads" && UUID.test(decoded[4]) && raw[5] === "commit";
-  }
-  if (raw[1] === "sessions" && raw.length >= 3 && raw.length <= 4 && UUID.test(decoded[2])) {
-    if (raw.length === 3) return method === "GET" || method === "DELETE";
-    return method === "GET" ? ["events", "messages", "summary", "file", "handoff", "context"].includes(raw[3])
-      : method === "POST" && ["control", "input", "answer", "key", "stop", "resize", "resume", "archive"].includes(raw[3]);
-  }
-  return false;
+  return createEphemeralHostIdentityKey(machineId);
 }
 
-function parseRequest(value: unknown): RemoteRequest {
-  const request = object(value);
-  if (request.type !== "request" || typeof request.id !== "string" || !/^[1-9][0-9]{0,15}$/.test(request.id) || !Number.isSafeInteger(Number(request.id)) ||
-      typeof request.token !== "string" || !/^[\x21-\x7e]{32,200}$/.test(request.token) ||
-      typeof request.method !== "string" || !["GET", "POST", "PUT", "DELETE"].includes(request.method) ||
-      typeof request.path !== "string" || Object.keys(request).some(key => !["type", "id", "token", "method", "path", "headers", "body"].includes(key)) ||
-      Buffer.byteLength(JSON.stringify(request)) > MAX_REQUEST_BYTES) throw new Error("Invalid remote request");
-  if (request.headers !== undefined) {
-    const headers = object(request.headers);
-    if (Object.keys(headers).length > 4 || Object.entries(headers).some(([name, value]) =>
-      !["x-infinite-client", "x-infinite-control", "content-type", "accept"].includes(name.toLowerCase()) || typeof value !== "string" || value.length > 128 || /[\r\n]/.test(value))) throw new Error("Invalid remote request headers");
-  }
-  if (request.method === "GET" && request.body !== undefined) throw new Error("GET requests cannot have a body");
-  return request as unknown as RemoteRequest;
-}
-
-function parseTerminalCommand(value: unknown): RemoteTerminalCommand {
-  const message = object(value);
-  if (typeof message.id !== "string" || !/^[1-9][0-9]{0,15}$/.test(message.id) || !Number.isSafeInteger(Number(message.id)) ||
-      typeof message.token !== "string" || !/^[\x21-\x7e]{32,200}$/.test(message.token) || Buffer.byteLength(JSON.stringify(message)) > MAX_REQUEST_BYTES)
-    throw new Error("Invalid terminal command");
-  if (message.type === "terminal-open") {
-    if (typeof message.sessionId !== "string" || !UUID.test(message.sessionId) || typeof message.clientId !== "string" || !UUID.test(message.clientId) ||
-        !Number.isSafeInteger(message.after) || Number(message.after) < 0 || typeof message.snapshot !== "boolean" || Object.keys(message).length !== 7)
-      throw new Error("Invalid terminal attachment");
-  } else {
-    if (typeof message.streamId !== "string" || !/^[1-9][0-9]{0,15}$/.test(message.streamId)) throw new Error("Invalid terminal stream");
-    if (message.type === "terminal-send") {
-      object(message.message);
-      if (Object.keys(message).length !== 5) throw new Error("Invalid terminal input");
-    } else if (message.type !== "terminal-close" || Object.keys(message).length !== 4) throw new Error("Invalid terminal command");
-  }
-  return message as unknown as RemoteTerminalCommand;
-}
-
-function parseEventsCommand(value: unknown): RemoteEventsCommand {
-  const message = object(value);
-  if (typeof message.id !== "string" || !/^[1-9][0-9]{0,15}$/.test(message.id) || !Number.isSafeInteger(Number(message.id)) ||
-      typeof message.token !== "string" || !/^[\x21-\x7e]{32,200}$/.test(message.token) || Buffer.byteLength(JSON.stringify(message)) > MAX_REQUEST_BYTES)
-    throw new Error("Invalid events command");
-  if (message.type === "events-open") {
-    if (!Array.isArray(message.topics) || !message.topics.length || message.topics.length > 16 || new Set(message.topics).size !== message.topics.length ||
-        message.topics.some(topic => typeof topic !== "string" || (topic !== "sessions" && topic !== "teams" && !/^session\/[0-9a-f-]{36}$/i.test(topic))) ||
-        !Number.isSafeInteger(message.after) || Number(message.after) < 0 || Object.keys(message).length !== 5)
-      throw new Error("Invalid events subscription");
-  } else if (message.type !== "events-close" || typeof message.streamId !== "string" || !/^[1-9][0-9]{0,15}$/.test(message.streamId) || Object.keys(message).length !== 4)
-    throw new Error("Invalid events command");
-  return message as unknown as RemoteEventsCommand;
-}
-
-export function connectRemoteAccess(server: Server, config: Config): () => void {
+export function connectRemoteAccess(server: Server, config: Config, options: RemoteAccessOptions = {}): () => void {
   if (!config.remote?.enabled) return () => {};
   if (runtimeSecurity(config.deployment).tenancy !== "single-tenant") throw new Error("Remote machine access requires a single-tenant runner");
   const machineId = config.machine?.id;
   if (!machineId || !UUID.test(machineId)) throw new Error("Remote access requires a stable machine identifier");
+  const normalizedMachineId = machineId.toLowerCase();
+  const registry = options.registry;
+  const bridge = options.bridge;
+  const hostKey = resolveHostKey(config, normalizedMachineId, options.hostKey);
+  const mailbox = options.enrollment ? new EnrollmentMailbox(options.enrollment) : undefined;
   const sockets = new WebSocketServer({ noServer: true, maxPayload: MAX_REQUEST_FRAME, perMessageDeflate: false });
   const peers = new Set<{ close: () => void }>();
   let closed = false, activeRequests = 0, teamListTooLargeAt = -Infinity;
   let relay: WebSocket | undefined, retry: ReturnType<typeof setTimeout> | undefined, retryMs = 1000;
   const relayPeers = new Map<string, { receive: (text: string) => void; close: () => void }>();
-  const tokenKeys = () => config.tokens.map(device => keyFromHash(device.hash));
+  const authority = options.authority;
+  const v1Disallowed = () => config.remote?.minProtocolVersion === 2 || config.remote?.allowLegacyV1 === false;
 
   const peer = (send: (text: string, onSent?: () => void) => boolean, terminate: () => void) => {
-    let channel: CipherChannel | undefined, authenticatedKey: Uint8Array | undefined, dead = false, refused = false, pending = 0, lastId = 0;
+    let channel: CipherChannel | undefined;
+    let protocolVersion: ProtocolVersion | undefined;
+    let authenticatedKey: Uint8Array | undefined;
+    let authenticatedDeviceId: string | undefined;
+    let authenticatedPublicKey: string | undefined;
+    let admittedDevice: Readonly<{ id: string; role: string; hash: string }> | undefined;
+    let remoteCapability: string | undefined;
+    let pendingV2: PendingV2Handshake | undefined;
+    let enrollmentChannel: EnrollmentChannel | undefined;
+    let unregisterAuthority: (() => void) | undefined;
+    let peerStamp: AuthorityStamp | undefined;
+    let dead = false, refused = false, pending = 0, lastId = 0;
     const controllers = new Set<AbortController>();
     const terminals = new Map<string, WebSocket>();
     const eventStreams = new Map<string, { controller: AbortController; buffered: number }>();
     const timeout = setTimeout(() => close(), HANDSHAKE_TIMEOUT_MS); timeout.unref();
-    const revocation = setInterval(() => { if (authenticatedKey && !authorized()) close(); }, 1000); revocation.unref();
+    const revocation = setInterval(() => {
+      if (channel && !authorized()) close();
+    }, 1000);
+    revocation.unref();
     let idle: ReturnType<typeof setTimeout> | undefined;
     const handle = { receive, close };
     peers.add(handle);
+
+    function clearPendingV2() {
+      if (!pendingV2) return;
+      pendingV2.ephemeralPrivateKey.fill(0);
+      pendingV2.transcriptHash.fill(0);
+      pendingV2 = undefined;
+    }
+
     function close() {
       if (dead) return;
-      dead = true; clearTimeout(timeout); clearTimeout(idle); clearInterval(revocation); channel?.destroy(); authenticatedKey?.fill(0);
+      dead = true;
+      unregisterAuthority?.();
+      unregisterAuthority = undefined;
+      clearTimeout(timeout);
+      clearTimeout(idle);
+      clearInterval(revocation);
+      clearPendingV2();
+      channel?.destroy();
+      authenticatedKey?.fill(0);
+      if (remoteCapability) {
+        bridge?.revokeSession(remoteCapability);
+        remoteCapability = undefined;
+      }
+      if (enrollmentChannel) {
+        const current = enrollmentChannel;
+        enrollmentChannel = undefined;
+        current.close();
+      }
       for (const controller of controllers) controller.abort();
       for (const terminal of terminals.values()) terminal.terminate();
       terminals.clear();
       for (const stream of eventStreams.values()) stream.controller.abort();
       eventStreams.clear();
-      peers.delete(handle); terminate();
+      peers.delete(handle);
+      terminate();
     }
-    function authorized() {
-      return authenticatedKey && config.tokens.some(device => {
+
+    function admitAuthority(deviceId: string): boolean {
+      if (!authority) return true;
+      authority.coordinator.reconcileLiveConfig(["device-auth"]);
+      const live = registry
+        ? registry.findById(deviceId)
+        : config.tokens.find(device => !device.directOnly && device.id === deviceId) ?? config.devices?.find(device => device.id === deviceId);
+      if (!live) return false;
+      let stamp: AuthorityStamp;
+      try {
+        stamp = authority.coordinator.captureStamp([{ kind: "device-auth", scopeId: deviceId }], { allowHalted: true, ignoreHaltEpoch: true });
+      } catch {
+        return false;
+      }
+      peerStamp = stamp;
+      unregisterAuthority = authority.reconciler.registerHandle({
+        id: `remote-peer:${randomUUID()}`,
+        kind: "remote-events",
+        stamp,
+        allowHalted: true,
+        ignoreHaltEpoch: true,
+        close: () => close(),
+      });
+      return true;
+    }
+
+    function refuse(payload: unknown) {
+      refused = true;
+      if (send(JSON.stringify(payload))) setTimeout(close, REFUSAL_LINGER_MS).unref();
+      else close();
+    }
+
+    function authorized(): boolean {
+      if (authority && (!peerStamp || !authority.coordinator.verifyStamp(peerStamp, { allowHalted: true, ignoreHaltEpoch: true }).ok)) {
+        return false;
+      }
+      if (registry) {
+        if (!registry.refreshIfChanged() || !registry.isHealthy()) return false;
+      }
+      if (protocolVersion === 2) {
+        if (!authenticatedDeviceId || !authenticatedPublicKey) return false;
+        const current = bridge && remoteCapability
+          ? bridge.resolve(remoteCapability)
+          : registry
+            ? registry.findById(authenticatedDeviceId)
+            : config.devices?.find(device => device.id === authenticatedDeviceId);
+        return Boolean(current && current.publicKey === authenticatedPublicKey);
+      }
+      if (!authenticatedKey) return false;
+      if (registry && authenticatedDeviceId) {
+        const current = registry.findById(authenticatedDeviceId);
+        if (!current || !current.hash || current.minProtocolVersion === 2) return false;
+        const candidate = keyFromHash(current.hash);
+        const matches = equalBytes(candidate, authenticatedKey);
+        candidate.fill(0);
+        return matches;
+      }
+      return config.tokens.some(device => {
+        if (device.directOnly) return false;
+        if (admittedDevice && (device.id !== admittedDevice.id || device.role !== admittedDevice.role || device.hash !== admittedDevice.hash)) return false;
         const candidate = keyFromHash(device.hash);
-        const matches = equalBytes(candidate, authenticatedKey!); candidate.fill(0); return matches;
+        const matches = equalBytes(candidate, authenticatedKey!);
+        candidate.fill(0);
+        return matches;
       });
     }
+
     function refreshIdle() {
       if (dead) return;
       clearTimeout(timeout); clearTimeout(idle);
       idle = setTimeout(close, 90000); idle.unref();
     }
+
+    function authHeaderFor(token?: string): string {
+      if (protocolVersion === 2) {
+        if (!remoteCapability) throw new Error("Missing loopback session capability");
+        return `InfiniteRemote ${remoteCapability}`;
+      }
+      if (!token) throw new Error("Missing v1 bearer token");
+      return `Bearer ${token}`;
+    }
+
     function reply(response: RemoteResponse | RemoteTerminalEvent | RemoteEventsEvent, onSent?: () => void) {
       if (dead || !channel) return;
       if (!authorized()) { close(); return; }
       try { if (!send(JSON.stringify(channel.seal(response)), onSent)) close(); }
       catch { close(); }
     }
+
     function stopEvents(streamId: string, code: number, notify = true, reason?: string) {
       const stream = eventStreams.get(streamId);
       if (!stream) return;
       eventStreams.delete(streamId); stream.controller.abort();
       if (notify) reply({ type: "events-closed", streamId, code, ...(reason ? { reason } : {}) });
     }
-    async function events(command: RemoteEventsCommand) {
+
+    async function events(command: AnyEventsCommand) {
       if (command.type === "events-close") { stopEvents(command.streamId, 1000); return; }
       if (eventStreams.size >= MAX_EVENTS_STREAMS) {
         reply({ type: "response", id: command.id, status: 429, body: { error: "Too many open event streams", code: "busy" } }); return;
       }
       const controller = new AbortController(), stream = { controller, buffered: 0 };
       eventStreams.set(command.id, stream);
-      const query = new URLSearchParams({ topics: command.topics.join(","), after: String(command.after) });
+      const query = new URLSearchParams({ topics: command.topics.join(",") });
+      const isV2Events = "version" in command && command.version === 2;
+      if (isV2Events) {
+        query.set("v", "2");
+        const cursors = "cursors" in command ? command.cursors : undefined;
+        if (cursors && Object.keys(cursors).length > 0) {
+          query.set("cursors", Buffer.from(JSON.stringify(cursors), "utf8").toString("base64url"));
+        }
+      } else {
+        query.set("v", "1");
+        const after = "after" in command ? (command.after ?? 0) : 0;
+        query.set("after", String(after));
+      }
       let opened = false;
       try {
         const address = server.address();
         if (!address || typeof address === "string") throw new Error("Runner is not listening");
+        const authorization = authHeaderFor("token" in command ? command.token : undefined);
         const response = await fetch(`http://127.0.0.1:${address.port}/api/events?${query}`, {
-          headers: { Authorization: `Bearer ${command.token}`, Accept: "text/event-stream" }, redirect: "error", signal: controller.signal,
+          headers: { Authorization: authorization, Accept: "text/event-stream" }, redirect: "error", signal: controller.signal,
         });
         if (!response.ok || !response.body || !response.headers.get("content-type")?.startsWith("text/event-stream")) {
           const body = await response.json().catch(() => ({}));
@@ -293,25 +332,66 @@ export function connectRemoteAccess(server: Server, config: Config): () => void 
             const lines = frame.split(/\r?\n/);
             const event = lines.find(line => line.startsWith("event:"))?.slice(6).trim();
             const data = lines.filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n");
-            if (!data) continue;
+            if (!data) {
+              if (lines.some(line => line.startsWith(":"))) {
+                refreshIdle();
+                if (isV2Events && lines.some(line => line.includes("heartbeat"))) {
+                  reply({ type: "events-heartbeat", streamId: command.id });
+                }
+              }
+              continue;
+            }
             if (event === "close") {
-              const close = object(JSON.parse(data));
-              const reason = typeof close.reason === "string" ? close.reason.slice(0, 160) : "Runner closed the live event stream";
+              const closeFrame = object(JSON.parse(data));
+              const reason = typeof closeFrame.reason === "string" ? closeFrame.reason.slice(0, 160) : "Runner closed the live event stream";
               stopEvents(command.id, 1013, true, reason); return;
             }
             const size = Buffer.byteLength(data);
             if (size > MAX_EVENTS_EVENT_BYTES) {
               stopEvents(command.id, 1013, true, "Live event exceeds the remote event limit"); return;
             }
+            if (event === "resync") {
+              const resync = object(JSON.parse(data));
+              if (typeof resync.topic !== "string" || !isLiveResyncReason(resync.reason)) throw new Error("Invalid live resync");
+              if (!isV2Events) {
+                const refetchData = { topic: resync.topic };
+                const refetchBytes = Buffer.byteLength(JSON.stringify({ topic: "refetch", data: refetchData }));
+                if (stream.buffered + refetchBytes > MAX_EVENTS_BUFFERED_BYTES) {
+                  stopEvents(command.id, 1013, true, "Remote event stream buffer limit exceeded"); return;
+                }
+                stream.buffered += refetchBytes;
+                refreshIdle();
+                reply(
+                  { type: "events-event", streamId: command.id, topic: "refetch", data: refetchData },
+                  () => { stream.buffered = Math.max(0, stream.buffered - refetchBytes); },
+                );
+                continue;
+              }
+              const cursor = typeof resync.cursor === "number" || typeof resync.cursor === "string" ? resync.cursor : undefined;
+              if (stream.buffered + size > MAX_EVENTS_BUFFERED_BYTES) {
+                stopEvents(command.id, 1013, true, "Remote event stream buffer limit exceeded"); return;
+              }
+              stream.buffered += size;
+              refreshIdle();
+              reply(
+                { type: "events-resync", streamId: command.id, topic: resync.topic, reason: resync.reason, ...(cursor === undefined ? {} : { cursor }) },
+                () => { stream.buffered = Math.max(0, stream.buffered - size); },
+              );
+              continue;
+            }
             const update = object(JSON.parse(data));
             if (typeof update.topic !== "string" || !("data" in update)) throw new Error("Invalid live event");
-            const eventBytes = Object.keys(update).length === 2 && stream.buffered + size <= MAX_EVENTS_BUFFERED_BYTES ? size : Buffer.byteLength(JSON.stringify({ topic: update.topic, data: update.data }));
+            const cursor = typeof update.cursor === "number" || typeof update.cursor === "string" ? update.cursor : undefined;
+            const eventBytes = stream.buffered + size <= MAX_EVENTS_BUFFERED_BYTES ? size : Buffer.byteLength(JSON.stringify({ topic: update.topic, data: update.data, ...(cursor === undefined ? {} : { cursor }) }));
             if (stream.buffered + eventBytes > MAX_EVENTS_BUFFERED_BYTES) {
               stopEvents(command.id, 1013, true, "Remote event stream buffer limit exceeded"); return;
             }
             stream.buffered += eventBytes;
             refreshIdle();
-            reply({ type: "events-event", streamId: command.id, topic: update.topic, data: update.data }, () => { stream.buffered = Math.max(0, stream.buffered - eventBytes); });
+            reply(
+              { type: "events-event", streamId: command.id, topic: update.topic, data: update.data, ...(cursor === undefined ? {} : { cursor }) },
+              () => { stream.buffered = Math.max(0, stream.buffered - eventBytes); },
+            );
           }
           if (Buffer.byteLength(pendingText) > MAX_EVENTS_EVENT_BYTES + 128) {
             stopEvents(command.id, 1013, true, "Unfinished live event exceeds the remote event limit"); return;
@@ -326,7 +406,8 @@ export function connectRemoteAccess(server: Server, config: Config): () => void 
         }
       }
     }
-    function terminal(command: RemoteTerminalCommand) {
+
+    function terminal(command: AnyTerminalCommand) {
       if (command.type !== "terminal-open") {
         const upstream = terminals.get(command.streamId);
         if (!upstream) {
@@ -354,7 +435,10 @@ export function connectRemoteAccess(server: Server, config: Config): () => void 
         if (dead || !authorized()) { close(); return; }
         opened = true;
         reply({ type: "response", id: command.id, status: 200, body: { streamId: command.id } });
-        upstream.send(JSON.stringify({ token: command.token, clientId: command.clientId }), error => { if (error) upstream.terminate(); });
+        const openingAuth = protocolVersion === 2
+          ? { remoteCapability: remoteCapability!, clientId: command.clientId }
+          : { token: (command as Extract<RemoteTerminalCommand, { type: "terminal-open" }>).token, clientId: command.clientId };
+        upstream.send(JSON.stringify(openingAuth), error => { if (error) upstream.terminate(); });
       });
       upstream.on("message", (data, binary) => {
         try {
@@ -373,15 +457,17 @@ export function connectRemoteAccess(server: Server, config: Config): () => void 
         else reply({ type: "response", id: command.id, status: 502, body: { error: "Terminal could not connect", code: "terminal-unavailable" } });
       });
     }
-    async function forward(request: RemoteRequest) {
+
+    async function forward(request: AnyRequest) {
       const controller = new AbortController(); controllers.add(controller);
       const deadline = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS); deadline.unref();
       try {
         const address = server.address();
         if (!address || typeof address === "string") throw new Error("Runner is not listening");
-        const headers: Record<string, string> = { Authorization: `Bearer ${request.token}`, "Content-Type": "application/json" };
+        const authorization = authHeaderFor("token" in request ? request.token : undefined);
+        const headers: Record<string, string> = { Authorization: authorization, "Content-Type": "application/json" };
         for (const [name, value] of Object.entries(request.headers ?? {})) {
-          if (["x-infinite-client", "x-infinite-control"].includes(name.toLowerCase())) headers[name] = value;
+          if (["x-infinite-client", "x-infinite-control", "x-infinite-operation-id"].includes(name.toLowerCase())) headers[name] = value;
         }
         const read = async (path: string) => {
           const response = await fetch(`http://127.0.0.1:${address.port}${path}`, {
@@ -420,37 +506,206 @@ export function connectRemoteAccess(server: Server, config: Config): () => void 
         } });
       } finally { clearTimeout(deadline); controllers.delete(controller); pending--; activeRequests--; }
     }
+
     function receive(text: string) {
       try {
         if (dead || refused || text.length > MAX_REQUEST_FRAME) { close(); return; }
+        if (enrollmentChannel) {
+          enrollmentChannel.receive(text);
+          return;
+        }
         const frame: unknown = JSON.parse(text);
         if (!channel) {
-          const hello = parseClientHello(frame);
-          if (hello.machineId !== "" && hello.machineId !== machineId) throw new Error("Wrong machine");
-          const candidates = tokenKeys();
-          authenticatedKey = candidates.find(key => matchesClientHello(key, hello));
-          for (const key of candidates) if (key !== authenticatedKey) key.fill(0);
-          if (!authenticatedKey) {
-            refused = true;
-            if (send(JSON.stringify(createRefusal()))) setTimeout(close, REFUSAL_LINGER_MS).unref();
-            else close();
+          if (pendingV2) {
+            const state = pendingV2;
+            pendingV2 = undefined;
+            if (registry && (!registry.refreshIfChanged() || !registry.isHealthy())) {
+              state.ephemeralPrivateKey.fill(0);
+              state.transcriptHash.fill(0);
+              close();
+              return;
+            }
+            const active = registry
+              ? registry.findById(state.deviceId)
+              : config.devices?.find(device => device.id === state.deviceId);
+            if (!active || active.publicKey !== state.devicePublicKey) {
+              state.ephemeralPrivateKey.fill(0);
+              state.transcriptHash.fill(0);
+              refuse(createRefusalV2("device-refused"));
+              return;
+            }
+            if (!admitAuthority(state.deviceId)) {
+              state.ephemeralPrivateKey.fill(0);
+              state.transcriptHash.fill(0);
+              refuse(createRefusalV2("device-refused"));
+              return;
+            }
+            let accepted: ReturnType<typeof acceptClientAuthV2>;
+            try {
+              accepted = acceptClientAuthV2({
+                clientHello: state.hello,
+                serverEphemeralPriv: state.ephemeralPrivateKey,
+                transcriptHash: state.transcriptHash,
+                clientAuth: frame,
+                devicePublicKey: state.devicePublicKey,
+                crypto: nodeRemoteCrypto,
+                beforeOpen: () => {
+                  registry?.latchProtocolV2(state.deviceId);
+                },
+              });
+            } catch (error) {
+              unregisterAuthority?.();
+              unregisterAuthority = undefined;
+              peerStamp = undefined;
+              throw error;
+            } finally {
+              state.transcriptHash.fill(0);
+            }
+            protocolVersion = 2;
+            authenticatedDeviceId = state.deviceId;
+            authenticatedPublicKey = state.devicePublicKey;
+            if (bridge) remoteCapability = bridge.openSession(state.deviceId, 2);
+            channel = accepted.channel;
+            refreshIdle();
             return;
           }
-          const welcome = createServerHello(authenticatedKey, hello, machineId!, randomBytes);
-          channel = createCipherChannel(authenticatedKey, hello, welcome, "server", { aead: nodeRemoteAead });
-          if (!send(JSON.stringify(welcome))) close();
-          else refreshIdle();
+          const header = object(frame);
+          if (header.type === "enroll-subscribe" || header.type === "enroll-send") {
+            if (!mailbox) { close(); return; }
+            clearTimeout(timeout);
+            enrollmentChannel = mailbox.attach(payload => send(payload), close);
+            enrollmentChannel.receive(text);
+            return;
+          }
+          if (header.type !== "hello") throw new Error("Invalid remote handshake");
+          if (header.version !== 1 && header.version !== 2) {
+            refuse(createRefusalV2("unsupported-version"));
+            return;
+          }
+          if (header.version === 1) {
+            if (v1Disallowed()) {
+              refuse(createRefusalV2("unsupported-version"));
+              return;
+            }
+            const hello = parseClientHello(frame);
+            if (hello.machineId !== "" && hello.machineId.toLowerCase() !== normalizedMachineId) throw new Error("Wrong machine");
+            if (registry) {
+              if (!registry.refreshIfChanged() || !registry.isHealthy()) { close(); return; }
+              const match = registry.findV1RemoteMatch(candidate => matchesClientHello(candidate, hello));
+              if (match.status === "downgrade-refused") {
+                refuse(createRefusalV2("downgrade-refused"));
+                return;
+              }
+              if (match.status === "none") {
+                refuse(createRefusal());
+                return;
+              }
+              authenticatedKey = match.key;
+              authenticatedDeviceId = match.device.id;
+            } else {
+              let matchedDevice: Config["tokens"][number] | undefined;
+              for (const device of config.tokens) {
+                if (device.directOnly) continue;
+                const candidate = keyFromHash(device.hash);
+                if (!authenticatedKey && matchesClientHello(candidate, hello)) {
+                  authenticatedKey = candidate;
+                  matchedDevice = device;
+                } else {
+                  candidate.fill(0);
+                }
+              }
+              if (!authenticatedKey || !matchedDevice) {
+                refuse(createRefusal());
+                return;
+              }
+              authenticatedDeviceId = matchedDevice.id;
+              admittedDevice = Object.freeze({ id: matchedDevice.id, role: matchedDevice.role, hash: matchedDevice.hash });
+            }
+            if (!admitAuthority(authenticatedDeviceId)) {
+              refuse(createRefusal());
+              return;
+            }
+            protocolVersion = 1;
+            const welcome = createServerHello(authenticatedKey, hello, machineId!, randomBytes);
+            channel = createCipherChannel(authenticatedKey, hello, welcome, "server", { aead: nodeRemoteAead });
+            if (!send(JSON.stringify(welcome))) close();
+            else refreshIdle();
+            return;
+          }
+          if (registry && (!registry.refreshIfChanged() || !registry.isHealthy())) { close(); return; }
+          const helloV2 = parseClientHelloV2(frame);
+          if (helloV2.machineId !== normalizedMachineId) throw new Error("Wrong machine");
+          const device = registry
+            ? registry.findById(helloV2.deviceId)
+            : config.devices?.find(item => item.id === helloV2.deviceId);
+          if (!device || !device.publicKey) {
+            refuse(createRefusalV2("device-refused"));
+            return;
+          }
+          const created = createServerHelloV2({
+            clientHello: helloV2,
+            machineId: normalizedMachineId,
+            hostPrivateKeySeed: hostKey.privateKeySeed,
+            hostPublicKey: hostKey.publicKey,
+            devicePublicKey: device.publicKey,
+            random: n => randomBytes(n),
+            crypto: nodeRemoteCrypto,
+          });
+          pendingV2 = {
+            hello: helloV2,
+            ephemeralPrivateKey: created.ephemeralPrivateKey,
+            transcriptHash: created.transcriptHash,
+            deviceId: device.id,
+            devicePublicKey: device.publicKey,
+          };
+          if (!send(JSON.stringify(created.welcome))) close();
           return;
         }
         const value = object(channel.open(frame));
-        const request = value.type === "request" ? parseRequest(value) : value.type === "events-open" || value.type === "events-close" ? parseEventsCommand(value) : parseTerminalCommand(value);
-        const suppliedKey = tokenKey(request.token);
-        const matches = !!authenticatedKey && equalBytes(suppliedKey, authenticatedKey) && authorized();
-        suppliedKey.fill(0);
-        if (!matches || Number(request.id) <= lastId) throw new Error("Device revoked or request replayed");
+        if (value.type === "events-open" || value.type === "events-close") {
+          if (protocolVersion === 2) {
+            const parsedEvents = parseEventsCommandV2(value);
+            const idStr = parsedEvents.ok ? parsedEvents.command.id : parsedEvents.id;
+            if (!authorized() || Number(idStr) <= lastId) throw new Error("Device revoked or request replayed");
+            refreshIdle();
+            lastId = Number(idStr);
+            if (!parsedEvents.ok) {
+              reply({ type: "response", id: idStr, status: 400, body: { code: "invalid-events-subscription", error: parsedEvents.error } });
+              return;
+            }
+            void events(parsedEvents.command).catch(() => close());
+            return;
+          }
+          const parsedEvents = parseEventsCommand(value);
+          const idStr = parsedEvents.ok ? parsedEvents.command.id : parsedEvents.id;
+          const tokenStr = parsedEvents.ok ? parsedEvents.command.token : parsedEvents.token;
+          const suppliedKey = tokenKey(tokenStr);
+          const matches = !!authenticatedKey && equalBytes(suppliedKey, authenticatedKey) && authorized();
+          suppliedKey.fill(0);
+          if (!matches || Number(idStr) <= lastId) throw new Error("Device revoked or request replayed");
+          refreshIdle();
+          lastId = Number(idStr);
+          if (!parsedEvents.ok) {
+            reply({ type: "response", id: idStr, status: 400, body: { code: "invalid-events-subscription", error: parsedEvents.error } });
+            return;
+          }
+          void events(parsedEvents.command).catch(() => close());
+          return;
+        }
+        let request: AnyRequest | AnyTerminalCommand;
+        if (protocolVersion === 2) {
+          request = value.type === "request" ? parseRequestV2(value) : parseTerminalCommandV2(value);
+          if (!authorized() || Number(request.id) <= lastId) throw new Error("Device revoked or request replayed");
+        } else {
+          const v1Req = value.type === "request" ? parseRequest(value) : parseTerminalCommand(value);
+          const suppliedKey = tokenKey(v1Req.token);
+          const matches = !!authenticatedKey && equalBytes(suppliedKey, authenticatedKey) && authorized();
+          suppliedKey.fill(0);
+          if (!matches || Number(v1Req.id) <= lastId) throw new Error("Device revoked or request replayed");
+          request = v1Req;
+        }
         refreshIdle();
         lastId = Number(request.id);
-        if (request.type === "events-open" || request.type === "events-close") { void events(request).catch(() => close()); return; }
         if (request.type !== "request") { terminal(request); return; }
         if (!allowedPath(request.method, request.path)) {
           reply({ type: "response", id: request.id, status: 403, body: { error: "This endpoint is unavailable through remote machine access", code: "remote-endpoint-denied" } }); return;
@@ -553,6 +808,7 @@ export function connectRemoteAccess(server: Server, config: Config): () => void 
   function close() {
     if (closed) return;
     closed = true; clearTimeout(retry); server.off("listening", startRelay); server.off("upgrade", upgrade);
+    mailbox?.closeAll();
     for (const active of peers) active.close();
     relay?.terminate(); relay = undefined;
     sockets.close();

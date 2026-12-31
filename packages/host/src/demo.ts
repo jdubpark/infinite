@@ -64,7 +64,7 @@ const RM_INPUT = { command: "rm -rf build", description: "Remove the stale build
 const turnHooks = () => {
   transcribe("user", request);
   hook({ hook_event_name: "UserPromptSubmit", prompt: request });
-  if (request.includes("drain-early")) chain = chain.then(() => drain({ url: hookUrl!, token: hookToken! })).catch(() => {});
+  if (request.includes("drain-early")) chain = chain.then(async () => { await drain({ url: hookUrl!, token: hookToken! }); }).catch(() => {});
   transcribe("assistant", [{ type: "text", text: "I will remove the stale build directory." }, { type: "tool_use", name: "Bash", input: RM_INPUT }]);
   hook({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: RM_INPUT, tool_use_id: "demo-1" });
 };

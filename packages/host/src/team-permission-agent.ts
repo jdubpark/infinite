@@ -16,10 +16,11 @@ import type { PermissionDeliverySource } from "./permission-delivery.js";
 import { memberTaskOf, permissionScratch, teamPermissionRequest, teamPermissionTarget, teamPermissionTask } from "./team-permission-adapter.js";
 import { activeMember, activeTeamRun, assignment, digest, livePermissionRecoveryStatuses, permissionPromptKey, terminalPermissionCoordinator, type TeamKernel, timestamp } from "./team-kernel.js";
 import type { SpriteMemberWork } from "./sprites/member-work.js";
-import type { Stored } from "./teams.js";
+import type { Stored, TeamServiceOptions } from "./teams.js";
 
 export type PermissionHost = TeamKernel & {
   readonly memberWork: Pick<SpriteMemberWork, "collect">;
+  readonly options?: TeamServiceOptions;
   prefixFor(run: TeamRun): TeamCommand | undefined;
   assertDelivery(stored: Stored): void;
   invalidatePermissionDecisions(stored: Stored, reason: string, fenceAgent?: boolean): Promise<boolean>;
@@ -68,9 +69,10 @@ const AGENT_RESULT_TEXT: Record<TeamPermissionAgentDecision["result"], string> =
   undeliverable: "The permission agent could not answer a provider request; it remains with the owner",
   stale: "A provider request changed or closed before it was answered; nothing was sent",
 };
-const agentResultEvent = (decision: TeamPermissionAgentDecision) => `${AGENT_RESULT_TEXT[decision.result]} (member ${decision.memberId}, ${decision.role}` +
-  `${decision.code ? `, code ${decision.code}` : ""}${decision.interruptClass ? `, class ${decision.interruptClass}` : ""}` +
-  `${decision.delivery === "uncertain" ? ", delivery unconfirmed and not repeated" : ""}).`;
+const UNCONFIRMED_TEXT = "The permission agent could not confirm whether its answer to a provider request was sent; it will not be repeated";
+const agentResultEvent = (decision: TeamPermissionAgentDecision) =>
+  `${decision.delivery === "uncertain" ? UNCONFIRMED_TEXT : AGENT_RESULT_TEXT[decision.result]} (member ${decision.memberId}, ${decision.role}` +
+  `${decision.code ? `, code ${decision.code}` : ""}${decision.interruptClass ? `, class ${decision.interruptClass}` : ""}).`;
 
 export class TeamPermissionAgent {
   readonly agentSwitched = new Set<string>();
@@ -131,6 +133,9 @@ export class TeamPermissionAgent {
     } catch { return false; }
   }
   protected coordinatorExclusion(stored: Stored) {
+    if (this.host.options?.audit && !this.host.options.audit.gate.allows("permission-reuse")) {
+      return "The audit gate currently holds autonomous permission reuse.";
+    }
     if (stored.run.relayApplied) return relayCoordinatorReason;
     return this.agentEligible(stored) ? coordinatorRetiredReason : undefined;
   }

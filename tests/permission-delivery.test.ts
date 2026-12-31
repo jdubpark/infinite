@@ -5,7 +5,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
-import { EvidenceDeliveryLedger, InteractivePermissionDelivery, permissionDeliveryModule, type PermissionDeliveryLedger } from "../packages/host/src/permission-delivery.js";
+import { PermissionJournal, permissionJournalModule } from "../packages/host/src/evidence/permission-journal.js";
+import type { EvidenceModule, EvidenceTx } from "../packages/host/src/evidence/types.js";
+import {
+  EvidenceDeliveryLedger, EvidenceDeliveryStore, InteractivePermissionDelivery, permissionDeliveryModule,
+  type AuditChainPort, type PermissionAuditAppendInput, type PermissionDeliveryLedger,
+} from "../packages/host/src/permission-delivery.js";
+import { HostPermissionPipeline } from "../packages/host/src/permission-pipeline.js";
 import type { PermissionInteractiveTarget, PermissionOutcome, PermissionPipeline, PermissionRequest } from "../packages/host/src/permission-agent-types.js";
 import { teamPermissionRequest, teamPermissionTarget, teamPermissionTask } from "../packages/host/src/team-permission-adapter.js";
 
@@ -366,4 +372,152 @@ test("a team member's task that changed while the request was decided withholds 
   assert.deepEqual(await target.check(), { ok: false, stale: false, reason: "The member's task changed after the request was read." });
   open = false;
   assert.deepEqual(await target.check(), { ok: false, stale: true, reason: "The permission dialog changed or closed." });
+});
+
+function journaled(root: string) {
+  const store = new EvidenceStore({ databasePath: evidenceDatabasePath(join(root, "state")), vaultKey: randomBytes(32) });
+  store.register(permissionJournalModule);
+  store.register(permissionDeliveryModule);
+  const journal = new PermissionJournal(store);
+  journal.appendDecision({
+    id: "decision-1", at: "2026-11-14T12:00:00.000Z", workspaceId: "workspace-one", projectId: "project-1", taskId: "run-1",
+    assignment: "run-1:implementer:a", sessionId: "session-1", provider: "codex", evidenceHash: "e".repeat(64),
+    action: { tool: "dialog", summary: "npm test" }, rules: [], tiers: [], verdict: "allow",
+  });
+  const audits: PermissionAuditAppendInput[] = [];
+  let failAudit = false;
+  const audit: AuditChainPort = {
+    appendInTx: (_tx, entry) => {
+      if (failAudit) throw new Error("The audit chain refused the entry.");
+      audits.push(entry);
+      return { seq: audits.length, hash: String(audits.length), prevHash: null, createdAt: "2026-11-14T12:00:00.000Z" };
+    },
+  };
+  const rows = () => store.read(db => ({
+    ledger: db.all<{ state: string; attempt: number }>("SELECT state, attempt FROM permission_delivery_requests").map(row => ({ ...row })),
+    journal: db.all<{ kind: string; request_id: string | null; attempt: number | null }>("SELECT kind, request_id, attempt FROM permission_deliveries ORDER BY seq")
+      .map(row => ({ ...row })),
+  }));
+  return { store, journal, audit, audits, rows, failAudit: (value: boolean) => { failAudit = value; } };
+}
+
+test("a version 1 delivery ledger migrates in place, and an unresolved intent from before the upgrade stays fenced", async () => {
+  const root = mkdtempSync(join(tmpdir(), "infinite-permission-delivery-"));
+  const path = evidenceDatabasePath(join(root, "state")), key = randomBytes(32);
+  const v1: EvidenceModule = {
+    name: "permission-delivery", version: 1, readVersion: 1,
+    migrate(tx: EvidenceTx) {
+      tx.exec("CREATE TABLE IF NOT EXISTS permission_delivery_requests (request_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, "
+        + "decision_id TEXT NOT NULL, state TEXT NOT NULL, at TEXT NOT NULL)");
+    },
+  };
+  try {
+    const old = new EvidenceStore({ databasePath: path, vaultKey: key });
+    old.register(v1);
+    old.write(tx => { tx.run("INSERT INTO permission_delivery_requests VALUES (?,?,?,?,?)", "session-1:7:abcd", "session-1", "decision-1", "intent", "2026-11-14T12:00:00.000Z"); });
+    old.close();
+
+    const store = new EvidenceStore({ databasePath: path, vaultKey: key });
+    store.register(permissionJournalModule);
+    store.register(permissionDeliveryModule);
+    assert.equal(store.status().modules["permission-delivery"], "ready");
+    const row = store.read(db => db.get<{ attempt: number; updated_at: string }>("SELECT attempt, updated_at FROM permission_delivery_requests"));
+    assert.deepEqual({ ...row }, { attempt: 1, updated_at: "2026-11-14T12:00:00.000Z" });
+    const deliveryStore = new EvidenceDeliveryStore({ store, journal: new PermissionJournal(store) });
+    assert.deepEqual(deliveryStore.get("session-1:7:abcd"), { decisionId: "decision-1", state: "intent", attempt: 1 });
+    const { pipeline, calls } = fakePipeline(allow());
+    const service = new InteractivePermissionDelivery({ pipeline: () => pipeline, store: deliveryStore });
+    const { target, answers } = fakeTarget();
+    const handled = await service.handle(target);
+    assert.deepEqual(handled, { handled: true, result: "undeliverable", decisionId: "decision-1", delivery: "uncertain" });
+    assert.equal(answers.length, 0);
+    assert.equal(calls.decide, 0);
+    store.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("an evidence delivery store refuses a journal that lives on another evidence store", () => {
+  const root = mkdtempSync(join(tmpdir(), "infinite-permission-delivery-"));
+  try {
+    const first = journaled(join(root, "a")), second = journaled(join(root, "b"));
+    assert.throws(() => new EvidenceDeliveryStore({ store: first.store, journal: second.journal }), TypeError);
+    first.store.close();
+    second.store.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("delivery intent and receipt each commit the ledger, journal and audit chain together, and a failed receipt commit reports no receipt", async () => {
+  const root = mkdtempSync(join(tmpdir(), "infinite-permission-delivery-"));
+  try {
+    const world = journaled(root);
+    const deliveryStore = new EvidenceDeliveryStore({ store: world.store, journal: world.journal, audit: world.audit });
+    const { pipeline } = fakePipeline(allow());
+    const service = new InteractivePermissionDelivery({ pipeline: () => pipeline, store: deliveryStore });
+    const delivered = fakeTarget();
+    delivered.target.answer = async () => {
+      assert.deepEqual(world.rows().ledger.map(row => row.state), ["intent"], "the intent is durable before any key is sent");
+      world.failAudit(true);
+      return "delivered";
+    };
+    const handled = await service.handle(delivered.target);
+    assert.deepEqual(handled, { handled: true, result: "undeliverable", decisionId: "decision-1", delivery: "uncertain" });
+    assert.deepEqual(world.rows(), {
+      ledger: [{ state: "intent", attempt: 1 }],
+      journal: [{ kind: "intent", request_id: "session-1:7:abcd", attempt: 1 }],
+    });
+    assert.deepEqual(world.audits.map(entry => entry.action), ["permission.delivery.intent"]);
+    assert.equal((service as unknown as { unknown: Set<string> }).unknown.has("session-1:7:abcd"), true, "the live process keeps the unknown latch");
+
+    world.failAudit(false);
+    const restarted = fakePipeline(allow());
+    const after = new InteractivePermissionDelivery({ pipeline: () => restarted.pipeline, store: deliveryStore });
+    const retry = fakeTarget();
+    assert.deepEqual(await after.handle(retry.target), { handled: true, result: "undeliverable", decisionId: "decision-1", delivery: "uncertain" });
+    assert.equal(retry.answers.length, 0, "an unresolved intent is never sent again after a restart");
+    assert.equal(restarted.calls.decide, 0);
+    world.store.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a confirmed refusal commits atomically and lets the open dialog be answered again as the next attempt", async () => {
+  const root = mkdtempSync(join(tmpdir(), "infinite-permission-delivery-"));
+  try {
+    const world = journaled(root);
+    const deliveryStore = new EvidenceDeliveryStore({ store: world.store, journal: world.journal, audit: world.audit });
+    const { pipeline } = fakePipeline(allow());
+    let now = 1_000_000;
+    const service = new InteractivePermissionDelivery({ pipeline: () => pipeline, store: deliveryStore, now: () => now });
+    const refused = fakeTarget({ answer: "refused", live: { ok: false, stale: false, reason: "A person holds input control of the session." } });
+    let checks = 0;
+    refused.target.check = async () => ++checks < 3 ? { ok: true, accept: 0, reject: 1 } : { ok: false, stale: false, reason: "A person holds input control of the session." };
+    assert.equal((await service.handle(refused.target)).handled, false);
+    now += 31_000;
+    const second = fakeTarget();
+    assert.deepEqual(await service.handle(second.target), { handled: true, result: "allowed", decisionId: "decision-1", delivery: "receipt" });
+    assert.deepEqual(world.rows(), {
+      ledger: [{ state: "receipt", attempt: 2 }],
+      journal: [
+        { kind: "intent", request_id: "session-1:7:abcd", attempt: 1 }, { kind: "refusal", request_id: "session-1:7:abcd", attempt: 1 },
+        { kind: "intent", request_id: "session-1:7:abcd", attempt: 2 }, { kind: "receipt", request_id: "session-1:7:abcd", attempt: 2 },
+      ],
+    });
+    assert.deepEqual(world.audits.map(entry => [entry.action, entry.detail.attempt]), [
+      ["permission.delivery.intent", 1], ["permission.delivery.refusal", 1], ["permission.delivery.intent", 2], ["permission.delivery.receipt", 2],
+    ]);
+    world.store.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a headless delivery event commits its journal row and audit entry together or not at all", () => {
+  const root = mkdtempSync(join(tmpdir(), "infinite-permission-delivery-"));
+  try {
+    const world = journaled(root);
+    const pipeline = new HostPermissionPipeline({ core: {} as never, journal: world.journal, delegation: {} as never, state: {} as never, audit: world.audit });
+    pipeline.recordDelivery("decision-1", "intent", "Headless allow returned to the session's hook.");
+    world.failAudit(true);
+    assert.throws(() => pipeline.recordDelivery("decision-1", "receipt"));
+    assert.deepEqual(world.journal.deliveries("decision-1").map(event => event.kind), ["intent"]);
+    assert.deepEqual(world.audits.map(entry => [entry.action, entry.actor, entry.detail.channel]), [["permission.delivery.intent", "host:permission-headless", "headless"]]);
+    world.store.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -1,0 +1,9 @@
+{"schemaVersion":1,"seq":1,"machine":"sprite-ownership","entity":"sess-0004","kind":"sprite.org-observed","source":"harness","payload":{"name":"spr-0004","present":false}}
+{"schemaVersion":1,"seq":2,"machine":"sprite-ownership","entity":"sess-0004","kind":"sprite.lock","source":"product","payload":{"attempt":1,"held":true}}
+{"schemaVersion":1,"seq":3,"machine":"sprite-ownership","entity":"sess-0004","kind":"sprite.answering","source":"product","payload":{"answering":false,"attempt":1}}
+{"schemaVersion":1,"seq":4,"machine":"sprite-ownership","entity":"sess-0004","kind":"sprite.census","source":"product","payload":{"attempt":1,"basis":"absent","boot":"boot-1","born":"born-1","gone":true,"pid":1004}}
+{"schemaVersion":1,"seq":5,"machine":"sprite-ownership","entity":"sess-0004","kind":"sprite.lookup","source":"product","payload":{"attempt":1,"name":"spr-0004","result":"absent"}}
+{"schemaVersion":1,"seq":6,"machine":"sprite-ownership","entity":"sess-0004","kind":"sprite.absent-confirmed","source":"product","payload":{"attempt":1,"name":"spr-0004"}}
+{"schemaVersion":1,"seq":7,"machine":"sprite-ownership","entity":"sess-0004","kind":"sprite.absent-recorded","source":"product","payload":{"name":"spr-0004"}}
+{"schemaVersion":1,"seq":8,"machine":"sprite-ownership","entity":"sess-0004","kind":"sprite.recover-exit","source":"product","payload":{"attempt":1,"reason":"absent"}}
+{"schemaVersion":1,"seq":9,"machine":"sprite-ownership","entity":"sess-0004","kind":"sprite.unlock","source":"product","payload":{"attempt":1}}

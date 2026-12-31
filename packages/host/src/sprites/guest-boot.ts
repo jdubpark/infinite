@@ -74,8 +74,9 @@ export class SpriteLockdownError extends TeamError {
 type Commands = Pick<SpritesApi, "exec" | "openExec">;
 
 async function protect(api: Pick<Commands, "exec">, name: string, argv: string[], signal?: AbortSignal, recheck = false) {
+  signal?.throwIfAborted();
   const env = { ...bootRoot.env, INFINITE_SPRITE_RECHECK: recheck ? "1" : "0" };
-  const result = await retrySprite(() => api.exec(name, { ...bootRoot, argv, env, timeoutMs: 30_000, signal })).catch(error => {
+  const result = await retrySprite(() => api.exec(name, { ...bootRoot, argv, env, timeoutMs: 30_000, signal }), false, signal).catch(error => {
     signal?.throwIfAborted();
     throw new SpriteLockdownError(undefined, error instanceof SpritesHttpError && error.status === 404);
   });
@@ -88,15 +89,30 @@ export async function lockMember(api: Pick<Commands, "exec">, name: string, user
   await protect(api, name, [...lockdownCommand(user), "fork"], signal, recheck);
 }
 
-export async function unlockFork(api: SpritesApi, name: string, user: SpriteUser) {
-  await lockMember(api, name, user, undefined, false);
-  await protect(api, name, homeCommand("open", user));
+export async function unlockFork(api: SpritesApi, name: string, user: SpriteUser, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  await lockMember(api, name, user, signal, false);
+  await protect(api, name, homeCommand("open", user), signal);
 }
 
-export function memberCommands(api: Commands, name: string, user: SpriteUser | undefined, stopping?: () => boolean): Commands {
+export function memberCommands(
+  api: Commands,
+  name: string,
+  user: SpriteUser | undefined,
+  stopping?: () => boolean,
+  onLockdown?: (passed: boolean) => void,
+): Commands {
   async function guard(target: string, input: { user?: string; signal?: AbortSignal }) {
     if (target !== name || stopping?.()) throw new SpriteLockdownError();
-    if (input.user !== "root") await lockMember(api, name, user, input.signal);
+    if (input.user !== "root") {
+      try {
+        await lockMember(api, name, user, input.signal);
+        onLockdown?.(true);
+      } catch (error) {
+        onLockdown?.(false);
+        throw error;
+      }
+    }
     if (stopping?.()) throw new SpriteLockdownError();
   }
   return {

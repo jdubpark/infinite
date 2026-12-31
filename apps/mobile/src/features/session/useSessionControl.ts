@@ -3,6 +3,7 @@ import { useFocusEffect } from "expo-router";
 import { inForeground, onForegroundChange } from "../../api/foreground";
 import {
   api,
+  connectionCredentialKey,
   ControlRefusal,
   type Connection,
   type ControlLease,
@@ -282,7 +283,7 @@ class SessionControl {
 
 const controls = new Map<string, SessionControl>();
 function controlFor(connection: Connection, id: string) {
-  const key = `${connection.url}\n${connection.token}\n${id}`;
+  const key = `${connection.url}\n${connectionCredentialKey(connection)}\n${id}`;
   let control = controls.get(key);
   if (!control) {
     control = new SessionControl(connection, id, () => {

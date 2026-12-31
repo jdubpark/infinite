@@ -395,4 +395,319 @@ final class TransportSafetyTests: XCTestCase {
         }
         XCTFail("Timed out waiting for condition")
     }
+
+    private func loadVectorJSON(_ filename: String) throws -> JSON {
+        let here = URL(fileURLWithPath: #filePath)
+        let repoRoot = here
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let file = repoRoot
+            .appendingPathComponent("packages")
+            .appendingPathComponent("remote")
+            .appendingPathComponent("test-vectors")
+            .appendingPathComponent(filename)
+        return try JSON.parse(Data(contentsOf: file))
+    }
+
+    func testRemoteV2GoldenAndNegativeVectors() throws {
+        let root = try loadVectorJSON("remote-v2.vectors.json")
+        let golden = try XCTUnwrap(root["positive"].array.first)
+        let machineID = golden["machineId"].string
+        let deviceID = golden["deviceId"].string
+        let hostSeed = golden["hostPrivateKeySeed"].string
+        let hostPub = golden["hostPublicKey"].string
+        let deviceSeed = golden["devicePrivateKeySeed"].string
+        let devicePub = golden["devicePublicKey"].string
+        let clientEphPriv = try XCTUnwrap(Data(lowerHex: golden["clientEphemeralPriv"].string))
+        let serverEphPriv = try XCTUnwrap(Data(lowerHex: golden["serverEphemeralPriv"].string))
+        let clientNonce = try XCTUnwrap(Data(lowerHex: golden["clientNonce"].string))
+        let serverNonce = try XCTUnwrap(Data(lowerHex: golden["serverNonce"].string))
+
+        let auth = RemoteAuthV2(deviceID: deviceID, privateKeySeed: deviceSeed, publicKey: devicePub, hostPublicKey: hostPub)
+        let clientHandshake = try RemoteHandshakeV2(auth: auth, machineID: machineID, ephemeralPrivateKey: clientEphPriv, clientNonce: clientNonce)
+        XCTAssertEqual(clientHandshake.hello["clientEphemeralPub"].string, golden["clientEphemeralPub"].string)
+
+        let serverHandshake = try RemoteServerHandshakeV2(
+            clientHello: clientHandshake.hello,
+            machineID: machineID,
+            hostPrivateKeySeed: hostSeed,
+            hostPublicKey: hostPub,
+            devicePublicKey: devicePub,
+            ephemeralPrivateKey: serverEphPriv,
+            serverNonce: serverNonce
+        )
+        XCTAssertEqual(serverHandshake.transcriptHash.hex, golden["transcriptHash"].string)
+        XCTAssertEqual(serverHandshake.welcome["serverEphemeralPub"].string, golden["serverEphemeralPub"].string)
+        let serverSignInput = RemoteHandshakeV2.signInput(role: "server-sig", transcriptHashHex: serverHandshake.transcriptHash.hex)
+        XCTAssertTrue(Ed25519KeyValidation.verifySignature(serverHandshake.welcome["serverSig"].string, message: serverSignInput, publicKeyHex: hostPub))
+        XCTAssertTrue(Ed25519KeyValidation.verifySignature(golden["serverSig"].string, message: serverSignInput, publicKeyHex: hostPub))
+
+        let clientResult = try clientHandshake.accept(serverHandshake.welcome)
+        XCTAssertEqual(clientResult.transcriptHash.hex, golden["transcriptHash"].string)
+        XCTAssertEqual(clientResult.x25519Shared.hex, golden["x25519Shared"].string)
+        XCTAssertEqual(clientResult.clientWriteKey.hex, golden["clientWriteKey"].string)
+        XCTAssertEqual(clientResult.serverWriteKey.hex, golden["serverWriteKey"].string)
+        let clientSignInput = RemoteHandshakeV2.signInput(role: "client-sig", transcriptHashHex: clientResult.transcriptHash.hex)
+        XCTAssertTrue(Ed25519KeyValidation.verifySignature(clientResult.auth["clientSig"].string, message: clientSignInput, publicKeyHex: devicePub))
+        XCTAssertTrue(Ed25519KeyValidation.verifySignature(golden["clientSig"].string, message: clientSignInput, publicKeyHex: devicePub))
+
+        var clientCipher = clientResult.cipher
+        var serverCipher = try serverHandshake.acceptAuth(clientResult.auth)
+
+        let frames = golden["frames"].array
+        let c2sFrame: JSON = .object([
+            "type": .string("ciphertext"),
+            "seq": .number(0),
+            "data": .string(frames[0]["ciphertextHex"].string),
+        ])
+        let openedClient = try serverCipher.open(c2sFrame)
+        XCTAssertEqual(openedClient, frames[0]["plaintext"])
+
+        let s2cFrame: JSON = .object([
+            "type": .string("ciphertext"),
+            "seq": .number(0),
+            "data": .string(frames[1]["ciphertextHex"].string),
+        ])
+        let openedServer = try clientCipher.open(s2cFrame)
+        XCTAssertEqual(openedServer, frames[1]["plaintext"])
+
+        let makeFreshChannels = { () throws -> (client: RemoteCipher, server: RemoteCipher) in
+            let ch = try RemoteHandshakeV2(auth: auth, machineID: machineID, ephemeralPrivateKey: clientEphPriv, clientNonce: clientNonce)
+            let sh = try RemoteServerHandshakeV2(
+                clientHello: ch.hello,
+                machineID: machineID,
+                hostPrivateKeySeed: hostSeed,
+                hostPublicKey: hostPub,
+                devicePublicKey: devicePub,
+                ephemeralPrivateKey: serverEphPriv,
+                serverNonce: serverNonce
+            )
+            let clientRes = try ch.accept(sh.welcome)
+            let serverRes = try sh.acceptAuth(clientRes.auth)
+            return (clientRes.cipher, serverRes)
+        }
+
+        let insertionOrder = [
+            #"{"type":"request","id":"1","method":"GET","path":"/api/me"}"#,
+            #"{"type":"response","id":"1","status":200,"body":{"role":"owner"}}"#
+        ]
+        let sortedOrder = [
+            #"{"id":"1","method":"GET","path":"/api/me","type":"request"}"#,
+            #"{"body":{"role":"owner"},"id":"1","status":200,"type":"response"}"#
+        ]
+        for index in insertionOrder.indices {
+            let channels = try makeFreshChannels()
+            let sender = index == 0 ? channels.client : channels.server
+            let receiver = index == 0 ? channels.server : channels.client
+            var vectorSender = sender, vectorReceiver = receiver
+            let plaintext = frames[index]["plaintext"]
+            let vectorFrame = try vectorSender.sealRaw(Data(insertionOrder[index].utf8))
+            XCTAssertEqual(vectorFrame["seq"], .number(0))
+            XCTAssertEqual(vectorFrame["data"], frames[index]["ciphertextHex"])
+            XCTAssertEqual(try vectorReceiver.open(vectorFrame), plaintext)
+
+            var swiftSender = sender, rawSender = sender, swiftReceiver = receiver
+            let sortedBytes = try plaintext.data()
+            XCTAssertEqual(sortedBytes, Data(sortedOrder[index].utf8))
+            let swiftFrame = try swiftSender.seal(plaintext)
+            XCTAssertEqual(swiftFrame, try rawSender.sealRaw(sortedBytes))
+            XCTAssertNotEqual(swiftFrame["data"], vectorFrame["data"])
+            XCTAssertEqual(try swiftReceiver.open(swiftFrame), plaintext)
+        }
+
+        let negatives = root["negative"].array
+        XCTAssertEqual(negatives.count, 11)
+        var coveredIDs = Set<String>()
+        for entry in negatives {
+            let id = entry["id"].string
+            coveredIDs.insert(id)
+            switch id {
+            case "neg-malformed-extra-key":
+                var extraHello = clientHandshake.hello.object
+                extraHello["extra"] = .number(1)
+                XCTAssertThrowsError(try RemoteServerHandshakeV2(
+                    clientHello: .object(extraHello),
+                    machineID: machineID,
+                    hostPrivateKeySeed: hostSeed,
+                    hostPublicKey: hostPub,
+                    devicePublicKey: devicePub,
+                    ephemeralPrivateKey: serverEphPriv,
+                    serverNonce: serverNonce
+                ))
+                var extraWelcome = serverHandshake.welcome.object
+                extraWelcome["extra"] = .number(1)
+                XCTAssertThrowsError(try clientHandshake.accept(.object(extraWelcome)))
+                var extraFrame = c2sFrame.object
+                extraFrame["extra"] = .number(1)
+                var fresh = try makeFreshChannels()
+                XCTAssertThrowsError(try fresh.server.open(.object(extraFrame)))
+            case "neg-uppercase-uuid-or-hex":
+                var upperHello = clientHandshake.hello.object
+                upperHello["machineId"] = .string(machineID.uppercased())
+                XCTAssertThrowsError(try RemoteServerHandshakeV2(
+                    clientHello: .object(upperHello),
+                    machineID: machineID,
+                    hostPrivateKeySeed: hostSeed,
+                    hostPublicKey: hostPub,
+                    devicePublicKey: devicePub,
+                    ephemeralPrivateKey: serverEphPriv,
+                    serverNonce: serverNonce
+                ))
+                var upperFrame = c2sFrame.object
+                upperFrame["data"] = .string(frames[0]["ciphertextHex"].string.uppercased())
+                var fresh = try makeFreshChannels()
+                XCTAssertThrowsError(try fresh.server.open(.object(upperFrame)))
+            case "neg-wrong-machine-id":
+                var wrongMachineWelcome = serverHandshake.welcome.object
+                wrongMachineWelcome["machineId"] = .string("99999999-9a3b-4d7e-8c12-5f6a7b8c9d0e")
+                XCTAssertThrowsError(try clientHandshake.accept(.object(wrongMachineWelcome)))
+            case "neg-role-swapped-signature":
+                let devicePriv = try Curve25519.Signing.PrivateKey(rawRepresentation: try XCTUnwrap(Data(lowerHex: deviceSeed)))
+                let swappedSig = try devicePriv.signature(for: RemoteHandshakeV2.signInput(role: "server-sig", transcriptHashHex: serverHandshake.transcriptHash.hex)).hex
+                XCTAssertThrowsError(try serverHandshake.acceptAuth(.object(["type": .string("auth"), "version": .number(2), "clientSig": .string(swappedSig)])))
+            case "neg-low-order-x25519":
+                for lowPub in entry["lowOrderPublicKeys"].array {
+                    var badHello = clientHandshake.hello.object
+                    badHello["clientEphemeralPub"] = lowPub
+                    XCTAssertThrowsError(try RemoteServerHandshakeV2(
+                        clientHello: .object(badHello),
+                        machineID: machineID,
+                        hostPrivateKeySeed: hostSeed,
+                        hostPublicKey: hostPub,
+                        devicePublicKey: devicePub,
+                        ephemeralPrivateKey: serverEphPriv,
+                        serverNonce: serverNonce
+                    ))
+                }
+            case "neg-small-order-ed25519":
+                for badKey in entry["invalidPublicKeys"].array {
+                    XCTAssertFalse(Ed25519KeyValidation.isValidPublicKey(badKey.string))
+                }
+            case "neg-frame-replay":
+                var fresh = try makeFreshChannels()
+                _ = try fresh.server.open(c2sFrame)
+                XCTAssertThrowsError(try fresh.server.open(c2sFrame))
+            case "neg-sequence-gap":
+                var fresh = try makeFreshChannels()
+                XCTAssertThrowsError(try fresh.server.open(.object(["type": .string("ciphertext"), "seq": .number(1), "data": .string(frames[0]["ciphertextHex"].string)])))
+            case "neg-direction-reflection":
+                var fresh = try makeFreshChannels()
+                XCTAssertThrowsError(try fresh.client.open(c2sFrame))
+            case "neg-version-downgrade":
+                XCTAssertThrowsError(try clientHandshake.accept(entry["v1Welcome"]))
+                let refusal = try XCTUnwrap(RemoteRefusal.parse(.object(["type": .string("refused"), "version": .number(2), "reason": .string("downgrade-refused")])))
+                XCTAssertEqual(refusal.desktopError().code, "downgrade-refused")
+                let v1Refusal = try XCTUnwrap(RemoteRefusal.parse(.object(["type": .string("refused"), "version": .number(1)])))
+                XCTAssertEqual(v1Refusal.desktopError().code, "device-refused")
+            case "neg-inner-token-forbidden":
+                let forbiddenPayload = entry["forbiddenInnerRequest"]
+                XCTAssertNotEqual(forbiddenPayload, .null)
+                XCTAssertFalse(forbiddenPayload["token"].string.isEmpty)
+                var fresh = try makeFreshChannels()
+                let sealedForbidden = try fresh.client.seal(forbiddenPayload)
+                let openedForbidden = try fresh.server.open(sealedForbidden)
+                XCTAssertThrowsError(try RemoteCipher.validateV2InnerPayload(openedForbidden))
+            default:
+                XCTFail("Unhandled negative vector id: \(id)")
+            }
+        }
+        XCTAssertEqual(coveredIDs.count, 11)
+    }
+
+    func testEnrollV1VectorsAndQrValidation() throws {
+        let root = try loadVectorJSON("enroll-v1.vectors.json")
+        let golden = try XCTUnwrap(root["positive"].array.first)
+        let sessionSecret = golden["sessionSecret"].string
+        let authPriv = try XCTUnwrap(Data(lowerHex: golden["authorizerEphemeralPriv"].string))
+        let targetPriv = try XCTUnwrap(Data(lowerHex: golden["targetEphemeralPriv"].string))
+        let authPub = golden["authorizerEphemeralPub"].string
+        let targetPub = golden["targetEphemeralPub"].string
+
+        let sessionID = try EnrollmentCrypto.deriveSessionID(sessionSecret: sessionSecret)
+        XCTAssertEqual(sessionID, golden["sessionId"].string)
+
+        let fromAuthorizer = try EnrollmentCrypto.deriveKeys(sessionSecret: sessionSecret, ownEphemeralPrivateKey: authPriv, peerEphemeralPublicKey: targetPub)
+        let fromTarget = try EnrollmentCrypto.deriveKeys(sessionSecret: sessionSecret, ownEphemeralPrivateKey: targetPriv, peerEphemeralPublicKey: authPub)
+        XCTAssertEqual(fromAuthorizer, fromTarget)
+        XCTAssertEqual(fromAuthorizer.enrollShared.hex, golden["enrollShared"].string)
+        XCTAssertEqual(fromAuthorizer.sasInput.hex, golden["sasInput"].string)
+        XCTAssertEqual(fromAuthorizer.sasCode, golden["sasCode"].string)
+        XCTAssertEqual(fromAuthorizer.enrollPairKey.hex, golden["enrollPairKey"].string)
+
+        let transcriptHash = try EnrollmentCrypto.computeTranscriptHash(
+            sessionID: sessionID,
+            authorizerEphemeralPub: authPub,
+            targetEphemeralPub: targetPub,
+            devicePublicKey: golden["devicePublicKey"].string,
+            sasInput: fromTarget.sasInput,
+            sessionSecret: sessionSecret
+        )
+        XCTAssertEqual(transcriptHash, golden["enrollTranscriptHash"].string)
+
+        let proofSig = try EnrollmentCrypto.signDeviceProof(
+            devicePrivateKeySeed: golden["devicePrivateKeySeed"].string,
+            sessionID: sessionID,
+            authorizerEphemeralPub: authPub,
+            targetEphemeralPub: targetPub,
+            devicePublicKey: golden["devicePublicKey"].string
+        )
+        XCTAssertTrue(EnrollmentCrypto.verifyDeviceProof(
+            devicePublicKey: golden["devicePublicKey"].string,
+            sessionID: sessionID,
+            authorizerEphemeralPub: authPub,
+            targetEphemeralPub: targetPub,
+            deviceProofSig: golden["deviceProofSig"].string
+        ))
+        XCTAssertTrue(EnrollmentCrypto.verifyDeviceProof(
+            devicePublicKey: golden["devicePublicKey"].string,
+            sessionID: sessionID,
+            authorizerEphemeralPub: authPub,
+            targetEphemeralPub: targetPub,
+            deviceProofSig: proofSig
+        ))
+
+        let commitSig = try EnrollmentCrypto.signTargetCommit(
+            devicePrivateKeySeed: golden["devicePrivateKeySeed"].string,
+            ticketID: golden["ticketId"].string,
+            machineID: golden["machineId"].string,
+            hostPublicKey: golden["hostPublicKey"].string,
+            deviceID: golden["deviceId"].string,
+            role: golden["role"].string,
+            transcriptHash: transcriptHash
+        )
+        XCTAssertTrue(EnrollmentCrypto.verifyTargetCommit(
+            devicePublicKey: golden["devicePublicKey"].string,
+            ticketID: golden["ticketId"].string,
+            machineID: golden["machineId"].string,
+            hostPublicKey: golden["hostPublicKey"].string,
+            deviceID: golden["deviceId"].string,
+            role: golden["role"].string,
+            transcriptHash: transcriptHash,
+            targetCommitSig: golden["targetCommitSig"].string
+        ))
+        XCTAssertTrue(EnrollmentCrypto.verifyTargetCommit(
+            devicePublicKey: golden["devicePublicKey"].string,
+            ticketID: golden["ticketId"].string,
+            machineID: golden["machineId"].string,
+            hostPublicKey: golden["hostPublicKey"].string,
+            deviceID: golden["deviceId"].string,
+            role: golden["role"].string,
+            transcriptHash: transcriptHash,
+            targetCommitSig: commitSig
+        ))
+
+        let parsedQR = try EnrollmentQR.parse(golden["qrUri"].string)
+        XCTAssertEqual(parsedQR.authorizerEphemeralPub, authPub)
+        XCTAssertEqual(parsedQR.sessionSecret, sessionSecret)
+        XCTAssertEqual(parsedQR.machineID, golden["machineId"].string)
+        XCTAssertEqual(parsedQR.url, "https://relay.example.com")
+        XCTAssertTrue(parsedQR.relayed)
+
+        for item in root["negativeQrUris"].array {
+            XCTAssertThrowsError(try EnrollmentQR.parse(item["uri"].string), item["id"].string)
+        }
+    }
 }

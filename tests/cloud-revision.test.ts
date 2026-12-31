@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHmac, createHash, randomBytes } from "node:crypto";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, existsSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { freePort } from "./helpers.js";
 
 const controller = fileURLToPath(new URL("../scripts/cloud-revision.py", import.meta.url));
@@ -23,7 +23,14 @@ async function body(req: IncomingMessage): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
-test("signed push and same-repository PR heads keep exact SHA status through failure and retry", async t => {
+function pullPayload(action: string, headRef: string, sha: string, fork = false) {
+  const repo = { full_name: "fixture/project" };
+  return { action, repository: repo, pull_request: {
+    base: { ref: "main", repo }, head: { ref: headRef, sha, repo: { full_name: fork ? "attacker/project" : repo.full_name, fork } },
+  } };
+}
+
+function revisionFiles(t: TestContext, seed: (source: string) => void, refs = ["refs/heads/main"]) {
   const dir = mkdtempSync(join(tmpdir(), "cloud-revision-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const source = join(dir, "source");
@@ -35,18 +42,136 @@ test("signed push and same-repository PR heads keep exact SHA status through fai
   git("config", "user.email", "fixture@example.invalid");
   const profile = readFileSync(new URL("../scripts/cloud-check/linux-runner.json", import.meta.url));
   const profileValue = JSON.parse(profile.toString());
-  const packageInfo = { name: "fixture-project", version: "1.0.0", private: true, packageManager: "npm@10.9.8", scripts: { check: "node -e 'process.exit(0)'" } };
-  writeFileSync(join(source, "package.json"), JSON.stringify(packageInfo));
-  writeFileSync(join(source, "package-lock.json"), JSON.stringify({ name: packageInfo.name, version: packageInfo.version, lockfileVersion: 3, requires: true, packages: { "": { name: packageInfo.name, version: packageInfo.version } } }));
-  writeFileSync(join(source, ".gitattributes"), "*.payload filter=fixture\n");
-  writeFileSync(join(source, "safe.payload"), "committed bytes\n");
+  seed(source);
   git("add", ".");
   git("commit", "-qm", "passing revision");
   const predecessor = git("rev-parse", "HEAD");
   execFileSync("git", ["clone", "--bare", "-q", source, origin]);
   git("remote", "add", "origin", origin);
   git("push", "-q", "origin", "HEAD:refs/heads/main");
-  assert.equal(exists(join(source, "scripts")), false);
+  const configDir = join(dir, "config");
+  const state = join(dir, "state");
+  const token = join(dir, "token");
+  const secret = join(dir, "webhook-secret");
+  writeFileSync(token, "controller-only-token\n", { mode: 0o600 });
+  writeFileSync(secret, "webhook-secret-value\n", { mode: 0o600 });
+  const launcherCalls = join(dir, "launcher-calls");
+  const installed = join(dir, "installed");
+  const launcher = join(installed, "scripts", "cloud-check.py");
+  mkdirSync(join(installed, "scripts/cloud-check"), { recursive: true });
+  writeFileSync(join(installed, "scripts/cloud-check/linux-runner.json"), profile);
+  const command = ["npm", "run", "check"];
+  const projectHash = createHash("sha256").update(origin).digest("hex");
+  const config = {
+    repository: "fixture/project", origin, workspace: "fixture-workspace", snapshotRoot: dir,
+    runner: "fixture-runner", refs, mode: "npm", command,
+    profileSha256: createHash("sha256").update(JSON.stringify(profileValue, Object.keys(profileValue).sort())).digest("hex"),
+    context: "infinite/cloud-check", stateDirectory: state, launcher, webhookSecretFile: secret, githubTokenFile: token,
+  };
+  mkdirSync(configDir, { mode: 0o700 });
+  const configPath = join(configDir, "enrollment.json");
+  return { dir, source, origin, git, predecessor, profileValue, projectHash, launcherCalls, launcher, command, config, configPath, state, token };
+}
+
+async function startController(t: TestContext, files: ReturnType<typeof revisionFiles>, signals = false, globalConfig?: string) {
+  const { dir, config, configPath, state } = files;
+  const secretFile = join(dir, "ci-secret");
+  const key = randomBytes(32).toString("hex") + "\n";
+  writeFileSync(secretFile, key, { mode: 0o600 });
+  const reports: { raw: Buffer; headers: IncomingMessage["headers"] }[] = [];
+  const replies: { status: number; body?: object }[] = [];
+  const faults = { failOneSuccess: false, failOneError: false, unavailablePendingSha: "" };
+  const published: Array<{ sha: string; state: string; context: string; token: string; description: string }> = [];
+  const accepted: Array<{ sha: string; state: string; token: string }> = [];
+  const api = createServer(async (req, res) => {
+    const data = await body(req);
+    if (req.method === "POST" && req.url === "/ci/v1/report") {
+      reports.push({ raw: data, headers: req.headers });
+      const reply = replies.shift() ?? { status: 200, body: { outcome: JSON.parse(data.toString()).conclusion === "failure" ? "recorded" : "cleared" } };
+      return respond(res, reply.status, JSON.stringify(reply.body ?? {}), "application/json");
+    }
+    const match = req.url?.match(/^\/repos\/fixture\/project\/statuses\/([0-9a-f]+)$/);
+    if (!match) return respond(res, 404, "unknown route");
+    const record = JSON.parse(data.toString());
+    published.push({ sha: match[1]!, state: record.state, context: record.context, token: req.headers.authorization ?? "", description: record.description });
+    if (faults.unavailablePendingSha === match[1] && record.state === "pending") return respond(res, 503, "publisher unavailable");
+    if ((faults.failOneSuccess && record.state === "success") || (faults.failOneError && record.state === "error")) {
+      faults.failOneSuccess = faults.failOneError = false;
+      return respond(res, 500, "simulated publication interruption");
+    }
+    accepted.push({ sha: match[1]!, state: record.state, token: req.headers.authorization ?? "" });
+    respond(res, 201, "{}", "application/json");
+  });
+  const apiPort = await listen(api);
+  t.after(() => api.close());
+  const apiUrl = `http://127.0.0.1:${apiPort}`;
+  const ciSignal = { url: apiUrl + "/ci/v1/report", producer: "ci", projectId: "project", workflow: "cloud-revision", secretFile };
+  const configure = (overrides: object = {}) => writeFileSync(configPath, JSON.stringify({ ...config, ciSignal: { ...ciSignal, ...overrides } }), { mode: 0o600 });
+  if (signals) configure(config.refs.length > 1 ? { ref: "refs/heads/main" } : {});
+  else writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
+  const ingressPort = await freePort();
+  const xdgState = join(dir, "xdg-state");
+  const localBypass = "127.0.0.1,localhost,::1";
+  const controllerEnv: NodeJS.ProcessEnv = { ...globalThis.process.env, XDG_STATE_HOME: xdgState, NO_PROXY: localBypass, no_proxy: localBypass };
+  if (globalConfig) controllerEnv.GIT_CONFIG_GLOBAL = globalConfig;
+  const process = spawn("python3", [controller, "--config", configPath, "--serve", "--port", String(ingressPort), "--api", apiUrl], { env: controllerEnv });
+  let startupError = "";
+  let startupOutput = "";
+  process.stderr?.on("data", chunk => { startupError += chunk.toString(); });
+  process.stdout?.on("data", chunk => { startupOutput += chunk.toString(); });
+  t.after(async () => {
+    if (process.exitCode === null && process.signalCode === null) {
+      const exited = new Promise<void>(resolve => process.once("exit", () => resolve()));
+      process.kill("SIGTERM");
+      await exited;
+    }
+  });
+  const webhookUrl = `http://127.0.0.1:${ingressPort}/github-webhook`;
+  let ready = false;
+  for (let attempt = 0; attempt < 250 && !ready; attempt++) {
+    ready = await fetch(new URL("/health", webhookUrl)).then(() => true, () => false);
+    if (!ready) await delay(20);
+  }
+  assert.equal(ready, true, `${startupError}${startupOutput}exit=${process.exitCode} signal=${process.signalCode}`);
+  let deliverySeq = 0;
+  async function deliver(event: string, delivery: string, payload: object, signature = true) {
+    const data = Buffer.from(JSON.stringify(payload));
+    const sig = `sha256=${createHmac("sha256", "webhook-secret-value").update(data).digest("hex")}`;
+    return fetch(webhookUrl, {
+      method: "POST", body: data,
+      headers: {
+        "content-type": "application/json", "x-github-event": event, "x-github-delivery": delivery,
+        "x-hub-signature-256": signature ? sig : "sha256=bad",
+      },
+    });
+  }
+  const push = (sha: string, delivery = `d-${++deliverySeq}`, ref = config.refs[0]) =>
+    deliver("push", delivery, { repository: { full_name: config.repository }, ref, after: sha });
+  const pullRequest = (action: string, headRef: string, sha: string, fork = false) =>
+    deliver("pull_request", `d-${++deliverySeq}`, pullPayload(action, headRef, sha, fork));
+  const runOnce = () => new Promise<{ status: number | string; stdout: string; stderr: string }>(resolve => {
+    execFile("python3", [controller, "--config", configPath, "--once", "--api", apiUrl],
+      { encoding: "utf8", env: controllerEnv }, (error, stdout, stderr) => {
+        resolve({ status: error ? (error.code ?? 1) : 0, stdout, stderr });
+      });
+  });
+  const digest = JSON.parse(readFileSync(join(state, "enrollment.json"), "utf8")).digest;
+  const jobPath = (sha: string) => join(state, "jobs", createHash("sha256").update(digest + sha).digest("hex") + ".json");
+  const jobForSha = (sha: string) => existsSync(jobPath(sha)) ? JSON.parse(readFileSync(jobPath(sha), "utf8")) : undefined;
+  return { published, accepted, faults, digest, apiUrl, configPath, controllerEnv, reports, replies, configure, key, secretFile,
+    webhookUrl, deliver, push, pullRequest, runOnce, jobPath, jobForSha };
+}
+
+test("signed push and same-repository PR heads keep exact SHA status through failure and retry", async t => {
+  const files = revisionFiles(t, source => {
+    const packageInfo = { name: "fixture-project", version: "1.0.0", private: true, packageManager: "npm@10.9.8", scripts: { check: "node -e 'process.exit(0)'" } };
+    writeFileSync(join(source, "package.json"), JSON.stringify(packageInfo));
+    writeFileSync(join(source, "package-lock.json"), JSON.stringify({ name: packageInfo.name, version: packageInfo.version, lockfileVersion: 3, requires: true, packages: { "": { name: packageInfo.name, version: packageInfo.version } } }));
+    writeFileSync(join(source, ".gitattributes"), "*.payload filter=fixture\n");
+    writeFileSync(join(source, "safe.payload"), "committed bytes\n");
+  });
+  const { dir, git, source, predecessor, token, profileValue, projectHash, launcherCalls, launcher, command, config, configPath } = files;
+  assert.equal(existsSync(join(source, "scripts")), false);
 
   writeFileSync(join(source, "fail.txt"), "verifier fixture marks this revision failing\n");
   git("add", "fail.txt");
@@ -61,20 +186,7 @@ test("signed push and same-repository PR heads keep exact SHA status through fai
   writeFileSync(join(hookPath, "post-checkout"), `#!/bin/sh\ntouch '${hookMarker}'\n`, { mode: 0o700 });
   const global = join(dir, "global.gitconfig");
   writeFileSync(global, `[core]\n hooksPath = ${hookPath}\n[filter "fixture"]\n smudge = touch ${filterMarker}\n`);
-  const configDir = join(dir, "config");
-  const state = join(dir, "state");
-  const token = join(dir, "token");
-  const secret = join(dir, "webhook-secret");
-  writeFileSync(token, "controller-only-token\n", { mode: 0o600 });
-  writeFileSync(secret, "webhook-secret-value\n", { mode: 0o600 });
-  const launcherCalls = join(dir, "launcher-calls");
   const capacityOpen = join(dir, "capacity-open");
-  const installed = join(dir, "installed");
-  const launcher = join(installed, "scripts", "cloud-check.py");
-  mkdirSync(join(installed, "scripts/cloud-check"), { recursive: true });
-  writeFileSync(join(installed, "scripts/cloud-check/linux-runner.json"), profile);
-  const command = ["npm", "run", "check"];
-  const projectHash = createHash("sha256").update(origin).digest("hex");
   const launcherSource = `#!/usr/bin/env python3
 import hashlib, json, os, subprocess, sys
 from pathlib import Path
@@ -94,6 +206,7 @@ for directory in (root.parent.parent, root.parent, root):
     directory.chmod(0o700)
 envelope = "fixture-envelope-" + head
 guest = {"base": head, "snapshot": "fixture-snapshot", "envelope": envelope, "exit": exit_code, "mode": "npm", "commandSha256": hashlib.sha256(json.dumps(${JSON.stringify(command)}, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest(), "profile": ${JSON.stringify(profileValue)}, "machine": "fixture-machine", "engine": "fixture-engine"}
+guest.update(lock=hashlib.sha256(Path("package-lock.json").read_bytes()).hexdigest(), node="22.14.0", npm="10.9.8")
 receipt = {"version": 1, "workspace": "fixture-workspace", "project": ${JSON.stringify(projectHash)}, "base": head, "archive": "fixture-archive", "envelope": envelope, "requiredTip": None, "current": True, "worktreeChanges": 0, "comparison": None, "runs": [{"runner": "fixture-runner", "exit": exit_code, "receipt": guest}], "exit": exit_code}
 if Path("busy-timeout.txt").exists() and (not Path(${JSON.stringify(capacityOpen)}).exists() or Path("ambiguous-receipt.txt").exists()):
     if Path("ambiguous-receipt.txt").exists():
@@ -124,109 +237,13 @@ print("RECEIPT " + str(path), flush=True)
 raise SystemExit(exit_code)
 `;
   writeFileSync(launcher, launcherSource, { mode: 0o700 });
-  const config = {
-    repository: "fixture/project",
-    origin,
-    workspace: "fixture-workspace",
-    snapshotRoot: dir,
-    runner: "fixture-runner",
-    refs: ["refs/heads/main"],
-    mode: "npm",
-    command,
-    profileSha256: createHash("sha256").update(JSON.stringify(profileValue, Object.keys(profileValue).sort())).digest("hex"),
-    context: "infinite/cloud-check",
-    stateDirectory: state,
-    launcher,
-    webhookSecretFile: secret,
-    githubTokenFile: token,
-  };
-  mkdirSync(configDir, { mode: 0o700 });
-  const configPath = join(configDir, "enrollment.json");
-  writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
-
-  const published: Array<{ sha: string; state: string; context: string; token: string; description: string }> = [];
-  const accepted: Array<{ sha: string; state: string; token: string }> = [];
-  let failOneSuccess = false;
-  let unavailablePendingSha: string | undefined;
-  const api = createServer(async (req, res) => {
-    const data = await body(req);
-    const match = req.url?.match(/^\/repos\/fixture\/project\/statuses\/([0-9a-f]+)$/);
-    if (!match) return respond(res, 404, "unknown route");
-    const record = JSON.parse(data.toString());
-    published.push({ sha: match[1]!, state: record.state, context: record.context, token: req.headers.authorization ?? "", description: record.description });
-    if (unavailablePendingSha === match[1] && record.state === "pending") return respond(res, 503, "publisher unavailable");
-    if (failOneSuccess && record.state === "success") {
-      failOneSuccess = false;
-      return respond(res, 500, "simulated publication interruption");
-    }
-    accepted.push({ sha: match[1]!, state: record.state, token: req.headers.authorization ?? "" });
-    respond(res, 201, "{}", "application/json");
-  });
-  const apiPort = await listen(api);
-  t.after(() => api.close());
-  const ingressPort = await freePort();
+  const { published, accepted, faults, deliver, push, runOnce, configure, reports, jobPath, jobForSha, key, digest } = await startController(t, files, false, global);
   const xdgState = join(dir, "xdg-state");
-  const localBypass = "127.0.0.1,localhost,::1";
-  const controllerEnv = { ...globalThis.process.env, GIT_CONFIG_GLOBAL: global, XDG_STATE_HOME: xdgState, NO_PROXY: localBypass, no_proxy: localBypass };
-  const process = spawn("python3", [controller, "--config", configPath, "--serve", "--port", String(ingressPort), "--api", `http://127.0.0.1:${apiPort}`], { env: controllerEnv });
-  let startupError = "";
-  let startupOutput = "";
-  process.stderr?.on("data", chunk => { startupError += chunk.toString(); });
-  process.stdout?.on("data", chunk => { startupOutput += chunk.toString(); });
-  t.after(async () => {
-    if (process.exitCode === null && process.signalCode === null) {
-      const exited = new Promise<void>(resolve => process.once("exit", () => resolve()));
-      process.kill("SIGTERM");
-      await exited;
-    }
-  });
-  let ready = false;
-  for (let attempt = 0; attempt < 250; attempt++) {
-    try {
-      await fetch(`http://127.0.0.1:${ingressPort}/health`);
-      ready = true;
-      break;
-    } catch {
-      await delay(20);
-    }
-  }
-  assert.equal(ready, true, `${startupError}${startupOutput}exit=${process.exitCode} signal=${process.signalCode}`);
-
-  async function deliver(event: string, delivery: string, payload: object, signature = true) {
-    const data = Buffer.from(JSON.stringify(payload));
-    const sig = `sha256=${createHmac("sha256", "webhook-secret-value").update(data).digest("hex")}`;
-    return fetch(`http://127.0.0.1:${ingressPort}/github-webhook`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-github-event": event,
-        "x-github-delivery": delivery,
-        "x-hub-signature-256": signature ? sig : "sha256=bad",
-      },
-      body: data,
-    });
-  }
-  async function push(sha: string) {
-    return deliver("push", `push-${sha}`, { repository: { full_name: "fixture/project" }, ref: "refs/heads/main", after: sha });
-  }
-  const runOnce = () => new Promise<{ status: number | string; stdout: string; stderr: string }>(resolve => {
-    execFile("python3", [controller, "--config", configPath, "--once", "--api", `http://127.0.0.1:${apiPort}`],
-      { encoding: "utf8", env: controllerEnv }, (error, stdout, stderr) => {
-        resolve({ status: error ? (error.code ?? 1) : 0, stdout, stderr });
-      });
-  });
 
   const badSignature = await deliver("push", "bad-signature", { repository: { full_name: "fixture/project" }, ref: "refs/heads/main", after: predecessor }, false);
   assert.equal(badSignature.status, 401);
   assert.equal((await push(predecessor)).status, 202);
-  const sameShaPull = await deliver("pull_request", `pull-${predecessor}`, {
-    action: "opened",
-    repository: { full_name: "fixture/project" },
-    pull_request: {
-      base: { ref: "main", repo: { full_name: "fixture/project" } },
-      head: { ref: "feature", sha: predecessor, repo: { full_name: "fixture/project", fork: false } },
-    },
-  });
+  const sameShaPull = await deliver("pull_request", `pull-${predecessor}`, pullPayload("opened", "feature", predecessor));
   assert.equal(sameShaPull.status, 202);
   const firstRun = await runOnce();
   assert.equal(firstRun.status, 0, firstRun.stdout + firstRun.stderr);
@@ -234,31 +251,46 @@ raise SystemExit(exit_code)
   assert.equal(published.some(row => row.sha === predecessor && row.state === "success"), true);
   assert.equal(published.every(row => row.context === "infinite/cloud-check" && row.token === "Bearer controller-only-token"), true);
   assert.equal(published.every(row => !row.description.includes("fixture-runner")), true);
-  const predecessorJob = JSON.parse(readFileSync(join(state, "jobs", readdirSync(join(state, "jobs")).find(name => name.endsWith(".json"))!), "utf8"));
+  const predecessorJob = jobForSha(predecessor);
   assert.deepEqual(predecessorJob.deliveries.map((item: { event: string }) => item.event).sort(), ["pull_request", "push"]);
   assert.equal(readFileSync(token, "utf8").trim(), "controller-only-token");
 
-  const fork = await deliver("pull_request", "fork-pr", {
-    action: "opened",
-    repository: { full_name: "fixture/project" },
-    pull_request: {
-      base: { ref: "main", repo: { full_name: "fixture/project" } },
-      head: { ref: "external", sha: predecessor, repo: { full_name: "attacker/project", fork: true } },
-    },
-  });
+  const fork = await deliver("pull_request", "fork-pr", pullPayload("opened", "external", predecessor, true));
   assert.equal(fork.status, 400);
   const foreignRepo = await deliver("push", "foreign-repo", { repository: { full_name: "attacker/project" }, ref: "refs/heads/main", after: predecessor });
   assert.equal(foreignRepo.status, 400);
   const unlistedRef = await deliver("push", "unlisted-ref", { repository: { full_name: "fixture/project" }, ref: "refs/heads/release", after: predecessor });
   assert.equal(unlistedRef.status, 400);
 
+  assert.equal(predecessorJob.ciSignal, undefined);
+  configure();
   assert.equal((await push(failing)).status, 202);
   assert.equal((await runOnce()).status, 0);
   assert.equal(published.some(row => row.sha === failing && row.state === "failure"), true);
   assert.equal(published.some(row => row.sha === predecessor && row.state === "success"), true);
   assert.equal(readFileSync(launcherCalls, "utf8").trim().split("\n").length, 2);
-  assert.equal(exists(join(dir, "hook-ran")), false);
-  assert.equal(exists(filterMarker), false);
+  assert.equal(existsSync(join(dir, "hook-ran")), false);
+  assert.equal(existsSync(filterMarker), false);
+  await t.test("enabling CI preserves the enrollment digest and signs one failure for the verification attempt", () => {
+    assert.equal(reports.length, 1);
+    const { raw, headers } = reports[0]!;
+    const job = jobForSha(failing);
+    const { reportId } = JSON.parse(raw.toString());
+    assert.match(reportId, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+    assert.deepEqual(JSON.parse(raw.toString()), {
+      v: 1, reportId, projectId: "project", repository: config.repository, ref: "refs/heads/main", headSha: failing,
+      workflow: "cloud-revision", checkName: config.context, executionAttempt: job.attempts - job.admissionWaits - (job.preemptions ?? 0),
+      conclusion: "failure", failureClass: "check-failed", completedAt: job.completedAt, enrollmentSha256: digest,
+    });
+    assert.equal(headers.authorization, undefined);
+    assert.equal(headers["x-infinite-ci-producer"], "ci");
+    const timestamp = headers["x-infinite-ci-timestamp"];
+    assert.ok(Math.abs(Number(timestamp) - Date.now() / 1000) < 300);
+    const message = ["infinite-ci-v1", "ci", timestamp, createHash("sha256").update(raw).digest("hex")].join("\n");
+    assert.equal(headers["x-infinite-ci-signature"], "v1=" + createHmac("sha256", key).update(message).digest("hex"));
+    assert.equal(job.ciSignal.state, "delivered");
+    assert.equal(job.ciSignal.outcome, "recorded");
+  });
 
   rmSync(join(source, "fail.txt"));
   writeFileSync(join(source, "rotate-token.txt"), "credential rotates during verification\n");
@@ -269,11 +301,12 @@ raise SystemExit(exit_code)
   git("commit", "-qm", "newer revision");
   const newer = git("rev-parse", "HEAD");
   git("push", "-q", "origin", "HEAD:refs/heads/main");
-  failOneSuccess = true;
-  unavailablePendingSha = newer;
+  faults.failOneSuccess = true;
+  faults.unavailablePendingSha = newer;
   assert.equal((await push(newer)).status, 202);
   const interrupted = await runOnce();
   assert.notEqual(interrupted.status, 0);
+  assert.equal(jobForSha(newer).ciSignal, undefined);
   assert.equal(published.some(row => row.sha === newer && row.state === "pending"), true);
   assert.equal(accepted.some(row => row.sha === newer && row.state === "pending"), false);
   const retry = await runOnce();
@@ -289,12 +322,13 @@ raise SystemExit(exit_code)
   git("push", "-q", "origin", "HEAD:refs/heads/main");
   assert.equal((await push(busyHead)).status, 202);
   assert.equal((await runOnce()).status, 0);
-  const busyJobPath = join(state, "jobs", readdirSync(join(state, "jobs")).find(name => name.endsWith(".json") && JSON.parse(readFileSync(join(state, "jobs", name), "utf8")).sha === busyHead)!);
+  const busyJobPath = jobPath(busyHead);
   const busyJob = JSON.parse(readFileSync(busyJobPath, "utf8"));
   const firstBusyOutput = readFileSync(busyJobPath.replace(/\.json$/, ".log"));
   assert.equal(busyJob.attempts, 1);
   assert.equal(busyJob.admissionWaits, 1);
   assert.equal(busyJob.result, undefined);
+  assert.equal(busyJob.ciSignal, undefined);
   assert.equal(busyJob.outputBytes, firstBusyOutput.length);
   assert.equal(firstBusyOutput.toString(), [
     ...Array(2).fill("Dispatch to fixture-runner (archive SHA-256 " + "a".repeat(64) + ")\nRunner fixture-runner is busy; checkout not sent\n"),
@@ -311,28 +345,12 @@ raise SystemExit(exit_code)
   writeFileSync(busyJobPath, JSON.stringify(busyJob));
   const receiptDirectory = join(xdgState, "fixture-workspace", "cloud-check", "receipts");
   writeFileSync(join(receiptDirectory, "same-sha-different-command.json"), JSON.stringify({
-    version: 1,
-    archive: "prior-archive",
-    envelope: "prior-envelope",
-    base: busyHead,
-    project: projectHash,
-    workspace: "fixture-workspace",
-    requiredTip: null,
-    current: true,
-    worktreeChanges: 0,
-    comparison: null,
+    version: 1, archive: "prior-archive", envelope: "prior-envelope", base: busyHead, project: projectHash,
+    workspace: "fixture-workspace", requiredTip: null, current: true, worktreeChanges: 0, comparison: null, exit: 0,
     runs: [{ runner: "fixture-runner", exit: 0, receipt: {
-      base: busyHead,
-      snapshot: "prior-snapshot",
-      envelope: "prior-envelope",
-      exit: 0,
-      mode: "npm",
-      commandSha256: "f".repeat(64),
-      profile: profileValue,
-      machine: "fixture-machine",
-      engine: "fixture-engine",
+      base: busyHead, snapshot: "prior-snapshot", envelope: "prior-envelope", exit: 0, mode: "npm",
+      commandSha256: "f".repeat(64), profile: profileValue, machine: "fixture-machine", engine: "fixture-engine",
     } }],
-    exit: 0,
   }), { mode: 0o600 });
   const busyLogPath = busyJobPath.replace(/\.json$/, ".log");
   writeFileSync(busyLogPath, firstBusyOutput.subarray(0, firstBusyOutput.length - 2));
@@ -387,7 +405,7 @@ raise SystemExit(exit_code)
   assert.equal((await push(ambiguousReceiptHead)).status, 202);
   assert.equal((await runOnce()).status, 0);
   assert.equal(published.some(row => row.sha === ambiguousReceiptHead && row.state === "error"), true);
-  const ambiguousJobPath = join(state, "jobs", readdirSync(join(state, "jobs")).find(name => name.endsWith(".json") && JSON.parse(readFileSync(join(state, "jobs", name), "utf8")).sha === ambiguousReceiptHead)!);
+  const ambiguousJobPath = jobPath(ambiguousReceiptHead);
   const ambiguousJob = JSON.parse(readFileSync(ambiguousJobPath, "utf8"));
   const ambiguousReceipt = JSON.parse(readFileSync(join(receiptDirectory, `${ambiguousReceiptHead}.json`), "utf8"));
   assert.equal(ambiguousJob.result, "error");
@@ -432,6 +450,10 @@ raise SystemExit(exit_code)
   }
   assert.equal(readFileSync(launcherCalls, "utf8").trim().split("\n").length, 11);
 
+  await t.test("publication recovery reports once and admission waits and infrastructure errors send nothing", () => {
+    assert.deepEqual(reports.map(({ raw }) => JSON.parse(raw.toString())).map(r => [r.headSha, r.executionAttempt]),
+      [[failing, 1], [newer, 1], [busyHead, 1]]);
+  });
   const foreignOrigin = { ...config, origin: join(dir, "another-project.git") };
   writeFileSync(configPath, JSON.stringify(foreignOrigin), { mode: 0o600 });
   const refusesForeignOrigin = await runOnce();
@@ -455,34 +477,11 @@ function respond(res: ServerResponse, status: number, text: string, contentType 
   res.end(text);
 }
 
-function exists(path: string): boolean {
-  try {
-    readFileSync(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function createRevisionHarness(t: TestContext) {
-  const dir = mkdtempSync(join(tmpdir(), "cloud-revision-heads-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const source = join(dir, "source");
-  const origin = join(dir, "origin.git");
-  mkdirSync(source);
-  execFileSync("git", ["init", "-q", "--template=", source]);
-  const git = (...args: string[]) => execFileSync("git", ["-C", source, ...args], { encoding: "utf8" }).trim();
-  git("config", "user.name", "Fixture");
-  git("config", "user.email", "fixture@example.invalid");
-  const profile = readFileSync(new URL("../scripts/cloud-check/linux-runner.json", import.meta.url));
-  const profileValue = JSON.parse(profile.toString());
-  writeFileSync(join(source, "README.md"), "seed\n");
-  git("add", ".");
-  git("commit", "-qm", "seed");
-  execFileSync("git", ["clone", "--bare", "-q", source, origin]);
-  git("remote", "add", "origin", origin);
-  git("push", "-q", "origin", "HEAD:refs/heads/main");
-
+async function createRevisionHarness(t: TestContext, signals = false, refs?: string[], mode = "npm") {
+  const files = revisionFiles(t, source => writeFileSync(join(source, "README.md"), "seed\n"), refs);
+  files.config.mode = mode;
+  if (mode === "compose") files.command.length = 0;
+  const { dir, source, git, state, launcher, launcherCalls, projectHash, command, profileValue } = files;
   let commitSeq = 0;
   function commitOn(refName: string, label: string): string {
     commitSeq += 1;
@@ -501,21 +500,8 @@ async function createRevisionHarness(t: TestContext) {
     return copy;
   }
 
-  const configDir = join(dir, "config");
-  const state = join(dir, "state");
-  const token = join(dir, "token");
-  const secret = join(dir, "webhook-secret");
-  writeFileSync(token, "controller-only-token\n", { mode: 0o600 });
-  writeFileSync(secret, "webhook-secret-value\n", { mode: 0o600 });
-  const launcherCalls = join(dir, "launcher-calls");
   const triggerPath = join(dir, "launcher-trigger.json");
   const flakyPath = join(dir, "launcher-flaky");
-  const installed = join(dir, "installed");
-  const launcher = join(installed, "scripts", "cloud-check.py");
-  mkdirSync(join(installed, "scripts/cloud-check"), { recursive: true });
-  writeFileSync(join(installed, "scripts/cloud-check/linux-runner.json"), profile);
-  const command = ["npm", "run", "check"];
-  const projectHash = createHash("sha256").update(origin).digest("hex");
   const launcherSource = `#!/usr/bin/env python3
 import hashlib, hmac, json, os, signal, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -571,7 +557,12 @@ for directory in (root.parent.parent, root.parent, root):
     directory.chmod(0o700)
 envelope = "fixture-envelope-" + head
 exit_code = 19 if list(Path(".").glob("fail-*.txt")) or Path(${JSON.stringify(flakyPath)}).exists() else 0
-guest = {"base": head, "snapshot": "fixture-snapshot", "envelope": envelope, "exit": exit_code, "mode": "npm", "commandSha256": hashlib.sha256(json.dumps(${JSON.stringify(command)}, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest(), "profile": ${JSON.stringify(profileValue)}, "machine": "fixture-machine", "engine": "fixture-engine"}
+guest = {"base": head, "snapshot": "fixture-snapshot", "envelope": envelope, "exit": exit_code, "mode": ${JSON.stringify(mode)}, "commandSha256": hashlib.sha256(json.dumps(${JSON.stringify(command)}, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest(), "profile": ${JSON.stringify(profileValue)}, "machine": "fixture-machine", "engine": "fixture-engine"}
+if guest["mode"] == "npm":
+    guest.update(lock="a" * 64, node="22.14.0", npm="10.9.8")
+elif not Path(${JSON.stringify(flakyPath)}).exists():
+    guest.update(executed=True, recipe="a" * 64, compose="b" * 64, images="c" * 64, stdout="d" * 64)
+print("CLOUD-CHECK-RECEIPT " + json.dumps(guest), flush=True)
 receipt = {"version": 1, "workspace": "fixture-workspace", "project": ${JSON.stringify(projectHash)}, "base": head, "archive": "fixture-archive", "envelope": envelope, "requiredTip": None, "current": True, "worktreeChanges": 0, "comparison": None, "runs": [{"runner": "fixture-runner", "exit": exit_code, "receipt": guest}], "exit": exit_code}
 with tempfile.NamedTemporaryFile(mode="w", dir=root, prefix=".run-", suffix=".tmp", delete=False, encoding="utf-8") as temp:
     json.dump(receipt, temp, sort_keys=True)
@@ -583,105 +574,159 @@ print("RECEIPT " + str(path), flush=True)
 raise SystemExit(exit_code)
 `;
   writeFileSync(launcher, launcherSource, { mode: 0o700 });
-  const config = {
-    repository: "fixture/project",
-    origin,
-    workspace: "fixture-workspace",
-    snapshotRoot: dir,
-    runner: "fixture-runner",
-    refs: ["refs/heads/main"],
-    mode: "npm",
-    command,
-    profileSha256: createHash("sha256").update(JSON.stringify(profileValue, Object.keys(profileValue).sort())).digest("hex"),
-    context: "infinite/cloud-check",
-    stateDirectory: state,
-    launcher,
-    webhookSecretFile: secret,
-    githubTokenFile: token,
-  };
-  mkdirSync(configDir, { mode: 0o700 });
-  const configPath = join(configDir, "enrollment.json");
-  writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
-
-  const published: Array<{ sha: string; state: string; description: string }> = [];
-  const api = createServer(async (req, res) => {
-    const data = await body(req);
-    const match = req.url?.match(/^\/repos\/fixture\/project\/statuses\/([0-9a-f]+)$/);
-    if (!match) return respond(res, 404, "unknown route");
-    const record = JSON.parse(data.toString());
-    published.push({ sha: match[1]!, state: record.state, description: record.description });
-    respond(res, 201, "{}", "application/json");
-  });
-  const apiPort = await listen(api);
-  t.after(() => api.close());
-  const ingressPort = await freePort();
-  const xdgState = join(dir, "xdg-state");
-  const localBypass = "127.0.0.1,localhost,::1";
-  const controllerEnv = { ...globalThis.process.env, XDG_STATE_HOME: xdgState, NO_PROXY: localBypass, no_proxy: localBypass };
-  const serverProc = spawn("python3", [controller, "--config", configPath, "--serve", "--port", String(ingressPort), "--api", `http://127.0.0.1:${apiPort}`], { env: controllerEnv });
-  let startupError = "";
-  serverProc.stderr?.on("data", chunk => { startupError += chunk.toString(); });
-  t.after(async () => {
-    if (serverProc.exitCode === null && serverProc.signalCode === null) {
-      const exited = new Promise<void>(resolve => serverProc.once("exit", () => resolve()));
-      serverProc.kill("SIGTERM");
-      await exited;
-    }
-  });
-  let ready = false;
-  for (let attempt = 0; attempt < 250; attempt++) {
-    try {
-      await fetch(`http://127.0.0.1:${ingressPort}/health`);
-      ready = true;
-      break;
-    } catch {
-      await delay(20);
-    }
-  }
-  assert.equal(ready, true, startupError);
-
-  const webhookUrl = `http://127.0.0.1:${ingressPort}/github-webhook`;
-  let deliverySeq = 0;
-  async function deliver(event: string, payload: object, delivery?: string) {
-    deliverySeq += 1;
-    const data = Buffer.from(JSON.stringify(payload));
-    const sig = `sha256=${createHmac("sha256", "webhook-secret-value").update(data).digest("hex")}`;
-    return fetch(webhookUrl, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-github-event": event,
-        "x-github-delivery": delivery ?? `d-${deliverySeq}`,
-        "x-hub-signature-256": sig,
-      },
-      body: data,
-    });
-  }
-  const push = (sha: string, delivery?: string) => deliver("push", { repository: { full_name: "fixture/project" }, ref: "refs/heads/main", after: sha }, delivery);
-  const pullRequest = (action: string, headRef: string, sha: string, fork = false) => deliver("pull_request", {
-    action,
-    repository: { full_name: "fixture/project" },
-    pull_request: {
-      base: { ref: "main", repo: { full_name: "fixture/project" } },
-      head: { ref: headRef, sha, repo: { full_name: fork ? "attacker/project" : "fixture/project", fork } },
-    },
-  });
-  const runOnce = () => new Promise<{ status: number | string; stdout: string; stderr: string }>(resolve => {
-    execFile("python3", [controller, "--config", configPath, "--once", "--api", `http://127.0.0.1:${apiPort}`],
-      { encoding: "utf8", env: controllerEnv }, (error, stdout, stderr) => {
-        resolve({ status: error ? (error.code ?? 1) : 0, stdout, stderr });
-      });
-  });
-  const ranShas = () => exists(launcherCalls) ? readFileSync(launcherCalls, "utf8").trim().split("\n").filter(Boolean) : [];
-  const jobForSha = (sha: string) => {
-    const file = readdirSync(join(state, "jobs")).find(name => name.endsWith(".json") && JSON.parse(readFileSync(join(state, "jobs", name), "utf8")).sha === sha);
-    return file ? JSON.parse(readFileSync(join(state, "jobs", file), "utf8")) : undefined;
-  };
-  return { state, webhookUrl, triggerPath, flakyPath, commitOn, commitSameFiles, push, pullRequest, runOnce, ranShas, jobForSha, published };
+  const ranShas = () => existsSync(launcherCalls) ? readFileSync(launcherCalls, "utf8").trim().split("\n").filter(Boolean) : [];
+  return { state, triggerPath, flakyPath, commitOn, commitSameFiles, ranShas, ...await startController(t, files, signals) };
 }
 
-test("a merge commit with the files a pull request passed with reuses that pass, and a failure is never reused", async t => {
+test("CI enrollment preserves the pin and rejects unsafe URLs, producer IDs and secret files", async t => {
   const h = await createRevisionHarness(t);
+  for (const url of ["https://example.invalid/ci/v1/report", "http://[::1]/ci/v1/report"]) {
+    h.configure({ url });
+    assert.equal((await h.runOnce()).status, 0);
+    assert.equal(JSON.parse(readFileSync(join(h.state, "enrollment.json"), "utf8")).digest, h.digest);
+  }
+  for (const change of [{ url: "http://example.invalid" }, { url: "http://127.0.0.1@example.invalid" },
+    { producer: "Bad" }, { producer: "a".repeat(65) }, { secretFile: "relative" }, { checkName: "override" }]) {
+    h.configure(change);
+    assert.equal((await h.runOnce()).status, 2);
+  }
+  h.configure();
+  chmodSync(h.secretFile, 0o640);
+  assert.match((await h.runOnce()).stderr, /unsafe permissions/);
+});
+
+test("CI reports a shared SHA only when the configured base ref receives the push", async t => {
+  const base = "refs/heads/main";
+  const h = await createRevisionHarness(t, true, ["refs/heads/release", base]);
+  for (const change of [{}, { ref: "refs/heads/other" }, { ref: "main" }]) {
+    h.configure(change);
+    assert.match((await h.runOnce()).stderr, /ciSignal\.ref/);
+  }
+  h.configure({ ref: base });
+  const sha = h.commitOn("release", "fail");
+  assert.equal((await h.push(sha, "release")).status, 202);
+  assert.equal((await h.runOnce()).status, 0);
+  assert.equal(h.jobForSha(sha).publishedResult, "failure");
+  assert.equal(h.reports.length, 0);
+  assert.equal((await h.push(sha, "main", base)).status, 202);
+  assert.equal((await h.runOnce()).status, 0);
+  assert.deepEqual(h.reports.map(({ raw }) => JSON.parse(raw.toString()).ref), [base]);
+  assert.deepEqual(h.ranShas(), [sha]);
+});
+
+test("CI keeps a report pending until the worker can read heads.json again", async t => {
+  const h = await createRevisionHarness(t, true);
+  const sha = h.commitOn("main", "pass");
+  await h.push(sha);
+  const path = join(h.state, "heads.json");
+  const heads = readFileSync(path);
+  writeFileSync(path, "{");
+  assert.equal((await h.runOnce()).status, 0);
+  assert.deepEqual(h.jobForSha(sha).ciSignal, { state: "pending", conclusion: "success", attempt: 1, tries: 0 });
+  assert.equal(h.reports.length, 0);
+  writeFileSync(path, heads);
+  assert.equal((await h.runOnce()).status, 0);
+  assert.equal(h.jobForSha(sha).ciSignal.state, "delivered");
+  assert.equal(h.reports.length, 1);
+});
+
+test("supersession, the retry limit and the two hour stop produce no CI reports", async t => {
+  const h = await createRevisionHarness(t, true);
+  const old = h.commitOn("main", "old");
+  const limited = h.commitOn("main", "limited");
+  assert.equal((await h.push(old)).status, 202);
+  assert.equal((await h.push(limited)).status, 202);
+  writeFileSync(h.jobPath(limited), JSON.stringify({ ...h.jobForSha(limited), attempts: 2 }));
+  assert.equal((await h.runOnce()).status, 0);
+  assert.equal(h.jobForSha(old).superseded, true);
+  assert.equal(h.jobForSha(limited).error, "retry limit reached");
+  const timed = h.commitOn("main", "timeout");
+  assert.equal((await h.push(timed)).status, 202);
+  await promisify(execFile)("python3", ["-c", `
+import runpy, sys
+sys.argv = sys.argv[1:]
+main = runpy.run_path(sys.argv[0])["main"]
+assert main.__globals__["LAUNCHER_TIMEOUT_SECONDS"] == 7200
+main.__globals__["LAUNCHER_TIMEOUT_SECONDS"] = 0
+sys.exit(main())
+`, controller, "--config", h.configPath, "--once", "--api", h.apiUrl], { env: h.controllerEnv });
+  assert.match(h.jobForSha(timed).error, /TimeoutExpired/);
+  for (const sha of [old, limited, timed]) assert.equal(h.jobForSha(sha).ciSignal, undefined);
+  assert.equal(h.reports.length, 0);
+});
+
+test("a newer base drops a pending CI report and a 403 permanently drops its replacement", async t => {
+  const h = await createRevisionHarness(t, true);
+  h.replies.push({ status: 503 }, { status: 403 });
+  const old = h.commitOn("main", "old");
+  await h.push(old);
+  await h.pullRequest("opened", "topic", old);
+  assert.equal((await h.runOnce()).status, 0);
+  assert.equal(h.jobForSha(old).ciSignal.state, "pending");
+  const next = h.commitOn("main", "next");
+  await h.push(next);
+  assert.equal((await h.runOnce()).status, 0);
+  assert.equal(h.jobForSha(old).ciSignal.reason, "superseded");
+  assert.equal(h.jobForSha(next).ciSignal.state, "dropped");
+  assert.equal(h.jobForSha(next).ciSignal.status, 403);
+  assert.equal((await h.runOnce()).status, 0);
+  assert.deepEqual(h.reports.map(({ raw }) => JSON.parse(raw.toString()).headSha), [old, next]);
+});
+
+test("CI honors the host retry delay on HTTP 409", async t => {
+  const h = await createRevisionHarness(t, true);
+  const sha = h.commitOn("main", "fail");
+  h.replies.push({ status: 409, body: { retryAfterSeconds: 75 } });
+  await h.push(sha);
+  assert.equal((await h.runOnce()).status, 0);
+  const initial = h.jobForSha(sha).ciSignal;
+  assert.equal(initial.state, "pending");
+  assert.ok(initial.nextTryAt >= initial.firstTryAt + 75);
+  assert.equal(h.reports.length, 1);
+});
+
+test("a Compose pull error stays silent through recovery and repush while a failed check reports once", async t => {
+  const h = await createRevisionHarness(t, true, undefined, "compose");
+  writeFileSync(h.flakyPath, "pull failed");
+  const pull = h.commitOn("main", "pull");
+  assert.equal((await h.push(pull)).status, 202);
+  h.faults.failOneError = true;
+  assert.notEqual((await h.runOnce()).status, 0);
+  assert.equal(h.jobForSha(pull).result, "error");
+  assert.equal(h.jobForSha(pull).publishedResult, undefined);
+  assert.equal(h.jobForSha(pull).ciSignal, undefined);
+  assert.equal(h.reports.length, 0);
+  assert.equal((await h.runOnce()).status, 0);
+  assert.deepEqual(h.published.filter(row => row.sha === pull).map(row => row.state), ["pending", "error", "error"]);
+  assert.match(h.published.at(-1)!.description, /compose.*execut/i);
+  assert.equal(h.jobForSha(pull).publishedResult, "error");
+  assert.equal(h.jobForSha(pull).ciSignal, undefined);
+  assert.equal((await h.push(pull)).status, 202);
+  assert.equal((await h.runOnce()).status, 0);
+  assert.equal(h.jobForSha(pull).ciSignal, undefined);
+
+  const shared = h.commitOn("topic", "pull");
+  assert.equal((await h.pullRequest("opened", "topic", shared)).status, 202);
+  assert.equal((await h.runOnce()).status, 0);
+  assert.equal(h.jobForSha(shared).publishedResult, "error");
+  assert.equal((await h.push(shared)).status, 202);
+  assert.equal(h.jobForSha(shared).ciSignal, undefined);
+  assert.equal((await h.runOnce()).status, 0);
+  assert.equal(h.reports.length, 0);
+
+  rmSync(h.flakyPath);
+  const failed = h.commitOn("main", "fail");
+  assert.equal((await h.push(failed)).status, 202);
+  assert.equal((await h.runOnce()).status, 0);
+  assert.deepEqual(h.ranShas(), [pull, shared, failed]);
+  assert.equal(h.jobForSha(failed).publishedResult, "failure");
+  assert.equal(h.jobForSha(failed).ciSignal.state, "delivered");
+  assert.deepEqual(h.reports.map(({ raw }) => JSON.parse(raw.toString())).map(r => [r.headSha, r.conclusion, r.failureClass]),
+    [[failed, "failure", "check-failed"]]);
+});
+
+test("a merge commit with the files a pull request passed with reuses that pass, and a failure is never reused", async t => {
+  const h = await createRevisionHarness(t, true);
   const passed = h.commitOn("feature", "pr-pass");
   assert.equal((await h.pullRequest("opened", "feature", passed)).status, 202);
   assert.equal((await h.runOnce()).status, 0);
@@ -693,7 +738,13 @@ test("a merge commit with the files a pull request passed with reuses that pass,
   assert.deepEqual(h.ranShas(), [passed]);
   assert.equal(h.jobForSha(merged).reusedFrom, passed);
   assert.equal(h.jobForSha(merged).receiptSha256, h.jobForSha(passed).receiptSha256);
-  assert.deepEqual(h.published.filter(row => row.sha === merged && row.state !== "pending"),
+  await t.test("only the base branch reports a reused success", () => {
+    assert.equal(h.jobForSha(passed).ciSignal, undefined);
+    assert.equal(h.jobForSha(merged).ciSignal.outcome, "cleared");
+    assert.deepEqual(h.reports.map(({ raw }) => JSON.parse(raw.toString())).map(r => [r.headSha, r.conclusion, "failureClass" in r]),
+      [[merged, "success", false]]);
+  });
+  assert.deepEqual(h.published.filter(row => row.sha === merged && row.state !== "pending").map(({ sha, state, description }) => ({ sha, state, description })),
     [{ sha: merged, state: "success", description: `Cloud verification passed on identical files at ${passed.slice(0, 12)}` }]);
 
   const changed = h.commitOn("main", "next");
@@ -710,6 +761,14 @@ test("a merge commit with the files a pull request passed with reuses that pass,
   await h.runOnce();
   assert.deepEqual(h.ranShas(), [passed, changed, failed, failedCopy]);
   assert.equal(h.jobForSha(failedCopy).result, "failure");
+  await t.test("a push of an already checked PR head queues one report without another verification", async () => {
+    assert.equal(h.jobForSha(failed).ciSignal, undefined);
+    assert.equal((await h.push(failed)).status, 202);
+    assert.deepEqual(h.jobForSha(failed).ciSignal, { state: "pending", conclusion: "failure", attempt: 1, tries: 0 });
+    assert.equal((await h.runOnce()).status, 0);
+    assert.equal(h.reports.filter(({ raw }) => JSON.parse(raw.toString()).headSha === failed).length, 1);
+    assert.deepEqual(h.ranShas(), [passed, changed, failed, failedCopy]);
+  });
 });
 
 test("a pass is not reused once a job with the same files failed", async t => {
@@ -808,7 +867,7 @@ test("superseded PR synchronize and closed PRs are skipped, and reopening re-ver
 });
 
 test("shared SHA stays active when branch advances while open PR still points to it", async t => {
-  const h = await createRevisionHarness(t);
+  const h = await createRevisionHarness(t, true);
   const sharedSha = h.commitOn("main", "shared");
   assert.equal((await h.push(sharedSha)).status, 202);
   assert.equal((await h.pullRequest("opened", "shared-pr", sharedSha)).status, 202);
@@ -820,6 +879,7 @@ test("shared SHA stays active when branch advances while open PR still points to
   assert.equal(h.jobForSha(sharedSha).superseded, undefined);
   assert.equal(h.jobForSha(sharedSha).result, "success");
   assert.equal(h.jobForSha(mainNext).result, "success");
+  assert.deepEqual(h.reports.map(({ raw }) => JSON.parse(raw.toString()).headSha), [mainNext]);
 });
 
 test("dynamic rescan schedules newly arrived Tier-0 PRs FIFO before older behind PRs in one --once run", async t => {
@@ -834,30 +894,8 @@ test("dynamic rescan schedules newly arrived Tier-0 PRs FIFO before older behind
     onSha: mainTip,
     url: h.webhookUrl,
     deliveries: [
-      {
-        event: "pull_request",
-        delivery: "midrun-fresh-a",
-        payload: {
-          action: "opened",
-          repository: { full_name: "fixture/project" },
-          pull_request: {
-            base: { ref: "main", repo: { full_name: "fixture/project" } },
-            head: { ref: "fresh-a", sha: freshA, repo: { full_name: "fixture/project", fork: false } },
-          },
-        },
-      },
-      {
-        event: "pull_request",
-        delivery: "midrun-fresh-b",
-        payload: {
-          action: "opened",
-          repository: { full_name: "fixture/project" },
-          pull_request: {
-            base: { ref: "main", repo: { full_name: "fixture/project" } },
-            head: { ref: "fresh-b", sha: freshB, repo: { full_name: "fixture/project", fork: false } },
-          },
-        },
-      },
+      { event: "pull_request", delivery: "midrun-fresh-a", payload: pullPayload("opened", "fresh-a", freshA) },
+      { event: "pull_request", delivery: "midrun-fresh-b", payload: pullPayload("opened", "fresh-b", freshB) },
     ],
   }));
   const res = await h.runOnce();
@@ -872,16 +910,7 @@ test("in-flight superseded PR launcher is preempted immediately, runs newer head
   const prThird = h.commitOn("feat-preempt", "preempt-third");
   const childPidFile = join(h.state, "preempted-child.pid");
   const syncDelivery = (targetSha: string, delivery: string) => ({
-    event: "pull_request",
-    delivery,
-    payload: {
-      action: "synchronize",
-      repository: { full_name: "fixture/project" },
-      pull_request: {
-        base: { ref: "main", repo: { full_name: "fixture/project" } },
-        head: { ref: "feat-preempt", sha: targetSha, repo: { full_name: "fixture/project", fork: false } },
-      },
-    },
+    event: "pull_request", delivery, payload: pullPayload("synchronize", "feat-preempt", targetSha),
   });
 
   assert.equal((await h.pullRequest("opened", "feat-preempt", prOld)).status, 202);

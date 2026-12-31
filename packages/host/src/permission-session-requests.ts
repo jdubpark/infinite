@@ -9,6 +9,7 @@ import { collectPermissionEvidence, permissionEvidenceDigest } from "./team-perm
 import { REJECT_CODES, requesterNotice } from "./permission-policy.js";
 import type { PermissionDeliveryService, PermissionEvidence, PermissionInteractiveTarget, PermissionRequest, PermissionRequestShape } from "./permission-agent-types.js";
 import { isBuiltInProvider, type Config, type Event, type Project, type Receipt, type Session, type WorkerState } from "./types.js";
+import type { WorkChangeBus } from "./work-change-bus.js";
 
 export const SESSION_PERMISSION_ACTOR_LABEL = "Session permission";
 const ACTION_LIMIT = 2_000;
@@ -190,19 +191,26 @@ export class SessionPermissionRequests {
   private readonly scans = new Map<string, TaskScan>();
   private readonly unassigned = new Set<string>();
   private readonly now: () => number;
+  private changeBus?: WorkChangeBus;
 
   constructor(
     private readonly config: Pick<Config, "projects" | "agents" | "permissionAgent">,
     private readonly host: SessionPermissionHost,
     private readonly parts: SessionPermissionParts,
-    options: { now?: () => number } = {},
+    options: { now?: () => number; changeBus?: WorkChangeBus } = {},
   ) {
     this.now = options.now ?? Date.now;
+    this.changeBus = options.changeBus;
+  }
+
+  useChangeBus(bus: WorkChangeBus): void {
+    this.changeBus = bus;
   }
 
   observe(rows: readonly ListedSession[]): void {
     const delivery = this.parts.delivery();
     const listed = new Set<string>();
+    let changed = false;
     for (const row of rows) {
       listed.add(row.id);
       if (row.team) this.unassigned.delete(row.id); else this.unassigned.add(row.id);
@@ -211,23 +219,26 @@ export class SessionPermissionRequests {
       const prompt = row.attention?.prompt;
       const tracked = this.prompts.get(row.id);
       if (row.status !== "running" || row.attention?.state !== "needs-you" || !answerableDialog(prompt)) {
-        if (tracked && !isInFlight(tracked)) this.prompts.delete(row.id);
+        if (tracked && !isInFlight(tracked)) { this.prompts.delete(row.id); changed = true; }
         continue;
       }
       const key = `${prompt.id}:${prompt.hash}`;
       const heldUntilNow = tracked?.phase === "owner" && tracked.retryAt !== undefined && this.now() >= tracked.retryAt;
       if (tracked?.key === key && !heldUntilNow) continue;
       if (tracked && isInFlight(tracked)) continue;
-      if (!delivery) { this.prompts.delete(row.id); continue; }
+      if (!delivery) { if (this.prompts.delete(row.id)) changed = true; continue; }
       if (personHolds(row.control ?? null) || !this.served(row.projectId)) {
         this.prompts.set(row.id, { key, promptId: prompt.id, phase: "owner" });
+        changed = true;
         continue;
       }
       this.prompts.set(row.id, { key, promptId: prompt.id, phase: "building" });
+      changed = true;
       void this.hand(row.id, key, delivery);
     }
-    for (const [id, tracked] of this.prompts) if (!listed.has(id) && !isInFlight(tracked)) this.prompts.delete(id);
+    for (const [id, tracked] of this.prompts) if (!listed.has(id) && !isInFlight(tracked)) { this.prompts.delete(id); changed = true; }
     for (const id of this.unassigned) if (!listed.has(id)) this.unassigned.delete(id);
+    if (changed) this.changeBus?.publish({ kind: "decisions" });
   }
 
   holder(sessionId: string, promptId: number): "agent" | "owner" | "undecided" {
@@ -342,7 +353,10 @@ export class SessionPermissionRequests {
 
   private mark(sessionId: string, key: string, next: HandedOrOwnerOutcome) {
     const tracked = this.prompts.get(sessionId);
-    if (tracked?.key === key) this.prompts.set(sessionId, { key, promptId: tracked.promptId, ...next });
+    if (tracked?.key === key) {
+      this.prompts.set(sessionId, { key, promptId: tracked.promptId, ...next });
+      this.changeBus?.publish({ kind: "decisions" });
+    }
   }
 
   private async check(sessionId: string, request: PermissionRequest, reviewed: Prompt, sessionRoot: string, cwd: string):

@@ -11,6 +11,8 @@ import { unsealWith, writeSealed } from "./vault.js";
 import { homeRelativePath } from "./mirrored-projects.js";
 import { autonomyReady, evaluatorOverlaps, type NotReady } from "./evaluator-profiles.js";
 import { autonomyModeSchema, autonomyOf, enrollmentAutonomy, type AutonomyMode, type AutonomySource } from "./autonomy.js";
+import type { EffectGate } from "./authority/effect-gate.js";
+import { normalizeGenerationFloor } from "./authority/types.js";
 
 const enrollmentTeamSchema = teamProjectSchema;
 const enrollmentLinearSchema = z.object({ teamId: z.uuid(), projectId: z.uuid().optional() }).strict();
@@ -59,16 +61,49 @@ interface StoredEnrollment {
   revision: number;
 }
 interface Receipt { fingerprint: string; projectId: string; path: string; response: RepoEnrollmentView; created?: true }
-interface EnrollmentStore { version: 1; projects: Record<string, StoredEnrollment>; requests: Record<string, Receipt> }
-interface Options { isBusy?: (projectId: string) => boolean | Promise<boolean> }
+export interface EnrollmentGeneration {
+  generation: number;
+  active: boolean;
+  retiredThrough: number;
+  pathDigest: string;
+}
+export interface EnrollmentChangeEvent {
+  projectId: string;
+  generation: number;
+  fromGeneration: number;
+  retiredThrough: number;
+  active: boolean;
+  pathDigest: string;
+  action: "grant" | "update" | "retire";
+}
+export interface PendingEnrollmentRetirement {
+  path: string;
+  startedAt: string;
+}
+interface EnrollmentStore {
+  version: 2;
+  projects: Record<string, StoredEnrollment>;
+  requests: Record<string, Receipt>;
+  generations: Record<string, EnrollmentGeneration>;
+  pendingRetirements?: Record<string, PendingEnrollmentRetirement>;
+}
+interface Options {
+  isBusy?: (projectId: string) => boolean | Promise<boolean>;
+  effectGate?: EffectGate;
+  onEnrollmentChanged?: (event: EnrollmentChangeEvent) => void;
+}
 
-const emptyStore = (): EnrollmentStore => ({ version: 1, projects: {}, requests: {} });
+const emptyStore = (): EnrollmentStore => ({ version: 2, projects: {}, requests: {}, generations: {} });
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const isSafeKey = (key: string) => key !== "__proto__" && key !== "constructor" && key !== "prototype" && !(key in Object.prototype);
+const pathHash = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
 
 function parseEnrollmentStore(value: unknown): EnrollmentStore {
-  if (!isPlainRecord(value) || value.version !== 1 || !isPlainRecord(value.projects) || !isPlainRecord(value.requests)) {
+  if (!isPlainRecord(value) || (value.version !== 1 && value.version !== 2) || !isPlainRecord(value.projects) || !isPlainRecord(value.requests)) {
+    throw new Error("Unsupported repository enrollment store");
+  }
+  if (value.version === 2 && !isPlainRecord(value.generations)) {
     throw new Error("Unsupported repository enrollment store");
   }
   const projects: Record<string, StoredEnrollment> = {};
@@ -119,7 +154,58 @@ function parseEnrollmentStore(value: unknown): EnrollmentStore {
     if (receipt.created === true) storedReceipt.created = true;
     requests[requestId] = storedReceipt;
   }
-  return { version: 1, projects, requests };
+  const generations: Record<string, EnrollmentGeneration> = {};
+  if (value.version === 2) {
+    for (const [id, entry] of Object.entries(value.generations as Record<string, unknown>)) {
+      if (!isSafeKey(id)) throw new Error("Unsupported repository enrollment store");
+      if (
+        !isPlainRecord(entry)
+        || typeof entry.generation !== "number"
+        || !Number.isInteger(entry.generation)
+        || entry.generation < 1
+        || typeof entry.active !== "boolean"
+        || typeof entry.retiredThrough !== "number"
+        || !Number.isInteger(entry.retiredThrough)
+        || entry.retiredThrough < 0
+        || typeof entry.pathDigest !== "string"
+        || !/^[a-f0-9]{64}$/.test(entry.pathDigest)
+      ) {
+        throw new Error("Unsupported repository enrollment store");
+      }
+      generations[id] = {
+        generation: entry.generation,
+        active: entry.active,
+        retiredThrough: entry.retiredThrough,
+        pathDigest: entry.pathDigest,
+      };
+    }
+  } else {
+    for (const [id, entry] of Object.entries(projects)) {
+      generations[id] = {
+        generation: Math.max(1, entry.revision),
+        active: true,
+        retiredThrough: 0,
+        pathDigest: pathHash(entry.path),
+      };
+    }
+  }
+  const pendingRetirements: Record<string, PendingEnrollmentRetirement> = {};
+  if (value.version === 2 && value.pendingRetirements !== undefined) {
+    if (!isPlainRecord(value.pendingRetirements)) throw new Error("Unsupported repository enrollment store");
+    for (const [id, entry] of Object.entries(value.pendingRetirements)) {
+      if (!isSafeKey(id) || !isPlainRecord(entry) || typeof entry.path !== "string" || typeof entry.startedAt !== "string") {
+        throw new Error("Unsupported repository enrollment store");
+      }
+      pendingRetirements[id] = { path: entry.path, startedAt: entry.startedAt };
+    }
+  }
+  return {
+    version: 2,
+    projects,
+    requests,
+    generations,
+    ...(Object.keys(pendingRetirements).length > 0 ? { pendingRetirements } : {}),
+  };
 }
 const canonicalPath = (path: string) => realpathSync(resolve(path));
 const fingerprint = (value: RepoEnrollmentRequest) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -163,12 +249,286 @@ function canonicalMissing(path: string): string {
 export class RepoEnrollmentService {
   private readonly file: string;
   private store: EnrollmentStore;
+  private storageState: "missing" | "loaded" | "unreadable";
+  private pendingRecoveryCheck = false;
   private readonly projectLocks = new Map<string, Promise<unknown>>();
+  private effectGate?: EffectGate;
+  private onEnrollmentChanged?: (event: EnrollmentChangeEvent) => void;
 
   constructor(private readonly config: Config, private readonly key: Buffer, private readonly options: Options = {}) {
     this.file = join(config.stateDir, "repo-enrollments.sealed");
-    this.store = existsSync(this.file) ? unsealWith(key, "repo-enrollments", readFileSync(this.file, "utf8"), parseEnrollmentStore) : emptyStore();
+    this.effectGate = options.effectGate;
+    this.onEnrollmentChanged = options.onEnrollmentChanged;
+    if (existsSync(this.file)) {
+      this.store = unsealWith(key, "repo-enrollments", readFileSync(this.file, "utf8"), parseEnrollmentStore);
+      this.storageState = "loaded";
+    } else {
+      this.store = emptyStore();
+      this.storageState = "missing";
+    }
     this.applyOverlays();
+  }
+
+  useAuthorityHooks(hooks: { effectGate?: EffectGate; onEnrollmentChanged?: (event: EnrollmentChangeEvent) => void }): void {
+    if (hooks.effectGate !== undefined) this.effectGate = hooks.effectGate;
+    if (hooks.onEnrollmentChanged !== undefined) this.onEnrollmentChanged = hooks.onEnrollmentChanged;
+  }
+
+  checkDisk(): { ok: true; recovered: boolean } | { ok: false } {
+    let raw: string;
+    try {
+      raw = readFileSync(this.file, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        if (this.storageState !== "missing") {
+          this.storageState = "unreadable";
+          return { ok: false };
+        }
+        return { ok: true, recovered: false };
+      }
+      this.storageState = "unreadable";
+      return { ok: false };
+    }
+    try {
+      const parsed = unsealWith(this.key, "repo-enrollments", raw, parseEnrollmentStore);
+      const wasUnreadable = this.storageState === "unreadable";
+      const changed = JSON.stringify(parsed) !== JSON.stringify(this.store);
+      this.store = parsed;
+      this.storageState = "loaded";
+      if (wasUnreadable || changed) this.pendingRecoveryCheck = true;
+      return { ok: true, recovered: this.pendingRecoveryCheck };
+    } catch {
+      this.storageState = "unreadable";
+      return { ok: false };
+    }
+  }
+
+  markRecoveryChecked(): void {
+    this.pendingRecoveryCheck = false;
+  }
+
+  verifyReadableOnDisk(): boolean {
+    return this.checkDisk().ok;
+  }
+
+  private writeStore(next: EnrollmentStore): void {
+    writeSealed(this.file, this.key, "repo-enrollments", next);
+    this.store = next;
+    this.storageState = "loaded";
+  }
+
+  listPendingRetirements(): Array<{ projectId: string; path: string; startedAt: string }> {
+    return Object.entries(this.store.pendingRetirements ?? {}).map(([projectId, item]) => ({
+      projectId,
+      path: item.path,
+      startedAt: item.startedAt,
+    }));
+  }
+
+  beginRetire(projectId: string, resolvedPath?: string): EnrollmentChangeEvent {
+    const prev = Object.hasOwn(this.store.generations, projectId) ? this.store.generations[projectId] : undefined;
+    const saved = Object.hasOwn(this.store.projects, projectId) ? this.store.projects[projectId] : undefined;
+    const configured = this.config.projects.find(item => item.id === projectId);
+    let effectivePath = resolvedPath;
+    if (!effectivePath && configured) {
+      try { effectivePath = canonicalPath(configured.path); } catch { effectivePath = configured.path; }
+    }
+    const pathDigest = effectivePath
+      ? pathHash(effectivePath)
+      : prev?.pathDigest ?? (saved ? pathHash(saved.path) : pathHash(projectId));
+    const fromGeneration = prev?.generation ?? Math.max(1, saved?.revision ?? 1);
+    const normalized = normalizeGenerationFloor(fromGeneration + 1, fromGeneration + 1, false, fromGeneration + 1);
+    const entry: EnrollmentGeneration = {
+      generation: normalized.generation,
+      active: false,
+      retiredThrough: normalized.retiredThrough,
+      pathDigest,
+    };
+    const nextPending: Record<string, PendingEnrollmentRetirement> = {
+      ...(this.store.pendingRetirements ?? {}),
+      [projectId]: { path: effectivePath ?? saved?.path ?? projectId, startedAt: new Date().toISOString() },
+    };
+    const next: EnrollmentStore = {
+      version: 2,
+      projects: { ...this.store.projects },
+      requests: { ...this.store.requests },
+      generations: { ...this.store.generations, [projectId]: entry },
+      pendingRetirements: nextPending,
+    };
+    this.writeStore(next);
+    const event: EnrollmentChangeEvent = {
+      projectId,
+      generation: normalized.generation,
+      fromGeneration,
+      retiredThrough: normalized.retiredThrough,
+      active: false,
+      pathDigest,
+      action: "retire",
+    };
+    this.onEnrollmentChanged?.(event);
+    return event;
+  }
+
+  completeRetire(projectId: string): void {
+    if (!this.store.pendingRetirements || !Object.hasOwn(this.store.pendingRetirements, projectId)) return;
+    const remaining = { ...this.store.pendingRetirements };
+    delete remaining[projectId];
+    const next: EnrollmentStore = {
+      version: 2,
+      projects: { ...this.store.projects },
+      requests: { ...this.store.requests },
+      generations: { ...this.store.generations },
+      ...(Object.keys(remaining).length > 0 ? { pendingRetirements: remaining } : {}),
+    };
+    this.writeStore(next);
+  }
+
+  reconcileBindings(skipProjectIds?: ReadonlySet<string>): EnrollmentChangeEvent[] {
+    if (!this.checkDisk().ok) return [];
+    const events: EnrollmentChangeEvent[] = [];
+    const configuredById = new Map(this.config.projects.map(project => [project.id, project]));
+    const ids = new Set<string>([
+      ...Object.keys(this.store.generations),
+      ...Object.keys(this.store.projects),
+      ...configuredById.keys(),
+    ]);
+    for (const projectId of ids) {
+      if (skipProjectIds?.has(projectId)) continue;
+      const configured = configuredById.get(projectId);
+      const savedGen = Object.hasOwn(this.store.generations, projectId) ? this.store.generations[projectId] : undefined;
+      const saved = Object.hasOwn(this.store.projects, projectId) ? this.store.projects[projectId] : undefined;
+      if (!configured) {
+        if (savedGen?.active) events.push(this.retire(projectId));
+        continue;
+      }
+      let resolvedPath: string;
+      try { resolvedPath = canonicalPath(configured.path); }
+      catch {
+        if (savedGen?.active) events.push(this.retire(projectId));
+        continue;
+      }
+      const liveDigest = pathHash(resolvedPath);
+      if (saved && saved.path !== resolvedPath) {
+        if (!savedGen || savedGen.active || savedGen.pathDigest !== liveDigest) {
+          events.push(this.retire(projectId, resolvedPath));
+        }
+        continue;
+      }
+      if (savedGen && savedGen.active && savedGen.pathDigest !== liveDigest) {
+        events.push(this.retire(projectId, resolvedPath));
+      }
+    }
+    return events;
+  }
+
+  scopeState(projectId: string): (EnrollmentGeneration & { projectId: string; revision: number }) | undefined {
+    if (!this.verifyReadableOnDisk()) return undefined;
+    const savedGen = Object.hasOwn(this.store.generations, projectId) ? this.store.generations[projectId] : undefined;
+    const saved = Object.hasOwn(this.store.projects, projectId) ? this.store.projects[projectId] : undefined;
+    const configured = this.config.projects.find(item => item.id === projectId);
+    if (!configured) {
+      if (!savedGen) return undefined;
+      const norm = normalizeGenerationFloor(savedGen.generation, 1, false, savedGen.retiredThrough);
+      return { projectId, ...savedGen, ...norm, active: false, revision: saved?.revision ?? 0 };
+    }
+    let resolvedPath: string;
+    try { resolvedPath = canonicalPath(configured.path); }
+    catch {
+      if (!savedGen) return undefined;
+      const norm = normalizeGenerationFloor(savedGen.generation, Math.max(1, saved?.revision ?? 1), false, savedGen.retiredThrough);
+      return { projectId, ...savedGen, ...norm, active: false, revision: saved?.revision ?? 0 };
+    }
+    const liveDigest = pathHash(resolvedPath);
+    if (saved && saved.path !== resolvedPath) {
+      const norm = normalizeGenerationFloor(savedGen?.generation, Math.max(1, saved.revision), false, savedGen?.retiredThrough);
+      return {
+        projectId,
+        generation: norm.generation,
+        active: false,
+        retiredThrough: norm.retiredThrough,
+        pathDigest: liveDigest,
+        revision: saved.revision,
+      };
+    }
+    if (savedGen) {
+      const active = savedGen.active && savedGen.pathDigest === liveDigest;
+      const norm = normalizeGenerationFloor(savedGen.generation, Math.max(1, saved?.revision ?? 1), active, savedGen.retiredThrough);
+      return {
+        projectId,
+        generation: norm.generation,
+        active,
+        retiredThrough: norm.retiredThrough,
+        pathDigest: liveDigest,
+        revision: saved?.revision ?? 0,
+      };
+    }
+    const norm = normalizeGenerationFloor(undefined, Math.max(1, saved?.revision ?? 1), true, 0);
+    return {
+      projectId,
+      generation: norm.generation,
+      active: true,
+      retiredThrough: norm.retiredThrough,
+      pathDigest: liveDigest,
+      revision: saved?.revision ?? 0,
+    };
+  }
+
+  rawSealedScopeStates(): Array<EnrollmentGeneration & { projectId: string; revision: number }> | undefined {
+    if (!this.verifyReadableOnDisk()) return undefined;
+    const ids = new Set<string>([
+      ...Object.keys(this.store.generations),
+      ...Object.keys(this.store.projects),
+      ...this.config.projects.map(project => project.id),
+    ]);
+    const out: Array<EnrollmentGeneration & { projectId: string; revision: number }> = [];
+    for (const id of [...ids].sort()) {
+      const state = this.scopeState(id);
+      if (state) out.push(state);
+    }
+    return out;
+  }
+
+  allScopeStates(): Array<EnrollmentGeneration & { projectId: string; revision: number }> | undefined {
+    return this.rawSealedScopeStates();
+  }
+
+  retire(projectId: string, resolvedPath?: string): EnrollmentChangeEvent {
+    const prev = Object.hasOwn(this.store.generations, projectId) ? this.store.generations[projectId] : undefined;
+    const saved = Object.hasOwn(this.store.projects, projectId) ? this.store.projects[projectId] : undefined;
+    const configured = this.config.projects.find(item => item.id === projectId);
+    let pathDigest = resolvedPath
+      ? pathHash(resolvedPath)
+      : prev?.pathDigest ?? (saved ? pathHash(saved.path) : pathHash(projectId));
+    if (!resolvedPath && configured) {
+      try { pathDigest = pathHash(canonicalPath(configured.path)); } catch {}
+    }
+    const fromGeneration = prev?.generation ?? Math.max(1, saved?.revision ?? 1);
+    const normalized = normalizeGenerationFloor(fromGeneration + 1, fromGeneration + 1, false, fromGeneration + 1);
+    const entry: EnrollmentGeneration = {
+      generation: normalized.generation,
+      active: false,
+      retiredThrough: normalized.retiredThrough,
+      pathDigest,
+    };
+    const next: EnrollmentStore = {
+      version: 2,
+      projects: { ...this.store.projects },
+      requests: { ...this.store.requests },
+      generations: { ...this.store.generations, [projectId]: entry },
+      ...(this.store.pendingRetirements ? { pendingRetirements: { ...this.store.pendingRetirements } } : {}),
+    };
+    this.writeStore(next);
+    const event: EnrollmentChangeEvent = {
+      projectId,
+      generation: normalized.generation,
+      fromGeneration,
+      retiredThrough: normalized.retiredThrough,
+      active: false,
+      pathDigest,
+      action: "retire",
+    };
+    this.onEnrollmentChanged?.(event);
+    return event;
   }
 
   get(projectId: string): RepoEnrollmentView {
@@ -179,16 +539,42 @@ export class RepoEnrollmentService {
     return this.view(project, saved?.revision ?? 0, saved);
   }
 
+  verifyBinding(projectId: string): { ok: true; revision: number } | { ok: false } {
+    try {
+      const matches = this.config.projects.filter(item => item.id === projectId);
+      if (matches.length !== 1) return { ok: false };
+      const project = matches[0]!;
+      const saved = this.store.projects[projectId];
+      if (!saved) return { ok: false };
+      const path = this.projectPath(project);
+      if (saved.path !== path) return { ok: false };
+      this.assertProjectPathAllowed(path);
+      return { ok: true, revision: saved.revision };
+    } catch {
+      return { ok: false };
+    }
+  }
+
   async put(projectId: string, input: RepoEnrollmentRequest): Promise<RepoEnrollmentView> {
     return (await this.enroll(projectId, input)).view;
   }
 
   async enroll(projectId: string, input: RepoEnrollmentRequest, hooks: RepoEnrollmentHooks = {}): Promise<{ view: RepoEnrollmentView; first: boolean }> {
-    return this.serialized(projectId, () => this.putLocked(projectId, input, hooks));
+    return this.serialized(projectId, () => {
+      if (!this.effectGate) return this.putLocked(projectId, input, hooks);
+      return this.effectGate.withExclusiveBarrier([{ kind: "enrollment", scopeId: projectId }], {
+        mutate: () => this.putLocked(projectId, input, hooks),
+      });
+    });
   }
 
   async setAutonomy(projectId: string, input: AutonomyChange): Promise<RepoEnrollmentView> {
-    return this.serialized(projectId, () => this.setAutonomyLocked(projectId, input));
+    return this.serialized(projectId, () => {
+      if (!this.effectGate) return this.setAutonomyLocked(projectId, input);
+      return this.effectGate.withExclusiveBarrier([{ kind: "enrollment", scopeId: projectId }], {
+        mutate: () => this.setAutonomyLocked(projectId, input),
+      });
+    });
   }
 
   private serialized<T>(projectId: string, run: () => Promise<T>): Promise<T> {
@@ -208,14 +594,36 @@ export class RepoEnrollmentService {
       if (prior.fingerprint !== receipt.fingerprint || prior.projectId !== projectId)
         throw new TeamError(409, "request-conflict", "This request ID belongs to a different repository enrollment request.");
     }
+    const prevGen = Object.hasOwn(this.store.generations, projectId) ? this.store.generations[projectId] : undefined;
+    const fromGeneration = prevGen?.generation ?? Math.max(0, entry.revision - 1);
+    const generation = Math.max(fromGeneration + 1, entry.revision);
+    const pathDigest = pathHash(entry.path);
+    const nextGen: EnrollmentGeneration = {
+      generation,
+      active: true,
+      retiredThrough: prevGen?.retiredThrough ?? 0,
+      pathDigest,
+    };
+    const nextPending = { ...(this.store.pendingRetirements ?? {}) };
+    delete nextPending[projectId];
     const next: EnrollmentStore = {
-      version: 1,
+      version: 2,
       projects: { ...this.store.projects, [projectId]: entry },
       requests: { ...this.store.requests, [requestId]: receipt },
+      generations: { ...this.store.generations, [projectId]: nextGen },
+      ...(Object.keys(nextPending).length > 0 ? { pendingRetirements: nextPending } : {}),
     };
     beforeWrite?.();
-    writeSealed(this.file, this.key, "repo-enrollments", next);
-    this.store = next;
+    this.writeStore(next);
+    this.onEnrollmentChanged?.({
+      projectId,
+      generation,
+      fromGeneration,
+      retiredThrough: nextGen.retiredThrough,
+      active: true,
+      pathDigest,
+      action: prevGen ? "update" : "grant",
+    });
   }
 
   private async setAutonomyLocked(projectId: string, input: AutonomyChange): Promise<RepoEnrollmentView> {
@@ -396,13 +804,51 @@ export class RepoEnrollmentService {
   }
 
   private applyOverlays() {
-    for (const projectId of Object.keys(this.store.projects)) this.restore(projectId);
+    for (const projectId of Object.keys(this.store.projects)) this.restoreOverlay(projectId, false);
   }
 
   restore(projectId: string) {
-    const enrollment = this.store.projects[projectId];
+    this.restoreOverlay(projectId, true);
+  }
+
+  private restoreOverlay(projectId: string, reactivate: boolean) {
     const project = this.config.projects.find(item => item.id === projectId);
-    if (!project || !enrollment) return;
+    if (!project) return;
+    const prevGen = Object.hasOwn(this.store.generations, projectId) ? this.store.generations[projectId] : undefined;
+    if (reactivate && prevGen && !prevGen.active) {
+      let resolved: string;
+      try { resolved = this.projectPath(project); }
+      catch { return; }
+      const fromGeneration = prevGen.generation;
+      const generation = fromGeneration + 1;
+      const pathDigest = pathHash(resolved);
+      const nextGen: EnrollmentGeneration = {
+        generation,
+        active: true,
+        retiredThrough: prevGen.retiredThrough,
+        pathDigest,
+      };
+      const next: EnrollmentStore = {
+        version: 2,
+        projects: { ...this.store.projects },
+        requests: { ...this.store.requests },
+        generations: { ...this.store.generations, [projectId]: nextGen },
+        ...(this.store.pendingRetirements ? { pendingRetirements: { ...this.store.pendingRetirements } } : {}),
+      };
+      this.writeStore(next);
+      this.onEnrollmentChanged?.({
+        projectId,
+        generation,
+        fromGeneration,
+        retiredThrough: nextGen.retiredThrough,
+        active: true,
+        pathDigest,
+        action: "grant",
+      });
+    }
+    const enrollment = this.store.projects[projectId];
+    if (!enrollment) return;
+    if (Object.hasOwn(this.store.generations, projectId) && !this.store.generations[projectId]!.active) return;
     try {
       if (this.projectPath(project) !== enrollment.path) return;
       this.assertProjectPathAllowed(enrollment.path);

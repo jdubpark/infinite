@@ -1,4 +1,5 @@
 import { missingTeamExecutionIdentity, type Config, type Provider } from "./types.js";
+import { NOOP_TRACER } from "./conformance/trace.js";
 import type { ConnectorSource } from "./mcp-types.js";
 import { withoutMainCheck, type HandoffPolicy, type TeamHandoffContext } from "./handoff-types.js";
 import { existsSync, realpathSync } from "node:fs";
@@ -23,9 +24,14 @@ import { projectStart } from "./team-project-hooks.js";
 import { registerPin } from "./team-register.js";
 import { autonomyStartEvent, intentCheckPin, startMode, verdictPin } from "./evaluator-profiles.js";
 import { deliveryReviewLineageAtBase, inheritDeliveryReviewLineage } from "./delivery-review.js";
+import { mergeEntityProjectProvenance, recordInitialEntityProvenance } from "./authority/egress-provenance.js";
+import type { SessionAuthorityDeps } from "./authority/session-provenance.js";
+import type { ProjectContexts } from "./project-context.js";
+import { putSealedReceipt } from "./operation-receipt-helpers.js";
 import type { MissionReservationLookup, StartInProject, Stored, TeamServiceOptions } from "./teams.js";
 
 export type CreatorHost = RelayPermissionHost & Pick<TeamKernel, "records" | "config" | "closed" | "save" | "event" | "record" | "enqueue" | "operation" | "assertRunPath" | "assertBudget"> & {
+  readonly manager?: { authority?: SessionAuthorityDeps; projectContexts?: ProjectContexts };
   readonly options: TeamServiceOptions | undefined;
   readonly diag: Pick<TeamDiagnostics, "warnUnexpected">;
   readonly router: Pick<RoutingRecorder, "pin"> | undefined;
@@ -231,6 +237,7 @@ export class TeamCreator {
           ensureHostDirectory(anchor, root, 0o750);
         } else ensureDefaultTeamRoot(root, true);
         const stored: Stored = { run, fingerprint, receipts: {}, prepared: false, root, retention: { status: run.status, statusAt: at, integratedAt: {}, removalErrors: {} }, ...(anchor ? { anchor } : {}), source, ...(internal?.handoffPolicy ? { handoffPolicy: structuredClone(internal.handoffPolicy) } : {}) };
+        putSealedReceipt(stored.receipts, run.id, { digest: fingerprint, action: "create", revision: 1, at, pinned: true });
         if (binding) stored.relayAuthorityDigest = binding.ready ? binding.digest : null;
         if (relay?.profileDigest) stored.relayProfileDigest = relay.profileDigest;
         if (run.relayApplied) stored.relayIsolationDigest = relay?.isolationDigest;
@@ -242,6 +249,12 @@ export class TeamCreator {
         if (run.relayApplied) this.host.emit(stored, "relay.applied", [], { revision: 1 }, { v: 1 });
         try { this.host.save(stored); }
         catch (error) { this.host.records.delete(run.id); throw error; }
+        if (this.host.manager?.authority) {
+          recordInitialEntityProvenance(this.host.manager.authority, this.host.manager.projectContexts, "team-run", run.id, [run.projectId]);
+          if (internal?.missionId) {
+            mergeEntityProjectProvenance(this.host.manager.authority, this.host.manager.projectContexts, "mission", internal.missionId, [run.projectId]);
+          }
+        }
         if (run.titleSource === "request" && this.host.titler) void this.nameRequest(run.id, parsed.objective).catch(error => console.warn("Best-effort team naming failed.", error));
         this.host.operation(stored, "prepare", async signal => {
           const assertParent = () => {
@@ -309,7 +322,13 @@ export class TeamCreator {
             : internal?.handoff || (parent && parent.status !== "merged")
             ? inheritDeliveryReviewLineage(parent && this.host.record(parent.id).deliveryReviewLineage, workspace.baseCommit)
             : deliveryReviewLineageAtBase(workspace.baseCommit);
+          const tracer = this.host.options?.tracer ?? NOOP_TRACER, lineage = stored.deliveryReviewLineage;
           this.host.emit(stored, "run.prepared", [], {}, { baseCommit: run.baseCommit }); this.host.event(stored, "Isolated project ready. Starting the project manager.");
+          if (tracer.enabled) return () => {
+            if (tracer.enabled) tracer.record("git-delivery", run.id, "git.lineage", {
+              head: lineage.headCommit, families: lineage.families.join("+"), unknown: lineage.unknown,
+            });
+          };
         });
         return this.host.view(stored);
       });

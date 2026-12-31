@@ -1,3 +1,4 @@
+import { NOOP_TRACER, type ConformanceTracer } from "./conformance/trace.js";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -35,6 +36,7 @@ export type RelayEvidenceInput = {
   permissionHistory(records: readonly Stored[]): boolean;
   exploratory?(run: TeamRun, task: TeamTask): boolean | undefined;
   capabilities: RelayCapabilities;
+  tracer?: ConformanceTracer;
 };
 export type RelayReason = ReturnType<typeof goalRelayDecision> | "approval-unavailable" | "evidence-unavailable";
 export type RelayEvidence = {
@@ -328,12 +330,23 @@ function evaluate(input: RelayEvidenceInput, profile: RelayProfile, refs: Omit<R
 
 export function relayEvidence(input: RelayEvidenceInput): RelayEvidence {
   const refs: Omit<RelayEvidence, "reason"> = {};
+  let result: RelayEvidence;
   try {
     const policy = optimizationRelaySchema.safeParse(input.policy);
-    if (!policy.success || policy.data.mode === "off" || !policy.data.profile) return { reason: "profile-unavailable" };
-    const reason = evaluate(input, policy.data.profile, refs);
-    return { reason, ...refs };
+    if (!policy.success || policy.data.mode === "off" || !policy.data.profile) {
+      result = { reason: "profile-unavailable" };
+    } else {
+      const reason = evaluate(input, policy.data.profile, refs);
+      result = { reason, ...refs };
+    }
   } catch {
-    return { reason: "evidence-unavailable", ...refs };
+    result = { reason: "evidence-unavailable", ...refs };
   }
+  const tracer = input.tracer ?? NOOP_TRACER;
+  if (tracer.enabled) tracer.record("git-delivery", input.parentRunId ?? input.requestId, "git.goal-evidence", {
+    accepted: result.reason === "eligible" || result.reason === "target-met" || result.reason === "progress",
+    source: (result.receiptIds?.length ?? 0) > 0 ? "host-receipt" : "none",
+    receiptCount: result.receiptIds?.length ?? 0,
+  });
+  return result;
 }

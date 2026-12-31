@@ -277,18 +277,9 @@ its allowed project roots, providers, HTTPS route, and a separate owner device k
 for the Mac. Enable `remote.enabled` on the host. Provision a separate phone key;
 do not reuse a relay-registration secret as a device credential.
 
-In **Connect Infinite server**, enter a bare HTTPS host or relay origin and the
-Mac's device key. Supply the machine ID for a relay connection; leave it empty for
-a direct connection. Loopback HTTP is also supported through a pinned SSH tunnel
-to the trusted server; it does not permit plaintext HTTP to a remote address. The app
-authenticates the encrypted endpoint before retaining the key in Keychain, records
-the authenticated machine ID, and pins it for later connections. Existing paired
-keys are manually provisioned secrets, not expiring single-use enrollment codes.
+In **Connect Infinite server**, pair using either an expiring `infinitepair://` QR/URI enrollment ceremony with 6-digit SAS confirmation or a bare HTTPS host or relay origin with a device key. Supply the machine ID for a relay connection; leave it empty for a direct connection. Loopback HTTP is also supported through a pinned SSH tunnel to the trusted server; it does not permit plaintext HTTP to a remote address. For v2 connections, the Mac generates and stores its own Ed25519 private key in Keychain (`WHEN_UNLOCKED_THIS_DEVICE_ONLY`), pins `machineId` and `hostPublicKey` (plus optional `checkpointPublicKey`), and refuses v1 downgrades.
 
-The Mac and phone both use the application-encrypted channel for direct and relay
-connections. A host without that endpoint fails connection; the phone no longer
-falls back to ordinary bearer HTTPS. See [security](security.md#remote-machine-transport)
-for the trust boundary and the current protocol's lack of forward secrecy.
+The Mac and phone both use the application-encrypted channel (`infinite-remote-v2` with ephemeral X25519 forward secrecy and mutual Ed25519 authentication, with dual-stack Phase 1 upgrade support for legacy v1 devices) for direct and relay connections. A host without that endpoint fails connection; the phone does not fall back to ordinary bearer HTTPS. See [security](security.md#remote-machine-transport) for the trust boundary and threat model.
 
 ## Connect a cmux server
 
@@ -431,18 +422,16 @@ are outside these project permissions.
 
 ## Remote API extension
 
-The encrypted channel keeps the existing v1 handshake and cipher. Hosts advertise
-`capabilities.remoteTerminal: 1` and `capabilities.desktop` in `GET /api/me`.
-The existing 96 KiB request ceiling is unchanged.
+The encrypted channel uses `infinite-remote-v2` (X25519 ephemeral key agreement with mutual Ed25519 authentication and token-free inner payloads) while maintaining dual-stack compatibility with legacy v1 channels during migration. Hosts advertise `capabilities.remoteTerminal: 1`, `capabilities.remoteProtocolV2: 1`, `capabilities.deviceEnrollment: 1`, and `capabilities.desktop` in `GET /api/me`. The existing 96 KiB request ceiling is unchanged.
 
 | Encrypted message | Contract |
 | --- | --- |
-| `terminal-open` | `id`, `token`, `sessionId`, explicit `clientId`, `after`, and `snapshot`; normal response returns `{streamId: id}`. |
-| `terminal-send` | `id`, `token`, `streamId`, and the existing terminal `message`; receipts/refusals arrive asynchronously. |
+| `terminal-open` | `id`, `sessionId`, explicit `clientId`, `after`, and `snapshot` (plus `token` on legacy v1 only); normal response returns `{streamId: id}`. |
+| `terminal-send` | `id`, `streamId`, and the existing terminal `message` (plus `token` on legacy v1 only); receipts/refusals arrive asynchronously. |
 | `terminal-close` | Detach `streamId`; does not terminate the session. |
 | `terminal-event` | Server message containing `streamId` and the original terminal page, snapshot, state, receipt, or refusal as `message`. |
 | `terminal-closed` | Server message containing `streamId` and a WebSocket-style close `code`. |
-| `events-open` | `id`, `token`, `topics`, and resume cursor `after`; normal response returns `{streamId: id}` and forwards the authenticated `/api/events` feed. |
+| `events-open` | `id`, `topics`, and resume cursor `after` (plus `token` on legacy v1 only); normal response returns `{streamId: id}` and forwards the authenticated `/api/events` feed. |
 | `events-event` | Server message containing `streamId`, topic, and the changed topic snapshot. |
 | `events-close` | Detach `streamId` without changing host state. |
 | `events-closed` | Server message containing `streamId` and a WebSocket-style close `code`. |

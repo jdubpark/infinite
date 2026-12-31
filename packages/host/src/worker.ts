@@ -38,7 +38,7 @@ import { buildLaunch, headlessResumeProfile, localWorkerEnvironment } from "./la
 import { channelToken } from "./permission-headless.js";
 import { claudeTurnSignals, HeadlessChannelWorker } from "./permission-headless-worker.js";
 import { SpritePty, type SpriteExit } from "./sprites/member-pty.js";
-import { spriteKeyEcho, SpriteInputs, type StoredReceipt } from "./sprites/worker-input.js";
+import { lookupExistingReceipt, spriteKeyEcho, SpriteInputs, type StoredReceipt } from "./sprites/worker-input.js";
 import { attachSprite, restoreSprite } from "./sprites/worker-recording.js";
 import { spriteArgv } from "./sprites/member-spec.js";
 import { DEFAULT_TERMINAL_SIZE, isPtyTerminalSize, TERMINAL_SIZE_INDEX_FILE, TerminalBarrier, TerminalSizeIndex } from "./terminal-size.js";
@@ -54,10 +54,10 @@ import { assertAntigravityMissionHome } from "./antigravity-mission-home.js";
 import { workerLifecycle, type WorkerLifecycleStatus } from "./state-machine.js";
 import { createHybridWorkspace } from "./hybrid-workspace.js";
 import { WorkerLimitWatch, WorkerScreenActivity } from "./worker-screen-activity.js";
+import { createWorkerControl, requestDigest, validActor } from "./worker-control.js";
 import {
-  normalizeWorkerControlRequest, resolveBootstrapExecutionIdentity, sessionRuntimeSchema, teamAnswerWorkerRequestSchema,
-  workerControlRequestSchema, workerWorkspaceExportRequestSchema, type ControlActor, type ControlLease, type Event,
-  type InputControl, type Receipt, type TerminalSnapshot, type WorkerRequest, type WorkerState,
+  resolveBootstrapExecutionIdentity, sessionRuntimeSchema, teamAnswerWorkerRequestSchema,
+  workerWorkspaceExportRequestSchema, type Event, type Receipt, type TerminalSnapshot, type WorkerRequest, type WorkerState,
 } from "./types.js";
 
 let bootstrap = "";
@@ -127,6 +127,8 @@ let stream: HeadlessProcessRuntime | undefined;
 let streamStopped = false;
 let spriteOfflineAt = session.runtime?.transport === "sprite" ? Date.now() : undefined;
 let resumingSprite = Boolean(recovery);
+let haltRequested = Boolean(recovery?.state.spriteHaltRequested || inputs.hasStop());
+let haltDetachTimer: NodeJS.Timeout | undefined;
 let native: Awaited<ReturnType<typeof startNativeCodex>> | Awaited<ReturnType<typeof startNativeOpenCode>> | undefined;
 let nativeRestartHold = false, heldExit: { pty: NonNullable<typeof child>; exitCode: number } | undefined, flushHeldExit: (() => void) | undefined;
 let executor: ExecutorTunnel | undefined;
@@ -534,70 +536,12 @@ function serialize<T>(task: () => T | Promise<T>): Promise<T> {
   return run;
 }
 
-const CONTROL_TTL_MS = 30_000;
-let controller: { actorId: string; lease: ControlLease } | null = null;
-let controlChangeGeneration = 0;
-function currentControl(): ControlLease | null {
-  if (controller && controller.lease.expiresAt <= Date.now()) {
-    controller = null;
-    state = { ...state, control: null };
-    persist();
-  }
-  return controller?.lease ?? null;
-}
-function validActor(actor: ControlActor | undefined): actor is ControlActor {
-  return Boolean(actor && typeof actor.id === "string" && actor.id.length >= 1 && actor.id.length <= 128 &&
-    typeof actor.label === "string" && actor.label.length >= 1 && actor.label.length <= 120 &&
-    !/[\x00-\x1f\x7f]/.test(actor.id + actor.label));
-}
-function validateControl(request: InputControl) {
-  if ((request.actor !== undefined && !validActor(request.actor)) ||
-    (request.leaseId !== undefined && (typeof request.leaseId !== "string" || request.leaseId.length > 80)))
-    throw new Error("Invalid session control");
-}
-function changeControl(rawRequest: Extract<WorkerRequest, { op: "control" }>): ControlLease | null {
-  const normalized = normalizeWorkerControlRequest(rawRequest);
-  if ((normalized.action === "renew" || normalized.action === "release") && normalized.leaseId === undefined && validActor(normalized.actor) && (normalized as { takeover?: unknown }).takeover === undefined) throw new Refusal("control-lost");
-  const parsed = workerControlRequestSchema.safeParse(normalized); if (!parsed.success) throw new Error("Invalid session control"); const request = parsed.data;
-  const active = currentControl();
-  const owns = active && controller?.actorId === request.actor.id && active.id === request.leaseId;
-  const reconnecting = active && controller?.actorId === request.actor.id && request.leaseId === undefined;
-  if (request.action === "claim") {
-    if (active && !owns && !reconnecting && !request.takeover) throw new Refusal("control-busy");
-    if (!active || reconnecting || request.takeover) {
-      controller = {
-        actorId: request.actor.id,
-        lease: { id: randomUUID(), label: request.actor.label, expiresAt: Date.now() + CONTROL_TTL_MS },
-      };
-      controlChangeGeneration++;
-    } else controller!.lease.expiresAt = Date.now() + CONTROL_TTL_MS;
-  } else {
-    if (!owns) throw new Refusal("control-lost");
-    if (request.action === "release") {
-      controller = null;
-      if (request.leaseId !== answeringLease) controlChangeGeneration++;
-    } else controller!.lease.expiresAt = Date.now() + CONTROL_TTL_MS;
-  }
-  state = { ...state, control: controller?.lease ?? null };
-  persist();
-  return state.control!;
-}
-function checkControl(request: InputControl) {
-  validateControl(request);
-  const active = currentControl();
-  if (request.leaseId !== undefined) {
-    if (!request.actor || !active || active.id !== request.leaseId || controller?.actorId !== request.actor.id)
-      throw new Refusal("control-lost");
-  } else if (active) throw new Refusal("control-busy");
-}
-function refreshControl(request: InputControl) {
-  if (currentControl() && controller && request.leaseId === controller.lease.id && request.actor?.id === controller.actorId)
-    controller.lease.expiresAt = Date.now() + CONTROL_TTL_MS;
-}
-function requestDigest(request: DeliveryRequest | AnswerRequest | TeamAnswerRequest | TeamPermissionExpansionRequest | Event["data"]) {
-  const { actor: _actor, leaseId: _leaseId, ...input } = request;
-  return createHash("sha256").update(JSON.stringify(input)).digest("hex");
-}
+const workerControl = createWorkerControl({
+  onControlChange: lease => { state = { ...state, control: lease }; persist(); },
+  getAnsweringLease: () => answeringLease,
+  refuse: code => { throw new Refusal(code); },
+});
+const { currentControl, changeControl, checkControl, refreshControl } = workerControl;
 
 function inputWriter(pty: NonNullable<typeof child>, receipt: StoredReceipt, message?: string, replayable = true) {
   if (!(pty instanceof SpritePty)) return { delivery: undefined, write: (data: string) => pty.write(data), stop: () => pty.kill("SIGTERM") };
@@ -621,13 +565,34 @@ function stopStream(graceMs?: number) {
   void stream?.stop(graceMs);
 }
 
-function deliver(request: DeliveryRequest, generation?: number): InputReply {
-  const digest = requestDigest(request);
-  const previous = receipts.get(request.requestId);
-  if (previous) {
-    if (previous.digest !== digest) throw new Refusal("unsupported", "Request ID already belongs to different input");
-    if (request.op !== "stop" || !inputs.retryStop(request.requestId)) return publicReceipt(previous);
+function armSpriteHalt(pty: SpritePty) {
+  haltRequested = true;
+  if (!state.spriteHaltRequested) {
+    state = { ...state, spriteHaltRequested: true };
+    persist();
   }
+  pty.haltWatchdog();
+  if (!haltDetachTimer) {
+    const stopGraceMs = config.sprite?.watchdog?.stopGraceMs ?? 15_000;
+    haltDetachTimer = setTimeout(() => {
+      haltDetachTimer = undefined;
+      if (state.status === "running" && child instanceof SpritePty) child.detachForHalt();
+    }, stopGraceMs);
+    haltDetachTimer.unref?.();
+  }
+}
+
+function deliver(request: DeliveryRequest, generation?: number): InputReply {
+  const reqId = request.requestId.toLowerCase();
+  const digest = requestDigest(request);
+  const previous = lookupExistingReceipt(receipts, request, digest, id => inputs.retryStop(id), message => {
+    throw new Refusal("unsupported", message);
+  });
+  if (previous) {
+    if (request.op === "stop" && child instanceof SpritePty) armSpriteHalt(child);
+    return publicReceipt(previous);
+  }
+  if (request.op === "stop" && child instanceof SpritePty && receipts.has(reqId)) armSpriteHalt(child);
   checkControl(request);
   if (handoffReceipt && request.op !== "stop") throw new Refusal("unsupported", "This session yielded to a team; further input is disabled");
   if (permissionChannel?.waiting() && request.op !== "stop") throw new Refusal("prompt-open");
@@ -641,12 +606,12 @@ function deliver(request: DeliveryRequest, generation?: number): InputReply {
   if (terminal && request.op === "input" && request.text.includes("\n") && !terminal.modes.bracketedPasteMode)
     throw new Refusal("text-not-accepted", "This terminal has not enabled multiline paste. Send one line or use native attach.");
   flush();
-  const intent = append("input-intent", { ...request, ...(target instanceof SpritePty ? { spriteDigest: digest } : {}) });
-  const receipt: StoredReceipt = { requestId: request.requestId, state: "uncertain", seq: intent.seq, digest };
-  receipts.set(request.requestId, receipt);
+  const intent = append("input-intent", { ...request, requestId: reqId, ...(target instanceof SpritePty ? { spriteDigest: digest } : {}) });
+  const receipt: StoredReceipt = { requestId: reqId, state: "uncertain", seq: intent.seq, digest };
+  receipts.set(reqId, receipt);
   const message = request.op === "input" && request.submit ? request.text : undefined;
   const finish = (status: Receipt["state"]) => {
-    const result = append("input-result", { requestId: request.requestId, state: status, ...(status === "delivered" ? { message } : {}) });
+    const result = append("input-result", { requestId: reqId, state: status, ...(status === "delivered" ? { message } : {}) });
     receipt.state = status;
     receipt.seq = result.seq;
   };
@@ -680,7 +645,9 @@ function deliver(request: DeliveryRequest, generation?: number): InputReply {
     transcriptWatch?.stopRequested();
     endFencedNative = true;
   } else {
+    haltRequested = true;
     transcriptWatch?.stopRequested();
+    if (target instanceof SpritePty) armSpriteHalt(target);
     stop();
   }
   if (!delivery) finish("delivered");
@@ -711,10 +678,11 @@ const arrow = (key: "up" | "down") =>
 
 async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<InputReply> {
   if (!terminal) throw new Refusal("unsupported");
+  const reqId = request.requestId.toLowerCase();
   const teamRequest = request.op === "team-answer" ? request : undefined;
   const answerText = request.op === "answer" ? request.text : teamRequest?.choice === "reject" ? teamRequest.text : undefined;
   const digest = requestDigest(request);
-  const previous = receipts.get(request.requestId);
+  const previous = receipts.get(reqId);
   if (previous) {
     if (previous.digest !== digest || (previous.result === undefined && !teamRequest && session.runtime?.transport !== "sprite"))
       throw new Error("Request ID already belongs to different input");
@@ -742,7 +710,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
       throw new Refusal("prompt-changed");
     checkControl(teamRequest);
   } else if (request.op === "answer" && !request.missionManaged) checkControl(request);
-  const acceptedControlGeneration = controlChangeGeneration;
+  const acceptedControlGeneration = workerControl.generation();
   const pty = child, started = Date.now();
   if (state.status !== "running" || !pty)
     throw new Refusal("prompt-changed", "Session is not running");
@@ -806,11 +774,12 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
   const intent = append("input-intent", {
     op: "answer",
     ...(pty instanceof SpritePty ? { spriteDigest: digest } : {}),
-    requestId: request.requestId,
+    requestId: reqId,
     promptId: prompt.id,
     option: chosen.index,
     keys,
     ...(answerText !== undefined ? { text: answerText } : {}),
+    ...("operationIdentity" in request && request.operationIdentity ? { operationIdentity: request.operationIdentity } : {}),
     ...(teamRequest ? { delegation: {
       decisionId: teamRequest.decisionId,
       ...(teamRequest.coordinatorMemberId ? { coordinatorMemberId: teamRequest.coordinatorMemberId } : {}),
@@ -825,13 +794,13 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     } } : {}),
   });
   const receipt: StoredReceipt = {
-    requestId: request.requestId,
+    requestId: reqId,
     state: "uncertain",
     seq: intent.seq,
     digest,
     ...(teamRequest || pty instanceof SpritePty ? {} : { result: "refused" as AnswerResult }),
   };
-  receipts.set(request.requestId, receipt);
+  receipts.set(reqId, receipt);
   const { write, delivery } = inputWriter(pty, receipt, undefined, false);
   const unchanged = () => {
     const now = screenPrompt();
@@ -841,7 +810,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     if (teamRequest && invalidatedTeamPermissionDecisions.has(teamRequest.decisionId)) throw new Refusal("control-lost");
     if (teamRequest && Date.parse(teamRequest.expiresAt) <= Date.now()) throw new Refusal("prompt-changed");
     if (teamRequest) checkControl(teamRequest);
-    else if (controlChangeGeneration !== acceptedControlGeneration) throw new Refusal("control-lost");
+    else if (workerControl.generation() !== acceptedControlGeneration) throw new Refusal("control-lost");
     if (state.status !== "running" || child !== pty || (reviewedScreen && !sameRevision(attention.prompt, prompt))) throw new Refusal("prompt-changed");
     if (teamRequest && (!session.team || session.team.runId !== teamRequest.assignment.runId ||
         session.team.memberId !== teamRequest.assignment.memberId || session.team.revision !== teamRequest.assignment.revision ||
@@ -915,7 +884,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
           if (!(error instanceof Refusal) || !plainClaudeNotice && (teamRequest || delivery)) throw error;
           if (!plainClaudeNotice) {
             receipt.result = result;
-            record({ kind: "answer", promptId: prompt.id, requestId: request.requestId,
+            record({ kind: "answer", promptId: prompt.id, requestId: reqId,
               option: { index: chosen.index, label: chosen.label }, text: false, result }, "host");
             return publicReceipt(receipt);
           }
@@ -926,12 +895,12 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
       if (receipt.state === "delivered" || !delivery) {
         if (delivery && result === "closed") closePrompt();
         record({
-          kind: "answer", promptId: prompt.id, requestId: request.requestId,
+          kind: "answer", promptId: prompt.id, requestId: reqId,
           option: { index: chosen.index, label: chosen.label }, text: typed, result,
         }, "host");
       }
       if (!delivery) {
-        const done = append("input-result", { requestId: request.requestId, state: "delivered", result });
+        const done = append("input-result", { requestId: reqId, state: "delivered", result });
         receipt.state = "delivered";
         receipt.seq = done.seq;
         receipt.result = result;
@@ -973,8 +942,9 @@ function validTeamPermissionExpansion(request: TeamPermissionExpansionRequest) {
 }
 
 function expandTeamPermission(request: TeamPermissionExpansionRequest): Receipt {
+  const reqId = request.requestId.toLowerCase();
   const digest = requestDigest(request);
-  const previous = receipts.get(request.requestId);
+  const previous = receipts.get(reqId);
   if (previous) {
     if (previous.digest !== digest) throw new Error("Request ID already belongs to different input");
     return publicReceipt(previous);
@@ -998,9 +968,11 @@ function validSessionPermissionAnswer(request: SessionPermissionAnswerRequest) {
 }
 
 async function answerSessionPermission(request: SessionPermissionAnswerRequest): Promise<Receipt & { result?: AnswerResult }> {
-  const { actor: _actor, leaseId: _leaseId, ...input } = request;
+  const reqId = request.requestId.toLowerCase();
+  const { actor: _actor, leaseId: _leaseId, ...rawInput } = request;
+  const input = { ...rawInput, requestId: reqId };
   const digest = createHash("sha256").update(JSON.stringify(input)).digest("hex");
-  const previous = receipts.get(request.requestId);
+  const previous = receipts.get(reqId);
   if (previous) {
     if (previous.digest !== digest) throw new Error("Request ID already belongs to different input");
     return publicReceipt(previous);
@@ -1044,13 +1016,13 @@ async function answerSessionPermission(request: SessionPermissionAnswerRequest):
   const keys = [...Array<string>(Math.abs(chosen.index - from)).fill(chosen.index > from ? "down" : "up"), "enter"];
   flush();
   const intent = append("input-intent", {
-    op: "session-permission-answer", requestId: request.requestId, promptId: prompt.id, option: chosen.index, keys,
+    op: "session-permission-answer", requestId: reqId, promptId: prompt.id, option: chosen.index, keys,
     ...(text !== undefined ? { text } : {}),
     delegation: { decisionId: request.decisionId, targetSessionId: request.targetSessionId, targetCwd: request.targetCwd,
       promptHash: request.promptHash, evidenceHash: request.evidenceHash },
   });
-  const receipt: StoredReceipt = { requestId: request.requestId, state: "uncertain", seq: intent.seq, digest };
-  receipts.set(request.requestId, receipt);
+  const receipt: StoredReceipt = { requestId: reqId, state: "uncertain", seq: intent.seq, digest };
+  receipts.set(reqId, receipt);
   const unchanged = () => {
     const now = screenPrompt();
     return now && hashOf(now.fingerprint) === prompt.hash ? now : null;
@@ -1149,8 +1121,15 @@ const server = createServer((socket) => {
       if (request.op === "state") {
         currentControl();
         const sizeIndexCoveredSeq = sizeIndex.coveredSeq(journal.seq);
+        const spriteWatchdog = state.spriteWatchdog && spriteOfflineAt !== undefined
+          && state.spriteWatchdog.phase === "disconnected"
+          && state.spriteWatchdog.advisoryExpiryAt
+          && Date.now() >= Date.parse(state.spriteWatchdog.advisoryExpiryAt)
+          ? { ...state.spriteWatchdog, phase: "lease-expired-unconfirmed" as const }
+          : state.spriteWatchdog;
         result = {
           ...state,
+          ...(spriteWatchdog ? { spriteWatchdog } : {}),
           ...(spriteOfflineAt !== undefined && state.status === "running" ? { status: "unavailable" } : {}),
           ...(sizeIndexCoveredSeq !== undefined ? { sizeIndexCoveredSeq } : {}),
           attention,
@@ -1205,23 +1184,13 @@ const server = createServer((socket) => {
       } else if (request.op === "team-answer-invalidate") {
         if (!/^[a-f0-9-]{36}$/i.test(request.decisionId)) throw new Error("Invalid delegated decision identity");
         invalidatedTeamPermissionDecisions.add(request.decisionId);
-        if (controller?.actorId === `team-permission:${request.decisionId}`) {
-          controller = null;
-          controlChangeGeneration++;
-          state = { ...state, control: null };
-          persist();
-        }
+        workerControl.clearIfActor(`team-permission:${request.decisionId}`);
         result = { invalidated: true };
       } else if (request.op === "session-permission-invalidate") {
         if (typeof request.decisionId !== "string" || !/^[A-Za-z0-9._:-]{1,100}$/.test(request.decisionId)) throw new Error("Invalid permission decision identity");
         invalidatedSessionPermissionDecisions.add(request.decisionId);
         if (invalidatedSessionPermissionDecisions.size > 512) invalidatedSessionPermissionDecisions.delete(invalidatedSessionPermissionDecisions.values().next().value!);
-        if (controller?.actorId === `session-permission:${request.decisionId}`) {
-          controller = null;
-          controlChangeGeneration++;
-          state = { ...state, control: null };
-          persist();
-        }
+        workerControl.clearIfActor(`session-permission:${request.decisionId}`);
         result = { invalidated: true };
       } else if (request.op === "resize") {
         if (!terminal || !isPtyTerminalSize(request.cols, request.rows)) throw new Error("Invalid terminal size");
@@ -1344,6 +1313,8 @@ const hookServer = builtIn && wantsHooks
     }).catch(() => null)
   : null;
 async function exitWorker(code: number) {
+  clearTimeout(haltDetachTimer);
+  haltDetachTimer = undefined;
   if (child instanceof SpritePty) child.close();
   native?.stop();
   const workspaceClosing = hybrid?.close();
@@ -1520,23 +1491,29 @@ server.listen(workerSocket, async () => {
     };
     const exited = (exitCode: number, forced = false, remoteExit?: SpriteExit, processExit?: HeadlessExit) => {
       if (state.status === "exited" || (state.status === "recording-error" && state.exitCode !== undefined)) return;
+      clearTimeout(haltDetachTimer);
+      haltDetachTimer = undefined;
       try {
         if (streamStopped && state.status !== "recording-error") permissionChannel?.retire("stopped");
         if (state.status !== "recording-error" && permissionChannel?.exited(exitCode)) return;
         native?.stop();
         void hybrid?.close().catch(() => {}); executor?.close();
         flush();
-        controller = null;
+        workerControl.clear();
         const tail = tails?.marker(forced && !(child instanceof SpritePty) ? child : undefined)
           ?? (processExit?.outputTailIncomplete || remoteExit?.lost || remoteExit?.tailComplete === false ? { outputTailIncomplete: true as const } : {});
         state = { ...state, status: workerLifecycle.transition(state.status, "exited"), exitCode, control: null, ...tail };
         publish(applyLifecycle(attention, "exited", new Date().toISOString()));
-        if (!recovery?.recordedExit) append("lifecycle", { status: "exited", ...tail, ...(remoteExit ?? { exitCode }), ...(processExit ? { signal: processExit.signal, oversizedLines: stream?.oversizedLines } : {}) });
+        if (!recovery?.recordedExit) append("lifecycle", {
+          status: "exited", ...tail, ...(remoteExit ?? { exitCode }),
+          ...(remoteExit?.watchdog ? { watchdogExpired: true } : {}),
+          ...(processExit ? { signal: processExit.signal, oversizedLines: stream?.oversizedLines } : {}),
+        });
         signalIndex?.checkpoint(journal.seq);
         persist();
       } catch {
         recordingFailure();
-        controller = null;
+        workerControl.clear();
         state = { ...state, exitCode, control: null };
         try { persist(); } catch {}
       }
@@ -1591,6 +1568,7 @@ server.listen(workerSocket, async () => {
     const sprite = remote ? await attachSprite(config, {
       dir, journal, inputs, hooks: hooks!, channelRun: () => permissionChannel?.run, recovery, terminal, terminalBarrier,
       state: () => state, append, flush, checkScreen, persist, recordingFailure, publish, exit: exitWorker,
+      isHalted: () => haltRequested,
       checkpoint: () => { spriteJournalSeq = journal.seq; },
       offline: at => { spriteOfflineAt = at; if (at === undefined) resumingSprite = false; },
     }) : undefined;
@@ -1598,13 +1576,18 @@ server.listen(workerSocket, async () => {
       cwd: session.cwd, env, cols: terminal.cols, rows: terminal.rows, name: "xterm-256color",
     });
     const identity = sprite ? { spriteEpoch: config.sprite!.epoch, spriteOutSeq: config.sprite!.outFrom ?? 0 } : { pid: child.pid };
-    state = { ...state, status: workerLifecycle.transition(state.status, "running"), ...identity, terminalSize: { cols: terminal.cols, rows: terminal.rows } };
+    state = {
+      ...state, status: workerLifecycle.transition(state.status, "running"), ...identity,
+      ...(haltRequested && sprite ? { spriteHaltRequested: true as const } : {}),
+      terminalSize: { cols: terminal.cols, rows: terminal.rows },
+    };
     publish(attention);
     if (!recovery?.recordedRunning) {
       const runningEvent = journal.append("lifecycle", { status: "running", ...identity, cols: terminal.cols, rows: terminal.rows });
       sizeIndex.append(runningEvent.seq, { cols: terminal.cols, rows: terminal.rows });
     }
     persist();
+    if (haltRequested && child instanceof SpritePty) armSpriteHalt(child);
     const onData = (data: string) => terminalBarrier.dispatch(() => output(data), Buffer.byteLength(data, "utf8"));
     child.onData(onData);
     tails = child instanceof SpritePty ? undefined : ptyTails(child, onData);
@@ -1616,22 +1599,24 @@ server.listen(workerSocket, async () => {
     };
     if (child instanceof SpritePty) child.onExit(exit => terminalBarrier.dispatch(() => exited(exit.exitCode, false, exit)));
     else child.onExit(bindExit(child));
-    restartNativeObserver = restoredThreadId => {
-      if (!native) return;
-      const nextStatus = workerLifecycle.transition(state.status, "running");
+    const swapLocalPty = (command: string, args: string[], nextStatus: typeof state.status, lifecycleExtra: Record<string, unknown>, killPrevious = false) => {
       const previous = child;
-      const args = [...profile.args, "--remote", native.url, "--remote-auth-token-env", "INFINITE_NATIVE_TOKEN",
-        ...nativeCodexObserverArgs(session.nativeArgs ?? [], config.prompt, Boolean(session.workspace), restoredThreadId)];
-      const pty = spawnPty(profile.command, args, { cwd: session.cwd, env, cols: terminal.cols, rows: terminal.rows, name: "xterm-256color" });
+      const pty = spawnPty(command, args, { cwd: session.cwd, env, cols: terminal.cols, rows: terminal.rows, name: "xterm-256color" });
       child = pty; heldExit = undefined;
-      previous?.kill("SIGTERM");
+      if (killPrevious) previous?.kill("SIGTERM");
       state = { ...state, status: nextStatus, pid: pty.pid };
-      const restartedEvent = append("lifecycle", { status: "running", pid: pty.pid, cols: terminal.cols, rows: terminal.rows, providerRestarted: true });
-      sizeIndex.append(restartedEvent.seq, { cols: terminal.cols, rows: terminal.rows });
+      const ev = append("lifecycle", { status: "running", pid: pty.pid, cols: terminal.cols, rows: terminal.rows, ...lifecycleExtra });
+      sizeIndex.append(ev.seq, { cols: terminal.cols, rows: terminal.rows });
       persist();
       pty.onData(onData);
       tails?.track(pty);
       pty.onExit(bindExit(pty));
+    };
+    restartNativeObserver = restoredThreadId => {
+      if (!native) return;
+      const args = [...profile.args, "--remote", native.url, "--remote-auth-token-env", "INFINITE_NATIVE_TOKEN",
+        ...nativeCodexObserverArgs(session.nativeArgs ?? [], config.prompt, Boolean(session.workspace), restoredThreadId)];
+      swapLocalPty(profile.command, args, workerLifecycle.transition(state.status, "running"), { providerRestarted: true }, true);
     };
     if (builtIn) resumeProvider = nativeSessionId => {
       const nextStatus = workerLifecycle.transition(state.status, "running");
@@ -1645,15 +1630,7 @@ server.listen(workerSocket, async () => {
         return;
       }
       const next = localLaunch(resume, "");
-      const pty = spawnPty(next.command, next.args, { cwd: session.cwd, env, cols: terminal.cols, rows: terminal.rows, name: "xterm-256color" });
-      child = pty; heldExit = undefined;
-      state = { ...state, status: nextStatus, pid: pty.pid };
-      const resumedEvent = append("lifecycle", { status: "running", pid: pty.pid, cols: terminal.cols, rows: terminal.rows, permissionChannel: { event: "resumed" } });
-      sizeIndex.append(resumedEvent.seq, { cols: terminal.cols, rows: terminal.rows });
-      persist();
-      pty.onData(onData);
-      tails?.track(pty);
-      pty.onExit(bindExit(pty));
+      swapLocalPty(next.command, next.args, nextStatus, { permissionChannel: { event: "resumed" } });
     };
     endSession = () => { nativeRestartHold = false; terminalBarrier.dispatch(() => exited(0, true)); };
   } catch (error) {

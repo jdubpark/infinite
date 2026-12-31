@@ -225,7 +225,9 @@ private record boundary as goal requirements. Unavailable, closed, or changed
 issues block new work. Linear workflow state does not establish local execution
 completion, merge, deployment, or product achievement.
 
-Application records are encrypted with AES-256-GCM. Each record has a fresh 96-bit random nonce and authenticated data containing the format version, session ID, and sequence number. This detects content modification and substitution between records or sessions. It does not detect deletion/rollback of a whole valid suffix without an independently anchored checkpoint.
+Application records are encrypted with AES-256-GCM. Each record has a fresh 96-bit random nonce and authenticated data containing the format version, session ID, and sequence number. This detects content modification and substitution between records or sessions.
+
+For rollback detection across authority state, the host maintains an append-only `audit_chain` table in `evidence/evidence.sqlite3` with length-prefixed TLV SHA-256 commitments and produces Ed25519-signed checkpoints binding the chain head to the digests of `halt.sealed` and `halt-epochs.sealed`. Paired witnesses (phone and CLI; native macOS desktop witness support is tracked as a follow-up) and an optional external anchor store the newest verified checkpoint and alarm on rollback, fork, or unsigned authority changes. The guarantee is bounded to the newest checkpoint a witness or anchor persisted: entries written after that checkpoint and lost in a rollback stay undetected, and an attacker who holds `vault.key` and controls the running host can sign new extensions from that point on.
 
 The 256-bit key is a separate 0600 file outside the data directory, loaded into the API and worker memory. Encrypting a backup of the state directory is useful only if the attacker does not also obtain this key. Back up the key separately through an owner-controlled channel; losing it loses the recording. The local development layout is not a protected production key management system.
 
@@ -392,25 +394,23 @@ These are the owner's choices. The design does not impose them.
 
 Optional remote access is restricted to single-tenant runners. A runner can accept encrypted direct WebSockets and connect outbound to a separate relay. Keep the runner's ordinary HTTP API private. Only the separate relay endpoint is intended for public HTTPS exposure; it forwards opaque frames and routing metadata rather than exposing runner administration. The supported public deployment puts Cloudflare Access in front of it: a service token is checked at Cloudflare's edge and the tunnel validates the Access JWT before forwarding, so unauthenticated traffic does not reach the server. Access is a spam and flood gate, not the application authentication; the paired device key still authenticates every channel. [Remote machine setup](remote-machines.md) defines pairing and deployment.
 
-The paired high-entropy device key authenticates the client and runner. The shared transport derives a pre-shared secret from its SHA-256 hash, authenticates fresh client/server nonces with HMAC, and uses HKDF to derive directional AES-GCM keys. Monotonic counters reject replay within each connection. The actual device key travels inside the encrypted request and is checked by the existing runner API. There is no forward secrecy: obtaining a paired key or its stored hash can expose captured transport sessions. Treat stored token hashes as transport secrets, not harmless password-verifier data.
+Remote transport supports `infinite-remote-v2` with forward secrecy and dual-stack migration for legacy v1 devices. In v2, each remote-enabled host owns a private mode-`0600` Ed25519 identity key (`remote-host-ed25519.key`) outside `stateDir` and project workspaces, and each client device generates and keeps its own Ed25519 private key in platform secure storage. Each connection performs ephemeral X25519 key agreement authenticated by mutual Ed25519 signatures over a 10-field canonical transcript, derives directional AES-256-GCM keys via HKDF-SHA-256, and zeroizes ephemeral private keys immediately after key derivation. Monotonic 64-bit sequence numbers reject replay and gaps. Encrypted v2 inner payloads omit raw bearer tokens; the host authenticates forwarded loopback HTTP requests and terminal sockets through an in-memory per-connection capability (`RemoteLoopbackBridge`) accepted only on loopback addresses without an `Origin` header. Host configuration and `stateDir/remote/device-registry.sealed` store only device Ed25519 public keys, roles, and `minProtocolVersion`. Reading `config.json` or `device-registry.sealed` reveals zero secret material and cannot decrypt recorded v2 sessions or impersonate a v2 device.
 
-The relay uses separate per-machine registration keys. It cannot decrypt application requests without paired key material, but can observe machine/channel identifiers, traffic sizes and timing, and can delay or drop traffic. A TLS-terminating proxy such as Cloudflare sits in the same position. Relay and runner connections, pending requests, frame sizes and buffered output are bounded. Upgrade attempts and concurrent client channels are also bounded per client address. Behind a local proxy, client channels enter only through a private Unix socket, and the relay reads the proxy's client-address header only there, so other local processes cannot choose an address or occupy client slots. Without Access in front, anyone who learns a machine ID can still occupy that machine's channels up to these limits. HTTPS remains required outside literal loopback development. This protocol is not confidential-VM attestation or protection from a compromised execution host.
+Legacy v1 devices still derive pre-shared keys from `SHA-256(token)` during Phase 1 migration until they call `POST /api/devices/self/upgrade-v2` and reconnect on v2. The host durably latches `minProtocolVersion = 2` on the first verified `ClientAuthV2` before opening the cipher channel and refuses later v1 handshakes for that device with `downgrade-refused`. Treat remaining un-upgraded `config.tokens[].hash` entries as transport secrets until scrubbed.
 
-A web portal's hosting origin is trusted to supply its JavaScript, so the relay serves no web client: a relay operator that supplied the code could capture the key before encryption. Native keys use platform secure storage.
+New devices enroll through `infinite-enroll-v1` (`infinitepair://` QR URIs and 6-digit HKDF-SHA-256 Short Authentication Strings) or offline public-key registration (`infinite device-add --public-key-file`). Only the host CLI or an active paired `owner` device can mint a single-use 120-second `EnrollmentTicket` in `stateDir/remote/enrollments.sealed` (at most 3 concurrent active tickets). Both the authorizing device and the candidate device confirm the 6-digit SAS before the host commits `devicePublicKey`. The ceremony never sends any private key across the network and never embeds Cloudflare Access secrets in the QR URI. A 6-digit SAS provides about 19.93 bits of online collision resistance per attempt, bounded by single-offer locking, abort on mismatch, and hard 120-second ticket expiry.
 
-The native Mac client and both direct and relayed phone connections use this
-application-encrypted transport. There is no automatic fallback to bearer HTTPS
-when the encrypted endpoint is unavailable. Mac credentials remain in Keychain;
-the phone uses platform secure storage. The Mac pins the authenticated machine ID
-after first pairing. Initial pairing still trusts the manually provisioned device
-key and the identity it authenticates; this is not independent hardware attestation
-or an expiring enrollment protocol.
+The relay uses separate per-machine registration keys. It cannot decrypt application requests or enrollment payloads, but can observe machine/channel identifiers, traffic sizes and timing, and can delay or drop traffic. A TLS-terminating proxy such as Cloudflare sits in the same position. Relay and runner connections, pending requests, frame sizes and buffered output are bounded. Upgrade attempts and concurrent client channels are also bounded per client address. Behind a local proxy, client channels enter only through a private Unix socket, and the relay reads the proxy's client-address header only there, so other local processes cannot choose an address or occupy client slots. Without Access in front, anyone who learns a machine ID can still occupy that machine's channels up to these limits. HTTPS remains required outside literal loopback development. This protocol is not confidential-VM attestation or protection from a compromised execution host.
+
+A web portal's hosting origin is trusted to supply its JavaScript, so the relay serves no web client: a relay operator that supplied the code could capture keys before encryption. Native keys use platform secure storage.
+
+The native Mac client and both direct and relayed phone connections use this application-encrypted transport. There is no automatic fallback to bearer HTTPS when the encrypted endpoint is unavailable. Mac credentials remain in Keychain; the phone uses platform secure storage. Both pin `machineId` and `hostPublicKey` (and optional `checkpointPublicKey`) for v2 sessions and refuse downgrades to v1.
 
 The [installed terminal CLI](cli.md#pair-through-the-relay) selects the encrypted relay with `pair --machine MACHINE_UUID`. Only the WebSocket upgrade carries the optional Cloudflare Access service token. The CLI keeps the device key and Access credentials in a mode-`0600` client file. It shares one encrypted channel for JSON requests and terminal streams, preserves device control leases and leaves lost input receipts unconfirmed. It never retries a mutation on reconnect or sends a bearer request to the relay. Pairing without `--machine` selects the private host API and direct terminal WebSockets. Use that mode for native provider gateways and binary workspace transfers.
 
-The allowlist (`allowedPath()` in `packages/host/src/remote-access.ts`) admits only explicit method-and-path operations (never wildcards), plus multiplexed `terminal-*` and `events-*` streams:
+The allowlist (`allowedPath()` in `packages/host/src/remote-parsers.ts`) admits only explicit method-and-path operations (never wildcards), plus multiplexed `terminal-*` and `events-*` streams:
 
-- **Status, queues, push, dictation:** `GET /api/me`, `GET /api/machine/resources`, `GET /api/board`, `GET /api/decision-queue`, `GET /api/digest`, `POST`/`DELETE /api/devices/push`, and `POST /api/dictation/cleanup`.
+- **Status, queues, push, dictation, and device enrollment:** `GET /api/me`, `GET /api/machine/resources`, `GET /api/board`, `GET /api/decision-queue`, `GET /api/digest`, `POST`/`DELETE /api/devices/push`, `POST /api/devices/self/upgrade-v2`, `POST /api/devices/enrollments`, `GET /api/devices/enrollments/:ticketId`, `POST /api/devices/enrollments/:ticketId/{commit,abort}`, and `POST /api/dictation/cleanup`.
 - **Halt and spend fuse (read-only):** `GET /api/halt` and `GET /api/fuse` only (`POST /api/halt`, `POST /api/halt/release`, and `POST /api/fuse/close` are denied).
 - **Permissions (audit reads and marks only):** `GET /api/permissions/log`, `GET /api/permissions/candidates`, `GET /api/permissions/status`, `GET /api/permissions/decisions/:id`, and `POST /api/permissions/marks` (delegation, revocation, unlock/reopen, and replay mutations are denied).
 - **Usage and plans:** `GET /api/usage`, `GET /api/usage/daily`, `GET /api/usage/models`, `GET /api/usage/projects`, `GET /api/usage/projects/:id`, `GET /api/usage/repair-loops`, `GET /api/usage/interrupted-tasks`, `POST /api/usage/balances/refresh`, and `PUT /api/usage/accounts/:id/plan`.
@@ -425,7 +425,7 @@ The allowlist (`allowedPath()` in `packages/host/src/remote-access.ts`) admits o
 The routine list (`GET /api/routines`) is admitted read-only, as every paired role already reads it over direct HTTP. Routine writes, single-routine reads, intake, outcomes, routing, eval, duels, and evidence-status routes remain outside the remote allowlist. The three read-only `GET`
 paths for a project's directory-level code map
 (`/api/projects/:id/graph/map`) and the touched-file sets of a team or a
-session (`/api/teams/:id/context`, `/api/sessions/:id/context`)—carry
+session (`/api/teams/:id/context`, `/api/sessions/:id/context`) carry
 directory names, repository-relative file paths, and counts, which is the
 class of data the file listing and session events already serve, and no source
 text. A team view also carries `leftoverProcesses` while a run records a
@@ -573,7 +573,7 @@ Use encrypted off-host backups with restore testing. Keep the backup decryption 
 - Hook tokens are readable by the agent process. Each worker passes `INFINITE_HOOK_URL` and `INFINITE_HOOK_TOKEN` in the agent's environment, so the agent can post forged signals. Signals are evidence about the agent, never authority over it. They are labeled by source, never approve anything, and the screen checks run independently. The answer endpoint only presses keys for a dialog the terminal shows and checks it before and after.
 - Codex hooks are off by default, and they must stay off for a repository whose contents you do not trust. When `attention.hooks.codex` is enabled, the hooks are injected with `--dangerously-bypass-hook-trust`. Spike S2 (2026-11-13, Codex CLI 0.167) showed that the flag is wider than the hooks Infinite injects: for that one process it also lets hooks that the working directory defines run without review, outside the command sandbox. It persists no trust. `doctor` prints a warning that names the flag when Codex hooks are enabled.
 - With Codex hooks off, the host still passes Codex's `notify` setting to each session that has a hook listener: a team member, or a session under a handoff policy. An ordinary Codex session has no listener while Codex hooks are off, and gets no `notify`. This route passes no bypass flag and adds no hook trust, so a hook defined in the working directory that Codex was not already told to trust does not run because of it. Codex runs the command at each turn end with one JSON argument: the thread id, turn id, working directory, the turn's input messages and the last assistant message. Codex passes it as a command-line argument of the relay process, which lives at most 4 seconds. The host uses the thread id to find the Codex session file and reads it for usage. With Codex hooks off the host journals no attention signal from the notice; it uses the notice only to find and read the session record. No hook marks the start of a turn then, so a notice proves only that some turn ended, and the host reads the turn boundary from the record after the provider exits: the session's usage coverage can be `complete` only when that final read reached the end of the record and the last turn the record starts (`task_started`) has its own end row (`task_complete`). When the record shows a later turn that was cut short or aborted, coverage is `partial`. The JSON argument is visible to other local accounts in the process list while the program runs, unless process listings are hidden. Per-event signals (permission prompts, tool input) still need hooks and this route does not provide them.
-- Push is an optional outbound dependency of the host. Bodies are minimal by default and carry no session content; `push.detail: "full"` is opt-in. Messages go through Expo's push service and can be cached there. The Expo access token lives in a 0600 file outside the state directory. Push can be left disabled.
+- Push is an optional outbound dependency of the host. Bodies are minimal by default and carry no session content; `push.detail: "full"` is opt-in. Messages go through Expo's push service and can be cached there. The Expo access token lives in a 0600 file outside the state directory. Push can be left disabled. Each paired device key holds at most one push registration. Every registration gets a host-issued generation and expires after `push.registrationDays` days (default 90, from 7 to 365). A `DeviceNotRegistered` ticket removes a registration only when the device, the token and the generation that the notifier sent to are still stored, so a registration made while a send was in flight survives. `DELETE /api/devices/push` removes only the caller's own registration and answers `{ ok: true }` whether or not anything matched. At startup the host gives rows written by an older host a generation and a fresh expiry, keeps the newest row per device and per token, and drops rows of device keys no longer in `tokens`. The phone posts its accepted token again on a return to the foreground when the host accepted it more than 7 days earlier.
 - Signal payloads can contain commands and file contents. They are journaled encrypted like the rest of the recording and shown only to paired roles.
 - Transcript bytes reach the worker only through the authenticated hook relay, which runs as the agent and reads only a regular `.jsonl` file the provider's own hook named, and for Claude Code the subagent transcript files in that session's `subagents` folder, for their usage only. After a provider exits, the same relay runs once more in drain mode; on the Ubuntu deployment that runs through the root-owned `transcript-drain` wrapper, which takes no arguments, and the worker's authenticated reply names the file. The path checks do not change for the drain. These path checks prevent accidental reads. They are not a boundary against the agent's own account, which can read the same files. The worker records them as `message` events in the encrypted journal, so chat carries the same plaintext the provider already stores in its home. On the Linux deployment the hook variables must be in sudo's `env_keep`, or hooks and transcripts never leave the agent account.
 - A process the census cannot inspect holds a run's directories only if the host recorded it by process, group or session id. Before any removal of a run's directories the host also looks for processes that use them, whether or not the run has a process record; a process it can inspect and that uses them holds the removal until a look finds none. The hold has no expiry, and the owner's statement clears only a look that cannot tell.
@@ -616,6 +616,48 @@ With `team.mainCheck` set, the host runs the project's configured setup and chec
 Command output is untrusted. It can contain any text a failing test prints. The host keeps at most eight short entries for the owner's read of the main-check record. It never sends output in a push, never puts it in a prompt, and never records it as a project signal. The push text is made from the result's facts only: the position of the failing command, its exit code, and the first characters of the head.
 
 The main check starts no agent and changes no branch. It ends a command it started when a halt engages, when the command reaches its time limit, and when the host stops, and only while the process the host started for that command still runs: it kills that command's process group, or under a command prefix sends SIGTERM to it and SIGKILL five seconds later if that process still runs. Once that process has exited, the host signals nothing the command started. A process that a check left behind is therefore never signalled by the host, and the host never signals a process group id that the system may since have given to an unrelated process. The host closes the output of a left-behind process one second after its command ended. The host may not signal a command that the command prefix runs as another account; `sudo` passes the SIGTERM on to the command's first process only. Under a prefix that first process is a shell anchor that sends SIGTERM to its own process group, and SIGKILL to it five seconds later, so the stop reaches the processes the command started unless one moved to a group or session of its own. That SIGKILL comes from a helper that outlives the anchor, so it can reach a process left in the anchor's group up to five seconds after the stop, after the anchor exited. The helper is itself in that group, so the group id cannot have passed to an unrelated process. A check whose output is still open ten seconds after the stop is recorded as an error, and the command is left to the process census. A directory is removed only after a process census confirms that nothing of the run is still alive. Under a command prefix the removal is a command as well, and the host signals nothing once the process it started for the removal has exited. No check starts on a host where a provider profile runs through sudo and no command prefix is configured, the configuration in which team creation is refused too. A main-check record the host cannot read is never overwritten, and it stops every main check on the host until it can be read. The owner's read of the record is the only route to it, and it answers no directory, root or process witness. The setting is off by default. See the Main check section of [teams.md](teams.md) for the limits.
+
+## CI report producers
+
+The owner enables [CI signals](teams.md#ci-signals) in the host configuration.
+Only an owner device can report through the project API, inspect the CI state
+or reset a hold. Controller, viewer and MCP credentials grant none of these
+rights. Remote machine access and the relay refuse every CI route.
+
+Give each producer a separate secret and pin its enrollment digest. For
+cloud-revision, use the controller's configuration digest. Keep the signing
+process and its secret outside the checkout and the jobs that run project
+code. Use HTTPS to reach the host. The host reads the exact bytes of a
+regular file at startup. The host account must own the file. Use at least
+32 random bytes and no group or other permissions. Keep the file outside
+every project, team workspace and teamwork folder. A symbolic link or an
+unsafe file disables that producer. The owner can read the reason without
+seeing the path. Restart the host after rotating a secret.
+
+Configure `teams.commandPrefix` to run agents under a separate account and
+verify that the account cannot read producer secrets. Without the prefix,
+the host refuses both producer and owner reports unless the owner sets
+`ciSignals.allowSameIdentity` to `true`. This exception lets anyone who can
+run code as the host user read the signing secret and impersonate a producer.
+
+The producer sends at most 8 KiB of JSON to `POST /ci/v1/report`. The host
+rejects bearer credentials on this route. The producer sets
+`X-Infinite-CI-Producer` to its ID and `X-Infinite-CI-Timestamp` to Unix time
+in seconds. It joins `infinite-ci-v1`, the ID, the timestamp and the lowercase
+hex SHA-256 digest of the raw body with single newlines, without a final
+newline. It sets `X-Infinite-CI-Signature` to `v1=` followed by the hex
+HMAC-SHA256 of that string. The host checks the signature in constant time
+and accepts a clock difference of at most 300 seconds. Each producer can
+burst to 120 requests and regains two requests per second. The host logs
+the first authentication failure per producer per hour.
+
+The host trusts the producer to distinguish a failed check from a runner
+error. It verifies the project, enrollment digest, repository, base ref and
+allowed check. It takes the workflow and check name from owner configuration
+and the run ID from the base scan. The report cannot supply a run ID, branch
+field or command output. A retry of a recorded attempt creates no new
+signal. The host seals the check details and report history in the evidence
+store and commits each signal with its revision and streak.
 
 ## Request intake
 
@@ -840,8 +882,8 @@ runs, the host also checks the root-owned `/etc/opencode/opencode.json` managed
 policy on Linux (regular file, sole entry in `/etc/opencode`, `0644`, root-owned
 ancestor chain with no symlinks or POSIX access ACLs, static wildcard `deny`
 rules for `integration.use` and `plugin.use`). OpenCode 2 enforces that managed
-policy host-wide — blocking plugins and well-known integration documents during
-`debug config`, `debug agents`, `run`, and configuration reloads — and a host
+policy host-wide, blocking plugins and well-known integration documents during
+`debug config`, `debug agents`, `run`, and configuration reloads, and a host
 without Linux `/etc/opencode/opencode.json` refuses OpenCode 2 launches before
 spawning `debug config`. A failed turn is no
 verdict: after a failed light turn the request goes to the strong tier, and
@@ -987,10 +1029,7 @@ answer that the host had already handed to a session's worker when the change
 took effect may still be typed after it, while the worker's control lease and
 its checks of the dialog hold; the restart of the host does not cancel it. A
 rollback to exactly the earlier rules and profiles brings their verdicts back,
-as it brings back their replay result. The host does not detect a replayed older copy of its sealed
-state: restoring `halt-epochs.sealed` from an older copy, alone or together with
-`halt.sealed`, can make a verdict reached before a later halt applicable again,
-as restoring an older `halt.sealed` lifts a halt. A dialog that was
+as it brings back their replay result. Startup reconciliation compares `halt.sealed` and `halt-epochs.sealed` against `audit_chain`. A rolled-back or deleted `halt.sealed` causes the host to reinstate the union of active halts and hold permission reuse and autonomous release (`halt-rollback`). A rolled-back `halt-epochs.sealed` causes the host to remint every epoch with strictly higher generations and hold (`epoch-rollback`), retiring every earlier verdict. Restoring `evidence.sqlite3` and both sealed files together to an older consistent backup is detected at startup when an external anchor holds a newer checkpoint (`anchor-regression`) and on the next refresh by any paired witness that verified a newer checkpoint (`seq-regressed` or `head-diverged`). Legitimate disaster recovery uses the owner-acknowledged restore ceremony (`audit declare-restore` or `POST /api/audit/restore/declare` followed by `POST /api/audit/restore/ack`), which advances `restoreEpoch`, engages a host halt, remints every epoch, and records each witness's lost head. A rollback that discards only state written after the newest persisted witness or anchor checkpoint is not detected. A dialog that was
 pending is handed to the agent again after the release and decided from the
 evidence of that time. A host halt, or a halt record that the host cannot
 read, also holds every reviewer launch of a replay. A headless call that

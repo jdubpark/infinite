@@ -1,0 +1,13 @@
+{"schemaVersion":1,"seq":1,"machine":"git-delivery","entity":"run-0005","kind":"git.policy-set","source":"harness","payload":{"mode":"pr","policyDigest":"pol-pr-1"}}
+{"schemaVersion":1,"seq":2,"machine":"git-delivery","entity":"run-0005","kind":"git.authored","source":"harness","payload":{"family":"claude","head":"c0ffee0000000000000000000000000000000001"}}
+{"schemaVersion":1,"seq":3,"machine":"git-delivery","entity":"run-0005","kind":"git.integrate","source":"product","payload":{"headAfter":"c0ffee0000000000000000000000000000000001","headBefore":"c0ffee0000000000000000000000000000000000","revision":1}}
+{"schemaVersion":1,"seq":4,"machine":"git-delivery","entity":"run-0005","kind":"git.lineage","source":"product","payload":{"families":"claude","head":"c0ffee0000000000000000000000000000000001","unknown":false}}
+{"schemaVersion":1,"seq":5,"machine":"git-delivery","entity":"run-0005","kind":"git.check","source":"product","payload":{"head":"c0ffee0000000000000000000000000000000001","passed":true,"revision":1,"round":0}}
+{"schemaVersion":1,"seq":6,"machine":"git-delivery","entity":"run-0005","kind":"git.review","source":"product","payload":{"head":"c0ffee0000000000000000000000000000000001","reviewerFamily":"gpt","reviewerMemberId":"rev-1","revision":1,"round":0,"verdict":"approved"}}
+{"schemaVersion":1,"seq":7,"machine":"git-delivery","entity":"run-0005","kind":"git.gate","source":"product","payload":{"head":"c0ffee0000000000000000000000000000000001","policyDigest":"pol-pr-1","result":"pass","revision":1,"round":0}}
+{"schemaVersion":1,"seq":8,"machine":"git-delivery","entity":"run-0005","kind":"git.dispatch","source":"product","payload":{"head":"c0ffee0000000000000000000000000000000001","memberId":"del-1","mode":"pr","policyDigest":"pol-pr-1","revision":1}}
+{"schemaVersion":1,"seq":9,"machine":"host","entity":"host","kind":"host.crash","source":"harness","payload":{"point":"after-dispatch-save"}}
+{"schemaVersion":1,"seq":10,"machine":"host","entity":"host","kind":"host.restart","source":"harness","payload":{}}
+{"schemaVersion":1,"seq":11,"machine":"git-delivery","entity":"run-0005","kind":"git.remote-observed","source":"harness","payload":{"branchHead":"c0ffee0000000000000000000000000000000001","mergeCommit":null,"merged":false,"pr":77}}
+{"schemaVersion":1,"seq":12,"machine":"git-delivery","entity":"run-0005","kind":"git.attempt-observed","source":"product","payload":{"head":"c0ffee0000000000000000000000000000000001","memberId":"del-1","present":true}}
+{"schemaVersion":1,"seq":13,"machine":"git-delivery","entity":"run-0005","kind":"git.dispatch","source":"product","payload":{"head":"c0ffee0000000000000000000000000000000001","memberId":"del-new","mode":"pr","policyDigest":"pol-pr-1","revision":1}}

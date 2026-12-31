@@ -7,8 +7,7 @@ import { closeSync, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, ope
 import { rm as rmAsync } from "node:fs/promises";
 import { basename, dirname, join, resolve, relative, isAbsolute, parse, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import type { TeamCommand, TeamPublicationCategory, TeamTaskPlan } from "./team-types.js";
-import { fetchCategory } from "./project-source.js";
+import type { TeamCommand, TeamTaskPlan } from "./team-types.js";
 import { hostEgressEnvironment } from "./egress.js";
 import { teamAnchored } from "./group-supervisor.js";
 import { credentialClass } from "./sprites/guest-credentials.js";
@@ -184,16 +183,7 @@ function runTeamCommand(scope: CommandScope | undefined, command: TeamCommand, c
     child.once("exit", onChildExit);
   });
 }
-export async function publishTeamHead(workspace: string, remoteUrl: string, commit: string, branch: string, prefix?: TeamCommand, signal?: AbortSignal, grantEnv?: (ref: string) => Record<string, string>, timeoutMs = 120000, forceSettleAfterMs?: number, createOnly = false): Promise<{ published: true } | { published: false; category: TeamPublicationCategory }> {
-  try {
-    const ref = `refs/heads/${branch}`;
-    const result = await teamCommand({ command: "git", args: teamGitArgs(workspace, ["push", ...(createOnly ? [`--force-with-lease=${ref}:`] : []), remoteUrl, `${commit}:${ref}`]) }, workspace, signal, timeoutMs, prefix, undefined, grantEnv?.(ref), forceSettleAfterMs);
-    if (result.exitCode === 0 && !result.interrupted && !result.truncated) return { published: true };
-    return { published: false, category: /^\s*!\s+\[rejected\]\s.*\((?:non-fast-forward|fetch first)\)\s*$/m.test(result.output) ? "rejected" : fetchCategory(result.output) };
-  } catch {
-    return { published: false, category: "other" };
-  }
-}
+export { observeRemoteBranchCommit, publishTeamHead, publishTeamHeadDetailed } from "./team-workspace-publish.js";
 export function spawnTeamBundle(workspace: string, branch: string, prefix?: TeamCommand) {
   const args = teamGitArgs(workspace, ["bundle", "create", "-", `refs/heads/${branch}`]);
   return spawn(prefix?.command ?? "git", prefix ? [...prefix.args, "git", ...args] : args, { cwd: workspace, env: teamGitEnvironment(), stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });

@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { isValidAuthorityStamp } from "./authority/types.js";
 import { writeSealed, unsealWith } from "./vault.js";
 import type { IntakeRecord, IntakeThread } from "./intake-types.js";
 import type { Config } from "./types.js";
@@ -57,6 +58,8 @@ function parseIntakeRecord(expectedIssueId: string) {
       || !validIdRing(raw.handledInboundIds)
       || !validIdRing(raw.handledInboundTs)
       || (raw.slackAudienceId !== undefined && typeof raw.slackAudienceId !== "string")
+      || (raw.retiredReason !== undefined && typeof raw.retiredReason !== "string")
+      || (raw.authorityStamp !== undefined && !isValidAuthorityStamp(raw.authorityStamp))
     ) {
       throw new Error("Invalid intake record");
     }
@@ -146,6 +149,9 @@ export class IntakeStore {
     const next = change(changed) ?? changed;
     if (next.issueId !== issueId) throw new Error("An intake record issue ID cannot be changed.");
     if (next.slackAudienceId !== current.slackAudienceId) throw new Error("An intake record Slack audience identity cannot be changed.");
+    if (current.authorityStamp !== undefined && next.authorityStamp?.stampDigest !== current.authorityStamp.stampDigest) {
+      throw new Error("An intake record authority stamp cannot be changed.");
+    }
     const saved = structuredClone(next);
     saved.updatedAt = now();
     this.trim(saved);

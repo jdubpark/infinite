@@ -19,7 +19,7 @@ import { applyFuseReason } from "./fuse/rules.js";
 import type { FuseGate } from "./fuse/types.js";
 import { KeyedQueue, PendingCreates, mapConcurrent, pauseWithPendingCreates } from "./keyed-queue.js";
 import { readSignals } from "./signals/consume.js";
-import { addToPendingWake, type SignalReader } from "./signals/types.js";
+import { addToPendingWake, signalRunIds, type SignalReader } from "./signals/types.js";
 import { afterFailedRun, cadenceDue, classifyCycle, cycleWakeOf, defaultWakeMinGapMinutes, foldedCycles, hasDrained, latestReviewed, maxFailedCycles, restoreWake, runObjectiveLimitBytes, unresolvedOperation, retryableCreationFailure } from "./goal-standing.js";
 import { KEPT_PAUSED, LEFT_AS_IS, LEFT_PAUSED, STILL_HALTED, isHaltReason, pauseFailure, releaseRefusal, type HaltCovers, type HaltHeldBy, type HaltMark, type HaltOutcome } from "./halt/rules.js";
 import { correctionGate, correctionPins, creationGate, creationPins, correctGoalObjective, createGoalObjective, goalObjectiveNote, goalObjectiveView, goalRecordPort, loadGoalObjective, ratingStamp, steerGoalObjective, type ObjectiveUnavailable } from "./objective-goals.js";
@@ -34,17 +34,20 @@ import { objectiveError, recordView, type ObjectiveRecordView } from "./objectiv
 import { fillBounds, goalMetricsRead, pruneMetrics, settleBestGaps, settleMetrics, type BestCycle } from "./goal-metrics.js";
 import { foldCycles, parentCycle, settleBest } from "./goal-parent.js";
 import { cancelReleasedGoalRun } from "./goal-released-run.js";
+import { currentOperationContext } from "./operation-context.js";
+import { assertGoalExtensionOwner, lookupPendingGoalExtension, lookupSealedEntityOperation, matchOrMigrateSealedReceipt, putSealedReceipt, type SealedReceiptEntry } from "./operation-receipt-helpers.js";
+import { publishGoalPostCommit, wireGoalChangeBus, type WorkChangeBus } from "./work-change-wiring.js";
 
 type Action = { requestId: string; revision: number };
 type PendingControl = { action: "pause" | "resume" | "cancel" | "steer"; requestId: string; teamId: string; revision: number; text?: string; halt?: HaltRunMark; waiting?: true };
 type HaltRunMark = { token: string; reason: string };
-type GoalExtensionIntent = Action & { minutes: number; fingerprint: string; teamId?: string; targetDeadlineAt?: string; targetCeilingAt?: string; failures?: number };
+type GoalExtensionIntent = Action & { minutes: number; fingerprint: string; teamId?: string; targetDeadlineAt?: string; targetCeilingAt?: string; failures?: number; requestDigest?: string; subject?: string; role?: string };
 
 type InboxState = "current" | "behind" | "unknown";
 type Stored = {
   goal: ProductGoal;
   fingerprint: string;
-  receipts: Record<string, string>;
+  receipts: Record<string, SealedReceiptEntry>;
   launch?: PendingLaunch;
   relay?: RelayJournal;
   control?: PendingControl;
@@ -74,6 +77,9 @@ export class GoalService {
   private fuse?: FuseGate;
   private signals?: SignalReader;
   private pinReader?: PinReader;
+  private onCreated?: (goal: ProductGoal) => void;
+  private changeBus?: WorkChangeBus;
+  private unsubscribeBus?: () => void;
 
   constructor(private readonly config: Config, private readonly key: Buffer, private readonly teams: TeamService, private readonly linear?: LinearService) {
     this.directory = join(config.stateDir, "goals");
@@ -107,38 +113,33 @@ export class GoalService {
   useFuse(fuse: FuseGate) { this.fuse = fuse; }
   useSignals(reader: SignalReader) { this.signals = reader; }
   usePinReader(reader: PinReader) { this.pinReader = reader; }
+  useOnCreated(fn: (goal: ProductGoal) => void) { this.onCreated = fn; }
+  useChangeBus(bus: WorkChangeBus) {
+    this.changeBus = bus; this.unsubscribeBus?.();
+    this.unsubscribeBus = wireGoalChangeBus(bus, () => [...this.records.values()].map(s => s.goal), id => {
+      if (this.closed) return;
+      const run = this.enqueue(id, async () => { const s = this.records.get(id); if (s && !this.closed) try { await this.step(s); } catch {} }).finally(() => { this.activeTicks.delete(run); });
+      this.activeTicks.add(run);
+    });
+  }
+  lookupOperation(id: string, operationId: string, expectedDigest?: string, callerSubject?: string, callerRole?: string, mode?: "lookup" | "mutation") { const s = this.records.get(id); return (s ? lookupPendingGoalExtension({ goalId: s.goal.id, revision: s.goal.revision, updatedAt: s.goal.updatedAt, intent: s.extensionIntent, operationId, expectedDigest, callerSubject, callerRole, mode }) : undefined) ?? lookupSealedEntityOperation({ targetKind: "goal", targetId: id, operationId, expectedDigest, callerSubject, callerRole, mode, record: s ? { id: s.goal.id, revision: s.goal.revision, createdAt: s.goal.createdAt, updatedAt: s.goal.updatedAt, fingerprint: s.fingerprint, receipts: s.receipts } : undefined }); }
+  findOperationTarget(opId: string) { const k = opId.toLowerCase(); for (const [id, s] of this.records) if (id.toLowerCase() === k || s.extensionIntent?.requestId.toLowerCase() === k || Object.keys(s.receipts ?? {}).some(r => r.toLowerCase() === k)) return { kind: "goal" as const, id: id.toLowerCase() }; return undefined; }
   private wakeGapMinutes() { return this.config.autonomy?.continuity?.wakeMinGapMinutes ?? defaultWakeMinGapMinutes; }
-  private signalHead() {
-    try { const head = this.signals?.head(); return Number.isInteger(head) && head! >= 0 ? head : undefined; }
-    catch { return undefined; }
-  }
-  enabled() {
-    const lineup = this.config.teams?.lineup;
-    return Boolean(lineup && lineup.coordinator.tier === "strong" && lineup.reviewer.tier === "strong");
-  }
-  private enqueue<T>(id: string, task: () => T | Promise<T>): Promise<T> {
-    return this.queues.enqueue(id, task);
-  }
-  private record(id: string) {
-    const stored = this.records.get(id);
-    if (!stored) throw new TeamError(404, "goal-not-found", "This goal does not exist.");
-    return stored;
-  }
+  private signalHead() { try { const head = this.signals?.head(); return Number.isInteger(head) && head! >= 0 ? head : undefined; } catch { return undefined; } }
+  enabled() { const lineup = this.config.teams?.lineup; return Boolean(lineup && lineup.coordinator.tier === "strong" && lineup.reviewer.tier === "strong"); }
+  private enqueue<T>(id: string, task: () => T | Promise<T>): Promise<T> { return this.queues.enqueue(id, task); }
+  private record(id: string) { const stored = this.records.get(id); if (!stored) throw new TeamError(404, "goal-not-found", "This goal does not exist."); return stored; }
+  private commit(stored: Stored, mutate: (draft: Stored) => void) { const draft = structuredClone(stored); mutate(draft); this.save(draft); Object.assign(stored, draft); }
   private save(stored: Stored) {
     pruneMetrics(stored);
     if (this.saved.get(stored.goal.id) === digest(stored)) return;
     stored.goal.updatedAt = now();
     writeSealed(join(this.directory, `${stored.goal.id}.sealed`), this.key, `goal:${stored.goal.id}`, stored);
     this.saved.set(stored.goal.id, digest(stored));
+    publishGoalPostCommit(this.changeBus, stored.goal);
   }
-  private event(stored: Stored, text: string) {
-    stored.goal.events.push({ at: now(), text });
-    if (stored.goal.events.length > 200) stored.goal.events.splice(0, stored.goal.events.length - 200);
-  }
-  private block(stored: Stored, reason: string) {
-    if (stored.goal.status !== "blocked") stored.goal.blockedAt = now();
-    stored.goal.status = "blocked"; stored.goal.reason = reason;
-  }
+  private event(stored: Stored, text: string) { stored.goal.events.push({ at: now(), text }); if (stored.goal.events.length > 200) stored.goal.events.splice(0, stored.goal.events.length - 200); }
+  private block(stored: Stored, reason: string) { if (stored.goal.status !== "blocked") stored.goal.blockedAt = now(); stored.goal.status = "blocked"; stored.goal.reason = reason; }
   private closeStaleBlocked(stored: Stored) {
     const goal = stored.goal;
     if (goal.status !== "blocked") return;
@@ -188,14 +189,8 @@ export class GoalService {
     const goal = this.read(id), next = goal.nextCycleAt && goal.standing?.base === "best" ? parentCycle(this.record(id), this.config, this.teams) : undefined;
     return { ...goal, ...(next?.cycle ? { nextBase: { cycle: next.cycle.cycle, reason: next.reason } } : {}) };
   }
-  private acceptsDecision(goal: ProductGoal, teamId: string, held: boolean) {
-    const live = ["running", "needs-input"].includes(goal.status) || held && goal.status === "paused";
-    return goal.activeTeamId === teamId && live && Date.now() < Date.parse(goal.deadlineAt);
-  }
-  decisionAnswerable(teamId: string, held: boolean) {
-    const goalId = this.teams.goalIdOf(teamId), stored = goalId ? this.records.get(goalId) : undefined;
-    return Boolean(stored && this.acceptsDecision(stored.goal, teamId, held));
-  }
+  private acceptsDecision(goal: ProductGoal, teamId: string, held: boolean) { return goal.activeTeamId === teamId && (["running", "needs-input"].includes(goal.status) || held && goal.status === "paused") && Date.now() < Date.parse(goal.deadlineAt); }
+  decisionAnswerable(teamId: string, held: boolean) { const goalId = this.teams.goalIdOf(teamId), stored = goalId ? this.records.get(goalId) : undefined; return Boolean(stored && this.acceptsDecision(stored.goal, teamId, held)); }
   private answerForGoal(goalId: string, teamId: string, decisionId: string, body: Action & { text: string }) {
     return this.teams.answer(teamId, decisionId, body, held => {
       const { goal } = this.record(goalId);
@@ -257,17 +252,15 @@ export class GoalService {
       this.event(stored, request.standing
         ? `Standing goal approved. A cycle starts now and then every ${request.standing.cadenceMinutes} minutes, each within its own time and attempt limits.`
         : "Goal approved. The coordinator can select and build work within its scope and limits.");
-      this.records.set(requestId, stored); this.save(stored);
+      putSealedReceipt(stored.receipts, requestId, { digest: fingerprint, action: "create", revision: 1, at: createdAt, pinned: true }); this.save(stored); this.records.set(requestId, stored);
       stored.goal.linear = this.linear?.updateGoal(stored.goal, stored.goal.linearTracking === true); this.save(stored);
+      this.onCreated?.(stored.goal);
       return withValidGoalDigest(stored.goal, stored.digestOrigin);
     });
     return this.pendingCreates.track(request.requestId, [request.projectId], resolving ? resolving.then(queued) : queued());
   }
   private replay(stored: Stored, action: string, body: { requestId: string }) {
-    const prior = stored.receipts[body.requestId];
-    if (!prior) return false;
-    if (prior !== digest({ action, ...body })) throw new TeamError(409, "request-conflict", "This request ID belongs to a different goal action.");
-    return true;
+    return matchOrMigrateSealedReceipt(stored.receipts, body.requestId, digest({ action, ...body }), action, stored.goal.revision, "This request ID belongs to a different goal action.", () => this.save(stored));
   }
   private validateAction(stored: Stored, body: Action) {
     if (body.revision !== stored.goal.revision) throw new TeamError(409, "stale-goal-revision", "The goal changed. Refresh it before sending this action.");
@@ -275,8 +268,8 @@ export class GoalService {
   }
   private admit(stored: Stored, action: string, body: Action & object) {
     this.validateAction(stored, body);
-    stored.receipts[body.requestId] = digest({ action, ...body });
     stored.goal.revision++;
+    putSealedReceipt(stored.receipts, body.requestId, { digest: digest({ action, ...body }), action, revision: stored.goal.revision, at: now() });
   }
   private setControl(stored: Stored, action: PendingControl["action"], options: { text?: string; halt?: HaltRunMark } = {}) {
     if (!stored.goal.activeTeamId) return;
@@ -307,17 +300,16 @@ export class GoalService {
       if (action === "resume" && goal.standing && autonomyOf(this.config.projects.find(value => value.id === goal.projectId)) !== "autonomous")
         throw new TeamError(409, "standing-requires-autonomy", "This standing goal can resume only after its project is autonomous again.");
       if (action === "resume" && !goal.standing && Date.now() >= Date.parse(goal.deadlineAt)) throw new TeamError(409, "goal-deadline", "This goal's time limit has expired. Extend it or start a new goal to approve more time.");
-      if (action !== "resume" && body.revision === goal.revision) supersedeWaiting(stored, `The owner's ${action}`, { event: text => this.event(stored, text) });
-      this.admit(stored, action, body);
-      goal.status = action === "pause" ? "paused" : action === "cancel" ? "cancelled" : "running";
-      if (goal.standing) {
-        goal.reasonCode = undefined;
-        if (action === "resume") goal.failedCycles = 0;
-      }
-      this.setControl(stored, action);
-      goal.reason = action === "resume" ? undefined : stored.control ? stoppingReason : ownerStopReason[action];
-      this.event(stored, `Goal ${action === "pause" ? "paused" : action === "resume" ? "resumed" : "cancelled"}.`);
-      this.save(stored); return withValidGoalDigest(goal, stored.digestOrigin);
+      this.commit(stored, draft => {
+        if (action !== "resume" && body.revision === draft.goal.revision) supersedeWaiting(draft, `The owner's ${action}`, { event: text => this.event(draft, text) });
+        this.admit(draft, action, body);
+        draft.goal.status = action === "pause" ? "paused" : action === "cancel" ? "cancelled" : "running";
+        if (draft.goal.standing) { draft.goal.reasonCode = undefined; if (action === "resume") draft.goal.failedCycles = 0; }
+        this.setControl(draft, action);
+        draft.goal.reason = action === "resume" ? undefined : draft.control ? stoppingReason : ownerStopReason[action];
+        this.event(draft, `Goal ${action === "pause" ? "paused" : action === "resume" ? "resumed" : "cancelled"}.`);
+      });
+      return withValidGoalDigest(stored.goal, stored.digestOrigin);
     });
   }
   haltPause(mark: HaltMark, covers: HaltCovers): Promise<HaltOutcome[]> {
@@ -418,7 +410,7 @@ export class GoalService {
         else if (!intent.teamId) goal.deadlineContinuation = false;
         if (goal.stopReason === "deadline") goal.stopReason = undefined;
       }
-      next.receipts[intent.requestId] = intent.fingerprint; goal.revision++;
+      goal.revision++; putSealedReceipt(next.receipts, intent.requestId, { digest: intent.fingerprint, action: "extend", revision: goal.revision, at: now(), ...(intent.requestDigest ? { requestDigest: intent.requestDigest } : {}), ...(intent.subject ? { subject: intent.subject } : {}), ...(intent.role ? { role: intent.role } : {}) });
       if (intent.failures) this.event(next, "The pending time extension recovered successfully.");
       this.event(next, `The owner extended the time limit by ${intent.minutes} minutes.`);
       next.extensionIntent = undefined;
@@ -462,20 +454,21 @@ export class GoalService {
       const stored = this.record(id), goal = stored.goal;
       const fingerprint = digest({ action: "extend", ...body });
       if (stored.extensionIntent) {
-        if (stored.extensionIntent.requestId !== body.requestId || stored.extensionIntent.fingerprint !== fingerprint)
+        if (stored.extensionIntent.requestId.toLowerCase() !== body.requestId.toLowerCase() || stored.extensionIntent.fingerprint !== fingerprint)
           throw new TeamError(409, "goal-extension-pending", "The previous time extension is still being applied.");
+        assertGoalExtensionOwner(stored.extensionIntent, body.requestId);
         return this.finishExtension(stored, stored.extensionIntent);
       }
       if (this.replay(stored, "extend", body)) return withValidGoalDigest(goal, stored.digestOrigin);
       this.validateExtension(stored, body);
-      const intent: GoalExtensionIntent = { ...body, fingerprint, ...(goal.activeTeamId ? { teamId: goal.activeTeamId } : {}) };
-      stored.extensionIntent = intent;
+      const ctx = currentOperationContext();
+      const intent: GoalExtensionIntent = { ...body, fingerprint, ...(goal.activeTeamId ? { teamId: goal.activeTeamId } : {}), ...(ctx?.operationId === body.requestId.toLowerCase() ? { ...(ctx.requestDigest ? { requestDigest: ctx.requestDigest } : {}), ...(ctx.subject ? { subject: ctx.subject } : {}), ...(ctx.role ? { role: ctx.role } : {}) } : {}) };
       if (!intent.teamId) {
         intent.targetDeadlineAt = new Date(Math.max(Date.now(), Date.parse(goal.deadlineAt)) + body.minutes * 60000).toISOString();
         intent.targetCeilingAt = new Date(Math.max(Date.parse(ceilingOf(goal)), Date.parse(intent.targetDeadlineAt))).toISOString();
       }
-      this.save(stored);
-      return this.finishExtension(stored, intent);
+      this.commit(stored, draft => { draft.extensionIntent = intent; });
+      return this.finishExtension(stored, stored.extensionIntent!);
     });
   }
   steer(id: string, input: Action & { text: string }) {
@@ -487,13 +480,15 @@ export class GoalService {
       if (stored.launch) throw new TeamError(409, "goal-launch-pending", "The next feature is being attached. Retry this direction after it appears.");
       if (goal.steering.length >= SHARED_INPUT_LIMITS.steeringEntries || Buffer.byteLength([goal.objective, ...goal.steering.map(item => `User direction: ${item.text}`), `User direction: ${body.text}`].join("\n\n")) > SHARED_INPUT_LIMITS.goalSteeringBytes)
         throw new TeamError(409, "goal-steering-limit", "Start a new goal with consolidated directions.");
-      this.admit(stored, "steer", body);
-      goal.steering.push({ text: body.text, revision: goal.revision, at: now() });
-      { const note = goalObjectiveNote(stored, steerGoalObjective(stored, body.requestId, now())); if (note) this.event(stored, note); }
-      if (goal.standing && !goal.activeTeamId) goal.pendingWake = { ...(goal.pendingWake ?? { signals: [], dropped: 0, since: now() }), owner: true };
-      this.setControl(stored, "steer", { text: body.text });
-      this.event(stored, "Direction recorded. The approved scope and execution limits remain in force.");
-      this.save(stored); return withValidGoalDigest(goal, stored.digestOrigin);
+      this.commit(stored, draft => {
+        this.admit(draft, "steer", body);
+        draft.goal.steering.push({ text: body.text, revision: draft.goal.revision, at: now() });
+        { const note = goalObjectiveNote(draft, steerGoalObjective(draft, body.requestId, now())); if (note) this.event(draft, note); }
+        if (draft.goal.standing && !draft.goal.activeTeamId) draft.goal.pendingWake = { ...(draft.goal.pendingWake ?? { signals: [], dropped: 0, since: now() }), owner: true };
+        this.setControl(draft, "steer", { text: body.text });
+        this.event(draft, "Direction recorded. The approved scope and execution limits remain in force.");
+      });
+      return withValidGoalDigest(stored.goal, stored.digestOrigin);
     });
   }
   objectiveRecord(id: string, version?: number) { return goalObjectiveView(this.record(id), version); }
@@ -515,7 +510,8 @@ export class GoalService {
       const project = this.config.projects.find(value => value.id === goal.projectId);
       correctionGate(project, body);
       const next = correctGoalObjective(stored, body, { configured: project?.team?.checks ?? [], requestId: body.requestId, at: now(), rating: ratingStamp(goal), ...(pins ? { pins } : {}) });
-      const draft: Stored = { ...stored, goal: { ...goal, events: [...goal.events] }, receipts: { ...stored.receipts, [body.requestId]: digest({ action: "record", ...body }) }, objectiveRecord: next };
+      const draft: Stored = { ...stored, goal: { ...goal, events: [...goal.events] }, receipts: { ...stored.receipts }, objectiveRecord: next };
+      putSealedReceipt(draft.receipts, body.requestId, { digest: digest({ action: "record", ...body }), action: "record", revision: draft.goal.revision, at: now() });
       this.event(draft, correctionEvent(next.version));
       this.save(draft);
       this.records.set(id, draft);
@@ -530,17 +526,16 @@ export class GoalService {
       if (!terminal.has(goal.status) || goal.activeTeamId || stored.control || stored.launch)
         throw new TeamError(409, "goal-still-active", "Stop the active work before recording a product outcome.");
       assertVerdictAnswer(goal, body, Date.now());
-      this.admit(stored, "outcome", body);
-      goal.outcomes.push({ result: body.result, summary: body.summary, evidence: body.evidence, at: now(), revision: goal.revision, ...(body.verdictId ? { verdictId: body.verdictId } : {}) });
-      answerProvisional(goal);
-      if (body.result === "achieved") goal.status = "achieved";
-      else if (body.continue) {
-        const note = continueGoal(stored, body, now());
-        if (note) this.event(stored, note);
-      }
-      else if (goal.status === "achieved") goal.status = goal.cycles.some(cycle => ["ready-for-review", "merged"].includes(cycle.status)) ? "ready-for-review" : "no-opportunity";
-      this.event(stored, body.continue ? CONTINUE_EVENT : "A user recorded a product outcome with supporting evidence.");
-      this.save(stored); return withValidGoalDigest(goal, stored.digestOrigin);
+      this.commit(stored, draft => {
+        this.admit(draft, "outcome", body);
+        draft.goal.outcomes.push({ result: body.result, summary: body.summary, evidence: body.evidence, at: now(), revision: draft.goal.revision, ...(body.verdictId ? { verdictId: body.verdictId } : {}) });
+        answerProvisional(draft.goal);
+        if (body.result === "achieved") draft.goal.status = "achieved";
+        else if (body.continue) { const note = continueGoal(draft, body, now()); if (note) this.event(draft, note); }
+        else if (draft.goal.status === "achieved") draft.goal.status = draft.goal.cycles.some(cycle => ["ready-for-review", "merged"].includes(cycle.status)) ? "ready-for-review" : "no-opportunity";
+        this.event(draft, body.continue ? CONTINUE_EVENT : "A user recorded a product outcome with supporting evidence.");
+      });
+      return withValidGoalDigest(stored.goal, stored.digestOrigin);
     });
   }
   start() {
@@ -567,7 +562,7 @@ export class GoalService {
     this.timer = setInterval(tick, 500); this.timer.unref(); tick();
   }
   async close() {
-    this.closed = true;
+    this.closed = true; this.unsubscribeBus?.(); this.unsubscribeBus = undefined;
     if (this.timer) clearInterval(this.timer);
     while (this.activeTicks.size > 0) await Promise.allSettled([...this.activeTicks]);
     await this.queues.drain();
@@ -970,7 +965,7 @@ export class GoalService {
         const own = new Set(goal.cycles.map(cycle => cycle.teamId));
         if (stored.launch) own.add(stored.launch.request.requestId);
         pending = addToPendingWake(pending, read.signals.filter(signal =>
-          !(signal.runId && (own.has(signal.runId) || this.teams.goalIdOf(signal.runId) === goal.id))), now());
+          !signalRunIds(signal).some(id => own.has(id) || this.teams.goalIdOf(id) === goal.id)), now());
       }
     } catch {
       return "unknown";
@@ -987,11 +982,5 @@ export class GoalService {
     return { teamId: team.id, cycle: pending.context.cycle, goalRevision: pending.context.revision, status: team.status, startedAt: team.createdAt, memberCount: team.members.length - readMemberAttempts(team), autonomy: autonomyOf(pending),
       ...(startedFrom ? { startedFrom } : {}), ...(goal.standing ? { lineup: structuredClone(goal.lineup) } : {}), ...(pending.wake ? { wake: cycleWakeOf(pending.wake) } : {}) };
   }
-  private foldedRollup(cycle: GoalCycle): StoredRollup {
-    try {
-      const { usage } = this.teams.get(cycle.teamId);
-      if (!usage.unavailable) return usage;
-    } catch { }
-    return snapshotRollup(cycle);
-  }
+  private foldedRollup(cycle: GoalCycle): StoredRollup { try { const { usage } = this.teams.get(cycle.teamId); if (!usage.unavailable) return usage; } catch {} return snapshotRollup(cycle); }
 }

@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 import InfiniteCore
 @testable import InfiniteDesktop
@@ -48,6 +49,12 @@ private actor MemoryDraftStore {
     }
 }
 
+private actor MemoryWitnessStore {
+    private var record: WitnessRecord?
+    func load() -> AuditWitnessLoadResult { .ok(record) }
+    func save(_ value: WitnessRecord) { record = value }
+}
+
 @MainActor final class AppModelProfileSwitchTests: XCTestCase {
     func testProfileSwitchWhileDraftReadsArePendingNeverPublishesPreviousProfileDraft() async {
         let profileA = HostProfile(id: "profile-a", label: "A", origin: "https://a.example.com")
@@ -75,7 +82,8 @@ private actor MemoryDraftStore {
                 await recorder.recordSend(path, body)
                 return .object([:])
             },
-            closeClient: { _ in await recorder.recordClose() }
+            closeClient: { _ in await recorder.recordClose() },
+            reconcileRequest: { _, _ in throw DesktopError("Not found", code: "not-found", status: 404) }
         )
 
         let model = AppModel(deps: deps)
@@ -117,9 +125,11 @@ private actor MemoryDraftStore {
             clearDraftIfMatching: { requestID, key in await recorder.recordClear(requestID, key) },
             sendRequest: { _, path, body in
                 await recorder.recordSend(path, body)
-                return .object(["id": .string("team-saved")])
+                let reqID = body["requestId"].string
+                return .object(["id": .string(reqID.isEmpty ? "saved-req-1" : reqID)])
             },
-            closeClient: { _ in await recorder.recordClose() }
+            closeClient: { _ in await recorder.recordClose() },
+            reconcileRequest: { _, _ in throw DesktopError("Not found", code: "not-found", status: 404) }
         )
 
         let model = AppModel(deps: deps)
@@ -173,9 +183,11 @@ private actor MemoryDraftStore {
             clearDraftIfMatching: { _, _ in },
             sendRequest: { _, path, body in
                 await recorder.recordSend(path, body)
-                return .object(["id": .string("team-a")])
+                let reqID = body["requestId"].string
+                return .object(["id": .string(reqID.isEmpty ? "team-a" : reqID)])
             },
-            closeClient: { _ in await recorder.recordClose() }
+            closeClient: { _ in await recorder.recordClose() },
+            reconcileRequest: { _, _ in throw DesktopError("Not found", code: "not-found", status: 404) }
         )
 
         let model = AppModel(deps: deps)
@@ -215,9 +227,11 @@ private actor MemoryDraftStore {
             clearDraftIfMatching: { requestID, key in await store.clearIfMatching(requestID, key: key) },
             sendRequest: { _, _, body in
                 if body["title"].string == "First" { return try await sendGate.wait() }
-                return .object(["id": .string("team-second")])
+                let reqID = body["requestId"].string
+                return .object(["id": .string(reqID.isEmpty ? "team-second" : reqID)])
             },
-            closeClient: { _ in }
+            closeClient: { _ in },
+            reconcileRequest: { _, _ in throw DesktopError("Not found", code: "not-found", status: 404) }
         )
 
         let model = AppModel(deps: deps)
@@ -233,7 +247,7 @@ private actor MemoryDraftStore {
         await model.connect()
         XCTAssertEqual(model.pendingTeamCreation, replacement)
 
-        await sendGate.succeed(.object(["id": .string("team-first")]))
+        await sendGate.succeed(.object(["id": .string(firstReqID)]))
         try await firstCreate.value
 
         let persisted = await store.read("profile-a:create-team")
@@ -271,7 +285,8 @@ private actor MemoryDraftStore {
                 await store.clearIfMatching(requestID, key: key)
             },
             sendRequest: { _, _, _ in .object([:]) },
-            closeClient: { _ in }
+            closeClient: { _ in },
+            reconcileRequest: { _, _ in throw DesktopError("Not found", code: "not-found", status: 404) }
         )
 
         let model = AppModel(deps: deps)
@@ -315,7 +330,8 @@ private actor MemoryDraftStore {
             saveDraft: { draft, key in await store.save(draft, key: key) },
             clearDraftIfMatching: { requestID, key in await store.clearIfMatching(requestID, key: key) },
             sendRequest: { _, _, _ in try await sendGate.wait() },
-            closeClient: { _ in }
+            closeClient: { _ in },
+            reconcileRequest: { _, _ in throw DesktopError("Not found", code: "not-found", status: 404) }
         )
 
         let model = AppModel(deps: deps)
@@ -323,12 +339,12 @@ private actor MemoryDraftStore {
         let createTask = Task { try await model.createTeam(projectID: "p1", provider: "claude", useLineup: false, title: "First", objective: "First") }
         await sendGate.waitUntilEntered()
         let firstSaved = await store.read("profile-a:create-team")
-        XCTAssertNotNil(firstSaved.pending?.id)
+        let firstReqID = try XCTUnwrap(firstSaved.pending?.id)
 
         await model.connect()
         XCTAssertEqual(model.pendingTeamCreation, firstSaved)
 
-        await sendGate.succeed(.object(["id": .string("team-1")]))
+        await sendGate.succeed(.object(["id": .string(firstReqID)]))
         try await createTask.value
 
         let diskAfter = await store.read("profile-a:create-team")
@@ -366,7 +382,8 @@ private actor MemoryDraftStore {
             saveDraft: { draft, key in await store.save(draft, key: key) },
             clearDraftIfMatching: { requestID, key in await store.clearIfMatching(requestID, key: key) },
             sendRequest: { _, _, _ in try await sendGate.wait() },
-            closeClient: { _ in }
+            closeClient: { _ in },
+            reconcileRequest: { _, _ in throw DesktopError("Not found", code: "not-found", status: 404) }
         )
         _ = teamReadGate
 
@@ -375,14 +392,14 @@ private actor MemoryDraftStore {
         let createTask = Task { try await model.create(provider: "claude", project: "p1", title: "Session") }
         await sendGate.waitUntilEntered()
         let savedCreate = await store.read("profile-a:create")
-        XCTAssertNotNil(savedCreate.pending?.id)
+        let savedReqID = try XCTUnwrap(savedCreate.pending?.id)
 
         await switchState.enable()
         let reconnectTask = Task { await model.connect() }
         var iterator = gateReads.stream.makeAsyncIterator()
         await iterator.next()
 
-        await sendGate.succeed(.object(["id": .string("sess-1")]))
+        await sendGate.succeed(.object(["id": .string(savedReqID)]))
         try await createTask.value
         let diskAfterSend = await store.read("profile-a:create")
         XCTAssertEqual(diskAfterSend, DraftRecord())
@@ -431,11 +448,13 @@ private actor MemoryDraftStore {
             readDraft: { key in await store.read(key) },
             saveDraft: { draft, key in await store.save(draft, key: key) },
             clearDraftIfMatching: { requestID, key in await store.clearIfMatching(requestID, key: key) },
-            sendRequest: { _, _, _ in
+            sendRequest: { _, _, body in
                 await counter.record()
-                return .object(["id": .string("team-x")])
+                let reqID = body["requestId"].string
+                return .object(["id": .string(reqID.isEmpty ? "team-x" : reqID)])
             },
-            closeClient: { _ in }
+            closeClient: { _ in },
+            reconcileRequest: { _, _ in throw DesktopError("Not found", code: "not-found", status: 404) }
         )
 
         let model = AppModel(deps: deps)
@@ -485,7 +504,8 @@ private actor MemoryDraftStore {
             saveDraft: { draft, key in await store.save(draft, key: key) },
             clearDraftIfMatching: { requestID, key in await store.clearIfMatching(requestID, key: key) },
             sendRequest: { _, _, _ in .object([:]) },
-            closeClient: { _ in await closed.markClosed() }
+            closeClient: { _ in await closed.markClosed() },
+            reconcileRequest: { _, _ in throw DesktopError("Not found", code: "not-found", status: 404) }
         )
 
         let model = AppModel(deps: deps)
@@ -541,8 +561,12 @@ private actor MemoryDraftStore {
                 await store.save(draft, key: key)
             },
             clearDraftIfMatching: { requestID, key in await store.clearIfMatching(requestID, key: key) },
-            sendRequest: { _, _, _ in .object(["id": .string("t-1")]) },
-            closeClient: { _ in }
+            sendRequest: { _, _, body in
+                let reqID = body["requestId"].string
+                return .object(["id": .string(reqID.isEmpty ? "t-1" : reqID)])
+            },
+            closeClient: { _ in },
+            reconcileRequest: { _, _ in throw DesktopError("Not found", code: "not-found", status: 404) }
         )
 
         let model = AppModel(deps: deps)
@@ -603,7 +627,8 @@ private actor MemoryDraftStore {
             saveDraft: { draft, key in await store.save(draft, key: key) },
             clearDraftIfMatching: { requestID, key in await store.clearIfMatching(requestID, key: key) },
             sendRequest: { _, _, _ in .object([:]) },
-            closeClient: { client in await tracker.close(client) }
+            closeClient: { client in await tracker.close(client) },
+            reconcileRequest: { _, _ in throw DesktopError("Not found", code: "not-found", status: 404) }
         )
 
         let model = AppModel(deps: deps)
@@ -653,7 +678,8 @@ private actor MemoryDraftStore {
             saveDraft: { draft, key in await store.save(draft, key: key) },
             clearDraftIfMatching: { requestID, key in await store.clearIfMatching(requestID, key: key) },
             sendRequest: { _, _, _ in .object([:]) },
-            closeClient: { _ in }
+            closeClient: { _ in },
+            reconcileRequest: { _, _ in throw DesktopError("Not found", code: "not-found", status: 404) }
         )
 
         let model = AppModel(deps: deps)
@@ -697,9 +723,11 @@ private actor MemoryDraftStore {
             },
             sendRequest: { _, path, body in
                 await recorder.recordSend(path, body)
-                return .object(["id": .string("team-1")])
+                let reqID = body["requestId"].string
+                return .object(["id": .string(reqID.isEmpty ? "team-1" : reqID)])
             },
-            closeClient: { _ in }
+            closeClient: { _ in },
+            reconcileRequest: { _, _ in throw DesktopError("Not found", code: "not-found", status: 404) }
         )
 
         let model = AppModel(deps: deps)
@@ -748,7 +776,8 @@ private actor MemoryDraftStore {
             saveDraft: { draft, key in await store.save(draft, key: key) },
             clearDraftIfMatching: { requestID, key in await store.clearIfMatching(requestID, key: key) },
             sendRequest: { _, _, _ in .object([:]) },
-            closeClient: { _ in await recorder.recordClose() }
+            closeClient: { _ in await recorder.recordClose() },
+            reconcileRequest: { _, _ in throw DesktopError("Not found", code: "not-found", status: 404) }
         )
 
         let model = AppModel(deps: deps)
@@ -769,5 +798,86 @@ private actor MemoryDraftStore {
         XCTAssertEqual(model.pendingCreation, DraftRecord())
         let closes = await recorder.closedCount
         XCTAssertEqual(closes, 1)
+    }
+
+    func testMissingSignedAuditMarksPinnedAndStoredConnectionsUnverified() async throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let vectors = try JSON.parse(Data(contentsOf: root.appendingPathComponent("packages/remote/test-vectors/audit-hash-v1.json")))
+        let signedJSON = vectors["signedCheckpoint"]
+        let pin = signedJSON["publicKey"].string
+        let profile = HostProfile(id: "pinned-host", label: "Pinned", origin: "https://pinned.example.com", checkpointPublicKey: pin)
+        let witnessStore = MemoryWitnessStore()
+        let deps = AppModelDependencies(
+            loadProfiles: { ([profile], profile.id) },
+            saveProfiles: { _, _ in },
+            readToken: { "token-\($0)" },
+            fetchIdentity: { _ in .object(["role": .string("owner")]) },
+            readDraft: { _ in DraftRecord() },
+            saveDraft: { _, _ in },
+            clearDraftIfMatching: { _, _ in },
+            sendRequest: { _, _, _ in .object([:]) },
+            closeClient: { _ in },
+            reconcileRequest: { _, _ in throw DesktopError("Not found", code: "not-found", status: 404) },
+            loadWitness: { _ in await witnessStore.load() },
+            saveWitness: { record in await witnessStore.save(record) }
+        )
+
+        let model = AppModel(deps: deps)
+        await model.connect()
+        XCTAssertEqual(model.auditWitness?.verificationFailed, true)
+        XCTAssertTrue(model.isAuditAlarmed)
+        XCTAssertEqual(model.sessionDependencies().auditStatus(), .alarmed)
+
+        let validAudit: JSON = .object([
+            "role": .string("owner"),
+            "audit": .object([
+                "version": .number(1), "status": .string("consistent"),
+                "holdReasons": .array([]), "signed": signedJSON
+            ])
+        ])
+        await model.observeAudit(validAudit, generation: model.connectionGeneration)
+        XCTAssertEqual(model.auditWitness?.verificationFailed, false)
+        XCTAssertFalse(model.isAuditAlarmed)
+        XCTAssertEqual(model.auditWitness?.record?.publicKey, pin)
+        XCTAssertEqual(model.sessionDependencies().auditStatus(), .clear)
+
+        let omittedSigned: JSON = .object([
+            "role": .string("owner"),
+            "audit": .object(["version": .number(1), "status": .string("reconciling"), "holdReasons": .array([])])
+        ])
+        await model.observeAudit(omittedSigned, generation: model.connectionGeneration)
+        XCTAssertEqual(model.auditWitness?.verificationFailed, true)
+        XCTAssertTrue(model.isAuditAlarmed)
+        XCTAssertEqual(model.auditWitness?.record?.publicKey, pin)
+        XCTAssertEqual(model.sessionDependencies().auditStatus(), .alarmed)
+        model.setDisplayVisible(false)
+
+        let unpinned = HostProfile(id: "cred-only", label: "Cred", origin: "https://cred.example.com")
+        let credDeps = AppModelDependencies(
+            loadProfiles: { ([unpinned], unpinned.id) },
+            saveProfiles: { _, _ in },
+            readToken: { "token-\($0)" },
+            fetchIdentity: { _ in .object(["role": .string("owner")]) },
+            readDraft: { _ in DraftRecord() },
+            saveDraft: { _, _ in },
+            clearDraftIfMatching: { _, _ in },
+            sendRequest: { _, _, _ in .object([:]) },
+            closeClient: { _ in },
+            reconcileRequest: { _, _ in throw DesktopError("Not found", code: "not-found", status: 404) }
+        )
+        let credModel = AppModel(deps: credDeps)
+        await credModel.connect()
+        XCTAssertFalse(credModel.isAuditAlarmed)
+        credModel.auditCredentialKey = pin
+        await credModel.observeAudit(.object(["role": .string("owner")]), generation: credModel.connectionGeneration)
+        XCTAssertEqual(credModel.auditWitness?.verificationFailed, true)
+        XCTAssertTrue(credModel.isAuditAlarmed)
+        XCTAssertEqual(credModel.sessionDependencies().auditStatus(), .alarmed)
+        credModel.setDisplayVisible(false)
     }
 }

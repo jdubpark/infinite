@@ -1,9 +1,11 @@
+import { NOOP_TRACER, type ConformanceTracer } from "../conformance/trace.js";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { initialAttention, type Attention } from "@infinite/attention";
 import type { Terminal } from "@xterm/headless";
+import { memberEntryEnvelopeSchema, memberEntryId, type MemberEntryEnvelope } from "../evidence/member-entry.js";
 import type { TerminalSnapshots } from "../terminal-snapshot.js";
 import { terminalSizeFromEvent, type TerminalBarrier } from "../terminal-size.js";
 import { isBuiltInProvider, sessionRuntimeSchema, type Bootstrap, type Event, type WorkerState } from "../types.js";
@@ -16,7 +18,7 @@ import { runnerDirectory } from "./launch-guest.js";
 import { SpritePty } from "./member-pty.js";
 import { SPRITE_MEMBER_PROVIDERS } from "./member-types.js";
 import { SpriteInputs } from "./worker-input.js";
-import { watchSpriteResume } from "./worker-link-watch.js";
+import { DEFAULT_LINK_DEADLINE_MS, WAKE_LINK_DEADLINE_MS, watchSpriteResume } from "./worker-link-watch.js";
 import { SpriteWorkerStarts } from "./worker-resume-state.js";
 import { SpriteWorkerTelemetry } from "./worker-telemetry.js";
 
@@ -36,7 +38,7 @@ function previousStatus({ session, sprite }: Bootstrap, dir: string, journal: Jo
   if ((epoch === undefined) !== (cursor === undefined) ||
       epoch !== undefined && (!Number.isSafeInteger(epoch) || epoch < 1) ||
       cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 0) ||
-      !Number.isSafeInteger(sprite.epoch) || sprite.epoch !== (epoch ?? 0) + 1 || sprite.outFrom !== (cursor ?? 0) ||
+      !Number.isSafeInteger(sprite.epoch) || sprite.epoch < (epoch ?? 0) + 1 || sprite.outFrom !== (cursor ?? 0) ||
       !Number.isSafeInteger(saved.seq) || saved.seq < 0 || saved.seq > journal.seq ||
       saved.seq === 0 && (saved.status !== "starting" || epoch !== undefined) ||
       !Number.isSafeInteger(boundary) || boundary < 0 || boundary > saved.seq)
@@ -48,7 +50,7 @@ function previousStatus({ session, sprite }: Bootstrap, dir: string, journal: Jo
 }
 
 export async function restoreSprite(config: Bootstrap, dir: string, journal: Journal, terminal: Terminal,
-  snapshots: TerminalSnapshots, digest: (data: Event["data"]) => string) {
+  snapshots: TerminalSnapshots, digest: (data: Event["data"]) => string, tracer: ConformanceTracer = NOOP_TRACER) {
   if (config.sprite?.resume !== true) {
     if (journal.seq !== 0) throw new Error("Refusing to start a second process for an existing session");
     return;
@@ -58,8 +60,15 @@ export async function restoreSprite(config: Bootstrap, dir: string, journal: Jou
   const telemetry = new SpriteWorkerTelemetry(session);
   const channel = { run: 1, epoch: config.sprite.epoch, consumed: new Set<string>(), view: saved.permissionChannel };
   const deferred = new Set<string>();
-  const inputs = new SpriteInputs();
-  const entries = { posts: new Map<string, unknown>(), readCalls: 0, servedBytes: 0 };
+  const inputs = new SpriteInputs(tracer, session.id, config.sprite.epoch);
+  const entries = {
+    posts: new Map<string, Extract<MemberEntryEnvelope, { op: "post" }>>(),
+    readCalls: 0,
+    servedBytes: 0,
+  };
+  const teamBinding = session.team
+    ? { runId: session.team.runId, memberId: session.team.memberId, revision: session.team.revision }
+    : undefined;
   let report: { requestId: string; digest: string } | undefined;
   let pendingOutput = "", pendingStart: number | undefined;
   let lastActivity = Date.parse(saved.attention.lastActivityAt);
@@ -107,10 +116,15 @@ export async function restoreSprite(config: Bootstrap, dir: string, journal: Jou
         report = { requestId: data.requestId, digest: typeof data.refusedPlanDigest === "string"
           ? data.refusedPlanDigest : createHash("sha256").update(JSON.stringify(data)).digest("hex") };
       } else if (type === "team-entry") {
-        const { entry, requestId } = data;
-        if (typeof requestId !== "string" || !entry || typeof entry !== "object" || !("body" in entry))
+        const parsed = memberEntryEnvelopeSchema.safeParse(data);
+        if (!teamBinding || !parsed.success || parsed.data.op !== "post"
+          || parsed.data.runId !== teamBinding.runId
+          || parsed.data.memberId !== teamBinding.memberId
+          || parsed.data.revision !== teamBinding.revision
+          || memberEntryId(teamBinding, parsed.data.entry) !== parsed.data.requestId) {
           throw new Error("Invalid Sprite entry receipt");
-        entries.posts.set(requestId, entry.body);
+        }
+        entries.posts.set(parsed.data.requestId, parsed.data);
       } else if (type === "team-entry-read") {
         if (typeof data.servedBytes !== "number" || !Number.isSafeInteger(data.servedBytes) || data.servedBytes < 0)
           throw new Error("Invalid Sprite entry read");
@@ -129,6 +143,8 @@ export async function restoreSprite(config: Bootstrap, dir: string, journal: Jou
     status: "running" as const, attention, seq: journal.seq, screen: "", control: null,
     runtime: session.runtime, spritePid: pendingStart ?? saved.spritePid,
     spriteEpoch: config.sprite.epoch, spriteOutSeq: config.sprite.outFrom,
+    ...(saved.spriteWatchdog ? { spriteWatchdog: saved.spriteWatchdog } : {}),
+    ...(saved.spriteHaltRequested ? { spriteHaltRequested: true as const } : {}),
     capabilities: saved.capabilities, nativeSession: saved.nativeSession, permissionChannel: saved.permissionChannel,
     terminalSize: { cols: terminal.cols, rows: terminal.rows }, outputTailIncomplete: saved.outputTailIncomplete,
   };
@@ -159,6 +175,8 @@ interface RecordingHost {
   offline(at: number | undefined): void;
   publish(attention: Attention): void;
   exit(code: number): Promise<void>;
+  tracer?: ConformanceTracer;
+  isHalted?(): boolean;
 }
 
 export async function attachSprite(config: Bootstrap, host: RecordingHost) {
@@ -168,7 +186,15 @@ export async function attachSprite(config: Bootstrap, host: RecordingHost) {
   const key = journal.key;
   let disconnected = recovery?.replay.from ?? Date.now();
   const stop = () => { void host.exit(1); };
-  const watch = recovery ? watchSpriteResume(new SpriteWorkerStarts(host.dir, key, session.id), sprite.epoch, stop) : undefined;
+  const tracer = host.tracer ?? NOOP_TRACER;
+  const watch = recovery
+    ? watchSpriteResume(
+        new SpriteWorkerStarts(host.dir, key, session.id, tracer),
+        sprite.epoch,
+        stop,
+        sprite.waking ? WAKE_LINK_DEADLINE_MS : DEFAULT_LINK_DEADLINE_MS,
+      )
+    : undefined;
   let review: CodexReviewLink | undefined;
   if (session.provider === "codex") {
     requireReviewModel(session.teamModelProfile);
@@ -192,9 +218,12 @@ export async function attachSprite(config: Bootstrap, host: RecordingHost) {
       }
     }, session.team, pins, config.prompt, host);
   }
-  const pty = new SpritePty(sprite, {
+  const pty = new SpritePty({
+    ...sprite,
+    ...(recovery?.state.spriteWatchdog && !sprite.initialWatchdog ? { initialWatchdog: recovery.state.spriteWatchdog } : {}),
+  }, {
     review,
-    ...host.hooks, teamRunId: session.team.runId, channelRun: host.channelRun,
+    ...host.hooks, teamRunId: session.team.runId, sessionId: session.id, memberId: session.team.memberId, channelRun: host.channelRun,
   }, {
     started: spritePid => terminalBarrier.dispatch(() => {
       host.state().spritePid = spritePid;
@@ -221,6 +250,23 @@ export async function attachSprite(config: Bootstrap, host: RecordingHost) {
     },
     welcome: lastApplied => host.inputs.welcome(lastApplied, host.append),
     missing: watch?.failed ?? stop,
+    watchdog: watchdog => {
+      host.state().spriteWatchdog = watchdog;
+      try { host.persist(); } catch {}
+    },
+    unexpectedSuspend: info => {
+      host.state().spriteUnexpectedSuspend = info;
+      host.append("lifecycle", {
+        text: `sprite-unexpected-suspend: Sprite ${info.spriteName} suspended unexpectedly with status ${info.observedStatus}.`,
+      });
+      try { host.persist(); } catch {}
+    },
+    shouldResetInactivity: () => {
+      const current = host.state();
+      if (current.attention.state === "needs-you" || Boolean(current.attention.limit)) return true;
+      return Boolean(current.control && current.control.expiresAt > Date.now());
+    },
+    shouldRenewWatchdog: () => host.state().status === "running" && !(host.isHalted?.() ?? false),
     connected: up => {
       if (!up) {
         host.inputs.offline();
@@ -240,6 +286,6 @@ export async function attachSprite(config: Bootstrap, host: RecordingHost) {
       }
       host.offline(undefined);
     },
-  }, { stateDir, key, memberId: session.team.memberId }, recovery?.replay);
+  }, { stateDir, key, memberId: session.team.memberId }, recovery?.replay, tracer, session.id);
   return pty;
 }

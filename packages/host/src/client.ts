@@ -7,7 +7,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ControlLease, Receipt, Session, Status, WorkerState } from "./types.js";
-import { createClientApi, DIRECT_REQUIRED, HttpError, NoAnswerError, originOf, pairingConfig, requireDirect, type ClientApi, type ClientConfig, type ClientTransport } from "./client-api.js";
+import { createClientApi, DIRECT_REQUIRED, HttpError, NoAnswerError, pairingConfig, requireDirect, upgradeCliRelayConfigToV2, validateClientConfig, type ClientApi, type ClientConfig, type ClientTransport } from "./client-api.js";
 import { terminalConnection, TerminalAccessError, TerminalControlError, type TerminalPage } from "./client-transport.js";
 import { draftTerminal } from "./client-draft.js";
 import { localDraftStore } from "./client-draft-store.js";
@@ -32,6 +32,8 @@ import { handleRoutingClientCommand } from "./routing-cli.js";
 import { assertPilotOptionScope, handleSearchClientCommand, PILOT_OPTIONS } from "./search-cli.js";
 import { handleSignalClientCommand } from "./signal-cli.js";
 import { handleHaltClientCommand } from "./halt-cli.js";
+import { handleAuditClientCommand, verifyCliWitness } from "./audit-cli.js";
+import type { MeAudit } from "@infinite/remote";
 import { handleEgressClientCommand } from "./egress.js";
 import { handleGoalControlCommand, START_OPTIONS } from "./goal-cli.js";
 import { handleGoalClientCommand } from "./objective-cli.js";
@@ -44,8 +46,9 @@ import type { OutcomeRollup } from "./outcome-rollup.js";
 import { handleUsageInterruptedCommand, handleUsageRepairsCommand } from "./repair-metrics-cli.js";
 import { formatFuseLines } from "./fuse/format.js";
 import { handleTuiClientCommand } from "./tui-bridge.js";
+import { resources } from "./client-resources.js";
 
-type Me = { role: string; capabilities?: { workspaceMirror?: number; mirrorForget?: number }; machine?: { label?: string }; nativeUi?: string[]; execution?: { laptop: boolean; cloudHandoff: boolean }; terminal?: { stream: boolean; raw: boolean; duplex?: boolean; snapshot?: boolean; control?: boolean }; projects: { id: string; name: string }[] };
+type Me = { role: string; deviceId?: string; audit?: MeAudit; capabilities?: { workspaceMirror?: number; mirrorForget?: number; remoteProtocolV2?: number }; machine?: { id?: string; label?: string }; nativeUi?: string[]; execution?: { laptop: boolean; cloudHandoff: boolean }; terminal?: { stream: boolean; raw: boolean; duplex?: boolean; snapshot?: boolean; control?: boolean }; projects: { id: string; name: string }[] };
 const providers = new Set(["claude", "codex", "grok", "opencode", "antigravity"]);
 const providerNames: Record<string, string> = { claude: "Claude Code", codex: "Codex", grok: "Grok", opencode: "OpenCode", antigravity: "Antigravity" };
 const PROJECT_ID = /^[a-z0-9-]{1,80}$/;
@@ -72,9 +75,7 @@ function writeClientConfig(path: string, config: ClientConfig) {
 function loadConfig(path: string): ClientConfig {
   if (!existsSync(path)) throw new Error(`Pair this laptop first: infinite pair https://HOST --token-file FILE\nClient configuration: ${path}`);
   if (process.platform !== "win32" && (statSync(path).mode & 0o077)) throw new Error(`Client credentials must be private: chmod 600 ${path}`);
-  const config = JSON.parse(readFileSync(path, "utf8"));
-  if (typeof config.token !== "string" || !/^[\x21-\x7e]{32,200}$/.test(config.token)) throw new Error("Invalid device key in client configuration");
-  return { ...config, origin: originOf(config.origin, config.relay !== undefined) };
+  return validateClientConfig(JSON.parse(readFileSync(path, "utf8")));
 }
 function sessionCwd(session: Session & Partial<WorkerState>) {
   return (session.execution?.location ?? session.executionLocation) === "laptop" ? session.workspace?.cwd : session.cwd;
@@ -86,58 +87,6 @@ function printSessions(sessions: (Session & Partial<WorkerState>)[], machine: st
     const detail = execution ? ` · ${execution.state}${execution.checkpoint ? ` · checkpoint ${Math.max(0, Math.floor((Date.now() - Date.parse(execution.checkpoint.capturedAt)) / 1000))}s old` : ""}${execution.location === "laptop" ? execution.cloudReady ? " · cloud ready" : " · cloud preparing" : ""}` : "";
     console.log(`${s.id}  ${s.provider.padEnd(8)}  ${s.status.padEnd(15)}  ${clean(s.title)}  · project ${clean(s.projectId)} · cwd ${clean(sessionCwd(s) ?? "unavailable")} · ${where}${detail}`);
   }
-}
-
-type ResourceSnapshot = {
-  capturedAt: string; sampleIntervalMs: number | null; uptimeSeconds: number;
-  cpu: { logicalCount: number; usagePercent: number | null; loadAverage: number[] | null };
-  memory: { totalBytes: number; availableBytes: number; availableKind: string };
-  swap: { totalBytes: number | null; usedBytes: number | null };
-  network: { receivedBytes: number | null; sentBytes: number | null; receiveBytesPerSecond: number | null; sendBytesPerSecond: number | null };
-  disks: { projectId: string; totalBytes: number | null; availableBytes: number | null; totalInodes?: number | null; availableInodes?: number | null }[];
-  volumes?: { label: "state" | "workspaces"; path: string; totalBytes: number | null; availableBytes: number | null; totalInodes: number | null; availableInodes: number | null; fullness: number | null }[];
-  sessions: { sessionId: string; pid: number | null; cpuPercent: number | null; rssBytes: number | null }[];
-  unavailable: { field: string; reason: string }[];
-};
-function printResources(value: ResourceSnapshot) {
-  const bytes = (n: number | null) => n === null ? "unavailable" : `${(n / 1048576).toFixed(1)} MiB`;
-  const gigabytes = (n: number | null) => n === null ? "unavailable" : `${(n / 1024 ** 3).toFixed(1)} GB`;
-  const count = (n: number | null | undefined) => n == null ? "unavailable" : n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M` : n >= 1_000 ? `${(n / 1_000).toFixed(1).replace(/\.0$/, "")}K` : String(Math.round(n));
-  const percent = (n: number | null) => n === null ? "unavailable" : `${n.toFixed(1)}%`;
-  const rate = (n: number | null) => n === null ? "unavailable" : `${bytes(n)}/s`;
-  console.log(`Captured ${clean(value.capturedAt)} · uptime ${(value.uptimeSeconds / 3600).toFixed(1)} h · interval ${value.sampleIntervalMs === null ? "first sample" : `${value.sampleIntervalMs} ms`}`);
-  console.log(`CPU ${percent(value.cpu.usagePercent)} · ${value.cpu.logicalCount} logical CPUs · load ${value.cpu.loadAverage?.map(n => n.toFixed(2)).join(" / ") ?? "unavailable"}`);
-  console.log(`Memory ${bytes(value.memory.availableBytes)} ${clean(value.memory.availableKind)} / ${bytes(value.memory.totalBytes)} total · swap ${bytes(value.swap.usedBytes)} used / ${bytes(value.swap.totalBytes)} total`);
-  console.log(`Network received ${bytes(value.network.receivedBytes)} (${rate(value.network.receiveBytesPerSecond)}) · sent ${bytes(value.network.sentBytes)} (${rate(value.network.sendBytesPerSecond)})`);
-  for (const disk of value.disks) console.log(`Disk ${clean(disk.projectId)} · ${gigabytes(disk.availableBytes)} available / ${gigabytes(disk.totalBytes)} total · ${count(disk.availableInodes)} of ${count(disk.totalInodes)} inodes free`);
-  for (const volume of value.volumes ?? []) {
-    if (volume.fullness === null || volume.totalBytes === null || volume.availableBytes === null || volume.totalInodes === null || volume.availableInodes === null) {
-      console.log(`Storage ${clean(volume.label)} · unavailable`); continue;
-    }
-    const bytesFull = volume.totalBytes > 0 ? 1 - volume.availableBytes / volume.totalBytes : 0;
-    const inodesFull = volume.totalInodes > 0 ? 1 - volume.availableInodes / volume.totalInodes : 0;
-    const scarcer = inodesFull >= bytesFull ? "inodes" : "bytes";
-    console.log(`Storage ${clean(volume.label)} · ${Math.round(volume.fullness * 100)}% full (${scarcer}) · ${count(volume.availableInodes)} inodes free · ${Math.round(volume.availableBytes / 1024 ** 3)} GB free`);
-  }
-  for (const session of value.sessions) console.log(`Session ${clean(session.sessionId)} · PID ${session.pid ?? "unavailable"} · CPU ${percent(session.cpuPercent)} · RSS ${bytes(session.rssBytes)} (provider process)`);
-  for (const item of value.unavailable) console.log(`Unavailable ${clean(item.field)}: ${clean(item.reason)}`);
-}
-async function resources(api: ClientApi, options: Record<string, string | boolean>) {
-  const abort = new AbortController(), stop = () => abort.abort();
-  process.on("SIGINT", stop); process.on("SIGTERM", stop);
-  try {
-    do {
-      const value = await api.json<ResourceSnapshot>("/machine/resources", undefined, abort.signal);
-      if (options["--json"]) console.log(JSON.stringify(value, null, options["--watch"] ? undefined : 2));
-      else {
-        if (options["--watch"] && process.stdout.isTTY) process.stdout.write("\x1b[2J\x1b[H");
-        printResources(value);
-      }
-      if (!options["--watch"]) return;
-      await delay(2000, undefined, { signal: abort.signal });
-    } while (!abort.signal.aborted);
-  } catch (error) { if (!abort.signal.aborted) throw error; }
-  finally { process.off("SIGINT", stop); process.off("SIGTERM", stop); }
 }
 
 async function closeSession(api: ClientApi, me: Me, selected: Session, options: Record<string, string | boolean>) {
@@ -492,9 +441,9 @@ async function attach(api: ReturnType<typeof createClientApi>, config: ClientCon
     if (process.stdout.isTTY) process.stdout.write("\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l\x1b[?25h\x1b[0m\r\n");
   }
 }
-const CLIENT_COMMANDS = new Set(["pair", "resume", "monitor", "recover", "projects", "start", "mission", "board", "tui", "decisions", "swarm", "open", "understand", "list", "usage", "cost", "evidence", "fuse", "resources", "close", "sync", "pull", "team", "repo", "add", "new", "routine", "autonomy", "routing", "signal", "halt", "egress", "permissions", "goal", "eval", "duels", "search"]);
+const CLIENT_COMMANDS = new Set(["pair", "resume", "monitor", "recover", "projects", "start", "mission", "board", "tui", "decisions", "swarm", "open", "understand", "list", "usage", "cost", "evidence", "fuse", "resources", "close", "sync", "pull", "team", "repo", "add", "new", "routine", "autonomy", "routing", "signal", "halt", "audit", "egress", "permissions", "goal", "eval", "duels", "search"]);
 export interface ParsedClientArgs { command: string; args: string[]; options: Record<string, string | boolean>; includes: string[] }
-const CLIENT_STRING_OPTIONS = new Set(["--client-config", "--project", "--workspace", "--title", "--token-file", "--machine", "--access-id", "--access-secret-file", "--output", "--prd", "--provider", "--setup-json", "--check-json", "--linear-team", "--linear-project", "--handoff", "--request-id", "--pending", "--head", "--processes-stopped", "--identity", "--revision", "--file", "--relationship", "--delivery", "--source", "--repository", "--base-branch", "--merge-method", "--teamwork", "--permissions", "--permission-scope", "--permission-limit", "--role", "--autonomy", "--profile", "--run", "--by", "--sources", "--days", "--judge", "--pairs", "--judge-minutes", "--member", "--issue", "--commit", "--at", "--reason", "--withdraw", "--goal", "--mission", "--kind", "--task", "--since", "--direction", "--note", "--set", "--limit", "--before", "--after", "--version", "--evaluator", "--routing", "--routing-value", "--routing-contributor", "--routing-points", ...PILOT_OPTIONS]);
+const CLIENT_STRING_OPTIONS = new Set(["--client-config", "--project", "--workspace", "--title", "--token-file", "--machine", "--access-id", "--access-secret-file", "--output", "--prd", "--provider", "--setup-json", "--check-json", "--linear-team", "--linear-project", "--handoff", "--request-id", "--pending", "--head", "--processes-stopped", "--identity", "--revision", "--file", "--relationship", "--delivery", "--source", "--repository", "--base-branch", "--merge-method", "--teamwork", "--permissions", "--permission-scope", "--permission-limit", "--role", "--autonomy", "--profile", "--run", "--by", "--sources", "--days", "--judge", "--pairs", "--judge-minutes", "--member", "--issue", "--commit", "--at", "--reason", "--withdraw", "--goal", "--mission", "--kind", "--task", "--since", "--direction", "--note", "--set", "--limit", "--before", "--after", "--version", "--evaluator", "--routing", "--routing-value", "--routing-contributor", "--routing-points", "--restore-id", "--confirm", "--reasons", ...PILOT_OPTIONS]);
 const CLIENT_BOOLEAN_OPTIONS = new Set(["--pilot", "--detach", "--host", "--json", "--local-ui", "--takeover", "--laptop", "--cloud", "--stop", "--status", "--apply", "--force", "--watch", "--yes", "--logs", "--board", "--all", "--clear-direction", "--wrong", "--rejected", "--raised", "--keep-paused", "--no-mouse", "--public"]);
 export function clientCommandCandidate(args: readonly string[]): string | undefined {
   for (let index = 0; index < args.length; index++) {
@@ -538,7 +487,7 @@ export function parseClientArgs(argv: string[]): ParsedClientArgs {
   if (options["--yes"] && command !== "close" && command !== "new") throw new Error("--yes applies to infinite close and infinite new");
   if (options["--public"] && command !== "new") throw new Error("--public applies to infinite new");
   if (options["--logs"] && command !== "team") throw new Error("--logs applies to infinite team status or infinite team watch");
-  if (options["--logs"] && options["--json"]) throw new Error("Use either --logs or --json"); if (options["--board"] && (command !== "team" || options["--logs"] || options["--json"])) throw new Error(command !== "team" ? "--board applies to infinite team watch" : options["--logs"] ? "Use either --board or --logs" : "Use either --board or --json");
+  if (options["--logs"] && options["--json"]) throw new Error("Use either --logs or --json"); if (options["--board"] && !((command === "team" && !options["--logs"] && !options["--json"]) || (command === "mission" && positional[0] === "watch"))) throw new Error(command === "team" ? (options["--logs"] ? "Use either --board or --logs" : "Use either --board or --json") : "--board applies to infinite team watch or infinite mission watch");
   if (command === "resources" && positional.length) throw new Error("infinite resources takes no arguments");
   if (command === "close" && positional.length !== 1) throw new Error("Usage: infinite close SESSION_ID [--yes] [--takeover]");
   assertPilotOptionScope(command, positional[0], options);
@@ -783,9 +732,43 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
     const [positional, nativeArgs] = providers.has(command) ? [[], args] : [args, []];
     const path = resolve(String(options["--client-config"] ?? process.env.INFINITE_CLIENT_CONFIG ?? join(homedir(), ".config/infinite/client.json")));
     if (command === "list" && !existsSync(path) && !options["--client-config"] && !process.env.INFINITE_CLIENT_CONFIG) return false;
-    const config = command === "pair" ? await pairingConfig(positional, options) : loadConfig(path);
-    const api = createClientApi(config);
-    transport = api.transport;
+    let config = command === "pair" ? await pairingConfig(positional, options) : loadConfig(path);
+    let current = createClientApi(config);
+    let attemptedV2Upgrade = false;
+    transport = current.transport;
+    const api: ReturnType<typeof createClientApi> = {
+      get clientId() { return current.clientId; },
+      get transport() { return current.transport; },
+      request: (...reqArgs) => current.request(...reqArgs),
+      json: async <T>(reqPath: string, body?: unknown, signal?: AbortSignal, headers?: Record<string, string>, method?: string, timeoutMs?: number): Promise<T> => {
+        const result = await current.json<T>(reqPath, body, signal, headers, method, timeoutMs);
+        if (command !== "pair" && !attemptedV2Upgrade && reqPath === "/me" && config.relay && config.token && result && typeof result === "object") {
+          const meRes = result as unknown as Me;
+          if (meRes.capabilities?.remoteProtocolV2) {
+            attemptedV2Upgrade = true;
+            try {
+              const migrated = await upgradeCliRelayConfigToV2({
+                configPath: path,
+                config,
+                api: current,
+                me: meRes,
+                persist: next => writeClientConfig(path, next),
+              });
+              config = migrated.config;
+              current = migrated.api;
+              transport = current.transport;
+            } catch {}
+          }
+        }
+        if (command !== "audit" && reqPath === "/me" && result && typeof result === "object") {
+          const meRes = result as unknown as { role?: "owner" | "controller" | "viewer"; audit?: MeAudit };
+          if (meRes.role) {
+            await verifyCliWitness({ configPath: path, config, api: current, role: meRes.role, audit: meRes.audit }).catch(() => {});
+          }
+        }
+        return result;
+      },
+    };
     if (command === "pair") {
       const me = await api.json<Me>("/me");
       if (!me.terminal?.stream) throw new Error("Upgrade the host before pairing this native CLI");
@@ -793,6 +776,20 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
       if (!me.projects.some(p => p.id === config.projectId)) throw new Error("Unknown project ID");
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       writeClientConfig(path, config);
+      if (config.relay) {
+        try {
+          const migrated = await upgradeCliRelayConfigToV2({
+            configPath: path,
+            config,
+            api: current,
+            me,
+            persist: next => writeClientConfig(path, next),
+          });
+          config = migrated.config;
+          current = migrated.api;
+          transport = current.transport;
+        } catch {}
+      }
       console.log(`Paired ${config.origin} as ${me.role}. Credentials saved privately at ${path}`);
       return true;
     }
@@ -813,6 +810,7 @@ export async function handleClientCommand(argv: string[]): Promise<boolean> {
     if (command === "search") return await handleSearchClientCommand(positional, options, api);
     if (command === "signal") return await handleSignalClientCommand(positional, options, api);
     if (command === "halt") return await handleHaltClientCommand(positional, options, api);
+    if (command === "audit") return await handleAuditClientCommand(positional, options, api, path, config);
     if (command === "egress") return await handleEgressClientCommand(positional, options, api);
     if (command === "goal" && ["record", "verdicts", "relay"].includes(positional[0]!) && !START_OPTIONS.goal.some(name => name in options)) return await handleGoalClientCommand(positional, options, api);
     if (command === "goal") return await handleGoalControlCommand(positional, options, api, (groups, id) => resolveMissionProject(groups, id, process.cwd(), directory => boundTeamProject(config, path, directory)));

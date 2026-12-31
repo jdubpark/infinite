@@ -25,6 +25,14 @@ public enum JSON: Codable, Sendable, Equatable {
     public subscript(_ key: String) -> JSON { if case .object(let value) = self { return value[key] ?? .null }; return .null }
     public var string: String { if case .string(let value) = self { return value }; return "" }
     public var number: Double? { if case .number(let value) = self { return value }; return nil }
+    public var exactNonNegativeInt: Int? {
+        guard case .number(let value) = self,
+              value.isFinite,
+              value >= 0,
+              value <= 9_007_199_254_740_991,
+              let exact = Int(exactly: value) else { return nil }
+        return exact
+    }
     public var int: Int { number.flatMap { $0.isFinite && abs($0) < Double(Int.max) ? Int($0) : nil } ?? 0 }
     public var bool: Bool { if case .bool(let value) = self { return value }; return false }
     public var array: [JSON] { if case .array(let value) = self { return value }; return [] }

@@ -2,17 +2,7 @@ import { OUTCOME_KINDS, upgradeOutcomeProjector } from "./outcome-events.js";
 import type { AssignmentTreatment } from "./outcome-attribution.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import type { EvidenceDb, EvidenceModule, EvidenceTx } from "./evidence/types.js";
-import type {
-  Coverage,
-  Disposition,
-  Exclusion,
-  Flag,
-  LandingMethod,
-  Level,
-  RowState,
-  ScanGap,
-  ScanPoint,
-} from "./outcome-rules.js";
+import type { Coverage, Disposition, Exclusion, Flag, LandingMethod, Level, RowState, ScanGap, ScanPoint } from "./outcome-rules.js";
 import type { ReplacementCause, RunSummaryCounts } from "./run-events.js";
 import type { TeamTask } from "./team-types.js";
 import type { Identity, RoutingEvidenceRow } from "./routing-types.js";
@@ -1067,6 +1057,10 @@ export function writeSignal(tx: EvidenceTx, row: SignalRow): void {
 }
 
 export function projectLandings(db: EvidenceDb, projectRef: string, since: string): SignalRow[] {
+  return readProjectLandings(db, projectRef, since).signals;
+}
+
+export function readProjectLandings(db: EvidenceDb, projectRef: string, since: string) {
   return readSignalRows(
     db,
     "SELECT outcome_signals.* FROM outcome_signals JOIN run_summaries ON run_summaries.run_id=outcome_signals.run_id "
@@ -1074,7 +1068,7 @@ export function projectLandings(db: EvidenceDb, projectRef: string, since: strin
     + "AND outcome_signals.at>=? ORDER BY outcome_signals.at, outcome_signals.signal_id",
     projectRef,
     since,
-  ).signals;
+  );
 }
 
 export function readScanState(db: EvidenceDb, projectRef: string): ScanState | undefined {

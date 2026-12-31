@@ -1,6 +1,6 @@
 import { isBuiltInProvider, PROVIDER_NAMES, type Attention, type Prompt, type SessionProvider } from "@infinite/attention";
 import { publicAttention, type Manager } from "./manager.js";
-import type { PushSender, PushStore } from "./push.js";
+import type { PushMessage, PushSender, PushStore, PushTarget } from "./push.js";
 import type { FuseService, FuseInterrupt } from "./fuse/service.js";
 import type { SpriteAlert, SpriteAlertFeed } from "./sprites/alerts.js";
 import type { MainCheckNotice, MainCheckService } from "./main-check.js";
@@ -141,17 +141,20 @@ export class Notifier {
     const mainCheckDue = this.mainCheckEvents();
     const spriteDue = this.spriteEvents();
     if (!due.length && !lifecycle.length && !storageDue.length && !fuseDue.length && !mainCheckDue.length && !spriteDue.length) return;
-    const devices = this.store.list();
-    if (!devices.length) return;
+    const targets = this.store.targets();
+    if (!targets.length) return;
+    const sentTo: PushTarget[] = [];
+    const fan = <T, M extends PushMessage>(items: readonly T[], build: (item: T, to: string) => M): M[] =>
+      items.flatMap((item) => targets.map((target) => { sentTo.push(target); return build(item, target.token); }));
     const messages = [
-      ...spriteDue.flatMap((item) => devices.map((d) => this.spriteMessage(item.alert, d.token))),
-      ...due.flatMap((row) => devices.map((d) => this.message(row, d.token))),
-      ...lifecycle.flatMap((item) => devices.map((d) => this.lifecycleMessage(item, d.token))),
-      ...storageDue.flatMap((item) => devices.map((d) => this.storageMessage(item, d.token))),
-      ...mainCheckDue.flatMap((item) => devices.map((d) => this.mainCheckMessage(item, d.token))),
-      ...fuseDue.flatMap((item) => devices.map((d) => this.fuseMessage(item, d.token))),
+      ...fan(spriteDue, (item, to) => this.spriteMessage(item.alert, to)),
+      ...fan(due, (row, to) => this.message(row, to)),
+      ...fan(lifecycle, (item, to) => this.lifecycleMessage(item, to)),
+      ...fan(storageDue, (item, to) => this.storageMessage(item, to)),
+      ...fan(mainCheckDue, (item, to) => this.mainCheckMessage(item, to)),
+      ...fan(fuseDue, (item, to) => this.fuseMessage(item, to)),
     ];
-    const mainFirst = messages.length - (mainCheckDue.length + fuseDue.length) * devices.length;
+    const mainFirst = messages.length - (mainCheckDue.length + fuseDue.length) * targets.length;
     let tickets: Awaited<ReturnType<PushSender>>;
     try {
       tickets = await this.sender(messages);
@@ -159,24 +162,28 @@ export class Notifier {
       console.warn(`push: sender failed (${(error as Error).name})`);
       return;
     }
-    const spriteDelivered = spriteDue.filter((_entry, index) => tickets.slice(index * devices.length, (index + 1) * devices.length).some(ticket => ticket?.status === "ok"));
+    const spriteDelivered = spriteDue.filter((_entry, index) => tickets.slice(index * targets.length, (index + 1) * targets.length).some(ticket => ticket?.status === "ok"));
     if (spriteDelivered.length) this.spritePending = this.spritePending.filter(entry => !spriteDelivered.includes(entry));
     mainCheckDue.forEach((item, index) => {
-      const reached = devices.some((_device, device) => tickets[mainFirst + index * devices.length + device]?.status === "ok");
+      const reached = targets.some((_device, device) => tickets[mainFirst + index * targets.length + device]?.status === "ok");
       if (reached) this.mainCheck?.accepted(item.projectId, item.notice, item.outcome);
     });
     if (fuseDue.length) {
-      const first = messages.length - fuseDue.length * devices.length;
+      const first = messages.length - fuseDue.length * targets.length;
       const reached = fuseDue.filter((_item, index) =>
-        devices.some((_device, device) => tickets[first + index * devices.length + device]?.status === "ok"));
+        targets.some((_device, device) => tickets[first + index * targets.length + device]?.status === "ok"));
       if (reached.length) this.fuse?.markAnnounced(reached.map((item) => item.tripId));
       if (reached.length < fuseDue.length) this.fuseRetryAt = this.monotonic() + 60_000;
     }
     const failures = new Set<string>();
+    const pruned = new Set<PushTarget>();
     tickets.forEach((ticket, i) => {
       if (ticket.status !== "error") return;
-      if (ticket.details?.error === "DeviceNotRegistered") this.store.remove(messages[i].to);
-      else failures.add(ticket.details?.error ?? ticket.message ?? "error");
+      if (ticket.details?.error !== "DeviceNotRegistered") { failures.add(ticket.details?.error ?? ticket.message ?? "error"); return; }
+      const target = sentTo[i];
+      if (!target || pruned.has(target)) return;
+      pruned.add(target);
+      try { this.store.removeIfExact(target); } catch {}
     });
     if (failures.size) console.warn(`push: ${[...failures].join(", ")}`);
   }

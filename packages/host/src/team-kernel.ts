@@ -57,7 +57,7 @@ export type TeamKernel = {
   event(stored: Stored, text: string): void;
   record(id: string): Stored;
   enqueue<T>(runId: string, task: () => T | Promise<T>): Promise<T>;
-  operation<T>(stored: Stored, kind: NonNullable<Stored["pending"]>["kind"], perform: (signal: AbortSignal) => Promise<T>, complete: (value: T) => void,
+  operation<T>(stored: Stored, kind: NonNullable<Stored["pending"]>["kind"], perform: (signal: AbortSignal) => Promise<T>, complete: (value: T) => void | (() => void),
     sourceMember?: TeamMember, sourceWorkspace?: "member" | "integration"): void;
   assertRunPath(stored: Stored, path: string, create?: boolean): void;
   assertBudget(run: TeamRun, addingMember?: boolean): void;

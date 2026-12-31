@@ -213,7 +213,7 @@ test("a version 1 store migrates to version 2", () => {
     const versions = reopened.read(db => db.get<{ version: number; read_version: number }>(
       "SELECT version, read_version FROM schema_modules WHERE name='blackboard'",
     ));
-    assert.deepEqual({ ...versions }, { version: 2, read_version: 2 });
+    assert.deepEqual({ ...versions }, { version: 4, read_version: 2 });
     const entryColumns = reopened.read(db => db.all<{ name: string }>("SELECT name FROM pragma_table_info('entries')"));
     assert.ok(entryColumns.some(column => column.name === "supersedes"));
     const scopeColumns = reopened.read(db => db.all<{ name: string }>("SELECT name FROM pragma_table_info('member_scopes')"));
@@ -236,7 +236,7 @@ test("posts are stored once as member claims", () => {
       post(implA, finding("finding-marker")),
       post(implA, handoff("handoff-marker", "a")),
     ];
-    assert.deepEqual(board.ingest(run, implA, posts, []), { result: "stored", stored: 3, dropped: 0, invalid: 0, kept: new Set([0]) });
+    assert.deepEqual(board.ingest(run, implA, posts, []), { result: "stored", stored: 3, dropped: 0, invalid: 0, unresolvedSupersedes: 0, kept: new Set([0]) });
 
     const page = board.list(run.id, { kinds: [...MEMBER_ENTRY_KINDS] });
     assert.equal(page.entries.length, 3);
@@ -247,7 +247,7 @@ test("posts are stored once as member claims", () => {
     }
     assert.equal(page.entries.find(head => head.kind === "handoff")?.taskId, "a");
 
-    assert.deepEqual(board.ingest(run, implA, posts, []), { result: "stored", stored: 3, dropped: 0, invalid: 0, kept: new Set([0]) });
+    assert.deepEqual(board.ingest(run, implA, posts, []), { result: "stored", stored: 3, dropped: 0, invalid: 0, unresolvedSupersedes: 0, kept: new Set([0]) });
     assert.equal(rowCount(store), 3);
 
     const rows = store.read(db => db.all<Record<string, unknown>>("SELECT * FROM entries"));
@@ -276,7 +276,7 @@ test("a post that does not match its member stores nothing", () => {
       [rev, post(rev, finding("reviewer-without-tools"))],
     ];
     for (const [member, record] of cases) {
-      assert.deepEqual(board.ingest(run, member, [record], []), { result: "stored", stored: 0, dropped: 0, invalid: 1, kept: new Set() });
+      assert.deepEqual(board.ingest(run, member, [record], []), { result: "stored", stored: 0, dropped: 0, invalid: 1, unresolvedSupersedes: 0, kept: new Set() });
     }
     assert.equal(rowCount(store), 0);
     assert.equal(store.describe().counts["blackboard.invalid"], 6);
@@ -297,10 +297,10 @@ test("the run holds at most 400 member entries", () => {
     assert.equal(board.ingest(run, implA, second, []).stored, 199);
 
     const third = [0, 1, 2].map(index => post(implB, contract(`third-${index}`)));
-    assert.deepEqual(board.ingest(run, implB, third, []), { result: "stored", stored: 1, dropped: 2, invalid: 0, kept: new Set([0]) });
+    assert.deepEqual(board.ingest(run, implB, third, []), { result: "stored", stored: 1, dropped: 2, invalid: 0, unresolvedSupersedes: 0, kept: new Set([0]) });
     assert.equal(store.describe().counts["blackboard.dropped"], 2);
     assert.equal(rowCount(store, run.id), 8 + 50 + 400);
-    assert.deepEqual(board.ingest(run, implB, [post(implB, contract("fourth"))], []), { result: "stored", stored: 0, dropped: 1, invalid: 0, kept: new Set() });
+    assert.deepEqual(board.ingest(run, implB, [post(implB, contract("fourth"))], []), { result: "stored", stored: 0, dropped: 1, invalid: 0, unresolvedSupersedes: 0, kept: new Set() });
   });
 });
 
@@ -420,7 +420,7 @@ test("a failed ingest holds the run", () => {
     const blocker = new DatabaseSync(f.path);
     try {
       blocker.exec("BEGIN IMMEDIATE");
-      assert.deepEqual(board.ingest(run, implA, [record], []), { result: "failed", stored: 0, dropped: 0, invalid: 0 });
+      assert.deepEqual(board.ingest(run, implA, [record], []), { result: "failed", stored: 0, dropped: 0, invalid: 0, unresolvedSupersedes: 0 });
     } finally {
       blocker.exec("ROLLBACK");
       blocker.close();
@@ -428,7 +428,7 @@ test("a failed ingest holds the run", () => {
     assert.equal(rowCount(store), 0);
 
     clock += 59_000;
-    assert.deepEqual(board.ingest(run, implA, [record], []), { result: "held", stored: 0, dropped: 0, invalid: 0 });
+    assert.deepEqual(board.ingest(run, implA, [record], []), { result: "held", stored: 0, dropped: 0, invalid: 0, unresolvedSupersedes: 0 });
     assert.equal(rowCount(store), 0);
 
     clock += 2_000;
@@ -517,7 +517,7 @@ test("the store reports which posts it holds", () => {
     const overLimit = atSeq(post(implA, contract("over-limit")), 14);
     assert.deepEqual(
       board.ingest(run, implA, [fresh, stored, wrongBinding, overLimit], []),
-      { result: "stored", stored: 2, dropped: 1, invalid: 1, kept: new Set([11, 12]) },
+      { result: "stored", stored: 2, dropped: 1, invalid: 1, unresolvedSupersedes: 0, kept: new Set([11, 12]) },
     );
   });
 

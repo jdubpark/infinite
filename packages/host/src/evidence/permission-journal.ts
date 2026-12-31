@@ -11,6 +11,9 @@ import {
 } from "../permission-policy.js";
 import { canonicalJson } from "./crypto.js";
 import { raisedRepeatCount } from "./permission-repeat-count.js";
+import {
+  deliveryInput, deliveryOf, migrateDeliveryAttempts, type AppendPermissionDeliveryInput, type DeliveryRow, type PermissionDelivery,
+} from "./permission-delivery-rows.js";
 import type { EvidenceDb, EvidenceModule, EvidenceTx } from "./types.js";
 import { EvidenceStore } from "./store.js";
 
@@ -80,13 +83,7 @@ export type PermissionDecisionQuery = {
   limit?: number;
 };
 
-export type PermissionDelivery = {
-  seq: number;
-  decisionId: string;
-  at: string;
-  kind: "intent" | "receipt" | "refusal" | "uncertain" | "stale";
-  detail?: string;
-};
+export type { AppendPermissionDeliveryInput, PermissionDelivery } from "./permission-delivery-rows.js";
 
 export type PermissionRateQuery = {
   scope: "session" | "task" | "workspace" | "host";
@@ -212,10 +209,11 @@ type ControlRow = {
 
 export const permissionJournalModule: EvidenceModule = {
   name: MODULE,
-  version: 2,
+  version: 3,
   readVersion: 1,
   migrate(tx: EvidenceTx, from: number) {
     if (from < 1) migrateDecisions(tx);
+    if (from < 3) migrateDeliveryAttempts(tx, DELIVERIES);
     if (from < 2) {
       tx.exec(
         `CREATE TABLE IF NOT EXISTS ${MARKS} (`
@@ -269,6 +267,8 @@ export class PermissionJournal {
       throw new TypeError("The permission-journal evidence module must be registered and ready.");
     }
   }
+
+  get evidenceStore(): EvidenceStore { return this.store; }
 
   appendDecision(input: PermissionDecision): void {
     const decision = normalizeDecision(input);
@@ -347,31 +347,22 @@ export class PermissionJournal {
     });
   }
 
-  appendDelivery(input: {
-    decisionId: string;
-    at: string;
-    kind: PermissionDelivery["kind"];
-    detail?: string;
-  }): void {
-    assertPlainObject(input, "A delivery event is required.");
-    assertOnlyKeys(input, ["decisionId", "at", "kind", "detail"]);
-    const decisionId = requiredString(input.decisionId, "decisionId");
-    const at = requiredTimestamp(input.at, "at");
-    const kinds = ["intent", "receipt", "refusal", "uncertain", "stale"] as const;
-    if (!kinds.includes(input.kind)) throw new TypeError("A delivery event kind is invalid.");
-    if (input.detail !== undefined && typeof input.detail !== "string") {
-      throw new TypeError("A delivery detail must be text.");
+  appendDeliveryInTx(tx: EvidenceTx, input: AppendPermissionDeliveryInput): number {
+    const event = deliveryInput(input);
+    if (!tx.get(`SELECT id FROM ${DECISIONS} WHERE id=?`, event.decisionId)) {
+      throw new TypeError("A delivery event must link to a stored decision.");
     }
-    this.store.write(tx => {
-      if (!tx.get(`SELECT id FROM ${DECISIONS} WHERE id=?`, decisionId)) {
-        throw new TypeError("A delivery event must link to a stored decision.");
-      }
-      const seq = nextSequence(tx);
-      tx.run(
-        `INSERT INTO ${DELIVERIES} (seq,decision_id,at,kind,detail) VALUES (?,?,?,?,?)`,
-        seq, decisionId, at, input.kind, input.detail ?? null,
-      );
-    });
+    const seq = nextSequence(tx);
+    tx.run(
+      `INSERT INTO ${DELIVERIES} (seq,decision_id,request_id,attempt,at,kind,detail) VALUES (?,?,?,?,?,?,?)`,
+      seq, event.decisionId, event.requestId ?? null, event.attempt ?? null, event.at, event.kind, event.detail ?? null,
+    );
+    return seq;
+  }
+
+  appendDelivery(input: AppendPermissionDeliveryInput, onTx?: (tx: EvidenceTx) => void): void {
+    deliveryInput(input);
+    this.store.write(tx => { this.appendDeliveryInTx(tx, input); onTx?.(tx); });
   }
 
   reopen(input: { decisionId: string; at: string; by: string }): void {
@@ -447,15 +438,8 @@ export class PermissionJournal {
 
   deliveries(decisionId: string): PermissionDelivery[] {
     requiredString(decisionId, "decisionId");
-    return this.store.read(db => db.all<{
-      seq: number; decision_id: string; at: string; kind: PermissionDelivery["kind"]; detail: string | null;
-    }>(`SELECT * FROM ${DELIVERIES} WHERE decision_id=? ORDER BY seq`, decisionId).map(row => ({
-      seq: row.seq,
-      decisionId: row.decision_id,
-      at: row.at,
-      kind: row.kind,
-      ...(row.detail === null ? {} : { detail: row.detail }),
-    })));
+    return this.store.read(db => db.all<DeliveryRow>(`SELECT * FROM ${DELIVERIES} WHERE decision_id=? ORDER BY seq`, decisionId)
+      .map(deliveryOf));
   }
 
   taskVerdicts(taskId: string) {
@@ -1072,7 +1056,7 @@ function logEntries(db: EvidenceDb, rows: DecisionRow[]): PermissionLogEntry[] {
     }
     return byDecision;
   };
-  const deliveries = linked<{ seq: number; decision_id: string; at: string; kind: PermissionDelivery["kind"]; detail: string | null }>(DELIVERIES);
+  const deliveries = linked<DeliveryRow>(DELIVERIES);
   const marks = linked<MarkRow>(MARKS);
   const controls = linked<{ decision_id: string; kind: "reopen" | "close"; at: string; reason: string | null }>(
     CONTROLS, " AND kind IN ('reopen','close')",
@@ -1088,13 +1072,7 @@ function logEntries(db: EvidenceDb, rows: DecisionRow[]): PermissionLogEntry[] {
       raised: row.raised === 1,
       durationMs: row.duration_ms,
       ...(rejectState === undefined ? {} : { rejectState }),
-      deliveries: (deliveries.get(row.id) ?? []).map(event => ({
-        seq: event.seq,
-        decisionId: event.decision_id,
-        at: event.at,
-        kind: event.kind,
-        ...(event.detail === null ? {} : { detail: event.detail }),
-      })),
+      deliveries: (deliveries.get(row.id) ?? []).map(deliveryOf),
       marks: (marks.get(row.id) ?? []).map(mark => hydrateMark(db, mark)),
       controls: (controls.get(row.id) ?? []).map(control => ({
         kind: control.kind,

@@ -23,6 +23,10 @@ struct HaltBanners: View {
             case .projects(let ids): return halt.projects(covering: ids)
             }
         }()
+        if let witness = app.auditWitness, witness.isAlarmed || witness.restorePrompt != nil || witness.restoreNotice != nil {
+            AuditAlarmBanner(app: app, witness: witness)
+                .id(app.connectionGeneration)
+        }
         if halt.holdsHost || !projects.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 switch halt.state {

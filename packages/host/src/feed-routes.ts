@@ -6,11 +6,13 @@ import {
 import { AnswerUnconfirmed, deliverSessionAnswer, externalSession } from "./decision-answer.js";
 import type { CmuxSessions } from "./cmux/index.js";
 import { FeedEngine, type FeedControls } from "./feed-engine.js";
-import { FeedProjector } from "./feed-projector.js";
+import { FeedProjector, type FeedAuthorityDeps } from "./feed-projector.js";
 import { createFeedRunner, feedKeyCheck } from "./feed-runner.js";
 import { FeedError, type FeedStore } from "./feed-store.js";
 import type { FuseService } from "./fuse/service.js";
 import type { HaltService } from "./halt/service.js";
+import type { EvidenceStore } from "./evidence/store.js";
+import type { WorkChangeBus } from "./work-change-bus.js";
 import type { Manager } from "./manager.js";
 import type { InputControl, Role } from "./types.js";
 
@@ -21,8 +23,11 @@ interface Dependencies extends FeedControls {
   store: FeedStore;
   halt: HaltService;
   fuse: FuseService;
+  changeBus?: WorkChangeBus;
+  evidence?: EvidenceStore;
   requireRole(roles: Role[]): RequestHandler;
   inputAuthority(id: string, response: Response): Promise<InputControl>;
+  authority?: FeedAuthorityDeps;
 }
 
 const requestId = z.uuid();
@@ -70,11 +75,12 @@ const spaceAction = z.discriminatedUnion("action", [
 ]);
 const role = (res: Response) => z.enum(["owner", "controller", "viewer"]).parse(res.locals.role);
 
+
 export function createFeedSubsystem(deps: Dependencies) {
   const { store } = deps;
   const projector = new FeedProjector(store, deps, feedKeyCheck(deps.config.feed));
   const runner = createFeedRunner(deps.config);
-  const feed = new FeedEngine({ ...deps, host: deps, projector, runner });
+  const feed = new FeedEngine({ ...deps, host: deps, projector, runner, cmuxEnabled: Boolean(deps.cmux) });
   let closing: Promise<void> | undefined;
   const router = Router();
   const mutate = deps.requireRole(["owner", "controller"]);
@@ -134,8 +140,17 @@ export function createFeedSubsystem(deps: Dependencies) {
     res.json(await feed.updateArenaConfig(role(res), arena.parse(req.body))));
   router.post("/notifications/read", mutate, async (req, res) =>
     res.json(await feed.markNotificationsRead(role(res), read.parse(req.body))));
-  const errors: ErrorRequestHandler = (error, _req, res, next) => {
-    if (error instanceof FeedError || error instanceof AnswerUnconfirmed) return res.status(error.status).json({ code: error.code, error: error.message });
+  const errors: ErrorRequestHandler = (error, req, res, next) => {
+    if (error instanceof FeedError || error instanceof AnswerUnconfirmed) {
+      const opId = error.code === "request-conflict" && typeof req.body?.requestId === "string"
+        ? req.body.requestId.toLowerCase()
+        : undefined;
+      return res.status(error.status).json({
+        code: error.code,
+        ...(opId ? { operationId: opId } : {}),
+        error: error.message,
+      });
+    }
     next(error);
   };
   router.use(errors);

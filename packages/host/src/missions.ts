@@ -31,8 +31,11 @@ import { missionDecisionQueueCandidates } from "./decision-queue.js";
 import { projectMissionSource } from "./mission-progress.js";
 import { MissionReview, type MissionReviewRecord, type ReviewDirection, type ReviewForwardOp } from "./mission-review.js";
 import { CoordinatorContextReadTracker, readSessionPromptContext, sameRealPath, reconcileDeliveredUnapplied, returnConsumedMessages, selectCoordinatorContinuation, settleCoordinatorReport, settleUnappliedConsumed, type DeliveredUnappliedBatch } from "./mission-coordinator.js";
+import { lookupSealedEntityOperation, matchOrMigrateSealedReceipt, putSealedReceipt, type SealedReceiptEntry } from "./operation-receipt-helpers.js";
+import { dispatchPostCommitListeners, publishMissionPostCommit, wireMissionChangeBus, type WorkChangeBus } from "./work-change-wiring.js";
 
 export type ProjectGroupLookup = { get(id: string): ProjectGroup };
+export type MissionAuthorize = () => void | (() => void) | Promise<void | (() => void)>;
 
 type Action = { requestId: string; revision: number };
 type Attempt = { memberId: string; sessionId: string; revision: number; prompt: string; cursor: number; stopRequestId: string; status: "queued" | "running" | "reported" | "stopped"; report?: RecordedMissionReport; startedAt?: string;
@@ -55,7 +58,7 @@ type Stored = {
   mission: Mission;
   fingerprint: string;
   requestFingerprints?: string[];
-  receipts: Record<string, string>;
+  receipts: Record<string, SealedReceiptEntry>;
   ownerHalt?: { haltId: string; revision: number; token: string; children: string[] };
   haltSettlements?: { teamId: string; token: string }[];
   folder: string;
@@ -128,12 +131,9 @@ export class MissionService {
   private readonly queues = new KeyedQueue();
   private readonly pendingCreates = new PendingCreates();
   private readonly activeTicks = new Set<Promise<unknown>>();
-  private timer?: NodeJS.Timeout;
-  private closed = false;
-  private tickQueued = false;
-  private usage?: UsageService;
+  private timer?: NodeJS.Timeout; private closed = false; private tickQueued = false;
+  private usage?: UsageService; private fuse?: FuseGate; private changeBus?: WorkChangeBus; private unsubscribeBus?: () => void;
   private readonly listeners = new Set<(mission: Mission) => void>();
-  private fuse?: FuseGate;
   private readonly review = new MissionReview<Stored>((service => ({ get records() { return service.records; }, get teams() { return service.teams; },
     enqueue: (id, task) => service.enqueue(id, task), save: stored => service.save(stored), event: (stored, text) => service.event(stored, text),
     follow: (subtask, team) => Object.assign(subtask, { status: subtaskStatus(team.status), teamStatus: team.status }), held: projectId => service.held(projectId), steeringFull,
@@ -173,8 +173,10 @@ export class MissionService {
     });
     this.review.connect(this.teams.useMissionReviews(this.review));
   }
-  useUsage(service: UsageService) { this.usage = service; }
-  useFuse(fuse: FuseGate) { this.fuse = fuse; }
+  useUsage(service: UsageService) { this.usage = service; } useFuse(fuse: FuseGate) { this.fuse = fuse; }
+  useChangeBus(bus: WorkChangeBus) { this.changeBus = bus; this.unsubscribeBus?.(); this.unsubscribeBus = wireMissionChangeBus(bus, id => this.records.has(id), () => this.records.keys(), id => { if (this.closed) return; const run = this.enqueue(id, async () => { const s = this.records.get(id); if (s && !this.closed) try { await this.step(s); } catch {} }).finally(() => { this.activeTicks.delete(run); }); this.activeTicks.add(run); }); }
+  lookupOperation(id: string, operationId: string, expectedDigest?: string, callerSubject?: string, callerRole?: string, mode?: "lookup" | "mutation") { const s = this.records.get(id); return lookupSealedEntityOperation({ targetKind: "mission", targetId: id, operationId, expectedDigest, callerSubject, callerRole, mode, record: s ? { id: s.mission.id, revision: s.mission.revision, createdAt: s.mission.createdAt, updatedAt: s.mission.updatedAt, fingerprint: s.fingerprint, receipts: s.receipts } : undefined }); }
+  findOperationTarget(opId: string) { const k = opId.toLowerCase(); for (const [id, s] of this.records) if (id.toLowerCase() === k || Object.keys(s.receipts ?? {}).some(r => r.toLowerCase() === k)) return { kind: "mission" as const, id: id.toLowerCase() }; return undefined; }
   hasRecordFile(id: string) {
     if (!/^[a-f0-9-]{36}$/i.test(id)) return false;
     try { lstatSync(join(this.directory, `${id}.sealed`)); return true; }
@@ -212,9 +214,8 @@ export class MissionService {
     mission.updatedAt = now();
     writeSealed(join(this.directory, `${mission.id}.sealed`), this.key, `mission:${mission.id}`, stored);
     this.saved.set(mission.id, digest(stored));
-    for (const listener of [...this.listeners]) {
-      try { listener(structuredClone(mission)); } catch { }
-    }
+    dispatchPostCommitListeners(this.listeners, mission);
+    publishMissionPostCommit(this.changeBus, mission);
   }
   private settleClock(stored: Stored) {
     const mission = stored.mission;
@@ -286,11 +287,19 @@ export class MissionService {
       return ids;
     } catch { return undefined; }
   }
-  create(input: CreateMission, originalInput?: CreateMission, origin?: MissionOrigin, authorize?: () => void) {
+  private async withAuth<T>(authorize: MissionAuthorize | undefined, run: () => T | Promise<T>): Promise<T> { const release = await authorize?.(); try { return await run(); } finally { if (typeof release === "function") release(); } }
+  private withActionAuth<T>(stored: Stored, action: string, body: Action & object, authorize: MissionAuthorize | undefined, run: () => T): Promise<T | Mission> {
+    return this.withAuth(authorize, () => {
+      if (matchOrMigrateSealedReceipt(stored.receipts, body.requestId, receiptDigest({ action, ...body }), action, stored.mission.revision, "This request ID belongs to a different mission action.", () => this.save(stored))) {
+        return this.view(stored);
+      }
+      return run();
+    });
+  }
+  create(input: CreateMission, originalInput?: CreateMission, origin?: MissionOrigin, authorize?: MissionAuthorize) {
     const request = createMissionSchema.parse(input);
     const originalFingerprint = originalInput && digest(createMissionSchema.parse(originalInput));
-    return this.pendingCreates.track(request.requestId, () => this.pendingProjectIds(request), this.enqueue(request.requestId, () => {
-      authorize?.();
+    return this.pendingCreates.track(request.requestId, () => this.pendingProjectIds(request), this.enqueue(request.requestId, () => this.withAuth(authorize, () => {
       const replayed = this.replayCreate(request);
       if (replayed) return replayed;
       const fingerprint = digest(request);
@@ -335,10 +344,10 @@ export class MissionService {
         ? `Mission started by intake from ${origin.identifier}: ${origin.rule}. The coordinator will inspect the repositories and dispatch subtasks.`
         : "Mission approved. The coordinator will inspect the repositories and dispatch subtasks.");
       for (const text of checkoutEvents) this.event(stored, text);
-      this.records.set(stored.mission.id, stored);
+      this.records.set(stored.mission.id, stored); putSealedReceipt(stored.receipts, stored.mission.id, { digest: fingerprint, action: "create", revision: 1, at: createdAt, pinned: true });
       try { this.save(stored); } catch (error) { if (!(error instanceof SealedDirectorySyncError)) { this.records.delete(stored.mission.id); this.saved.delete(stored.mission.id); } throw error; }
       return this.view(stored);
-    }));
+    })));
   }
   private missionFolder(id: string, repos: MissionPromptRepo[]) {
     const workspaceDir = this.config.teams!.workspaceDir;
@@ -352,29 +361,18 @@ export class MissionService {
     return folder;
   }
 
-  private authorizeAndCheckReplay(stored: Stored, action: string, body: Action & object, authorize?: () => void) {
-    authorize?.();
-    const prior = stored.receipts[body.requestId];
-    if (!prior) return false;
-    if (prior !== receiptDigest({ action, ...body })) throw new TeamError(409, "request-conflict", "This request ID belongs to a different mission action.");
-    return true;
-  }
   private admit(stored: Stored, action: string, body: Action & object) {
     if (body.revision !== stored.mission.revision) throw new TeamError(409, "stale-mission-revision", "The mission changed. Refresh it before sending this action.");
-    stored.receipts[body.requestId] = receiptDigest({ action, ...body });
     stored.mission.revision++;
+    putSealedReceipt(stored.receipts, body.requestId, { digest: receiptDigest({ action, ...body }), action, revision: stored.mission.revision, at: now() });
   }
-  pause(id: string, input: Action, reason?: string, source?: MissionInputSource, authorize?: () => void) {
-    const body = { ...missionActionSchema.parse(input), ...(reason === undefined ? {} : { reason }), ...(source === undefined ? {} : { source }) };
-    return this.action(id, "pause", body, authorize);
-  }
-  resume(id: string, input: Action, source?: MissionInputSource, authorize?: () => void) { return this.action(id, "resume", { ...missionActionSchema.parse(input), ...(source === undefined ? {} : { source }) }, authorize); }
-  cancel(id: string, input: Action, source?: MissionInputSource, authorize?: () => void) { return this.action(id, "cancel", { ...missionActionSchema.parse(input), ...(source === undefined ? {} : { source }) }, authorize); }
-  extend(id: string, input: { requestId: string; revision: number; minutes: number }, authorize?: () => void): ReturnType<MissionService["resume"]> {
+  pause(id: string, input: Action, reason?: string, source?: MissionInputSource, authorize?: MissionAuthorize) { return this.action(id, "pause", { ...missionActionSchema.parse(input), ...(reason === undefined ? {} : { reason }), ...(source === undefined ? {} : { source }) }, authorize); }
+  resume(id: string, input: Action, source?: MissionInputSource, authorize?: MissionAuthorize) { return this.action(id, "resume", { ...missionActionSchema.parse(input), ...(source === undefined ? {} : { source }) }, authorize); }
+  cancel(id: string, input: Action, source?: MissionInputSource, authorize?: MissionAuthorize) { return this.action(id, "cancel", { ...missionActionSchema.parse(input), ...(source === undefined ? {} : { source }) }, authorize); }
+  extend(id: string, input: { requestId: string; revision: number; minutes: number }, authorize?: MissionAuthorize): ReturnType<MissionService["resume"]> {
     const body = missionExtendSchema.parse(input);
-    return this.enqueue(id, () => {
+    return this.enqueue(id, () => this.withActionAuth(this.record(id), "extend", body, authorize, () => {
       const stored = this.record(id), mission = stored.mission;
-      if (this.authorizeAndCheckReplay(stored, "extend", body, authorize)) return this.view(stored);
       const deadlineBlocked = mission.status === "blocked" && mission.stopReason === "deadline";
       if (!(live.has(mission.status) || mission.status === "paused" || deadlineBlocked))
         throw new TeamError(409, "mission-not-extendable", "Only a running mission, or one stopped by its time limit, can be extended.");
@@ -397,13 +395,12 @@ export class MissionService {
       }
       this.event(stored, `The owner extended the time limit by ${body.minutes} minutes; the mission now stops at ${utcMinute(mission.deadlineAt)}.`);
       this.save(stored); return this.view(stored);
-    });
+    }));
   }
-  private action(id: string, action: "pause" | "resume" | "cancel", body: Action & { reason?: string; source?: MissionInputSource }, authorize?: () => void) {
+  private action(id: string, action: "pause" | "resume" | "cancel", body: Action & { reason?: string; source?: MissionInputSource }, authorize?: MissionAuthorize) {
     const reason = body.reason;
-    return this.enqueue(id, () => {
+    return this.enqueue(id, () => this.withActionAuth(this.record(id), action, body, authorize, () => {
       const stored = this.record(id), mission = stored.mission;
-      if (this.authorizeAndCheckReplay(stored, action, body, authorize)) return this.view(stored);
       if (action === "pause" && !live.has(mission.status)) throw new TeamError(409, "mission-not-running", "Only a running mission can be paused.");
       if (action === "resume" && mission.status !== "paused") throw new TeamError(409, "mission-not-paused", "Only a paused mission can resume.");
       if (action === "resume" && typeof body.source === "object" && (stored.ownerHalt || this.fuse?.held?.(mission.repoProjectIds)))
@@ -428,7 +425,7 @@ export class MissionService {
       }
       this.event(stored, action === "pause" && reason ? `Mission paused: ${reason}` : `Mission ${action === "pause" ? "paused" : action === "resume" ? "resumed" : "cancelled"}${body.source ? ` by ${inputSourceLabel(body.source)}` : ""}.`);
       this.save(stored); return this.view(stored);
-    });
+    }));
   }
   haltPause(mark: HaltMark, covers: HaltCovers): Promise<HaltOutcome[]> {
     const task: Promise<HaltOutcome[]> = pauseWithPendingCreates<HaltOutcome>(this.pendingCreates, this.records, covers, id => this.enqueue(id, () => {
@@ -500,11 +497,10 @@ export class MissionService {
     })));
     return outcomes.filter((item): item is HaltOutcome => item !== undefined);
   }
-  steer(id: string, input: Action & { text: string }, source?: MissionInputSource, authorize?: () => void) {
+  steer(id: string, input: Action & { text: string }, source?: MissionInputSource, authorize?: MissionAuthorize) {
     const body = { ...missionTextSchema.parse(input), ...(source === undefined ? {} : { source }) };
-    return this.enqueue(id, () => {
+    return this.enqueue(id, () => this.withActionAuth(this.record(id), "steer", body, authorize, () => {
       const stored = this.record(id), mission = stored.mission;
-      if (this.authorizeAndCheckReplay(stored, "steer", body, authorize)) return this.view(stored);
       if (!live.has(mission.status)) throw new TeamError(409, "mission-not-running", "Resume the mission before sending direction, or start a new mission if it has stopped.");
       if (steeringFull(mission, body.text))
         throw new TeamError(409, "mission-steering-limit", "Start a new mission with consolidated directions.");
@@ -516,14 +512,13 @@ export class MissionService {
         ? "Owner direction recorded from Slack for the coordinator. Subtasks started later include it; the coordinator decides whether to forward it to running ones."
         : "Owner direction recorded for the coordinator. Subtasks started later include it; the coordinator decides whether to forward it to running ones.");
       this.save(stored); return this.view(stored);
-    });
+    }));
   }
   reviewDirection(id: string, direction: ReviewDirection) { return this.review.direct(id, direction); }
-  answer(id: string, decisionId: string, input: Action & { text: string }, source?: MissionInputSource, authorize?: () => void) {
+  answer(id: string, decisionId: string, input: Action & { text: string }, source?: MissionInputSource, authorize?: MissionAuthorize) {
     const body = { ...missionTextSchema.parse(input), ...(source === undefined ? {} : { source }) };
-    return this.enqueue(id, () => {
+    return this.enqueue(id, () => this.withActionAuth(this.record(id), `answer:${decisionId}`, body, authorize, () => {
       const stored = this.record(id), mission = stored.mission;
-      if (this.authorizeAndCheckReplay(stored, `answer:${decisionId}`, body, authorize)) return this.view(stored);
       const decision = mission.decisions.find(item => item.id === decisionId);
       if (!decision) throw new TeamError(404, "decision-not-found", "This decision does not exist.");
       if (decision.answer) throw new TeamError(409, "decision-answered", "This decision already has an answer.");
@@ -548,7 +543,7 @@ export class MissionService {
       }
       this.settle(stored);
       this.save(stored); return this.view(stored);
-    });
+    }));
   }
 
   start() {
@@ -571,7 +566,7 @@ export class MissionService {
     };
     this.timer = setInterval(tick, 500); this.timer.unref(); tick();
   }
-  async close() { this.closed = true; if (this.timer) clearInterval(this.timer); while (this.activeTicks.size > 0) await Promise.allSettled([...this.activeTicks]); await this.queues.drain(); }
+  async close() { this.closed = true; this.unsubscribeBus?.(); this.unsubscribeBus = undefined; if (this.timer) clearInterval(this.timer); while (this.activeTicks.size > 0) await Promise.allSettled([...this.activeTicks]); await this.queues.drain(); }
   async idle() { while (this.activeTicks.size > 0) await Promise.allSettled([...this.activeTicks]); await this.queues.settle(); }
 
   private async step(stored: Stored) {

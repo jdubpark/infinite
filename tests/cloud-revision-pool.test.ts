@@ -72,6 +72,7 @@ receipts = root / "fixture-workspace" / "cloud-check" / "receipts"
 receipts.mkdir(mode=0o700, parents=True, exist_ok=True)
 command = json.dumps(["npm", "run", "check"], separators=(",", ":"))
 guest = {"base": sha, "snapshot": sha, "envelope": sha, "exit": 0, "mode": "npm",
+         "node": "22.23.1", "npm": "10.9.8", "lock": "b" * 64,
          "commandSha256": hashlib.sha256(command.encode()).hexdigest(), "profile": {},
          "machine": "fixture-machine", "engine": "fixture-engine"}
 reported = other if mode in ("barrier-wrong", "barrier-busy", "busy", "busy-once") else runner

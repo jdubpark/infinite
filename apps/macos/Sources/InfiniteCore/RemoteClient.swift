@@ -1,6 +1,11 @@
 import Foundation
 
 public actor RemoteClient {
+    private enum AuthMode: Sendable {
+        case v1(String)
+        case v2(RemoteAuthV2)
+    }
+
     private struct OutboundFrame: Sendable {
         let payload: String
         let completion: CheckedContinuation<Void, Error>?
@@ -18,11 +23,15 @@ public actor RemoteClient {
         let session: URLSession
         let socket: URLSessionWebSocketTask
         var cipher: RemoteCipher
+        var openedResponses: UInt64 = 0
         var pending: [String: CheckedContinuation<JSON, Error>] = [:]
         var deadlines: [String: Task<Void, Never>] = [:]
         var streams: [String: @Sendable (JSON) -> Void] = [:]
         var earlyEvents: [String: [JSON]] = [:]
         var openingStreams: Set<String> = []
+        var eventStreams: [String: @Sendable (JSON) -> Void] = [:]
+        var earlyLiveEvents: [String: [JSON]] = [:]
+        var openingEventStreams: Set<String> = []
         let outboundContinuation: AsyncStream<OutboundFrame>.Continuation
         let receiver: Task<Void, Never>
         let writer: Task<Void, Never>
@@ -55,13 +64,36 @@ public actor RemoteClient {
 
     public let clientID = UUID().uuidString.lowercased()
     private let profile: HostProfile
-    private let token: String
+    private let authMode: AuthMode
+    private let access: RemoteAccessCredentials?
     private var state: ConnectionState = .idle
     private var requestCounter = 0
+    private var operationCorrelationSupported = false
+    private var negotiatedChannelID: UUID?
+    private var onCapabilitiesChanged: (@Sendable (Bool) -> Void)?
 
-    public init(profile: HostProfile, token: String) {
+    public init(profile: HostProfile, token: String, access: RemoteAccessCredentials? = nil) {
         self.profile = profile
-        self.token = token
+        self.authMode = .v1(token)
+        self.access = access
+    }
+
+    public init(profile: HostProfile, auth: RemoteAuthV2, access: RemoteAccessCredentials? = nil) {
+        self.profile = profile
+        self.authMode = .v2(auth)
+        self.access = access
+    }
+
+    public func setOperationCorrelationSupported(_ supported: Bool) {
+        operationCorrelationSupported = supported
+    }
+
+    public func supportsOperationCorrelation() -> Bool {
+        operationCorrelationSupported
+    }
+
+    public func setOnCapabilitiesChanged(_ handler: (@Sendable (Bool) -> Void)?) {
+        onCapabilitiesChanged = handler
     }
 
     public func connect() async throws {
@@ -76,6 +108,8 @@ public actor RemoteClient {
         case .closed:
             throw DesktopError("This connection is closed.")
         case .idle:
+            operationCorrelationSupported = false
+            negotiatedChannelID = nil
             let connecting = ConnectingState()
             let task = Task { try await self.handshake(connecting: connecting) }
             connecting.task = task
@@ -96,7 +130,7 @@ public actor RemoteClient {
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 7 * 24 * 60 * 60
         let session = URLSession(configuration: config)
-        let socket = session.webSocketTask(with: try profile.socketURL())
+        let socket = session.webSocketTask(with: try profile.webSocketRequest(access: access))
         socket.maximumMessageSize = 8 * 1024 * 1024 + 4096
         guard case .connecting(let current) = state, current.id == connecting.id else {
             socket.cancel(with: .goingAway, reason: nil)
@@ -106,19 +140,31 @@ public actor RemoteClient {
         connecting.session = session
         connecting.socket = socket
         socket.resume()
-        let handshake = try RemoteHandshake(token: token, machineID: profile.relayMachineID ?? "")
-        try await socket.send(.string(String(decoding: handshake.hello.data(), as: UTF8.self)))
-        let welcome: JSON = try await withThrowingTaskGroup(of: JSON.self) { group in
-            group.addTask { try await Self.receive(socket) }
-            group.addTask {
-                try await Task.sleep(nanoseconds: 10_000_000_000)
-                socket.cancel(with: .goingAway, reason: nil)
-                throw DesktopError("The server did not authenticate in time.")
+        let cipher: RemoteCipher
+        switch authMode {
+        case .v1(let token):
+            let handshake = try RemoteHandshake(token: token, machineID: profile.relayMachineID ?? "")
+            try await socket.send(.string(String(decoding: handshake.hello.data(), as: UTF8.self)))
+            let welcome = try await Self.receiveWithTimeout(socket)
+            if let refusal = RemoteRefusal.parse(welcome) {
+                throw refusal.desktopError()
             }
-            defer { group.cancelAll() }
-            return try await group.next()!
+            cipher = try handshake.accept(welcome, pinnedMachineID: profile.pinnedMachineID)
+        case .v2(let auth):
+            guard let machineID = (profile.relayMachineID ?? profile.pinnedMachineID)?.lowercased(),
+                  Ed25519KeyValidation.isLowerUUID(machineID) else {
+                throw DesktopError("Remote v2 connections require a pinned machine identifier.", code: "identity-failed")
+            }
+            let handshake = try RemoteHandshakeV2(auth: auth, machineID: machineID)
+            try await socket.send(.string(String(decoding: handshake.hello.data(), as: UTF8.self)))
+            let welcome = try await Self.receiveWithTimeout(socket)
+            if let refusal = RemoteRefusal.parse(welcome) {
+                throw refusal.desktopError()
+            }
+            let accepted = try handshake.accept(welcome)
+            try await socket.send(.string(String(decoding: accepted.auth.data(), as: UTF8.self)))
+            cipher = accepted.cipher
         }
-        let cipher = try handshake.accept(welcome, pinnedMachineID: profile.pinnedMachineID)
         guard case .connecting(let currentAfter) = state, currentAfter.id == connecting.id else {
             socket.cancel(with: .goingAway, reason: nil)
             session.invalidateAndCancel()
@@ -171,6 +217,19 @@ public actor RemoteClient {
         state = .open(channel)
     }
 
+    private static func receiveWithTimeout(_ socket: URLSessionWebSocketTask) async throws -> JSON {
+        try await withThrowingTaskGroup(of: JSON.self) { group in
+            group.addTask { try await Self.receive(socket) }
+            group.addTask {
+                try await Task.sleep(nanoseconds: 10_000_000_000)
+                socket.cancel(with: .goingAway, reason: nil)
+                throw DesktopError("The server did not authenticate in time.")
+            }
+            defer { group.cancelAll() }
+            return try await group.next()!
+        }
+    }
+
     private static func receive(_ socket: URLSessionWebSocketTask) async throws -> JSON {
         switch try await socket.receive() {
         case .string(let string): return try JSON.parse(Data(string.utf8))
@@ -180,7 +239,11 @@ public actor RemoteClient {
 
     private func received(_ frame: JSON, channelID: UUID) throws {
         guard case .open(let channel) = state, channel.id == channelID else { return }
+        if channel.openedResponses == 0, let refusal = RemoteRefusal.parse(frame) {
+            throw refusal.desktopError()
+        }
         let message = try channel.cipher.open(frame)
+        channel.openedResponses += 1
         if message["type"].string == "terminal-event" || message["type"].string == "terminal-closed" {
             let stream = message["streamId"].string
             if let handler = channel.streams[stream] {
@@ -194,7 +257,20 @@ public actor RemoteClient {
             }
             return
         }
-        guard message["type"].string == "response", (100...599).contains(message["status"].int) else {
+        let messageType = message["type"].string
+        if messageType == "events-event" || messageType == "events-resync" || messageType == "events-heartbeat" || messageType == "events-closed" {
+            let stream = message["streamId"].string
+            if let handler = channel.eventStreams[stream] {
+                handler(message)
+                if messageType == "events-closed" { channel.eventStreams.removeValue(forKey: stream) }
+            } else if channel.openingEventStreams.contains(stream) {
+                if messageType != "events-heartbeat", (channel.earlyLiveEvents[stream]?.count ?? 0) < 32 {
+                    channel.earlyLiveEvents[stream, default: []].append(message)
+                }
+            }
+            return
+        }
+        guard messageType == "response", (100...599).contains(message["status"].int) else {
             throw DesktopError("The server sent an invalid response.")
         }
         let id = message["id"].string
@@ -205,6 +281,8 @@ public actor RemoteClient {
         } else {
             channel.openingStreams.remove(id)
             channel.earlyEvents.removeValue(forKey: id)
+            channel.openingEventStreams.remove(id)
+            channel.earlyLiveEvents.removeValue(forKey: id)
             let body = message["body"]
             waiter.resume(throwing: DesktopError(body["error"].string.isEmpty ? "The server refused this request." : body["error"].string, code: body["code"].string, status: message["status"].int))
         }
@@ -218,9 +296,12 @@ public actor RemoteClient {
         requestCounter += 1
         let id = String(requestCounter)
         if fields["type"]?.string == "terminal-open" { channel.openingStreams.insert(id) }
+        if fields["type"]?.string == "events-open" { channel.openingEventStreams.insert(id) }
         var object = fields
         object["id"] = .string(id)
-        object["token"] = .string(token)
+        if case .v1(let token) = authMode {
+            object["token"] = .string(token)
+        }
         let frame = try channel.cipher.seal(.object(object))
         let encoded = String(decoding: try frame.data(), as: UTF8.self)
         let channelID = channel.id
@@ -238,20 +319,97 @@ public actor RemoteClient {
                 let waiter = channel.pending.removeValue(forKey: id)
                 channel.deadlines.removeValue(forKey: id)?.cancel()
                 channel.openingStreams.remove(id)
+                channel.openingEventStreams.remove(id)
+                channel.earlyLiveEvents.removeValue(forKey: id)
                 waiter?.resume(throwing: DesktopError("Connection interrupted. A pending send may have been delivered. Check the session before retrying.", code: "delivery-unknown"))
             }
         }
     }
 
-    public func request(_ path: String, body: JSON? = nil, method: String? = nil, controlID: String? = nil) async throws -> JSON {
+    private func ensureCapabilitiesNegotiated() async throws {
+        try await connect()
+        guard case .open(let channel) = state else {
+            throw DesktopError("The connection is closed.")
+        }
+        if negotiatedChannelID == channel.id { return }
+        let headers: [String: JSON] = ["X-Infinite-Client": .string(clientID)]
+        let fields: [String: JSON] = [
+            "type": .string("request"),
+            "method": .string("GET"),
+            "path": .string("/api/me"),
+            "headers": .object(headers),
+        ]
+        let reply = try await exchange(fields)
+        guard case .open(let currentChannel) = state, currentChannel.id == channel.id else { return }
+        let supported = reply["capabilities"]["operationCorrelation"].int == 1
+        operationCorrelationSupported = supported
+        negotiatedChannelID = channel.id
+        onCapabilitiesChanged?(supported)
+    }
+
+    public func request(_ path: String, body: JSON? = nil, method: String? = nil, controlID: String? = nil, operationID: String? = nil) async throws -> JSON {
         guard path.hasPrefix("/"), !path.hasPrefix("//"), !path.contains("\\"), !path.contains("#") else {
             throw DesktopError("Invalid request path.")
         }
+        if path != "/me", let operationID, !operationID.isEmpty {
+            try await ensureCapabilitiesNegotiated()
+        }
         var headers: [String: JSON] = ["X-Infinite-Client": .string(clientID)]
         if let controlID { headers["X-Infinite-Control"] = .string(controlID) }
+        if operationCorrelationSupported, let operationID, !operationID.isEmpty {
+            headers["X-Infinite-Operation-Id"] = .string(operationID.lowercased())
+        }
         var fields: [String: JSON] = ["type": .string("request"), "method": .string(method ?? (body == nil ? "GET" : "POST")), "path": .string("/api" + path), "headers": .object(headers)]
         if let body { fields["body"] = body }
-        return try await exchange(fields)
+        let reply = try await exchange(fields)
+        if path == "/me", case .open(let channel) = state {
+            let supported = reply["capabilities"]["operationCorrelation"].int == 1
+            operationCorrelationSupported = supported
+            negotiatedChannelID = channel.id
+            onCapabilitiesChanged?(supported)
+        }
+        return reply
+    }
+
+    public func openEvents(
+        version: Int = 2,
+        topics: [String],
+        after: Int = 0,
+        cursors: [String: JSON] = [:],
+        handler: @escaping @Sendable (JSON) -> Void
+    ) async throws -> String {
+        var fields: [String: JSON] = [
+            "type": .string("events-open"),
+            "topics": .array(topics.map { .string($0.lowercased()) }),
+        ]
+        if version >= 2 {
+            fields["version"] = .number(2)
+            if !cursors.isEmpty { fields["cursors"] = .object(cursors) }
+        } else {
+            fields["after"] = .number(Double(max(0, after)))
+        }
+        let reply = try await exchange(fields)
+        let id = reply["streamId"].string
+        guard case .open(let channel) = state else {
+            throw DesktopError("The connection is closed.")
+        }
+        channel.openingEventStreams.remove(id)
+        guard !id.isEmpty else { throw DesktopError("The server did not open an events stream.") }
+        channel.eventStreams[id] = handler
+        for event in channel.earlyLiveEvents.removeValue(forKey: id) ?? [] {
+            handler(event)
+            if event["type"].string == "events-closed" {
+                channel.eventStreams.removeValue(forKey: id)
+                break
+            }
+        }
+        return id
+    }
+
+    public func closeEvents(_ streamID: String) async {
+        guard case .open(let channel) = state, channel.eventStreams.removeValue(forKey: streamID) != nil else { return }
+        channel.earlyLiveEvents.removeValue(forKey: streamID)
+        try? await notify(["type": .string("events-close"), "streamId": .string(streamID)])
     }
 
     public func openTerminal(sessionID: String, after: Int = 0, handler: @escaping @Sendable (JSON) -> Void) async throws -> String {
@@ -287,7 +445,9 @@ public actor RemoteClient {
         requestCounter += 1
         var object = fields
         object["id"] = .string(String(requestCounter))
-        object["token"] = .string(token)
+        if case .v1(let token) = authMode {
+            object["token"] = .string(token)
+        }
         let encoded = String(decoding: try channel.cipher.seal(.object(object)).data(), as: UTF8.self)
         try await withCheckedThrowingContinuation { continuation in
             if case .terminated = channel.outboundContinuation.yield(OutboundFrame(payload: encoded, completion: continuation)) {
@@ -312,6 +472,8 @@ public actor RemoteClient {
     }
 
     private func disconnect(_ error: Error) {
+        operationCorrelationSupported = false
+        negotiatedChannelID = nil
         let current = state
         if case .closed = current { return }
         state = .idle
@@ -329,17 +491,26 @@ public actor RemoteClient {
             channel.session.invalidateAndCancel()
             let waiters = Array(channel.pending.values)
             channel.pending.removeAll()
+            let resumeError: Error = error is DesktopError
+                ? error
+                : DesktopError("Connection interrupted. A pending send may have been delivered. Check the session before retrying.", code: "delivery-unknown")
             for waiter in waiters {
-                waiter.resume(throwing: DesktopError("Connection interrupted. A pending send may have been delivered. Check the session before retrying.", code: "delivery-unknown"))
+                waiter.resume(throwing: resumeError)
             }
             for task in channel.deadlines.values { task.cancel() }
             channel.deadlines.removeAll()
             for (id, handler) in channel.streams {
                 handler(.object(["type": .string("terminal-closed"), "streamId": .string(id), "code": .number(1006)]))
             }
+            for (id, handler) in channel.eventStreams {
+                handler(.object(["type": .string("events-closed"), "streamId": .string(id), "code": .number(1006)]))
+            }
             channel.streams.removeAll()
             channel.earlyEvents.removeAll()
             channel.openingStreams.removeAll()
+            channel.eventStreams.removeAll()
+            channel.earlyLiveEvents.removeAll()
+            channel.openingEventStreams.removeAll()
         }
     }
 }

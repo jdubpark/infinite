@@ -17,7 +17,7 @@ import type {
   XtermPreviewSource,
 } from "@infinite/tui";
 import { chooseTeamBrief, summaryMember, teamBriefMembers } from "@infinite/attention";
-import { createClientApi, originOf, requireDirect, type ClientApi, type ClientConfig, type ClientTransport } from "./client-api.js";
+import { createClientApi, requireDirect, validateClientConfig, type ClientApi, type ClientConfig, type ClientTransport } from "./client-api.js";
 import { localDraftStore } from "./client-draft-store.js";
 import { attachNativeCodex } from "./client-native.js";
 import { attachNativeOpenCode } from "./client-opencode.js";
@@ -445,7 +445,13 @@ export async function launchWorkbench(options: LaunchWorkbenchOptions): Promise<
     const isSession = scopeKey.startsWith("session:");
     const sessionId = isSession ? scopeKey.slice("session:".length) : scopeKey;
     const projectId = (isSession ? sessionProjectCache.get(sessionId) : undefined) ?? activeProjectId ?? config.projectId ?? "workbench";
-    return localDraftStore(configPath, { origin: config.origin, token: config.token, sessionId, projectId }, () => {});
+    return localDraftStore(configPath, {
+      origin: config.origin,
+      token: config.token,
+      secretMaterial: config.token ?? config.auth?.privateKeySeed,
+      sessionId,
+      projectId,
+    }, () => {});
   };
   const onPtyHandoff = async (request: PtyHandoffRequest) => {
     const session = await api.json<Session>(`/sessions/${encodeURIComponent(request.sessionId)}`);
@@ -506,38 +512,7 @@ function loadPairedConfig(configPath: string): ClientConfig {
   if (process.platform !== "win32" && (statSync(configPath).mode & 0o077)) {
     throw new Error(`Client credentials must be private: chmod 600 ${configPath}`);
   }
-  const parsed = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
-  if (typeof parsed.token !== "string" || !/^[\x21-\x7e]{32,200}$/.test(parsed.token)) {
-    throw new Error("Invalid device key in client configuration");
-  }
-  if (typeof parsed.origin !== "string") {
-    throw new Error("Invalid host origin in client configuration");
-  }
-  const relay = parsed.relay && typeof parsed.relay === "object" && !Array.isArray(parsed.relay)
-    ? parsed.relay as { machineId?: unknown }
-    : undefined;
-  const origin = originOf(parsed.origin, Boolean(relay));
-  const projectId = typeof parsed.projectId === "string" ? parsed.projectId : undefined;
-  if (relay && typeof relay.machineId === "string") {
-    const rawAccess = parsed.access && typeof parsed.access === "object" && !Array.isArray(parsed.access)
-      ? parsed.access as { clientId?: unknown; clientSecret?: unknown }
-      : undefined;
-    const access = rawAccess && typeof rawAccess.clientId === "string" && typeof rawAccess.clientSecret === "string"
-      ? { clientId: rawAccess.clientId, clientSecret: rawAccess.clientSecret }
-      : undefined;
-    return {
-      origin,
-      token: parsed.token,
-      relay: { machineId: relay.machineId },
-      ...(access ? { access } : {}),
-      ...(projectId ? { projectId } : {}),
-    };
-  }
-  return {
-    origin,
-    token: parsed.token,
-    ...(projectId ? { projectId } : {}),
-  };
+  return validateClientConfig(JSON.parse(readFileSync(configPath, "utf8")));
 }
 
 export async function handleBareTtyEntry(argv: readonly string[], deps: BareTtyDeps = {}): Promise<boolean> {

@@ -1,3 +1,4 @@
+import { AuthorityFenceError } from "./authority/types.js";
 import { inputSourceLabel, decisionAnswerLabel, decisionAuthorityQuestion } from "./team-types.js";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync } from "node:fs";
@@ -11,6 +12,7 @@ import type { LinearBridgeStatus, LinearIssueView, LinearLimitView, LinearTracki
 import { unsealWith, writeSealed } from "./vault.js";
 import { recommendationLine } from "./question-recommendation.js";
 import { markdownNormalized } from "./linear-markdown.js";
+import type { WorkChangeBus } from "./work-change-bus.js";
 
 const endpoint = "https://api.linear.app/graphql";
 const freshnessMs = 30000;
@@ -43,7 +45,7 @@ type Stored = {
   attempted: boolean; issue?: Issue; baseline?: string; checkedAt?: string;
   blocked?: string; error?: string; failures: number; retryAt: number;
   terminal: boolean; comments: Record<string, Comment>; deliveredComments?: string[];
-  label?: "add" | "added" | "remove"; labelVersion?: number; labelFailures?: number; labelRetryAt?: number; labelProviderRetryAt?: number;
+  label?: "add" | "added" | "remove"; labelVersion?: number; labelAttemptedVersion?: number; labelFailures?: number; labelRetryAt?: number; labelProviderRetryAt?: number;
   retitle?: string; retitleFailures?: number; retitleRetryAt?: number;
   retitleWanted?: string;
   retitleSent?: { id: string; title: string }[];
@@ -93,6 +95,7 @@ function parseStoredLinear(expectedRecordKey: string): (raw: unknown) => Stored 
       || (raw.deliveredComments !== undefined && (!Array.isArray(raw.deliveredComments) || !raw.deliveredComments.every(x => typeof x === "string")))
       || (raw.label !== undefined && raw.label !== "add" && raw.label !== "added" && raw.label !== "remove")
       || (raw.labelVersion !== undefined && (typeof raw.labelVersion !== "number" || !Number.isSafeInteger(raw.labelVersion) || raw.labelVersion < 0))
+      || (raw.labelAttemptedVersion !== undefined && (typeof raw.labelAttemptedVersion !== "number" || !Number.isSafeInteger(raw.labelAttemptedVersion) || raw.labelAttemptedVersion < 0))
       || (raw.labelFailures !== undefined && (typeof raw.labelFailures !== "number" || !Number.isSafeInteger(raw.labelFailures) || raw.labelFailures < 0))
       || (raw.labelRetryAt !== undefined && (typeof raw.labelRetryAt !== "number" || !Number.isFinite(raw.labelRetryAt) || raw.labelRetryAt < 0))
       || (raw.labelProviderRetryAt !== undefined && (typeof raw.labelProviderRetryAt !== "number" || !Number.isFinite(raw.labelProviderRetryAt) || raw.labelProviderRetryAt < 0))
@@ -151,6 +154,8 @@ export class LinearService {
   private limitStreak = 0;
   private recovering = false;
   private probe?: Promise<void>;
+  private unsubscribeBus?: () => void;
+  private wakeScheduled = false;
 
   constructor(private readonly config: Config, private readonly key: Buffer) {
     this.directory = join(config.stateDir, "linear");
@@ -163,12 +168,29 @@ export class LinearService {
     }
   }
 
+  useChangeBus(bus: WorkChangeBus) {
+    this.unsubscribeBus?.();
+    this.unsubscribeBus = bus.subscribe(() => { this.wakePump(); }, { kinds: ["team", "goal"] });
+  }
+
+  private wakePump() {
+    if (!this.timer || this.closed || this.pumping || this.wakeScheduled || Date.now() < this.retryUntil) return;
+    this.wakeScheduled = true;
+    queueMicrotask(() => {
+      this.wakeScheduled = false;
+      if (!this.timer || this.closed || this.pumping || Date.now() < this.retryUntil) return;
+      this.pumping = true;
+      void this.pump().catch(() => {}).finally(() => { this.pumping = false; });
+    });
+  }
+
   private save(stored: Stored) {
     if (this.closed) return;
     const recordKey = keyOf(stored.kind, stored.id), fingerprint = hash(stored);
     if (this.saved.get(recordKey) === fingerprint) return;
     writeSealed(join(this.directory, `${stored.kind}-${stored.id}.sealed`), this.key, `linear:${recordKey}`, stored);
     this.saved.set(recordKey, fingerprint);
+    this.wakePump();
   }
   private clock(stored: Stored) { return this.fresh.get(keyOf(stored.kind, stored.id))!; }
   private force(stored: Stored) { this.clock(stored).requested++; }
@@ -368,7 +390,7 @@ export class LinearService {
     };
     this.timer = setInterval(tick, 500); this.timer.unref(); tick();
   }
-  close() { this.closed = true; if (this.timer) clearInterval(this.timer); for (const request of this.requests) request.abort(); }
+  close() { this.closed = true; this.unsubscribeBus?.(); this.unsubscribeBus = undefined; if (this.timer) clearInterval(this.timer); for (const request of this.requests) request.abort(); }
   private failure(stored: Stored, error: unknown) {
     if (this.closed) return;
     stored.failures++; stored.error = new LinearFailure().message;
@@ -536,6 +558,23 @@ export class LinearService {
     this.accept(stored, updated, generation);
     stored.retitleSent = stored.retitleSent?.filter(value => value.id !== attempt.id); this.save(stored);
   }
+  private async issueHasBlockedLabel(issueId: string, expectedLabelId?: string): Promise<boolean> {
+    const data = await this.graphql(
+      "InfiniteLinearIssueLabels",
+      "query InfiniteLinearIssueLabels($id: String!) { issue(id: $id) { labels { nodes { id name } } } }",
+      { id: issueId },
+      false,
+    );
+    const parsed = z.object({
+      labels: z.object({
+        nodes: z.array(z.object({ id: z.uuid(), name: z.string().max(200) })).max(100),
+      }),
+    }).parse(data.issue);
+    return parsed.labels.nodes.some(node =>
+      (expectedLabelId !== undefined && node.id === expectedLabelId)
+      || node.name.toLowerCase() === BLOCKED_LABEL.toLowerCase());
+  }
+
   private async applyLabel(stored: Stored, intent: "add" | "remove", version: number) {
     const adding = intent === "add", teamId = stored.issue!.team.id, cached = this.labels.has(teamId);
     const current = () => stored.label === intent && (stored.labelVersion ?? 0) === version;
@@ -544,9 +583,32 @@ export class LinearService {
       const data = await this.graphql(operation, `mutation ${operation}($id: String!, $labelId: String!) { ${mutation}(id: $id, labelId: $labelId) { success } }`, { id: stored.issue!.id, labelId }, false);
       z.object({ success: z.literal(true) }).parse(data[mutation]);
     };
+    const settle = () => {
+      if (!current()) return;
+      stored.label = adding ? "added" : undefined;
+      stored.labelAttemptedVersion = undefined;
+      stored.labelFailures = 0;
+      stored.labelRetryAt = 0;
+      if ((stored.labelProviderRetryAt ?? 0) <= Date.now()) stored.labelProviderRetryAt = undefined;
+      this.save(stored);
+    };
+    const reconcileMembership = async (expectedLabelId?: string): Promise<boolean> => {
+      const hasBlocked = await this.issueHasBlockedLabel(stored.issue!.id, expectedLabelId);
+      if (this.closed || !current()) return true;
+      if ((adding && hasBlocked) || (!adding && !hasBlocked)) {
+        settle();
+        return true;
+      }
+      return false;
+    };
+    if (stored.labelAttemptedVersion === version && await reconcileMembership(this.labels.get(teamId))) {
+      return;
+    }
     let labelId = await this.blockedLabel(teamId, adding);
     if (this.closed || !current()) return;
     if (labelId) {
+      stored.labelAttemptedVersion = version;
+      this.save(stored);
       try { await change(labelId); }
       catch (error) {
         if (error instanceof LinearFailure && error.retryAfterMs > 0) throw error;
@@ -555,14 +617,16 @@ export class LinearService {
         if (!cached || this.closed) throw error;
         labelId = await this.blockedLabel(teamId, adding);
         if (this.closed || !current()) return;
-        if (labelId) await change(labelId);
+        if (await reconcileMembership(labelId)) return;
+        if (labelId) {
+          stored.labelAttemptedVersion = version;
+          this.save(stored);
+          await change(labelId);
+        }
       }
       if (this.closed || !current()) return;
     }
-    if (!current()) return;
-    stored.label = adding ? "added" : undefined; stored.labelFailures = 0; stored.labelRetryAt = 0;
-    if ((stored.labelProviderRetryAt ?? 0) <= Date.now()) stored.labelProviderRetryAt = undefined;
-    this.save(stored);
+    settle();
   }
   private async blockedLabel(teamId: string, create: boolean) {
     const cached = this.labels.get(teamId);
@@ -612,27 +676,48 @@ export class LinearService {
     const result = z.object({ success: z.literal(true), comment: commentSchema }).parse(data.commentCreate);
     verify(result.comment);
   }
-  request(operationName: string, query: string, variables: unknown): Promise<Record<string, unknown>> {
-    return this.graphql(operationName, query, variables);
+  request(
+    operationName: string,
+    query: string,
+    variables: unknown,
+    signal?: AbortSignal,
+    beforeSend?: () => AbortSignal | undefined | Promise<AbortSignal | undefined>,
+  ): Promise<Record<string, unknown>> {
+    return this.graphql(operationName, query, variables, true, undefined, signal, beforeSend);
   }
-  private async graphql(operationName: string, query: string, variables: unknown, shared = true, delivery?: { sent: boolean; answered: boolean }): Promise<Record<string, unknown>> {
-    if (this.closed) throw new LinearFailure();
+  private async graphql(
+    operationName: string,
+    query: string,
+    variables: unknown,
+    shared = true,
+    delivery?: { sent: boolean; answered: boolean },
+    externalSignal?: AbortSignal,
+    beforeSend?: () => AbortSignal | undefined | Promise<AbortSignal | undefined>,
+  ): Promise<Record<string, unknown>> {
+    if (this.closed || externalSignal?.aborted) throw new LinearFailure();
     const remaining = this.retryUntil - Date.now();
     if (remaining > 0) throw new LinearFailure(remaining, this.retryUntil);
     const api = this.config.linear;
     if (!api) throw new LinearFailure();
     const url = new URL(api.endpoint ?? endpoint);
     if (url.href !== endpoint && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) throw new LinearFailure();
-    let token: string;
-    try { token = readFileSync(api.apiKeyFile, "utf8").trim(); } catch { throw new LinearFailure(); }
-    if (!token || token.length > 8192 || /\s/.test(token)) throw new LinearFailure();
-    const admission = await this.admit(shared);
-    const controller = new AbortController(); this.requests.add(controller);
-    const timeout = setTimeout(() => controller.abort(), 10000); timeout.unref();
+    const admission = await this.admit(shared, externalSignal);
+    let controller: AbortController | undefined;
+    let timeout: NodeJS.Timeout | undefined;
     try {
+      if (this.closed || externalSignal?.aborted) throw new LinearFailure();
+      const sendSignal = (await beforeSend?.()) ?? externalSignal;
+      if (this.closed || sendSignal?.aborted) throw new LinearFailure();
+      let token: string;
+      try { token = readFileSync(api.apiKeyFile, "utf8").trim(); } catch { throw new LinearFailure(); }
+      if (!token || token.length > 8192 || /\s/.test(token)) throw new LinearFailure();
+      if (this.closed || sendSignal?.aborted) throw new LinearFailure();
+      controller = new AbortController(); this.requests.add(controller);
+      timeout = setTimeout(() => controller!.abort(), 10000); timeout.unref();
+      const signal = sendSignal ? AbortSignal.any([controller.signal, sendSignal]) : controller.signal;
       if (delivery) delivery.sent = true;
       this.tally(1, 0);
-      const response = await fetch(url, { method: "POST", redirect: "error", signal: controller.signal,
+      const response = await fetch(url, { method: "POST", redirect: "error", signal,
         headers: { Authorization: token, "Content-Type": "application/json" }, body: JSON.stringify({ operationName, query, variables }) });
       const seen = this.observe(response, operationName);
       const reader = response.body?.getReader();
@@ -664,12 +749,15 @@ export class LinearService {
       }
       this.answered(admission.probe);
       return body.data;
-    } catch (error) { throw error instanceof LinearFailure ? error : new LinearFailure(); }
-    finally { clearTimeout(timeout); this.requests.delete(controller); admission.release(); }
+    } catch (error) {
+      if (error instanceof AuthorityFenceError) throw error;
+      throw error instanceof LinearFailure ? error : new LinearFailure();
+    }
+    finally { if (timeout) clearTimeout(timeout); if (controller) this.requests.delete(controller); admission.release(); }
   }
-  private async admit(shared: boolean): Promise<{ probe: boolean; release: () => void }> {
+  private async admit(shared: boolean, externalSignal?: AbortSignal): Promise<{ probe: boolean; release: () => void }> {
     for (;;) {
-      if (this.closed) throw new LinearFailure();
+      if (this.closed || externalSignal?.aborted) throw new LinearFailure();
       const remaining = this.retryUntil - Date.now();
       if (remaining > 0) throw new LinearFailure(remaining, this.retryUntil);
       if (!this.recovering) return { probe: false, release: () => {} };
@@ -677,9 +765,30 @@ export class LinearService {
       if (!this.probe) {
         let done!: () => void;
         this.probe = new Promise<void>(resolve => { done = resolve; });
-        return { probe: true, release: () => { this.probe = undefined; done(); } };
+        let released = false;
+        return {
+          probe: true,
+          release: () => {
+            if (released) return;
+            released = true;
+            this.probe = undefined;
+            done();
+          },
+        };
       }
-      await this.probe;
+      if (!externalSignal) {
+        await this.probe;
+      } else {
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => reject(new LinearFailure());
+          if (externalSignal.aborted) { reject(new LinearFailure()); return; }
+          externalSignal.addEventListener("abort", onAbort, { once: true });
+          void this.probe!.then(() => {
+            externalSignal.removeEventListener("abort", onAbort);
+            resolve();
+          });
+        });
+      }
     }
   }
   private answered(probe: boolean) {

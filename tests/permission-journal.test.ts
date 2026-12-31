@@ -749,7 +749,10 @@ test("the journal opens a store that a host before owner marks created, and keep
     earlier.register(journalVersion1);
     const old = new PermissionJournal(earlier);
     old.appendDecision(effectReject("before-upgrade", { note: "sealed before the upgrade" }));
-    old.appendDelivery({ decisionId: "before-upgrade", at: "2026-11-14T10:00:01.000Z", kind: "intent" });
+    earlier.write(tx => {
+      const seq = tx.run("INSERT INTO permission_journal_order DEFAULT VALUES").lastInsertRowid;
+      tx.run("INSERT INTO permission_deliveries (seq,decision_id,at,kind,detail) VALUES (?,?,?,?,NULL)", seq, "before-upgrade", "2026-11-14T10:00:01.000Z", "intent");
+    });
     old.reopen({ decisionId: "before-upgrade", at: "2026-11-14T10:01:00.000Z", by: "owner-device" });
     earlier.close();
 
@@ -765,14 +768,20 @@ test("the journal opens a store that a host before owner marks created, and keep
       });
       const entry = journal.logEntry("before-upgrade")!;
       assert.deepEqual(entry.marks, [mark]);
-      assert.deepEqual(entry.deliveries.map(event => event.kind), ["intent"]);
+      assert.deepEqual(entry.deliveries.map(({ seq: _seq, ...event }) => event), [{ decisionId: "before-upgrade", at: "2026-11-14T10:00:01.000Z", kind: "intent" }],
+        "a delivery written before the upgrade has no request or attempt");
+      journal.appendDelivery({ decisionId: "before-upgrade", at: "2026-11-14T11:30:00.000Z", kind: "refusal", requestId: "session-1:4:abcd", attempt: 1 });
+      assert.deepEqual(journal.deliveries("before-upgrade").at(-1), {
+        seq: journal.deliveries("before-upgrade").at(-1)!.seq, decisionId: "before-upgrade", at: "2026-11-14T11:30:00.000Z", kind: "refusal",
+        requestId: "session-1:4:abcd", attempt: 1,
+      });
       assert.equal(entry.rejectState, "reopened");
     } finally {
       store.close();
     }
     const database = new DatabaseSync(f.path, { readOnly: true });
     try {
-      assert.deepEqual({ ...database.prepare("SELECT version FROM schema_modules WHERE name='permission-journal'").get() }, { version: 2 });
+      assert.deepEqual({ ...database.prepare("SELECT version FROM schema_modules WHERE name='permission-journal'").get() }, { version: 3 });
     } finally {
       database.close();
     }

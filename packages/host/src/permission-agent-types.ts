@@ -130,14 +130,16 @@ export interface PermissionDecideOptions {
 
 export interface PermissionPipeline {
   serves(projectId: string): PermissionServed;
+  useEnrollmentEpoch?(fn: (projectId: string) => string | undefined): void;
   relayHistoryClean?(previous: readonly string[]): boolean;
   relayPublicationClear?(projectId: string, taskId: string): boolean;
   relayAuthority?(projectId: string, previous: readonly string[]): string | undefined;
   classOf(request: PermissionRequest): PermissionClassMatch | undefined;
   decide(request: PermissionRequest, options?: PermissionDecideOptions): Promise<PermissionOutcome>;
   applicable(decisionId: string, request?: PermissionRequest): boolean;
+  authorityOf?(decisionId: string): { recorded: string | null; current: string | null };
   halted?(projectId: string): boolean;
-  recordDelivery(decisionId: string, kind: PermissionDelivery["kind"], detail?: string): void;
+  recordDelivery(decisionId: string, kind: PermissionDelivery["kind"], detail?: string, onTx?: (tx: import("./evidence/types.js").EvidenceTx) => void): void;
   taskEnded(taskId: string): void;
 }
 

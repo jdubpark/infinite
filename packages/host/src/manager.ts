@@ -4,15 +4,20 @@ import { SpriteWorkerStarts } from "./sprites/worker-resume-state.js";
 import type { LaunchOwner } from "./sprites/launch-store.js";
 import type { SpritesService } from "./sprites/service.js";
 import { ProjectContexts } from "./project-context.js";
+import { acquireAndVerifyLaunchSink, assertResumeEnrollmentValid, bindLaunchDigest, persistLaunchSessionProvenance, prepareProvenanceFromPlan, prepareSessionProvenance, type PreparedSessionProvenance, type SessionAuthorityDeps } from "./authority/session-provenance.js";
+import type { PersistedProvenanceState } from "./authority/provenance.js";
 import { prepareAntigravityMissionMcp } from "./antigravity-launch.js";
 import { assertFreshAntigravityProfile, assertFreshNativeContext, launchModel, nativeResumeArgs } from "./context-continuation.js";
 import { handoffNativePrompt, handoffPathsOverlap } from "./handoff-types.js";
 import { spawn } from "node:child_process";
 import { readFileSync, mkdirSync, readdirSync, existsSync, rmdirSync, rmSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
-import { unseal, unsealWith, writeSealed } from "./vault.js";
+import { unseal, unsealWith, verifyJournalContinuity, writeSealed } from "./vault.js";
+import type { OperationReceiptStore } from "./evidence/operation-receipts.js";
+import { checkSessionArchiveOp, checkSessionDeleteOp, findSessionOperationTarget, matchingSessionOp, putSealedReceipt, readDeletedSessionReceipt, sessionCreateReceipts, type DeletedSessionReceipt, type SealedReceiptsMap } from "./operation-receipt-helpers.js";
+import type { WorkChangeBus } from "./work-change-bus.js";
 import { readIndexedEvents } from "./signal-index.js";
 import { canonicalOrResolved, collectLivePermissionSockets, ensureSocketDir, readRecordedSocketPath, removeWorkerSockets, workerCall, type SocketTarget } from "./ipc.js";
 import { SessionIndex } from "./session-index.js";
@@ -31,7 +36,6 @@ import { fuseReason, workLaunch } from "./fuse/rules.js";
 import type { FuseGate } from "./fuse/types.js";
 import { haltReason } from "./halt/rules.js";
 import { agentAcceptOption, oneShotRejectOption, permissionEvidenceHash, oneShotPermissionOption } from "./team-permissions.js";
-import { TEAM_ROLE_VALUES } from "./team-role.js";
 import { lineupProfiles, nativeContinuationSchema, teamModelProfileSchema, type NativeContinuation, type TeamAssignment, type TeamModelProfile, type TeamPermissionDecision } from "./team-types.js";
 import { composeLaunchPrompt, hasHostLaunchFields, headlessLaunch, missionCoordinatorLaunch, parseMissionCoordinatorProvider, permissionCoordinatorLaunch, scoutCodeModeEnabled, scoutLaunch, sessionAgentProfile, sessionRequestFingerprint, stripHostLaunchFields, teamModelLaunch, withoutSharedContext } from "./launch.js";
 import { withNativeContinuation } from "./native-continuation.js";
@@ -43,90 +47,18 @@ import { prepareMemberTrace } from "./member-traces.js";
 import { projectGithubRepository, sessionGithubGrant, sessionGithubScopeFor, type GithubGrantScope, type SessionGithubOrigin } from "./github-grants.js";
 import {
   isBuiltInProvider, isEvalSession, missingTeamExecutionIdentity, resolveLaunchExecutionIdentity, sessionExecutionIdentity,
-  type Config, type ControlLease, type ExecutionIdentity, type LaptopWorkspace, type SessionProvider,
-  type Receipt, type Session, type SessionPurpose, type SwarmSessionAssignment, type TeamLaunchScope, type TeamMemberAssignment, type TeamPermissionExpansionExpectation,
+  type Config, type ControlLease, type ExecutionIdentity,
+  type Receipt, type Session, type SessionPurpose, type SwarmSessionAssignment, type TeamLaunchScope, type TeamPermissionExpansionExpectation,
   type WorkerRequest, type WorkerState,
 } from "./types.js";
 
+import {
+  assertDelegable, projectCwd, sameAssignment, validAssignment,
+  type CreateSession, type LaunchRequest, type ManagedCreateSession,
+  type StoredTeamRetirement, type TeamPermissionExpansionLedger,
+} from "./manager-types.js";
+export { projectCwd, publicAttention, withDefaultAttention, type CreateSession };
 export class TeamStopRefused extends ContentError {}
-
-export interface CreateSession {
-  requestId: string;
-  provider: SessionProvider;
-  projectId: string;
-  title: string;
-  generatedTitle?: true;
-  prompt: string;
-  nativeArgs?: string[];
-  localUi?: boolean;
-  transport?: "pty" | "headless";
-  protocol?: "jsonl" | "text";
-  cwd?: string;
-  workspace?: LaptopWorkspace & { token: string };
-  resumedFrom?: string;
-  resumeNativeSession?: { id: string; source: "hook" | "protocol" };
-  continuation?: NativeContinuation;
-}
-type ManagedCreateSession = CreateSession & { recordedCodeMode?: true };
-type LaunchRequest = ManagedCreateSession & {
-  team?: TeamAssignment; teamCwd?: string; swarm?: SwarmSessionAssignment; swarmCwd?: string; teamModelProfile?: TeamModelProfile;
-  purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity; configId?: string;
-};
-interface StoredTeamRetirement {
-  state: "stopping" | "retired";
-  requestId: string;
-  identity: string;
-  sessionId: string;
-  seq: number;
-  agentUid: number | null;
-  known: RuntimeProcess[];
-  at: string;
-  stoppedAt?: string;
-  processes?: RuntimeProcess[];
-  unsignalable?: number[];
-}
-interface StoredTeamPermissionExpansion {
-  digest: string;
-  promptKey: string;
-  receipt: Receipt;
-  at: string;
-}
-interface TeamPermissionExpansionLedger {
-  version: 1;
-  requests: Record<string, StoredTeamPermissionExpansion>;
-  prompts: Record<string, string>;
-}
-interface DeletedSessionReceipt {
-  id: string;
-  fingerprint: string;
-}
-export function projectCwd(projectPath: string, cwd?: string): string {
-  const root = realpathSync(projectPath);
-  if (cwd === undefined || cwd === "") return root;
-  if (isAbsolute(cwd) || cwd.includes("\\") || cwd.split("/").some(part => !part || part === "." || part === "..") || /[\x00-\x1f\x7f]/.test(cwd))
-    throw new ContentError("The session directory must be inside its project", 400);
-  const directory = realpathSync(resolve(root, cwd));
-  const child = relative(root, directory);
-  if (isAbsolute(child) || child === ".." || child.startsWith("../") || !statSync(directory).isDirectory()) throw new ContentError("The session directory must be inside its project", 400);
-  return directory;
-}
-export { publicAttention, withDefaultAttention };
-const validAssignment = (value: unknown): value is TeamMemberAssignment => {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const candidate = value as Partial<TeamAssignment>;
-  return typeof candidate.runId === "string" && typeof candidate.memberId === "string" &&
-    Number.isInteger(candidate.revision) &&
-    (TEAM_ROLE_VALUES as readonly string[]).includes(candidate.role ?? "") &&
-    (candidate.taskId === undefined || typeof candidate.taskId === "string");
-};
-const sameAssignment = (left: TeamAssignment | undefined, right: TeamAssignment) =>
-  Boolean(left && left.runId === right.runId && left.memberId === right.memberId &&
-    left.revision === right.revision && left.role === right.role && left.taskId === right.taskId);
-
-function assertDelegable(session: Pick<Session, "provider">) {
-  if (session.provider === "codex") throw new ContentError("Only the owner can answer a Codex request", 403);
-  if (!isBuiltInProvider(session.provider)) throw new ContentError("Only the owner can answer a custom driver request", 403);
-}
 
 export class Manager {
   private contexts?: ProjectContexts;
@@ -147,9 +79,15 @@ export class Manager {
   private readonly index: SessionIndex;
   private readonly handoffProjects = new Map<string, string>();
   private fuse?: FuseGate;
+  private changeBus?: WorkChangeBus;
+  private operationReceipts?: OperationReceiptStore;
   useFuse(fuse: FuseGate) { this.fuse = fuse; }
+  useChangeBus(bus: WorkChangeBus) { this.changeBus = bus; }
+  useOperationReceipts(store: OperationReceiptStore) { this.operationReceipts = store; }
   headlessChannel?: Pick<HeadlessPermissionChannel, "admit"> & Partial<Pick<HeadlessPermissionChannel, "primarySocketPath">>;
+  authority?: SessionAuthorityDeps;
   useHeadlessChannel(channel: Pick<HeadlessPermissionChannel, "admit">) { this.headlessChannel = channel; }
+  useAuthority(authority: SessionAuthorityDeps) { this.authority = authority; }
   reserveHandoff(projectId: string) {
     const project = this.config.projects.find(project => project.id === projectId);
     if (!project) throw new ContentError("Handoff project is unavailable");
@@ -277,24 +215,32 @@ export class Manager {
       return await launch();
     } finally { this.pendingCreates.delete(id.toLowerCase()); }
   }
-  setArchived(id: string, archived: boolean): Promise<StoredSession["session"]> {
+  deletedReceipt(id: string): DeletedSessionReceipt | undefined {
+    return readDeletedSessionReceipt(this.deletedReceiptPath(id), this.key, id, false);
+  }
+  readDeletedReceipt(id: string): DeletedSessionReceipt | undefined {
+    return readDeletedSessionReceipt(this.deletedReceiptPath(id), this.key, id, true);
+  }
+  setArchived(id: string, archived: boolean): Promise<{ session: StoredSession["session"]; replayed: boolean }> {
     return this.serializeSession(id, async () => {
-      const stored = this.meta(id);
+      const stored = this.meta(id), receipts: SealedReceiptsMap = { ...(stored.receipts ?? {}) }, op = matchingSessionOp("archive", id);
+      if (checkSessionArchiveOp(id, stored.session.createdAt, receipts, op, this.operationReceipts)) return { session: stored.session, replayed: true };
       if (stored.session.team) throw new ContentError("Team sessions cannot be archived", 409);
-      if ((await this.state(id)).status !== "exited")
-        throw new ContentError("Only an exited session can be archived", 409);
-
-      const { archivedAt: _archivedAt, ...unarchived } = stored.session;
-      const session = archived
-        ? { ...stored.session, archivedAt: stored.session.archivedAt ?? new Date().toISOString() }
-        : unarchived;
-      writeSealed(join(this.config.stateDir, "sessions", id, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint: stored.fingerprint });
+      if ((await this.state(id)).status !== "exited") throw new ContentError("Only an exited session can be archived", 409);
+      const { archivedAt: _archivedAt, ...unarchived } = stored.session, nowIso = new Date().toISOString();
+      const session = archived ? { ...stored.session, archivedAt: stored.session.archivedAt ?? nowIso } : unarchived;
+      if (op?.requestDigest) putSealedReceipt(receipts, op.operationId, { digest: op.requestDigest, requestDigest: op.requestDigest, action: "archive", at: nowIso, subject: op.subject, role: op.role });
+      writeSealed(join(this.config.stateDir, "sessions", id, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint: stored.fingerprint, ...(Object.keys(receipts).length > 0 ? { receipts } : {}) });
       this.index.changed(id);
-      return session;
+      this.changeBus?.publish({ kind: "session", sessionId: id, projectId: session.projectId });
+      this.changeBus?.publish({ kind: "sessions" });
+      return { session, replayed: false };
     });
   }
-  remove(id: string): Promise<void> {
+  remove(id: string): Promise<{ replayed: boolean }> {
     return this.serializeSession(id, async () => {
+      const op = matchingSessionOp("delete", id);
+      if (checkSessionDeleteOp(this.deletedReceipt(id), op)) return { replayed: true };
       const stored = this.meta(id);
       if (stored.session.team && !isEvalSession(stored.session)) throw new ContentError("Team sessions cannot be removed", 409);
 
@@ -312,11 +258,14 @@ export class Manager {
       if (saved.status !== "exited")
         throw new ContentError("Only an exited session with unavailable worker state can be removed", 409);
 
-      writeSealed(this.deletedReceiptPath(id), this.key, `deleted:${id}`, { id, fingerprint: stored.fingerprint } satisfies DeletedSessionReceipt);
+      writeSealed(this.deletedReceiptPath(id), this.key, `deleted:${id}`, { id, fingerprint: stored.fingerprint, ...(op ? { operationId: op.operationId, requestDigest: op.requestDigest, subject: op.subject, role: op.role, deletedAt: new Date().toISOString() } : {}) } satisfies DeletedSessionReceipt);
       this.index.changed(id, "removed");
       this.onDeletion?.(new Set([id]));
       rmSync(join(this.config.stateDir, "sessions", id), { recursive: true });
       removeWorkerSockets(this.socketTarget, id, saved.socketPath);
+      this.changeBus?.publish({ kind: "session", sessionId: id, projectId: stored.session.projectId });
+      this.changeBus?.publish({ kind: "sessions" });
+      return { replayed: false };
     });
   }
   async state(id: string, screen = false): Promise<WorkerState> {
@@ -818,6 +767,7 @@ export class Manager {
     const project = this.config.projects.find(project => project.id === session.projectId);
     if (!project || (session.projectRoot ? realpathSync(project.path) !== session.projectRoot : session.cwd !== realpathSync(project.path)))
       throw new ContentError("The recorded conversation belongs to a different codebase binding. Start a new session.", 409);
+    if (this.authority) assertResumeEnrollmentValid(this.authority, session);
     const existingReceiptId = this.resumptionReceiptEntry(requestId);
     const receiptFile = join(this.config.stateDir, "resumptions", `${existingReceiptId ?? requestId}.sealed`);
     if (existingReceiptId !== undefined) {
@@ -857,7 +807,7 @@ export class Manager {
     return this.serializeConversation(`${session.provider}:${native.id}`, async () => {
       const existingTarget = this.index.lookup(requestId).existing;
       if (existingTarget && existsSync(join(this.config.stateDir, "sessions", existingTarget, "meta.sealed")))
-        return remember(await this.createOnce(request, false, github));
+        return remember(await this.createOnce(request, false, github, undefined, session.provenance));
       const ids = readdirSync(join(this.config.stateDir, "sessions")).filter(id => /^[a-f0-9-]{36}$/i.test(id) && id.toLowerCase() !== sessionId.toLowerCase());
       const continuations = await Promise.all(ids.map(async id => {
         let candidate: Session;
@@ -876,18 +826,18 @@ export class Manager {
       const live = continuations.filter((candidate): candidate is Session & WorkerState => candidate !== undefined);
       if (live.length > 1) throw new ContentError("Multiple continuations are active. Open an existing session before resuming.");
       if (live[0]) return remember(live[0]);
-      return remember(await this.createOnce(request, false, github));
+      return remember(await this.createOnce(request, false, github, undefined, session.provenance));
     });
   }
-  private async createOnce(request: LaunchRequest, workspaceTrusted = false, github?: SessionGithubOrigin, scope?: TeamLaunchScope) {
+  private async createOnce(request: LaunchRequest, workspaceTrusted = false, github?: SessionGithubOrigin, scope?: TeamLaunchScope, parentProvenance?: PersistedProvenanceState) {
     const reservation = { owned: Boolean(request.team) };
-    try { return await this.createRecorded(request, reservation, workspaceTrusted, github, scope); }
+    try { return await this.createRecorded(request, reservation, workspaceTrusted, github, scope, parentProvenance); }
     catch (error) {
       if (reservation.owned) try { this.fuse?.release(request.requestId); } catch { }
       throw error;
     }
   }
-  private async createRecorded(request: LaunchRequest, reservation: { owned: boolean }, workspaceTrusted: boolean, github?: SessionGithubOrigin, scope?: TeamLaunchScope) {
+  private async createRecorded(request: LaunchRequest, reservation: { owned: boolean }, workspaceTrusted: boolean, github?: SessionGithubOrigin, scope?: TeamLaunchScope, parentProvenance?: PersistedProvenanceState) {
     const sprite = scope?.sprite, plan = scope?.spritePlan;
     const resolvedIdentity = resolveLaunchExecutionIdentity(request);
     if (!resolvedIdentity.ok) throw new ContentError(resolvedIdentity.message, 400);
@@ -976,7 +926,37 @@ export class Manager {
       if (builtIn && request.team?.role === "mission-coordinator") profile = missionCoordinatorLaunch(parseMissionCoordinatorProvider(provider), profile, scope?.missionReadPaths, request.teamCwd);
       if (builtIn && !plan && scout) profile = scoutLaunch(provider, profile, { entryTools: request.team?.entryTools, codeMode: scoutCodeMode });
       if (request.continuation) profile = withNativeContinuation(profile, request.continuation);
-      const context = plan?.context ?? withoutSharedContext(this.projectContexts.snapshot(request.projectId), executionIdentity);
+      let preparedProvenance: PreparedSessionProvenance | undefined;
+      let context;
+      if (plan?.context) {
+        context = plan.context;
+        if (this.authority && executionIdentity === "production") {
+          preparedProvenance = prepareProvenanceFromPlan(this.authority, {
+            projectId: request.projectId,
+            automatic: Boolean(request.team),
+            kind: request.team ? "team-member-launch" : "session-launch",
+            authorityStamp: plan.authorityStamp,
+            provenance: plan.provenance,
+          });
+        }
+      } else if (scope?.preparedProvenance && this.authority && executionIdentity === "production") {
+        preparedProvenance = scope.preparedProvenance;
+        context = withoutSharedContext(this.projectContexts.snapshot(request.projectId), executionIdentity);
+      } else if (this.authority && executionIdentity === "production") {
+        const built = prepareSessionProvenance({
+          authority: this.authority,
+          projectContexts: this.projectContexts,
+          projectId: request.projectId,
+          automatic: Boolean(request.team),
+          kind: request.resumedFrom ? "session-continuation" : request.team ? "team-member-launch" : "session-launch",
+          parentProvenance,
+          isContinuation: Boolean(request.resumedFrom),
+        });
+        context = built.context;
+        preparedProvenance = built.prepared;
+      } else {
+        context = withoutSharedContext(this.projectContexts.snapshot(request.projectId), executionIdentity);
+      }
       const session: Session = {
         id,
         ...(request.team ? { team: request.team } : {}), ...(request.swarm ? { swarm: request.swarm } : {}),
@@ -1008,6 +988,7 @@ export class Manager {
           : { id: randomUUID(), location: this.config.environment, transport: "pty", ...(request.localUi ? { nativeUi: request.provider as "codex" | "opencode" } : {}) },
         ...(request.nativeArgs !== undefined ? { nativeArgs: request.nativeArgs } : {}),
         ...(request.workspace ? { workspace: { cwd: request.workspace.cwd, roots: request.workspace.roots } } : {}),
+        ...(preparedProvenance ? { authorityStamp: preparedProvenance.authorityStamp, provenance: preparedProvenance.persisted } : {}),
       };
       if (!request.team && !request.swarm) {
         const userRequest = request.nativeArgs === undefined ? request.prompt : handoffNativePrompt(request.provider, request.nativeArgs);
@@ -1033,6 +1014,7 @@ export class Manager {
       if (request.recordedCodeMode && !session.codeMode)
         throw new ContentError("The host asked for Code Mode when this conversation started. Claude Code resumes a Code Mode conversation only with Code Mode on, and a headless resume on this host cannot ask for it. Start a new session instead of resuming it.", 409);
       const prompt = request.nativeArgs !== undefined ? "" : plan?.prompt ?? composeLaunchPrompt(context, request.prompt, request.provider, Boolean(request.team), session.codeMode);
+      if (preparedProvenance) bindLaunchDigest(preparedProvenance, { projectId: request.projectId, contextText: context.text, prompt, sources: context.sources });
       const remote = sprite ? await this.sprites!.workerBootstrap(sprite, request.team) : undefined;
       if (request.team?.role === "mission-coordinator" && request.provider === "antigravity") prepareAntigravityMissionMcp(session.cwd, scope?.missionReadPaths);
       if (openCode?.major === 2 && openCodeLaunch)
@@ -1049,17 +1031,21 @@ export class Manager {
         ...(githubGrant ? { github: githubGrant } : {}), ...(codexTraceRoot ? { codexTraceRoot } : {}),
       };
       const start = async () => {
-        const publish = () => {
-          this.index.changed(id, "created");
-          writeSealed(join(dir, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint });
-        };
-        if (requiresFuse && !sprite) {
-          await this.startWorker(input, publish);
-          try { this.fuse?.started(id); } catch {}
-        } else {
-          publish();
-          await this.startWorker(input);
-        }
+        const permit = this.authority && preparedProvenance ? await acquireAndVerifyLaunchSink(this.authority, preparedProvenance) : undefined;
+        try {
+          persistLaunchSessionProvenance(this.authority, id, request.team, session.provenance);
+          const publish = () => {
+            const receipts = sessionCreateReceipts(id, fingerprint, session.createdAt);
+            this.index.changed(id, "created");
+            writeSealed(join(dir, "meta.sealed"), this.key, `${id}:meta`, { session, fingerprint, ...(receipts ? { receipts } : {}) });
+            this.changeBus?.publish({ kind: "session", sessionId: id, projectId: session.projectId });
+            this.changeBus?.publish({ kind: "sessions" });
+          };
+          if (requiresFuse && !sprite) {
+            await this.startWorker(input, publish);
+            try { this.fuse?.started(id); } catch {}
+          } else { publish(); await this.startWorker(input); }
+        } finally { permit?.release(); }
       };
       if (remote) await new SpriteWorkerStarts(dir, this.key, id).launch(input, start);
       else await start();
@@ -1122,5 +1108,12 @@ export class Manager {
   events(id: string, after: number, limit: number, types?: Set<string>) {
     this.meta(id);
     return readIndexedEvents(join(this.config.stateDir, "sessions", id), this.key, id, after, limit, types);
+  }
+  verifyJournal(id: string) {
+    this.meta(id);
+    verifyJournalContinuity(join(this.config.stateDir, "sessions", id, "events"));
+  }
+  findOperationTarget(opId: string): { readonly kind: "session"; readonly id: string } | undefined {
+    return findSessionOperationTarget(this.config.stateDir, opId, id => this.meta(id), id => this.deletedReceipt(id));
   }
 }

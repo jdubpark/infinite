@@ -1,19 +1,48 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { getDefaultAutoSelectFamilyAttemptTimeout, setDefaultAutoSelectFamilyAttemptTimeout } from "node:net";
-import { createRemoteClient, RemoteError, type RemoteConnection, type RemoteClient, type RemoteEvents } from "@infinite/remote";
-import { MAX_PENDING_REQUESTS, UUID } from "@infinite/remote/protocol";
-import { nodeRemoteAead } from "./remote-crypto.js";
+import { createRemoteClient, RemoteError, type RemoteAuthV2, type RemoteConnection, type RemoteClient, type RemoteEvents } from "@infinite/remote";
+import { generateEd25519KeyPair, HEX_32, LOWER_UUID, MAX_PENDING_REQUESTS, signUpgradeV2, UUID } from "@infinite/remote/protocol";
+import { migrateCliLocalStateToV2 } from "./client-draft-store.js";
+import { nodeRemoteAead, nodeRemoteCrypto } from "./remote-crypto.js";
 
 type Pairing = { origin: string; token: string };
-type DirectPairing = Pairing & { relay?: never; access?: never };
-export type ClientConfig = { projectId?: string } & (
-  | DirectPairing
-  | (Pairing & { relay: NonNullable<RemoteConnection["relay"]>; access?: RemoteConnection["access"] })
-);
+type DirectPairing = Pairing & { relay?: never; access?: never; auth?: never };
+type RelayV1Pairing = Pairing & { auth?: never; relay: NonNullable<RemoteConnection["relay"]>; access?: RemoteConnection["access"] };
+type RelayV2Pairing = { origin: string; token?: string; auth: RemoteAuthV2; relay: NonNullable<RemoteConnection["relay"]>; access?: RemoteConnection["access"] };
+export type ClientConfig = { projectId?: string } & (DirectPairing | RelayV1Pairing | RelayV2Pairing);
 export type DirectConfig = DirectPairing & { kind: "direct" };
 export type ClientTransport = DirectConfig | { kind: "relay"; remote: RemoteClient };
 export const DIRECT_REQUIRED = "This command requires a direct connection to the host. Use a client configuration paired without --machine.";
+
+export function validateClientConfig(raw: unknown): ClientConfig {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Invalid client configuration");
+  const config = raw as Record<string, unknown>;
+  const origin = originOf(String(config.origin ?? ""), config.relay !== undefined);
+  if (config.auth !== undefined) {
+    const auth = config.auth as Record<string, unknown>;
+    if (
+      !auth || typeof auth !== "object" || Array.isArray(auth)
+      || auth.version !== 2
+      || typeof auth.deviceId !== "string" || !LOWER_UUID.test(auth.deviceId)
+      || typeof auth.privateKeySeed !== "string" || !HEX_32.test(auth.privateKeySeed)
+      || typeof auth.publicKey !== "string" || !HEX_32.test(auth.publicKey)
+      || typeof auth.hostPublicKey !== "string" || !HEX_32.test(auth.hostPublicKey)
+      || (auth.checkpointPublicKey !== undefined && (typeof auth.checkpointPublicKey !== "string" || !HEX_32.test(auth.checkpointPublicKey)))
+    ) {
+      throw new Error("Invalid v2 device credentials in client configuration");
+    }
+    const relay = config.relay as { machineId?: unknown } | undefined;
+    if (!relay || typeof relay.machineId !== "string" || !LOWER_UUID.test(relay.machineId)) {
+      throw new Error("Invalid machine UUID in client configuration");
+    }
+    return { ...(config as unknown as RelayV2Pairing), origin };
+  }
+  if (typeof config.token !== "string" || !/^[\x21-\x7e]{32,200}$/.test(config.token)) {
+    throw new Error("Invalid device key in client configuration");
+  }
+  return { ...(config as unknown as DirectPairing | RelayV1Pairing), origin };
+}
 
 export function requireDirect(transport: ClientTransport): DirectConfig {
   if (transport.kind !== "direct" || transport.relay !== undefined || transport.access !== undefined) throw new Error(DIRECT_REQUIRED);
@@ -150,15 +179,143 @@ async function relayEvents(remote: RemoteClient, path: string, signal: AbortSign
   return new Response(body, { headers: { "Content-Type": "text/event-stream; charset=utf-8" } });
 }
 
-export function createClientApi(config: ClientConfig, clientId = randomUUID()): ClientApi & { clientId: string; transport: ClientTransport } {
+export async function upgradeCliRelayConfigToV2(params: {
+  configPath?: string;
+  config: ClientConfig;
+  api: ClientApi & { clientId: string; transport: ClientTransport };
+  me: { deviceId?: string; machine?: { id?: string }; projects?: { id: string }[]; capabilities?: { remoteProtocolV2?: number } };
+  persist: (next: ClientConfig) => void;
+}): Promise<{ config: ClientConfig; api: ClientApi & { clientId: string; transport: ClientTransport } }> {
+  const { configPath, config, api, me, persist } = params;
+  if (!config.relay) return { config, api };
+  const migrateLocalState = async (
+    legacyToken: string,
+    v2Auth: RemoteAuthV2,
+    activeApi: ClientApi,
+  ): Promise<boolean> => {
+    if (!configPath) return true;
+    let sessions: { id: string; projectId?: string; runtime?: { id?: string } }[] = [];
+    let teamIds: string[] = [];
+    let missionIds: string[] = [];
+    let decisionKeys: string[] = [];
+    let listedOk = true;
+    try {
+      const listed = await activeApi.json<{ sessions?: { id: string; projectId?: string; runtime?: { id?: string } }[] }>("/sessions");
+      if (Array.isArray(listed.sessions)) sessions = listed.sessions;
+    } catch { listedOk = false; }
+    try {
+      const listed = await activeApi.json<{ teams?: { id: string }[] } | { id: string }[]>("/teams?view=list");
+      const items = Array.isArray(listed) ? listed : Array.isArray(listed?.teams) ? listed.teams : [];
+      teamIds = items.map(item => item.id).filter(Boolean);
+    } catch {}
+    try {
+      const listed = await activeApi.json<{ missions?: { id: string }[] } | { id: string }[]>("/missions");
+      const items = Array.isArray(listed) ? listed : Array.isArray(listed?.missions) ? listed.missions : [];
+      missionIds = items.map(item => item.id).filter(Boolean);
+    } catch {}
+    try {
+      const listed = await activeApi.json<{ items?: { key?: string }[] }>("/decision-queue");
+      if (Array.isArray(listed?.items)) decisionKeys = listed.items.map(item => item.key).filter((k): k is string => Boolean(k));
+    } catch {}
+    const projectIds = [
+      ...(config.projectId ? [config.projectId] : []),
+      ...(me.projects?.map(project => project.id) ?? []),
+    ];
+    try {
+      const res = migrateCliLocalStateToV2({
+        configPath,
+        origin: config.origin,
+        legacyToken,
+        v2PublicKey: v2Auth.publicKey,
+        v2PrivateKeySeed: v2Auth.privateKeySeed,
+        sessions,
+        projectIds,
+        teamIds,
+        missionIds,
+        decisionKeys,
+      });
+      return listedOk && res.failed === 0;
+    } catch {
+      return false;
+    }
+  };
+  if (config.auth) {
+    if (config.token) {
+      const migrated = await migrateLocalState(config.token, config.auth, api);
+      if (migrated) {
+        const { token: _legacy, ...clean } = config;
+        const finalized = clean as ClientConfig;
+        persist(finalized);
+        return { config: finalized, api };
+      }
+    }
+    return { config, api };
+  }
+  if (!config.token || !me.capabilities?.remoteProtocolV2) return { config, api };
+  const machineId = (me.machine?.id ?? config.relay.machineId).toLowerCase();
+  const deviceId = me.deviceId?.toLowerCase();
+  if (!deviceId || !LOWER_UUID.test(deviceId) || !LOWER_UUID.test(machineId)) return { config, api };
+  const pair = generateEd25519KeyPair(n => randomBytes(n), nodeRemoteCrypto);
+  const requestId = randomUUID().toLowerCase();
+  const signature = signUpgradeV2({
+    machineId,
+    deviceId,
+    publicKey: pair.publicKey,
+    requestId,
+    privateKeySeed: pair.privateKeySeed,
+    crypto: nodeRemoteCrypto,
+  });
+  const upgraded = await api.json<{
+    deviceId: string;
+    machineId: string;
+    hostPublicKey: string;
+    checkpointPublicKey?: string;
+  }>("/devices/self/upgrade-v2", { requestId, publicKey: pair.publicKey, signature });
+  const auth: RemoteAuthV2 = {
+    version: 2,
+    deviceId: upgraded.deviceId,
+    privateKeySeed: pair.privateKeySeed,
+    publicKey: pair.publicKey,
+    hostPublicKey: upgraded.hostPublicKey,
+    ...(upgraded.checkpointPublicKey ? { checkpointPublicKey: upgraded.checkpointPublicKey } : {}),
+  };
+  const staged: ClientConfig = {
+    ...config,
+    auth,
+    relay: { machineId: upgraded.machineId },
+  };
+  persist(staged);
+  const v2Api = createClientApi(staged, api.clientId);
+  try {
+    await v2Api.json("/me");
+  } catch (error) {
+    if (v2Api.transport.kind === "relay") v2Api.transport.remote.close();
+    throw error;
+  }
+  const migrated = await migrateLocalState(config.token, auth, v2Api);
+  if (api.transport.kind === "relay") api.transport.remote.close();
+  if (!migrated) {
+    return { config: staged, api: v2Api };
+  }
+  const { token: _legacy, ...withoutToken } = staged;
+  const finalized = withoutToken as ClientConfig;
+  persist(finalized);
+  return { config: finalized, api: v2Api };
+}
+
+export function createClientApi(config: ClientConfig, clientId: string = randomUUID()): ClientApi & { clientId: string; transport: ClientTransport } {
   allowSlowConnects();
   const { relay, access } = config;
   if (relay !== undefined && (typeof relay?.machineId !== "string" || !UUID.test(relay.machineId))) throw new Error("Invalid machine UUID in client configuration");
   if (access !== undefined && (!relay || typeof access?.clientId !== "string" || typeof access.clientSecret !== "string")) throw new Error("Invalid relay access configuration");
   const transport: ClientTransport = relay ? {
     kind: "relay",
-    remote: createRemoteClient({ url: originOf(config.origin, true), token: config.token, relay, access },
-      { aead: nodeRemoteAead, requestTimeoutMs: RELAY_CHANNEL_TIMEOUT_MS }),
+    remote: createRemoteClient(
+      config.auth
+        ? { url: originOf(config.origin, true), auth: config.auth, relay, access }
+        : { url: originOf(config.origin, true), token: config.token, relay, access },
+      { crypto: nodeRemoteCrypto, aead: nodeRemoteAead, requestTimeoutMs: RELAY_CHANNEL_TIMEOUT_MS },
+    ),
   } : { kind: "direct", origin: config.origin, token: config.token };
   const relaySlots = requestSlots(MAX_PENDING_REQUESTS);
   const request = async (path: string, body?: unknown, signal?: AbortSignal, headers: Record<string, string> = {}, method?: string) => {

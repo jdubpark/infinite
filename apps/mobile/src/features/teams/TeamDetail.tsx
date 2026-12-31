@@ -48,8 +48,8 @@ export function TeamDetail({ connection, id }: { connection: Connection; id: str
     load: () => api<TeamView>(connection, `/teams/${id}`),
     select: (topic, payload) => topic === "teams" ? (payload as { teams: TeamView[] }).teams.find(team => team.id === id) : undefined,
   });
-  const rating = useTaskRating(connection, id, poll.refresh);
   const { data: me } = usePoll(() => api<Me>(connection, "/me"), 10000, [connection]);
+  const rating = useTaskRating(connection, id, me?.teams?.ratingRevision === 1, poll.refresh);
   const sessionsPoll = usePoll(() => listSessions(connection), 4000, [connection]);
   const sessions = sessionsPoll.data;
   const boardPoll = usePoll(() => api<BoardData>(connection, "/board").then(value => ({ items: value.items, at: Date.now() })).catch(() => ({ items: [] as BoardItem[], at: Date.now() })), 4000, [connection]);

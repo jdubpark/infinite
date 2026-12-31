@@ -27,10 +27,11 @@ test("only the two relay refusals replace the host's rating error", () => {
 });
 
 test("retrying a score reuses the request ID and changing the score starts a new request", () => {
-  const first = { baseline: "original", request: ratingRequest(undefined, "original", 4, () => "first") };
-  assert.deepEqual(ratingRequest(first, "original", 4, () => "retry"), { requestId: "first", score: 4 });
-  assert.deepEqual(ratingRequest(first, "original", 5, () => "changed"), { requestId: "changed", score: 5 });
-  assert.deepEqual(ratingRequest(first, "updated", 4, () => "new"), { requestId: "new", score: 4 });
+  const first = { baseline: "original", request: ratingRequest(undefined, "original", 2, 4, () => "first") };
+  assert.deepEqual(ratingRequest(first, "original", 2, 4, () => "retry"), { requestId: "first", score: 4, expectedRevision: 2 });
+  assert.deepEqual(ratingRequest(first, "original", 2, 5, () => "changed"), { requestId: "changed", score: 5, expectedRevision: 2 });
+  assert.deepEqual(ratingRequest(first, "updated", 2, 4, () => "new"), { requestId: "new", score: 4, expectedRevision: 2 });
+  assert.deepEqual(ratingRequest(first, "original", undefined, 4, () => "older host"), { requestId: "older host", score: 4 });
 });
 
 const receipt = { id: "build", revision: 2, ownerRating: { score: 4, at: "2026-12-18T12:00:00.000Z" } };
@@ -41,7 +42,7 @@ test("a rating requires a task revision and a receipt for that task, revision an
   const target = ratingTarget("machine", "team", task)!;
   assert.notEqual(target.key, ratingTarget("other", "team", task)?.key);
   assert.notEqual(target.key, ratingTarget("machine", "other", task)?.key);
-  const request = ratingRequest(undefined, target.baseline, 4, () => "request");
+  const request = ratingRequest(undefined, target.baseline, target.revision, 4, () => "request");
   assert.equal(ratingConfirmed(target, request, { ...receipt, revision: 1 }), false);
   assert.equal(ratingConfirmed(target, request, { ...receipt, id: "test" }), false);
   assert.equal(ratingConfirmed(target, request, { ...receipt, ownerRating: { score: 3 } }), false);
@@ -65,7 +66,7 @@ function ratingHarness(t: TestContext, team: string) {
   const { setRunRequestApiHandler } = require("./fixtures/mobile-mission-steer-stubs.ts") as typeof import("./fixtures/mobile-mission-steer-stubs.ts");
   const { useTaskRating, observeRating } = require("../apps/mobile/src/features/cost/useCost.ts") as typeof import("../apps/mobile/src/features/cost/useCost.ts");
   let recorded = 0;
-  const mount = () => renderHook(() => useTaskRating({ id: "machine", url: "", token: "" }, team, () => { recorded++; }));
+  const mount = (sendRevision = true) => renderHook(() => useTaskRating({ id: "machine", url: "", token: "" }, team, sendRevision, () => { recorded++; }));
   return { mount, observeRating, setRunRequestApiHandler, recorded: () => recorded };
 }
 
@@ -91,12 +92,29 @@ test("after a lost response the phone retries across remounts and starts a new r
   assert.deepEqual(requests[1], requests[0]);
   await second.read().forTask(replacement, true).onRate(4);
   assert.notEqual(requests[2]?.requestId, requests[0]?.requestId);
+  assert.deepEqual(requests.map(request => request.expectedRevision), [1, 1, 2]);
   assert.equal(recorded(), 1);
   await second.read().forTask(replacement, true).onRate(4);
   assert.notEqual(requests[3]?.requestId, requests[2]?.requestId);
   assert.equal(recorded(), 1);
   assert.match(second.read().forTask(replacement, true).error, /did not confirm/);
   assert.equal(second.read().forTask({ id: "build", revision: 3 }, true).error, "");
+});
+
+test("a rating of a replaced task shows the host's message, and an older host gets no revision", async t => {
+  const harness = ratingHarness(t, "replaced");
+  if (!harness) return;
+  const message = "The task changed. Refresh the team before rating it.", requests: RatingRequest[] = [];
+  harness.setRunRequestApiHandler(async body => { requests.push(body as RatingRequest); throw failure(409, "stale-task-revision", message); });
+  const task = { id: "build", revision: 2 };
+  for (const sendRevision of [true, false]) {
+    const hook = harness.mount(sendRevision);
+    await hook.read().forTask(task, true).onRate(4);
+    assert.equal(hook.read().forTask(task, true).error, message);
+    hook.unmount();
+  }
+  assert.deepEqual(requests.map(request => request.expectedRevision), [2, undefined]);
+  assert.equal(harness.recorded(), 0);
 });
 
 test("a new host score or timestamp ends an uncertain rating retry across remounts", async t => {

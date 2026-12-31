@@ -57,15 +57,15 @@ export function observeRating(key: string, baseline: string) {
   publish(key, current.busy ? { ...current, baseline: null } : undefined);
 }
 
-function beginRating({ key, baseline }: RatingTarget, score: RatingRequest["score"]) {
+function beginRating({ key, baseline, revision }: RatingTarget, sendRevision: boolean, score: RatingRequest["score"]) {
   const current = ratings.get(key);
   if (current?.busy) return;
-  const request = ratingRequest(current, baseline, score, Crypto.randomUUID);
+  const request = ratingRequest(current, baseline, sendRevision ? revision : undefined, score, Crypto.randomUUID);
   publish(key, { request, baseline, busy: true });
   return request;
 }
 
-export function useTaskRating(connection: Connection, teamId: string, onRecorded: () => void) {
+export function useTaskRating(connection: Connection, teamId: string, sendRevision: boolean, onRecorded: () => void) {
   const snapshot = useSyncExternalStore(subscribe, () => ratings);
   const mounted = useRef(true);
   useLayoutEffect(() => {
@@ -79,7 +79,7 @@ export function useTaskRating(connection: Connection, teamId: string, onRecorded
     const busy = Boolean(state?.busy);
     async function onRate(score: RatingRequest["score"]) {
       if (!mounted.current || busy || !fresh || !target) return;
-      const request = beginRating(target, score);
+      const request = beginRating(target, sendRevision, score);
       if (!request) return;
       setError(null);
       let message = "";

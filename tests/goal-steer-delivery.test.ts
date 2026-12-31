@@ -16,7 +16,7 @@ type Held = { goal: ProductGoal; control?: unknown };
 type Internals = { records: Map<string, Held>; step(stored: Held): Promise<void> };
 
 const DIRECTION = "Write the summary in plain words.";
-const LATE = /had already started its delivery, so it did not receive the direction\. The direction stays in the goal's steering/;
+const LATE = /had already started its delivery, so it did not receive the direction\. The direction stays in the goal's steering, and the goal's next run reads it if there is one\./;
 const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 
 async function delivering(kind: Kind, extra: Partial<ProductGoal> = {}) {

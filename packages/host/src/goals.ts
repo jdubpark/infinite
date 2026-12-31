@@ -5,7 +5,7 @@ import { writeSealed, unseal } from "./vault.js";
 import { autonomyOf } from "./autonomy.js";
 import { autonomyStartEvent, startMode } from "./evaluator-profiles.js";
 import { TeamService, TeamError } from "./teams.js";
-import { deliverControl, holdForStoppedCommand, supersedeWaiting } from "./goal-waiting-control.js";
+import { deliverControl, dropLateSteer, holdForStoppedCommand, supersedeWaiting } from "./goal-waiting-control.js";
 import { goalActionSchema, goalExtendSchema, goalOutcomeSchema, goalSteerSchema, parseCreateGoal, type CreateGoal, type GoalCycle, type GoalOutcomeInput, type GoalReasonCode, type ProductGoal } from "./goal-types.js";
 import { SHARED_INPUT_LIMITS } from "./schema-primitives.js";
 import type { Config } from "./types.js";
@@ -478,6 +478,7 @@ export class GoalService {
       if (this.replay(stored, "steer", body)) return withValidGoalDigest(goal, stored.digestOrigin);
       if (!["running", "needs-input"].includes(goal.status)) throw new TeamError(409, "goal-not-running", "Resume the goal before sending direction, or start a new goal if it has stopped.");
       if (stored.launch) throw new TeamError(409, "goal-launch-pending", "The next feature is being attached. Retry this direction after it appears.");
+      if (goal.activeTeamId && this.teams.hasDeliveryAttempt(goal.activeTeamId)) throw new TeamError(409, "delivery-reconciliation-required", "The goal's active run has started its delivery, so this direction cannot change it. If the goal still runs when the delivery has ended, send the direction again. Otherwise start a new goal for further changes.");
       if (goal.steering.length >= SHARED_INPUT_LIMITS.steeringEntries || Buffer.byteLength([goal.objective, ...goal.steering.map(item => `User direction: ${item.text}`), `User direction: ${body.text}`].join("\n\n")) > SHARED_INPUT_LIMITS.goalSteeringBytes)
         throw new TeamError(409, "goal-steering-limit", "Start a new goal with consolidated directions.");
       this.commit(stored, draft => {
@@ -601,6 +602,7 @@ export class GoalService {
       if (this.closed) return false;
       if (!(error instanceof TeamError)) throw error;
       if (["members-stopping", "team-operation-running"].includes(error.code)) return false;
+      if (dropLateSteer(stored, error, { event: text => this.event(stored, text), save: () => this.save(stored) })) return true;
       if (holdForStoppedCommand(stored, control, error, { event: text => this.event(stored, text), save: () => this.save(stored) })) return false;
       if (error.code === "stale-team-revision" && ["pause", "cancel"].includes(control.action)) {
         let team: TeamView;

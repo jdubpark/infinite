@@ -393,7 +393,7 @@ export function assertPromptWithinLimit(prompt: string): void {
 }
 
 export function scratchDirectoryInstructions(scratchDirectory: string): string {
-  return `Host-assigned task scratch directory: ${scratchDirectory}. Use this directory for temporary scripts, browser probes, and generated check outputs. Keep repository files unchanged in read-only roles. This directory belongs only to your current assignment; do not read other members' scratch files.`;
+  return `Host-assigned task scratch directory: ${scratchDirectory}. Use this directory for temporary scripts, browser probes, and generated check outputs. Leave TMPDIR as it is set, because this path can be too long for a Unix socket. Keep repository files unchanged in read-only roles. This directory belongs only to your current assignment; do not read other members' scratch files.`;
 }
 
 export function attachMemberScratchPrompt(

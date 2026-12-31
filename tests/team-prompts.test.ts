@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { createInterface } from "node:readline";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
-import { ENTRY_PARAGRAPH_LIMIT_BYTES, codexMemberToolInstructions, codexSandboxInstructions, contextAccessInstructions, entryCommand, entryInstructions, ownerDirectionLines, reportCommand, reportingInstructions, retargetPrompt, teamContext, teamPrompt } from "../packages/host/src/team-prompts.js";
+import { ENTRY_PARAGRAPH_LIMIT_BYTES, attachMemberScratchPrompt, codexMemberToolInstructions, codexSandboxInstructions, contextAccessInstructions, entryCommand, entryInstructions, ownerDirectionLines, reportCommand, reportingInstructions, retargetPrompt, teamContext, teamPrompt } from "../packages/host/src/team-prompts.js";
 import { hostEntry } from "../packages/host/src/evidence/host-entries.js";
 import { buildCapsule } from "../packages/host/src/eval-rules.js";
 import { buildLaunch } from "../packages/host/src/launch.js";
@@ -704,6 +704,13 @@ test("original prompt and context bytes survive family steering", () => {
   assert.equal(sha256(pinnedPrompts(true)), PIN_PROMPTS_SHA256, "every role and provider, with and without entry tools");
   assert.equal(sha256(pinnedPrompts()), CURRENT_PROMPTS_SHA256, "current entry instructions for every role and provider");
   assert.equal(sha256(pinnedContexts()), PIN_CONTEXTS_SHA256, "the full context file of every role");
+});
+
+test("a member's scratch note follows its unchanged prompt and tells it to leave TMPDIR alone", () => {
+  const prompt = teamPrompt(goalRun(), "implementer", undefined, undefined, "codex", ENTRY_PROFILE), member = { memberId: "m1", prompt, scratchDirectory: undefined };
+  assert.equal(attachMemberScratchPrompt(undefined, member, () => "/srv/scratch/m1"), true);
+  assert.ok(member.prompt.startsWith(`${prompt}\n\nHost-assigned task scratch directory: /srv/scratch/m1. `));
+  assert.match(member.prompt.slice(prompt.length), / Leave TMPDIR as it is set, because this path can be too long for a Unix socket\. /);
 });
 
 const PIN_RECORD = { version: 2, criteria: [

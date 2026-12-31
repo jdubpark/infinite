@@ -461,6 +461,18 @@ for (const disposition of ["no-publication", "owned-branch"] as const) test(`the
   } finally { await h.f.close(); }
 });
 
+test("a closed audit gate keeps the owner's route closed, and the owner can continue after it opens", { timeout: 60_000 }, async () => {
+  const h = await record("merge");
+  try {
+    ended(h, "blocked");
+    const { options } = h.teams as unknown as { options: { audit?: unknown } };
+    options.audit = { gate: { allows: () => false } };
+    await refused(h, /audit gate holds every delivery.*`infinite audit status`/);
+    delete options.audit;
+    await replaced(h);
+  } finally { await h.f.close(); }
+});
+
 test("a delivery continued during a halt that did not pause it starts no session before the release", { timeout: 60_000 }, async () => {
   const h = await record("merge");
   try {

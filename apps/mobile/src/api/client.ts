@@ -528,7 +528,7 @@ export type Me = {
     remoteProtocolV2?: number;
     deviceEnrollment?: number;
   };
-  teams?: { enabled: boolean; lineup?: TeamLineup; evaluatorOverlaps?: string[] };
+  teams?: { enabled: boolean; lineup?: TeamLineup; evaluatorOverlaps?: string[]; ratingRevision?: number };
   goals?: { enabled: boolean };
   usage?: { enabled: boolean; budgets?: Record<string, unknown> };
 };

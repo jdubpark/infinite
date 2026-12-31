@@ -130,6 +130,22 @@ async function fixture(t: TestContext, starting = false) {
   return { root, cwd, hooksDir, config, key, provider, transcript, nativeId, hooks, writeHooks, setState, id, claim, mutations, restart, useProjectContexts, get sessions() { return sessions!; } };
 }
 
+async function openHost(t: TestContext, f: Awaited<ReturnType<typeof fixture>>) {
+  await f.sessions.close();
+  const owner = randomBytes(32).toString("base64url");
+  const runDir = mkdtempSync(join(tmpdir(), "inf-cmuxrun-"));
+  t.after(() => rmSync(runDir, { recursive: true, force: true }));
+  const config: Config = { ...f.config, runDir, tokens: [{ id: "owner", label: "Owner", role: "owner", hash: hashToken(owner) }] };
+  writeFileSync(config.keyFile, f.key, { mode: 0o600 });
+  const app = createApp(config, f.key);
+  await new Promise<void>(resolve => app.server.listen(0, "127.0.0.1", resolve));
+  config.port = (app.server.address() as { port: number }).port;
+  t.after(async () => { app.closeConnections(); await new Promise<void>(resolve => app.server.close(() => resolve())); });
+  const origin = `http://127.0.0.1:${config.port}`;
+  const fetchApi = apiClient(origin, { owner, controller: owner, viewer: owner });
+  return { app, origin, owner, fetchApi };
+}
+
 test("cmux launch uses the shared verified project context and rejects a revoked source binding", { timeout: 20000 }, async (t) => {
   const f = await fixture(t);
   f.config.projects[0]!.source = { mode: "github", repository: "example/original", baseBranch: "main" };
@@ -496,6 +512,22 @@ test("cmux creates once, resumes native history without replaying its prompt, an
   assert.equal(f.mutations().length, count, "unreadable receipts cannot turn an uncertain launch into a new launch");
 });
 
+test("a cmux start whose provenance cannot be saved is refused before cmux is asked, and the same request then starts once", { timeout: 30000 }, async (t) => {
+  const f = await fixture(t);
+  const { app, fetchApi } = await openHost(t, f);
+  const launches = () => f.mutations().filter(row => row.method === "workspace.create").length;
+  const request = { requestId: randomUUID(), backend: "cmux", provider: "claude", projectId: "project", title: "Provenance", prompt: "" };
+
+  const failing = t.mock.method(app.manager.authority!.ledger!, "saveProvenance", () => false);
+  const refused = await fetchApi("/sessions", "owner", request);
+  assert.deepEqual([refused.status, refused.body.code, refused.body.retryable], [503, "authority-unavailable", true]);
+  assert.equal(launches(), 0, "the host reported a refusal for a session that it had started");
+  failing.mock.restore();
+  const started = await fetchApi("/sessions", "owner", request);
+  assert.equal(started.body.id, request.requestId, JSON.stringify(started.body));
+  assert.equal(launches(), 1);
+});
+
 test("concurrent cmux observations share work and do not delay control", { timeout: 30000 }, async (t) => {
   const f = await fixture(t);
   const control = await f.claim();
@@ -546,18 +578,7 @@ test("concurrent cmux observations share work and do not delay control", { timeo
 
 test("a cmux session in the project holds a workspace sync, and cmux starts are refused while one applies", { timeout: 30000 }, async (t) => {
   const f = await fixture(t);
-  await f.sessions.close();
-  const owner = randomBytes(32).toString("base64url");
-  const runDir = mkdtempSync(join(tmpdir(), "inf-cmuxrun-"));
-  t.after(() => rmSync(runDir, { recursive: true, force: true }));
-  const config: Config = { ...f.config, runDir, tokens: [{ id: "owner", label: "Owner", role: "owner", hash: hashToken(owner) }] };
-  writeFileSync(config.keyFile, f.key, { mode: 0o600 });
-  const app = createApp(config, f.key);
-  await new Promise<void>(resolve => app.server.listen(0, "127.0.0.1", resolve));
-  config.port = (app.server.address() as { port: number }).port;
-  t.after(async () => { app.closeConnections(); await new Promise<void>(resolve => app.server.close(() => resolve())); });
-  const origin = `http://127.0.0.1:${config.port}`;
-  const fetchApi = apiClient(origin, { owner, controller: owner, viewer: owner });
+  const { app, origin, owner, fetchApi } = await openHost(t, f);
   const listed = await fetchApi("/sessions");
   assert.ok(listed.body.sessions.some((s: { backend: string; projectId: string; status: string }) => s.backend === "cmux" && s.projectId === "project" && s.status === "running"));
   const missingCmuxControl = await fetchApi(`/sessions/${randomUUID()}/control`, "owner", { action: "renew" });

@@ -187,14 +187,13 @@ test("a grant that names a base merges and creates only against that base, and a
   assert.equal((await gh(mergeGrant, [...create, "--base", "release"])).status, 200);
 });
 
-test("the client sends gh to the broker with the current branch as head and answers Git with the grant", async () => {
+function clientRun(checkout: string) {
   const clientScript = resolve("scripts/github-app-client.mjs");
   const clientConfig = join(root, "client.json");
   writeFileSync(clientConfig, JSON.stringify({ tokenDirectory, githubCli: "/usr/bin/false" }), { mode: 0o600 });
-  const checkout = join(root, "checkout");
   execFileSync("git", ["init", "-q", "-b", "infinite/team-2", checkout]);
   const env = { PATH: process.env.PATH!, HOME: root, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", INFINITE_GITHUB_PROXY: `http://127.0.0.1:${port}`, INFINITE_GITHUB_GRANT: prGrant };
-  const run = (args: string[], input: string, extra: Record<string, string> = {}) => new Promise<{ code: number | null; stdout: string; stderr: string }>(done => {
+  return (args: string[], input: string, extra: Record<string, string> = {}) => new Promise<{ code: number | null; stdout: string; stderr: string }>(done => {
     const child = spawn(process.execPath, [clientScript, "--config", clientConfig, ...args], { cwd: checkout, env: { ...env, ...extra } });
     let stdout = "", stderr = "";
     child.stdout.on("data", chunk => { stdout += chunk; });
@@ -202,6 +201,40 @@ test("the client sends gh to the broker with the current branch as head and answ
     child.on("close", code => done({ code, stdout, stderr }));
     child.stdin.end(input);
   });
+}
+
+test("the client reads a pull request body file itself, and the broker sees only its text", async () => {
+  const checkout = join(root, "body-checkout"), run = clientRun(checkout);
+  const comment = (...body: string[]) => run(["gh", "--", "pr", "comment", "12", ...body], "From standard input\n");
+  writeFileSync(join(checkout, "body.md"), "From a file\n");
+  writeFileSync(join(checkout, "full.md"), "x".repeat(65536));
+  writeFileSync(join(checkout, "large.md"), `private text ${"x".repeat(65536)}`);
+  const sent = ["pr", "comment", "12", "--body-file=-", "--repo=example/product"];
+  for (const [body, text] of [
+    [["--body-file", "body.md"], "From a file\n"], [["--body-file=body.md"], "From a file\n"], [["-F", join(checkout, "body.md")], "From a file\n"],
+    [["--body-file", "full.md"], "x".repeat(65536)],
+    [["--body-file", "-"], "From standard input\n"], [["--body-file=-"], "From standard input\n"], [["-F", "-"], "From standard input\n"],
+  ] as const) {
+    const result = await comment(...body);
+    assert.deepEqual([result.code, result.stderr], [0, ""], body.join(" "));
+    assert.deepEqual([calls().at(-1).args, calls().at(-1).stdin], [sent, text], body.join(" "));
+  }
+  const reached = records.length;
+  for (const [path, message] of [["missing.md", "The pull request body file cannot be read (ENOENT).\n"], [".", "The pull request body file cannot be read (EISDIR).\n"],
+    ["large.md", "The pull request body is larger than 64 KiB.\n"]] as const) for (const body of [["--body-file", path], [`--body-file=${path}`], ["-F", path]]) {
+    const result = await comment(...body);
+    assert.deepEqual([result.code, result.stdout, result.stderr], [1, "", message], body.join(" "));
+  }
+  assert.equal(records.length, reached, "a body that cannot be sent never reaches the broker");
+  for (const [args, reason] of [
+    [["pr", "comment", "12", "--body-file"], /flag-value-missing:--body-file/], [["pr", "comment", "12", "--body-file="], /flag-value-refused:--body-file/],
+    [["pr", "comment", "12", "--body-file", "body.md", "-F", "large.md"], /flag-value-refused:-F/], [["pr", "comment", "12", "--body-file", "body.md", "-F", "-"], /flag-repeated:-F/],
+    [["api", "user", "-F", "missing.md"], /command-refused/],
+  ] as const) assert.match((await run(["gh", "--", ...args], "")).stderr, reason, args.join(" "));
+});
+
+test("the client sends gh to the broker with the current branch as head and answers Git with the grant", async () => {
+  const run = clientRun(join(root, "checkout"));
   const created = await run(["gh", "--", "pr", "create", "--base", "main", "--title", "Ship", "--body-file", "-"], "Body\n");
   assert.equal(created.code, 0, created.stderr);
   assert.equal(created.stdout, "ran with [redacted]\n");

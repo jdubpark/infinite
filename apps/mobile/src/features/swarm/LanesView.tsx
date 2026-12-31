@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
-import type { Stage } from "@infinite/attention/swarm";
+import type { Stage, SwarmModel } from "@infinite/attention/swarm";
 import { Glyph } from "../../components/Icon";
 import { Sheet, SheetRow } from "../../components/Glass";
 import { theme } from "../../theme";
@@ -46,15 +46,15 @@ export function MachineLine({ resources }: { resources: MachineResources }) {
 
 type PressMonkey = (monkey: Monkey) => void;
 
-function LaneCard({ unit, width, fontScale, onOpenTeam, onPressMonkey }: { unit: LaneUnit; width: number; fontScale: number; onOpenTeam: (teamId: string) => void; onPressMonkey: PressMonkey }) {
+function LaneCard({ unit, waitsOn, width, fontScale, onOpenTeam, onPressMonkey }: { unit: LaneUnit; waitsOn: SwarmModel["waitsOn"]; width: number; fontScale: number; onOpenTeam: (teamId: string) => void; onPressMonkey: PressMonkey }) {
   const { palette, s } = useSwarmTheme();
-  const spoken = [`Open team ${unit.title}`, unit.context, unit.trackLabel, unit.facts, unit.cost?.spoken, unit.waiting ? `${unit.waiting} waiting on you` : ""].filter(Boolean).join(", ");
+  const spoken = [`Open team ${unit.title}`, unit.context, unit.trackLabel, unit.facts, unit.cost?.spoken, unit.waiting ? `${unit.waiting} waiting on ${waitsOn}` : ""].filter(Boolean).join(", ");
   return <View style={s.lane}>
     <Pressable accessibilityRole="button" accessibilityLabel={spoken} onPress={() => onOpenTeam(unit.teamId)} style={({ pressed }) => [s.headMain, pressed && s.pressed]}>
       <View style={s.titleRow}>
         <SwarmIcon name="team" size={theme.icon.action} color={palette.ink} />
         <Text style={s.cardTitle} numberOfLines={2}>{unit.title}</Text>
-        <WaitingCount count={unit.waiting} />
+        <WaitingCount count={unit.waiting} waitsOn={waitsOn} />
         <Glyph name="forward" size={theme.icon.inline} color={palette.mutedInk} />
       </View>
       <View style={s.detailRow}>
@@ -71,8 +71,8 @@ function LaneCard({ unit, width, fontScale, onOpenTeam, onPressMonkey }: { unit:
   </View>;
 }
 
-export function LanesView({ lanes, width, fontScale, onOpenTeam, onPressMonkey, onJump }: {
-  lanes: Lanes; width: number; fontScale: number; onOpenTeam: (teamId: string) => void; onPressMonkey: PressMonkey; onJump: (y: number) => void;
+export function LanesView({ lanes, waitsOn, width, fontScale, onOpenTeam, onPressMonkey, onJump }: {
+  lanes: Lanes; waitsOn: SwarmModel["waitsOn"]; width: number; fontScale: number; onOpenTeam: (teamId: string) => void; onPressMonkey: PressMonkey; onJump: (y: number) => void;
 }) {
   const { palette, s } = useSwarmTheme();
   const base = useRef(0);
@@ -83,7 +83,7 @@ export function LanesView({ lanes, width, fontScale, onOpenTeam, onPressMonkey, 
   };
   return <View onLayout={event => { base.current = event.nativeEvent.layout.y; }}>
     <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.stops}>
-      {lanes.stops.map(stop => <Pressable key={stop.stage} accessibilityRole="button" accessibilityLabel={stopLabel(stop)} accessibilityState={{ disabled: !stop.units }}
+      {lanes.stops.map(stop => <Pressable key={stop.stage} accessibilityRole="button" accessibilityLabel={stopLabel(stop, waitsOn)} accessibilityState={{ disabled: !stop.units }}
         disabled={!stop.units} onPress={() => jump(stop.stage)}
         style={({ pressed }) => [s.stop, !stop.units && s.stopEmpty, pressed && s.pressed]}>
         <Text style={s.stopCount}>{stop.units}</Text>
@@ -101,12 +101,12 @@ export function LanesView({ lanes, width, fontScale, onOpenTeam, onPressMonkey, 
       <Roster monkeys={lanes.loose} width={width} fontScale={fontScale} onPress={onPressMonkey} />
     </View> : null}
     {lanes.sections.map(section => <View key={section.stage} onLayout={event => { offsets.current.set(section.stage, event.nativeEvent.layout.y); }}>
-      <View style={s.heading} accessible accessibilityRole="header" accessibilityLabel={`${section.title}, ${sectionLine(section)}`}>
+      <View style={s.heading} accessible accessibilityRole="header" accessibilityLabel={`${section.title}, ${sectionLine(section, waitsOn)}`}>
         <Text style={s.headingTitle}>{section.title}</Text>
         <Text style={s.headingCount}>{section.units.length}</Text>
-        <WaitingCount count={section.waiting} />
+        <WaitingCount count={section.waiting} waitsOn={waitsOn} />
       </View>
-      {section.units.map(unit => <LaneCard key={unit.key} unit={unit} width={width} fontScale={fontScale} onOpenTeam={onOpenTeam} onPressMonkey={onPressMonkey} />)}
+      {section.units.map(unit => <LaneCard key={unit.key} unit={unit} waitsOn={waitsOn} width={width} fontScale={fontScale} onOpenTeam={onOpenTeam} onPressMonkey={onPressMonkey} />)}
     </View>)}
     {lanes.ghosts.length ? <View>
       <View style={s.heading} accessibilityRole="header">

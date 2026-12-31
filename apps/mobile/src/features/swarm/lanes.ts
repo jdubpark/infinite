@@ -91,14 +91,14 @@ export function buildLanes(model: SwarmModel, context: TreeContext): Lanes {
   };
 }
 
-export function sectionLine(section: Pick<LaneSection, "units" | "agents" | "waiting">): string {
-  return [plural(section.units.length, "team"), plural(section.agents, "agent"), section.waiting ? `${section.waiting} waiting on you` : ""].filter(Boolean).join(" · ");
+export function sectionLine(section: Pick<LaneSection, "units" | "agents" | "waiting">, waitsOn: SwarmModel["waitsOn"]): string {
+  return [plural(section.units.length, "team"), plural(section.agents, "agent"), section.waiting ? `${section.waiting} waiting on ${waitsOn}` : ""].filter(Boolean).join(" · ");
 }
 
-export function stopLabel(stop: LaneStop): string {
+export function stopLabel(stop: LaneStop, waitsOn: SwarmModel["waitsOn"]): string {
   const title = STAGE_TITLE[stop.stage];
   if (!stop.units) return `${title}, no teams`;
-  return `Jump to ${title}, ${plural(stop.units, "team")}${stop.waiting ? `, ${stop.waiting} waiting on you` : ""}`;
+  return `Jump to ${title}, ${plural(stop.units, "team")}${stop.waiting ? `, ${stop.waiting} waiting on ${waitsOn}` : ""}`;
 }
 
 export const laneAgents = (lanes: Lanes): Monkey[] => [...lanes.loose, ...lanes.sections.flatMap(section => section.units.flatMap(unit => unit.monkeys))];

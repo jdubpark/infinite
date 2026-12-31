@@ -1,5 +1,6 @@
 import { theme } from "../../theme";
 import { Pressable, Text, View } from "react-native";
+import type { SwarmModel } from "@infinite/attention/swarm";
 import { Glyph } from "../../components/Icon";
 import { Roster } from "./Monkey";
 import type { Branch, Monkey, TrackStep, Tree, TreeNote } from "./model";
@@ -15,10 +16,10 @@ export function StageDots({ track, label }: { track: readonly TrackStep[]; label
   </View>;
 }
 
-export function WaitingCount({ count }: { count: number }) {
+export function WaitingCount({ count, waitsOn }: { count: number; waitsOn: SwarmModel["waitsOn"] }) {
   const { palette, s } = useSwarmTheme();
   if (!count) return null;
-  return <View accessible accessibilityLabel={`${count} waiting on you`} style={s.inline}>
+  return <View accessible accessibilityLabel={`${count} waiting on ${waitsOn}`} style={s.inline}>
     <SwarmIcon name="needs-you" size={theme.icon.small} color={palette.hot} />
     <Text style={s.asks}>{count}</Text>
   </View>;
@@ -49,15 +50,15 @@ function BranchSection({ branch, nested, ruled, width, fontScale, onOpen, onPres
   </View>;
 }
 
-export function TreeCard({ tree, width, fontScale, onOpen, onOpenTeam, onPressMonkey }: { tree: Tree; width: number; fontScale: number; onOpen?: () => void; onOpenTeam: (teamId: string) => void; onPressMonkey: PressMonkey }) {
+export function TreeCard({ tree, waitsOn, width, fontScale, onOpen, onOpenTeam, onPressMonkey }: { tree: Tree; waitsOn: SwarmModel["waitsOn"]; width: number; fontScale: number; onOpen?: () => void; onOpenTeam: (teamId: string) => void; onPressMonkey: PressMonkey }) {
   const { palette, s } = useSwarmTheme();
-  const spoken = [onOpen ? `Open ${tree.kind} ${tree.title}` : tree.title, tree.detail, tree.cost?.spoken, tree.waiting ? `${tree.waiting} waiting on you` : ""].filter(Boolean).join(", ");
+  const spoken = [onOpen ? `Open ${tree.kind} ${tree.title}` : tree.title, tree.detail, tree.cost?.spoken, tree.waiting ? `${tree.waiting} waiting on ${waitsOn}` : ""].filter(Boolean).join(", ");
   const nested = tree.kind === "mission";
   const head = <>
     <View style={s.titleRow}>
       <SwarmIcon name={tree.kind} size={theme.icon.action} color={palette.ink} />
       <Text style={s.cardTitle} numberOfLines={2}>{tree.title}</Text>
-      <WaitingCount count={tree.waiting} />
+      <WaitingCount count={tree.waiting} waitsOn={waitsOn} />
       {onOpen ? <Glyph name="forward" size={theme.icon.inline} color={palette.mutedInk} /> : null}
     </View>
     {tree.subtitle || tree.cost ? <View style={s.detailRow}>

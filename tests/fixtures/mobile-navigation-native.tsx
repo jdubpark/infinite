@@ -8,6 +8,7 @@ export { Alert } from "./mobile-queue-answer-native";
 export const Defs = "defs", Marker = "marker", G = "g";
 export const Keyboard = { dismiss() {}, addListener: () => ({ remove() {} }) };
 export const Linking = { openURL: async () => {} };
+export const AccessibilityInfo = { isReduceMotionEnabled: async () => true, addEventListener: () => ({ remove() {} }) };
 export const useWindowDimensions = () => ({ width: 360, height: 780, fontScale: 1 });
 export const useDictation = () => ({});
 export const Animated = {

@@ -41,8 +41,8 @@ function paint(style: Paint | Paint[] | undefined) {
   return { backgroundColor, color, display };
 }
 
-export function View({ children, style }: { children?: ReactNode; style?: Paint | Paint[] }) {
-  return <div style={paint(style)}>{children}</div>;
+export function View({ children, style, accessible, accessibilityLabel }: { children?: ReactNode; style?: Paint | Paint[]; accessible?: boolean; accessibilityLabel?: string }) {
+  return <div style={paint(style)} aria-label={accessible ? accessibilityLabel : undefined}>{children}</div>;
 }
 
 export function Modal({ visible, children, onDismiss }: { visible: boolean; children: ReactNode; onDismiss?: () => void }) {

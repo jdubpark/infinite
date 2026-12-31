@@ -210,8 +210,8 @@ test("a body over the line limits is raised and the lines within them are still 
 
 test("a long command is read without an error, in a time that grows with its length", { timeout: 300_000 }, () => {
   const shapes: Record<string, [number, (index: number) => string]> = {
-    "one command that repeats rm": [256_000, index => `rm p/${index} `], "one removal per line": [500_000, index => `rm -rf p/${index}\n`],
-    "one letter per line": [500_000, () => "a\n"], "words after the command of script": [500_000, index => index ? "a " : "script -c true "],
+    "one command that repeats rm": [256_000, index => `rm $PART/${index} `], "one removal per line": [500_000, index => `rm -rf $PART/${index}\n`],
+    "one letter per line": [500_000, () => "a\n"], "words after the command of script": [500_000, index => index ? "$A " : "script -c true "],
   };
   for (const [name, [size, part]] of Object.entries(shapes)) {
     let command = "";
@@ -229,10 +229,10 @@ test("a removal that writes to a file outside the workspace reaches the owner", 
 });
 
 test("a directory that grows past the length of a path is unknown, and the command is raised", { timeout: 60_000 }, () => {
-  const command = "cd a;".repeat(256_000 / 5), reading = readRequest(bash(command));
+  const command = `cd ${"a/".repeat(2_000)}; cd ${"b/".repeat(100)}; cat c`, reading = readRequest(bash(command));
   assert.ok(reading.opaqueReasons.includes("unresolved-directory"));
   assert.ok(raise(bash(command), { rejectHistory: false }, reading).includes("raise:opaque"));
-  assert.ok(Math.max(...reading.targets.map(target => target.path.length)) <= 4_096);
+  assert.deepEqual(reading.targets.map(target => target.path), [`${ROOT}${"/a".repeat(2_000)}`]);
   assert.equal(readRequest(bash(`${"cd a;".repeat(100)}cat b`)).targets.at(-1)!.path, `${ROOT}${"/a".repeat(100)}/b`);
 });
 

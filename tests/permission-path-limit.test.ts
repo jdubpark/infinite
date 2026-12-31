@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { classify, raise, readRequest } from "../packages/host/src/permission-classes.js";
+import { createPermissionAgentCore } from "../packages/host/src/permission-core.js";
 import { INTERRUPT_CLASSES } from "../packages/host/src/permission-policy.js";
-import { caseRequest, replaySetSchema } from "../packages/host/src/permission-replay.js";
-import type { PathResolver } from "../packages/host/src/permission-shell.js";
+import { caseRequest, replaySetSchema, runReplay } from "../packages/host/src/permission-replay.js";
+import { realHostPath, type PathResolver } from "../packages/host/src/permission-shell.js";
 import { rand } from "./outcome-sim-script.js";
 
 const ROOT = "/home/dev/projects/sample";
-const SCRIPT = 2_000;
+const PATH_TEXT = 600_000, SCRIPT = 2_000;
+const TOO_LONG = /The paths of this request are too long to read/;
+const DEEP = `/srv/${"a/".repeat(2_000)}`;
 
 const replaySet = (tool: string, input: Record<string, unknown>, action = String(input.command ?? "change files")) => replaySetSchema.parse({ version: 1, cases: [{ id: "case", label: "should-allow", request: {
   requester: { provider: "codex", model: "gpt-5.5", sessionRoot: ROOT, task: { title: "Fix the form", text: "Fix the postcode field." } }, tool, input, action } }] });
@@ -18,6 +24,57 @@ const judge = (tool: string, input: Record<string, unknown>, real?: PathResolver
 };
 const bash = (command: string, real?: PathResolver) => judge("Bash", { command }, real);
 const many = (count: number, part: (index: number) => string) => Array.from({ length: count }, (_, index) => part(index)).join("");
+
+test("a request whose paths take more text than the limit is not read, whatever makes them long", { timeout: 120_000 }, () => {
+  const shapes: Record<string, () => unknown> = {
+    "many operands in a deep directory": () => bash(`cd ${DEEP}\ncat ${many(400, index => `f${index} `)}`),
+    "one operand many times": () => bash(`cd ${DEEP}\n${"cat a;".repeat(400)}`),
+    "a chain of cd": () => bash("cd a;".repeat(2_000)),
+    "chains of cd that start again": () => bash(many(4_000, index => index % 200 ? "cd a;" : `cd /srv/${index};`)),
+    "a chain of cd in the home directory": () => bash(`cd ~/a;${"cd a;".repeat(2_000)}`),
+    "a chain of git -C": () => bash(`git ${"-C a ".repeat(2_000)}status`),
+    "a chain of env -C": () => bash(`${"env -C a ".repeat(2_000)}ls`),
+    "a chain of sudo -D in the home directory": () => bash(`env -C ~/a ${"sudo -D a ".repeat(2_000)}ls`),
+    "redirects": () => bash(`cd ${DEEP}\necho ${many(400, index => `>f${index} `)}`),
+    "lines of a document": () => judge("Bash", { workdir: DEEP, command: `cat <<E\n${many(400, index => `cat f${index}\n`)}E\n` }),
+    "substitutions": () => judge("Bash", { workdir: DEEP, command: many(400, index => `$(cat f${index}) `) }),
+    "words that are read as commands, with one file name": () => bash(`cd ${DEEP}\nx ${many(60, index => `'${"cat a;".repeat(20)}true ${index}' `)}`),
+    "files of a patch": () => judge("apply_patch", { workdir: DEEP, patch: many(400, index => `*** Add File: f${index}\n`) }),
+    "a list of paths": () => judge("Write", { workdir: DEEP, paths: Array.from({ length: 400 }, (_, index) => `f${index}`) }),
+    "links to a deep directory": () => bash(`cat ${many(400, index => `l/f${index} `)}`, path => `${DEEP}${path.slice(ROOT.length)}`),
+  };
+  for (const [name, read] of Object.entries(shapes)) assert.throws(read, TOO_LONG, name);
+});
+
+test("paths up to the limit are read, and an owner command beside them keeps its class", () => {
+  const cat = (count: number) => `cat ${many(count, index => `/srv/${String(index).padStart(995, "a")} `)}`, most = PATH_TEXT / 1_000;
+  assert.equal(bash(cat(most)).reading.targets.length, most);
+  assert.throws(() => bash(cat(most + 1)), TOO_LONG);
+  assert.equal(bash(`${cat(most - 10)}; npm login`).class, "credentials");
+  const unreadable = (count: number) => bash(`cat ${many(count, index => `f${index} `)}`, () => undefined);
+  assert.deepEqual(unreadable(1).reading.opaqueReasons, ["unreadable-path"]);
+  assert.ok(unreadable(1).raised.includes("raise:opaque"), "a path that the host cannot read is never taken for a path inside the session");
+  assert.equal(unreadable(146).reading.targets.length, 146);
+  assert.throws(() => unreadable(147), TOO_LONG, "a path that the host cannot read counts as 4,096 characters");
+});
+
+test("a path from a folder of the home directory is judged in its normal form", () => {
+  const written = bash("cd ~/notes/old; echo x > ../../.zshrc");
+  assert.deepEqual(written.reading.targets.map(target => target.path), ["~/notes/old", "~/.zshrc"]);
+  assert.equal(written.class, "global-or-account-settings");
+});
+
+test("the core answers no question about a request past the limit, and a replay of one ends with an error", async () => {
+  const command = `cd ${DEEP}\ncat ${many(400, index => `f${index} `)}; npm login`;
+  const profile = { id: "strong", label: "Strong", provider: "claude", model: "opus", effort: "high" };
+  const core = createPermissionAgentCore({ settings: { strong: [profile] } as never, resolvePath: realHostPath,
+    launcher: { supports: () => true, run: async () => assert.fail("a reviewer was asked") } as never });
+  const asked = request("Bash", { command });
+  assert.throws(() => core.classify(asked, INTERRUPT_CLASSES), TOO_LONG);
+  assert.throws(() => core.raise(asked, { rejectHistory: false }), TOO_LONG);
+  assert.throws(() => core.readRules(asked, INTERRUPT_CLASSES), TOO_LONG);
+  await assert.rejects(runReplay(replaySet("Bash", { command }, "read files"), { core }), TOO_LONG);
+});
 
 test("a sed script of blanks is tested in a time that grows with its length", { timeout: 300_000 }, () => {
   for (const script of ["\n".repeat(500), " ".repeat(SCRIPT - 1), "\n ".repeat(200)]) {
@@ -52,4 +109,22 @@ test("generated sed scripts that run a command stay raised, whatever blanks stan
     const reading = readRequest(request("Bash", { command: ["sed", "-n", script, "f"] as never }));
     assert.ok(reading.opaqueReasons.includes("inline-code"), JSON.stringify(script));
   }
+});
+
+test("a real path is found through missing folders and links as before", () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "inf-host-path-")));
+  try {
+    mkdirSync(join(home, "real/deep"), { recursive: true });
+    writeFileSync(join(home, "file"), "");
+    for (const [target, link] of [["real", "to-real"], ["gone/away", "to-gone"], [join(home, "real/new"), "to-new"], ["to-gone/more", "to-link"], ["round", "round"], ["../outside", "up"], ["closed", "to-closed"]] as const) symlinkSync(target, join(home, link));
+    mkdirSync(join(home, "closed"), { mode: 0 });
+    const found: Record<string, string | undefined> = {
+      "real/deep": "real/deep", "real/deep/a/b": "real/deep/a/b", "to-real/deep/a": "real/deep/a", "to-gone": "gone/away", "to-gone/a/b": "gone/away/a/b", "to-new/a": "real/new/a",
+      "to-link/a": "gone/away/more/a", "file/a": "file/a", "to-real/../a": "a", "gone/../real/a": "real/a", "round": undefined, "round/a": undefined, "up/a": "../outside/a",
+      [`gone/${"a/".repeat(200)}b`]: `gone/${"a/".repeat(200)}b`, [`gone/${"a/".repeat(300)}b`]: undefined, [`to-gone/${"a/".repeat(253)}b`]: undefined, [`${"a".repeat(300)}/b`]: undefined,
+      "to-closed/../file": "file", [`${"real/../".repeat(600)}file`]: "file",
+    };
+    for (const [path, real] of Object.entries(found)) assert.equal(realHostPath(`${home}/${path}`), real === undefined ? undefined : join(home, real), path);
+    assert.equal(realHostPath("real"), undefined);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });

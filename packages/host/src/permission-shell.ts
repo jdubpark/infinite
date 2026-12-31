@@ -683,26 +683,30 @@ export function resolveWord(word: string, cwd: string | undefined, real?: PathRe
   if (word.includes("$") || word.includes("`")) return undefined;
   if (word.startsWith("~")) return undefined;
   if (!posix.isAbsolute(word) && !cwd) return undefined;
-  if (!posix.isAbsolute(word) && cwd!.startsWith("~")) return `~${posix.normalize(`/${cwd!.slice(1)}/${word}`).replace(/\/$/, "")}`;
   const raw = posix.isAbsolute(word) ? word : `${cwd}/${word}`;
-  return real?.(raw) ?? posix.resolve(raw);
+  const found = real?.(raw);
+  return raw.startsWith("~") ? `~${posix.normalize(`/${raw.slice(1)}`).replace(/\/$/, "")}` : found ?? posix.resolve(raw);
 }
 
 export type PathResolver = (path: string) => string | undefined;
 
 const missing = (error: unknown) => ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
+const absent = (path: string) => {
+  try { return !lstatSync(path, { throwIfNoEntry: false }); } catch (error) { return missing(error); }
+};
 
 export function realHostPath(path: string, depth = 0): string | undefined {
   if (!posix.isAbsolute(path) || depth > 8) return undefined;
   let current = path;
   const rest: string[] = [];
   for (let step = 0; step < 256; step++) {
+    const gone = absent(current);
     try {
-      const real = realpathSync.native(current);
-      return rest.length ? posix.join(real, ...rest) : real;
+      const real = gone ? undefined : realpathSync.native(current);
+      if (real !== undefined) return rest.length ? posix.join(real, ...rest) : real;
     } catch (error) { if (!missing(error)) return undefined; }
     let link: string | undefined;
-    try { if (lstatSync(current).isSymbolicLink()) link = readlinkSync(current); }
+    try { if (!gone && lstatSync(current).isSymbolicLink()) link = readlinkSync(current); }
     catch (error) { if (!missing(error)) return undefined; }
     if (link !== undefined) return realHostPath([posix.isAbsolute(link) ? link : `${posix.dirname(current)}/${link}`, ...rest].join("/"), depth + 1);
     const parent = posix.dirname(current);

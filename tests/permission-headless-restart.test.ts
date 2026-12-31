@@ -348,6 +348,18 @@ test("a call made while the host restarts is not taken before the reviewer check
   } finally { await r.close(); }
 });
 
+test("a call whose paths are too long to read is denied, and the host takes the next call", { timeout: 60_000 }, async t => {
+  const r = restartRig(t), long = `cd /srv/${"a/".repeat(2_000)}\ncat ${Array.from({ length: 400 }, (_, index) => `f${index}`).join(" ")}`;
+  try {
+    writeFileSync(r.checked, "");
+    await r.start();
+    assert.equal((await r.worker().pre("cat ~/.netrc", "toolu_1")).decision, "defer");
+    assert.deepEqual(await r.worker().pre(long, "toolu_2"), unavailable);
+    assert.deepEqual(await raise(r.worker(), long), { decision: "deny", reason: requesterNotice("needs-owner") });
+    assert.equal((await r.worker().pre("cat ~/.netrc", "toolu_3")).decision, "defer");
+  } finally { await r.close(); }
+});
+
 test("a restored run's calls are not decided before an older coordinator answer is fenced", { timeout: 90_000 }, async t => {
   const r = restartRig(t);
   const logged = async (path: string) => JSON.stringify((await r.api("/permissions/log")).entries).includes(path);

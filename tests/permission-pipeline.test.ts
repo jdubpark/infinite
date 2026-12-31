@@ -413,6 +413,16 @@ test("a verdict reached after the review read source files answers only the deli
   assert.equal(f.core.reviews.length, 4);
 }));
 
+test("a request that the rules cannot read stays with the owner, asks no reviewer, and ends an earlier allow", () => withFixture(async f => {
+  f.delegate();
+  const build = request({ action: "npm run build" }), allowed = decided(await f.pipeline.decide(build), "allow");
+  assert.equal(f.pipeline.applicable(allowed.decisionId, build), true);
+  f.core.readRules = () => { throw new Error("The paths of this request are too long to read"); };
+  assert.equal(decided(await f.pipeline.decide(request({ action: "cat far/away" })), "undeliverable").reason, "The permission agent could not read this request.");
+  assert.equal(f.pipeline.applicable(allowed.decisionId, build), false);
+  assert.equal(f.core.reviews.length, 1);
+}));
+
 test("a request that did not qualify is never allowed, and one with no one-shot reject is undeliverable", () => withFixture(async f => {
   f.delegate();
   f.core.next = () => allow();

@@ -1839,6 +1839,11 @@ Repeated identical failure evidence exhausts recovery.
 The host preserves each earlier attempt and its report. Remote observations
 remain agent evidence; they do not prove that a merge or pull request succeeded.
 
+While the host's audit gate holds deliveries, a due retry waits, also across a
+restart of the host. The host starts one agent by itself when the gate opens. If the
+owner or a halt pauses the run during this wait, the run can only be cancelled,
+because the host has already recorded a report from the delivery agent.
+
 When the configured base moved, the coordinator submits a structured
 `delivery-reconciliation` report naming the reviewed head, repository, branch,
 observed base head, and the disposition for the remote state (`no-publication`,

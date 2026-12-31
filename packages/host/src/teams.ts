@@ -848,6 +848,7 @@ export class TeamService {
       holdForHostLoad: (stored, reason) => service.holdForHostLoad(stored, reason),
       check: stored => service.check(stored),
       assertDelivery: stored => service.assertDelivery(stored),
+      publicationGate: (stored, role) => service.publicationGate(stored, role),
       holdAutomaticMerge: (stored, queued) => service.holdAutomaticMerge(stored, queued),
       stopObsoletePermissionCoordinators: stored => service.stopObsoletePermissionCoordinators(stored),
     };

@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
 import { createClientApi } from "../packages/host/src/client-api.js";
 import { adaptClientApiToWorkbenchApi } from "../packages/host/src/tui-bridge.js";
 import type { Config } from "../packages/host/src/types.js";
 import { openPanels } from "./fixtures/tui-panels.js";
 import { waitForCondition } from "./fixtures/tui-runtime.js";
-import { inProcessHost, waitFor } from "./helpers.js";
+import { type ApiResponse, inProcessHost, waitFor } from "./helpers.js";
 
 async function demoSession(t: TestContext, configure?: (config: Config) => void) {
   const host = await inProcessHost({ configure });
@@ -56,6 +57,33 @@ test("an installed client that takes every 4xx for a refusal delivers a late mes
   assert.equal((await send(refused ? randomUUID() : requestId, text)).status, 200);
   assert.equal(await inputs(), 1);
   assert.deepEqual([first.status, first.body.code], [502, "delivery-unknown"]);
+});
+
+test("an answer whose letter brought up the next question is unknown, and the same request says so again", { timeout: 120_000 }, async t => {
+  const agent = { command: process.execPath, args: [fileURLToPath(new URL("./fixtures/terminal-worker-agent.mjs", import.meta.url))] };
+  const { host, id } = await demoSession(t, config => { config.agents.demo = agent; });
+  const post = (action: string, body: object) => host.fetchApi(`/sessions/${id}/${action}`, "owner", body);
+  const session = (ready: (session: ApiResponse["body"]) => boolean) => waitFor(async () => (await host.fetchApi(`/sessions/${id}`)).body, ready, 20_000);
+  const step = (screen: string) => Number(/Step (\d+)/.exec(screen)?.[1]);
+  const bound = 10;
+  await session(({ screen }) => screen.includes("READY"));
+  const pages = Array.from({ length: 2 * bound + 1 }, (_, index) => [`Step ${index} of the install. Continue? [Y/n]`]);
+  assert.equal((await post("raw", { requestId: randomUUID(), text: `queue ${JSON.stringify(pages)}\n` })).status, 200);
+  for (let attempt = 1; ; attempt++) {
+    assert.ok(attempt <= bound, `the next question was drawn too late in all ${bound} attempts, so the host never held an Enter back and this run proves nothing`);
+    const asked = await session(({ screen, attention }) => attention.prompt?.hash && screen.trimEnd().endsWith(attention.prompt.title));
+    const answer = { requestId: randomUUID(), promptId: asked.attention.prompt.id, option: 0 };
+    const first = await post("answer", answer);
+    if (first.status === 200) continue;
+    t.diagnostic(`the Enter was held back in attempt ${attempt}`);
+    assert.deepEqual([first.status, first.body.code], [502, "delivery-unknown"], JSON.stringify(first.body));
+    assert.doesNotMatch(first.body.error, /prompt-changed/);
+    const again = await post("answer", answer);
+    assert.deepEqual([again.status, again.body.state], [200, "uncertain"], JSON.stringify(again.body));
+    const { screen } = await session(() => true);
+    assert.equal(step(screen), step(asked.screen) + 1, "a key followed the letter");
+    return;
+  }
 });
 
 test("a read, and a request that the host refused before it did anything, is not reported as uncertain", { timeout: 60_000 }, async t => {

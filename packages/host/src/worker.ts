@@ -819,11 +819,13 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     if (!reviewedScreen && screenPrompt()) throw new Refusal("prompt-changed");
   };
   answering = prompt.id;
+  let chosenKeySent = false;
   try {
     let result: AnswerResult = "still-open";
     if (yesNo) {
       beforeWrite();
       const beforeEcho = screen();
+      chosenKeySent = true;
       write(keys[0], false);
       await sleep(40);
       beforeWrite(true, beforeEcho);
@@ -846,7 +848,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
         }
         if (Date.now() >= until) break;
       }
-      if (onTarget) { beforeWrite(); write("\r", answerText === undefined); answeringLease = request.leaseId; }
+      if (onTarget) { beforeWrite(); chosenKeySent = true; write("\r", answerText === undefined); answeringLease = request.leaseId; }
       else result = "changed";
     }
     if (result !== "changed")
@@ -909,6 +911,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     };
   } catch (error) {
     if (teamRequest) return publicReceipt(receipt);
+    if (chosenKeySent) throw new Error(`The answer was sent, but its result is unknown: ${(error as Error).message}`, { cause: error });
     throw error;
   } finally {
     answering = answeringLease = undefined;

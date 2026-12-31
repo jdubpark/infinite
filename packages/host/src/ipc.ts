@@ -296,6 +296,7 @@ export function ensureSocketDir(dir: string, label: "runDir" | "socketDir" = "so
 }
 
 export type WorkerError = Error & { code?: string };
+export const ANSWER_REFUSALS: ReadonlySet<string> = new Set(["prompt-changed", "unsupported", "invalid-option", "text-not-accepted"]);
 
 export function destroyWhenSilent(socket: Socket, timeoutMs: number, message: string) {
   let events = 0;

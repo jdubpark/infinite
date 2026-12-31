@@ -13,7 +13,7 @@ import { MainCheckService, type HostProcesses } from "./main-check.js";
 import { mainCheckRoute } from "./main-check-route.js";
 import { hashToken, validateLinearConfig, validateMcpConfig, validateReviewerDirectory, validateSpritesTokenPath } from "./config.js";
 import { runtimeSecurity } from "./deployment.js";
-import { workerCall, type WorkerError } from "./ipc.js";
+import { ANSWER_REFUSALS, workerCall, type WorkerError } from "./ipc.js";
 import { PushStore, isExpoToken } from "./push.js";
 import { controlActor } from "./device-control.js";
 import { machineIdentity } from "./machine.js";
@@ -183,12 +183,6 @@ const createSchema = z
     }).strict().optional(),
   })
   .strict();
-const ANSWER_REFUSALS = new Set([
-  "prompt-changed",
-  "unsupported",
-  "invalid-option",
-  "text-not-accepted",
-]);
 const inputSchema = z
   .object({
     requestId: id,

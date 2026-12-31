@@ -7,6 +7,7 @@ import { RELAY_DEADLINE_MS, type ChannelAnswer, type ChannelRoute } from "./perm
 import { hookLeft } from "./hooks.js";
 import type { PermissionDelivery } from "./evidence/permission-journal.js";
 import type { PermissionChannelView } from "./types.js";
+import { Refusal } from "./worker-refusal.js";
 
 export const DEFERRAL_RETENTION_MS = 29 * 24 * 60 * 60 * 1000;
 export const OWNER_ALLOW = "Yes, allow once";
@@ -330,7 +331,7 @@ export class HeadlessChannelWorker {
     const digest = hash({ promptId: request.promptId, option: request.option, text: request.text });
     const previous = this.answers.get(request.requestId);
     if (previous) {
-      if (previous.digest !== digest) throw new Error("Request ID already belongs to different input");
+      if (previous.digest !== digest) throw new Refusal("unsupported", "Request ID already belongs to different input");
       return previous.receipt;
     }
     const deferred = this.deferred;

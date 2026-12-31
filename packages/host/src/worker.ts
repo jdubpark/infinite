@@ -1220,7 +1220,7 @@ const server = createServer((socket) => {
         const generation = child instanceof SpritePty ? child.answerGeneration : undefined;
         result = await serializeInput(() => {
           if (state.status === "recording-error") throw new Error("Recording failed");
-          if (receipts.has(request.requestId)) return answer(request);
+          if (receipts.has(request.requestId.toLowerCase())) return answer(request);
           if (child instanceof SpritePty && (generation === undefined || child.answerGeneration !== generation))
             throw new Refusal("prompt-changed");
           if (!permissionChannel?.owns(request.promptId, request.requestId)) return answer(request);

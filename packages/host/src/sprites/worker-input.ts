@@ -37,7 +37,7 @@ function record(
 }
 
 export function spriteKeyEcho(before: string, after: string, key: string) {
-  return after.endsWith(key) && after.slice(0, -key.length).trimEnd() === before;
+  return after.startsWith(before) && after.slice(before.length).replace(/^ +/, "") === key;
 }
 
 export function lookupExistingReceipt(

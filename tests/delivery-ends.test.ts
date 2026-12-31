@@ -332,7 +332,6 @@ test("a pause after the delivery agent reported keeps its path", { timeout: 60_0
 });
 
 const blockedReport: TeamReport = { kind: "blocked", summary: "The push was refused." };
-const deliveredReport = (h: Harness): TeamReport => ({ kind: "delivery", headCommit: h.headCommit, mergeCommit: h.headCommit, pullRequestUrl: PULL_REQUEST, summary: "Merged pull request 7." });
 const journaled = (h: Harness, report: TeamReport) => {
   const event = { seq: 2, type: "team-report", at: minutesAgo(0), data: { requestId: randomUUID(), runId: h.id, memberId: h.member.memberId, revision: 1, report } };
   Object.assign(managerOf(h), {
@@ -365,13 +364,15 @@ for (const how of ["pause", "halt"]) test(`the owner's route reads a report that
   } finally { await h.f.close(); }
 });
 
-for (const status of ["paused", "blocked"] as const) test(`the owner's route reads the finished delivery of a run that an older host left ${status}`, { timeout: 60_000 }, async () => {
-  const h = await record("merge");
+for (const [status, mode] of [["paused", "merge"], ["blocked", "merge"], ["paused", "pr"]] as const) test(`the owner's route reads the finished ${mode} delivery of a run that an older host left ${status}`, { timeout: 60_000 }, async () => {
+  const h = await record(mode);
   try {
-    journaled(h, deliveredReport(h));
+    const report: TeamReport = mode === "merge" ? { kind: "delivery", headCommit: h.headCommit, mergeCommit: h.headCommit, pullRequestUrl: PULL_REQUEST, summary: "Merged pull request 7." }
+      : { kind: "pull-request", headCommit: h.headCommit, pullRequestUrl: PULL_REQUEST, summary: "Opened pull request 7." };
+    journaled(h, report);
     h.member.status = "stopped";
     Object.assign(h.run, { status, lastActivityAt: minutesAgo(3) });
-    await reads(h, FINISHED, deliveredReport(h));
+    await reads(h, FINISHED, report);
     assert.equal(await code(h.teams.cancel(h.id, { requestId: randomUUID(), revision: 1 })), "accepted");
   } finally { await h.f.close(); }
 });

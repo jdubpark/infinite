@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-import { missionHarness } from "./mission-harness.js";
-import type { MissionOrigin } from "../packages/host/src/mission-types.js";
+import { waitFor } from "./helpers.js";
+import { missionHarness, scriptedMissionHarness } from "./mission-harness.js";
+import type { Mission, MissionOrigin } from "../packages/host/src/mission-types.js";
 import { TeamError } from "../packages/host/src/teams.js";
 import { SealedDirectorySyncError } from "../packages/host/src/vault.js";
 
@@ -106,4 +108,58 @@ test("mission create retains published request identity if parent directory sync
     syncBuiltinESMExports();
     await h.close();
   }
+});
+
+test("a mission control that could not be saved changes nothing, and its retry confirms it only once it is saved", { timeout: 60000 }, async () => {
+  const h = scriptedMissionHarness(), directory = join(h.config.stateDir, "missions"), aside = `${directory}-aside`;
+  const reopen = () => h.restart({ start: false });
+  try {
+    const { id, deadlineAt } = await h.create("Write the guide");
+    await h.report(1, { kind: "question", question: "Which format?", options: ["Short", "Long"] });
+    await waitFor(async () => h.missions.get(id), mission => mission.status === "needs-input");
+    const decisionId = h.missions.get(id).decisions[0]!.id;
+    type Body = { requestId: string; revision: number };
+    const controls: [string, (body: Body) => Promise<Mission>, (mission: Mission) => unknown, unknown][] = [
+      ["answer", body => h.missions.answer(id, decisionId, { ...body, text: "Short" }), mission => mission.decisions.map(item => item.answer), ["Short"]],
+      ["steer", body => h.missions.steer(id, { ...body, text: "Check the links" }), mission => mission.steering.map(item => item.text), ["Check the links"]],
+      ["extend", body => h.missions.extend(id, { ...body, minutes: 15 }), mission => Date.parse(mission.deadlineAt) - Date.parse(deadlineAt), 15 * 60000],
+      ["pause", body => h.missions.pause(id, body), mission => mission.status, "paused"],
+      ["resume", body => h.missions.resume(id, body), mission => mission.status, "planning"],
+      ["cancel", body => h.missions.cancel(id, body), mission => mission.status, "cancelled"],
+    ];
+    for (const [name, send, read, expected] of controls) {
+      await reopen();
+      const before = h.missions.get(id), body = { requestId: randomUUID(), revision: before.revision };
+      renameSync(directory, aside);
+      writeFileSync(directory, "temporary filesystem blocker");
+      await assert.rejects(send(body), name);
+      assert.equal(h.missions.lookupOperation(id, body.requestId).found, false, `${name}: the lookup does not report an action that was not saved`);
+      assert.deepEqual(h.missions.get(id), before, `${name}: the mission stays as it was`);
+      await assert.rejects(send(body), `${name}: a retry is not confirmed while nothing can be saved`);
+      rmSync(directory);
+      renameSync(aside, directory);
+      assert.deepEqual(read(await send(body)), expected, name);
+      await reopen();
+      assert.deepEqual(read(h.missions.get(id)), expected, `${name} survives a restart once the retry confirmed it`);
+      const lookup = h.missions.lookupOperation(id, body.requestId);
+      assert.equal(lookup.found && lookup.state, "applied", name);
+    }
+  } finally { await h.close(); }
+});
+
+test("a mission control that could not be saved does not block the mission", { timeout: 60000 }, async () => {
+  const h = scriptedMissionHarness(), directory = join(h.config.stateDir, "missions"), aside = `${directory}-aside`;
+  try {
+    const { id } = await h.create("Write the guide");
+    await h.report(1, { kind: "question", question: "Which format?", options: ["Short", "Long"] });
+    const asked = await waitFor(async () => h.missions.get(id), mission => mission.status === "needs-input");
+    renameSync(directory, aside);
+    writeFileSync(directory, "temporary filesystem blocker");
+    await assert.rejects(h.missions.pause(id, { requestId: randomUUID(), revision: asked.revision }));
+    await new Promise(done => setTimeout(done, 1200));
+    rmSync(directory);
+    renameSync(aside, directory);
+    const later = h.missions.get(id);
+    assert.deepEqual([later.status, later.revision], ["needs-input", asked.revision]);
+  } finally { await h.close(); }
 });

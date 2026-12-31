@@ -149,6 +149,22 @@ export function writeSealed(
   }
 }
 
+export function saveThenAdopt<T extends object>(record: T, change: (draft: T) => void, save: (value: T) => void, forgetSaved: () => void) {
+  const draft = structuredClone(record);
+  change(draft);
+  try {
+    save(draft);
+  } catch (error) {
+    if (error instanceof SealedDirectorySyncError) {
+      forgetSaved();
+      save(record);
+    }
+    throw error;
+  }
+  for (const key of Object.keys(record)) Reflect.deleteProperty(record, key);
+  Object.assign(record, draft);
+}
+
 export const SEGMENT_SIZE = 256;
 export const MAX_EVENT_PAGE_BYTES = 512 * 1024;
 export interface JournalAppendMeta {

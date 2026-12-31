@@ -288,13 +288,17 @@ export function scriptedMissionHarness(options?: { configure?: (config: Config) 
         { projectId: "web", name: "Web", path: config.projects[1].path, checkouts: [{ projectId: "web", name: "Web", path: config.projects[1].path, primary: true, teamReady: true }] },
       ] };
   } };
-  const open = () => { const service = new MissionService(config, key, manager as unknown as Manager, teams as unknown as TeamService, groups); service.start(); return service; };
+  const open = ({ service: Service = MissionService, start = true }: { service?: typeof MissionService; start?: boolean } = {}) => {
+    const service = new Service(config, key, manager as unknown as Manager, teams as unknown as TeamService, groups);
+    if (start) service.start();
+    return service;
+  };
   let missions = open();
   const attempt = async (n: number) => (await waitFor(async () => attempts[n - 1], value => Boolean(value), 20000))!;
   const parse = (prompt: string, label: string) => JSON.parse(prompt.split("\n").find(line => line.startsWith(label))!.slice(label.length));
   return {
     get missions() { return missions; },
-    restart: async () => { missions.close(); await missions.idle(); missions = open(); },
+    restart: async (options?: Parameters<typeof open>[0]) => { missions.close(); await missions.idle(); missions = open(options); },
     config, teams, runs, standalone, failing, created, answers, steers, steerSources, capacityCalls, set, githubChecks,
     readReview: (read: (reviewId: string) => Promise<boolean>) => {
       readReview = read;

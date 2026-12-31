@@ -492,6 +492,7 @@ for (const [name, report] of [["an inspection", inspection], ["a blocked report"
     assert.ok(stops > 1, "the host asks again for a stop that was not confirmed");
     assert.deepEqual([h.run.status === "blocked", h.run.blockCode === "delivery-reconciliation-required", h.stored.halt, h.run.members.length, h.member.status],
       [false, false, undefined, before, report === inspection ? "reported" : "stopped"], h.run.reason);
+    if (report === inspection) assert.match(h.run.reason ?? "", /until its audit gate is open.*starts by itself.*`infinite audit status`/);
     const file = join(h.f.host.config.stateDir, "teams", `${h.id}.sealed`), waiting = readFileSync(file, "utf8");
     await steps(2);
     assert.equal(readFileSync(file, "utf8"), waiting, "a waiting retry writes nothing");
@@ -501,8 +502,8 @@ for (const [name, report] of [["an inspection", inspection], ["a blocked report"
     delete options.audit;
     await steps(1);
     const next = latest(h);
-    assert.deepEqual([h.run.members.length, next.role, next.status, h.stored.deliveryAttempt?.memberId, h.run.deliveryRecovery?.attempts, h.member.status, h.run.blockCode],
-      [before + 1, "delivery", "queued", next.memberId, 1, "stopped", undefined], h.run.reason);
+    assert.deepEqual([h.run.members.length, next.role, next.status, h.stored.deliveryAttempt?.memberId, h.run.deliveryRecovery?.attempts, h.member.status, h.run.blockCode, h.run.reason],
+      [before + 1, "delivery", "queued", next.memberId, 1, "stopped", undefined, undefined]);
   } finally { await h.f.close(); }
 });
 

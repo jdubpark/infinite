@@ -1840,7 +1840,8 @@ The host preserves each earlier attempt and its report. Remote observations
 remain agent evidence; they do not prove that a merge or pull request succeeded.
 
 While the host's audit gate holds deliveries, a due retry waits, also across a
-restart of the host. The host starts one agent by itself when the gate opens. If the
+restart of the host. The host starts one agent by itself when the gate opens. After an
+inspection of GitHub, the reason of the waiting run names `infinite audit status`. If the
 owner or a halt pauses the run during this wait, the run can only be cancelled,
 because the host has already recorded a report from the delivery agent.
 

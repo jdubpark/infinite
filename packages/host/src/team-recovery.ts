@@ -657,6 +657,7 @@ export class TeamRecovery {
     this.host.assertBudget(run, true);
     if (this.host.publicationGate(stored, "delivery")) {
       member.status = "reported"; member.exitConfirmedAt ??= timestamp();
+      run.reason = "The host holds the next delivery agent until its audit gate is open and the reviewed head is published. The agent then starts by itself. See `infinite audit status`.";
       this.host.save(stored);
       return false;
     }

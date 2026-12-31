@@ -31,7 +31,7 @@ export type Internals = {
   save(stored: Held): void;
   launch(stored: Held): Promise<void>;
   retainsTeamRun(run: string): boolean;
-  teams: Pick<TeamService, "createForGoal" | "hasDeliveryAttempt" | "steer"> & { get(run: string): TeamView; reviewedMetricBounds(run: string, head?: string): CycleBound[] | undefined; reviewedObservations(run: string): CheckObservation[] | undefined; objectiveTests: Pick<TeamRegister, "reviewedReceipts" | "reviewedPins"> };
+  teams: Pick<TeamService, "createForGoal" | "hasDeliveryAttempt" | "interruptedDelivery" | "steer"> & { get(run: string): TeamView; reviewedMetricBounds(run: string, head?: string): CycleBound[] | undefined; reviewedObservations(run: string): CheckObservation[] | undefined; objectiveTests: Pick<TeamRegister, "reviewedReceipts" | "reviewedPins"> };
   runCreated(requestId: string): boolean;
   afterFailure(stored: Held, team: TeamView | undefined): After;
   settleCycle(stored: Held, cycle: GoalCycle, team?: TeamView): void;
@@ -81,7 +81,7 @@ function world(t: TestContext) {
       checkObservations: structuredClone(observations.get(id)), ...(pass ? { register: { pass } } : {}) };
   };
   const register = new TeamRegister({ holder } as unknown as RegisterHost);
-  const readers: Omit<Internals["teams"], "createForGoal" | "get" | "hasDeliveryAttempt" | "steer"> = { reviewedMetricBounds: (id, head) => register.reviewedBounds(id, head), reviewedObservations: id => reviewedObservationsOf(holder(id)),
+  const readers: Omit<Internals["teams"], "createForGoal" | "get" | "hasDeliveryAttempt" | "interruptedDelivery" | "steer"> = { reviewedMetricBounds: (id, head) => register.reviewedBounds(id, head), reviewedObservations: id => reviewedObservationsOf(holder(id)),
     objectiveTests: { reviewedReceipts: (id, head) => register.reviewedReceipts(id, head), reviewedPins: (id, head) => register.reviewedPins(id, head) } };
   Object.assign(f.teams, readers);
   return { ...f, create: f.teams.createForGoal, observations, pins, receipts, approved };
@@ -133,6 +133,13 @@ export abstract class Sim {
     };
     if (this.disk && !this.sealed) this.internals.records.set(this.id, JSON.parse(this.disk) as Held);
     this.options.mutate?.(this.internals);
+  }
+
+  protected async stoppedBeforeSave(action: () => Promise<unknown>) {
+    this.savesLeft = 0;
+    await action().then(() => { throw new Error("The action saved nothing."); }, (error: unknown) => { if (!(error instanceof Crash)) throw error; });
+    this.savesLeft = Infinity;
+    this.open();
   }
 
   protected async step(where: string) {

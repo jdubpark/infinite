@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { git, limitLineup } from "./team-fixture.js";
@@ -9,7 +9,7 @@ import { TeamError, type Stored } from "../packages/host/src/teams.js";
 import { teamRetentionState } from "../packages/host/src/team-retention.js";
 import type { FuseGate } from "../packages/host/src/fuse/types.js";
 import type { TeamMember, TeamReport, TeamRun } from "../packages/host/src/team-types.js";
-import { deliveryInternals, deliveryRecord } from "./fixtures/team-delivery-record.js";
+import { deliveryInternals, deliveryRecord, endedSession } from "./fixtures/team-delivery-record.js";
 
 type Harness = Awaited<ReturnType<typeof deliveryRecord>>;
 type ManagerStub = {
@@ -26,24 +26,16 @@ const managerOf = (h: Harness) => (h.teams as unknown as { manager: ManagerStub 
 const internalsOf = (h: Harness) => deliveryInternals(h.teams);
 const latest = (h: Harness) => h.run.members.at(-1)!;
 const UNREAD = /could not read the delivery agent's journal up to the confirmed end of its session, so it does not know whether the agent reported.*can still be cancelled/;
-const FINISHED = new RegExp(`reported that the delivery is finished: ${PULL_REQUEST}\\. .*then cancel this run`);
+const FINISHED = new RegExp(`reported a finished delivery: ${PULL_REQUEST}\\. .*Compare that pull request on GitHub with this run before you cancel it`);
 
 async function record(mode: "merge" | "pr", patch: Partial<TeamRun> = {}) {
   const h = await deliveryRecord(mode, undefined, undefined, { reviewLineage: true });
   h.run.lineup = structuredClone(limitLineup);
   Object.assign(h.run, patch);
-  Object.assign(managerOf(h), {
-    events: (_id: string, cursor: number) => ({ cursor, events: [], more: false }),
-    state: async () => ({ status: "exited", seq: 0, attention: { state: "idle" } }),
-    stopTeamSession: async () => ({ status: "exited", seq: 0 }),
-    meta: (id: string) => {
-      if (id !== h.member.sessionId) throw Object.assign(new Error("Session metadata is unavailable."), { code: "ENOENT" });
-      return session(h);
-    },
-  });
+  endedSession(h);
+  managerOf(h).state = async () => ({ status: "exited", seq: 0, attention: { state: "idle" } });
   return h;
 }
-const session = (h: Harness) => ({ session: { team: { runId: h.id, memberId: h.member.memberId, revision: h.member.revision, role: "delivery" }, cwd: h.member.cwd, provider: "codex", title: h.member.title } });
 
 async function ends(h: Harness, member: TeamMember, report: TeamReport) {
   Object.assign(member, { status: "stopped", startedAt: member.startedAt ?? minutesAgo(10), report });
@@ -71,9 +63,10 @@ const code = (action: Promise<unknown>) => action.then(() => "accepted", error =
 });
 const request = (h: Harness) => ({ requestId: randomUUID(), revision: h.run.revision, text: "The remote state was inspected." });
 async function refused(h: Harness, message: RegExp, label?: string) {
-  const before = structuredClone(h.run);
+  const before = structuredClone(h.stored), file = join(h.f.host.config.stateDir, "teams", `${h.id}.sealed`), saved = () => existsSync(file) ? readFileSync(file, "utf8") : "", bytes = saved();
   assert.match(await code(h.teams.reconcileDelivery(h.id, request(h))), message, label);
-  assert.deepEqual(h.run, before, label);
+  assert.deepEqual(h.stored, before, label);
+  assert.equal(saved(), bytes, `the route wrote the team file: ${label}`);
 }
 async function replaced(h: Harness) {
   h.run.lastActivityAt = minutesAgo(3);
@@ -174,13 +167,11 @@ for (const recorded of [false, true]) test(`a delivery agent whose session could
   const h = await record("merge");
   try {
     let created = false;
+    const { meta } = managerOf(h);
     h.member.status = "queued"; delete h.member.startedAt; h.stored.deliveryAttempt = undefined;
     Object.assign(managerOf(h), {
       createTeamSession: async () => { created = recorded; throw new Error("spawn failed"); },
-      meta: () => {
-        if (!created) throw Object.assign(new Error("Session metadata is unavailable."), { code: "ENOENT" });
-        return session(h);
-      },
+      meta: (id: string) => meta(created ? id : ""),
       ...(recorded ? { stopTeamSession: async () => ({ status: "unavailable", seq: 0 }) } : {}),
     });
     await stepped(h);
@@ -276,6 +267,7 @@ for (const how of ["pause", "halt"]) test(`the owner can continue a delivery tha
     if (how === "halt") {
       h.run.lastActivityAt = minutesAgo(3);
       await refused(h, PAUSED, "the halt still holds the run");
+      assert.match(await code(h.teams.resume(h.id, { requestId: randomUUID(), revision: 1 })), RESUME_REFUSES, "the route refuses the run while the halt holds it");
       const [outcome] = await h.teams.haltResume(mark.haltId, () => undefined, false);
       assert.equal(outcome?.result, "refused");
       assert.match(h.run.reason ?? "", COMMAND);
@@ -304,8 +296,7 @@ test("each condition alone keeps the owner's route of a paused delivery closed",
       ["the stop is not finished", () => { h.stored.halt = "pause"; }, PAUSED],
       ["the delivery agent is not confirmed stopped", () => { h.member.status = "unavailable"; }, /does not identify a stopped delivery agent/],
       ["another member is not confirmed stopped", () => { reviewer.status = "unavailable"; }, /Every team member must be confirmed stopped/, () => { reviewer.status = "stopped"; }],
-      ["the delivery agent reported", () => { h.member.report = { kind: "blocked", summary: "The push was refused." }; }, /does not identify a stopped delivery agent/],
-      ["the delivery agent reported an inspection", () => { h.member.report = { ...inspection(h, "Nothing was published."), disposition: "no-publication", remoteHeadCommit: undefined, pullRequestUrl: undefined } as TeamReport; }, /does not identify a stopped delivery agent/],
+      ["the delivery agent reported", () => { h.member.report = { kind: "blocked", summary: "The push was refused." }; }, PAUSED],
       ["the two minutes have not passed", () => { h.run.lastActivityAt = minutesAgo(1); }, /Try again after \d{4}-/],
     ];
     for (const [name, apply, message, restore] of conditions) {
@@ -332,55 +323,73 @@ test("a pause after the delivery agent reported keeps its path", { timeout: 60_0
 });
 
 const blockedReport: TeamReport = { kind: "blocked", summary: "The push was refused." };
-const journaled = (h: Harness, report: TeamReport) => {
-  const event = { seq: 2, type: "team-report", at: minutesAgo(0), data: { requestId: randomUUID(), runId: h.id, memberId: h.member.memberId, revision: 1, report } };
+const finishedReport = (h: Harness): TeamReport => h.run.delivery?.mode === "merge" ? { kind: "delivery", headCommit: h.headCommit, mergeCommit: h.headCommit, pullRequestUrl: PULL_REQUEST, summary: "Merged pull request 7." }
+  : { kind: "pull-request", headCommit: h.headCommit, pullRequestUrl: PULL_REQUEST, summary: "Opened pull request 7." };
+const journaled = (h: Harness, report: TeamReport, at: { page?: 1 | 2; exit?: number; revision?: number } = {}) => {
+  const event = { seq: at.page ?? 2, type: "team-report", at: minutesAgo(0), data: { requestId: randomUUID(), runId: h.id, memberId: h.member.memberId, revision: at.revision ?? 1, report } };
   Object.assign(managerOf(h), {
-    events: (_id: string, cursor: number) => cursor < 1 ? { cursor: 1, events: [], more: true } : { cursor: 2, events: cursor < 2 ? [event] : [], more: false },
-    stopTeamSession: async () => ({ status: "exited", seq: 2 }),
+    events: (_id: string, cursor: number) => ({ cursor: cursor < 1 ? 1 : 2, events: event.seq === cursor + 1 ? [event] : [], more: cursor < 1 }),
+    stopTeamSession: async () => ({ status: "exited", seq: at.exit ?? 2 }),
   });
 };
-async function reads(h: Harness, message: RegExp, report: TeamReport) {
-  const { status, reason } = h.run;
-  assert.equal(h.member.report, undefined);
-  assert.match(await code(h.teams.reconcileDelivery(h.id, request(h))), message);
-  assert.deepEqual([h.run.status, h.run.reason, h.member.status, h.member.report], [status, reason, "stopped", report]);
-  await refused(h, message, "the second request finds the report on the member");
-}
+const ended = (h: Harness, status: "paused" | "blocked") => {
+  h.member.status = "stopped";
+  h.run.status = status;
+  internalsOf(h).save(h.stored);
+  h.run.lastActivityAt = minutesAgo(3);
+};
 
-for (const how of ["pause", "halt"]) test(`the owner's route reads a report that the host had not read when the owner's ${how} arrived`, { timeout: 60_000 }, async () => {
+for (const [how, late] of [["pause", "blocked"], ["halt", "inspection"]] as const) test(`the owner can continue a delivery whose ${late} report the host had not read when the owner's ${how} arrived`, { timeout: 60_000 }, async () => {
   const h = await record("merge");
   try {
-    journaled(h, blockedReport);
+    journaled(h, late === "blocked" ? blockedReport : inspection(h, "The pull request is open."));
     h.member.status = "running";
     if (how === "pause") await h.teams.pause(h.id, { requestId: randomUUID(), revision: 1 });
     else await h.teams.haltPause({ haltId: randomUUID(), reason: "Halted by the owner for this test." }, () => true);
     await stepped(h);
     assert.deepEqual([h.run.status, h.stored.halt, h.member.status, h.member.report], ["paused", undefined, "stopped", undefined], h.run.reason);
     Object.assign(h.stored, { ownerHalt: undefined });
-    h.run.lastActivityAt = minutesAgo(3);
     assert.match(await code(h.teams.resume(h.id, { requestId: randomUUID(), revision: 1 })), RESUME_NAMES_IT);
-    await reads(h, /does not identify a stopped delivery agent/, blockedReport);
-    assert.match(await code(h.teams.resume(h.id, { requestId: randomUUID(), revision: 1 })), RESUME_REFUSES);
+    await refused(h, /Try again after \d{4}-/);
+    assert.match((await replaced(h)).contextFeedback ?? "", /ended without a report\. The host does not know what it published.*Before any write or publication action, inspect the current remote branch, pull request, and CI state/s);
+    assert.equal(h.member.report, undefined);
   } finally { await h.f.close(); }
 });
 
-for (const [status, mode] of [["paused", "merge"], ["blocked", "merge"], ["paused", "pr"]] as const) test(`the owner's route reads the finished ${mode} delivery of a run that an older host left ${status}`, { timeout: 60_000 }, async () => {
+for (const [status, mode, page] of [["paused", "merge", 2], ["blocked", "merge", 1], ["paused", "pr", 1]] as const) test(`the owner's route finds the finished ${mode} delivery of a ${status} run on page ${page} of the journal and stores nothing`, { timeout: 60_000 }, async () => {
   const h = await record(mode);
   try {
-    const report: TeamReport = mode === "merge" ? { kind: "delivery", headCommit: h.headCommit, mergeCommit: h.headCommit, pullRequestUrl: PULL_REQUEST, summary: "Merged pull request 7." }
-      : { kind: "pull-request", headCommit: h.headCommit, pullRequestUrl: PULL_REQUEST, summary: "Opened pull request 7." };
-    journaled(h, report);
-    h.member.status = "stopped";
-    Object.assign(h.run, { status, lastActivityAt: minutesAgo(3) });
-    await reads(h, FINISHED, report);
+    journaled(h, finishedReport(h), { page });
+    ended(h, status);
+    await refused(h, FINISHED);
+    await refused(h, FINISHED, "the second request reads the journal again");
     assert.equal(await code(h.teams.cancel(h.id, { requestId: randomUUID(), revision: 1 })), "accepted");
   } finally { await h.f.close(); }
 });
 
-test("the owner's route reads a report that arrived just before a provider-limit stop", { timeout: 60_000 }, async () => {
+test("the owner's route ignores a finished delivery of another revision", { timeout: 60_000 }, async () => {
   const h = await record("merge");
   try {
-    journaled(h, blockedReport);
+    journaled(h, finishedReport(h), { revision: 2 });
+    ended(h, "blocked");
+    await replaced(h);
+  } finally { await h.f.close(); }
+});
+
+test("a blocked report before a cut journal keeps the owner's route closed at every request", { timeout: 60_000 }, async () => {
+  const h = await record("merge");
+  try {
+    journaled(h, blockedReport, { exit: 3 });
+    ended(h, "blocked");
+    await refused(h, UNREAD);
+    await refused(h, UNREAD, "the second request reads the journal again");
+  } finally { await h.f.close(); }
+});
+
+test("the owner's route finds a finished delivery that arrived just before a provider-limit stop", { timeout: 60_000 }, async () => {
+  const h = await record("merge");
+  try {
+    journaled(h, finishedReport(h));
     const { events } = managerOf(h), limit = { type: "signal", seq: 1, at: minutesAgo(1), data: { kind: "provider-limit", provider: "codex", limit: "usage", confidence: "corroborated", source: "hook", message: "Usage limit reached." } };
     let stopped = false;
     Object.assign(h.member, { status: "running", startedAt: minutesAgo(5) });
@@ -391,26 +400,23 @@ test("the owner's route reads a report that arrived just before a provider-limit
     });
     await stepped(h);
     assert.deepEqual([h.run.status, h.run.blockCode, h.stored.halt, h.member.status, h.member.report], ["blocked", "delivery-reconciliation-required", undefined, "stopped", undefined], h.run.reason);
-    assert.equal(await code(h.teams.reconcileDelivery(h.id, request(h))), "accepted", "a reported end does not wait two minutes");
-    await waitFor(() => Promise.resolve(!h.stored.pending), Boolean, 20_000);
-    await h.teams.idle();
-    assert.deepEqual(h.member.report, blockedReport);
-    assert.ok(latest(h).contextFeedback?.includes(`Prior blocked report (preserved verbatim in the original member record): ${JSON.stringify(blockedReport)}`), latest(h).contextFeedback);
+    await refused(h, FINISHED);
   } finally { await h.f.close(); }
 });
 
 test("a journal that the host cannot read up to the confirmed exit keeps the owner's route closed", { timeout: 90_000 }, async () => {
   const h = await record("merge");
   try {
-    h.member.status = "stopped";
-    Object.assign(h.run, { status: "paused", lastActivityAt: minutesAgo(3) });
+    ended(h, "paused");
     const { events, stopTeamSession, meta } = managerOf(h), complete = { events, stopTeamSession, meta };
+    const missing = () => { throw Object.assign(new Error("Session metadata is unavailable."), { code: "ENOENT" }); };
     for (const [name, broken] of Object.entries({
       "a damaged line": { events: () => { throw new Error("The journal line is damaged."); } },
       "a missing end": { stopTeamSession: async () => ({ status: "exited", seq: 1 }) },
       "an unconfirmed exit": { stopTeamSession: async () => ({ status: "unavailable", seq: 0 }) },
       "a refused stop": { stopTeamSession: async () => { throw new Error("The session cannot be controlled."); } },
-      "an unreadable session record": { meta: () => { throw new Error("The session record is damaged."); } },
+      "a missing record of a session that started": { meta: missing, stopTeamSession: async () => missing() },
+      "a report that does not parse": { events: () => ({ cursor: 0, events: [{ seq: 1, type: "team-report", at: minutesAgo(1), data: { report: "unknown" } }], more: false }) },
     })) {
       Object.assign(managerOf(h), complete, broken);
       await refused(h, UNREAD, name);
@@ -426,28 +432,12 @@ for (const state of ["running", "refused by the owner's route"]) test(`the owner
     managerOf(h).events = () => { throw new Error("The journal line is damaged."); };
     if (state === "running") h.member.status = "running";
     else {
-      h.member.status = "stopped";
-      Object.assign(h.run, { status: "paused", lastActivityAt: minutesAgo(3) });
+      ended(h, "paused");
       await refused(h, UNREAD);
     }
     assert.equal(await code(h.teams.cancel(h.id, { requestId: randomUUID(), revision: 1 })), "accepted");
     await stepped(h);
     assert.deepEqual([h.run.status, h.stored.halt, h.member.status], ["cancelled", undefined, "stopped"], h.run.reason);
-  } finally { await h.f.close(); }
-});
-
-test("a restart after the owner's route found a blocked report starts no automatic recovery", { timeout: 90_000 }, async () => {
-  const h = await record("merge");
-  try {
-    journaled(h, blockedReport);
-    h.member.status = "stopped";
-    Object.assign(h.run, { status: "blocked", blockCode: "linear-issue-changed", reason: "The Linear issue changed.", lastActivityAt: minutesAgo(3) });
-    writeFileSync(join(h.member.cwd, "leftover.txt"), "partial output\n");
-    await reads(h, /leftover\.txt/, blockedReport);
-    h.teams.close(); await h.teams.idle();
-    const restored = (await h.f.openTeamService({ start: false })).get(h.id);
-    assert.deepEqual([restored.status, restored.reason, restored.recovery, restored.deliveryRecovery], ["blocked", "The Linear issue changed.", undefined, undefined]);
-    assert.deepEqual(restored.members.find(member => member.memberId === h.member.memberId)?.report, blockedReport, "the found report is saved");
   } finally { await h.f.close(); }
 });
 
@@ -462,6 +452,7 @@ for (const disposition of ["no-publication", "owned-branch"] as const) test(`the
     Object.assign(next, { status: "running", startedAt: minutesAgo(1), report: { kind: "pull-request", headCommit: h.headCommit, pullRequestUrl: PULL_REQUEST.replace("7", "8"), summary: "Opened another pull request." } });
     await stepped(h);
     assert.deepEqual([h.run.status, h.run.blockCode, h.run.pullRequest], ["blocked", "delivery-target-mismatch", recorded], h.run.reason);
+    await refused(h, /does not identify a stopped delivery agent/, "a rejected report is not called a finished delivery");
   } finally { await h.f.close(); }
 });
 

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -433,12 +434,12 @@ const ENDS = ["before-push", "after-push", "after-pull-request", "after-merge"] 
 type End = typeof ENDS[number] | "blocked" | "report" | "inspection" | "unlaunched" | "unconfirmed";
 type Stop = "pause" | "halt";
 type EndFault = "none" | "blocked-report" | "forget-end-time" | "refuse-uncertain-answer" | "require-start" | "refuse-pull-request" | "refuse-inspection" | "refuse-paused"
-  | "forget-halt-mark" | "skip-journal" | "ignore-incomplete-journal" | "trust-unconfirmed-stop" | "forget-delivered-revision" | "forget-foreign-head" | "forget-refused-inspection";
+  | "forget-halt-mark" | "skip-journal" | "save-late-report" | "ignore-incomplete-journal" | "trust-unconfirmed-stop" | "forget-delivered-revision" | "forget-foreign-head" | "forget-refused-inspection";
 const endCounts: Record<string, number> = {};
 const endFloors = [...(["merge", "pr"] as const).flatMap(mode => [...ENDS.map(end => `end:${mode}:${end}`), `found:${mode}:open`, `found:${mode}:merged`]),
   "owner-route", "refused-early", "restarted", "uncertain:no-report", "uncertain:blocked", "end:merge:inspection", "end:pr:inspection", "end:merge:unlaunched", "end:merge:unconfirmed",
-  "stop:pause", "stop:halt", "reopened:continued", "reopened:inspection", "reopened:paused", "reopened:unlaunched", "closed:reported-pause",
-  "journal:lost", "journal:damaged"];
+  "stop:pause", "stop:halt", "reopened:continued", "reopened:inspection", "reopened:paused", "reopened:unlaunched",
+  "journal:lost", "journal:damaged", "late:blocked", "late:delivery-reconciliation", "closed:delivery", "closed:pull-request"];
 
 async function simulateEnds(seed: number, fault?: EndFault, script: readonly End[] = [], scriptedStop?: Stop) {
   const random = rand(seed), mode = seed % 2 ? "merge" : "pr", continued = seed % 4 === 0, revision = continued ? 2 : 1;
@@ -478,7 +479,7 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
   const message = (name: string) => `seed=${seed} step=${step} invariant=${name}`;
   const count = (name: string) => { if (!fault) endCounts[name] = (endCounts[name] ?? 0) + 1; };
   const reopen = async () => { await service.close(); service = f.openTeam(); record = scheduler(service).record(id); count("restarted"); };
-  const { createTeamSession, stopTeamSession, events } = f.manager;
+  const file = join(f.config.stateDir, "teams", `${id}.sealed`), { createTeamSession, stopTeamSession, events } = f.manager;
   const journal = (state: "complete" | "lost" | "damaged" | "skipped") => {
     f.manager.events = state === "complete" ? events : (_session, after) => {
       if (state === "damaged") throw new Error("This simulated journal line is damaged.");
@@ -529,11 +530,12 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
     if (merge!.cwd !== member.cwd) git(member.cwd, "fetch", "--no-tags", "--", merge!.cwd, merge!.commit);
     return { kind: "delivery", ...evidence, mergeCommit: merge!.commit };
   }
-  async function ask(waitedMs: number, found?: TeamReport) {
-    const endedAt = record.run.lastActivityAt!, before = structuredClone(record.run);
+  async function ask(waitedMs: number) {
+    const endedAt = record.run.lastActivityAt!, before = structuredClone(record), bytes = readFileSync(file, "utf8");
     const last = record.run.members.find(member => member.memberId === record.deliveryAttempt?.memberId);
     record.run.lastActivityAt = new Date(Date.parse(endedAt) - waitedMs).toISOString();
     try {
+      if (fault === "save-late-report" && reported && !record.halt) { last!.report = reported; deliveryInternals(service).save(record as DeliveryStored); }
       if ((!silent || waitedMs > 120_000) && f.manager.events === events && (fault === "refuse-uncertain-answer" && record.run.permissionAgentDecisions?.some(item => item.delivery === "uncertain") ||
           fault === "require-start" && !last?.startedAt || fault === "refuse-pull-request" && record.run.pullRequest || fault === "refuse-paused" && record.run.status === "paused" ||
           fault === "refuse-inspection" && last?.report?.kind === "delivery-reconciliation"))
@@ -543,13 +545,7 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
     } catch (error) {
       assert.ok(error instanceof TeamError && error.code === "delivery-reconciliation-unavailable", String(error));
       record.run.lastActivityAt = endedAt;
-      if (found) {
-        const { report, reportedAt, stalledAt, spinnerOnlySince, cursor } = last!;
-        Object.assign(before.members.find(member => member.memberId === last!.memberId)!, { report: found, reportedAt, stalledAt, spinnerOnlySince, cursor });
-        before.updatedAt = record.run.updatedAt;
-        assert.deepEqual(report, found, message("found-report"));
-      }
-      assert.deepEqual(record.run, before, "a refused request changes nothing except a report that it found");
+      assert.ok(isDeepStrictEqual(record, before) && readFileSync(file, "utf8") === bytes, message("unchanged-record"));
       return error.message;
     }
   }
@@ -567,7 +563,7 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
         const own = work(member, worked++), report = own ?? (fault === "blocked-report" ? { kind: "blocked" as const, summary: "The session ended." } : undefined);
         silent = !own; reported = own;
         if (report) f.report(launch.requestId, { requestId: randomUUID(), runId: id, memberId: member.memberId, revision, report });
-        const stop = fault ? scriptedStop : random.chance(silent ? 0.4 : own!.kind === "blocked" ? 0.35 : 0.1) && random.pick(["pause", "halt"] as const);
+        const stop = fault ? scriptedStop : random.chance(silent ? 0.4 : own!.kind === "blocked" ? 0.35 : 0.25) && random.pick(["pause", "halt"] as const);
         if (!stop) { f.exitWithoutNativeSession(launch.requestId); continue; }
         count(`stop:${stop}`);
         if (stop === "pause") await service.pause(id, { requestId: randomUUID(), revision });
@@ -584,6 +580,7 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
       if (mark) {
         if (fault === "forget-halt-mark") delete record.ownerHalt!.haltId;
         assert.ok(await ask(121_000), message("held-pause"));
+        await assert.rejects(service.resume(id, { requestId: randomUUID(), revision }), /This team requires workspace reconciliation/);
         assert.equal((await service.haltResume(mark.haltId, () => undefined, false))[0]?.result, "refused");
         mark = undefined;
       }
@@ -595,12 +592,15 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
         journal("complete");
         count(`journal:${state}`);
       }
-      if (paused && !silent) {
+      if (paused && reported && ["delivery", "pull-request"].includes(reported.kind)) {
         if (fault === "skip-journal") journal("skipped");
-        assert.match(await ask(121_000, reported) ?? "", ["delivery", "pull-request"].includes(reported!.kind) ? /reported that the delivery is finished/ : /does not identify a stopped delivery agent/, message("reported-pause"));
-        await assert.rejects(service.resume(id, { requestId: randomUUID(), revision }), /This team requires workspace reconciliation/);
-        count("closed:reported-pause");
+        assert.match(await ask(121_000) ?? "", /reported a finished delivery/, message("finished-pause"));
+        count(`closed:${reported.kind}`);
         return;
+      }
+      if (paused && reported) {
+        count(`late:${reported.kind}`);
+        silent = true; inspected = false;
       }
       const endedAt = record.run.lastActivityAt, command = new RegExp(`infinite team reconcile-delivery ${id} "TEXT"`);
       if (paused) await assert.rejects(service.resume(id, { requestId: randomUUID(), revision }), command);
@@ -670,7 +670,8 @@ for (const [fault, invariant, seedValue, script, stop] of [
   ["forget-refused-inspection", "refused-inspection", 1, ["inspection", "inspection"]],
   ["refuse-paused", "open-route", 1, ["before-push"], "pause"],
   ["forget-halt-mark", "held-pause", 1, ["before-push"], "halt"],
-  ["skip-journal", "reported-pause", 1, ["blocked"], "pause"],
+  ["skip-journal", "finished-pause", 1, ["report"], "pause"],
+  ["save-late-report", "unchanged-record", 1, ["report"], "pause"],
   ["ignore-incomplete-journal", "incomplete-journal", 1, ["blocked"], "pause"],
 ] as const satisfies readonly (readonly [EndFault, string, number, readonly End[], Stop?])[]) {
   test(`delivery end simulator catches ${fault} through ${invariant}`, { timeout: 60000, skip: process.env.TEAM_SIM_SEED !== undefined }, async () => {

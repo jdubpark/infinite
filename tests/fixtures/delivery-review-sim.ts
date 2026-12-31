@@ -434,14 +434,16 @@ const ENDS = ["before-push", "after-push", "after-pull-request", "after-merge"] 
 type End = typeof ENDS[number] | "blocked" | "report" | "inspection" | "unlaunched" | "unconfirmed";
 type Stop = "pause" | "halt";
 type EndFault = "none" | "blocked-report" | "forget-end-time" | "refuse-uncertain-answer" | "require-start" | "refuse-pull-request" | "refuse-inspection" | "refuse-paused"
-  | "forget-halt-mark" | "skip-journal" | "save-late-report" | "ignore-incomplete-journal" | "trust-unconfirmed-stop" | "forget-delivered-revision" | "forget-foreign-head" | "forget-refused-inspection";
+  | "forget-halt-mark" | "skip-journal" | "save-late-report" | "ignore-incomplete-journal" | "trust-unconfirmed-stop" | "forget-delivered-revision" | "forget-foreign-head" | "forget-refused-inspection"
+  | "ignore-closed-gate" | "drop-held-retry";
 const endCounts: Record<string, number> = {};
 const endFloors = [...(["merge", "pr"] as const).flatMap(mode => [...ENDS.map(end => `end:${mode}:${end}`), `found:${mode}:open`, `found:${mode}:merged`]),
   "owner-route", "refused-early", "restarted", "uncertain:no-report", "uncertain:blocked", "end:merge:inspection", "end:pr:inspection", "end:merge:unlaunched", "end:merge:unconfirmed",
   "stop:pause", "stop:halt", "reopened:continued", "reopened:inspection", "reopened:paused", "reopened:unlaunched",
-  "journal:lost", "journal:damaged", "late:blocked", "late:delivery-reconciliation", "closed:delivery", "closed:pull-request"];
+  "journal:lost", "journal:damaged", "late:blocked", "late:delivery-reconciliation", "closed:delivery", "closed:pull-request",
+  "held:blocked", "held:delivery-reconciliation", "held:restarted", "held:retried", "held:owner-route"];
 
-async function simulateEnds(seed: number, fault?: EndFault, script: readonly End[] = [], scriptedStop?: Stop) {
+async function simulateEnds(seed: number, fault?: EndFault, script: readonly End[] = [], scriptedStop?: Stop, scriptedGate = false) {
   const random = rand(seed), mode = seed % 2 ? "merge" : "pr", continued = seed % 4 === 0, revision = continued ? 2 : 1;
   const f = schedulerFixture({ activeLaunches: true });
   const { run } = f, { id, workspace } = run, source = run.members[0]!;
@@ -474,11 +476,23 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
     deliveryReviewApproval: { reviewerMemberId: reviewer.memberId, revision, round: 0, headCommit: head } });
   const earlier = f.launches.length, foreign = git(workspace, ...author, "commit-tree", `${run.baseCommit}^{tree}`, "-p", run.baseCommit!, "-m", "A head outside the reviewed history");
   let remote: "nothing" | "outdated" | "branch" | "open" | "merged" = continued ? "outdated" : "nothing", merge: { commit: string; cwd: string } | undefined;
-  let service = f.openTeam(), record = scheduler(service).record(id), step = 0, worked = 0, owned = true, silent = false, inspected = false;
+  let service = f.openTeam({}), record = scheduler(service).record(id), step = 0, worked = 0, owned = true, silent = false, inspected = false;
+  const gates = rand(seed + 7919);
+  let held = 0, waiting = false;
+  const setGate = (steps: number) => {
+    held = steps;
+    const { options } = service as unknown as { options: { audit?: unknown } };
+    if (held && fault !== "ignore-closed-gate") options.audit = { gate: { allows: () => false } }; else delete options.audit;
+  };
   let created = 0, end: End = "report", reported: TeamReport | undefined, uninvited = false, unconfirmed: string | undefined, mark: { haltId: string; reason: string } | undefined;
   const message = (name: string) => `seed=${seed} step=${step} invariant=${name}`;
   const count = (name: string) => { if (!fault) endCounts[name] = (endCounts[name] ?? 0) + 1; };
-  const reopen = async () => { await service.close(); service = f.openTeam(); record = scheduler(service).record(id); count("restarted"); };
+  const reopen = async () => {
+    await service.close();
+    service = f.openTeam({}); record = scheduler(service).record(id); setGate(held);
+    count("restarted");
+    if (held) count("held:restarted");
+  };
   const file = join(f.config.stateDir, "teams", `${id}.sealed`), { createTeamSession, stopTeamSession, events } = f.manager;
   const journal = (state: "complete" | "lost" | "damaged" | "skipped") => {
     f.manager.events = state === "complete" ? events : (_session, after) => {
@@ -556,7 +570,11 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
       assert.equal(record.pending, undefined, `seed=${seed} step=${step} ${JSON.stringify(record.pending?.failure)}`);
       await service.idle();
       assert.ok(!uninvited, message("owner-only"));
+      if (held) assert.equal(f.launches.length, earlier + worked, message("closed-gate"));
+      if (waiting) assert.ok(record.run.blockCode !== "delivery-reconciliation-required" || record.run.deliveryRecovery?.status === "exhausted", message("held-retry"));
       for (const launch of f.launches.slice(earlier + worked)) {
+        if (waiting) count("held:retried");
+        waiting = false;
         const member = record.run.members.find(item => item.sessionId === launch.requestId)!;
         assert.equal(record.deliveryAttempt?.memberId, member.memberId);
         assert.ok(launch.prompt.includes(member.contextFeedback ?? ""));
@@ -564,7 +582,14 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
         silent = !own; reported = own;
         if (report) f.report(launch.requestId, { requestId: randomUUID(), runId: id, memberId: member.memberId, revision, report });
         const stop = fault ? scriptedStop : random.chance(silent ? 0.4 : own!.kind === "blocked" ? 0.35 : 0.25) && random.pick(["pause", "halt"] as const);
-        if (!stop) { f.exitWithoutNativeSession(launch.requestId); continue; }
+        if (!stop) {
+          f.exitWithoutNativeSession(launch.requestId);
+          if (own && ["blocked", "delivery-reconciliation"].includes(own.kind) && (fault ? scriptedGate && !waiting : gates.chance(0.6))) {
+            setGate(gates.int(3, 6)); waiting = true;
+            count(`held:${own.kind}`);
+          }
+          continue;
+        }
         count(`stop:${stop}`);
         if (stop === "pause") await service.pause(id, { requestId: randomUUID(), revision });
         else { mark = { haltId: randomUUID(), reason: "Halted by the owner for this simulation." }; await service.haltPause(mark, () => true); }
@@ -575,7 +600,12 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
         assert.ok(await ask(121_000), message("unconfirmed-exit"));
         if (random.chance(0.5)) unconfirmed = undefined;
       }
-      if (!["blocked", "paused"].includes(record.run.status) || record.halt) { if (random.chance(0.3)) await reopen(); continue; }
+      if (!["blocked", "paused"].includes(record.run.status) || record.halt) {
+        if (fault === "drop-held-retry" && last?.status === "reported") { last.status = "stopped"; deliveryInternals(service).save(record as DeliveryStored); }
+        if (random.chance(0.3)) await reopen();
+        if (held) setGate(held - 1);
+        continue;
+      }
       const paused = record.run.status === "paused";
       if (mark) {
         if (fault === "forget-halt-mark") delete record.ownerHalt!.haltId;
@@ -632,6 +662,12 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
           promptId: 1, at: endedAt!, result: "undeliverable", delivery: "uncertain" });
         count(`uncertain:${silent ? "no-report" : "blocked"}`);
       }
+      if (held) {
+        assert.match(await ask(silent ? 121_000 : 0) ?? "", /audit gate holds every delivery/, message("closed-gate"));
+        count("held:owner-route");
+        setGate(0);
+      }
+      waiting = false;
       assert.equal(await ask(silent ? 121_000 : 0), undefined, message(uncertain ? "uncertain-answer" : "open-route"));
       owned = true;
       count("owner-route");
@@ -657,7 +693,9 @@ test("a delivery agent that ends without a report waits for the owner, who can f
   if (process.env.TEAM_SIM_SEED !== undefined) return;
   for (const name of endFloors) assert.ok((endCounts[name] ?? 0) > 0, `${name} never ran: the delivery end corpus stopped producing it`);
 });
-for (const [fault, invariant, seedValue, script, stop] of [
+for (const [fault, invariant, seedValue, script, stop, gated] of [
+  ["ignore-closed-gate", "closed-gate", 1, ["inspection"], undefined, true],
+  ["drop-held-retry", "held-retry", 1, ["inspection"], undefined, true],
   ["blocked-report", "owner-only", 1, ["before-push"]],
   ["forget-end-time", "early-request", 1, ["before-push"]],
   ["refuse-uncertain-answer", "uncertain-answer", 1, ["before-push"]],
@@ -673,9 +711,9 @@ for (const [fault, invariant, seedValue, script, stop] of [
   ["skip-journal", "finished-pause", 1, ["report"], "pause"],
   ["save-late-report", "unchanged-record", 1, ["report"], "pause"],
   ["ignore-incomplete-journal", "incomplete-journal", 1, ["blocked"], "pause"],
-] as const satisfies readonly (readonly [EndFault, string, number, readonly End[], Stop?])[]) {
+] as const satisfies readonly (readonly [EndFault, string, number, readonly End[], Stop?, true?])[]) {
   test(`delivery end simulator catches ${fault} through ${invariant}`, { timeout: 60000, skip: process.env.TEAM_SIM_SEED !== undefined }, async () => {
-    await simulateEnds(seedValue, "none", script, stop);
-    await assert.rejects(simulateEnds(seedValue, fault, script, stop), new RegExp(`seed=${seedValue} step=\\d+ invariant=${invariant}`));
+    await simulateEnds(seedValue, "none", script, stop, gated);
+    await assert.rejects(simulateEnds(seedValue, fault, script, stop, gated), new RegExp(`seed=${seedValue} step=\\d+ invariant=${invariant}`));
   });
 }

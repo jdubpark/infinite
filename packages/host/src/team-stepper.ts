@@ -77,6 +77,7 @@ export type StepperHost = Pick<TeamKernel, "records" | "manager" | "config" | "c
   holdForHostLoad(stored: Stored, reason: string): void;
   check(stored: Stored): void;
   assertDelivery(stored: Stored): void;
+  publicationGate(stored: Stored, role: TeamMember["role"]): boolean;
   holdAutomaticMerge(stored: Stored, queued?: TeamMember): boolean;
   stopObsoletePermissionCoordinators(stored: Stored): Promise<void>;
 };
@@ -360,6 +361,7 @@ export class TeamStepper {
         }
         const base = liveBase(stored);
         if (stored.pending && (!live || member.status === "queued") && !(base && member.role === "implementer")) continue;
+        if (member.status === "reported" && member.report?.kind === "delivery-reconciliation" && this.host.publicationGate(stored, "delivery")) continue;
         if (member.status === "queued") {
           const decision = member.role === "permission-coordinator" && !this.host.hasLaunch(member) ? permissionCoordinatorDecision(run, member) : undefined;
           if (decision && this.host.currentDate().getTime() >= Date.parse(decision.expiresAt)) {

@@ -655,6 +655,11 @@ export class TeamRecovery {
       return false;
     }
     this.host.assertBudget(run, true);
+    if (this.host.publicationGate(stored, "delivery")) {
+      member.status = "reported"; member.exitConfirmedAt ??= timestamp();
+      this.host.save(stored);
+      return false;
+    }
     run.deliveryRecovery = { attempts: attempts + 1, status: "planning", revision: run.revision, headCommit: report.headCommit, policyHash,
       sourceMemberId: member.memberId, lastEvidenceHash: evidenceHash, baseHeadCommit: report.baseHeadCommit, disposition: report.disposition };
     run.recovery = { attempts: attempts + 1, status: "planning", source: { code: "delivery-recovery", memberId: member.memberId, revision: member.revision,

@@ -473,6 +473,35 @@ test("a closed audit gate keeps the owner's route closed, and the owner can cont
   } finally { await h.f.close(); }
 });
 
+for (const [name, report] of [["an inspection", inspection], ["a blocked report", () => blockedReport]] as const) test(`${name} that arrives while the audit gate is closed starts one delivery agent by itself after the gate opens`, { timeout: 60_000 }, async () => {
+  const h = await record("merge");
+  try {
+    const { options } = h.teams as unknown as { options: { audit?: unknown } }, before = h.run.members.length, answers: boolean[] = [];
+    let asked = 0;
+    options.audit = { gate: { allows: () => { asked++; return answers.shift() ?? false; } } };
+    const steps = async (count: number) => { for (let index = 0; index < count; index++) {
+      await internalsOf(h).step(h.stored);
+      await waitFor(() => Promise.resolve(h.stored.pending), pending => !pending || Boolean(pending.failure), 20_000);
+      await h.teams.idle();
+    } };
+    Object.assign(h.member, { status: "running", report: report(h, "The pull request is open and its checks still run.") });
+    await steps(4);
+    assert.deepEqual([h.run.status === "blocked", h.run.blockCode === "delivery-reconciliation-required", h.stored.halt, h.run.members.length, h.member.status],
+      [false, false, undefined, before, report === inspection ? "reported" : "stopped"], h.run.reason);
+    const file = join(h.f.host.config.stateDir, "teams", `${h.id}.sealed`), waiting = readFileSync(file, "utf8");
+    await steps(2);
+    assert.equal(readFileSync(file, "utf8"), waiting, "a waiting retry writes nothing");
+    asked = 0; answers.push(true);
+    await steps(1);
+    assert.deepEqual([asked, h.run.members.length, h.run.status === "blocked"], [2, before, false], "the gate closed again before the agent was queued");
+    delete options.audit;
+    await steps(1);
+    const next = latest(h);
+    assert.deepEqual([h.run.members.length, next.role, next.status, h.stored.deliveryAttempt?.memberId, h.run.deliveryRecovery?.attempts, h.member.status, h.run.blockCode],
+      [before + 1, "delivery", "queued", next.memberId, 1, "stopped", undefined], h.run.reason);
+  } finally { await h.f.close(); }
+});
+
 test("a delivery continued during a halt that did not pause it starts no session before the release", { timeout: 60_000 }, async () => {
   const h = await record("merge");
   try {

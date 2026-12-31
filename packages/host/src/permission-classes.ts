@@ -172,7 +172,8 @@ export function readRequest(request: PermissionRequest, resolvePath?: PathResolv
   const reasons = new Set<string>();
   let pathText = 0;
   const real: PathResolver = path => {
-    const found = path.startsWith("~") ? path : resolvePath ? resolvePath(path) : posix.resolve(path);
+    const read = resolvePath ? resolvePath(path) : posix.resolve(path);
+    const found = path.startsWith("~") ? path : read;
     if (found === undefined) reasons.add("unreadable-path");
     pathText += Math.max(path.length, found?.length ?? PATH_TEXT_LIMITS.unreadable);
     if (pathText > PATH_TEXT_LIMITS.request) throw new Error("The paths of this request are too long to read");

@@ -354,8 +354,12 @@ test("a call whose paths are too long to read is denied, and the host takes the 
     writeFileSync(r.checked, "");
     await r.start();
     assert.equal((await r.worker().pre("cat ~/.netrc", "toolu_1")).decision, "defer");
-    assert.deepEqual(await r.worker().pre(long, "toolu_2"), unavailable);
-    assert.deepEqual(await raise(r.worker(), long), { decision: "deny", reason: requesterNotice("needs-owner") });
+    const checked = r.worker(), asked = r.worker();
+    assert.deepEqual(await checked.pre(long, "toolu_2"), unavailable);
+    assert.equal(checked.channel.view().notice, undefined, "the check before the tool runs leaves no notice for the owner");
+    assert.deepEqual(await raise(asked, long), { decision: "deny", reason: requesterNotice("needs-owner") });
+    const { notice } = asked.channel.view();
+    assert.ok(notice && !notice.interruptClass, "the decision hook leaves a notice without a class");
     assert.equal((await r.worker().pre("cat ~/.netrc", "toolu_3")).decision, "defer");
   } finally { await r.close(); }
 });

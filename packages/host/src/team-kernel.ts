@@ -78,8 +78,7 @@ const inactiveTeamStatuses = new Set(["cancelled", "ready-for-review", "merged",
 export const activeTeamRun = (status: string) => !inactiveTeamStatuses.has(status);
 export const automaticRecoveryLimit = 2;
 export const deliveredAtRevision = (run: Pick<TeamRun, "pullRequest" | "revision">) => run.pullRequest?.revision === run.revision;
-export const unreportedDelivery = (stored: Stored) => stored.run.members.some(member => member.memberId === stored.deliveryAttempt?.memberId && !member.report);
-export const ownerDeliveryRoute = (run: TeamRun, lead: string) => run.goal || run.missionId || run.handoff || run.workspaceRemovedAt || run.pullRequest && !run.pullRequest.branch ? ""
+export const ownerDeliveryRoute = (run: TeamRun, lead: string) => run.goal || run.missionId || run.handoff || run.workspaceRemovedAt || run.stopReason || run.members.length >= 60 || run.pullRequest && !run.pullRequest.branch ? ""
   : `${lead} \`infinite team reconcile-delivery ${run.id} "TEXT"\` starts another delivery agent, which inspects the branch and the pull request first.`;
 export const recoveriesUsed = (run: Pick<TeamRun, "deliveryRecovery" | "recovery" | "deliveryRecoveryAttempts">) =>
   Math.max(run.deliveryRecovery?.attempts ?? 0, run.recovery?.attempts ?? 0, run.deliveryRecoveryAttempts ?? 0);

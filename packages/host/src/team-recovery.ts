@@ -10,14 +10,15 @@ import { pullRequestBranch, recoveryAuthorityGuidance, teamDeliveryBranch, UNREP
 import type { LinearService } from "./linear.js";
 import { isAncestorCommit } from "./team-carry.js";
 import { assertMemberReadOnly, prepareRecoveredWorkspace, removeVerificationWorkspace, TeamError, teamHead } from "./team-workspace.js";
-import { activeMember, automaticRecoveryLimit, commitId, deliveredAtRevision, digest, ownerDeliveryRoute, recoveriesUsed, type TeamKernel, teamRunDirectory, terminalPermissionCoordinator, timestamp, unreportedDelivery } from "./team-kernel.js";
+import { activeMember, automaticRecoveryLimit, commitId, deliveredAtRevision, digest, ownerDeliveryRoute, recoveriesUsed, type TeamKernel, teamRunDirectory, terminalPermissionCoordinator, timestamp } from "./team-kernel.js";
 import { runObjectiveNote, steerRunObjective } from "./objective-runs.js";
 import type { SpriteMemberWork } from "./sprites/member-work.js";
 import type { SpritesService } from "./sprites/service.js";
 import { searchBackendMatches, searchForkRetired } from "./team-search-backend.js";
+import type { StepperHost } from "./team-stepper.js";
 import type { Action, PendingOperation, Stored, TeamServiceOptions, VerificationMutation } from "./teams.js";
 
-export type RecoveryHost = Pick<TeamKernel, "commands" | "config" | "save" | "event" | "record" | "enqueue" | "assertRunPath" | "assertBudget" | "block"> & {
+export type RecoveryHost = Pick<TeamKernel, "commands" | "config" | "save" | "event" | "record" | "enqueue" | "assertRunPath" | "assertBudget" | "block"> & Pick<StepperHost, "hasLaunch" | "stopped" | "readMemberJournal"> & {
   readonly options?: TeamServiceOptions;
   readonly memberWork: Pick<SpriteMemberWork, "collect">;
   readonly sprites?: SpritesService;
@@ -149,8 +150,7 @@ export class TeamRecovery {
         throw new TeamError(409, "delivery-reconciliation-operation-changed", "The pending operation changed. Refresh the team and inspect its current evidence.");
       if (failedOperation && failedOperation.headCommit !== run.headCommit)
         throw new TeamError(409, "delivery-reconciliation-head-changed", "The attestation must name the current reviewed head.");
-      const unreported = unreportedDelivery(stored);
-      if (run.status !== "blocked" && (run.status !== "paused" || stored.ownerHalt?.haltId || !unreported) || !stored.prepared || this.host.commands.has(id) || stored.halt) throw unavailable();
+      if (run.status !== "blocked" && (run.status !== "paused" || stored.ownerHalt?.haltId) || !stored.prepared || this.host.commands.has(id) || stored.halt) throw unavailable();
       if (run.goal || run.missionId || run.handoff)
         throw new TeamError(409, "delivery-reconciliation-unavailable", "Only standalone teams can reconcile a delivery attempt.");
       if (run.stopReason || run.members.length >= 60)
@@ -158,6 +158,10 @@ export class TeamRecovery {
 
       const attempt = stored.deliveryAttempt;
       const previous = attempt && run.members.find(member => member.memberId === attempt.memberId);
+      const silent = previous?.status === "stopped" && !previous.report ? previous : undefined;
+      const unread = silent && await (async () => this.host.hasLaunch(silent) && await this.host.stopped(silent).then(exit => !exit || this.host.readMemberJournal(stored, silent, true).page.cursor < exit.seq))().catch(() => true);
+      if (silent?.report) { silent.status = "stopped"; this.host.save(stored); }
+      const unreported = Boolean(previous && !previous.report);
       const reconciliation = previous?.report?.kind === "delivery-reconciliation" ? previous.report : undefined;
       const failureCodes = new Set(["workspace-operation-failed", "invalid-workspace-baseline", "workspace-copy-changed", "delivery-baseline-source-mismatch"]);
       const recoveryAttempts = recoveriesUsed(run);
@@ -176,14 +180,16 @@ export class TeamRecovery {
       if (failedOperation && !failedPendingEligible) throw unavailable();
       if (failedPendingEligible && recoveryAttempts >= automaticRecoveryLimit)
         throw new TeamError(409, "delivery-recovery-exhausted", "The team exhausted its delivery recovery allowance. Its failed operation and remote report remain retained.");
-      const retainedFailure = unreported || previous?.report?.kind === "blocked" || Boolean(reconciliation && (reconciliation.disposition !== "pull-request" || run.recovery?.source.code === "delivery-recovery" && run.recovery.source.memberId === previous?.memberId) &&
+      const retainedFailure = unreported && !unread || run.status !== "paused" && previous?.report?.kind === "blocked" || Boolean(run.status !== "paused" && reconciliation && (reconciliation.disposition !== "pull-request" || run.recovery?.source.code === "delivery-recovery" && run.recovery.source.memberId === previous?.memberId) &&
         reconciliation.repository === run.delivery?.repository && deliveryBranchMatches(run, reconciliation.branch) && reconciliation.headCommit === run.headCommit);
       if (!attempt || !previous || previous.role !== "delivery" || previous.revision !== run.revision || previous.status !== "stopped" ||
           !retainedFailure || attempt.revision !== run.revision || !run.headCommit ||
           attempt.headCommit !== run.headCommit || previous.baseCommit !== run.headCommit || !run.branch)
-        throw new TeamError(409, "delivery-reconciliation-unavailable", "The recorded delivery attempt does not identify a stopped delivery agent that reported blocked, or ended without a report, for the current reviewed head.");
+        throw new TeamError(409, "delivery-reconciliation-unavailable", unreported && unread ? "The host could not read the delivery agent's journal up to the confirmed end of its session, so it does not know whether the agent reported. Look at the branch and the pull request on GitHub. The run can still be cancelled."
+          : previous?.report?.kind === "delivery" || previous?.report?.kind === "pull-request" ? `The delivery agent reported that the delivery is finished: ${previous.report.pullRequestUrl}. The host starts no other delivery agent after such a report. Look at that pull request on GitHub, then cancel this run.`
+            : "The recorded delivery attempt does not identify a stopped delivery agent for the current reviewed head that ended without a report, or that reported blocked in a run that is not paused.");
       if (run.deliveryReceipt || deliveredAtRevision(run) || run.pullRequest && (!run.pullRequest.branch || await isAncestorCommit(run.workspace, run.pullRequest.headCommit, run.headCommit, this.host.config.teams?.commandPrefix) !== true))
-        throw new TeamError(409, "delivery-reconciliation-unavailable", "A delivery receipt, or a recorded pull request that the reviewed head cannot update, must be reconciled before starting another delivery attempt.");
+        throw new TeamError(409, "delivery-reconciliation-unavailable", "A recorded pull request or delivery receipt must be reconciled before starting another delivery attempt.");
       if (run.members.some(member => member.status !== "stopped"))
         throw new TeamError(409, "delivery-reconciliation-unavailable", "Every team member must be confirmed stopped before delivery reconciliation.");
       if ((run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering", "uncertain"].includes(decision.status)))
@@ -482,7 +488,7 @@ export class TeamRecovery {
     if (run.status !== "blocked" || stored.pending || this.host.commands.has(run.id) || !attempt ||
         run.recovery?.status === "exhausted" || run.deliveryRecovery?.status === "exhausted") return;
     const member = run.members.find(item => item.memberId === attempt.memberId && item.revision === attempt.revision);
-    if (member?.status === "stopped" && member.report?.kind === "blocked")
+    if (member?.status === "stopped" && member.report?.kind === "blocked" && run.reason === member.report.summary)
       this.queueAutomaticDeliveryRecovery(stored, member, member.report.summary);
   }
   private async startAutomaticDeliveryRecovery(stored: Stored, trackingReady: boolean) {

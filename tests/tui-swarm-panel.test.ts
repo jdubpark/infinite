@@ -82,7 +82,7 @@ function heldMission(title = "held-rollout", repository = "shop-api"): SwarmFixt
   return { id: randomUUID(), title, status: "paused", repoProjectIds: [repository], createdAt: at, updatedAt: at, subtasks: [], decisions: [] };
 }
 
-const boardItem = (kind: "team" | "mission", { id, title }: { id: string; title: string }) => {
+const boardItem = (kind: "team" | "mission" | "goal", { id, title }: { id: string; title: string }) => {
   const at = new Date().toISOString();
   return { kind, id, title, groupId: "proj-1", projectName: "Alpha", column: "needs-input", status: "waiting", detail: title, createdAt: at, updatedAt: at };
 };
@@ -481,6 +481,31 @@ test("the project filter hides the runs, missions and sessions of other projects
   await waitForCondition(() => ui.state().board.projectFilterId === null);
   ui.send("\x1b[51;5u");
   await ui.shows("billing-export", "search-index", "Solo sessions", "other-rollout", "other-mission", "agents 11");
+});
+
+test("a live goal of the shown project has a row that opens it, and its open question is counted on its run", async t => {
+  const fixture = smallSwarm(), run = teamOf(fixture, "search-index"), decision = openDecision("team", run);
+  run.projectId = "repo-1";
+  const goal = (title: string, changes: object = {}) => ({ ...boardItem("goal", { id: randomUUID(), title }), status: "needs-input", detail: "Cycle 7 asks.", ...changes });
+  const items = [
+    goal("faster-start"), goal("steady-tests", { column: "working", status: "running", detail: "" }), goal("other-goal", { groupId: "shop-api" }),
+    goal("ended-goal", { column: "ended", status: "cancelled" }), goal("a-run", { kind: "team" }),
+  ];
+  const ui = await openSwarm(t, path => path === "/board" ? { items } : path === "/decision-queue" ? { decisions: [decision] } : answer(fixture)(path), { project: "proj-1", cols: 160 });
+  await waitForCondition(() => ui.state().board.snapshot.items.length === items.length);
+  await ui.shows("faster-start", "steady-tests", "agents 4", "· 1 waiting on you ·");
+  assert.ok(!/other-goal|ended-goal|a-run/.test(ui.screen()), ui.screen());
+  await ui.select(`goal:${items[0]!.id}`, "faster-start (goal, needs input) · Cycle 7 asks.");
+  await ui.shows("[Enter] Open Goal   [v]");
+  assert.ok(!/INSPECT[^\n]*(?:waiting|\$|cost)/.test(ui.screen()), ui.screen());
+  assert.deepEqual(await ui.enter(), { kind: "goal", goalId: items[0]!.id });
+  await ui.back();
+  await ui.shows("INSPECT · faster-start");
+  ui.send("/board all\r");
+  await waitForCondition(() => ui.state().board.projectFilterId === null);
+  ui.send("\x1b[51;5u");
+  await ui.shows("other-goal", "agents 5");
+  assert.ok(!ui.screen().includes("ended-goal"), ui.screen());
 });
 
 test("Areas shows the paths that the plan, the recorded tool calls and Git name, and who sent no signal", async t => {

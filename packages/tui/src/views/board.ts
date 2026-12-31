@@ -373,14 +373,7 @@ function renderBoardPreview(
 
   const hints: string[] = [];
   if (openDecision) hints.push("[a] Answer inline");
-  const openTarget = selectedItem.kind === "mission"
-    ? "Mission"
-    : selectedItem.kind === "team"
-      ? "Team"
-      : selectedItem.kind === "session"
-        ? "Session"
-        : "Item";
-  hints.push(`[Enter] Open ${openTarget}`);
+  hints.push(`[Enter] Open ${{ team: "Team", mission: "Mission", goal: "Goal", session: "Session" }[selectedItem.kind]}`);
   const hintLine = hints.join("   ");
 
   if (rect.height >= 2) {

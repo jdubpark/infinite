@@ -311,7 +311,7 @@ function drawInspector(frame: SwarmFrame, rect: Rect): void {
   const shown = lines.length > room ? [...lines.slice(0, room - 1), truncateWidth(lines.slice(room - 1).join(" "), width)] : lines;
   shown.forEach((text, index) => drawText(grid, rect.x + 1, rect.y + 1 + index, text, tone(hot ? theme.styles.needsYou : theme.styles.heading), width));
   if (rect.height < 3) return;
-  const opens = selected && (selected.target.ids.length > 1 ? "Sessions List" : { team: "Team", mission: "Mission", session: "Session" }[selected.target.kind]);
+  const opens = selected && (selected.target.ids.length > 1 ? "Sessions List" : { team: "Team", mission: "Mission", goal: "Goal", session: "Session" }[selected.target.kind]);
   const hint = `${opens ? `[Enter] Open ${opens}   ` : ""}[v] Switch Lanes / Wall / Areas   [j/k] Select`;
   drawText(grid, rect.x + 1, rect.y + rect.height - 1, truncateWidth(hint, width), tone(theme.styles.muted), width);
 }

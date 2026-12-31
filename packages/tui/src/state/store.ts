@@ -72,6 +72,7 @@ const OWNER_ONLY_MUTATIONS = new Set<MutationKind>([
   "mission-steer",
   "mission-control",
   "team-control",
+  "goal-control",
   "entry-withdraw",
   "halt",
   "fuse",
@@ -180,7 +181,7 @@ export function canRolePerformMutation(
   if (kind === "decision-answer") {
     return decisionKind === "team";
   }
-  return kind === "session-answer" || kind === "team-steer";
+  return kind === "session-answer" || kind === "team-steer" || kind === "goal-steer";
 }
 
 export function canPerformMutation(
@@ -351,6 +352,7 @@ function sameDeepView(left: DeepView, right: DeepView): boolean {
   if (left.kind !== right.kind) return false;
   if (left.kind === "team" && right.kind === "team") return left.teamId === right.teamId && left.tab === right.tab;
   if (left.kind === "mission" && right.kind === "mission") return left.missionId === right.missionId;
+  if (left.kind === "goal" && right.kind === "goal") return left.goalId === right.goalId;
   if (left.kind === "session" && right.kind === "session") return left.sessionId === right.sessionId && left.tab === right.tab;
   return false;
 }
@@ -375,6 +377,7 @@ function syncViewPointersForTop(state: WorkbenchState, top: NavigationEntry): Wo
       : emptyMissionInspector(top.view.missionId);
     return { ...state, missionView, focus: "navigation" };
   }
+  if (top.view.kind === "goal") return { ...state, focus: "navigation" };
   return {
     ...state,
     sessions: {
@@ -666,6 +669,9 @@ export function reduceWorkbench(
 
     case "swarm-select-unit":
       return { ...state, swarm: { ...state.swarm, selectedUnitKey: action.unitKey } };
+
+    case "goal-select-cycle":
+      return { ...state, navigationStack: updateTopDeepView(state.navigationStack, view => view.kind === "goal" ? { ...view, cycleTeamId: action.teamId } : view) };
 
     case "sessions-snapshot": {
       const kept = state.sessions.selectedSessionId

@@ -53,7 +53,7 @@ export interface SlashCommandSpec {
 
 export interface PaletteEntry {
   readonly id: string;
-  readonly kind: "command" | "workspace" | "action" | "project" | "session" | "team" | "mission" | "theme" | "file";
+  readonly kind: "command" | "workspace" | "action" | "project" | "session" | "team" | "mission" | "goal" | "theme" | "file";
   readonly label: string;
   readonly syntax?: string;
   readonly description: string;
@@ -83,11 +83,11 @@ const SLASH_COMMANDS: readonly SlashCommandSpec[] = Object.freeze([
   { name: "/antigravity", syntax: "/antigravity [prompt]", category: "create", description: "Launch an Antigravity session", minRole: "owner", requiresFresh: true },
   { name: "/attach", syntax: "/attach [session-id]", category: "create", description: "Hand off TTY to full live PTY", minRole: "viewer" },
   { name: "/local-ui", syntax: "/local-ui [session-id]", category: "create", description: "Open native provider local UI", minRole: "viewer" },
-  { name: "/resume", syntax: "/resume [id]", category: "control", description: "Resume a paused team, mission, or session", minRole: "owner", requiresFresh: true },
+  { name: "/resume", syntax: "/resume [id]", category: "control", description: "Resume a paused team, mission, goal, or session", minRole: "owner", requiresFresh: true },
   { name: "/steer", syntax: "/steer <direction>", category: "control", description: "Send steering direction to active target", minRole: "controller", requiresFresh: true },
-  { name: "/pause", syntax: "/pause", category: "control", description: "Pause active team or mission", minRole: "owner", requiresFresh: true },
+  { name: "/pause", syntax: "/pause", category: "control", description: "Pause active team, mission, or goal", minRole: "owner", requiresFresh: true },
   { name: "/continue", syntax: "/continue", category: "control", description: "Continue active team run", minRole: "owner", requiresFresh: true },
-  { name: "/cancel", syntax: "/cancel", category: "control", description: "Cancel active team or mission", minRole: "owner", requiresFresh: true },
+  { name: "/cancel", syntax: "/cancel", category: "control", description: "Cancel active team, mission, or goal", minRole: "owner", requiresFresh: true },
   { name: "/extend", syntax: "/extend <minutes>", category: "control", description: "Extend mission deadline", minRole: "owner", requiresFresh: true },
   { name: "/pull", syntax: "/pull", category: "control", description: "Pull latest branch changes for team", minRole: "owner", requiresFresh: true },
   { name: "/brief", syntax: "/brief [refresh]", category: "control", description: "Open or refresh Jevcode repository brief", minRole: "viewer" },
@@ -310,7 +310,7 @@ export function buildCommandPaletteEntries(ctx: ViewRenderContext): PaletteEntry
   for (const item of state.board.snapshot.items.slice(0, 12)) {
     entries.push({
       id: `open:${item.kind}:${item.id}`,
-      kind: item.kind === "mission" ? "mission" : item.kind === "team" ? "team" : "session",
+      kind: item.kind,
       label: `Open ${item.kind}: ${sanitizeInlineText(item.title)}`,
       description: `${item.projectName} · ${item.status}`,
       category: item.kind,
@@ -788,6 +788,12 @@ function contextualHelpRows(state: WorkbenchState, context?: string): readonly [
     return [
       ["j / k / Enter", "Select subtask / open verified child Team Inspector"],
       ["e / a", "Toggle child Blackboard entries / answer decision"],
+    ];
+  }
+  if (active === "goal") {
+    return [
+      ["j / k / Enter / a", "Select cycle / open its team / answer its decision"],
+      ["Page Up / Page Down", "Scroll the goal (Ctrl+Y: the whole text)"],
     ];
   }
   if (active === "sessions" || active === "session") {

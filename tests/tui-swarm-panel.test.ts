@@ -508,6 +508,19 @@ test("a live goal of the shown project has a row that opens it, and its open que
   assert.ok(!ui.screen().includes("ended-goal"), ui.screen());
 });
 
+test("a workbench that opens in the Swarm view follows a goal that starts and is cancelled", async t => {
+  const fixture = smallSwarm(), goal = { ...boardItem("goal", { id: randomUUID(), title: "faster-start" }), column: "working", status: "running" };
+  let items: object[] = [];
+  const ui = await openPanels(t, { workspace: "swarm", project: null, get: path => path === "/board" ? { items } : answer(fixture)(path) });
+  await ui.shows("search-index");
+  assert.ok(!ui.screen().includes("faster-start"));
+  items = [goal];
+  await ui.shows("faster-start");
+  items = [{ ...goal, column: "ended", status: "cancelled" }];
+  await waitForCondition(() => !ui.screen().includes("faster-start"), 5000);
+  assert.deepEqual(ui.state().navigationStack, [{ kind: "workspace", workspace: "swarm" }]);
+});
+
 test("Areas shows the paths that the plan, the recorded tool calls and Git name, and who sent no signal", async t => {
   const fixture = swarmFixture(Date.now());
   Object.assign(teamOf(fixture, "search-index").tasks[0]!, { changedPaths: { paths: ["src/search/indexer/build.ts"], truncated: false } });

@@ -843,7 +843,7 @@ function renderHelpOverlay(
     {
       title: "FOCUS & COMPOSER",
       rows: [
-        ["i / / / s / Esc", "Enter composer / slash menu / steer / return nav"],
+        ["i / / / Esc", "Enter composer / slash menu / return nav"],
         ["Enter / Shift+Enter", "Submit prompt / insert newline (or Ctrl+J)"],
         ["Ctrl+E / Ctrl+R / Ctrl+X", "Expand paste pill / mark unsent / discard locked draft"],
       ],

@@ -37,7 +37,7 @@ export function renderGoalView(grid: CellGrid, rect: Rect, ctx: InspectorRenderC
   if (rect.width <= 0 || rect.height <= 0 || deep?.kind !== "goal") return;
   fillRect(grid, rect, base);
   const { record, metrics } = ctx.inspectorData?.goal ?? {}, listed = state.board.snapshot.items.find(item => item.kind === "goal" && item.id === deep.goalId);
-  const body = drawDetailNotice(grid, rect, ctx), width = Math.max(1, body.width - 2), status = record?.status ?? listed?.status, title = record?.title ?? listed?.title;
+  const body = drawDetailNotice(grid, rect, ctx), width = Math.max(1, body.width - 2), title = record?.title ?? listed?.title;
   const lines: StyledLine[] = [];
   const say = (text: string, style = base, indent = "", most = Infinity) => {
     const room = Math.max(4, width - indent.length - 1), parts = wrapWidth(sanitizeControlChars(text), room);
@@ -45,10 +45,9 @@ export function renderGoalView(grid: CellGrid, rect: Rect, ctx: InspectorRenderC
     for (const part of parts) lines.push(makeTextLine(`${indent}${part}`, style));
   };
   const when = (iso: string) => `${formatClock(iso).slice(0, 5)} (${Date.parse(iso) > nowMs ? `in ${formatCompactAge(nowMs, Date.parse(iso))}` : `${formatCompactAge(iso, nowMs)} ago`})`;
-  const badge = status === undefined ? undefined : formatStatusBadge(status, theme);
   lines.push(makeSpanLine([
-    { text: `GOAL ${deep.goalId.slice(0, 8)}`, style: applyStaleDim(heading, state.freshness.visuallyStale) }, ...(badge ? [{ text: " · ", style: muted }, badge] : []),
-    ...(record ? [{ text: ` · r${record.revision} · ${cycleText(record)}`, style: muted }] : []),
+    { text: `GOAL ${deep.goalId.slice(0, 8)}`, style: applyStaleDim(heading, state.freshness.visuallyStale) },
+    ...(record ? [{ text: " · ", style: muted }, formatStatusBadge(record.status, theme), { text: ` · r${record.revision} · ${cycleText(record)}`, style: muted }] : []),
   ]));
   if (title && !record?.objective.startsWith(title)) say(title, heading);
   let end = 0;

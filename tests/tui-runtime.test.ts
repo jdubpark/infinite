@@ -167,6 +167,67 @@ test("slash commands plan missions, halts and fuse actions, and refuse a mission
   assert.equal(blockedPlan.kind, "error");
 });
 
+const controlled = ["team", "mission", "goal"] as const;
+const pathOf = (kind: string, id: string, verb: string) => `/${kind}s/${id}/${verb}`;
+
+function stateOver(kind: typeof controlled[number] | "session" | undefined, id = "open-1"): WorkbenchState {
+  const at = "2026-12-16T00:00:00Z";
+  const listed = (["team", "mission", "goal", "session"] as const).map(item => ({ kind: item, id: `${item}-2`, title: item, groupId: "proj-1", projectName: "Alpha", column: "working" as const, status: "running", detail: "", createdAt: at, updatedAt: at }));
+  let state = reduceWorkbench(makeLiveState({ initialWorkspace: "sessions" }), { type: "board-snapshot", board: { items: listed } });
+  state = reduceWorkbench(state, { type: "sessions-snapshot", items: [{ id: "listed-session", title: "Listed", projectId: "repo-1", provider: "codex", status: "running" }] });
+  if (!kind) return state;
+  const view = { team: { kind: "team", teamId: id, tab: "board" }, mission: { kind: "mission", missionId: id }, goal: { kind: "goal", goalId: id }, session: { kind: "session", sessionId: id, tab: "chat" } } as const;
+  state = reduceWorkbench(state, { type: "push-deep-view", view: view[kind] });
+  return kind === "mission" ? { ...state, missionView: { ...state.missionView, snapshot: { mission: { revision: 7 }, subtasks: [] } as never } } : state;
+}
+
+test("a direction that got no answer holds its target for /steer and for the plain composer", () => {
+  const slash = (text: string) => (state: WorkbenchState) => { const plan = planSlashExecution(`/steer ${text}`, state); assert.ok(plan.kind === "mutation"); return plan.mutation; };
+  const plain = (state: WorkbenchState) => { const plan = planComposerMutation(state, "Go on", "unused", 1000); assert.ok(plan.ok); return plan.mutation; };
+  type Plan = ReturnType<typeof slash>;
+  const begin = (state: WorkbenchState, plan: Plan, requestId: string) => reduceWorkbench(state, { type: "mutation-begin", mutation: { ...plan(state), revision: 7, now: 1100, requestId } });
+  const lose = (state: WorkbenchState, plan: Plan) => {
+    const sent = begin(state, plan, "first"), [targetKey] = Object.keys(sent.mutations.entries);
+    return reduceWorkbench(sent, { type: "mutation-fail", targetKey: targetKey!, requestId: "first", now: 1200, message: "The connection closed." });
+  };
+  const requests = (state: WorkbenchState) => Object.values(state.mutations.entries).map(({ requestId, path, state: phase }) => [requestId, path, phase]);
+  for (const kind of controlled) for (const [first, second] of [[slash("Go on"), plain], [plain, slash("Go on")]] as const) {
+    const again = begin(lose(stateOver(kind), first), second, "second");
+    assert.deepEqual(requests(again), [["first", pathOf(kind, "open-1", "steer"), "uncertain"]], kind);
+    assert.match(again.statusMessage ?? "", /^Delivery is unconfirmed\./);
+  }
+  const mentioned = lose(stateOver("goal"), slash("@team:team-2 Go on"));
+  const goal = begin(mentioned, plain, "second");
+  assert.deepEqual(requests(goal), [["first", "/teams/team-2/steer", "uncertain"], ["second", "/goals/open-1/steer", "in-flight"]], "the mentioned team is held, and the open goal is free");
+  const team = begin({ ...stateOver("team", "team-2"), mutations: mentioned.mutations }, plain, "second");
+  assert.deepEqual(requests(team), [["first", "/teams/team-2/steer", "uncertain"]]);
+});
+
+test("/attach and /local-ui without an ID never take the session of a list that another view covers", () => {
+  for (const command of ["attach", "local-ui"] as const) {
+    const session = (state: WorkbenchState, id = "") => { const plan = planSlashExecution(`/${command} ${id}`, state); return plan.kind === "handoff" ? plan.request.sessionId : plan.kind; };
+    for (const kind of controlled) assert.deepEqual([session(stateOver(kind)), session(stateOver(kind), "named")], ["error", "named"], `${command} ${kind}`);
+    assert.deepEqual([session(stateOver(undefined)), session(stateOver("session"))], ["listed-session", "open-1"]);
+  }
+});
+
+test("a named ID keeps its own kind and gets no revision of the open view", () => {
+  for (const open of [...controlled, "session", undefined] as const) {
+    const state = stateOver(open), fallback = open === undefined || open === "session" ? "team" : open;
+    for (const [id, kind] of [...controlled.map(item => [`${item}-2`, item] as const), ["unlisted", fallback] as const]) {
+      const pause = planSlashExecution(`/pause ${id}`, state), cancel = planSlashExecution(`/cancel ${id}`, state), named = `${id} over ${open}`;
+      assert.ok(pause.kind === "mutation" && cancel.kind === "confirm", named);
+      assert.deepEqual([pause.mutation.path, pause.mutation.kind, pause.mutation.revision, pause.needsRevision], [pathOf(kind, id, "pause"), `${kind}-control`, undefined, { targetKind: kind, id }], named);
+      assert.deepEqual([cancel.overlay.actionTag, cancel.overlay.payload], [`${kind}-cancel`, { targetKind: kind, id }], named);
+    }
+  }
+  for (const kind of controlled) {
+    const pause = planSlashExecution("/pause", stateOver(kind));
+    assert.ok(pause.kind === "mutation");
+    assert.deepEqual([pause.mutation.path, pause.mutation.revision], [pathOf(kind, "open-1", "pause"), kind === "mission" ? 7 : undefined]);
+  }
+});
+
 test("runWorkbenchLoop pauses stdin on early abort during terminal appearance probe", async () => {
   const stdin = new MockTtyInput();
   const stdout = new MockTtyOutput(80, 24);

@@ -217,22 +217,21 @@ function resolveActiveControlTarget(
   if (teamMention) {
     return { kind: "team", id: teamMention };
   }
+  if (explicitId) {
+    const listed = state.board.snapshot.items.find(item => item.id === explicitId);
+    return { kind: [listed?.kind, deep?.kind].find(kind => kind !== undefined && kind !== "session") ?? "team", id: explicitId };
+  }
   if (deep?.kind === "team") {
-    return { kind: "team", id: explicitId || deep.teamId };
+    return { kind: "team", id: deep.teamId };
   }
   if (deep?.kind === "mission") {
     return {
       kind: "mission",
-      id: explicitId || deep.missionId,
+      id: deep.missionId,
       revision: state.missionView.snapshot?.mission.revision,
     };
   }
-  if (deep?.kind === "goal") return { kind: "goal", id: explicitId || deep.goalId };
-  if (explicitId) {
-    const listed = state.board.snapshot.items.find(item => item.id === explicitId);
-    return { kind: listed?.kind === "mission" || listed?.kind === "goal" ? listed.kind : "team", id: explicitId };
-  }
-  return null;
+  return deep?.kind === "goal" ? { kind: "goal", id: deep.goalId } : null;
 }
 
 function resolveSessionTarget(
@@ -245,7 +244,7 @@ function resolveSessionTarget(
   if (explicitId) return explicitId;
   const deep = currentDeepView(state);
   if (deep?.kind === "session") return deep.sessionId;
-  return state.activeWorkspace === "sessions" ? selectedSession(state)?.id ?? null : null;
+  return !deep && state.activeWorkspace === "sessions" ? selectedSession(state)?.id ?? null : null;
 }
 
 export function planSlashExecution(
@@ -426,7 +425,7 @@ export function planSlashExecution(
       return {
         kind: "mutation",
         mutation: {
-          targetKey: `${target.kind}-steer:${target.id}`,
+          targetKey: `composer:${target.kind}:${target.id}`,
           kind,
           path: `/${target.kind}s/${encodeURIComponent(target.id)}/steer`,
           method: "POST",

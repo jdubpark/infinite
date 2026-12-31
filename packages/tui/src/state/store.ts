@@ -210,7 +210,7 @@ export function deriveSyncContext(state: WorkbenchState): SyncContext {
   const deep = currentDeepView(state);
   const hasInlineDecision = state.overlays.some(overlay => overlay.kind === "decision-inline");
   const decisionsVisible = (deep === null && state.activeWorkspace === "decisions") || hasInlineDecision;
-  const boardVisible = deep === null && state.activeWorkspace === "board";
+  const boardVisible = deep === null && ["board", "swarm"].includes(state.activeWorkspace);
   const resourcesVisible = deep === null && state.activeWorkspace === "system" && state.system.tab === "resources";
   const activeSessionId = deep?.kind === "session" ? deep.sessionId : null;
   const missionId = deep?.kind === "mission" ? deep.missionId : null;

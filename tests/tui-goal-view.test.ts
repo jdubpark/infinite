@@ -129,7 +129,9 @@ test("Enter opens a goal from the Board and the palette, and the chosen cycle's 
   assert.deepEqual(listed(), before, "the Sessions list keeps its selection");
   ui.send("\x07");
   await waitForCondition(() => ui.state().statusMessage === "No session selected for PTY handoff.");
-  assert.deepEqual(attached, [], "no key acts on the list under the goal");
+  ui.send("/attach\r");
+  await waitForCondition(() => ui.state().statusMessage === "Open or select a session first, or pass /attach <session-id>.");
+  assert.deepEqual(attached, [], "neither a key nor a command acts on the list under the goal");
 });
 
 test("a new cycle leaves the choice on its cycle, and the view follows the host without a key", async t => {
@@ -243,6 +245,16 @@ test("a control without an answer keeps its request, and a direction is sent aga
   ui.send("\x18");
   await waitForCondition(() => Object.keys(ui.state().mutations.entries).length === 0);
 
+  const other = await openGoal(t);
+  await other.shows("▸ 7 ");
+  other.host.posted = () => { throw new Error("The connection closed."); };
+  other.send("/steer Keep the API stable\r");
+  await other.sent(1);
+  other.send("Keep the API stable\r");
+  await waitForCondition(() => /Retry or discard the pending request first/.test(other.state().statusMessage ?? ""));
+  await other.shows("❯ Keep the API stable");
+  assert.equal(other.posts().length, 1, "the plain composer does not send a direction again that /steer sent");
+
   ui.send("Keep the API stable\r");
   await ui.sent(2);
   await ui.shows(`Delivery unconfirmed (req ${ui.posts()[1]!.requestId.slice(0, 8)})`);
@@ -283,7 +295,17 @@ test("a failed read of the metric values or of the goal is named, and never read
   const odd = await openGoal(t, { view: undefined, goal: { id: GOAL } });
   await odd.shows("[Enter] Open Goal");
   odd.send("\r");
-  await odd.shows("Could not load the goal: The host returned no goal.", "GOAL 3f2a9c1e · ● running", "Keep the cold start fast");
+  await odd.shows("Could not load the goal: The host returned no goal.", "GOAL 3f2a9c1e", "Keep the cold start fast");
+  assert.ok(!odd.panel().some(line => line.includes("running")), odd.screen());
+
+  const cancelled = await openGoal(t, { view: undefined });
+  await cancelled.shows("[Enter] Open Goal");
+  cancelled.send("\r");
+  await cancelled.shows("● running · r4");
+  cancelled.host.posted = () => { cancelled.host.goal = { id: GOAL }; return { status: "cancelled" }; };
+  await cancelled.confirm("/cancel");
+  await cancelled.shows("Could not load the goal: The host returned no goal.", "Keep the cold start fast");
+  assert.ok(!cancelled.panel().some(line => line.includes("running")), `The Board's old state is not the goal's state:\n${cancelled.screen()}`);
 });
 
 test("only the owner's recorded outcome says that a goal was achieved", async t => {

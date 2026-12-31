@@ -605,7 +605,8 @@ test("the Board offers no key that steers the selected row, because its composer
   const help = reduceWorkbench(state, { type: "push-overlay", overlay: { kind: "help", context: "board" } });
   const text = renderToVirtualTerminal(160, 48, makeContext(help, WARM_PAPER_THEME), renderBoardView).vt.text();
   assert.ok(text.includes("toggle Ended group"));
-  assert.ok(!text.includes("steer item"), text);
+  assert.ok(text.includes("Enter composer / slash menu"));
+  assert.ok(!text.includes("steer"), text);
 });
 
 test("decisions view enforces two-step select vs submit, destructive guard, terminalOnly, role notices, and instant stale dim", () => {

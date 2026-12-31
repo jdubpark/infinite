@@ -16,8 +16,7 @@ const reviewedStatuses = new Set(["ready-for-review", "merged"]);
 
 export const isReviewed = (cycle: Pick<GoalCycle, "status">) => reviewedStatuses.has(cycle.status);
 export const latestReviewed = (cycles: readonly GoalCycle[]) => [...cycles].reverse().find(isReviewed);
-export const foldedCycles = (goal: Pick<ProductGoal, "cycleTotals">) =>
-  Object.values(goal.cycleTotals ?? {}).reduce((sum, count) => sum + count, 0);
+export { foldedCycles } from "@infinite/attention";
 
 export function classifyCycle(input: {
   status: string;

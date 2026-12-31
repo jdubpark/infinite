@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, openSync, readSync } from "node:fs";
+import { boundText } from "@infinite/attention";
 import { z } from "zod";
 import { correctionSchema } from "./objective-input.js";
 import type { Correction, CorrectionOp } from "./objective-input.js";
@@ -144,11 +145,6 @@ export function objectiveRecordLines(view: ObjectiveRecordView, goalId: string):
   lines.push("Log:");
   for (const entry of view.log) lines.push(`  #${entry.seq} v ${entry.version} ${entry.at} ${entry.actor} ${entry.authority} ${entry.op} ${entry.target}`);
   return lines.map(clean);
-}
-
-export function boundText({ atLeast, atMost, unit }: { atLeast?: number; atMost?: number; unit?: string }): string {
-  const range = atLeast !== undefined && atMost !== undefined ? `${atLeast} to ${atMost}` : atLeast !== undefined ? `at least ${atLeast}` : `at most ${atMost}`;
-  return unit === undefined ? range : `${range} ${unit}`;
 }
 
 export function readJsonFile(path: string, what: string): unknown {

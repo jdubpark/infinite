@@ -290,10 +290,8 @@ export class MissionService {
   private async withAuth<T>(authorize: MissionAuthorize | undefined, run: () => T | Promise<T>): Promise<T> { const release = await authorize?.(); try { return await run(); } finally { if (typeof release === "function") release(); } }
   private withActionAuth(stored: Stored, action: string, body: Action & object, authorize: MissionAuthorize | undefined, change: (draft: Stored) => void): Promise<Mission> {
     return this.withAuth(authorize, () => {
-      if (matchOrMigrateSealedReceipt(stored.receipts, body.requestId, receiptDigest({ action, ...body }), action, stored.mission.revision, "This request ID belongs to a different mission action.", () => this.save(stored))) {
-        return this.view(stored);
-      }
-      saveThenAdopt(stored, change, record => this.save(record), () => this.saved.delete(stored.mission.id));
+      const known = matchOrMigrateSealedReceipt(stored.receipts, body.requestId, receiptDigest({ action, ...body }), action, stored.mission.revision, "This request ID belongs to a different mission action.", () => this.save(stored));
+      saveThenAdopt(stored, known ? () => undefined : change, draft => this.save(draft));
       return this.view(stored);
     });
   }

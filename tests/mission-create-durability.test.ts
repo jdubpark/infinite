@@ -147,6 +147,45 @@ test("a mission control that could not be saved changes nothing, and its retry c
   } finally { await h.close(); }
 });
 
+test("a mission control whose directory sync failed is applied, and its retry is confirmed only after a sync", { timeout: 60000 }, async () => {
+  const h = scriptedMissionHarness(), directory = join(h.config.stateDir, "missions");
+  const fsModule = createRequire(import.meta.url)("node:fs") as typeof import("node:fs"), originalOpenSync = fsModule.openSync;
+  let failures = 0;
+  fsModule.openSync = ((...args: Parameters<typeof fsModule.openSync>) => {
+    if (failures && String(args[0]) === directory && args[1] === "r") {
+      failures--;
+      throw Object.assign(new Error("EIO: injected directory sync failure"), { code: "EIO" });
+    }
+    return originalOpenSync(...args);
+  }) as typeof fsModule.openSync;
+  syncBuiltinESMExports();
+  try {
+    const { id, deadlineAt } = await h.create("Write the guide");
+    await h.report(1, { kind: "question", question: "Which format?", options: ["Short", "Long"] });
+    const asked = await waitFor(async () => h.missions.get(id), mission => mission.status === "needs-input");
+    const unsynced = (error: unknown) => error instanceof SealedDirectorySyncError;
+    const state = () => { const { deadlineAt: now, status, revision } = h.missions.get(id); return [(Date.parse(now) - Date.parse(deadlineAt)) / 60000, status, revision - asked.revision]; };
+    failures = 1;
+    await assert.rejects(h.missions.extend(id, { requestId: randomUUID(), revision: asked.revision, minutes: 15 }), unsynced);
+    await new Promise(done => setTimeout(done, 1200));
+    assert.deepEqual(state(), [15, "needs-input", 1], "the running mission goes on with the change");
+    await h.restart({ start: false });
+    const body = { requestId: randomUUID(), revision: asked.revision + 1, minutes: 10 };
+    failures = 2;
+    await assert.rejects(h.missions.extend(id, body), unsynced);
+    assert.equal(h.missions.lookupOperation(id, body.requestId).found, true);
+    assert.deepEqual(state(), [25, "needs-input", 2]);
+    await assert.rejects(h.missions.extend(id, body), unsynced, "a retry is not confirmed while the directory sync still fails");
+    await h.missions.extend(id, body);
+    await h.restart({ start: false });
+    assert.deepEqual(state(), [25, "needs-input", 2], "the retries do not extend the deadline again");
+  } finally {
+    fsModule.openSync = originalOpenSync;
+    syncBuiltinESMExports();
+    await h.close();
+  }
+});
+
 test("a mission control that could not be saved does not block the mission", { timeout: 60000 }, async () => {
   const h = scriptedMissionHarness(), directory = join(h.config.stateDir, "missions"), aside = `${directory}-aside`;
   try {

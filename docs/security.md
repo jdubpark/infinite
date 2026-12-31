@@ -1068,6 +1068,14 @@ Limits that remain:
   4,096 characters counts as such a directory. An `awk` argument or a `sed`
   script of more than 2,000 characters is not searched for commands. It counts
   as code and is raised.
+- The host resolves at most 600,000 characters of paths for one request. A path
+  counts each time it is resolved, with the longer of its written and its real
+  form, and a path that the host cannot read counts as 4,096 characters. A
+  request past that limit is not read. It stays with the owner without a class
+  name, and no model sees it. In a headless session such a call is denied, and
+  the owner gets no push notification for it. The limit does not count how long
+  the file system takes. One reading of a request that names directories of
+  2,000 levels, made by an earlier command, can take about four seconds.
   A wrapper that the host does not know
   is raised when its words contain a command that a class rule names; that
   search is bounded, and a request past its bounds is raised too. Options

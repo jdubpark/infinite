@@ -7,6 +7,7 @@ import { canonicalJson } from "./evidence/crypto.js";
 import { MAX_SHELL_DEPTH, quoteWord, RAW_LINE_LIMITS, readShell, remoteOperand, resolveWord, type PathResolver, type SimpleCommand } from "./permission-shell.js";
 
 export const CLASS_RULES_VERSION = 10;
+export const PATH_TEXT_LIMITS = { request: 600_000, unreadable: 4_096 } as const;
 
 export const PERMISSION_CLASS_LISTS = {
   hostReleaseCommands: [
@@ -169,11 +170,14 @@ export function readRequest(request: PermissionRequest, resolvePath?: PathResolv
   const targets: Target[] = [];
   const unresolved: string[] = [];
   const reasons = new Set<string>();
-  const real: PathResolver | undefined = resolvePath && (path => {
-    const found = resolvePath(path);
+  let pathText = 0;
+  const real: PathResolver = path => {
+    const found = path.startsWith("~") ? path : resolvePath ? resolvePath(path) : posix.resolve(path);
     if (found === undefined) reasons.add("unreadable-path");
+    pathText += Math.max(path.length, found?.length ?? PATH_TEXT_LIMITS.unreadable);
+    if (pathText > PATH_TEXT_LIMITS.request) throw new Error("The paths of this request are too long to read");
     return found;
-  });
+  };
   const cwdInput = typeof input.workdir === "string" ? input.workdir : typeof input.cwd === "string" ? input.cwd : undefined;
   const cwd = cwdInput ? resolveWord(cwdInput, root, real) ?? root : root;
   const commands: SimpleCommand[] = [];
@@ -231,7 +235,7 @@ export function readRequest(request: PermissionRequest, resolvePath?: PathResolv
     try { urls.push(new URL(match[0])); } catch {}
   }
   if (!request.shape.completeEvidence) reasons.add("incomplete-evidence");
-  return { commands, targets, raw, urls, opaque: reasons.size > 0, opaqueReasons: [...reasons], shell, tool, unresolved, ...(real ? { resolve: real } : {}) };
+  return { commands, targets, raw, urls, opaque: reasons.size > 0, opaqueReasons: [...reasons], shell, tool, unresolved, resolve: real };
 }
 
 function operandTargets(command: SimpleCommand, cwd: string | undefined, add: (word: string, access: Access, base: string | undefined) => void, real?: PathResolver) {
@@ -521,11 +525,6 @@ const RUNS_UNREAD_CODE = new Set(["inline-code", "inline-shell", "code-from-inpu
 function embeddedCommand(request: PermissionRequest, reading: RequestReading, facts: HostRuleFacts): "found" | "unread" | undefined {
   const limits = EMBEDDED_COMMAND_LIMITS;
   const { destructive: _destructive, ...plain } = request;
-  const known = new Map<string, string | undefined>();
-  const resolve: PathResolver | undefined = reading.resolve && (path => {
-    if (!known.has(path)) known.set(path, reading.resolve!(path));
-    return known.get(path);
-  });
   const seen = new Set<string>();
   let readings = 0, parts = 0;
   let unread = false;
@@ -552,7 +551,7 @@ function embeddedCommand(request: PermissionRequest, reading: RequestReading, fa
         shape: { ...request.shape, trustPrompt: false, persistentOnly: false },
         ...(pattern ? { destructive: { pattern } } : {}),
       };
-      const candidateReading = readRequest(candidate, resolve, depth);
+      const candidateReading = readRequest(candidate, reading.resolve, depth);
       const match = matchRule(CLASS_RULES, candidate, facts, candidateReading);
       if (match && !match.raw) return "found";
       if (match) unread = true;

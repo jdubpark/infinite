@@ -114,7 +114,7 @@ function CriteriaPanel({ storeKey: key, connection, goalId, stamp, checks, canEd
       const next = await sendGoalCorrection(connection, goalId, payload);
       if (criteriaCorrections.complete(key, body.requestId, `${done} Record version ${next.version}.`, next) && mounted.current) setMode(null);
     } catch (failure) {
-      const outcome = sendProblem(failure);
+      const outcome = sendProblem(failure, request.pending === body);
       criteriaCorrections.fail(key, body.requestId, outcome.message, outcome.refused);
       if (mounted.current && outcome.reload) { setMode(current => (current?.kind === "edit" ? null : current)); load(); }
     }

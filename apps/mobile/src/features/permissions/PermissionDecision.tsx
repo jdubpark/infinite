@@ -7,7 +7,7 @@ import { usePoll } from "../../api/usePoll";
 import { Button } from "../../components/Button";
 import { LiveStatus, TopBar } from "../../components/Glass";
 import { theme } from "../../theme";
-import { Section, t } from "../teams/parts";
+import { ClearRequest, Section, t } from "../teams/parts";
 import { deliveryLabels, isSessionId, rejectStates, seconds, verdictColors, verdictWords, when, type DecisionEntry, type Mark } from "./model";
 
 const pendingMarks = new Map<string, { requestId: string; note: string }>();
@@ -108,9 +108,9 @@ function MarkForm({ input, connection, decisionId, marked }: { input: Ref<TextIn
       setMessage({ text: "Mark recorded. It changes no decision.", error: false });
       marked();
     } catch (failure) {
-      const status = failure instanceof ApiError ? failure.status : 0;
-      if (status >= 400 && status < 500) { pendingMarks.delete(key); setPending(undefined); }
-      setMessage({ text: `${(failure as Error).message}${status >= 400 && status < 500 ? "" : " Delivery is unconfirmed. Retry keeps the same request."}`, error: true });
+      const refused = !pending && failure instanceof ApiError && failure.status >= 400 && failure.status < 500;
+      if (refused) { pendingMarks.delete(key); setPending(undefined); }
+      setMessage({ text: `${(failure as Error).message}${refused ? "" : ` ${pending ? "The first attempt" : "Delivery"} is unconfirmed. Retry keeps the same request.`}`, error: true });
     } finally { setBusy(false); }
   }
   return <View style={s.form}>
@@ -120,6 +120,7 @@ function MarkForm({ input, connection, decisionId, marked }: { input: Ref<TextIn
       value={pending?.note ?? note} onChangeText={setNote} editable={!busy && !pending} multiline maxLength={2000} style={[t.input, t.multiline]} />
     <View style={s.actions}>
       <Button compact title={busy ? "Recording…" : pending ? "Retry same request" : "Mark wrong"} disabled={busy || (!pending && !note.trim())} onPress={() => void submit()} />
+      {pending && message ? <ClearRequest onClear={() => { pendingMarks.delete(key); setPending(undefined); setMessage(null); }} /> : null}
     </View>
     {message ? <Text accessibilityRole={message.error ? "alert" : undefined} accessibilityLiveRegion="polite" style={message.error ? t.error : t.note}>{message.text}</Text> : null}
   </View>;

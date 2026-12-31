@@ -21,8 +21,7 @@ import { assertRunnerDeployment } from "./deployment.js";
 import { DEFAULT_HOOKS } from "./config.js";
 import { codeModeEnabled } from "./code-mode.js";
 import { HostLoadGate, LaunchHeldError, readHostLoad, type HostLoadProbe } from "./host-load.js";
-import { validateNativeCodexArgs } from "./native-codex.js";
-import { validateNativeOpenCodeArgs } from "./native-opencode.js";
+import { localUiSettings } from "./native-ui.js";
 import { readOpenCodeVersion } from "./opencode-version.js";
 import { prepareOpenCodeMemberIsolation, removeAbandonedOpenCodePreflights, removeOpenCodeMemberConfig, type OpenCodeMemberBootstrap } from "./opencode-isolation.js";
 import { reviewerCommand } from "./permission-reviewer.js";
@@ -916,16 +915,7 @@ export class Manager {
       throw new ContentError("Headless transport requires a new direct host process", 400);
     const requiresFuse = Boolean(request.team) || effectiveTransport === "headless" || !builtIn;
     if (builtIn && !request.resumedFrom && request.nativeArgs) assertFreshNativeContext(provider, request.nativeArgs);
-    if (request.workspace && (request.provider !== "codex" || !request.localUi))
-      throw new ContentError("Laptop execution requires the Codex native interface", 400);
-    let nativeOpenCode: ReturnType<typeof validateNativeOpenCodeArgs> | undefined;
-    if (request.localUi) try {
-      if (!["codex", "opencode"].includes(request.provider)) throw new Error("Local native UI is available for Codex and OpenCode");
-      if (request.provider === "codex") validateNativeCodexArgs(request.nativeArgs ?? [], request.nativeArgs === undefined ? request.prompt : "", Boolean(request.workspace));
-      else nativeOpenCode = validateNativeOpenCodeArgs(request.nativeArgs ?? [], request.nativeArgs === undefined ? request.prompt : "");
-    } catch (error) {
-      throw new ContentError((error as Error).message, 400);
-    }
+    const nativeOpenCode = localUiSettings(request);
     const id = request.requestId;
     const fingerprint = sessionRequestFingerprint(request, id);
     const dir = join(this.config.stateDir, "sessions", id);

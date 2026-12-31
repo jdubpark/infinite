@@ -144,7 +144,17 @@ test("a goal opens from the Board and takes a direction, a pause, a resume and a
   } });
   t.after(() => host.stop());
   const read = async () => (await host.fetchApi(`/goals/${id}`)).body as { status: string; revision: number; steering: { text: string }[] };
-  const ui = await openPanels(t, { api: adaptClientApiToWorkbenchApi(createClientApi({ origin: host.origin, token: host.tokens.owner })), project: null });
+  const real = adaptClientApiToWorkbenchApi(createClientApi({ origin: host.origin, token: host.tokens.owner }));
+  const steers: unknown[] = [];
+  let lose = false;
+  const json = async (...args: Parameters<typeof real.json>) => {
+    const reply = await real.json<unknown>(...args);
+    if (args[0] !== `/goals/${id}/steer`) return reply;
+    steers.push(args[1]);
+    if (lose) throw new Error("The connection closed.");
+    return reply;
+  };
+  const ui = await openPanels(t, { api: { ...real, json: json as typeof real.json }, project: null });
   await ui.shows("Faster start", "[Enter] Open Goal");
   ui.send("\r");
   await ui.shows("running · r1 · 1 cycle, one every 1440 minutes", "Next cycle due ", "◐ ready-for-review · Read in two steps", "start_ms", ": 905 in cycle 1 · bound at most 800 ms", "You can use: s steer · /pause · /cancel");
@@ -157,8 +167,20 @@ test("a goal opens from the Board and takes a direction, a pause, a resume and a
     await ui.shows(`${status} · r${index + 3} ·`, `You can use: ${offered}`);
     assert.equal((await read()).status, status);
   }
+  lose = true;
+  ui.send("Measure the second start\r");
+  await ui.shows("Enter retries");
+  assert.equal((await read()).revision, 5, "the host stored the direction whose answer was lost");
+  lose = false;
+  ui.send("\r");
+  await ui.shows("running · r5 ·", "Latest of 2 directions: Measure the second start");
+  assert.deepEqual([steers.length, steers[2]], [3, steers[1]]);
+  const other = await host.fetchApi(`/goals/${id}/steer`, "owner", { ...steers[1] as object, text: "Something else" });
+  assert.deepEqual([other.status, (other.body as { code?: string }).code], [409, "request-conflict"]);
+  const stored = await read();
+  assert.deepEqual([stored.revision, stored.steering.map(item => item.text)], [5, ["Check the first screen", "Measure the second start"]]);
   await ui.confirm("/cancel");
-  await ui.shows("cancelled · r5 ·", "Reason: The owner cancelled this goal.");
+  await ui.shows("cancelled · r6 ·", "Reason: The owner cancelled this goal.");
   assert.deepEqual([(await read()).status, ui.screen().includes("You can use")], ["cancelled", false]);
 });
 

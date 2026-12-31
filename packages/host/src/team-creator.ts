@@ -241,21 +241,17 @@ export class TeamCreator {
         if (binding) stored.relayAuthorityDigest = binding.ready ? binding.digest : null;
         if (relay?.profileDigest) stored.relayProfileDigest = relay.profileDigest;
         if (run.relayApplied) stored.relayIsolationDigest = relay?.isolationDigest;
-        this.host.records.set(run.id, stored);
         this.host.event(stored, projectStart(run));
         if (!goal && start.reason) this.host.event(stored, autonomyStartEvent("run", start.reason));
         this.host.emit(stored, "run.created", [], { revision: 1 }, { projectId: run.projectId, purpose: "work", goalId: goal?.id, goalCycle: goal?.cycle,
           missionId: internal?.missionId, handoff: Boolean(internal?.handoff), parentRunId: internal?.baseRunId, lineup: Boolean(lineup), deliveryMode: run.delivery?.mode, ...(run.relayApplied && { relayApplied: true }) });
         if (run.relayApplied) this.host.emit(stored, "relay.applied", [], { revision: 1 }, { v: 1 });
-        try { this.host.save(stored); }
-        catch (error) { this.host.records.delete(run.id); throw error; }
         if (this.host.manager?.authority) {
           recordInitialEntityProvenance(this.host.manager.authority, this.host.manager.projectContexts, "team-run", run.id, [run.projectId]);
           if (internal?.missionId) {
             mergeEntityProjectProvenance(this.host.manager.authority, this.host.manager.projectContexts, "mission", internal.missionId, [run.projectId]);
           }
         }
-        if (run.titleSource === "request" && this.host.titler) void this.nameRequest(run.id, parsed.objective).catch(error => console.warn("Best-effort team naming failed.", error));
         this.host.operation(stored, "prepare", async signal => {
           const assertParent = () => {
             if (parent && (parent.workspaceRemovedAt || !["ready-for-review", "merged", "no-change"].includes(parent.status) || parent.revision !== parentRevision ||
@@ -330,6 +326,8 @@ export class TeamCreator {
             });
           };
         });
+        this.host.records.set(run.id, stored);
+        if (run.titleSource === "request" && this.host.titler) void this.nameRequest(run.id, parsed.objective).catch(error => console.warn("Best-effort team naming failed.", error));
         return this.host.view(stored);
       });
     }));

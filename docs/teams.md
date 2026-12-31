@@ -1915,20 +1915,25 @@ route below. The route accepts these ends:
   used up. The next agent is told to wait for the required checks and to merge that
   pull request if they pass and the pinned policy allows the merge. Otherwise it
   reports blocked.
-- The owner paused the run, or a halt paused it, before the delivery agent
-  reported. The route stays closed while the halt holds the run. If the agent
-  reported before the pause took effect, the run can only be cancelled.
+- The owner paused the run, or a halt paused it, before the host recorded a report
+  from the delivery agent. The route stays closed while the halt holds the run. If
+  the host had already recorded a report, the run can only be cancelled.
 
 The host can stop an agent before it has read the agent's last output. The route
-therefore reads the journal of the ended session before it treats the end as an end
-without a report. A report that it finds stays on the member, and the rules for a
-reported end apply. If the agent reported that the delivery is finished, the refusal
-names the pull request. If the host cannot read the journal up to the confirmed end
-of the session, it refuses the request and says so. The run can still be cancelled.
+therefore reads the rest of the ended session's journal, up to the confirmed end of
+the session. It stores nothing from this read.
+
+- If it finds a report of a finished delivery, it refuses the request and names the
+  pull request. Compare that pull request with the run before you cancel the run.
+- If the host cannot read the journal up to the confirmed end of the session, it
+  refuses the request and says so. This includes a session that started and whose
+  record is missing. The run can still be cancelled.
+- After any other late report, the route continues as after an end without a report.
+  The next agent inspects GitHub first.
 
 The block reason names the command after an end without a report, a stall, a
 provider limit and a repeated inspection. The refusal of `resume` names it for a
-paused run. When the host could not create the session, the reason is only a
+paused run that no halt holds. When the host could not create the session, the reason is only a
 general failure, and the command still works. A run that reached its execution limit
 or the limit of 60 members does not name the command, because the route refuses it.
 

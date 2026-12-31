@@ -631,10 +631,10 @@ test("an escalated request and an uncertain answer of the permission agent leave
 });
 
 test("the reason for a missing delivery report names the owner's route only where the host accepts it", () => {
-  const run = { id: "run-1" } as TeamRun;
-  for (const open of [{}, { pullRequest: { branch: "infinite/team-run-1" } }])
+  const run = { id: "run-1", members: [] as unknown[] } as TeamRun;
+  for (const open of [{}, { pullRequest: { branch: "infinite/team-run-1" } }, { members: Array(59).fill({}) }])
     assert.match(missingDeliveryReportReason({ ...run, ...open } as TeamRun), /`infinite team reconcile-delivery run-1 "TEXT"`/);
-  for (const other of [{ goal: {} }, { missionId: "mission-1" }, { handoff: {} }, { pullRequest: {} }])
+  for (const other of [{ goal: {} }, { missionId: "mission-1" }, { handoff: {} }, { pullRequest: {} }, { stopReason: "deadline" }, { members: Array(60).fill({}) }])
     assert.match(missingDeliveryReportReason({ ...run, ...other } as TeamRun), /report\. A person must look at the pull request\.$/);
 });
 
@@ -901,6 +901,7 @@ test("delivery reconciliation accepts only an explicit strict process-quiescence
 test("restart reserves a persisted blocked delivery attempt once without replaying its report", { timeout: 90000 }, async () => {
   const h = await blockedDeliveryRecord();
   try {
+    h.run.reason = "The provider denied workflow-file publication.";
     (h.teams as unknown as { save(stored: unknown): void }).save(h.stored);
     h.teams.close(); await h.teams.idle();
 

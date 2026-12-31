@@ -554,6 +554,7 @@ export class TeamService {
       assertRunPath: (stored, path, create) => service.assertRunPath(stored, path, create),
       assertBudget: (run, addingMember) => service.assertBudget(run, addingMember),
       block: (stored, error, sourceMember) => service.block(stored, error, sourceMember),
+      hasLaunch: member => service.hasLaunch(member), stopped: member => service.stopped(member), readMemberJournal: (stored, member, exited) => service.readMemberJournal(stored, member, exited),
       get linear() { return service.linear; }, get removingRuns() { return service.removingRuns; }, get sprites() { return service.options?.sprites; }, get options() { return service.options; },
       confirmed: id => service.confirmed(id), replay: (stored, operation, body) => service.replay(stored, operation, body),
       mutation: (stored, operation, body) => service.mutation(stored, operation, body), view: stored => service.view(stored),

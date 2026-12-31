@@ -465,6 +465,7 @@ export async function runBoard(
   let pendingAnswer: { pin: NonNullable<typeof answerPin>; text: string; requestId: string } | undefined;
   const missionSubmitter = new MissionSubmitter(api);
   const reviewNotice = "The selected decision changed. Review the latest state before answering.";
+  let dropped: { notice: string; typed: string } | undefined;
   let openAfterBoard: BoardItem | undefined;
   let previous: string | null = null;
   const initial = await api.json<ProjectGroupList>("/project-groups", undefined, abort.signal);
@@ -478,9 +479,10 @@ export async function runBoard(
     ? { ...board, items: board.items.filter(item => item.groupId === target()) }
     : board;
   const selectedItem = () => boardItem(visibleBoard(), cursor);
-  const clearAnswerMode = (message?: string) => {
+  const clearAnswerMode = (reason: string) => {
     answerMode = false; answerPreparing = false; answerPin = undefined; pendingAnswer = undefined; composer = "";
-    if (message) notice = message;
+    dropped = { notice: `${reason}\nPress Enter to go on.`, typed: "" };
+    notice = dropped.notice;
   };
   const reconcilePinnedSelection = () => {
     if (answerInFlight) return;
@@ -606,6 +608,11 @@ export async function runBoard(
     for (const token of parseInputChunk(data)) {
       if (token.type === "key") {
         if (token.key === "interrupt") { active = false; abort.abort(); return; }
+        if (dropped && token.key !== "backspace") {
+          dropped = undefined;
+          notice = "";
+          if (token.key === "enter") { paint(); continue; }
+        }
         if (token.key === "up") {
           if (answerInFlight) { notice = "Answer submission is in progress."; paint(); continue; }
           cursor = Math.max(0, cursor - 1); reconcilePinnedSelection(); paint(); continue;
@@ -631,7 +638,8 @@ export async function runBoard(
         }
       } else {
         const text = token.text;
-        if (!token.pasted && text === "q" && !composer) { active = false; abort.abort(); return; }
+        if (!token.pasted && text === "q" && !composer && !dropped?.typed) { active = false; abort.abort(); return; }
+        if (dropped) { dropped.typed += text; notice = dropped.notice; paint(); continue; }
         if (!token.pasted && text === "a" && !composer && !answerMode && !answerPreparing) { void beginAnswer(); continue; }
         if (missionSubmitter.hasPending) notice = "Delivery is unconfirmed. Press Enter to retry this exact request";
         else if (answerInFlight) notice = "Answer submission is in progress.";

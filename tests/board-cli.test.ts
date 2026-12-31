@@ -526,12 +526,13 @@ test("runBoard answer submission reuses requestId across a 503 retry and ignores
 });
 
 type TeamQuestions = { id: string; revision: number; decisions: { id: string; revision: number; answer?: string }[] };
-type TeamPost = { path: string; requestId: string; revision: number };
+type TeamPost = { path: string; requestId: string; revision: number; objective?: string };
 const asks = (id: string, revision: number, answer?: string) => ({ id, revision, ...(answer ? { answer } : {}) });
 
 async function withTeamAnswer(
   team: TeamQuestions, pollIntervalMs: number,
-  drive: (view: { latest(): string; enter(): void; posts: TeamPost[]; fail: { status?: number } }) => Promise<void>,
+  drive: (view: { latest(): string; key(text: string): void; enter(): void; posts: TeamPost[]; fail: { status?: number }; done: Promise<void> }) => Promise<void>,
+  row = board.items[1]!,
 ) {
   const frames: string[] = [], posts: TeamPost[] = [], fail: { status?: number } = {};
   const restore = withBoardTty(true);
@@ -539,21 +540,21 @@ async function withTeamAnswer(
   const done = runBoard({
     json: async (path: string, body?: TeamPost) => {
       if (path === "/project-groups") return projects;
-      if (path === "/board") return { items: [board.items[1]!] };
-      if (path === "/teams/t1") return structuredClone(team);
+      if (path === "/board") return { items: [row] };
+      if (path === `/${row.kind}s/${row.id}`) return structuredClone(team);
       if (!body) throw new Error(`Unexpected path: ${path}`);
-      posts.push({ path, requestId: body.requestId, revision: body.revision });
+      posts.push({ path, requestId: body.requestId, revision: body.revision, ...(body.objective ? { objective: body.objective } : {}) });
       if (fail.status) throw Object.assign(new Error("Temporary outage"), { status: fail.status });
       return structuredClone(team);
     },
   } as never, config, "/unused", {}, { pollIntervalMs, write: chunk => frames.push(chunk.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")) });
   const latest = () => frames.at(-1) ?? "";
   try {
-    await waitUntil(() => latest().includes("Implement feature"), "initial board rendered");
+    await waitUntil(() => latest().includes(row.title.slice(0, 14)), "initial board rendered");
     key("a");
     await waitUntil(() => latest().includes("Type your answer for the selected row, then press Enter."), "answer mode active");
     key("Ship now");
-    await drive({ latest, enter: () => key("\r"), posts, fail });
+    await drive({ latest, key, enter: () => key("\r"), posts, fail, done });
   } finally {
     key("\u0003");
     await done.catch(() => {});
@@ -610,5 +611,59 @@ test("a team answer goes to the question of the current revision, and its retry 
     await waitUntil(() => latest().includes("Answer submitted."), "the retry to be accepted");
     const sent = { path: "/teams/t1/decisions/current/answer", requestId: posts[0]!.requestId, revision: 3 };
     assert.deepEqual(posts, [sent, sent]);
+  });
+});
+
+for (const [owner, row, id, pollIntervalMs] of [
+  ["team", board.items[1]!, "t1", 15], ["mission", board.items[0]!, "m1", 60_000],
+] as const) test(`the rest of a ${owner} answer that the board dropped does not start a mission`, async () => {
+  const asked: TeamQuestions = { id, revision: 3, decisions: [asks("first", 3)] };
+  await withTeamAnswer(asked, pollIntervalMs, async ({ latest, key, enter, posts }) => {
+    asked.decisions = [asks("first", 3, "elsewhere")];
+    if (owner === "mission") enter();
+    await waitUntil(() => latest().includes("The selected decision changed"), "the review notice");
+    for (const char of " on request") key(char);
+    key("\u007f");
+    await new Promise(resolve => setTimeout(resolve, 30));
+    const waiting = latest();
+    enter();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.deepEqual(posts, []);
+    assert.match(waiting, /The selected decision changed[^]*Press Enter to go on\./);
+    assert.doesNotMatch(latest(), /Press Enter to go on/);
+    key("Fix the board");
+    enter();
+    await waitUntil(() => latest().includes("Started mission"), "the new mission");
+    assert.deepEqual(posts.map(post => [post.path, post.objective]), [["/missions", "Fix the board"]]);
+  }, row);
+});
+
+test("an answer typed while the board finds no open question does not start a mission, and an arrow key goes on", async () => {
+  const team: TeamQuestions = { id: "t1", revision: 3, decisions: [asks("first", 3)] };
+  await withTeamAnswer(team, 60_000, async ({ latest, key, enter, posts }) => {
+    enter();
+    await waitUntil(() => latest().includes("Answer submitted."), "the first answer");
+    team.decisions = [asks("first", 3, "Ship now")];
+    key("a");
+    key("And then");
+    await waitUntil(() => latest().includes("The selected row has no open decision"), "the notice without a decision");
+    key(" clean up");
+    key("\u001b[B");
+    assert.doesNotMatch(latest(), /Press Enter to go on/);
+    key("Fix the board");
+    enter();
+    await waitUntil(() => latest().includes("Started mission"), "the new mission");
+    assert.deepEqual(posts.slice(1).map(post => [post.path, post.objective]), [["/missions", "Fix the board"]]);
+  });
+});
+
+test("q still leaves the board directly after it dropped an answer", async () => {
+  const team: TeamQuestions = { id: "t1", revision: 3, decisions: [asks("first", 3)] };
+  await withTeamAnswer(team, 60_000, async ({ latest, key, enter, done }) => {
+    team.decisions = [];
+    enter();
+    await waitUntil(() => latest().includes("The selected decision changed"), "the review notice");
+    key("q");
+    assert.equal(await Promise.race([done.then(() => "left"), new Promise(resolve => setTimeout(resolve, 2000, "stayed"))]), "left");
   });
 });

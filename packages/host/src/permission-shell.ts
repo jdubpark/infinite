@@ -24,6 +24,7 @@ type Token = { kind: "word"; text: string; expands: boolean } | { kind: "op"; te
 
 export const MAX_SHELL_DEPTH = 3;
 const MAX_DIRECTORY_LENGTH = 4_096;
+const MAX_SCRIPT_LENGTH = 2_000;
 
 const SEPARATORS = new Set([";", "&&", "||", "|", "|&", "&", "\n", "(", ")"]);
 const REDIRECTS = new Set([">", ">>", "<", ">|", "&>", "&>>", "<>", ">&", "<&", "<<<"]);
@@ -598,8 +599,9 @@ function build(tokens: Token[], reasons: Set<string>, directory: Directory, real
     const option = arg.toLowerCase().split(":")[0];
     return option.length >= 2 && (["-command", "-encodedcommand", "-commandwithargs"].some(full => full.startsWith(option)) || ["-ec", "-cwa"].includes(option));
   })) reasons.add("inline-code");
-  if (/^[gmn]?awk$/.test(name) && argv.some(arg => /\bsystem\s*\(|\|\s*getline|\bprintf?\b[^;]*[>|]/.test(arg))) reasons.add("inline-code");
-  if ((name === "sed" || name === "gsed") && sedScripts(argv).some(script => SED_EXECUTES.some(pattern => pattern.test(script)))) reasons.add("inline-code");
+  if (/^[gmn]?awk$/.test(name) && argv.some(arg => arg.length > MAX_SCRIPT_LENGTH || /\bsystem\s*\(|\|\s*getline|\bprintf?\b[^;]*[>|]/.test(arg))) reasons.add("inline-code");
+  if ((name === "sed" || name === "gsed") && sedScripts(argv).some(script => script.length > MAX_SCRIPT_LENGTH
+    || SED_EXECUTES.some(pattern => pattern.test(script.replace(/\s+/g, blanks => blanks.includes("\n") ? "\n" : " "))))) reasons.add("inline-code");
   if (name === "git" && gitCommandConfig(argv)) reasons.add("inline-code");
   return {
     argv, name, words: words.map(word => word.text), redirects, privileged,

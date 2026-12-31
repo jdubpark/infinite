@@ -1,9 +1,15 @@
 import { isAbsolute } from "node:path";
-import { isBuiltInProvider, type Attention, type Provider, type SessionProvider } from "@infinite/attention";
+import type { Attention, Provider, SessionProvider } from "@infinite/attention";
 import { z } from "zod";
 import type { CodeModeLevel } from "./code-mode.js";
 export type Role = "owner" | "controller" | "viewer";
-export { isBuiltInProvider, type Provider, type SessionProvider } from "@infinite/attention";
+export type { Provider, SessionProvider } from "@infinite/attention";
+const BUILT_IN_PROVIDERS: Record<Provider, true> = {
+  claude: true, codex: true, grok: true, opencode: true, antigravity: true, demo: true,
+};
+export function isBuiltInProvider(value: string): value is Provider {
+  return Object.hasOwn(BUILT_IN_PROVIDERS, value);
+}
 export interface PublicDeviceEntry {
   id: string;
   label: string;

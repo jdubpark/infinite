@@ -149,20 +149,19 @@ export function writeSealed(
   }
 }
 
-export function saveThenAdopt<T extends object>(record: T, change: (draft: T) => void, save: (value: T) => void, forgetSaved: () => void) {
+export function saveThenAdopt<T extends object>(record: T, change: (draft: T) => void, save: (value: T) => void) {
   const draft = structuredClone(record);
   change(draft);
+  let unsynced: SealedDirectorySyncError | undefined;
   try {
     save(draft);
   } catch (error) {
-    if (error instanceof SealedDirectorySyncError) {
-      forgetSaved();
-      save(record);
-    }
-    throw error;
+    if (!(error instanceof SealedDirectorySyncError)) throw error;
+    unsynced = error;
   }
   for (const key of Object.keys(record)) Reflect.deleteProperty(record, key);
   Object.assign(record, draft);
+  if (unsynced) throw unsynced;
 }
 
 export const SEGMENT_SIZE = 256;

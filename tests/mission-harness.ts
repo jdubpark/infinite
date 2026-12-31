@@ -299,7 +299,7 @@ export function scriptedMissionHarness(options?: { configure?: (config: Config) 
   return {
     get missions() { return missions; },
     restart: async (options?: Parameters<typeof open>[0]) => { missions.close(); await missions.idle(); missions = open(options); },
-    config, teams, runs, standalone, failing, created, answers, steers, steerSources, capacityCalls, set, githubChecks,
+    config, key, teams, runs, standalone, failing, created, answers, steers, steerSources, capacityCalls, set, githubChecks,
     readReview: (read: (reviewId: string) => Promise<boolean>) => {
       readReview = read;
     },

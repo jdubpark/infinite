@@ -120,8 +120,8 @@ import { LinearService } from "./linear.js";
 import { goalActionSchema, goalExtendSchema, goalSteerSchema, goalOutcomeSchema } from "./goal-types.js";
 import { createProjectGroupSchema, projectGroupIdSchema, updateProjectGroupSchema } from "./project-group-types.js";
 import { DesktopError, DesktopFiles, DesktopResources, DESKTOP_LIMITS } from "./desktop.js";
-import { type Role, type Receipt, type Session, httpControlRequestSchema, isEvalSession, normalizeControlRequest } from "./types.js";
-import { ProviderRegistry, type HostDriverVerifier } from "./provider-registry.js";
+import { type Role, type Receipt, type Session, httpControlRequestSchema, isBuiltInProvider, isEvalSession, normalizeControlRequest } from "./types.js";
+import { customDriverIdSchema, ProviderRegistry, type HostDriverVerifier } from "./provider-registry.js";
 import { registerProviderRoutes, registerSwarmRoutes, type ProviderConfig } from "./swarm-routes.js";
 import { SwarmRunService } from "./swarm-service.js";
 import { Summarizer, SummaryError } from "./summary.js";
@@ -167,7 +167,7 @@ const createSchema = z
     backend: z.enum(["infinite", "cmux"]).optional(),
     transport: z.enum(["pty", "headless"]).optional(),
     protocol: z.enum(["jsonl", "text"]).optional(),
-    provider: z.enum(["claude", "codex", "grok", "opencode", "antigravity", "demo"]),
+    provider: z.union([z.enum(["claude", "codex", "grok", "opencode", "antigravity", "demo"]), customDriverIdSchema]),
     projectId: z.string().max(80),
     title: z.string().trim().min(1).max(100),
     generatedTitle: z.literal(true).optional(),
@@ -219,7 +219,8 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   let intakeAudience: ReturnType<typeof createIntakeAudienceGuard> | undefined;
   const setupJournal = mirroredProjects && new SetupJournal(config, key, mirroredProjects);
   setupJournal?.recover();
-  const manager = new Manager(config, key, undefined, { sprites, projectContexts: new ProjectContexts(config, key, () => intakeAudience?.workspaceBindings()) });
+  const providers = options.providers ?? new ProviderRegistry(config.customDrivers, options.hostVerifier);
+  const manager = new Manager(config, key, undefined, { sprites, providers, projectContexts: new ProjectContexts(config, key, () => intakeAudience?.workspaceBindings()) });
   const projectSync = new ProjectSync(config, key, { inspectHybridSessions: () => inspectHybridSessions(config.stateDir, listSessions) });
   const desktopFiles = new DesktopFiles(config);
   const startsInFlight = new Map<string, number>();
@@ -700,7 +701,6 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   };
   const refuseManagedClaim: express.RequestHandler = (req, res, next) =>
     req.body?.action === "claim" || req.body?.action === "renew" ? refuseManagedOutsideProviderPrompt(req, res, next) : next();
-  const providers = options.providers ?? new ProviderRegistry(config.customDrivers, options.hostVerifier);
   registerProviderRoutes(app, { config, requireRole, providers });
   const swarms = new SwarmRunService({ config, key, halt, fuse, manager, providers });
   registerSwarmRoutes(app, { swarms, requireRole });
@@ -1473,6 +1473,8 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     const request = parsed.data;
     if (request.backend === "cmux" && (request.transport === "headless" || request.protocol !== undefined))
       throw new ContentError("cmux does not support headless transport or protocol", 400);
+    if (request.backend === "cmux" && !isBuiltInProvider(request.provider))
+      throw new ContentError("cmux supports Claude and Codex sessions", 400);
     assertNoHandoff(request.projectId);
     if (request.workspace && runtimeSecurity(config.deployment).tenancy !== "single-tenant")
       return void res.status(403).json({ error: "Laptop execution requires an owner device key and a single-tenant host" });

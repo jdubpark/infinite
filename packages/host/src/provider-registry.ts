@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { Provider } from "./types.js";
+import { isBuiltInProvider, type AgentProfile, type Config, type Provider } from "./types.js";
 
 const executionClass = z.enum(["interactive-pty", "structured-headless", "api-sdk", "isolated-remote"]);
 const billingKind = z.enum(["subscription", "metered", "unpriced"]);
@@ -129,8 +129,15 @@ export function familyFromModel(model: string | undefined, defaultFamily?: strin
   return defaultFamily;
 }
 
-const driverId = z.string().regex(/^[a-z][a-z0-9-]{1,39}$/)
+export const customDriverIdSchema = z.string().regex(/^[a-z][a-z0-9-]{1,39}$/)
   .refine(id => !Object.hasOwn(builtIns, id) && id !== "constructor" && id !== "prototype", "Reserved driver ID");
+export function isCustomDriverId(id: string): boolean {
+  return customDriverIdSchema.safeParse(id).success;
+}
+export function isDirectLaunchableExecutionClass(cls: ExecutionClass): cls is "interactive-pty" | "structured-headless" {
+  return cls === "interactive-pty" || cls === "structured-headless";
+}
+const driverId = customDriverIdSchema;
 const command = z.string().max(4096).regex(/^(?:[a-zA-Z0-9_][a-zA-Z0-9_.+-]*|(?:\/[a-zA-Z0-9_.+-]+)+)$/,
   "Use an executable name or an absolute executable path").refine(value => !value.split("/").some(part => part === "." || part === ".."));
 const text = z.string().min(1).max(200).regex(/^[^\x00-\x1f\x7f]+$/).refine(value => value === value.trim());
@@ -156,9 +163,16 @@ export const customDriversSchema = z.preprocess((value, context) => {
   return value;
 }, z.record(driverId, customDriver));
 const registration = customDriver.extend({ id: driverId });
+export type CustomDriverEntry = z.input<typeof customDriver>;
 export type CustomDriverInput = z.input<typeof registration>;
-type CustomDriverConfig = Readonly<Omit<z.output<typeof registration>, "args"> & { args: readonly string[] }>;
-type CustomDriver = RegisteredDriver & { readonly builtIn: false; readonly config: CustomDriverConfig };
+export type CustomDriverConfig = Readonly<Omit<z.output<typeof registration>, "args"> & { args: readonly string[] }>;
+export type CustomDriver = RegisteredDriver & { readonly builtIn: false; readonly config: CustomDriverConfig };
+export type DirectLaunchResolution = Readonly<{
+  driver: BuiltInDriver | CustomDriver;
+  profile: AgentProfile;
+  defaultTransport: "pty" | "headless";
+  allowedTransports: readonly ("pty" | "headless")[];
+}>;
 export type HostDriverVerifier = (config: CustomDriverConfig) => Partial<HostDriverTrust> | undefined;
 
 const certification = z.strictObject({
@@ -214,6 +228,27 @@ export class ProviderRegistry {
 
   listBuiltIn() {
     return [...builtInDrivers];
+  }
+
+  launchProfile(id: string, config: Pick<Config, "agents" | "enableDemo">): DirectLaunchResolution | undefined {
+    const driver = this.get(id);
+    if (!driver) return undefined;
+    if (driver.builtIn) {
+      if (!isBuiltInProvider(driver.id)) return undefined;
+      if (driver.id === "demo" && !config.enableDemo) return undefined;
+      const profile = Object.hasOwn(config.agents, driver.id) ? config.agents[driver.id] : undefined;
+      if (!profile) return undefined;
+      return { driver, profile, defaultTransport: "pty", allowedTransports: ["pty", "headless"] };
+    }
+    if (!isDirectLaunchableExecutionClass(driver.executionClass)) return undefined;
+    const profile: AgentProfile = { command: driver.config.command, args: [...driver.config.args] };
+    return driver.executionClass === "structured-headless"
+      ? { driver, profile, defaultTransport: "headless", allowedTransports: ["headless"] }
+      : { driver, profile, defaultTransport: "pty", allowedTransports: ["pty", "headless"] };
+  }
+
+  isLaunchable(id: string, config: Pick<Config, "agents" | "enableDemo">): boolean {
+    return this.launchProfile(id, config) !== undefined;
   }
 
   capabilitiesFor(id: string) {

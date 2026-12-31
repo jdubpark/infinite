@@ -1,4 +1,7 @@
-import type { AttentionState } from "@infinite/attention";
+import { isBuiltInProvider, PROVIDER_NAMES, type AttentionState, type SessionProvider } from "@infinite/attention";
+
+export const providerName = (provider: SessionProvider): string =>
+  isBuiltInProvider(provider) ? PROVIDER_NAMES[provider] : provider;
 
 export type StatusKind =
   | "backlog" | "todo" | "progress" | "review" | "done" | "attention" | "paused" | "blocked"

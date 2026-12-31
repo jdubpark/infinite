@@ -1,4 +1,4 @@
-import type { Attention, Provider } from "@infinite/attention";
+import type { Attention, Provider, SessionProvider } from "@infinite/attention";
 import { createRemoteClient, RemoteError, sessionListReader, type RemoteAccessToken, type RemoteEvents, type RemoteRequestOptions } from "@infinite/remote";
 import { MAX_PENDING_REQUESTS } from "@infinite/remote/protocol";
 import * as Crypto from "expo-crypto";
@@ -215,6 +215,7 @@ export type SessionRow = {
   backend?: "infinite" | "cmux";
   projectId?: string;
   team?: { runId: string; memberId: string; revision: number; role: TeamRole; taskId?: string };
+  swarm?: { runId: string; role: "lane" | "reviewer" };
   managedBy?: { kind: "mission"; missionId: string; teamId?: string };
   resumable?: boolean;
   archivedAt?: string;
@@ -224,7 +225,7 @@ export type SessionRow = {
     waitingOnYou?: boolean;
     title?: { text: string; source: "first-line" | "jev-first-line" | "writer"; model?: string };
   };
-  provider: Provider;
+  provider: SessionProvider;
   status: string;
   createdAt: string;
   pid?: number;

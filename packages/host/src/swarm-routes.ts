@@ -1,11 +1,12 @@
 import type express from "express";
 import { z } from "zod";
 import { ProviderRegistry, type HostDriverVerifier } from "./provider-registry.js";
+import { SwarmExecutor } from "./swarm-executor.js";
 import type { SwarmResult, SwarmRunService } from "./swarm-service.js";
 import type { Config, Role } from "./types.js";
 
 type Auth = { requireRole: (roles: Role[]) => express.RequestHandler };
-export type ProviderConfig = Config & { customDrivers?: ConstructorParameters<typeof ProviderRegistry>[0] };
+export type ProviderConfig = Config;
 
 export function registerProviderRoutes(app: express.Express, deps: Auth & {
   config: ProviderConfig;
@@ -18,10 +19,11 @@ export function registerProviderRoutes(app: express.Express, deps: Auth & {
     const providers = registry.list().filter(d => d.id !== "demo" || config.enableDemo).map(d => ({
       id: d.id, label: d.label, builtIn: d.builtIn,
       configured: !d.builtIn || Object.hasOwn(config.agents, d.id) || (d.id === "nanocode" && Boolean(config.permissionAgent?.nanocode)),
-      launchable: d.builtIn && d.id !== "nanocode" && Object.hasOwn(config.agents, d.id) && (d.id !== "demo" || config.enableDemo),
+      launchable: registry.isLaunchable(d.id, config),
       executionClass: d.executionClass, supportsHooks: d.supportsHooks, supportsStructuredStream: d.supportsStructuredStream,
       supportsResume: d.supportsResume, observesToolInputs: d.observesToolInputs,
-      headlessPermissionChannel: d.headlessPermissionChannel, ownerOnlyPrompts: d.ownerOnlyPrompts, trust: d.trust,
+      headlessPermissionChannel: d.headlessPermissionChannel, ownerOnlyPrompts: d.ownerOnlyPrompts,
+      trust: d.builtIn ? d.trust : { ...d.trust, usageCovered: false },
     }));
     res.json({ providers });
   });
@@ -32,6 +34,7 @@ const control = z.strictObject({ requestId: z.uuid() });
 const response = ({ view, actions }: SwarmResult) => ({ swarm: view, actions });
 
 export function registerSwarmRoutes(app: express.Express, { requireRole, swarms }: Auth & { swarms: SwarmRunService }) {
+  swarms.startExecutor(SwarmExecutor);
   const read = requireRole(["owner", "controller", "viewer"]);
   const write = requireRole(["owner"]);
   app.get("/api/swarms", read, (_req, res) => res.json({ swarms: swarms.list(), unreadable: swarms.unreadable() }));

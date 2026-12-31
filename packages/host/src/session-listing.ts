@@ -1,12 +1,13 @@
 import { readFileSync, statSync } from "node:fs";
-import { applyLifecycle, initialAttention, oneShotPermissionOption, PROVIDER_NAMES, type Attention, type Prompt } from "@infinite/attention";
+import { applyLifecycle, initialAttention, isBuiltInProvider, oneShotPermissionOption, type Attention, type Prompt } from "@infinite/attention";
+import { isCustomDriverId } from "./provider-registry.js";
 import { TEAM_ROLE_VALUES } from "./team-role.js";
 import { teamCommandSchema, teamLineupSchema, teamModelProfileSchema, teamProjectSchema } from "./team-types.js";
 import { EXECUTION_IDENTITIES, SESSION_PURPOSES, sessionHeadlessSchema, sessionRuntimeSchema, type Session, type WorkerState } from "./types.js";
 
 export function withPromptOwner<T extends { attention: Attention }>(state: T, provider: Session["provider"]): T {
   const { attention } = state;
-  if (provider !== "codex" || attention.state !== "needs-you" || !attention.prompt || attention.prompt.ownerOnly) return state;
+  if ((provider !== "codex" && isBuiltInProvider(provider)) || attention.state !== "needs-you" || !attention.prompt || attention.prompt.ownerOnly) return state;
   return { ...state, attention: { ...attention, prompt: { ...attention.prompt, ownerOnly: true } } };
 }
 
@@ -38,7 +39,6 @@ export interface StoredSession {
   fingerprint: string;
 }
 
-const PROVIDERS = new Set(Object.keys(PROVIDER_NAMES));
 const STATUSES = new Set<string>(["starting", "running", "exited", "unavailable", "recording-error"]);
 const PURPOSES = new Set<string>(SESSION_PURPOSES);
 const IDENTITIES = new Set<string>(EXECUTION_IDENTITIES);
@@ -147,7 +147,7 @@ function isValidSession(session: Record<string, unknown>, expectedId: string): b
     !isNonEmptyString(expectedId)
     || session.id !== expectedId
     || typeof session.provider !== "string"
-    || !PROVIDERS.has(session.provider)
+    || !(isBuiltInProvider(session.provider) || isCustomDriverId(session.provider))
     || typeof session.title !== "string"
     || !isNonEmptyString(session.projectId)
     || !isNonEmptyString(session.cwd)
@@ -182,6 +182,7 @@ function isValidSession(session: Record<string, unknown>, expectedId: string): b
       || (session.managedBy.teamId !== undefined && !isNonEmptyString(session.managedBy.teamId))
     ))
     || (session.team !== undefined && !isValidTeamAssignment(session.team))
+    || (session.swarm !== undefined && (!isRecord(session.swarm) || !isNonEmptyString(session.swarm.runId) || (session.swarm.role !== "lane" && session.swarm.role !== "reviewer")))
     || (session.teamModelProfile !== undefined && !isValidTeamModelProfile(session.teamModelProfile, session.provider))
     || (session.workspaceTrusted !== undefined && session.workspaceTrusted !== true)
     || (session.backend !== undefined && (typeof session.backend !== "string" || !BACKENDS.has(session.backend)))

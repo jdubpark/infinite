@@ -1,4 +1,4 @@
-import type { PromptKind, PromptOption, Provider } from "./types.js";
+import type { PromptKind, PromptOption, SessionProvider } from "./types.js";
 import { roleForLabel } from "./roles.js";
 import { accountSettingPrompt } from "./delegation.js";
 
@@ -147,7 +147,7 @@ function codexHeader(screen: string[], start: number, options: PromptOption[]) {
   return { title, detailLines: withoutBlankEnds(lines), detail: partial ? [PARTIAL_REQUEST, detail].filter(Boolean).join("\n") : detail };
 }
 
-export function detectPrompt(lines: string[], provider: Provider): DetectedPrompt | null {
+export function detectPrompt(lines: string[], provider: SessionProvider): DetectedPrompt | null {
   const clean = lines.map(cleanLine);
   const codeMode = detectCodeModeConfirmation(clean);
   if (codeMode) return codeMode;
@@ -371,7 +371,7 @@ function findLastIndex<T>(items: T[], predicate: (item: T) => boolean): number {
   return -1;
 }
 
-export function isIdleScreen(lines: string[], provider: Provider): boolean {
+export function isIdleScreen(lines: string[], provider: SessionProvider): boolean {
   const clean = lines.map(cleanLine);
   const lastIndex = findLastIndex(clean, (l) => l !== "" && !RULE.test(l) && !/^\?\s*for shortcuts/i.test(l));
   if (lastIndex < 0) return false;

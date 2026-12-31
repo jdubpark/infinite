@@ -1,13 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, Alert, Linking, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type ViewStyle } from "react-native";
-import { PROVIDER_NAMES, type Provider } from "@infinite/attention";
+import { providerName, type StatusKind } from "../../status";
 import { ago } from "../../api/client";
 import { Button } from "../../components/Button";
 import { FloatingNotice } from "../../components/FloatingNotice";
 import { Chip, GlassButton, Sheet, SheetRow } from "../../components/Glass";
 import { SearchField } from "../../components/SearchField";
 import { Glyph, StatusIcon } from "../../components/Icon";
-import type { StatusKind } from "../../status";
 import { theme } from "../../theme";
 import { MicButton } from "../../dictation/DictationControls";
 import type { Dictation } from "../../dictation/useDictation";
@@ -15,7 +14,7 @@ import { LINEAR_STATUS_LABELS, linearCheckedLine, linearIssueDescription, linear
 import { evaluatorOverlapText, profileSetting, type LinearTracking, type ModelProfile, type TeamLineup, type Tone } from "./model";
 import type { RunRequestControl } from "./useRunRequest";
 
-export const providerName = (provider: string) => PROVIDER_NAMES[provider as Provider] ?? provider;
+export { providerName };
 
 export function RunPill({ label, tone, kind, fraction }: { label: string; tone: Tone; kind?: StatusKind; fraction?: number }) {
   const fallback: StatusKind = tone === "amber" ? "attention" : tone === "error" ? "blocked" : tone === "muted" ? "stopped" : "progress";

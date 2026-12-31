@@ -66,8 +66,8 @@ test("a read, and a request that the host refused before it did anything, is not
     [await host.fetchApi("/sessions/%zz"), undefined, /could not be completed/],
     [await create(randomUUID()), undefined, /session limit/],
     [await create(randomUUID(), "missing"), undefined, /Unknown project/],
-    [await create(id, "missing"), undefined, /belongs to a different session/],
-    [await send(requestId, "two"), "unsupported", /belongs to different input/],
+    [await create(id, "missing"), "request-conflict", /belongs to a different request/],
+    [await send(requestId, "two"), "request-conflict", /belongs to a different request/],
     [await send(randomUUID(), "one\ntwo"), "text-not-accepted", /multiline paste/],
   ] as const) {
     assert.deepEqual([reply.status, reply.body.code], [409, code], JSON.stringify(reply.body));

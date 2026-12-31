@@ -822,6 +822,7 @@ test("an answer whose link drops after the option key is unknown, and its retry 
   assert.deepEqual([unknown.state, "message" in unknown && unknown.message], ["unknown", sent + "prompt-changed"]);
   await waitFor(() => manager.state(sessionId), state => state.status === "unavailable");
   assert.equal((await call()).state, "uncertain", "the retry of a sent answer was refused while the link was down");
+  assert.equal((await send({ ...feedback, requestId: feedback.requestId.toUpperCase() })).state, "uncertain", "the receipt was not found under the ID in upper case");
   await assert.rejects(send({ ...feedback, requestId: randomUUID() }), { code: "prompt-changed" });
   await gateStream(env, "open");
   peer.release();

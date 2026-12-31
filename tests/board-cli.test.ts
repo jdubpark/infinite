@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  appendBoardComposer, answerPinnedMissionDecision, boardItemIdentity, boardLines, handleBoardClientCommand,
-  createBoardInputParser, MissionSubmitter, orderedBoardItems, pinOpenMissionDecision,
+  appendBoardComposer, answerPinnedDecision, boardItemIdentity, boardLines, handleBoardClientCommand,
+  createBoardInputParser, MissionSubmitter, orderedBoardItems, pinOpenDecision,
   projectsLines, reconcileBoardCursor, resolveMissionProject, runBoard,
 } from "../packages/host/src/board-cli.js";
 import type { Board, Mission } from "../packages/host/src/mission-types.js";
@@ -309,8 +309,8 @@ const decision = (id: string, answer?: string): Mission["decisions"][number] => 
 
 test("answer submission stays pinned to the decision and revision observed when answer mode starts", async () => {
   const observed = mission(7, [decision("decision-a"), decision("decision-b")]);
-  const pin = pinOpenMissionDecision(observed);
-  assert.deepEqual(pin, { missionId: "mission-1", decisionId: "decision-a", revision: 7 });
+  const pin = pinOpenDecision("mission", observed);
+  assert.deepEqual(pin, { kind: "mission", id: "mission-1", decisionId: "decision-a", revision: 7 });
   const calls: { path: string; body?: unknown }[] = [];
   const latest = mission(9, [decision("decision-b"), decision("decision-a")]);
   const api = {
@@ -319,7 +319,7 @@ test("answer submission stays pinned to the decision and revision observed when 
       return path === "/missions/mission-1" ? latest : undefined;
     },
   };
-  assert.equal(await answerPinnedMissionDecision(api as never, pin!, "My answer"), "answered");
+  assert.equal(await answerPinnedDecision(api as never, pin!, "My answer"), "answered");
   assert.deepEqual(calls[1], {
     path: "/missions/mission-1/answer/decision-a",
     body: { requestId: (calls[1]!.body as { requestId: string }).requestId, revision: 7, text: "My answer" },
@@ -327,10 +327,10 @@ test("answer submission stays pinned to the decision and revision observed when 
   assert.equal(typeof (calls[1]!.body as { requestId: string }).requestId, "string");
 
   const staleApi = { json: async (path: string) => path === "/missions/mission-1" ? mission(10, [decision("decision-a", "already answered")]) : undefined };
-  assert.equal(await answerPinnedMissionDecision(staleApi as never, pin!, "Too late"), "stale");
+  assert.equal(await answerPinnedDecision(staleApi as never, pin!, "Too late"), "stale");
   const changedRowCalls: string[] = [];
   const changedRowApi = { json: async (path: string) => { changedRowCalls.push(path); return latest; } };
-  assert.equal(await answerPinnedMissionDecision(changedRowApi as never, pin!, "Moved", () => false), "stale");
+  assert.equal(await answerPinnedDecision(changedRowApi as never, pin!, "Moved", () => false), "stale");
   assert.deepEqual(changedRowCalls, ["/missions/mission-1"]);
 });
 
@@ -523,4 +523,92 @@ test("runBoard answer submission reuses requestId across a 503 retry and ignores
     if (boardDone) await boardDone.catch(() => {});
     restore();
   }
+});
+
+type TeamQuestions = { id: string; revision: number; decisions: { id: string; revision: number; answer?: string }[] };
+type TeamPost = { path: string; requestId: string; revision: number };
+const asks = (id: string, revision: number, answer?: string) => ({ id, revision, ...(answer ? { answer } : {}) });
+
+async function withTeamAnswer(
+  team: TeamQuestions, pollIntervalMs: number,
+  drive: (view: { latest(): string; enter(): void; posts: TeamPost[]; fail: { status?: number } }) => Promise<void>,
+) {
+  const frames: string[] = [], posts: TeamPost[] = [], fail: { status?: number } = {};
+  const restore = withBoardTty(true);
+  const key = (text: string) => { process.stdin.emit("data", text); };
+  const done = runBoard({
+    json: async (path: string, body?: TeamPost) => {
+      if (path === "/project-groups") return projects;
+      if (path === "/board") return { items: [board.items[1]!] };
+      if (path === "/teams/t1") return structuredClone(team);
+      if (!body) throw new Error(`Unexpected path: ${path}`);
+      posts.push({ path, requestId: body.requestId, revision: body.revision });
+      if (fail.status) throw Object.assign(new Error("Temporary outage"), { status: fail.status });
+      return structuredClone(team);
+    },
+  } as never, config, "/unused", {}, { pollIntervalMs, write: chunk => frames.push(chunk.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")) });
+  const latest = () => frames.at(-1) ?? "";
+  try {
+    await waitUntil(() => latest().includes("Implement feature"), "initial board rendered");
+    key("a");
+    await waitUntil(() => latest().includes("Type your answer for the selected row, then press Enter."), "answer mode active");
+    key("Ship now");
+    await drive({ latest, enter: () => key("\r"), posts, fail });
+  } finally {
+    key("\u0003");
+    await done.catch(() => {});
+    restore();
+  }
+}
+const settled = /The selected decision changed|Answer submitted/;
+
+for (const [change, after] of [
+  ["its question is answered elsewhere and the team asks the next one", { revision: 3, decisions: [asks("first", 3, "elsewhere"), asks("second", 3)] }],
+  ["the team is steered to a new revision", { revision: 4, decisions: [asks("first", 3)] }],
+] as const) test(`a team answer is not sent when ${change} while the owner types`, async () => {
+  const team: TeamQuestions = { id: "t1", revision: 3, decisions: [asks("first", 3)] };
+  await withTeamAnswer(team, 60_000, async ({ latest, enter, posts }) => {
+    Object.assign(team, structuredClone(after));
+    enter();
+    await waitUntil(() => settled.test(latest()), "the board to settle the answer");
+    assert.deepEqual(posts, []);
+    assert.match(latest(), /The selected decision changed/);
+  });
+});
+
+test("the board drops a team answer on its next update once the question is answered elsewhere", async () => {
+  const team: TeamQuestions = { id: "t1", revision: 3, decisions: [asks("first", 3)] };
+  await withTeamAnswer(team, 15, async ({ latest, posts }) => {
+    team.decisions = [asks("first", 3, "elsewhere"), asks("second", 3)];
+    await waitUntil(() => latest().includes("The selected decision changed"), "the review notice");
+    assert.deepEqual(posts, []);
+  });
+});
+
+test("the retry of a failed team answer does not reach the question that came after it", async () => {
+  const team: TeamQuestions = { id: "t1", revision: 3, decisions: [asks("first", 3)] };
+  await withTeamAnswer(team, 60_000, async ({ latest, enter, posts, fail }) => {
+    fail.status = 503;
+    enter();
+    await waitUntil(() => latest().includes("Temporary outage"), "the first attempt to fail");
+    team.decisions = [asks("first", 3, "elsewhere"), asks("second", 3)];
+    fail.status = undefined;
+    enter();
+    await waitUntil(() => settled.test(latest()), "the board to settle the retry");
+    assert.deepEqual(posts.map(post => post.path), ["/teams/t1/decisions/first/answer"]);
+  });
+});
+
+test("a team answer goes to the question of the current revision, and its retry repeats the same request", async () => {
+  const team: TeamQuestions = { id: "t1", revision: 3, decisions: [asks("left-open-before-steering", 2), asks("current", 3)] };
+  await withTeamAnswer(team, 60_000, async ({ latest, enter, posts, fail }) => {
+    fail.status = 503;
+    enter();
+    await waitUntil(() => latest().includes("Temporary outage"), "the first attempt to fail");
+    fail.status = undefined;
+    enter();
+    await waitUntil(() => latest().includes("Answer submitted."), "the retry to be accepted");
+    const sent = { path: "/teams/t1/decisions/current/answer", requestId: posts[0]!.requestId, revision: 3 };
+    assert.deepEqual(posts, [sent, sent]);
+  });
 });

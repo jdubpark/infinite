@@ -3,7 +3,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createMissionSchema, missionExtendSchema, type Board, type BoardItem, type Mission } from "./mission-types.js";
 import type { MissionProgressPage } from "./mission-progress.js";
 import type { ProjectGroup, ProjectGroupList } from "./project-group-types.js";
-import type { TeamRun } from "./team-types.js";
 import { recommendationLine } from "./question-recommendation.js";
 import type { ClientApi as Api, ClientConfig } from "./client-api.js";
 import { boundTeamProject } from "./team-cli.js";
@@ -77,27 +76,31 @@ export class MissionSubmitter {
   }
 }
 
-export type PinnedMissionAnswer = { missionId: string; decisionId: string; revision: number };
+type DecisionOwner = { id: string; revision: number; decisions: { id: string; answer?: string; revision?: number }[] };
+export type PinnedAnswer = { kind: "mission" | "team"; id: string; decisionId: string; revision: number };
 
-export function pinOpenMissionDecision(mission: Mission): PinnedMissionAnswer | undefined {
-  const decision = openDecision(mission.decisions);
-  return decision ? { missionId: mission.id, decisionId: decision.id, revision: mission.revision } : undefined;
+const readDecisionOwner = (api: Api, { kind, id }: Pick<PinnedAnswer, "kind" | "id">, signal?: AbortSignal) =>
+  api.json<DecisionOwner>(`/${kind}s/${id}`, undefined, signal);
+
+export function pinOpenDecision(kind: PinnedAnswer["kind"], owner: DecisionOwner): PinnedAnswer | undefined {
+  const decision = owner.decisions.find(item => !item.answer && (kind === "mission" || item.revision === owner.revision));
+  return decision && { kind, id: owner.id, decisionId: decision.id, revision: owner.revision };
 }
 
-export async function answerPinnedMissionDecision(
+const stillOpen = (pin: PinnedAnswer, latest: DecisionOwner) =>
+  (pin.kind === "mission" || latest.revision === pin.revision) && latest.decisions.some(item => item.id === pin.decisionId && !item.answer);
+
+export async function answerPinnedDecision(
   api: Api,
-  pin: PinnedMissionAnswer,
+  pin: PinnedAnswer,
   text: string,
   stillSelected: () => boolean = () => true,
   requestId: string = randomUUID(),
 ): Promise<"answered" | "stale"> {
-  const latest = await api.json<Mission>(`/missions/${pin.missionId}`);
-  if (!stillSelected()) return "stale";
-  const decision = latest.decisions.find(item => item.id === pin.decisionId);
-  if (!decision || decision.answer) return "stale";
-  await api.json(`/missions/${pin.missionId}/answer/${pin.decisionId}`, {
-    requestId, revision: pin.revision, text,
-  });
+  const latest = await readDecisionOwner(api, pin);
+  if (!stillSelected() || !stillOpen(pin, latest)) return "stale";
+  const path = pin.kind === "mission" ? `/missions/${pin.id}/answer/${pin.decisionId}` : `/teams/${pin.id}/decisions/${pin.decisionId}/answer`;
+  await api.json(path, { requestId, revision: pin.revision, text });
   return "answered";
 }
 
@@ -275,32 +278,6 @@ export function boardLines(
 function boardItem(board: Board, index: number) {
   const rows = orderedBoardItems(board);
   return rows[Math.min(Math.max(index, 0), Math.max(0, rows.length - 1))];
-}
-function openDecision(decisions: { id: string; question?: string; answer?: string }[] = []) {
-  return decisions.find(decision => !decision.answer);
-}
-
-async function answerSelected(
-  item: BoardItem,
-  api: Api,
-  text: string,
-  pinnedMission?: PinnedMissionAnswer,
-  stillSelected: () => boolean = () => true,
-  requestId: string = randomUUID(),
-): Promise<"answered" | "stale" | undefined> {
-  if (item.kind === "mission") {
-    if (!pinnedMission || pinnedMission.missionId !== item.id) throw new Error("The selected row changed. Review the latest state before answering.");
-    return answerPinnedMissionDecision(api, pinnedMission, text, stillSelected, requestId);
-  }
-  if (item.kind === "team") {
-    const team = await api.json<TeamRun>(`/teams/${item.id}`);
-    if (!stillSelected()) throw new Error("The selected row changed. Review the latest state before answering.");
-    const decision = openDecision(team.decisions);
-    if (!decision) throw new Error("The selected team has no open decision.");
-    await api.json(`/teams/${item.id}/decisions/${decision.id}/answer`, { requestId, revision: team.revision, text });
-    return undefined;
-  }
-  throw new Error("Goals cannot be answered from this board.");
 }
 
 async function openItem(item: BoardItem, api: Api, config: ClientConfig, configPath: string) {
@@ -484,8 +461,8 @@ export async function runBoard(
   const abort = new AbortController();
   const tty = Boolean(process.stdout.isTTY && process.stdin.isTTY && !options["--json"]);
   let active = true, cursor = 0, projectIndex = 0, composer = "", answerMode = false, answerPreparing = false, answerInFlight = false, notice = "", board: Board = { items: [] };
-  let answerPin: { itemIdentity: string; mission?: PinnedMissionAnswer } | undefined;
-  let pendingAnswer: { pin: { itemIdentity: string; mission?: PinnedMissionAnswer }; text: string; requestId: string } | undefined;
+  let answerPin: { itemIdentity: string; decision: PinnedAnswer } | undefined;
+  let pendingAnswer: { pin: NonNullable<typeof answerPin>; text: string; requestId: string } | undefined;
   const missionSubmitter = new MissionSubmitter(api);
   const reviewNotice = "The selected decision changed. Review the latest state before answering.";
   let openAfterBoard: BoardItem | undefined;
@@ -510,17 +487,12 @@ export async function runBoard(
     if (answerPin && boardItemIdentity(selectedItem()) !== answerPin.itemIdentity) clearAnswerMode(reviewNotice);
   };
   const validatePinnedDecision = async () => {
-    if (answerInFlight || !answerMode || !answerPin?.mission) return;
-    reconcilePinnedSelection();
-    if (answerInFlight || !answerMode || !answerPin?.mission) return;
     const pin = answerPin;
-    const missionPin = pin?.mission;
-    if (!pin || !missionPin) return;
+    if (answerInFlight || !answerMode || !pin) return;
     try {
-      const latest = await api.json<Mission>(`/missions/${missionPin.missionId}`, undefined, abort.signal);
+      const latest = await readDecisionOwner(api, pin.decision, abort.signal);
       if (answerInFlight || !answerMode || answerPin !== pin) return;
-      const decision = latest.decisions.find(item => item.id === missionPin.decisionId);
-      if (!decision || decision.answer) clearAnswerMode(reviewNotice);
+      if (!stillOpen(pin.decision, latest)) clearAnswerMode(reviewNotice);
     } catch (error) {
       if (!abort.signal.aborted && !answerInFlight && answerMode && answerPin === pin) notice = `Could not verify the selected decision: ${safe((error as Error).message)}`;
     }
@@ -529,20 +501,19 @@ export async function runBoard(
     const item = selectedItem();
     if (!item) { notice = "Select a board row with an open decision first."; paint(); return; }
     const itemIdentity = boardItemIdentity(item)!;
-    if (item.kind === "goal") { notice = "Goals cannot be answered from this board."; paint(); return; }
+    const { kind } = item;
+    if (kind === "goal") { notice = "Goals cannot be answered from this board."; paint(); return; }
     answerPreparing = true;
     composer = "";
     pendingAnswer = undefined;
     notice = "Loading the selected decision…";
     paint();
     try {
-      if (item.kind === "mission") {
-        const mission = await api.json<Mission>(`/missions/${item.id}`, undefined, abort.signal);
-        if (boardItemIdentity(selectedItem()) !== itemIdentity) { clearAnswerMode(reviewNotice); paint(); return; }
-        const pinned = pinOpenMissionDecision(mission);
-        if (!pinned) { clearAnswerMode("The selected row has no open decision. Review the latest state."); paint(); return; }
-        answerPin = { itemIdentity, mission: pinned };
-      } else answerPin = { itemIdentity };
+      const owner = await readDecisionOwner(api, { kind, id: item.id }, abort.signal);
+      if (boardItemIdentity(selectedItem()) !== itemIdentity) { clearAnswerMode(reviewNotice); paint(); return; }
+      const decision = pinOpenDecision(kind, owner);
+      if (!decision) { clearAnswerMode("The selected row has no open decision. Review the latest state."); paint(); return; }
+      answerPin = { itemIdentity, decision };
       answerPreparing = false;
       answerMode = true;
       notice = "Type your answer for the selected row, then press Enter.";
@@ -592,9 +563,9 @@ export async function runBoard(
       const request = pendingAnswer;
       const isStillPinned = () => answerMode && answerPin === submittedPin && boardItemIdentity(selectedItem()) === submittedPin.itemIdentity;
       answerInFlight = true;
-      let result: "answered" | "stale" | undefined;
+      let result: "answered" | "stale";
       try {
-        result = await answerSelected(item, api, request.text, submittedPin.mission, isStillPinned, request.requestId);
+        result = await answerPinnedDecision(api, submittedPin.decision, request.text, isStillPinned, request.requestId);
       } catch (error) {
         if (answerMode && answerPin === submittedPin) {
           const status = (error as { status?: unknown })?.status;

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { buildSwarm, type ProviderCapabilities, type SwarmSession } from "@infinite/attention/swarm";
-import { answerPinnedMissionDecision, createBoardInputParser, type BoardInputToken } from "./board-cli.js";
+import { answerPinnedDecision, createBoardInputParser, type BoardInputToken } from "./board-cli.js";
 import { HttpError, requestSlots, type ClientApi as Api } from "./client-api.js";
 import { openCliScreen, raiseSignal } from "./cli-screen.js";
 import { runMissionWatch } from "./mission-watch.js";
@@ -144,7 +144,7 @@ async function readBoard(api: Api, view: BoardView, signal: AbortSignal): Promis
 async function sendAnswer(api: Api, decision: SwarmDecision, request: AnswerRequest, verify: boolean, stillSelected: () => boolean): Promise<"answered" | "stale"> {
   const { ownerId, decisionId, revision } = decision;
   if (decision.owner === "mission") {
-    if (verify) return answerPinnedMissionDecision(api, { missionId: ownerId, decisionId, revision }, request.text, stillSelected, request.requestId);
+    if (verify) return answerPinnedDecision(api, { kind: "mission", id: ownerId, decisionId, revision }, request.text, stillSelected, request.requestId);
     await api.json(`/missions/${ownerId}/answer/${decisionId}`, { requestId: request.requestId, revision, text: request.text });
     return "answered";
   }

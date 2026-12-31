@@ -347,7 +347,9 @@ const CODEX_EVENTS = [
 export const PERMISSION_CHECK_TIMEOUT_S = 30;
 export const PERMISSION_REQUEST_TIMEOUT_S = 360;
 
-export function headlessChannelArgs(relayPath: string, providerRun: number, signalHooks: boolean, codeMode = false, node = process.execPath): string[] {
+const MEMBER_ATTRIBUTION = { attribution: { commit: "", pr: "", sessionUrl: false } };
+
+export function headlessChannelArgs(relayPath: string, providerRun: number, signalHooks: boolean, codeMode = false, node = process.execPath, attribution?: typeof MEMBER_ATTRIBUTION): string[] {
   const development = relayPath.endsWith(".ts");
   const run = (script: string, ...words: string[]) =>
     [node, ...(development ? ["--import", import.meta.resolve("tsx")] : []), script, ...words].join(" ");
@@ -363,6 +365,7 @@ export function headlessChannelArgs(relayPath: string, providerRun: number, sign
   }
   return ["--setting-sources", "", "--settings", JSON.stringify({ disableAllHooks: false, hooks,
     ...(codeMode ? { env: { [CLAUDE_CODE_MODE_ENV]: "1" } } : {}),
+    ...attribution,
   })];
 }
 
@@ -510,7 +513,10 @@ export function buildLaunch(
   const relay = relayPath.endsWith(".ts")
     ? ["node", "--import", import.meta.resolve("tsx"), relayPath]
     : [node ?? "node", relayPath];
-  const codeModeRequest = codeMode && provider === "claude" && channel === false ? { env: { [CLAUDE_CODE_MODE_ENV]: "1" } } : undefined;
+  const attribution = team && provider === "claude" && !headlessLaunch(provider, profile).allowlist.includes("mcp__infinite_team__mission_report")
+    ? MEMBER_ATTRIBUTION : undefined;
+  const requested = provider === "claude" && channel === false && (codeMode || attribution)
+    ? { ...(codeMode ? { env: { [CLAUDE_CODE_MODE_ENV]: "1" } } : {}), ...attribution } : undefined;
   if (hooks && provider === "claude" && enabled.claude && channel === false) {
     const handler = { type: "command", command: [...relay, "claude"].join(" "), timeout: 10 };
     const settings = {
@@ -518,14 +524,14 @@ export function buildLaunch(
       hooks: Object.fromEntries(
         CLAUDE_EVENTS.map((e) => [e, [{ hooks: [handler] }]]),
       ),
-      ...codeModeRequest,
+      ...requested,
     };
     args.push("--settings", JSON.stringify(settings));
-  } else if (codeModeRequest && nativeArgCount <= profile.args.length && !profile.args.some(arg => arg === "--settings" || arg.startsWith("--settings="))) {
-    args.splice(profile.args.length - nativeArgCount, 0, "--settings", JSON.stringify(codeModeRequest));
+  } else if (requested && nativeArgCount <= profile.args.length && !profile.args.some(arg => arg === "--settings" || arg.startsWith("--settings="))) {
+    args.splice(profile.args.length - nativeArgCount, 0, "--settings", JSON.stringify(requested));
   }
   if (hooks && channel !== false && defaultProviderRegistry.canDelegatePermissions(provider))
-    args.push(...headlessChannelArgs(relayPath, channel, enabled.claude, codeMode, node));
+    args.push(...headlessChannelArgs(relayPath, channel, enabled.claude, codeMode, node, attribution));
   if (team && provider === "claude" && channel === false) {
     if (profile.args.some(arg => arg === "--setting-sources" || arg.startsWith("--setting-sources=")))
       throw new Error("A Claude team launch chooses its own setting sources; remove --setting-sources from the profile.");

@@ -251,6 +251,7 @@ test("Sprite Claude launch and resume trust only the workspace and the guest scr
         assert.ok(!("permissions" in JSON.parse(text)), label);
         assert.ok(!text.includes("additionalDirectories"), label);
       });
+      assert.deepEqual(JSON.parse(argv[argv.indexOf("--settings") + 1]).attribution, { commit: "", pr: "", sessionUrl: false }, label);
       assert.ok(!JSON.stringify(argv).includes("/fixture/"), label);
       if (mode === "launch") assert.equal(argv.at(-1), "Read", label);
       else assert.equal(argv[argv.indexOf("--resume") + 1], "native-session", label);

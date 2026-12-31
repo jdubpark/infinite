@@ -54,6 +54,26 @@ test("an interactive Claude launch that asks for Code Mode carries the request i
   assert.deepEqual(build("codex", [], null, enabled, false, true), ["p"]);
 });
 
+test("a Claude member of a team run turns commit attribution off in every launch shape, and other sessions keep the machine's setting", () => {
+  const off = { commit: "", pr: "", sessionUrl: false }, quiet = { claude: false, codex: false };
+  const profile = { command: "claude", args: ["--model", "opus"] }, mission = missionCoordinatorLaunch("claude", profile);
+  const attribution = (from: typeof profile, on: typeof enabled, team: boolean, channel: number | false, codeMode: boolean) => {
+    const { args } = buildLaunch("claude", from, "go", hooks, relay, on, team, undefined, undefined, undefined, undefined, channel, false, codeMode);
+    return args.flatMap((arg, index) => arg === "--settings" ? [(JSON.parse(args[index + 1]!) as Record<string, unknown>).attribution] : []);
+  };
+  for (const codeMode of [false, true]) {
+    assert.deepEqual(attribution(profile, enabled, true, false, codeMode), [off], "interactive member");
+    assert.deepEqual(attribution(profile, quiet, true, false, codeMode), [off], "member with hooks off");
+    for (const on of [enabled, quiet]) assert.deepEqual(attribution(profile, on, true, 1, codeMode), [off], "headless member");
+    assert.deepEqual(attribution(profile, enabled, false, false, codeMode), [undefined], "owner session");
+    assert.deepEqual(attribution(profile, enabled, false, 1, codeMode), [undefined], "owner headless session");
+    assert.deepEqual(attribution(mission, enabled, true, false, codeMode), [undefined], "mission coordinator");
+  }
+  assert.deepEqual(attribution(profile, quiet, false, false, false), []);
+  assert.deepEqual(attribution(mission, quiet, true, false, false), []);
+  assert.deepEqual(attribution({ command: "claude", args: ["--settings", "{}"] }, quiet, true, false, false), [undefined], "a profile's own settings argument stays the only one");
+});
+
 test("the Code Mode request goes ahead of native arguments, which stay exact", () => {
   const own = ["--settings", JSON.stringify({ env: { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: "1" } })];
   const native = (profileArgs: string[], typed: string[], codeMode = true) =>
@@ -74,7 +94,8 @@ test("the Code Mode request goes ahead of native arguments, which stay exact", (
   assert.deepEqual(handoff.slice(0, 5), ["--verbose", ...own, "fix it", "--append-system-prompt"]);
   const member = buildLaunch("claude", { command: "claude", args: ["--allowedTools", "Bash"] }, "p", hooks, relay, { claude: false, codex: false },
     true, undefined, undefined, undefined, undefined, false, false, true).args;
-  assert.deepEqual([member.slice(0, 5), member.slice(-3)], [["--allowedTools", "Bash", ...own, "--mcp-config"], ["--setting-sources", "user", "p"]]);
+  const settings = JSON.stringify({ env: { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: "1" }, attribution: { commit: "", pr: "", sessionUrl: false } });
+  assert.deepEqual([member.slice(0, 5), member.slice(-3)], [["--allowedTools", "Bash", "--settings", settings, "--mcp-config"], ["--setting-sources", "user", "p"]]);
 });
 
 test("team model selection preserves configured provider permissions and refuses competing model controls", () => {
@@ -625,7 +646,7 @@ test("a Claude scout behind sudo carries Code Mode and team reporting in argv wi
     undefined, undefined, undefined, false, false, false, true);
   assert.deepEqual(args.slice(0, prefix.length), prefix);
   assert.equal(args.filter(arg => arg === "--settings").length, 1);
-  assert.deepEqual(JSON.parse(args[args.indexOf("--settings") + 1]), { env: { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: "1" } });
+  assert.deepEqual(JSON.parse(args[args.indexOf("--settings") + 1]), { env: { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: "1" }, attribution: { commit: "", pr: "", sessionUrl: false } });
   assert.ok(!args.some(arg => arg.includes("other.json")));
   const { mcpServers } = JSON.parse(args[args.indexOf("--mcp-config") + 1]);
   assert.deepEqual(Object.keys(mcpServers), ["infinite_team"]);

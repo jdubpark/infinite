@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import type { TestContext } from "node:test";
 import { swarmReader, teamBriefs } from "../../packages/host/src/tui-bridge.js";
 import { runWorkbenchLoop } from "../../packages/tui/src/runtime/runner.js";
+import type { DraftStoreAdapter } from "../../packages/tui/src/state/composer.js";
 import type { DeepView, DeviceRole, PtyHandoffRequest, SystemSubTab, WorkbenchApi, WorkbenchState } from "../../packages/tui/src/state/types.js";
 import { makeMockApi, MockTtyInput, MockTtyOutput, waitForCondition } from "./tui-runtime.js";
 
@@ -11,7 +12,7 @@ export const SESSION = { id: "sess-1", title: "Shell worker", provider: "claude"
 
 export type Handler = (path: string) => unknown;
 
-export async function openPanels(t: TestContext, options: { view?: DeepView; get?: Handler; post?: Handler; api?: WorkbenchApi; role?: DeviceRole; rows?: number; cols?: number; project?: string | null; frameIntervalMs?: number; onPtyHandoff?: (request: PtyHandoffRequest) => Promise<void>; onOpenPager?: () => Promise<void> }) {
+export async function openPanels(t: TestContext, options: { view?: DeepView; get?: Handler; post?: Handler; api?: WorkbenchApi; role?: DeviceRole; rows?: number; cols?: number; project?: string | null; frameIntervalMs?: number; onPtyHandoff?: (request: PtyHandoffRequest) => Promise<void>; onOpenPager?: () => Promise<void>; draftStoreFactory?: (scope: string) => DraftStoreAdapter }) {
   const [stdin, stdout, abort] = [new MockTtyInput(), new MockTtyOutput(options.cols ?? 140, options.rows ?? 44), new AbortController()];
   const mock = makeMockApi({ sessions: [SESSION], onGet: options.get, onPost: options.post });
   let state: WorkbenchState | null = null;
@@ -19,7 +20,7 @@ export async function openPanels(t: TestContext, options: { view?: DeepView; get
     api: options.api ?? mock.api, stdin, stdout, role: options.role ?? "owner", activeProjectId: options.project === undefined ? "proj-1" : options.project, teamBriefs,
     readSwarm: swarmReader(options.api ?? mock.api),
     projects: [{ id: "proj-1", name: "Alpha", repoProjectIds: ["repo-1"] }],
-    ...(options.view ? { initialDeepView: options.view } : {}), onPtyHandoff: options.onPtyHandoff, onOpenPager: options.onOpenPager,
+    ...(options.view ? { initialDeepView: options.view } : {}), onPtyHandoff: options.onPtyHandoff, onOpenPager: options.onOpenPager, draftStoreFactory: options.draftStoreFactory,
     probeAppearance: false, installSignalHandlers: false, signal: abort.signal, env: {}, frameIntervalMs: options.frameIntervalMs,
     onStateChange: next => { state = next; },
   });

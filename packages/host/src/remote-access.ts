@@ -496,6 +496,7 @@ export function connectRemoteAccess(server: Server, config: Config, options: Rem
           if (!skipFull) teamListTooLargeAt = Date.now();
           result = await read("/api/teams?view=list");
         }
+        if (!result && request.method !== "GET") { reply({ type: "response", id: request.id, status: 502, body: { error: "The machine's response exceeds the remote limit. Delivery may be uncertain. Refresh the session before retrying.", code: "delivery-unknown" } }); return; }
         if (!result) { reply({ type: "response", id: request.id, status: 413, body: { error: "Machine response exceeds the remote limit", code: "response-too-large" } }); return; }
         reply({ type: "response", id: request.id, status: result.status, body: result.body });
       } catch {

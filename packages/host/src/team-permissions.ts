@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { dialogCommand, hasTruncatedEvidence, oneShotPermissionOption, ownerOnlyPrompt, type Prompt } from "@infinite/attention";
-import type { WorkerError } from "./ipc.js";
+import { ANSWER_REFUSALS, type WorkerError } from "./ipc.js";
 import type { PermissionRequestShape } from "./permission-agent-types.js";
 import { ContentError } from "./session-content.js";
 
@@ -132,10 +132,10 @@ export function permissionAuthorityHash(permissions: unknown, ownerDirection: st
   return createHash("sha256").update(JSON.stringify({ permissions: permissions ?? null, ownerDirection })).digest("hex");
 }
 
-const ANSWER_REFUSALS = new Set(["prompt-changed", "unsupported", "invalid-option", "text-not-accepted", "control-busy", "control-lost"]);
+const REFUSED_BEFORE_SEND = new Set([...ANSWER_REFUSALS, "control-busy", "control-lost"]);
 
 export function refusedBeforeSend(error: unknown): boolean {
-  return error instanceof ContentError || ANSWER_REFUSALS.has((error as WorkerError | undefined)?.code ?? "");
+  return error instanceof ContentError || REFUSED_BEFORE_SEND.has((error as WorkerError | undefined)?.code ?? "");
 }
 
 export function selectPermissionRecoveryHistory<T extends { cause: string; action: string; decision: string; consequence: string; at: string }>(

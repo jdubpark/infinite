@@ -60,8 +60,8 @@ type PinnedMutationOracle = {
   requestId: string; revision?: number; decisionId?: string; promptId?: number;
   path: string; method: "POST" | "PUT" | "DELETE"; payload: Record<string, unknown>;
 };
-type SimOracle = { pinned: Map<string, PinnedMutationOracle> };
-const createOracle = (): SimOracle => ({ pinned: new Map() });
+type SimOracle = { pinned: Map<string, PinnedMutationOracle>; unsure: Set<string> };
+const createOracle = (): SimOracle => ({ pinned: new Map(), unsure: new Set() });
 const fail = (where: string, invariant: string, message: string): never => assert.fail(`${where}: ${invariant}: ${message}`);
 
 function checkInvariants(
@@ -98,15 +98,17 @@ function checkInvariants(
   if (action.type === "mutation-fail") {
     const before = prevEntries[action.targetKey];
     if (before && before.requestId === action.requestId && before.state === "in-flight") {
-      if (action.status !== undefined && action.status >= 400 && action.status < 500) {
+      const refused = action.status !== undefined && action.status >= 400 && action.status < 500;
+      if (action.settled || (refused && !oracle.unsure.has(action.requestId))) {
         if (Object.hasOwn(nextEntries, action.targetKey)) fail(where, "I3", `HTTP ${action.status} did not clear pending entry ${action.targetKey}`);
-        if (next.mutations.lastErrors[action.targetKey]?.message !== action.message) fail(where, "I3", `HTTP ${action.status} lost exact host error message`);
       } else {
         const after = nextEntries[action.targetKey];
         if (!after || after.state !== "uncertain" || !isTargetLocked(next.mutations, action.targetKey)) {
-          fail(where, "I3", `non-4xx failure did not hold ${action.targetKey} as uncertain and locked`);
+          fail(where, "I3", `an answer that does not settle the request did not hold ${action.targetKey} as uncertain and locked`);
         }
+        oracle.unsure.add(action.requestId);
       }
+      if (next.mutations.lastErrors[action.targetKey]?.message !== action.message) fail(where, "I3", `HTTP ${action.status} lost exact host error message`);
     }
   }
 
@@ -521,8 +523,9 @@ function simulateSeed(seed: number, counts: Counts): void {
         bump(counts, "mutation:resolve");
       } else if (outcomeRoll < 0.65) {
         const status = r.pick([400, 403, 404, 409, 422] as const);
-        apply({ type: "mutation-fail", targetKey: target.targetKey, requestId: target.requestId, now, status, message: `Host returned HTTP ${status}. Exact error #${step}.` }, step);
-        bump(counts, "mutation:fail-4xx");
+        const settled = r.chance(0.25);
+        apply({ type: "mutation-fail", targetKey: target.targetKey, requestId: target.requestId, now, status, settled, message: `Host returned HTTP ${status}. Exact error #${step}.` }, step);
+        bump(counts, target.attemptCount === 1 ? "mutation:fail-4xx" : settled ? "mutation:retry-settled" : "mutation:retry-refused");
       } else {
         const status = r.pick([undefined, 500, 502, 503, 504] as const);
         apply({
@@ -560,6 +563,7 @@ const FLOORS: Readonly<Record<string, number>> = {
   "decision:destructive-allow": 10, "decision:terminal-handoff": 15,
   "mutation:begin": 150, "mutation:resolve": 40, "mutation:fail-4xx": 40,
   "mutation:fail-uncertain": 40, "mutation:manual-retry": 25, "mutation:discard": 15,
+  "mutation:retry-refused": 5, "mutation:retry-settled": 2,
 };
 
 test("seeded TUI workbench simulator holds invariants I1..I10 across interleaved faults", t => {
@@ -617,6 +621,22 @@ test("each invariant I1..I10 catches its targeted deliberate state mutation", ()
     oracle.pinned.set(entry.targetKey, { requestId: entry.requestId, revision: entry.revision, path: entry.path, method: entry.method, payload: structuredClone(entry.payload) });
     const action: WorkbenchAction = { type: "mutation-fail", targetKey: "team:t-1:steer", requestId: "req-4xx", now: 1200, status: 409, message: "stale revision" };
     return { prev: s, next: { ...s, mutations: { ...s.mutations, entries: { ...s.mutations.entries, "team:t-1:steer": { ...entry, state: "uncertain" } } } }, action, oracle };
+  });
+
+  runMutant("M3-refused-retry-cleared", /I3:/, () => {
+    const oracle = createOracle(), key = "team:t-1:steer", request = { targetKey: key, requestId: "req-kept" };
+    let s = baseLive();
+    for (const step of [
+      { type: "mutation-begin", mutation: { ...request, kind: "team-steer", path: "/teams/t-1/steer", revision: 2, payload: { text: "go" }, now: 1100 } },
+      { type: "mutation-fail", ...request, status: 502, now: 1200, message: "no answer" },
+      { type: "mutation-retry", targetKey: key, now: 1300 },
+    ] satisfies WorkbenchAction[]) {
+      const next = reduceWorkbench(s, step);
+      checkInvariants(s, next, step, oracle, "M3-refused-retry-cleared");
+      s = next;
+    }
+    const action: WorkbenchAction = { type: "mutation-fail", ...request, status: 409, now: 1400, message: "refused" };
+    return { prev: s, next: { ...s, mutations: { ...s.mutations, entries: {}, lastErrors: { [key]: { message: "refused", at: 1400 } } } }, action, oracle };
   });
 
   runMutant("M4-destructive-digit-accept", /I4:/, () => {

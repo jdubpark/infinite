@@ -402,7 +402,7 @@ test("a swarm board refresh over the relay answers every read and keeps request 
     press("a");
     press("Hold");
     press("\r");
-    await waitUntil(() => latest().includes("Answer not confirmed: Host returned HTTP 413 (response-too-large)") && latest().includes("enter retry the same answer · esc stop"),
+    await waitUntil(() => latest().includes("Answer not confirmed: Host returned HTTP 502 (delivery-unknown)") && latest().includes("enter retry the same answer · esc stop"),
       "a reply too large for the relay leaves the answer unconfirmed");
     assert.ok(!latest().includes(STALE));
     press("\r");

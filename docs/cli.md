@@ -97,7 +97,7 @@ The workbench composer supports slash commands with role and freshness gating:
 - Control and governance: `/steer`, `/pause`, `/continue`, `/cancel`, `/extend`, `/pull`, `/brief`, `/halt`, `/fuse`.
 - Terminal and UI preferences: `/theme`, `/mouse`, `/pager`, `/copy`, `/keys`, `/quit`.
 
-Type `@project:`, `@session:`, `@team:`, or `@file:` in the composer to attach scope references. Local drafts are encrypted per scope on disk. If a send returns an uncertain network result, the composer locks and preserves the original `requestId` without retrying automatically. Press `Enter` to retry the exact request, `Ctrl+R` to mark the draft unsent after inspection, or `Ctrl+X` to discard it.
+Type `@project:`, `@session:`, `@team:`, or `@file:` in the composer to attach scope references. Local drafts are encrypted per scope on disk. If neither the host nor the network can say whether a send arrived, the composer locks and preserves the original `requestId` without retrying automatically. A retry that the host refuses does not say whether the first attempt arrived, so the composer shows the refusal and stays locked. Press `Enter` to retry the exact request, `Ctrl+R` to mark the draft unsent after inspection, or `Ctrl+X` to discard it. After a restart of the workbench, `Enter` cannot send the exact request again, and only `Ctrl+R` and `Ctrl+X` remain. In an empty composer, `Ctrl+X` also releases an unconfirmed request that has no draft, such as a `/mission` or `/halt` request.
 
 ### Themes and fallback
 
@@ -427,10 +427,10 @@ A 429 means that the relay did not send the request or that the host did not
 record it. The view keeps the draft open with a notice, and Enter sends it
 again. An answer that is too large to accept is handled the same way. If the
 429 answers a retry, the earlier attempt stays unconfirmed and the draft stays
-locked. When the relay reports that the host's reply was too large to return
-(413 `response-too-large`), the host has already handled the answer. The view
-treats that answer as unconfirmed and does not report the decision as answered
-elsewhere.
+locked. When the host's reply is too large for the relay to return, the host
+has already handled the answer. The relay then answers 502 `delivery-unknown`.
+An older host answers 413 `response-too-large`. The view treats that answer as
+unconfirmed and does not report the decision as answered elsewhere.
 
 `swarm` keeps a record of each answer it sent that the host neither confirmed
 nor refused. The record stays when a later retry is refused, because that

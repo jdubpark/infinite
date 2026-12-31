@@ -40,7 +40,8 @@ function matchesRequest(request: DecisionFrame | undefined, entry: MutationEntry
 
 export type UncertainReceipt =
   | { kind: "draft"; requestId?: string; elsewhere: boolean; composerFocused: boolean; retryHere: boolean }
-  | { kind: "other" | "elsewhere" | "open" | "return" | "enlarge"; entry: MutationEntry }
+  | { kind: "other"; entry: MutationEntry; releaseHere: boolean }
+  | { kind: "elsewhere" | "open" | "return" | "enlarge"; entry: MutationEntry }
   | { kind: "orphan"; entry: MutationEntry; discardHere: boolean }
   | { kind: "shown"; entry: MutationEntry; retryAllowed: boolean; cancelHere: boolean };
 
@@ -65,11 +66,11 @@ export function resolveUncertainReceipt(
   const entry = pending.find(item => item.targetKey === shown?.targetKey)
     ?? pending.find(item => item.targetKey.startsWith("decision:"))
     ?? pending[0];
-  return entry && resolveEntryReceipt(state, entry, drawn);
+  if (!entry || entry.targetKey.startsWith("decision:")) return entry && resolveEntryReceipt(state, entry, drawn);
+  return { kind: "other", entry, releaseHere: composer.isEmpty && !composer.heldDrafts?.has(entry.requestId) };
 }
 
 export function resolveEntryReceipt(state: WorkbenchState, entry: MutationEntry, drawn: DecisionFrame | undefined): UncertainReceipt {
-  if (!entry.targetKey.startsWith("decision:")) return { kind: "other", entry };
   const shown = presented(state);
   const navigating = state.focus === "navigation" && state.decisions.destructiveConfirm === null;
   const onPage = navigating && state.activeWorkspace === "decisions" && state.overlays.length === 0 && currentDeepView(state) === null;

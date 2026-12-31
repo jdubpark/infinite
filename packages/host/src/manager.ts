@@ -26,8 +26,7 @@ import { assertRunnerDeployment } from "./deployment.js";
 import { DEFAULT_HOOKS } from "./config.js";
 import { codeModeEnabled } from "./code-mode.js";
 import { HostLoadGate, LaunchHeldError, readHostLoad, type HostLoadProbe } from "./host-load.js";
-import { validateNativeCodexArgs } from "./native-codex.js";
-import { validateNativeOpenCodeArgs } from "./native-opencode.js";
+import { localUiSettings } from "./native-ui.js";
 import { readOpenCodeVersion } from "./opencode-version.js";
 import { prepareOpenCodeMemberIsolation, removeAbandonedOpenCodePreflights, removeOpenCodeMemberConfig, type OpenCodeMemberBootstrap } from "./opencode-isolation.js";
 import { reviewerCommand } from "./permission-reviewer.js";
@@ -204,7 +203,7 @@ export class Manager {
     const key = id.toLowerCase();
     return this.withSessionSlotCount(active => {
       const limit = permissionCoordinator && this.config.maxSessions > 0 ? this.config.maxSessions + 1 : this.config.maxSessions;
-      if (this.pendingCreates.has(key) || active >= limit) throw Object.assign(new Error("The configured session limit has been reached"), { code: "session-limit" });
+      if (this.pendingCreates.has(key) || active >= limit) throw Object.assign(new ContentError("The configured session limit has been reached"), { code: "session-limit" });
       this.pendingCreates.set(key, owner);
     }, owner);
   }
@@ -866,14 +865,7 @@ export class Manager {
       throw new ContentError("Headless transport requires a new direct host process", 400);
     const requiresFuse = Boolean(request.team) || effectiveTransport === "headless" || !builtIn;
     if (builtIn && !request.resumedFrom && request.nativeArgs) assertFreshNativeContext(provider, request.nativeArgs);
-    if (request.workspace && (request.provider !== "codex" || !request.localUi))
-      throw new Error("Laptop execution requires the Codex native interface");
-    let nativeOpenCode: ReturnType<typeof validateNativeOpenCodeArgs> | undefined;
-    if (request.localUi) {
-      if (!["codex", "opencode"].includes(request.provider)) throw new Error("Local native UI is available for Codex and OpenCode");
-      if (request.provider === "codex") validateNativeCodexArgs(request.nativeArgs ?? [], request.nativeArgs === undefined ? request.prompt : "", Boolean(request.workspace));
-      else nativeOpenCode = validateNativeOpenCodeArgs(request.nativeArgs ?? [], request.nativeArgs === undefined ? request.prompt : "");
-    }
+    const nativeOpenCode = localUiSettings(request);
     const id = request.requestId;
     const fingerprint = sessionRequestFingerprint(request, id);
     const dir = join(this.config.stateDir, "sessions", id);
@@ -881,19 +873,19 @@ export class Manager {
     if (deletedId !== undefined) {
       const deleted = unseal<DeletedSessionReceipt>(this.key, `deleted:${deletedId}`, readFileSync(this.deletedReceiptPath(deletedId), "utf8"));
       if (deleted.id !== deletedId) throw new Error("Invalid deleted session receipt");
-      if (deleted.fingerprint !== sessionRequestFingerprint(request, deletedId)) throw new Error("Request ID already belongs to a different session");
+      if (deleted.fingerprint !== sessionRequestFingerprint(request, deletedId)) throw new ContentError("Request ID already belongs to a different session");
       throw new ContentError("This session was deleted and cannot be started again", 410);
     }
     if (existingId !== undefined && existsSync(join(this.config.stateDir, "sessions", existingId, "meta.sealed"))) {
       const stored = this.meta(existingId);
       const savedSprite = stored.session.runtime?.transport === "sprite" ? stored.session.runtime.sprite.name : undefined;
       if (savedSprite !== sprite?.name || stored.fingerprint !== sessionRequestFingerprint(request, existingId) || sessionExecutionIdentity(stored.session) !== executionIdentity)
-        throw new Error("Request ID already belongs to a different session");
+        throw new ContentError("Request ID already belongs to a different session");
       return { ...stored.session, ...(await this.state(existingId)) };
     }
     const project = this.config.projects.find(p => p.id === request.projectId);
-    if (!project) throw new Error("Unknown project");
-    if (request.provider === "demo" && !this.config.enableDemo) throw new Error("Demo is disabled");
+    if (!project) throw new ContentError("Unknown project");
+    if (request.provider === "demo" && !this.config.enableDemo) throw new ContentError("Demo is disabled");
     const assertHostLoad = () => { const hold = (request.team || request.swarmCwd) && !sprite ? this.hostLoad.held() : undefined; if (hold) throw new LaunchHeldError(hold); };
     assertHostLoad();
     if (sprite && !this.pendingCreates.has(id.toLowerCase())) throw new Error("The Sprite session has no reserved slot");
@@ -920,7 +912,7 @@ export class Manager {
       if (sprite && (!request.team || !plan || !this.sprites || plan.provider !== request.provider || executionIdentity !== "production"))
         throw new Error("Missing Sprite team launch");
       const configuredProfile = resolved?.profile ?? plan?.profile ?? sessionAgentProfile(this.config, provider, executionIdentity);
-      if (!configuredProfile) throw new Error("Provider is not configured on this host");
+      if (!configuredProfile) throw new ContentError("Provider is not configured on this host");
       if (request.provider === "antigravity") assertFreshAntigravityProfile(configuredProfile);
       const openCodeLaunch = provider === "opencode" ? reviewerCommand("opencode", configuredProfile) : undefined;
       const openCode = request.provider === "opencode" && (request.localUi || request.team || request.teamModelProfile) ? await readOpenCodeVersion(openCodeLaunch) : undefined;

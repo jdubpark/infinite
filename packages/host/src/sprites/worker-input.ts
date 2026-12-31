@@ -45,11 +45,12 @@ export function lookupExistingReceipt(
   request: { requestId: string; op: string },
   digest: string,
   retryStop: (id: string) => boolean,
+  onConflict: (message: string) => never = message => { throw new Error(message); },
 ): StoredReceipt | undefined {
   const reqId = request.requestId.toLowerCase();
   const previous = receipts.get(reqId) ?? receipts.get(request.requestId);
   if (!previous) return undefined;
-  if (previous.digest !== digest) throw new Error("Request ID already belongs to different input");
+  if (previous.digest !== digest) onConflict("Request ID already belongs to different input");
   if (request.op !== "stop" || !retryStop(reqId)) return previous;
   return undefined;
 }

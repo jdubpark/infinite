@@ -242,18 +242,18 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   const openComposer = (scopeKey: string) => new ComposerController({ store: options.draftStoreFactory?.(scopeKey), generateRequestId: generateId });
   let composerScopeKey = activeComposerScopeKey(state);
   let composer = openComposer(composerScopeKey);
+  const composerView = (): ComposerState => ({ ...composer.getState(), heldDrafts: submittedDrafts });
 
   const currentCols = () => Math.max(20, Math.trunc(stdout.columns || 80));
   const currentRows = () => Math.max(6, Math.trunc(stdout.rows || 24));
   const buffer = new DoubleBuffer(currentCols(), currentRows());
 
   const buildCurrentRenderContext = (): WorkbenchRenderContext => {
-    const composerState = composer.getState();
     return {
       state,
       needsDecisionNotice: decisionFrames.needsNotice,
       theme,
-      composer: composerState,
+      composer: composerView(),
       nowMs: now(),
       xtermPanes,
       ...(options.hostLabel ? { host: { hostName: options.hostLabel } } : {}),
@@ -439,7 +439,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         const unsettled = receipt?.result === "changed" ? "The request changed before your answer landed. Nothing was selected."
           : receipt?.result === "still-open" ? "The request is still open. Check the terminal."
           : receipt?.result === "refused" ? "The agent did not accept the answer. Check the terminal." : null;
-        if (unsettled) throw Object.assign(new Error(unsettled), { status: 409 });
+        if (unsettled) throw Object.assign(new Error(unsettled), { status: 409, settled: true });
       }
       dispatchedAttempts.delete(entry.targetKey);
       settleDraft(entry.requestId, "confirmDelivered");
@@ -462,8 +462,8 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     }).catch((error) => {
       if (exited || loopAbort.signal.aborted) return;
       const status = readHttpErrorStatus(error);
-      dispatch({ type: "mutation-fail", targetKey: entry.targetKey, requestId: entry.requestId, now: now(), message: readErrorText(error), ...(status !== undefined ? { status } : {}) });
-      if (status !== undefined && status >= 400 && status < 500) settleDraft(entry.requestId, "confirmRefused");
+      dispatch({ type: "mutation-fail", targetKey: entry.targetKey, requestId: entry.requestId, now: now(), message: readErrorText(error), ...(status !== undefined ? { status } : {}), settled: error?.settled });
+      if (!state.mutations.entries[entry.targetKey]) settleDraft(entry.requestId, "confirmRefused");
       scheduler.requestFrame();
     });
   };
@@ -710,6 +710,12 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
       case "composer": {
         if (effect.action.type === "composer.submit") { handleComposerSubmit(); return; }
         if (effect.action.type === "composer.mark-unsent" || effect.action.type === "composer.discard") {
+          const receipt = resolveUncertainReceipt(state, composerView(), decisionFrames.painted);
+          if (receipt?.kind === "other" && receipt.releaseHere && effect.action.type === "composer.discard") {
+            dispatch({ type: "mutation-discard", targetKey: receipt.entry.targetKey });
+            setStatus("Unconfirmed request released after review.");
+            return;
+          }
           const reqId = composer.getState().uncertainRequestId;
           const sent = Object.values(state.mutations.entries).find(entry => entry.requestId === reqId);
           if (sent?.state === "in-flight") { setStatus("The host has not answered yet. This message stays locked until it does."); return; }

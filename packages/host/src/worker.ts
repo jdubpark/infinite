@@ -585,24 +585,26 @@ function armSpriteHalt(pty: SpritePty) {
 function deliver(request: DeliveryRequest, generation?: number): InputReply {
   const reqId = request.requestId.toLowerCase();
   const digest = requestDigest(request);
-  const previous = lookupExistingReceipt(receipts, request, digest, id => inputs.retryStop(id));
+  const previous = lookupExistingReceipt(receipts, request, digest, id => inputs.retryStop(id), message => {
+    throw new Refusal("unsupported", message);
+  });
   if (previous) {
     if (request.op === "stop" && child instanceof SpritePty) armSpriteHalt(child);
     return publicReceipt(previous);
   }
   if (request.op === "stop" && child instanceof SpritePty && receipts.has(reqId)) armSpriteHalt(child);
   checkControl(request);
-  if (handoffReceipt && request.op !== "stop") throw new Error("This session yielded to a team; further input is disabled");
+  if (handoffReceipt && request.op !== "stop") throw new Refusal("unsupported", "This session yielded to a team; further input is disabled");
   if (permissionChannel?.waiting() && request.op !== "stop") throw new Refusal("prompt-open");
   if (nativeRestartHold && request.op !== "stop") throw new Refusal("unsupported");
   const target = child ?? stream;
-  if (state.status !== "running" || !target) throw new Error("Session is not running");
+  if (state.status !== "running" || !target) throw new Refusal("unsupported", "Session is not running");
   if (child instanceof SpritePty && request.op !== "stop" && (generation === undefined || child.inputGeneration !== generation))
     throw new Refusal("unsupported", "The Sprite terminal has not caught up. Check the screen before sending input.");
   if (request.op === "input" && !request.force && attention.state === "needs-you" && attention.prompt && blockShown(attention.prompt))
     throw new Refusal("prompt-open");
   if (terminal && request.op === "input" && request.text.includes("\n") && !terminal.modes.bracketedPasteMode)
-    throw new Error("This terminal has not enabled multiline paste. Send one line or use native attach.");
+    throw new Refusal("text-not-accepted", "This terminal has not enabled multiline paste. Send one line or use native attach.");
   flush();
   const intent = append("input-intent", { ...request, requestId: reqId, ...(target instanceof SpritePty ? { spriteDigest: digest } : {}) });
   const receipt: StoredReceipt = { requestId: reqId, state: "uncertain", seq: intent.seq, digest };
@@ -711,7 +713,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
   const acceptedControlGeneration = workerControl.generation();
   const pty = child, started = Date.now();
   if (state.status !== "running" || !pty)
-    throw new Error("Session is not running");
+    throw new Refusal("prompt-changed", "Session is not running");
   const generation = pty instanceof SpritePty ? pty.answerGeneration : undefined;
   if (pty instanceof SpritePty && !pty.writesNow) throw new Refusal("prompt-changed", "The Sprite link has input it has not written. Nothing was typed.");
   const prompt = attention.prompt;

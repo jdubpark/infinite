@@ -63,6 +63,7 @@ export async function loadMutatedModule<T>(
   const dir = mkdtempSync(join(tmpdir(), "inf-mutant-"));
   const outPath = join(dir, basename(sourceAbsPath));
   writeFileSync(outPath, rewritten, "utf8");
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ type: "module" }));
   try {
     const mod = await import(pathToFileURL(outPath).href) as T;
     return {

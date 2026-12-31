@@ -18,6 +18,7 @@ import {
 } from "@infinite/attention";
 import { Journal, writeSealed } from "./vault.js";
 import { ensureSocketDir, socketPath } from "./ipc.js";
+import { Refusal } from "./worker-refusal.js";
 import { startHookServer, HookPayloadError, type HookAnswer, type HookReply, type HookRoute } from "./hooks.js";
 import { readEntryRun } from "./team-search-visibility.js";
 import { EvidenceReader } from "./evidence/reader.js";
@@ -664,13 +665,6 @@ function deliver(request: DeliveryRequest, generation?: number): InputReply {
   };
 }
 
-type RefusalCode = "prompt-open" | "prompt-changed" | "unsupported" | "invalid-option" | "text-not-accepted"
-  | "control-busy" | "control-lost" | "snapshot-unavailable" | "resize-refused";
-class Refusal extends Error {
-  constructor(readonly code: RefusalCode, message: string = code) {
-    super(message);
-  }
-}
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const arrow = (key: "up" | "down") =>
   (terminal?.modes.applicationCursorKeysMode ? "\x1bO" : "\x1b[") +

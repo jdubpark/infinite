@@ -274,7 +274,8 @@ infinite goal start "Keep the setup guide correct" [--project ID] [--success TEX
 infinite goal list [--json]
 infinite goal status GOAL_ID [--json]
 infinite goal steer GOAL_ID "text"
-infinite goal pause|resume|cancel GOAL_ID
+infinite goal pause|cancel GOAL_ID
+infinite goal resume GOAL_ID ["text"]
 infinite goal extend GOAL_ID MINUTES
 infinite goal outcome GOAL_ID achieved|not-achieved|inconclusive "summary" "evidence"
 ```
@@ -316,6 +317,10 @@ latest value of each metric with the bound you set. For a goal with `--base best
 it also prints the cycle that the next one starts from, and why. It says when
 older values were discarded. The values are what the project's checks reported.
 They are not an evaluation of the goal.
+
+`goal resume` takes text only when a pause or a halt stopped the goal during its
+delivery. Look at the branch and the pull request on GitHub first, and write what you
+found. The host gives the text to another delivery agent.
 
 Each start and control sends one request. If the host does not confirm it, it may
 still have applied it, so the command prints the `goal status` command to run

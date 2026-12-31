@@ -5,8 +5,8 @@ import { writeSealed, unseal } from "./vault.js";
 import { autonomyOf } from "./autonomy.js";
 import { autonomyStartEvent, startMode } from "./evaluator-profiles.js";
 import { TeamService, TeamError } from "./teams.js";
-import { deliverControl, dropLateSteer, holdForStoppedCommand, supersedeWaiting } from "./goal-waiting-control.js";
-import { goalActionSchema, goalOutcomeSchema, goalSteerSchema, parseCreateGoal, type CreateGoal, type GoalCycle, type GoalOutcomeInput, type GoalReasonCode, type ProductGoal } from "./goal-types.js";
+import { confirmInterruptedDelivery, deliverControl, dropLateSteer, holdForStoppedCommand, supersedeWaiting } from "./goal-waiting-control.js";
+import { goalActionSchema, goalOutcomeSchema, goalResumeSchema, goalSteerSchema, parseCreateGoal, type CreateGoal, type GoalCycle, type GoalOutcomeInput, type GoalReasonCode, type ProductGoal } from "./goal-types.js";
 import { SHARED_INPUT_LIMITS } from "./schema-primitives.js";
 import type { Config } from "./types.js";
 import { DEFAULT_TEAM_RETENTION, hostClosedBlockedReason, readMemberAttempts, type TeamView } from "./team-types.js";
@@ -287,16 +287,16 @@ export class GoalService {
       }
       throw error;
     }
-    if (["ready-for-review", "merged", "no-change", "cancelled", "blocked"].includes(team.status)) return;
+    if (["ready-for-review", "merged", "no-change", "cancelled", "blocked"].includes(team.status) || action === "resume" && team.status !== "paused") return;
     stored.control = { action, requestId: randomUUID(), teamId: team.id, revision: team.revision, ...options };
   }
   pause(id: string, input: Action) { return this.action(id, "pause", goalActionSchema.parse(input)); }
-  resume(id: string, input: Action) { return this.action(id, "resume", goalActionSchema.parse(input)); }
+  resume(id: string, input: Action & { text?: string }) { return this.action(id, "resume", goalResumeSchema.parse(input)); }
   cancel(id: string, input: Action) { return this.action(id, "cancel", goalActionSchema.parse(input)); }
   cancelReleasedRun(teamId: string, body: Action) { return cancelReleasedGoalRun({ records: this.records, terminal, teams: this.teams,
     enqueue: (id, task) => this.enqueue(id, task), refresh: (stored, team) => this.refresh(stored, team), event: (stored, text) => this.event(stored, text), save: stored => this.save(stored) }, teamId, body); }
-  private action(id: string, action: "pause" | "resume" | "cancel", body: Action) {
-    return this.enqueue(id, () => {
+  private action(id: string, action: "pause" | "resume" | "cancel", body: Action & { text?: string }) {
+    return this.enqueue(id, async () => {
       const stored = this.record(id), goal = stored.goal;
       if (this.replay(stored, action, body)) return withValidGoalDigest(goal, stored.digestOrigin);
       if (action !== "cancel" && terminal.has(goal.status)) throw new TeamError(409, "goal-not-running", "This goal has stopped. Start a new goal to approve more work.");
@@ -304,6 +304,10 @@ export class GoalService {
       if (action === "resume" && goal.standing && autonomyOf(this.config.projects.find(value => value.id === goal.projectId)) !== "autonomous")
         throw new TeamError(409, "standing-requires-autonomy", "This standing goal can resume only after its project is autonomous again.");
       if (action === "resume" && !goal.standing && Date.now() >= Date.parse(goal.deadlineAt)) throw new TeamError(409, "goal-deadline", "This goal's time limit has expired. Extend it or start a new goal to approve more time.");
+      if (action === "resume") {
+        this.validateAction(stored, body);
+        await confirmInterruptedDelivery(this.teams, goal.activeTeamId, body);
+      }
       this.commit(stored, draft => {
         if (action !== "resume" && body.revision === draft.goal.revision) supersedeWaiting(draft, `The owner's ${action}`, { event: text => this.event(draft, text) });
         this.admit(draft, action, body);
@@ -346,9 +350,9 @@ export class GoalService {
       if (!stored) return undefined;
       const goal = stored.goal, mark = stored.ownerHalt, base = { kind: "goal" as const, id: goal.id, title: goal.title };
       if (mark?.haltId !== haltId) return undefined;
-      const refuse = async (reason: string): Promise<HaltOutcome> => {
+      const refuse = async (reason: string, shown = releaseRefusal(reason)): Promise<HaltOutcome> => {
         await this.settleHaltRun(stored, mark, releaseRefusal(reason));
-        stored.ownerHalt = undefined; goal.reason = releaseRefusal(reason); this.save(stored);
+        stored.ownerHalt = undefined; goal.reason = shown; this.save(stored);
         return { ...base, result: "refused", reason };
       };
       try {
@@ -371,6 +375,8 @@ export class GoalService {
         }
         if (goal.standing && autonomyOf(this.config.projects.find(value => value.id === goal.projectId)) !== "autonomous") return await refuse("This standing goal can resume only after its project is autonomous again.");
         if (!goal.standing && Date.now() >= Date.parse(goal.deadlineAt)) return await refuse("This goal's time limit has expired. Extend it or start a new goal to approve more time.");
+        const held = goal.activeTeamId && this.teams.interruptedDelivery(goal.activeTeamId);
+        if (held) return await refuse(held.reason, held.reason);
         goal.revision++; goal.status = "running"; goal.reason = undefined;
         this.setControl(stored, "resume");
         stored.ownerHalt = undefined;
@@ -704,7 +710,7 @@ export class GoalService {
         else { goal.status = team.status === "needs-input" ? "needs-input" : "running"; goal.reason = team.reason; }
       } else if (goal.status === "paused" && goal.reason === stoppingReason && !stored.control && team.status === "paused"
         && (team.held || team.members.every(member => ["stopped", "waiting"].includes(member.status)))) {
-        goal.reason = ownerStopReason.pause;
+        goal.reason = this.teams.interruptedDelivery(team.id)?.reason ?? ownerStopReason.pause;
       }
       this.save(stored);
       }

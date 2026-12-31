@@ -375,6 +375,7 @@ export class TeamService {
   reviewedObservations(id: string) { return reviewedObservationsOf(this.records.get(id)); }
   reviewedMetricBounds(id: string, head?: string) { return this.objectiveTests.reviewedBounds(id, head); }
   hasDeliveryAttempt(id: string): boolean { return Boolean(this.records.get(id)?.deliveryAttempt); }
+  interruptedDelivery(id: string) { const stored = this.records.get(id); return stored && this.lifecycle.interruptedDelivery(stored); }
   ensureMissionCapacityCeiling(id: string, missionId: string, ceiling: number): number | undefined {
     if (!Number.isInteger(ceiling) || ceiling < 1 || ceiling > 4)
       throw new TeamError(409, "team-parallelism-limit", "The assigned worker capacity ceiling must be between one and the host limit.");
@@ -576,7 +577,7 @@ export class TeamService {
       startPublication: stored => service.startPublication(stored), publicationGate: (stored, role) => service.publicationGate(stored, role),
     };
   }
-  async reconcileDelivery(id: string, input: TeamDeliveryReconcile): Promise<TeamView> { const parsed = teamDeliveryReconcileSchema.parse(input), stored = this.records.get(id); if (stored && !this.replay(stored, "reconcile-delivery", parsed)) assertTeamExecutionIdentity(this.config, stored.run); return this.recovery.reconcileDelivery(id, input); }
+  async reconcileDelivery(id: string, input: TeamDeliveryReconcile, forGoal = false): Promise<TeamView> { const parsed = teamDeliveryReconcileSchema.parse(input), stored = this.records.get(id); if (stored && !this.replay(stored, "reconcile-delivery", parsed)) assertTeamExecutionIdentity(this.config, stored.run); return this.recovery.reconcileDelivery(id, input, forGoal); }
   async reconcileVerification(id: string, input: VerificationMutation): Promise<TeamView> { const parsed = teamVerificationReconcileSchema.parse(input), stored = this.records.get(id); if (stored && !this.replay(stored, "reconcile-verification", parsed)) assertTeamExecutionIdentity(this.config, stored.run); return this.recovery.reconcileVerification(id, input); }
   async continueRun(id: string, input: TeamContinue): Promise<TeamView> { const parsed = teamContinueSchema.parse(input), stored = this.records.get(id); if (stored && !this.replay(stored, "continue", parsed)) assertTeamExecutionIdentity(this.config, stored.run); return this.recovery.continueRun(id, input); }
   private resumeVerificationRecovery(...args: Parameters<TeamRecovery["resumeVerificationRecovery"]>) { return this.recovery.resumeVerificationRecovery(...args); }

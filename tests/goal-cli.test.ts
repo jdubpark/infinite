@@ -133,6 +133,7 @@ test("an unconfirmed request is sent once and names the command that shows wheth
     [["goal", "start", "Keep", "it", "--project", "web"], "/goals", wanted, "goal status ID"],
     [["goal", "steer", G, "Check", "the links"], `/goals/${G}/steer`, { revision: 3, text: "Check the links" }, `goal status ${G}`],
     ...["pause", "resume", "cancel"].map((verb): Case => [["goal", verb, G], `/goals/${G}/${verb}`, { revision: 3 }, `goal status ${G}`]),
+    [["goal", "resume", G, "The branch", "is pushed"], `/goals/${G}/resume`, { revision: 3, text: "The branch is pushed" }, `goal status ${G}`],
     [["goal", "extend", G, "15"], `/goals/${G}/extend`, { revision: 3, minutes: 15 }, `goal status ${G}`],
     [["goal", "outcome", G, "achieved", "Done", "Read"], `/goals/${G}/outcome`, { revision: 3, result: "achieved", summary: "Done", evidence: "Read" }, `goal status ${G}`],
     [["start", "Write", "the guide", "--project", "web", "--minutes", "30"], "/missions", { groupId: "pair", objective: "Write the guide", maxMinutes: 30, checkouts: ["web"] }, "mission status ID --json"],

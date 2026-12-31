@@ -135,7 +135,7 @@ import { AuthorityFenceError } from "./authority/types.js";
 import { PERMISSION_REPLAY_PATH, permissionAgentStatus, registerPermissionAgentRoutes } from "./permission-agent-routes.js";
 import { DecisionMonitor } from "./permission-decision-monitor.js";
 import { LinearService } from "./linear.js";
-import { goalActionSchema, goalExtendSchema, goalSteerSchema, goalOutcomeSchema } from "./goal-types.js";
+import { goalExtendSchema, goalSteerSchema, goalOutcomeSchema } from "./goal-types.js";
 import { createProjectGroupSchema, projectGroupIdSchema, updateProjectGroupSchema } from "./project-group-types.js";
 import { DesktopError, DesktopFiles, DesktopResources, DESKTOP_LIMITS } from "./desktop.js";
 import { type Role, type Receipt, type Session, httpControlRequestSchema, isBuiltInProvider, isEvalSession, normalizeControlRequest } from "./types.js";
@@ -1247,7 +1247,7 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   app.post("/api/goals/:id/steer", requireRole(["owner", "controller"]), async (req, res) => res.json(await goals.steer(id.parse(req.params.id), goalSteerSchema.parse(req.body))));
   app.post("/api/goals/:id/outcome", requireRole(["owner", "controller"]), async (req, res) => res.json(await goals.outcome(id.parse(req.params.id), goalOutcomeSchema.parse(req.body))));
   for (const action of ["pause", "resume", "cancel"] as const)
-    app.post(`/api/goals/:id/${action}`, requireRole(["owner"]), async (req, res) => res.json(await goals[action](id.parse(req.params.id), goalActionSchema.parse(req.body))));
+    app.post(`/api/goals/:id/${action}`, requireRole(["owner"]), async (req, res) => res.json(await goals[action](id.parse(req.params.id), req.body)));
   app.post("/api/goals/:id/extend", requireRole(["owner"]), async (req, res) => res.json(await goals.extend(id.parse(req.params.id), goalExtendSchema.parse(req.body))));
   missionProgressService = registerMissionReadRoutes(app, { missions, teams, manager, blackboard, config, enrollment, projectContexts: manager.projectContexts });
   app.get("/api/intake", (_req, res) => res.json({ records: intake?.list() ?? [], ...intake?.status(), ...(intakeSlack ? { slack: intakeSlack.status() } : {}) }));

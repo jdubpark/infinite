@@ -58,6 +58,7 @@ function stubTeams() {
     },
     goalIdOf: (id: string) => views.get(id)?.goal?.id,
     hasDeliveryAttempt: (id: string) => deliveryAttempts.has(id),
+    interruptedDelivery: () => undefined,
     async createForGoal(request: CreateTeam, context: TeamGoalContext, selected: TeamLineup) {
       createTeamSchema.parse(request); teamGoalContextSchema.parse(context);
       const failure = service.failNext;

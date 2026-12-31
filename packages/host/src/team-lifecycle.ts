@@ -7,6 +7,7 @@ import { TeamError } from "./team-workspace.js";
 import { putSealedReceipt, sealedReceiptDigest } from "./operation-receipt-helpers.js";
 import { HALT_CENSUS_MS, stopFenceLifted, type CommandFence, type TakenCensus } from "./team-command-fence.js";
 import { activeMember, commitId, digest, filesystemEntryExists, hasQueuedAnswer, heldStage, nextDeliveryReason, ownerDeliveryRoute, teamRunDirectory, timestamp, waitingDelivery, type TeamKernel } from "./team-kernel.js";
+import { stoppingReason } from "./goal-reasons.js";
 import { heldWaiting } from "./team-mutations.js";
 import { completedChecks } from "./team-operations.js";
 import type { TeamIntent } from "./team-intent.js";
@@ -21,6 +22,8 @@ export const receiptDigest = <T extends object>(value: T & { source?: SteeringSo
 };
 const resumedWhere = (stored: Stored, inPlace: TeamRun["status"] | undefined) => !inPlace ? "with a fresh plan" : waitingDelivery(stored) ? "where its next delivery agent waited"
   : inPlace === "needs-input" ? "where it waited for input" : "with its queued member";
+const unreportedDeliveryRoute = ({ run, pending, deliveryAttempt }: Stored) => !pending && run.members.some(member => member.memberId === deliveryAttempt?.memberId && !member.report)
+  ? ownerDeliveryRoute(run, "The host recorded no report from the delivery agent before the stop. Two minutes after its end,") : "";
 export function validVerificationRecovery(stored: Stored) {
   const { run, pending, verificationRecovery } = stored;
   const head = run.headCommit;
@@ -130,6 +133,11 @@ export class TeamLifecycle {
       return this.host.view(stored);
     });
   }
+  interruptedDelivery(stored: Stored): { reason: string; confirmable: boolean } | undefined {
+    if (stored.run.status !== "paused" || !stored.deliveryAttempt || heldWaiting(stored)) return undefined;
+    const route = stored.halt ? "" : unreportedDeliveryRoute(stored);
+    return { confirmable: route !== "", reason: route || (stored.halt ? stoppingReason : `The goal's run stopped during its delivery, and the host cannot start another delivery agent for it. Look at the branch and the pull request on GitHub. \`infinite goal cancel ${stored.run.goal?.id}\` ends the goal, and its existing work remains available.`) };
+  }
   resumeRefusal(stored: Stored, verificationRecovery: Stored["verificationRecovery"]): TeamError | undefined {
     const run = stored.run;
     if (missingRunExecutionIdentity(this.host.config, run))
@@ -144,7 +152,7 @@ export class TeamLifecycle {
     if (run.status === "paused" && stored.pending && this.host.commands.has(run.id))
       return new TeamError(409, "members-stopping", "Wait for the team's active members to stop before resuming.");
     if ((stored.pending && !verificationRecovery && !stopFenceLifted(stored)) || stored.deliveryAttempt || run.deliveryReceipt)
-      return new TeamError(409, "team-reconciliation-required", run.status === "paused" && !stored.ownerHalt?.haltId && !stored.halt && !stored.pending && run.members.some(member => member.memberId === stored.deliveryAttempt?.memberId && !member.report) && ownerDeliveryRoute(run, "The host recorded no report from the delivery agent before the stop. Two minutes after its end,") || "This team requires workspace reconciliation. Inspect its evidence and start a new team rather than replaying uncertain work.");
+      return new TeamError(409, "team-reconciliation-required", run.status === "paused" && !stored.ownerHalt?.haltId && !stored.halt && unreportedDeliveryRoute(stored) || "This team requires workspace reconciliation. Inspect its evidence and start a new team rather than replaying uncertain work.");
     if (run.workspaceRemovedAt) return new TeamError(409, "team-workspace-removed", "This run's workspaces were removed under the retention policy; start a new run.");
     if (!stored.prepared || (run.status === "blocked" && !this.host.canResume(stored, undefined, true)))
       return new TeamError(409, "team-reconciliation-required", "This team requires workspace reconciliation. Inspect its evidence and start a new team rather than replaying uncertain work.");

@@ -58,10 +58,19 @@ test("paths up to the limit are read, and an owner command beside them keeps its
   assert.throws(() => unreadable(147), TOO_LONG, "a path that the host cannot read counts as 4,096 characters");
 });
 
+test("words that are read as commands share the limit of the request, in the home directory and outside it", () => {
+  for (const folder of [DEEP, `~/${"a/".repeat(2_000)}`]) {
+    const words = (count: number) => bash(`cd ${folder}\nx ${many(count, index => `'cat ${many(60, file => `f${index}x${file} `)}' `)}`);
+    assert.ok(words(1).raised.includes("raise:outside-root"), `one word stays below the limit in ${folder.slice(0, 5)}`);
+    assert.throws(() => words(8), TOO_LONG, `eight words pass it together in ${folder.slice(0, 5)}`);
+  }
+});
+
 test("a path from a folder of the home directory is judged in its normal form", () => {
   const written = bash("cd ~/notes/old; echo x > ../../.zshrc");
   assert.deepEqual(written.reading.targets.map(target => target.path), ["~/notes/old", "~/.zshrc"]);
   assert.equal(written.class, "global-or-account-settings");
+  assert.deepEqual(bash("cd ~/notes/old; cat x", realHostPath).reading.opaqueReasons, [], "a home path is never looked up, so it is not unreadable");
 });
 
 test("the core answers no question about a request past the limit, and a replay of one ends with an error", async () => {

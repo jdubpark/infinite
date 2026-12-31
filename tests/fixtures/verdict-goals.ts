@@ -114,10 +114,12 @@ export function stubTeams() {
   const views = new Map<string, TeamView>();
   const launches: { request: CreateTeam; context: TeamGoalContext }[] = [];
   const cancels: string[] = [];
+  const steers: { run: string; requestId: string; text: string }[] = [];
+  const delivering = new Set<string>();
   const details = new Map<string, unknown>();
   const usage = () => ({ total: emptyUsage(), byProfile: {}, byProvider: {}, unmeasuredMembers: 0, partialMembers: 0 });
   const service = {
-    launches, cancels,
+    launches, cancels, steers,
     get(id: string) {
       const found = views.get(id);
       if (!found) throw new TeamError(404, "team-not-found", "The team was not found.");
@@ -128,7 +130,8 @@ export function stubTeams() {
     verdicts: { detail: (id: string) => details.get(id) as VerdictDetail | undefined },
     detail(id: string, value: Pick<VerdictDetail, "verdictId" | "revision" | "head" | "criteria">) { details.set(id, value); },
     forget(id: string) { views.delete(id); details.delete(id); },
-    hasDeliveryAttempt: () => false,
+    hasDeliveryAttempt: (id: string) => delivering.has(id),
+    deliver(id: string) { delivering.add(id); Object.assign(views.get(id)!, { status: "delivering" }); },
     async createForGoal(request: CreateTeam, context: TeamGoalContext) {
       createTeamSchema.parse(request);
       teamGoalContextSchema.parse(context);
@@ -143,11 +146,20 @@ export function stubTeams() {
     },
     settle(id: string, status: string, extra: Partial<TeamView> = {}, members = 0) {
       const view = views.get(id)!;
+      if (["ready-for-review", "merged"].includes(status)) delivering.delete(id);
       Object.assign(view, { status, members: Array.from({ length: members }, () => ({ memberId: randomUUID(), role: "implementer", revision: 1, status: "stopped" })) }, extra);
     },
     async cancel(id: string) { cancels.push(id); service.settle(id, "cancelled"); return service.get(id); },
     async pause(id: string) { service.settle(id, "paused"); return service.get(id); },
     async resume(id: string) { service.settle(id, "planning"); return service.get(id); },
+    async steer(id: string, { requestId, text }: { requestId: string; revision: number; text: string }) {
+      if (steers.some(item => item.requestId === requestId)) return service.get(id);
+      if (delivering.has(id)) throw new TeamError(409, "delivery-reconciliation-required", "Steering cannot replay a started delivery.");
+      steers.push({ run: id, requestId, text });
+      const view = views.get(id)!;
+      Object.assign(view, { status: "planning", revision: view.revision + 1 });
+      return service.get(id);
+    },
     async removeRun() {},
   };
   return service;

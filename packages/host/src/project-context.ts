@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
@@ -234,15 +234,23 @@ export class ProjectContexts {
     return { ...context, contextGen };
   }
 
-  context(id: string) {
-    const { contextGen: _gen, ...publicView } = this.contextFor(id, this.operation());
-    return publicView;
+  private bindingId({ root, binding }: CurrentProject) {
+    return binding && createHmac("sha256", this.key).update(`project-context-binding:${canonicalJson({ root, binding })}`).digest("base64url");
   }
 
-  setContext(id: string, text: string, expectedVersion: number) {
+  context(id: string) {
+    const operation = this.operation();
+    const { contextGen: _gen, ...publicView } = this.contextFor(id, operation);
+    return { ...publicView, bindingId: this.bindingId(this.project(id, operation)) };
+  }
+
+  setContext(id: string, text: string, expectedVersion: number, expectedBindingId?: string) {
     const operation = this.operation();
     const current = this.project(id, operation);
     if (!current.binding) throw new ContentError("Workspace enrollment could not be verified. Retry after the repository binding is repaired.", 403);
+    const bindingId = this.bindingId(current);
+    if (expectedBindingId !== undefined && expectedBindingId !== bindingId)
+      throw new ContentError("The repository binding of this project changed after you opened the text. Reload and review the context before saving.", 409);
     const previous = this.readSavedContext(id);
     const previousVersion = previous?.version ?? 0;
     if (previousVersion !== expectedVersion) throw new ContentError("Context changed on another device. Reload before saving.", 409);
@@ -270,7 +278,7 @@ export class ProjectContexts {
     });
     this.hooks.onContextChanged?.({ projectId: id, generation: contextGen, fromGeneration, bindingDigest });
     const { root: _root, binding: _binding, contextGen: _gen, ...context } = next;
-    return context;
+    return { ...context, bindingId };
   }
 
   private linkAllowed(source: string, target: string, operation: Operation): boolean {

@@ -108,7 +108,13 @@ test(
           (
             await tenant.request(
               "/projects/workspace/context",
-              { text: `${name} synthetic context`, expectedVersion: 0 },
+              {
+                text: `${name} synthetic context`,
+                expectedVersion: 0,
+                expectedBindingId: (
+                  await tenant.request("/projects/workspace/context")
+                ).body.bindingId,
+              },
               tenant.token,
               "PUT",
             )

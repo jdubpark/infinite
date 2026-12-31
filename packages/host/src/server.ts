@@ -1874,13 +1874,17 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
       .object({
         text: z.string().max(24000),
         expectedVersion: z.number().int().min(0),
+        expectedBindingId: z.string().max(200).optional(),
       })
       .strict()
       .parse(req.body);
+    if (body.expectedBindingId === undefined)
+      throw new ContentError("This app did not say which repository this text is for. Copy your text, update the app, then save it again.", 400);
     const out = manager.projectContexts.setContext(
       String(req.params.id),
       body.text,
       body.expectedVersion,
+      body.expectedBindingId,
     );
     bumpAuthority("context-self", String(req.params.id));
     return res.json(out);

@@ -230,7 +230,7 @@ export class TeamSaveTracker {
     }
     this.snapshots.set(id, { status: run.status, persisted, runState, activity, version: this.version(id) + 1 });
     if (records && this.snapshots.size > records.size + 64) {
-      for (const key of this.snapshots.keys()) if (!records.has(key)) this.snapshots.delete(key);
+      for (const key of this.snapshots.keys()) if (key !== id && !records.has(key)) this.snapshots.delete(key);
     }
     return true;
   }

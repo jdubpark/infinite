@@ -6,7 +6,7 @@ import type { ClientApi } from "./client-api.js";
 import type { FuseView } from "./fuse/service.js";
 import type { FusePeriodReading } from "./fuse/types.js";
 import type { GoalMetricsView } from "./goal-metrics.js";
-import { goalActionSchema, goalExtendSchema, goalOutcomeSchema, goalSteerSchema, type ProductGoal } from "./goal-types.js";
+import { goalActionSchema, goalExtendSchema, goalOutcomeSchema, goalResumeSchema, goalSteerSchema, type ProductGoal } from "./goal-types.js";
 import { clean, readJsonFile } from "./objective-cli.js";
 import { parseGoalCreateBody } from "./objective-input.js";
 import type { ProjectGroupList } from "./project-group-types.js";
@@ -22,7 +22,7 @@ const USAGE = {
   status: "infinite goal status ID [--json]",
   steer: 'infinite goal steer ID "TEXT" [--json]',
   pause: "infinite goal pause ID [--json]",
-  resume: "infinite goal resume ID [--json]",
+  resume: 'infinite goal resume ID ["TEXT"] [--json]',
   cancel: "infinite goal cancel ID [--json]",
   extend: "infinite goal extend ID MINUTES [--json]",
   outcome: 'infinite goal outcome ID achieved|not-achieved|inconclusive "SUMMARY" "EVIDENCE" [--json]',
@@ -133,8 +133,9 @@ async function startGoal(words: string[], options: Options, api: GoalApi, resolv
   (options["--json"] ? console.error : console.log)(spendCeilingLines(await api.json<FuseView>("/fuse").catch(() => undefined), projectId).join("\n"));
 }
 
-const actionSchemas = { steer: goalSteerSchema, pause: goalActionSchema, resume: goalActionSchema, cancel: goalActionSchema, extend: goalExtendSchema, outcome: goalOutcomeSchema };
+const actionSchemas = { steer: goalSteerSchema, pause: goalActionSchema, resume: goalResumeSchema, cancel: goalActionSchema, extend: goalExtendSchema, outcome: goalOutcomeSchema };
 function actionFields(verb: keyof typeof actionSchemas, args: string[]): object | undefined {
+  if (verb === "resume" && args.length) return { text: args.join(" ") };
   if (verb === "steer") return args.length ? { text: args.join(" ") } : undefined;
   if (verb === "extend") return args.length === 1 ? { minutes: Number(args[0]) } : undefined;
   if (verb !== "outcome") return args.length ? undefined : {};

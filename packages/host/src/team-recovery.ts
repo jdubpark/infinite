@@ -135,7 +135,7 @@ export class TeamRecovery {
     }
     return "unread" as const;
   }
-  reconcileDelivery(id: string, input: TeamDeliveryReconcile) {
+  reconcileDelivery(id: string, input: TeamDeliveryReconcile, forGoal = false) {
     const body: TeamDeliveryReconcile = teamDeliveryReconcileSchema.parse(input);
     return this.host.confirmed(id).then(() => this.host.enqueue(id, async () => {
       const stored = this.host.record(id), run = stored.run;
@@ -164,7 +164,7 @@ export class TeamRecovery {
         throw new TeamError(409, "delivery-reconciliation-head-changed", "The attestation must name the current reviewed head.");
       const unreported = run.members.some(member => member.memberId === stored.deliveryAttempt?.memberId && !member.report);
       if (run.status !== "blocked" && (run.status !== "paused" || stored.ownerHalt?.haltId || !unreported) || !stored.prepared || this.host.commands.has(id) || stored.halt) throw unavailable();
-      if (run.goal || run.missionId || run.handoff)
+      if (run.goal && !(forGoal && run.status === "paused") || run.missionId || run.handoff)
         throw new TeamError(409, "delivery-reconciliation-unavailable", "Only standalone teams can reconcile a delivery attempt.");
       if (run.stopReason || run.members.length >= 60)
         throw new TeamError(409, "team-stopped-at-limit", "The team reached its execution limit and cannot retry delivery.");

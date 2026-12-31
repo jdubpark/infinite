@@ -116,10 +116,11 @@ export function stubTeams() {
   const cancels: string[] = [];
   const steers: { run: string; requestId: string; text: string }[] = [];
   const delivering = new Set<string>();
+  const deliveryAgents: { run: string; requestId: string; text: string }[] = [];
   const details = new Map<string, unknown>();
   const usage = () => ({ total: emptyUsage(), byProfile: {}, byProvider: {}, unmeasuredMembers: 0, partialMembers: 0 });
   const service = {
-    launches, cancels, steers,
+    launches, cancels, steers, deliveryAgents,
     get(id: string) {
       const found = views.get(id);
       if (!found) throw new TeamError(404, "team-not-found", "The team was not found.");
@@ -151,7 +152,21 @@ export function stubTeams() {
     },
     async cancel(id: string) { cancels.push(id); service.settle(id, "cancelled"); return service.get(id); },
     async pause(id: string) { service.settle(id, "paused"); return service.get(id); },
-    async resume(id: string) { service.settle(id, "planning"); return service.get(id); },
+    async haltPauseChild(id: string) { service.settle(id, "paused"); return true; },
+    async haltSettleChild() { return true; },
+    async resume(id: string) {
+      if (delivering.has(id)) throw new TeamError(409, "team-reconciliation-required", "The host does not know what the delivery published.");
+      service.settle(id, "planning");
+      return service.get(id);
+    },
+    interruptedDelivery: (id: string) => delivering.has(id) && views.get(id)?.status === "paused" ? { confirmable: true, reason: "The delivery stopped without a report." } : undefined,
+    async reconcileDelivery(id: string, { requestId, text }: { requestId: string; revision: number; text: string }) {
+      if (deliveryAgents.some(item => item.requestId === requestId)) return service.get(id);
+      if (!service.interruptedDelivery(id)) throw new TeamError(409, "delivery-reconciliation-unavailable", "No delivery of this run was interrupted.");
+      deliveryAgents.push({ run: id, requestId, text });
+      service.deliver(id);
+      return service.get(id);
+    },
     async steer(id: string, { requestId, text }: { requestId: string; revision: number; text: string }) {
       if (steers.some(item => item.requestId === requestId)) return service.get(id);
       if (delivering.has(id)) throw new TeamError(409, "delivery-reconciliation-required", "Steering cannot replay a started delivery.");

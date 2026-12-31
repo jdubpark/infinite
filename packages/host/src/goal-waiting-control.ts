@@ -20,6 +20,16 @@ export async function deliverControl(teams: TeamService, control: WaitingControl
   else await teams[control.action as "pause" | "cancel"](control.teamId, body);
 }
 
+export async function confirmInterruptedDelivery(teams: TeamService, teamId: string | undefined, { requestId, text }: { requestId: string; text?: string }) {
+  const held = teamId === undefined ? undefined : teams.interruptedDelivery(teamId);
+  if (held && (text === undefined || !held.confirmable)) throw new TeamError(409, "delivery-reconciliation-required", held.reason);
+  if (text === undefined) return;
+  const unneeded = new TeamError(409, "delivery-reconciliation-unavailable", "No delivery of this goal waits for your text. Resume the goal without text.");
+  if (teamId === undefined || !held && teams.get(teamId).status === "paused") throw unneeded;
+  await teams.reconcileDelivery(teamId, { requestId, revision: teams.get(teamId).revision, text }, true)
+    .catch((error: unknown) => { throw held || !(error instanceof TeamError) ? error : unneeded; });
+}
+
 export function supersedeWaiting(stored: Holder, by: string, sink: Pick<Sink, "event">) {
   const control = stored.control;
   if (!control?.waiting) return;

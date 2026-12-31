@@ -1,6 +1,7 @@
 import type { PromptKind, PromptOption, SessionProvider } from "./types.js";
 import { roleForLabel } from "./roles.js";
 import { accountSettingPrompt } from "./delegation.js";
+import { isProgressRow } from "./screen-activity.js";
 
 export interface DetectedPrompt {
   kind: PromptKind;
@@ -88,6 +89,16 @@ function numberedHeader(clean: string[], start: number, top = -1) {
   const title = titleIndex >= 0 ? above[titleIndex] : above.at(-1) ?? "";
   const detailLines = above.filter((_, i) => i !== titleIndex && above[i] !== title);
   return { title, detailLines };
+}
+
+function yesNoHeader(clean: string[], question: number, provider: SessionProvider): string[] {
+  const above: string[] = [];
+  for (let i = question - 1; i >= 0 && above.length < HEADER_LIMIT; i--) {
+    const row = clean[i];
+    if (RULE.test(row) || BOX_TOP.test(row) || OPTION.test(row) || KEY_HINT.test(row) || isProgressRow(row, provider)) break;
+    above.unshift(row);
+  }
+  return above;
 }
 
 function claudeDialogTop(lines: string[], clean: string[], start: number) {
@@ -178,13 +189,13 @@ export function detectPrompt(lines: string[], provider: SessionProvider): Detect
   if (trust) return trust;
   const lastIndex = findLastIndex(clean, (l) => l !== "");
   if (lastIndex >= 0 && YES_NO.test(clean[lastIndex])) {
-    const title = clean[lastIndex];
+    const title = clean[lastIndex], above = yesNoHeader(clean, lastIndex, provider);
     return {
-      kind: "yes-no", title, options: [
+      kind: "yes-no", title, detail: boundedDetail(above), options: [
         { index: 0, label: "Yes", role: "accept" },
         { index: 1, label: "No", role: "reject" },
       ],
-      acceptsText: true, multiSelect: false, pinned: true, fingerprint: title,
+      acceptsText: true, multiSelect: false, pinned: true, fingerprint: [title, ...above].join("\n"),
       blockStart: lastIndex, blockEnd: lastIndex,
     };
   }

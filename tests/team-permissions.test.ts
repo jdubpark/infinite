@@ -470,8 +470,14 @@ test("a screen-read command redrawn while the answer is in progress receives no 
   } finally { await f.close(); }
 });
 
-test("an approved permission shown as a yes-no line stays with the user without a key", { timeout: 120000 }, async () => {
-  const f = await fixture("permissions-yesno", permissionLineup);
+for (const [scenario, name, answer] of [
+  ["permissions-yesno", "shown as a yes-no line stays with the user without a key"],
+  ["permissions-yesno-above", "shown above a yes-no line stays with the user without a key, and the owner then answers it with a tap",
+    { action: "answer", body: (promptId: number) => ({ promptId, option: 0 }) }],
+  ["permissions-yesno-above", "shown above a yes-no line stays with the user without a key, and the owner then answers it in the terminal",
+    { action: "raw", body: () => ({ text: "y\r" }) }],
+] as const) test(`an approved permission ${name}`, { timeout: 120000 }, async () => {
+  const f = await fixture(scenario, permissionLineup);
   try {
     const created = await f.host.fetchApi("/teams", "owner", f.create());
     assert.ok([200, 201].includes(created.status), JSON.stringify(created.body));
@@ -480,7 +486,14 @@ test("an approved permission shown as a yes-no line stays with the user without 
     assert.equal(decision.status, "escalated", JSON.stringify(decision));
     assert.match(decision.reason ?? "", /nothing was sent/);
     const target = decided.members.find(member => member.memberId === decision.targetMemberId)!;
-    assert.match((await f.host.fetchApi(`/sessions/${target.sessionId}`)).body.screen, /Run this command\? \[Y\/n\] *$/m);
+    const path = `/sessions/${target.sessionId}`, waiting = (await f.host.fetchApi(path)).body;
+    assert.match(waiting.screen, /Run this command\? \[Y\/n\] *$/m);
+    if (!answer) return;
+    const queued = (await f.host.fetchApi("/decision-queue")).body.decisions.find((item: { key: string }) => item.key.startsWith(`session:${target.sessionId}:`));
+    assert.deepEqual([queued?.prompt.detail, queued?.prompt.options.map((option: { label: string }) => option.label), queued?.terminalOnly], ["cat original.txt", ["Yes", "No"], undefined]);
+    const sent = await f.host.fetchApi(`${path}/${answer.action}`, "owner", { requestId: randomUUID(), ...answer.body(waiting.attention.prompt.id) });
+    assert.deepEqual([sent.status, sent.body.state], [200, "delivered"], JSON.stringify(sent.body));
+    await waitFor(async () => (await f.host.fetchApi(path)).body, state => state.screen.includes("Permission request closed."), 10000);
   } finally { await f.close(); }
 });
 

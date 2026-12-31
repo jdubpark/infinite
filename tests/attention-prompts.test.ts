@@ -189,6 +189,44 @@ test("yes/no line", () => {
   assert.equal(p.title, "Continue? [y/N]");
   assert.deepEqual(p.options.map((o) => o.label), ["Yes", "No"]);
   assert.equal(p.acceptsText, true);
+  assert.equal(p.detail, "Installing 3 packages");
+});
+
+const question = "Continue? [Y/n]";
+const yesNo = (...above: string[]) => detectPrompt([...above, question], "claude")!;
+
+test("two yes-or-no questions with one last line differ by the lines directly above them", () => {
+  const install = yesNo("Install dependencies"), overwrite = yesNo("Overwrite configuration");
+  assert.deepEqual([install.title, install.detail, overwrite.detail], [question, "Install dependencies", "Overwrite configuration"]);
+  assert.notEqual(install.fingerprint, overwrite.fingerprint);
+});
+
+test("the recorded question of apt shows what it installs, and no line above that", () => {
+  const recorded = screen("apt-install"), rows = recorded.slice(0, 12).map(row => row.trim());
+  const apt = detectPrompt(recorded, "demo")!;
+  assert.deepEqual([apt.title, apt.detail], ["Do you want to continue? [Y/n]", rows.join("\n")]);
+  assert.equal(detectPrompt(["$ apt-get install fortune-mod", ...recorded], "demo")!.fingerprint, apt.fingerprint);
+});
+
+test("the recorded question of openssl stands alone, because a row with a clock time is directly above it", () => {
+  const signing = detectPrompt(screen("openssl-ca"), "demo")!;
+  assert.deepEqual([signing.kind, signing.title, signing.detail], ["yes-no", "Sign the certificate? [y/n]:", undefined]);
+});
+
+for (const [border, ...rows] of [
+  ["a blank row", ""],
+  ["a frame", "──────────", "╭─ Setup ─╮"],
+  ["a numbered option", "❯ 1. Yes", "  2. No"],
+  ["a key hint", "Esc to cancel"],
+  ["a spinner", "⠙ Resolving packages", "✻ Resolving packages"],
+  ["a timer", "Resolving packages (12s)", "Elapsed 0:42", "Elapsed 0:43"],
+  ["a percentage", "Resolving packages 40%", "Resolving packages 41%"],
+  ["a counter", "Resolving 3 of 10", "Resolving 4 of 10", "Resolving [4/10]"],
+]) test(`${border} above a yes-or-no question ends the lines that belong to it`, () => {
+  for (const row of rows) {
+    assert.deepEqual([yesNo("Install dependencies", row).fingerprint, yesNo("Install dependencies", row).detail], [yesNo().fingerprint, undefined], row);
+    assert.equal(yesNo(row, "Install dependencies").detail, "Install dependencies", row);
+  }
 });
 
 test("question with multi-select footer", () => {

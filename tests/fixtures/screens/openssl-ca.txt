@@ -1,0 +1,8 @@
+Using configuration from ca.cnf
+Check that the request matches the signature
+Signature ok
+The Subject's Distinguished Name is as follows
+organizationName      :ASN.1 12:'Example'
+commonName            :ASN.1 12:'service.example'
+Certificate is to be certified until Dec 31 15:16:59 2027 GMT (365 days)
+Sign the certificate? [y/n]:

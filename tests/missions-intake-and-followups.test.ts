@@ -106,6 +106,25 @@ test("an intake mission waiting on the owner past its original deadline still re
   } finally { h.close(); mock.timers.reset(); }
 });
 
+test("the time an intake mission waited on the owner is added to its deadline once", { timeout: 60000 }, async () => {
+  const h = scripted();
+  mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-13T09:00:00Z") });
+  try {
+    const { id, deadlineAt } = await h.missions.create(missionRequest(), undefined, intakeOrigin);
+    await h.report(1, { kind: "question", question: "Which response format?", options: ["JSON", "Text"] });
+    const asked = await until(() => h.get(id), mission => mission.status === "needs-input");
+    await h.restart({ start: false });
+    mock.timers.tick(10 * 60000);
+    const answered = await h.missions.answer(id, asked.decisions[0].id, { requestId: randomUUID(), revision: asked.revision, text: "JSON" });
+    const deadline = Date.parse(deadlineAt) + 10 * 60000;
+    assert.equal(Date.parse(answered.deadlineAt), deadline);
+    mock.timers.tick(10 * 60000);
+    const steered = await h.missions.steer(id, { requestId: randomUUID(), revision: answered.revision, text: "Keep the change small" });
+    assert.equal(Date.parse(steered.deadlineAt), deadline, "Working time is not added to the deadline");
+    assert.equal(steered.clockStoppedAt, undefined);
+  } finally { h.close(); mock.timers.reset(); }
+});
+
 test("a paused intake mission resumes working after its original deadline", { timeout: 60000 }, async () => {
   const h = scripted();
   mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-13T09:00:00Z") });

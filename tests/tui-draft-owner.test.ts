@@ -217,6 +217,45 @@ test("Ctrl+X in another session clears the text there and keeps the unconfirmed 
   assert.deepEqual(posts(), [requestId, requestId]);
 });
 
+for (const [name, view] of [
+  ["session", { kind: "session", sessionId: SESSION.id, tab: "chat" }],
+  ["team", { kind: "team", teamId: TEAM_A, tab: "overview" }],
+] as const) {
+  test(`a message to a ${name} is called unconfirmed only after its answer is lost`, async t => {
+    const run = team(TEAM_A, "Draft the parser", "running"), lookups: (() => void)[] = [];
+    const replies: { settle: (value: unknown) => void; refuse: (error: Error) => void }[] = [];
+    let looking = false;
+    const ui = await openPanels(t, {
+      view, post: () => new Promise((settle, refuse) => { replies.push({ settle, refuse }); }),
+      get: path => path === `/sessions/${SESSION.id}` ? SESSION : path !== `/teams/${TEAM_A}` ? undefined
+        : looking ? new Promise(resolve => { lookups.push(() => resolve(run)); }) : run,
+    });
+    const waits = async () => {
+      await ui.shows("Sending (req ");
+      assert.doesNotMatch(ui.screen(), /unconfirmed|uncertain|Ctrl\+[RX]/);
+    };
+    await ui.shows(name === "team" ? "Draft the parser" : SESSION.title);
+    ui.send("iKeep the API stable");
+    looking = name === "team";
+    ui.send("\r");
+    if (looking) {
+      await waitForCondition(() => lookups.length > 0);
+      await waits();
+      looking = false;
+      for (const resolve of lookups) resolve();
+    }
+    await waitForCondition(() => replies.length === 1);
+    await waits();
+    replies[0]!.refuse(new Error("Connection lost"));
+    await ui.shows("Delivery unconfirmed (req ", "Enter retries · Ctrl+R mark unsent · Ctrl+X discard");
+    ui.send("\r");
+    await waitForCondition(() => replies.length === 2);
+    await waits();
+    replies[1]!.settle({ ok: true });
+    await waitForCondition(() => Object.keys(ui.state().mutations.entries).length === 0 && !ui.screen().includes("Sending (req "));
+  });
+}
+
 for (const [key, name] of [["\x18", "discarded"], ["\x12", "marked unsent"]] as const) {
   test(`a steer that is ${name} before the team's revision is known is never sent`, async t => {
     const lookups: (() => void)[] = [];

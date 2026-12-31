@@ -679,7 +679,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
   const previous = receipts.get(reqId);
   if (previous) {
     if (previous.digest !== digest || (previous.result === undefined && !teamRequest && session.runtime?.transport !== "sprite"))
-      throw new Error("Request ID already belongs to different input");
+      throw new Refusal("unsupported", "Request ID already belongs to different input");
     return publicReceipt(previous);
   }
   if (teamRequest) {

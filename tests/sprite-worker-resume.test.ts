@@ -361,7 +361,7 @@ test("a killed Sprite worker resumes one recording across concurrent detection a
     assert.equal(tokenRequests(), 2);
 
     assert.deepEqual(await send(answer), answered);
-    await assert.rejects(send({ ...answer, option: 0 }), /different input/);
+    await assert.rejects(send({ ...answer, option: 0 }), { code: "unsupported", message: "Request ID already belongs to different input" });
     assert.equal((await send(applied)).state, "delivered");
     assert.equal((await send(dropped)).state, "uncertain");
     assert.deepEqual(peer.inputs, ["n", "\r", applied.text, dropped.text]);

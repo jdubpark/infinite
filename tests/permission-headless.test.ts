@@ -240,6 +240,7 @@ test("the owner's answer is returned once, only to the call it was given for", a
   assert.equal(w.resumed, 1);
   assert.deepEqual([w.channel.answered("a1"), w.channel.answered("a2")], [true, false]);
   await assert.rejects(async () => w.channel.answer({ requestId: "a2", promptId, option: 1 }), /prompt-changed/);
+  assert.throws(() => w.channel.answer({ requestId: "a1", promptId, option: 1 }), { code: "unsupported", message: "Request ID already belongs to different input" });
   assert.deepEqual(await w.pre("ls", "toolu_9"), { decision: "deny", reason: PENDING_NOTICE });
   assert.deepEqual(await w.pre("deploy production", "toolu_1"), { decision: "allow" });
   assert.deepEqual(await w.pre("deploy production", "toolu_1"), { decision: "deny", reason: requesterNotice("needs-owner") });

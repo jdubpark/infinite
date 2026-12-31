@@ -361,7 +361,7 @@ export class TeamStepper {
         }
         const base = liveBase(stored);
         if (stored.pending && (!live || member.status === "queued") && !(base && member.role === "implementer")) continue;
-        if (member.status === "reported" && member.report?.kind === "delivery-reconciliation" && this.host.publicationGate(stored, "delivery")) continue;
+        if (member.exitConfirmedAt && member.report?.kind === "delivery-reconciliation" && this.host.publicationGate(stored, "delivery")) continue;
         if (member.status === "queued") {
           const decision = member.role === "permission-coordinator" && !this.host.hasLaunch(member) ? permissionCoordinatorDecision(run, member) : undefined;
           if (decision && this.host.currentDate().getTime() >= Date.parse(decision.expiresAt)) {

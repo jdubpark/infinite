@@ -484,8 +484,12 @@ for (const [name, report] of [["an inspection", inspection], ["a blocked report"
       await waitFor(() => Promise.resolve(h.stored.pending), pending => !pending || Boolean(pending.failure), 20_000);
       await h.teams.idle();
     } };
-    Object.assign(h.member, { status: "running", report: report(h, "The pull request is open and its checks still run.") });
-    await steps(4);
+    const { stopTeamSession } = managerOf(h);
+    let stops = 0;
+    managerOf(h).stopTeamSession = async sessionId => ({ ...await stopTeamSession(sessionId), ...(++stops === 1 ? { status: "running" } : {}) });
+    Object.assign(h.member, { status: "reported", report: report(h, "The pull request is open and its checks still run.") });
+    await steps(5);
+    assert.ok(stops > 1, "the host asks again for a stop that was not confirmed");
     assert.deepEqual([h.run.status === "blocked", h.run.blockCode === "delivery-reconciliation-required", h.stored.halt, h.run.members.length, h.member.status],
       [false, false, undefined, before, report === inspection ? "reported" : "stopped"], h.run.reason);
     const file = join(h.f.host.config.stateDir, "teams", `${h.id}.sealed`), waiting = readFileSync(file, "utf8");

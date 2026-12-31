@@ -220,6 +220,7 @@ export class TeamRecovery {
       await assertMemberReadOnly(run.workspace, head, this.host.config.teams?.commandPrefix, undefined, "integration");
       await this.host.memberWork.collect(stored, previous);
       await assertMemberReadOnly(previous.cwd, head, this.host.config.teams?.commandPrefix);
+      if (this.host.publicationGate(stored, "delivery")) throw new TeamError(409, "delivery-reconciliation-unavailable", "The host's audit gate holds every delivery at the moment, so the host started no delivery agent. See `infinite audit status`, and repeat the request when the gate is open.");
 
       const priorRun = structuredClone(run);
       if (!this.host.mutation(stored, "reconcile-delivery", body)) return this.host.view(stored);

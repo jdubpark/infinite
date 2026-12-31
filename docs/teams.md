@@ -1931,6 +1931,11 @@ the session. It stores nothing from this read.
 - After any other late report, the route continues as after an end without a report.
   The next agent inspects GitHub first.
 
+The route also refuses the request while the host's audit gate holds deliveries, for
+example while the host checks its audit chain after a restart. It starts no agent and
+stores nothing. `infinite audit status` shows the reason. Repeat the request when the
+gate is open.
+
 The block reason names the command after an end without a report, a stall, a
 provider limit and a repeated inspection. The refusal of `resume` names it for a
 paused run that no halt holds. When the host could not create the session, the reason is only a

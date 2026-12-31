@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { git, limitLineup } from "./team-fixture.js";
 import { waitFor } from "./helpers.js";
 import { TeamError, type Stored } from "../packages/host/src/teams.js";
+import { AuthorityFenceError } from "../packages/host/src/authority/types.js";
 import { teamRetentionState } from "../packages/host/src/team-retention.js";
 import type { FuseGate } from "../packages/host/src/fuse/types.js";
 import type { TeamMember, TeamReport, TeamRun } from "../packages/host/src/team-types.js";
@@ -163,14 +164,18 @@ for (const end of ["stall", "provider limit"]) for (const owner of ["standalone"
   } finally { await h.f.close(); }
 });
 
-for (const recorded of [false, true]) test(`a delivery agent whose session could not be created ${recorded ? "keeps the owner's route closed while a session record has no confirmed exit" : "opens the owner's route after two minutes"}`, { timeout: 60_000 }, async () => {
+for (const [cause, failure, recorded] of [
+  ["session could not be created", new Error("spawn failed"), false],
+  ["launch the authority fence refused", new AuthorityFenceError("authority-unavailable", "The authority ledger is unavailable.", true), false],
+  ["session could not be created", new Error("spawn failed"), true],
+] as const) test(`a delivery agent whose ${cause} ${recorded ? "keeps the owner's route closed while a session record has no confirmed exit" : "opens the owner's route after two minutes"}`, { timeout: 60_000 }, async () => {
   const h = await record("merge");
   try {
     let created = false;
     const { meta } = managerOf(h);
     h.member.status = "queued"; delete h.member.startedAt; h.stored.deliveryAttempt = undefined;
     Object.assign(managerOf(h), {
-      createTeamSession: async () => { created = recorded; throw new Error("spawn failed"); },
+      createTeamSession: async () => { created = recorded; throw failure; },
       meta: (id: string) => meta(created ? id : ""),
       ...(recorded ? { stopTeamSession: async () => ({ status: "unavailable", seq: 0 }) } : {}),
     });

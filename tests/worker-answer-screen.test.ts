@@ -18,7 +18,7 @@ async function answerFirst(pages: string[][], choice: { option: number; text?: s
     const claim = () => worker.call<ControlLease>({ op: "control", action: "claim", actor: phone, takeover: true });
     const { id: leaseId } = await claim();
     const answer = () => worker.call<Receipt & { result?: string }>({ op: "answer", requestId, promptId, ...choice, actor: phone, leaseId })
-      .then(({ state, result }) => [state, result], (error: { code?: string }) => error.code);
+      .then(({ state, result }) => [state, result], (error: Error & { code?: string }) => error.code ?? error.message);
     const [first] = await Promise.all([answer(), meanwhile?.(worker, leaseId, promptId)]);
     const retry = await answer();
     await worker.call({ op: "raw", requestId: randomUUID(), text: ".", actor: phone, leaseId: (await claim()).id });
@@ -33,7 +33,7 @@ for (const [name, next] of Object.entries({
   "a screen without a question": ["Installing"],
 })) test(`the Enter of a yes-or-no answer is held back when its letter brings up ${name}`, { timeout: 30_000 }, async () => {
   assert.deepEqual(await answerFirst([["Install dependencies", "Continue? [Y/n]"], next], { option: 0 }),
-    { first: "prompt-changed", retry: ["uncertain", "refused"], typed: "" });
+    { first: "The answer was sent, but its result is unknown: prompt-changed", retry: ["uncertain", "refused"], typed: "" });
 });
 
 test("a release during the arrow keys stops the next arrow", { timeout: 30_000 }, async () => {

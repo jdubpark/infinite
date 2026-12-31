@@ -80,6 +80,8 @@ test("an answer whose letter brought up the next question is unknown, and the sa
     assert.doesNotMatch(first.body.error, /prompt-changed/);
     const again = await post("answer", answer);
     assert.deepEqual([again.status, again.body.state], [200, "uncertain"], JSON.stringify(again.body));
+    const other = await post("answer", { ...answer, option: 1 });
+    assert.deepEqual([other.status, other.body.code], [409, "request-conflict"], JSON.stringify(other.body));
     const { screen } = await session(() => true);
     assert.equal(step(screen), step(asked.screen) + 1, "a key followed the letter");
     return;

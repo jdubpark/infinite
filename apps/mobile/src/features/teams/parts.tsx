@@ -136,6 +136,13 @@ export function RunDock({ request, canRetry, style, children }: RunStatus & { st
   </ScrollView>;
 }
 
+export function ClearRequest({ onClear }: { onClear: () => void }) {
+  return <Button compact title="Clear…" secondary onPress={() => Alert.alert("Clear the unconfirmed request?", "The host may have applied it. Clearing only forgets it here.", [
+    { text: "Keep pending", style: "cancel" },
+    { text: "Clear", style: "destructive", onPress: onClear },
+  ])} />;
+}
+
 export function RequestStatus({ request, canRetry, bottom }: RunStatus & { bottom?: number }) {
   const position = bottom === undefined ? "inline" : "bottom";
   const pending = request.pending;
@@ -149,10 +156,7 @@ export function RequestStatus({ request, canRetry, bottom }: RunStatus & { botto
     accessibilityRole={request.message ? "alert" : undefined}
     actions={<View style={s.requestActions}>
       <Button compact title="Retry" disabled={!canRetry} onPress={request.retry} />
-      <Button compact title="Clear…" secondary onPress={() => Alert.alert("Clear the unconfirmed request?", "The host may have applied it. Clearing only forgets it here.", [
-          { text: "Keep pending", style: "cancel" },
-          { text: "Clear", style: "destructive", onPress: request.discard },
-        ])} />
+      <ClearRequest onClear={request.discard} />
     </View>} />;
   if (!request.busy && request.message) return <FloatingNotice position={position} offset={bottom} message={request.message}
     kind={request.recorded ? "success" : "error"} onDismiss={request.dismissMessage} />;

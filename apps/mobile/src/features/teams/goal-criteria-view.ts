@@ -21,13 +21,12 @@ export function loadProblem(error: unknown): LoadProblem {
   return { kind: "error", message: objectiveRefusal(error) };
 }
 
-export function sendProblem(error: unknown): { message: string; refused: boolean; reload: boolean } {
+export function sendProblem(error: unknown, retry = false): { message: string; refused: boolean; reload: boolean } {
   const { status, code } = hostError(error);
-  if (status === 403 || (status === 404 && code !== "objective-record-absent" && code !== "objective-op-target"))
-    return { message: CRITERIA_UNAVAILABLE_NOTE, refused: true, reload: false };
-  const refused = typeof status === "number" && status >= 400 && status < 500;
+  const unavailable = status === 403 || (status === 404 && code !== "objective-record-absent" && code !== "objective-op-target");
+  const refused = !retry && typeof status === "number" && status >= 400 && status < 500;
   return {
-    message: objectiveRefusal(error) + (refused ? "" : " Delivery is unconfirmed. Retry sends the same request."),
+    message: (unavailable ? CRITERIA_UNAVAILABLE_NOTE : objectiveRefusal(error)) + (refused ? "" : ` ${retry ? "The first attempt" : "Delivery"} is unconfirmed. Retry sends the same request.`),
     refused,
     reload: code === "objective-version-stale" || code === "objective-op-target",
   };

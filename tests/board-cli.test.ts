@@ -667,3 +667,23 @@ test("q still leaves the board directly after it dropped an answer", async () =>
     assert.equal(await Promise.race([done.then(() => "left"), new Promise(resolve => setTimeout(resolve, 2000, "stayed"))]), "left");
   });
 });
+
+test("a refused retry of an unconfirmed mission keeps its request, and the next retry repeats it", async () => {
+  const team: TeamQuestions = { id: "t1", revision: 3, decisions: [asks("first", 3)] };
+  await withTeamAnswer(team, 60_000, async ({ latest, key, enter, posts, fail }) => {
+    enter();
+    await waitUntil(() => latest().includes("Answer submitted."), "the answer that opens the input line");
+    key("Fix the board");
+    let refused = "";
+    for (const [status, shown] of [[503, "Delivery is unconfirmed"], [429, "Temporary outage"], [undefined, "Started mission"]] as const) {
+      fail.status = status;
+      enter();
+      await waitUntil(() => latest().includes(shown), shown);
+      if (status === 429) refused = latest();
+    }
+    const missions = posts.filter(post => post.path === "/missions");
+    assert.equal(missions.length, 3);
+    assert.deepEqual(missions, [missions[0], missions[0], missions[0]]);
+    assert.match(refused, /first attempt is unconfirmed/);
+  });
+});

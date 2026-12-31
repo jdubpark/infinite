@@ -44,7 +44,7 @@ type MissionCreateRequest = { requestId: string; groupId: string; objective: str
 type MissionSubmissionResult =
   | { kind: "started"; mission: Mission }
   | { kind: "in-flight" }
-  | { kind: "uncertain" }
+  | { kind: "uncertain"; refusal?: string }
   | { kind: "refused"; message: string };
 
 export class MissionSubmitter {
@@ -57,6 +57,7 @@ export class MissionSubmitter {
 
   async submit(groupId: string, objective: string): Promise<MissionSubmissionResult> {
     if (this.inFlight) return { kind: "in-flight" };
+    const retry = this.pending !== undefined;
     this.pending ??= { requestId: randomUUID(), groupId, objective };
     this.inFlight = true;
     try {
@@ -66,8 +67,10 @@ export class MissionSubmitter {
     } catch (error) {
       const status = (error as { status?: unknown })?.status;
       if (typeof status === "number" && status >= 400 && status < 500) {
+        const message = safe((error as Error).message) || "The host refused the mission request.";
+        if (retry) return { kind: "uncertain", refusal: message };
         this.pending = undefined;
-        return { kind: "refused", message: safe((error as Error).message) || "The host refused the mission request." };
+        return { kind: "refused", message };
       }
       return { kind: "uncertain" };
     } finally {
@@ -592,7 +595,9 @@ export async function runBoard(
       const result = await missionSubmitter.submit(target(), text);
       if (result.kind === "in-flight") return;
       if (result.kind === "uncertain") {
-        notice = "Delivery is unconfirmed. Press Enter to retry this exact request";
+        notice = result.refusal
+          ? `The first attempt is unconfirmed. Press Enter to retry this exact request, or Ctrl+C to leave.\nThe host refused the retry: ${result.refusal}`
+          : "Delivery is unconfirmed. Press Enter to retry this exact request";
         return;
       }
       if (result.kind === "refused") {

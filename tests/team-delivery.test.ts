@@ -13,7 +13,7 @@ import { teamPrompt } from "../packages/host/src/team-prompts.js";
 import { missingDeliveryReportReason } from "../packages/host/src/team-recovery.js";
 import type { EvidenceStore } from "../packages/host/src/evidence/store.js";
 import type { RunEvent } from "../packages/host/src/evidence/types.js";
-import { type DeliveryStored, deliveryInternals, deliveryRecord } from "./fixtures/team-delivery-record.js";
+import { type DeliveryStored, deliveryInternals, deliveryRecord, endedSession } from "./fixtures/team-delivery-record.js";
 
 async function blockedDeliveryRecord() {
   const h = await deliveryRecord("merge", undefined, undefined, { reviewLineage: true });
@@ -26,6 +26,7 @@ async function blockedDeliveryRecord() {
 }
 
 function endWithoutReport(h: Awaited<ReturnType<typeof blockedDeliveryRecord>>, agoMs: number) {
+  endedSession(h);
   h.member.report = undefined; h.run.blockCode = "missing-agent-report";
   h.run.lastActivityAt = new Date(Date.now() - agoMs).toISOString();
 }
@@ -901,7 +902,6 @@ test("delivery reconciliation accepts only an explicit strict process-quiescence
 test("restart reserves a persisted blocked delivery attempt once without replaying its report", { timeout: 90000 }, async () => {
   const h = await blockedDeliveryRecord();
   try {
-    h.run.reason = "The provider denied workflow-file publication.";
     (h.teams as unknown as { save(stored: unknown): void }).save(h.stored);
     h.teams.close(); await h.teams.idle();
 

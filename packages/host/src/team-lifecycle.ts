@@ -135,7 +135,7 @@ export class TeamLifecycle {
       return undefined;
     }
     if ((stored.pending && !verificationRecovery && !stopFenceLifted(stored)) || stored.deliveryAttempt || run.deliveryReceipt)
-      return new TeamError(409, "team-reconciliation-required", run.status === "paused" && !stored.halt && !stored.pending && run.members.some(member => member.memberId === stored.deliveryAttempt?.memberId && !member.report) && ownerDeliveryRoute(run, "The host recorded no report from the delivery agent before the stop. Two minutes after its end,") || "This team requires workspace reconciliation. Inspect its evidence and start a new team rather than replaying uncertain work.");
+      return new TeamError(409, "team-reconciliation-required", run.status === "paused" && !stored.ownerHalt?.haltId && !stored.halt && !stored.pending && run.members.some(member => member.memberId === stored.deliveryAttempt?.memberId && !member.report) && ownerDeliveryRoute(run, "The host recorded no report from the delivery agent before the stop. Two minutes after its end,") || "This team requires workspace reconciliation. Inspect its evidence and start a new team rather than replaying uncertain work.");
     if (run.workspaceRemovedAt) return new TeamError(409, "team-workspace-removed", "This run's workspaces were removed under the retention policy; start a new run.");
     if (!stored.prepared || (run.status === "blocked" && !this.host.canResume(stored, undefined, true)))
       return new TeamError(409, "team-reconciliation-required", "This team requires workspace reconciliation. Inspect its evidence and start a new team rather than replaying uncertain work.");
@@ -238,7 +238,7 @@ export class TeamLifecycle {
           this.host.save(stored);
           return { ...base, result: "held", reason: STILL_HALTED } satisfies HaltOutcome;
         }
-        const refusal = this.host.fence.refusal(stored, taken) ?? this.resumeRefusal(stored, undefined);
+        const refusal = this.host.fence.refusal(stored, taken) ?? this.resumeRefusal({ ...stored, ownerHalt: this.releasedMark(stored, stored.ownerHalt.reason) }, undefined);
         if (refusal) {
           stored.ownerHalt = this.releasedMark(stored, releaseRefusal(refusal.message));
           if (!stored.halt) run.reason = stored.ownerHalt.reason;

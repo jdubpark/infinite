@@ -1,5 +1,5 @@
 import type { ConnectorSource } from "./mcp-types.js";
-import { inputSourceLabel, type TeamContinuation, type TeamContinue, teamContinueSchema, type TeamDeliveryReconcile, teamDeliveryReconcileSchema, type TeamMember, type TeamReport, type TeamRun, type TeamScout, type TeamTask, teamVerificationReconcileSchema, type TeamView } from "./team-types.js";
+import { inputSourceLabel, recordedTeamReportEnvelopeSchema, type TeamContinuation, type TeamContinue, teamContinueSchema, type TeamDeliveryReconcile, teamDeliveryReconcileSchema, type TeamMember, type TeamReport, type TeamRun, type TeamScout, type TeamTask, teamVerificationReconcileSchema, type TeamView } from "./team-types.js";
 import { includeDeliveryReviewContributors, potentialRecoveryContributorFamilies } from "./delivery-review.js";
 import { NOOP_TRACER } from "./conformance/trace.js";
 import { randomUUID } from "node:crypto";
@@ -18,7 +18,7 @@ import { searchBackendMatches, searchForkRetired } from "./team-search-backend.j
 import type { StepperHost } from "./team-stepper.js";
 import type { Action, PendingOperation, Stored, TeamServiceOptions, VerificationMutation } from "./teams.js";
 
-export type RecoveryHost = Pick<TeamKernel, "commands" | "config" | "save" | "event" | "record" | "enqueue" | "assertRunPath" | "assertBudget" | "block"> & Pick<StepperHost, "hasLaunch" | "stopped" | "readMemberJournal"> & {
+export type RecoveryHost = Pick<TeamKernel, "commands" | "config" | "save" | "event" | "record" | "enqueue" | "assertRunPath" | "assertBudget" | "block" | "manager"> & Pick<StepperHost, "hasLaunch" | "stopped"> & {
   readonly options?: TeamServiceOptions;
   readonly memberWork: Pick<SpriteMemberWork, "collect">;
   readonly sprites?: SpritesService;
@@ -123,6 +123,18 @@ export function deliveryBranchMatches(run: TeamRun, branch: string) {
 
 export class TeamRecovery {
   constructor(private readonly host: RecoveryHost) {}
+  private async lateDelivery(member: TeamMember) {
+    if (!member.startedAt && !this.host.hasLaunch(member)) return undefined;
+    const exit = await this.host.stopped(member);
+    for (let cursor = member.cursor; exit;) {
+      const page = this.host.manager.events(member.sessionId, cursor, 200, new Set(["team-report"]));
+      const reports = page.events.map(event => recordedTeamReportEnvelopeSchema.parse(event.data)).filter(item => item.runId === member.runId && item.memberId === member.memberId && item.revision === member.revision);
+      const finished = reports.map(item => item.report).find(report => report.kind === "delivery" || report.kind === "pull-request");
+      if (finished || !page.more) return finished ?? (page.cursor < exit.seq ? "unread" as const : undefined);
+      cursor = page.cursor;
+    }
+    return "unread" as const;
+  }
   reconcileDelivery(id: string, input: TeamDeliveryReconcile) {
     const body: TeamDeliveryReconcile = teamDeliveryReconcileSchema.parse(input);
     return this.host.confirmed(id).then(() => this.host.enqueue(id, async () => {
@@ -150,7 +162,8 @@ export class TeamRecovery {
         throw new TeamError(409, "delivery-reconciliation-operation-changed", "The pending operation changed. Refresh the team and inspect its current evidence.");
       if (failedOperation && failedOperation.headCommit !== run.headCommit)
         throw new TeamError(409, "delivery-reconciliation-head-changed", "The attestation must name the current reviewed head.");
-      if (run.status !== "blocked" && (run.status !== "paused" || stored.ownerHalt?.haltId) || !stored.prepared || this.host.commands.has(id) || stored.halt) throw unavailable();
+      const unreported = run.members.some(member => member.memberId === stored.deliveryAttempt?.memberId && !member.report);
+      if (run.status !== "blocked" && (run.status !== "paused" || stored.ownerHalt?.haltId || !unreported) || !stored.prepared || this.host.commands.has(id) || stored.halt) throw unavailable();
       if (run.goal || run.missionId || run.handoff)
         throw new TeamError(409, "delivery-reconciliation-unavailable", "Only standalone teams can reconcile a delivery attempt.");
       if (run.stopReason || run.members.length >= 60)
@@ -158,10 +171,6 @@ export class TeamRecovery {
 
       const attempt = stored.deliveryAttempt;
       const previous = attempt && run.members.find(member => member.memberId === attempt.memberId);
-      const silent = previous?.status === "stopped" && !previous.report ? previous : undefined;
-      const unread = silent && await (async () => this.host.hasLaunch(silent) && await this.host.stopped(silent).then(exit => !exit || this.host.readMemberJournal(stored, silent, true).page.cursor < exit.seq))().catch(() => true);
-      if (silent?.report) { silent.status = "stopped"; this.host.save(stored); }
-      const unreported = Boolean(previous && !previous.report);
       const reconciliation = previous?.report?.kind === "delivery-reconciliation" ? previous.report : undefined;
       const failureCodes = new Set(["workspace-operation-failed", "invalid-workspace-baseline", "workspace-copy-changed", "delivery-baseline-source-mismatch"]);
       const recoveryAttempts = recoveriesUsed(run);
@@ -180,14 +189,15 @@ export class TeamRecovery {
       if (failedOperation && !failedPendingEligible) throw unavailable();
       if (failedPendingEligible && recoveryAttempts >= automaticRecoveryLimit)
         throw new TeamError(409, "delivery-recovery-exhausted", "The team exhausted its delivery recovery allowance. Its failed operation and remote report remain retained.");
-      const retainedFailure = unreported && !unread || run.status !== "paused" && previous?.report?.kind === "blocked" || Boolean(run.status !== "paused" && reconciliation && (reconciliation.disposition !== "pull-request" || run.recovery?.source.code === "delivery-recovery" && run.recovery.source.memberId === previous?.memberId) &&
+      const retainedFailure = unreported || previous?.report?.kind === "blocked" || Boolean(reconciliation && (reconciliation.disposition !== "pull-request" || run.recovery?.source.code === "delivery-recovery" && run.recovery.source.memberId === previous?.memberId) &&
         reconciliation.repository === run.delivery?.repository && deliveryBranchMatches(run, reconciliation.branch) && reconciliation.headCommit === run.headCommit);
       if (!attempt || !previous || previous.role !== "delivery" || previous.revision !== run.revision || previous.status !== "stopped" ||
           !retainedFailure || attempt.revision !== run.revision || !run.headCommit ||
           attempt.headCommit !== run.headCommit || previous.baseCommit !== run.headCommit || !run.branch)
-        throw new TeamError(409, "delivery-reconciliation-unavailable", unreported && unread ? "The host could not read the delivery agent's journal up to the confirmed end of its session, so it does not know whether the agent reported. Look at the branch and the pull request on GitHub. The run can still be cancelled."
-          : previous?.report?.kind === "delivery" || previous?.report?.kind === "pull-request" ? `The delivery agent reported that the delivery is finished: ${previous.report.pullRequestUrl}. The host starts no other delivery agent after such a report. Look at that pull request on GitHub, then cancel this run.`
-            : "The recorded delivery attempt does not identify a stopped delivery agent for the current reviewed head that ended without a report, or that reported blocked in a run that is not paused.");
+        throw new TeamError(409, "delivery-reconciliation-unavailable", "The recorded delivery attempt does not identify a stopped delivery agent that reported blocked, or ended without a report, for the current reviewed head.");
+      const late = unreported ? await this.lateDelivery(previous).catch(() => "unread" as const) : undefined;
+      if (late) throw new TeamError(409, "delivery-reconciliation-unavailable", late === "unread" ? "The host could not read the delivery agent's journal up to the confirmed end of its session, so it does not know whether the agent reported. Look at the branch and the pull request on GitHub. The run can still be cancelled."
+        : `The delivery agent reported a finished delivery: ${late.pullRequestUrl}. The host starts no other delivery agent after such a report. Compare that pull request on GitHub with this run before you cancel it.`);
       if (run.deliveryReceipt || deliveredAtRevision(run) || run.pullRequest && (!run.pullRequest.branch || await isAncestorCommit(run.workspace, run.pullRequest.headCommit, run.headCommit, this.host.config.teams?.commandPrefix) !== true))
         throw new TeamError(409, "delivery-reconciliation-unavailable", "A recorded pull request or delivery receipt must be reconciled before starting another delivery attempt.");
       if (run.members.some(member => member.status !== "stopped"))
@@ -488,7 +498,7 @@ export class TeamRecovery {
     if (run.status !== "blocked" || stored.pending || this.host.commands.has(run.id) || !attempt ||
         run.recovery?.status === "exhausted" || run.deliveryRecovery?.status === "exhausted") return;
     const member = run.members.find(item => item.memberId === attempt.memberId && item.revision === attempt.revision);
-    if (member?.status === "stopped" && member.report?.kind === "blocked" && run.reason === member.report.summary)
+    if (member?.status === "stopped" && member.report?.kind === "blocked")
       this.queueAutomaticDeliveryRecovery(stored, member, member.report.summary);
   }
   private async startAutomaticDeliveryRecovery(stored: Stored, trackingReady: boolean) {

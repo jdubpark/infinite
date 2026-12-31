@@ -163,8 +163,8 @@ export function SwarmScreen({ connection }: { connection: Connection }) {
         <FeedNote text={feed.notes.teams} />
         <FeedNote text={feed.notes.missions} />
         <RowGroup title="Held missions" rows={held} onOpen={open} />
-        {trees.map(tree => <TreeCard key={tree.key} tree={tree} width={rosterWidth} fontScale={fontScale} onOpen={openTree(tree)} onOpenTeam={openBoard} onPressMonkey={pressMonkey} />)}
-        {lanes && model.live.length ? <LanesView lanes={lanes} width={rosterWidth} fontScale={fontScale} onOpenTeam={openBoard} onPressMonkey={pressMonkey}
+        {trees.map(tree => <TreeCard key={tree.key} tree={tree} waitsOn={model.waitsOn} width={rosterWidth} fontScale={fontScale} onOpen={openTree(tree)} onOpenTeam={openBoard} onPressMonkey={pressMonkey} />)}
+        {lanes && model.live.length ? <LanesView lanes={lanes} waitsOn={model.waitsOn} width={rosterWidth} fontScale={fontScale} onOpenTeam={openBoard} onPressMonkey={pressMonkey}
           onJump={y => scroll.current?.scrollTo({ y: Math.max(0, y - 8), animated: reduced === false })} /> : null}
         {areas && model.live.length ? <GraphView areas={areas} maps={code.maps} onOpenSession={openSession}
           state={{ available: contextAvailable, unshared: code.unshared, failing: code.failing, reading: code.reading }} /> : null}

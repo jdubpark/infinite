@@ -65,6 +65,7 @@ export function setupWorkspacePhone() {
           import NewGoal from "../apps/mobile/src/app/goal/new";
           import { GoalDetail } from "../apps/mobile/src/features/teams/GoalDetail";
           import { TeamDetail } from "../apps/mobile/src/features/teams/TeamDetail";
+          import { SwarmScreen } from "../apps/mobile/src/features/swarm/SwarmScreen";
           import { TreeCard } from "../apps/mobile/src/features/swarm/TreeCard";
           import { WorkBriefScreen } from "../apps/mobile/src/features/understanding/WorkBriefScreen";
           import Index from "../apps/mobile/src/app/(tabs)/understanding";
@@ -93,6 +94,7 @@ export function setupWorkspacePhone() {
             : path === "/goal/new" ? <NewGoal />
             : path.startsWith("/goal/") ? <GoalDetail connection={connection} id={path.split("/").pop()} />
             : path.startsWith("/team/") ? <TeamDetail connection={connection} id={path.split("/").pop()} />
+            : path === "/swarm" ? <SwarmScreen connection={connection} />
             : path === "/tree" ? <TreeCard width={320} onOpenTeam={() => {}} onPressMonkey={() => {}}
                 tree={{ kind: "team", title: "Search", subtitle: "", detail: "", waiting: 0, branches: [], cost: { text: "≥ $5.00", spoken: "at least $5.00" } }} />
             : path === "/sessions" ? <Inbox connection={connection} machines={[connection]} />

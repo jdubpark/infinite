@@ -63,10 +63,12 @@ test("queued subtasks keep distinct keys when missions reuse the same subtask ID
 test("lane words count teams, agents and checks, and an empty stage cannot be jumped to", () => {
   assert.equal(checksWords({ passed: 2, failed: 0, running: 1 }), "checks 2 passed, 1 running");
   assert.equal(checksWords({ passed: 0, failed: 0, running: 0 }), "");
-  assert.equal(sectionLine({ units: [{}, {}] as never[], agents: 5, waiting: 1 }), "2 teams · 5 agents · 1 waiting on you");
-  assert.equal(sectionLine({ units: [{}] as never[], agents: 1, waiting: 0 }), "1 team · 1 agent");
-  assert.equal(stopLabel({ stage: "integrate", label: "integ", units: 0, waiting: 0 }), "Integrate, no teams");
-  assert.equal(stopLabel({ stage: "build", label: "build", units: 2, waiting: 1 }), "Jump to Build, 2 teams, 1 waiting on you");
+  for (const person of ["you", "the owner"] as const) {
+    assert.equal(sectionLine({ units: [{}, {}] as never[], agents: 5, waiting: 1 }, person), `2 teams · 5 agents · 1 waiting on ${person}`);
+    assert.equal(sectionLine({ units: [{}] as never[], agents: 1, waiting: 0 }, person), "1 team · 1 agent");
+    assert.equal(stopLabel({ stage: "integrate", label: "integ", units: 0, waiting: 0 }, person), "Integrate, no teams");
+    assert.equal(stopLabel({ stage: "build", label: "build", units: 2, waiting: 1 }, person), `Jump to Build, 2 teams, 1 waiting on ${person}`);
+  }
   assert.deepEqual(buildLanes(buildSwarm({ sessions: [], teams: [], missions: [], now: fixture.now }), context), {
     stops: STAGES.map(stage => ({ stage, label: STAGE_LABEL[stage], units: 0, waiting: 0 })),
     sections: [], loose: [], ghosts: [],

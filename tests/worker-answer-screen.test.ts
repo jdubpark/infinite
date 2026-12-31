@@ -30,11 +30,11 @@ async function answerFirst(pages: string[][], choice: { option: number; text?: s
 
 for (const [name, next] of Object.entries({
   "another question": ["Overwrite existing configuration? [Y/n]"],
-  "another question with the same last line": ["Overwrite existing configuration", "Continue? [Y/n]"],
+  "another question with the same last line": ["Overwrite existing configuration", "", "Continue? [Y/n]"],
   "a screen without a question": ["Installing"],
-  "the same letter on another row": ["Install dependencies", "Continue? [Y/n]", "", "  y"],
+  "the same letter on another row": ["Install dependencies", "", "Continue? [Y/n]", "", "  y"],
 })) test(`the Enter of a yes-or-no answer is held back when its letter brings up ${name}`, { timeout: 30_000 }, async () => {
-  assert.deepEqual(await answerFirst([["Install dependencies", "Continue? [Y/n]"], next], { option: 0 }),
+  assert.deepEqual(await answerFirst([["Install dependencies", "", "Continue? [Y/n]"], next], { option: 0 }),
     { first: "The answer was sent, but its result is unknown: prompt-changed", retry: ["uncertain", "refused"], typed: "" });
 });
 
@@ -51,17 +51,33 @@ const closed = (worker: Worker, promptId: number) => waitFor(async () => worker.
 const held = { first: ["uncertain", "closed"], retry: ["uncertain", "closed"], typed: "" };
 
 test("the Enter of a yes-or-no answer is held back when the program takes 100 ms to ask the next question", { timeout: 30_000 }, async () => {
-  assert.deepEqual(await answerFirst([["Install dependencies", "Continue? [Y/n]"], ["Overwrite existing configuration", "Continue? [Y/n]"]], { option: 0 }, undefined, { 40: 40 }, { key: "y", ms: 100 }),
+  assert.deepEqual(await answerFirst([["Install dependencies", "", "Continue? [Y/n]"], ["Overwrite existing configuration", "", "Continue? [Y/n]"]], { option: 0 }, undefined, { 40: 40 }, { key: "y", ms: 100 }),
     { first: "The answer was sent, but its result is unknown: prompt-changed", retry: ["uncertain", "refused"], typed: "" });
 });
 
 for (const echo of [true, false]) test(`after a yes-or-no answer to a program that ${echo ? "echoes" : "does not echo"} the letter, the next question with the same last line has its own ID`, { timeout: 30_000 }, async () => {
-  assert.deepEqual(await answerFirst([["Install dependencies", "Continue? [Y/n]"], ["Overwrite existing configuration", "Continue? [Y/n]"]], { option: 0 }, async (worker, leaseId, promptId) => {
+  assert.deepEqual(await answerFirst([["Install dependencies", "", "Continue? [Y/n]"], ["Overwrite existing configuration", "", "Continue? [Y/n]"]], { option: 0 }, async (worker, leaseId, promptId) => {
     await waitFor(async () => worker.events(), events => events.some(event => event.data.kind === "answer"));
     await waitFor(() => worker.call({ op: "state", screen: true }), state => state.screen.startsWith("Overwrite"));
     await assert.rejects(worker.call({ op: "answer", requestId: randomUUID(), promptId, option: 0, actor: phone, leaseId }), { code: "prompt-changed" });
     await waitFor(() => worker.call({ op: "state" }), state => state.attention.prompt !== undefined && state.attention.prompt.id !== promptId);
   }, undefined, { key: "\r", ms: 500, echo }), { first: ["delivered", "closed"], retry: ["delivered", "closed"], typed: "" });
+});
+
+test("a yes-or-no question that is replaced without an answer gets a new ID, and an answer to the old one types nothing", { timeout: 30_000 }, async () => {
+  const worker = await fixture("demo");
+  try {
+    const show = (...rows: string[]) => worker.command(`show ${JSON.stringify(rows)}`);
+    await show("Install dependencies", "Continue? [Y/n]");
+    const first = (await waitFor(() => worker.call({ op: "state" }), state => Boolean(state.attention.prompt?.hash))).attention.prompt!;
+    await show("rm -rf build", "Continue? [Y/n]");
+    await waitFor(() => worker.call({ op: "state", screen: true }), state => state.screen.startsWith("rm -rf build"));
+    await assert.rejects(worker.call({ op: "answer", requestId: randomUUID(), promptId: first.id, option: 0 }), { code: "prompt-changed" });
+    const second = (await waitFor(() => worker.call({ op: "state" }), state => state.attention.prompt?.detail === "rm -rf build")).attention.prompt!;
+    assert.notEqual(second.id, first.id);
+    assert.deepEqual([first.detail, first.destructive, second.destructive], ["Install dependencies", undefined, { pattern: "rm-recursive-force" }]);
+    assert.deepEqual(worker.events().filter(event => event.type === "input-intent" && event.data.op === "answer"), []);
+  } finally { await worker.stop(); }
 });
 
 test("feedback is held back when another dialog is on the screen before attention holds it", { timeout: 30_000 }, async () => {

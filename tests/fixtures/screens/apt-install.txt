@@ -1,0 +1,13 @@
+Reading package lists... Done
+Building dependency tree... Done
+Reading state information... Done
+The following additional packages will be installed:
+  fortunes-min librecode0
+Suggested packages:
+  fortunes x11-utils bsdmainutils
+The following NEW packages will be installed:
+  fortune-mod fortunes-min librecode0
+0 upgraded, 3 newly installed, 0 to remove and 37 not upgraded.
+Need to get 711 kB of archives.
+After this operation, 2129 kB of additional disk space will be used.
+Do you want to continue? [Y/n] 

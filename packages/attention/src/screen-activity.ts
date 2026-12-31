@@ -1,4 +1,4 @@
-import type { Provider } from "./types.js";
+import type { Provider, SessionProvider } from "./types.js";
 
 export interface ScreenActivityState {
   fingerprint?: string;
@@ -41,13 +41,14 @@ const PROVIDER_CHROME_RE = new RegExp(
 const PROVIDER_MODEL_STATUS_RE =
   /^(?:[\s\u2800-\u28ff◐◓◑◒◴◷◶◵·✢✳✶✻✽•◦]*)(?:claude(?:-[a-z0-9._-]+)?|gpt-[a-z0-9._-]+|codex|opencode|grok(?:-[a-z0-9._-]+)?|o[134](?:-[a-z0-9._-]+)?)\b.*(?:[|·•]\s*(?:\$\d|\d+(?:\.\d+)?%|\d[\d,]*(?:\.\d+)?[kKmM]?\s+tokens?|\d{1,2}:\d{2}|context|cached|reasoning))/i;
 const STATUS_PERCENT_RE = /\b\d+(?:\.\d+)?%/g;
+const PERCENT_OR_COUNTER_RE = /\d%|\b\d+\s*(?:of|\/)\s*\d+\b/i;
 const EMPTY_PARENS_RE = /\(\s*[·•,|/\-\s]*\)/g;
 
 function isProviderStatusRow(line: string): boolean {
   return PROVIDER_CHROME_RE.test(line) || PROVIDER_MODEL_STATUS_RE.test(line);
 }
 
-function normalizeLine(raw: string, provider: Provider): string {
+function normalizeLine(raw: string, provider: SessionProvider): string {
   let line = raw.replace(ANSI_ESCAPE_RE, "").replace(/\s+$/g, "");
   if (!line) return "";
   const statusLine = isProviderStatusRow(line);
@@ -73,6 +74,10 @@ function normalizeLine(raw: string, provider: Provider): string {
     .replace(/[ \t]+/g, " ")
     .trim();
   return line;
+}
+
+export function isProgressRow(line: string, provider: SessionProvider): boolean {
+  return PERCENT_OR_COUNTER_RE.test(line) || normalizeLine(line, provider) !== line.replace(/[ \t]+/g, " ").trim();
 }
 
 export function substantiveScreenFingerprint(lines: readonly string[], provider: Provider): string {

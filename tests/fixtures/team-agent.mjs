@@ -454,7 +454,7 @@ async function main() {
         ...(requestedPaths ? { requestedPaths } : {}) });
       return;
     }
-    if (!["permissions", "permissions-restart", "permissions-judge-exit", "permissions-yesno"].includes(scenario)) {
+    if (!["permissions", "permissions-restart", "permissions-judge-exit", "permissions-yesno", "permissions-yesno-above"].includes(scenario)) {
       writeFileSync(join(receiptDir, `${assignment.runId}.judge-ready`), "ready", { mode: 0o600 });
       const until = Date.now() + 30000;
       while (!existsSync(join(receiptDir, `${assignment.runId}.judge-release`))) {
@@ -643,6 +643,7 @@ async function main() {
       const menu = scenario === "permissions-restart"
         ? `\nBash command\ncat original.txt\nDo you want to proceed?\n${Array.from({ length: 8 }, (_, index) => `  ${index + 1}. No, stop`).join("\n")}\n❯ 9. Yes\n`
         : scenario === "permissions-yesno" ? "\nRun this command? [Y/n] "
+        : scenario === "permissions-yesno-above" ? "\ncat original.txt\nRun this command? [Y/n] "
           : "\nBash command\ncat original.txt\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, and don't ask again for Bash commands\n  3. No, and tell Claude what to do differently (esc)\n";
       process.stdout.write(`\u001b[2J\u001b[H${menu}`);
       await new Promise(resolve => setTimeout(resolve, 200));

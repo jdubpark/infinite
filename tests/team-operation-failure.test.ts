@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Manager } from "../packages/host/src/manager.js";
 import { TeamError, TeamService } from "../packages/host/src/teams.js";
@@ -43,8 +43,17 @@ function savedRecord(f: Fixture) {
   return unseal<Saved>(f.key, `team:${f.run.id}`, readFileSync(join(f.config.stateDir, "teams", `${f.run.id}.sealed`), "utf8"));
 }
 
-function heldStartTokens(reading: Promise<void>): HostProcesses {
-  return { ...hostProcesses, start: async pid => { const start = await hostProcesses.start(pid); await reading; return start; } };
+function heldStartTokens(reading: Promise<void>, tokenRead?: string): HostProcesses {
+  return { ...hostProcesses, start: async pid => {
+    const start = await hostProcesses.start(pid);
+    if (tokenRead) writeFileSync(tokenRead, "");
+    await reading;
+    return start;
+  } };
+}
+
+function endsAfter(file: string): Command {
+  return { command: process.execPath, args: ["-e", "const poll = setInterval(() => { if (require('node:fs').existsSync(process.argv[1])) clearInterval(poll); }, 10);", file] };
 }
 
 function stopAtSave(teams: TeamService, f: Fixture, stopsHere: (saved: Saved) => boolean) {
@@ -113,13 +122,13 @@ test("a host stop after a failed operation was saved while the start token of it
   ];
   const outcomes: string[] = [];
   for (const [stop, stopsHere] of stops) {
-    const f = blockedRunFixture();
+    const f = blockedRunFixture(), tokenRead = join(dirname(f.config.stateDir), "token-read");
     let release!: () => void, pid: number | undefined, restarted: TeamService | undefined, running = true;
     const reading = new Promise<void>(resolve => { release = resolve; });
-    const first = openTeam(f, { processes: heldStartTokens(reading) });
+    const first = openTeam(f, { processes: heldStartTokens(reading, tokenRead) });
     try {
       const stopped = stopAtSave(first, f, saved => stopsHere(saved, pid));
-      const stored = failCheckAfter(first, f, { command: process.execPath, args: ["-e", ""] });
+      const stored = failCheckAfter(first, f, endsAfter(tokenRead));
       pid = stored.pending!.witness!.groups[0]!;
       await waitFor(() => stored.run.status === "blocked", `${stop}: the failed check should block the run`);
       release();

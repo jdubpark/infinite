@@ -26,6 +26,7 @@ import {
 } from "../terminal/probe.js";
 import { resolveTheme, type Theme, type ThemePreference } from "../theme/tokens.js";
 import type { FrameRenderOutput } from "../views/frame.js";
+import { chooseCycle } from "../views/goal.js";
 import { haltProblems, type InspectorDataBundle, type PaneScroll } from "../views/inspector-helpers.js";
 import { selectedSession, shownSessions } from "../views/sessions.js";
 import { selectedSwarmRow, swarmRows } from "../views/swarm-rows.js";
@@ -270,6 +271,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
     syncXtermPreviewSubscription();
     const swarm = details.data(state).swarm?.model, drawn = swarm && selectedSwarmRow(state, swarmRows(state, swarm));
     if (drawn && drawn.key !== state.swarm.selectedUnitKey) dispatch({ type: "swarm-select-unit", unitKey: drawn.key });
+    moveCycle(0);
     const ctx = { ...buildCurrentRenderContext(), scroll: paneScroller.forFrame(state) };
     const rendered = renderer(buffer.back, ctx);
     const cursor: CursorDirective = rendered.cursor
@@ -507,8 +509,13 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
 
   const openItem = (kind: SelectedTarget["kind"], id: string) => dispatch({
     type: "push-deep-view",
-    view: kind === "team" ? { kind, teamId: id, tab: "board" } : kind === "mission" ? { kind, missionId: id } : { kind, sessionId: id, tab: "chat" },
+    view: kind === "team" ? { kind, teamId: id, tab: "board" } : kind === "mission" ? { kind, missionId: id } : kind === "goal" ? { kind, goalId: id } : { kind, sessionId: id, tab: "chat" },
   });
+
+  const moveCycle = (offset: -1 | 0 | 1) => {
+    const chosen = chooseCycle(state, details.data(state).goal?.record, offset);
+    if (chosen) dispatch(chosen);
+  };
 
   const syncComposerTriggerOverlay = () => {
     const trigger = composer.getTrigger();
@@ -533,7 +540,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
   };
 
   const runPager = async () => {
-    const doc = extractPagerDocument(state);
+    const doc = extractPagerDocument(state, details.data(state).goal?.record);
     try {
       await guard.suspendForChild(() => options.onOpenPager ? options.onOpenPager(doc) : defaultOpenPager(doc, env));
     } catch (error) { setStatus(readErrorText(error)); }
@@ -656,12 +663,12 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
       dispatch({ type: "mutation-begin", mutation: { targetKey: overlay.targetKey ?? overlay.id, kind: "halt", path: overlay.actionTag === "halt-engage" ? "/halt" : "/halt/release", method: "POST", payload, now: now() } });
       return;
     }
-    if (overlay.actionTag === "team-cancel" || overlay.actionTag === "mission-cancel") {
-      const targetKind = overlay.actionTag === "team-cancel" ? "team" : "mission", id = String(payload.id ?? "");
+    const targetKind = (["team", "mission", "goal"] as const).find(kind => overlay.actionTag === `${kind}-cancel`);
+    if (targetKind) {
+      const id = String(payload.id ?? "");
       if (!id) return;
-      const path = targetKind === "team" ? `/teams/${encodeURIComponent(id)}/cancel` : `/missions/${encodeURIComponent(id)}/cancel`;
-      const kind = targetKind === "team" ? "team-control" : "mission-control";
-      const sendCancel = (revision: number) => dispatch({ type: "mutation-begin", mutation: { targetKey: `${targetKind}-cancel:${id}`, kind, path, method: "POST", revision, payload: {}, now: now() } });
+      const path = `/${targetKind}s/${encodeURIComponent(id)}/cancel`;
+      const sendCancel = (revision: number) => dispatch({ type: "mutation-begin", mutation: { targetKey: `${targetKind}-cancel:${id}`, kind: `${targetKind}-control`, path, method: "POST", revision, payload: {}, now: now() } });
       if (typeof payload.revision === "number") sendCancel(payload.revision);
       else void resolveMissingRevision(options.api, targetKind, id, loopAbort.signal).then(sendCancel, err => setStatus(readErrorText(err)));
       return;
@@ -822,6 +829,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         if (selected) dispatch({ type: "swarm-select-unit", unitKey: rows[Math.max(0, Math.min(rows.length - 1, rows.indexOf(selected) + effect.offset))]!.key });
         return;
       }
+      case "goal-move": moveCycle(effect.offset); return;
       case "handoff-pty": {
         const deep = currentDeepView(state);
         const teamSessionId = deep?.kind === "team"
@@ -830,7 +838,7 @@ export async function runWorkbenchLoop(options: WorkbenchRunnerOptions): Promise
         const req = effect.request
           ?? (deep?.kind === "session" ? { sessionId: deep.sessionId, reason: "attach" as const }
           : teamSessionId ? { sessionId: teamSessionId, reason: "attach" as const }
-          : state.activeWorkspace === "sessions" && selectedSession(state) ? { sessionId: selectedSession(state)!.id, reason: "attach" as const }
+          : !deep && state.activeWorkspace === "sessions" && selectedSession(state) ? { sessionId: selectedSession(state)!.id, reason: "attach" as const }
           : null);
         if (req) void runPtyHandoff(req);
         else setStatus("No session selected for PTY handoff.");

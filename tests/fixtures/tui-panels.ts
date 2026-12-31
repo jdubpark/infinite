@@ -12,7 +12,7 @@ export const SESSION = { id: "sess-1", title: "Shell worker", provider: "claude"
 
 export type Handler = (path: string) => unknown;
 
-export async function openPanels(t: TestContext, options: { view?: DeepView; get?: Handler; post?: Handler; api?: WorkbenchApi; role?: DeviceRole; rows?: number; cols?: number; project?: string | null; frameIntervalMs?: number; onPtyHandoff?: (request: PtyHandoffRequest) => Promise<void>; onOpenPager?: () => Promise<void>; draftStoreFactory?: (scope: string) => DraftStoreAdapter }) {
+export async function openPanels(t: TestContext, options: { view?: DeepView; get?: Handler; post?: Handler; api?: WorkbenchApi; role?: DeviceRole; rows?: number; cols?: number; project?: string | null; frameIntervalMs?: number; onPtyHandoff?: (request: PtyHandoffRequest) => Promise<void>; onOpenPager?: (document: { title: string; text: string }) => Promise<void>; draftStoreFactory?: (scope: string) => DraftStoreAdapter }) {
   const [stdin, stdout, abort] = [new MockTtyInput(), new MockTtyOutput(options.cols ?? 140, options.rows ?? 44), new AbortController()];
   const mock = makeMockApi({ sessions: [SESSION], onGet: options.get, onPost: options.post });
   let state: WorkbenchState | null = null;

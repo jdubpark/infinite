@@ -17,6 +17,7 @@ import { writeSealed } from "../packages/host/src/vault.js";
 import { hostEntryIds, hostEntryRun } from "./fixtures/host-entry-run.js";
 import { openPanels } from "./fixtures/tui-panels.js";
 import { claimControl, inProcessHost } from "./helpers.js";
+import { lineup } from "./mission-harness.js";
 
 const now = new Date().toISOString();
 const posts = [
@@ -123,6 +124,42 @@ test("every panel shows what a real host answers", { timeout: 120_000 }, async t
   await unreadable.system("fuse", "f");
   await unreadable.shows("Fuse record unreadable");
   assert.ok(!/launches\/h|CLOSED|OPEN|closes when|Close tripped fuse/.test(unreadable.screen()), "an unreadable fuse shows no counts, no states and no advice to close it");
+});
+
+test("a goal opens from the Board and takes a direction, a pause, a resume and a cancel on a real host", { timeout: 120_000 }, async t => {
+  const id = randomUUID(), run = randomUUID(), head = "e".repeat(40), command = "f".repeat(64);
+  const host = await inProcessHost({ configure: config => {
+    Object.assign(config.projects[0]!, { autonomy: "autonomous", team: { checks: [{ command: process.execPath, args: ["-e", "0"] }] } });
+    config.teams = { workspaceDir: join(config.stateDir, "..", "runs"), publishHeads: false,
+      lineup: { ...lineup, evaluators: [{ id: "evaluator", label: "Evaluator", provider: "codex", model: "gpt-6-astra", effort: "xhigh", tier: "strong" }] } };
+    const goal = {
+      id, projectId: "rehearsal", title: "Faster start", objective: "Keep the start under 800 ms", successCriteria: "The start is fast", nonGoals: [], allowedPaths: ["."], evidence: [],
+      maxMinutes: 60, maxMembers: 24, parallelism: 3, standing: { shape: "objective", cadenceMinutes: 1440 }, revision: 1, status: "running", createdAt: now, updatedAt: now, deadlineAt: now,
+      lineup: config.teams.lineup, memberCount: 4, steering: [], events: [], outcomes: [],
+      cycles: [{ teamId: run, cycle: 1, goalRevision: 1, status: "ready-for-review", class: "reviewed", startedAt: now, finishedAt: now, settledAt: now, headCommit: head, memberCount: 4, brief: { title: "Read in two steps" } }],
+    };
+    const metrics = { dropped: 0, entries: [{ run, revision: 1, head, more: 0, values: [{ command, name: "start_ms", value: 905, at: now }], bounds: [{ criterion: "c1", digest: command, command, name: "start_ms", atMost: 800, unit: "ms" }] }] };
+    mkdirSync(join(config.stateDir, "goals"), { recursive: true });
+    writeSealed(join(config.stateDir, "goals", `${id}.sealed`), readFileSync(config.keyFile), `goal:${id}`, { goal, fingerprint: "fixture", receipts: {}, metrics });
+  } });
+  t.after(() => host.stop());
+  const read = async () => (await host.fetchApi(`/goals/${id}`)).body as { status: string; revision: number; steering: { text: string }[] };
+  const ui = await openPanels(t, { api: adaptClientApiToWorkbenchApi(createClientApi({ origin: host.origin, token: host.tokens.owner })), project: null });
+  await ui.shows("Faster start", "[Enter] Open Goal");
+  ui.send("\r");
+  await ui.shows("running · r1 · 1 cycle, one every 1440 minutes", "Next cycle due ", "◐ ready-for-review · Read in two steps", "start_ms", ": 905 in cycle 1 · bound at most 800 ms", "You can use: s steer · /pause · /cancel");
+  ui.send("s");
+  ui.send("Check the first screen\r");
+  await ui.shows("running · r2 ·", "Latest of 1 direction: Check the first screen");
+  assert.deepEqual((await read()).steering.map(item => item.text), ["Check the first screen"]);
+  for (const [index, [verb, status, offered]] of ([["pause", "paused", "/resume · /cancel"], ["resume", "running", "s steer · /pause · /cancel"]] as const).entries()) {
+    ui.send(`/${verb}\r`);
+    await ui.shows(`${status} · r${index + 3} ·`, `You can use: ${offered}`);
+    assert.equal((await read()).status, status);
+  }
+  await ui.confirm("/cancel");
+  await ui.shows("cancelled · r5 ·", "Reason: The owner cancelled this goal.");
+  assert.deepEqual([(await read()).status, ui.screen().includes("You can use")], ["cancelled", false]);
 });
 
 test("a session's Chat and Brief and its project's Understanding show what a real host answers", { timeout: 120_000 }, async t => {

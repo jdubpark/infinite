@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
+import { goalFacts, type GoalRecord } from "@infinite/attention";
 import { activeQueueDecision } from "../state/decision-queue.js";
 import { currentDeepView, topOverlay } from "../state/store.js";
-import type { OverlayState, WorkbenchState, WorkspaceId } from "../state/types.js";
+import type { OverlayState, SelectedTarget, WorkbenchState, WorkspaceId } from "../state/types.js";
 import type { ThemePreference } from "../theme/tokens.js";
 import type {
   TeamCheckRoundView,
@@ -18,7 +19,7 @@ import {
   filterPaletteEntries,
 } from "../views/palette.js";
 import { selectedSession } from "../views/sessions.js";
-import type { ViewRenderContext } from "../views/view-types.js";
+import { sanitizeMultilineText, type ViewRenderContext } from "../views/view-types.js";
 import { selectedBoardItem } from "./key-adapter.js";
 
 export type PaletteSelectionOutcome =
@@ -27,7 +28,7 @@ export type PaletteSelectionOutcome =
   | { readonly kind: "workspace"; readonly workspace: WorkspaceId }
   | { readonly kind: "slash"; readonly command: string }
   | { readonly kind: "project"; readonly projectId: string }
-  | { readonly kind: "open"; readonly itemKind: "team" | "mission" | "session"; readonly id: string };
+  | { readonly kind: "open"; readonly itemKind: SelectedTarget["kind"]; readonly id: string };
 
 export function parseThemeEnv(value: string | undefined): ThemePreference {
   const normalized = (value ?? "").trim().toLowerCase();
@@ -50,6 +51,7 @@ export function formatExitReceipt(state: WorkbenchState): string {
   const deep = currentDeepView(state);
   if (deep?.kind === "team") return sanitizeSingleLine(`Detached from team ${deep.teamId}. Reopen: infinite team watch ${deep.teamId}`);
   if (deep?.kind === "mission") return sanitizeSingleLine(`Detached from mission ${deep.missionId}. Reopen: infinite mission watch ${deep.missionId}`);
+  if (deep?.kind === "goal") return sanitizeSingleLine(`Closed goal ${deep.goalId}. Read it with: infinite goal status ${deep.goalId}`);
   if (deep?.kind === "session") return sanitizeSingleLine(`Detached from session ${deep.sessionId}. Reopen: infinite open session ${deep.sessionId}`);
   if (state.activeWorkspace === "decisions") return "Closed Infinite decisions. Reopen: infinite decisions";
   if (state.activeWorkspace === "swarm") return "Closed Infinite swarm. Reopen: infinite swarm";
@@ -85,6 +87,7 @@ export function activeComposerScopeKey(state: WorkbenchState): string {
   if (deep?.kind === "session") return `session:${deep.sessionId}`;
   if (deep?.kind === "team") return `team:${deep.teamId}`;
   if (deep?.kind === "mission") return `mission:${deep.missionId}`;
+  if (deep?.kind === "goal") return `goal:${deep.goalId}`;
   if (state.activeWorkspace === "decisions") return `decision:${state.decisions.activeKey ?? "queue"}`;
   return `board:${state.activeProjectId ?? "default"}`;
 }
@@ -100,6 +103,7 @@ export function extractCopyableText(state: WorkbenchState): string | null {
     return subtask ? `${subtask.title} (${subtask.id})` : deep.missionId;
   }
   if (deep?.kind === "session") return deep.sessionId;
+  if (deep?.kind === "goal") return deep.goalId;
   if (state.activeWorkspace === "decisions") {
     const active = activeQueueDecision(state.decisions);
     return active ? (active.kind === "session" ? active.prompt.title : active.decision.question) : null;
@@ -111,8 +115,12 @@ export function extractCopyableText(state: WorkbenchState): string | null {
   return state.activeWorkspace === "sessions" ? selectedSession(state)?.id ?? null : null;
 }
 
-export function extractPagerDocument(state: WorkbenchState): { title: string; text: string } {
+export function extractPagerDocument(state: WorkbenchState, goal?: GoalRecord): { title: string; text: string } {
   const deep = currentDeepView(state);
+  if (deep?.kind === "goal") {
+    const text = goal && [goal.objective, ...goalFacts(goal), ...goal.cycles.flatMap(({ cycle, reason }) => reason ? [`Cycle ${cycle}: ${reason}`] : [])].join("\n\n");
+    return { title: `Goal ${deep.goalId}`, text: sanitizeMultilineText(text ?? "The goal is not loaded.") };
+  }
   if (deep?.kind === "team") {
     return { title: `Team ${deep.teamId}`, text: state.teamView.entries.map(e => `#${e.seq} [${e.authority}] ${e.kind} ${e.summary}`).join("\n") || "No entries recorded." };
   }
@@ -353,7 +361,7 @@ export function resolvePaletteSelectionOutcome(
     if (sep > 0) {
       const itemKind = rest.slice(0, sep);
       const id = rest.slice(sep + 1);
-      if ((itemKind === "team" || itemKind === "mission" || itemKind === "session") && id) {
+      if ((itemKind === "team" || itemKind === "mission" || itemKind === "goal" || itemKind === "session") && id) {
         return { kind: "open", itemKind, id };
       }
     }

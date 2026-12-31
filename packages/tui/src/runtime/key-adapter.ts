@@ -66,6 +66,7 @@ export type AdaptedRuntimeEffect =
   | { kind: "team-member-step"; offset: -1 | 1 }
   | { kind: "sessions-move"; offset: -1 | 1 }
   | { kind: "swarm-move"; offset: -1 | 1 }
+  | { kind: "goal-move"; offset: -1 | 1 }
   | { kind: "palette-select"; query: string; selectedIndex: number }
   | { kind: "picker-accept"; overlay: Extract<OverlayState, { kind: "slash" | "mention" }> }
   | { kind: "confirm-submit"; overlay: Extract<OverlayState, { kind: "confirm" }> }
@@ -429,12 +430,12 @@ function paneScrollEffect(resolved: ResolvedInputAction, state: WorkbenchState):
   const board = deep?.kind === "team" && deep.tab === "board";
   const long = deep?.kind === "team" ? deep.tab !== "board" && deep.tab !== "live"
     : deep?.kind === "session" ? deep.tab !== "terminal" : deep === null && state.activeWorkspace === "system";
-  const swarm = deep === null && state.activeWorkspace === "swarm" && state.swarm.subView !== "lanes";
-  if (resolved.type === "nav.page" && (long || board || swarm)) {
+  const rows = deep?.kind === "goal" || (deep === null && state.activeWorkspace === "swarm" && state.swarm.subView !== "lanes");
+  if (resolved.type === "nav.page" && (long || board || rows)) {
     const direction = resolved.direction === "up" ? -1 : 1;
     return { kind: "pane-scroll", direction, step: "page", ...(board ? { otherwise: { type: "team-entry-move", offset: direction } } : {}) };
   }
-  if ((long || swarm) && resolved.type === "nav.jump") return { kind: "pane-scroll", direction: resolved.edge === "start" ? -1 : 1, step: "edge" };
+  if ((long || rows) && resolved.type === "nav.jump") return { kind: "pane-scroll", direction: resolved.edge === "start" ? -1 : 1, step: "edge" };
   if (long && (resolved.type === "nav.move" || resolved.type === "ui.scroll") && (resolved.direction === "up" || resolved.direction === "down")) {
     return { kind: "pane-scroll", direction: resolved.direction === "up" ? -1 : 1, step: "line" };
   }
@@ -485,6 +486,7 @@ export function mapResolvedActionToEffects(
       const offset: -1 | 1 = resolved.direction === "up" ? -1 : 1;
       if (deep?.kind === "team") return [{ kind: "store", action: { type: "team-entry-move", offset } }];
       if (deep?.kind === "mission") return [{ kind: "store", action: { type: "mission-move-subtask", offset } }];
+      if (deep?.kind === "goal") return [{ kind: "goal-move", offset }];
       if (inDecisions) {
         return [decisionKeyEffect({ key: offset === -1 ? "ArrowUp" : "ArrowDown" }, options)];
       }
@@ -556,6 +558,7 @@ export function mapResolvedActionToEffects(
         }
         return [];
       }
+      if (deep?.kind === "goal") return verticalOffset === null ? [] : [{ kind: "goal-move", offset: verticalOffset }];
       if (inDecisions && verticalOffset !== null) {
         return [decisionKeyEffect({ key: verticalOffset === -1 ? "ArrowUp" : "ArrowDown" }, options)];
       }
@@ -760,11 +763,12 @@ export function selectedTarget(state: WorkbenchState, swarm: SwarmModel | undefi
   if (deep?.kind === "team") return { kind: "team", ids: [deep.teamId] };
   if (deep?.kind === "mission") return { kind: "mission", ids: [deep.missionId] };
   if (deep?.kind === "session") return { kind: "session", ids: [deep.sessionId] };
+  if (deep?.kind === "goal") return deep.cycleTeamId ? { kind: "team", ids: [deep.cycleTeamId] } : undefined;
   if (state.activeWorkspace === "swarm") return swarm && swarmRows(state, swarm).find(row => row.key === state.swarm.selectedUnitKey)?.target;
   if (state.activeWorkspace === "sessions") {
     const session = selectedSession(state);
     return session && { kind: "session", ids: [session.id] };
   }
   const item = state.activeWorkspace === "board" ? selectedBoardItem(state) : undefined;
-  return item && item.kind !== "goal" ? { kind: item.kind, ids: [item.id] } : undefined;
+  return item && { kind: item.kind, ids: [item.id] };
 }

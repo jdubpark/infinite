@@ -483,6 +483,8 @@ function resolveComposerTitle(ctx: ViewRenderContext): string {
     base = `Steer Team · ${deep.teamId.slice(0, 8)} (/ commands · @ ref)`;
   } else if (deep?.kind === "mission") {
     base = `Steer Mission · ${deep.missionId.slice(0, 8)} (/ commands · @ ref)`;
+  } else if (deep?.kind === "goal") {
+    base = `Steer Goal · ${deep.goalId.slice(0, 8)} (/ commands · @ ref)`;
   } else if (deep?.kind === "session") {
     base = `Session · ${deep.sessionId.slice(0, 8)} (Enter send · Shift+Enter newline)`;
   } else if (state.activeWorkspace === "board") {
@@ -701,6 +703,9 @@ function contextualFooterHints(ctx: ViewRenderContext, shown?: DecisionCard): st
   }
   if (deep?.kind === "mission") {
     return "j/k subtask · e entries · Enter open team · Esc back · ? keys";
+  }
+  if (deep?.kind === "goal") {
+    return "j/k cycle · Enter open team · s steer · Esc back · ? keys";
   }
   if (deep?.kind === "session") {
     return "c/t/f/s tabs · i compose · Ctrl+G attach · Esc back · ? keys";

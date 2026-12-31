@@ -303,7 +303,7 @@ function drawInspector(frame: SwarmFrame, rect: Rect): void {
     selected.note ?? "",
     unit?.active ? `stage ${STAGE_LABEL[unit.active]}` : unit ? `reached ${STAGE_LABEL[unit.reached]}` : "",
     ...flags,
-    costWords(selected.costUsd, selected.unmeasured),
+    selected.target.kind === "goal" ? "" : costWords(selected.costUsd, selected.unmeasured),
   ] : [`INSPECT · ${rows ? "No live swarms active" : pendingText(ctx)}`];
   const hot = (selected?.waiting ?? 0) > 0 || flags.length > 0;
   const lines = wrapWidth(sanitizeInlineText(facts.filter(Boolean).join(" · ")), width);

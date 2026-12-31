@@ -92,12 +92,12 @@ export function endedSession(h: { teams: TeamService; id: string; member: TeamMe
     return { session: { team: { runId: h.id, memberId: member.memberId, revision: member.revision, role: member.role }, cwd: member.cwd, provider: "codex", title: member.title } };
   };
   Object.assign((h.teams as unknown as { manager: object }).manager, {
-    meta, stopTeamSession: async () => ({ status: "exited", seq: 0 }), events: (_sessionId: string, cursor: number) => ({ cursor, events: [], more: false }),
+    meta, stopTeamSession: async () => ({ status: "exited", seq: 0, attention: { state: "idle" } }), events: (_sessionId: string, cursor: number) => ({ cursor, events: [], more: false }),
   });
   return meta;
 }
 
-type MovedBaseSource =Pick<ProjectSourceService, "refresh" | "mirrorPath" | "isGithub" | "status">;
+type MovedBaseSource = Pick<ProjectSourceService, "refresh" | "mirrorPath" | "isGithub" | "status">;
 
 export async function movedBaseRecord() {
   let mirror = "", mirrorHead = "", source: MovedBaseSource | undefined;

@@ -8,7 +8,7 @@ import { oneShotRejectOption, permissionEvidenceHash, permissionReuseKey, refuse
 import { collectPermissionEvidence, permissionEvidenceDigest } from "./team-permission-evidence.js";
 import { REJECT_CODES, requesterNotice } from "./permission-policy.js";
 import type { PermissionDeliveryService, PermissionEvidence, PermissionInteractiveTarget, PermissionRequest, PermissionRequestShape } from "./permission-agent-types.js";
-import type { Config, Event, Project, Receipt, Session, WorkerState } from "./types.js";
+import { isBuiltInProvider, type Config, type Event, type Project, type Receipt, type Session, type WorkerState } from "./types.js";
 import type { WorkChangeBus } from "./work-change-bus.js";
 
 export const SESSION_PERMISSION_ACTOR_LABEL = "Session permission";
@@ -70,11 +70,12 @@ export function permissionAction(prompt: Prompt): string {
 }
 
 export type ListedSession = Pick<Session, "id" | "projectId"> &
-  Partial<Pick<Session, "team" | "workspace" | "executionLocation" | "runtime" | "headless">> &
+  Partial<Pick<Session, "provider" | "team" | "workspace" | "executionLocation" | "runtime" | "headless">> &
   Pick<WorkerState, "status" | "attention"> & Partial<Pick<WorkerState, "control">>;
 
-export function outsideRun(session: Partial<Pick<Session, "team" | "workspace" | "executionLocation" | "runtime" | "headless">>): boolean {
-  return !session.team && !session.workspace && session.executionLocation !== "laptop" && !session.headless?.channel &&
+export function outsideRun(session: Partial<Pick<Session, "provider" | "team" | "workspace" | "executionLocation" | "runtime" | "headless">>): boolean {
+  return (session.provider === undefined || isBuiltInProvider(session.provider)) &&
+    !session.team && !session.workspace && session.executionLocation !== "laptop" && !session.headless?.channel &&
     session.runtime?.transport === "pty" && !session.runtime.nativeUi;
 }
 
@@ -122,6 +123,7 @@ export interface SessionPermissionRequestInput {
 
 export function sessionPermissionRequest(input: SessionPermissionRequestInput): PermissionRequest {
   const { session, prompt } = input;
+  if (!isBuiltInProvider(session.provider)) throw new Error("Only the owner can answer a custom driver request");
   const choices = permissionChoices(prompt);
   const evidenceHash = permissionEvidenceHash(prompt);
   const action = permissionAction(prompt);
@@ -254,7 +256,7 @@ export class SessionPermissionRequests {
 
   async target(sessionId: string, expectedKey?: string): Promise<PermissionInteractiveTarget | undefined> {
     const session = this.host.meta(sessionId).session;
-    if (!outsideRun(session)) return undefined;
+    if (!isBuiltInProvider(session.provider) || !outsideRun(session)) return undefined;
     if (session.model !== undefined && !isLaunchModel(session.model)) return undefined;
     const sessionRoot = sessionRootOf(session, this.project(session.projectId));
     const cwd = canonical(session.cwd);
@@ -265,7 +267,7 @@ export class SessionPermissionRequests {
         !answerableDialog(prompt) || expectedKey !== undefined && `${prompt.id}:${prompt.hash}` !== expectedKey)
       return undefined;
     const multiFamily = session.provider === "antigravity" || session.provider === "opencode";
-    const model = session.model ?? (multiFamily ? undefined : launchModel(session, this.config.agents[session.provider]));
+    const model = session.model ?? (multiFamily ? undefined : launchModel({ provider: session.provider, nativeArgs: session.nativeArgs }, this.config.agents[session.provider]));
     const request = sessionPermissionRequest({
       session, sessionRoot, prompt, task: this.task(session), model,
       authority: this.safe(() => this.parts.authority?.(session.projectId)),

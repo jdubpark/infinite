@@ -1,5 +1,5 @@
-import type { Attention, Prompt, Provider, Signal, SignalData, SignalEvent } from "./types.js";
-import { LOUD_TOOLS, PROVIDER_NAMES } from "./types.js";
+import type { Attention, Prompt, SessionProvider, Signal, SignalData, SignalEvent } from "./types.js";
+import { LOUD_TOOLS, PROVIDER_NAMES, isBuiltInProvider } from "./types.js";
 import type { DetectedPrompt } from "./prompts.js";
 import { normalisedLines } from "./prompts.js";
 import { matchDestructive } from "./destructive.js";
@@ -263,8 +263,8 @@ export function toolSummary(tool: string, input: Record<string, unknown>): strin
 
 function basename(path: string) { return path.split("/").filter(Boolean).at(-1) ?? path; }
 
-export function describeNow(att: Attention, provider: Provider): string {
-  const name = PROVIDER_NAMES[provider];
+export function describeNow(att: Attention, provider: SessionProvider): string {
+  const name = isBuiltInProvider(provider) ? PROVIDER_NAMES[provider] : provider;
   let text: string;
   switch (att.state) {
     case "needs-you": {

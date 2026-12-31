@@ -25,10 +25,10 @@ import { formatSyncFailureLog, parseSyncGeneration, parseSyncPublisherId, Projec
 import { ProjectSourceError, ProjectSourceService } from "./project-source.js";
 import { pinReaderOf } from "./pin-reader.js";
 import { MirroredProjects } from "./mirrored-projects.js";
-import { ProjectSetup, SetupJournal, addProjectRoute } from "./project-setup.js";
-import { RepoEnrollmentService, autonomyChangeSchema, repoEnrollmentRequestSchema, type RepoEnrollmentRequest } from "./repo-enrollment.js";
+import { SetupJournal } from "./project-setup.js";
+import { RepoEnrollmentService } from "./repo-enrollment.js";
+import { registerProjectRoutes } from "./project-routes.js";
 import { evaluatorOverlaps } from "./evaluator-profiles.js";
-import { onboardingPermissions } from "./permission-onboarding.js";
 import { HandoffService } from "./handoffs.js";
 import { handoffPathsOverlap } from "./handoff-types.js";
 import { WORKSPACE_LIMITS } from "./workspace-checkpoint.js";
@@ -138,8 +138,8 @@ import { LinearService } from "./linear.js";
 import { goalActionSchema, goalExtendSchema, goalSteerSchema, goalOutcomeSchema } from "./goal-types.js";
 import { createProjectGroupSchema, projectGroupIdSchema, updateProjectGroupSchema } from "./project-group-types.js";
 import { DesktopError, DesktopFiles, DesktopResources, DESKTOP_LIMITS } from "./desktop.js";
-import { type Role, type Receipt, type Session, httpControlRequestSchema, isEvalSession, normalizeControlRequest } from "./types.js";
-import { ProviderRegistry, type HostDriverVerifier } from "./provider-registry.js";
+import { type Role, type Receipt, type Session, httpControlRequestSchema, isBuiltInProvider, isEvalSession, normalizeControlRequest } from "./types.js";
+import { customDriverIdSchema, ProviderRegistry, type HostDriverVerifier } from "./provider-registry.js";
 import { registerProviderRoutes, registerSwarmRoutes, type ProviderConfig } from "./swarm-routes.js";
 import { SwarmRunService } from "./swarm-service.js";
 import { Summarizer, SummaryError } from "./summary.js";
@@ -184,7 +184,7 @@ const createSchema = z
     backend: z.enum(["infinite", "cmux"]).optional(),
     transport: z.enum(["pty", "headless"]).optional(),
     protocol: z.enum(["jsonl", "text"]).optional(),
-    provider: z.enum(["claude", "codex", "grok", "opencode", "antigravity", "demo"]),
+    provider: z.union([z.enum(["claude", "codex", "grok", "opencode", "antigravity", "demo"]), customDriverIdSchema]),
     projectId: z.string().max(80),
     title: z.string().trim().min(1).max(100),
     generatedTitle: z.literal(true).optional(),
@@ -237,7 +237,8 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   let intakeAudience: ReturnType<typeof createIntakeAudienceGuard> | undefined;
   const setupJournal = mirroredProjects && new SetupJournal(config, key, mirroredProjects);
   setupJournal?.recover();
-  const manager = new Manager(config, key, undefined, { sprites, projectContexts: new ProjectContexts(config, key, () => intakeAudience?.workspaceBindings()) });
+  const providers = options.providers ?? new ProviderRegistry(config.customDrivers, options.hostVerifier);
+  const manager = new Manager(config, key, undefined, { sprites, providers, projectContexts: new ProjectContexts(config, key, () => intakeAudience?.workspaceBindings()) });
   const projectSync = new ProjectSync(config, key, { inspectHybridSessions: () => inspectHybridSessions(config.stateDir, listSessions) });
   const desktopFiles = new DesktopFiles(config);
   const startsInFlight = new Map<string, number>();
@@ -816,7 +817,6 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   };
   const refuseManagedClaim: express.RequestHandler = (req, res, next) =>
     req.body?.action === "claim" || req.body?.action === "renew" ? refuseManagedOutsideProviderPrompt(req, res, next) : next();
-  const providers = options.providers ?? new ProviderRegistry(config.customDrivers, options.hostVerifier);
   registerProviderRoutes(app, { config, requireRole, providers });
   const swarms = new SwarmRunService({ config, key, halt, fuse, manager, providers });
   registerSwarmRoutes(app, { swarms, requireRole });
@@ -1378,118 +1378,10 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
       res.json(await (action === "cancel" && teams.get(teamId).goal && !missions.ownsActiveSubteam(teamId) ? goals.cancelReleasedRun(teamId, teamActionSchema.parse(req.body)) : teams[action](standaloneTeam(teamId, action === "cancel"), teamActionSchema.parse(req.body))));
     });
   }
-  app.get("/api/machine/resources", async (_req, res) => res.json(await desktopResources.sample()));
-  app.post("/api/projects/resolve", requireRole(["owner"]), (req, res) => {
-    if (!mirroredProjects) return void res.status(403).json({ error: "Folder mirroring requires a single-tenant host" });
-    const { path } = z.object({ path: z.string().max(4096) }).strict().parse(req.body);
-    const project = mirroredProjects.resolve(path);
-    enrollment.restore(project.id);
-    res.json(project);
-  });
-  app.delete("/api/projects/:id/mirror", requireRole(["owner"]), async (req, res) => {
-    if (!mirroredProjects || runtimeSecurity(config.deployment).tenancy !== "single-tenant")
-      return void res.status(403).json({ error: "Folder mirroring requires a single-tenant host" });
-    const projectId = projectSchema.parse(req.params.id);
-    if (!mirroredProjects.isMirrored(projectId)) throw new TeamError(409, "project-not-mirrored", "Only mirrored projects can be forgotten.");
-    if (projectConfigChanges.has(projectId)) throw new TeamError(409, "project-config-changing", "Repository setup is being updated. Retry after it finishes.");
-    projectConfigChanges.add(projectId);
-    try {
-      if (projectSync.applying(projectId)) throw new TeamError(409, "sync-applying", "A workspace sync is being applied to this project. Retry after it finishes.");
-      if (projectFileChanges.has(projectId)) throw new TeamError(409, "project-files-changing", "Project files are being changed. Retry after the transfer finishes.");
-      assertNoHandoff(projectId);
-      if (teams.list().some(team => team.projectId === projectId && !["ready-for-review", "merged", "no-change", "cancelled"].includes(team.status)))
-        throw new TeamError(409, "project-team-active", "A team run for this project is still active. Finish or cancel it before forgetting the mirror.");
-      if (goals.list().some(goal => goal.projectId === projectId && ["running", "needs-input", "paused"].includes(goal.status)))
-        throw new TeamError(409, "project-goal-active", "A goal for this project is still active. Finish or cancel it before forgetting the mirror.");
-      if (await projectRunning(projectId, true)) throw new TeamError(409, "session-running", "A session is running or starting in this project. Stop it before forgetting the mirror.");
-      const forgotten = await authority.effectGate.withExclusiveBarrier([{ kind: "enrollment", scopeId: projectId }], {
-        mutate: () => {
-          const targetProject = config.projects.find(item => item.id === projectId);
-          const resolvedPath = targetProject ? (() => { try { return realpathSync(targetProject.path); } catch { return targetProject.path; } })() : undefined;
-          enrollment.beginRetire(projectId, resolvedPath);
-          const removed = mirroredProjects.forget(projectId);
-          enrollment.completeRetire(projectId);
-          return removed;
-        },
-        teardown: () => { authority.coordinator.publishChangedHint([{ kind: "enrollment", scopeId: projectId }]); },
-      });
-      res.json(forgotten);
-    } finally { projectConfigChanges.delete(projectId); }
-  });
-  app.get("/api/projects/:id/team", requireRole(["owner"]), (req, res) => {
-    res.json(enrollment.get(projectSchema.parse(req.params.id)));
-  });
-  app.put("/api/projects/:id/team", requireRole(["owner"]), async (req, res) => {
-    const body = repoEnrollmentRequestSchema.parse(req.body);
-    const view = await enrollRepository(projectSchema.parse(req.params.id), body, String(res.locals.deviceId));
-    return view ? res.json(view) : permissionsUnavailable(res);
-  });
-  const holdProject = (projectId: string) => {
-    if (projectConfigChanges.has(projectId) || projectFileChanges.has(projectId))
-      throw new TeamError(409, "project-busy", "Repository setup or files are being updated. Retry after the operation finishes.");
-    projectConfigChanges.add(projectId);
-    return () => { projectConfigChanges.delete(projectId); };
-  };
-  const enrollRepository = async (projectId: string, body: RepoEnrollmentRequest, deviceId: string, guard?: () => void) => {
-    if (runtimeSecurity(config.deployment).tenancy !== "single-tenant")
-      throw new TeamError(403, "single-tenant-required", "Repository enrollment requires a single-tenant host.");
-    if (!guard && projectConfigChanges.has(projectId) || projectFileChanges.has(projectId))
-      throw new TeamError(409, "project-busy", "Repository setup or files are being updated. Retry after the operation finishes.");
-    if (body.permissionOptOut && !permissionDelegation) return undefined;
-    const onboarding = onboardingPermissions(permissionDelegation, projectId, body, { deviceId }, () => bumpAuthority("delegation", projectId));
-    const release = guard ? undefined : holdProject(projectId);
-    try {
-      const { view, first } = await enrollment.enroll(projectId, body, { beforeWrite: guard ? () => { guard(); onboarding.beforeWrite?.(); } : onboarding.beforeWrite });
-      bumpAuthority("enrollment", projectId);
-      const coverage = onboarding.after(first);
-      return { ...view, permissionAgent: coverage };
-    } finally { release?.(); }
-  };
-  app.post("/api/projects", requireRole(["owner"]), addProjectRoute(mirroredProjects && setupJournal
-    ? new ProjectSetup({ config, journal: setupJournal, projects: mirroredProjects, source: projectSource, enrollment, enroll: enrollRepository, hold: holdProject }) : undefined));
-  app.put("/api/projects/:id/autonomy", requireRole(["owner"]), async (req, res) => {
-    const projectId = projectSchema.parse(req.params.id);
-    const body = autonomyChangeSchema.parse(req.body);
-    if (runtimeSecurity(config.deployment).tenancy !== "single-tenant")
-      throw new TeamError(403, "single-tenant-required", "Repository enrollment requires a single-tenant host.");
-    const out = await enrollment.setAutonomy(projectId, body);
-    bumpAuthority("enrollment", projectId);
-    res.json(out);
-  });
-  app.get("/api/projects/:id/files", async (req, res) => {
-    res.json(await desktopFiles.list(projectSchema.parse(req.params.id), z.string().max(4096).default("").parse(req.query.path),
-      z.coerce.number().int().min(1).max(200).default(100).parse(req.query.limit), z.string().max(512).optional().parse(req.query.cursor)));
-  });
-  app.get("/api/projects/:id/file", async (req, res) => {
-    res.json(await desktopFiles.download(projectSchema.parse(req.params.id), z.string().min(1).max(4096).parse(req.query.path),
-      z.coerce.number().int().min(0).max(DESKTOP_LIMITS.maxFileBytes).default(0).parse(req.query.offset),
-      z.coerce.number().int().min(0).max(DESKTOP_LIMITS.chunkBytes).default(DESKTOP_LIMITS.chunkBytes).parse(req.query.length),
-      z.string().regex(/^[a-f0-9]{64}$/).optional().parse(req.query.sha256)));
-  });
-  app.post("/api/projects/:id/uploads", requireRole(["owner"]), async (req, res) => {
-    const body = z.object({ path: z.string().min(1).max(4096), size: z.number().int().min(0).max(DESKTOP_LIMITS.maxFileBytes),
-      sha256: z.string().regex(/^[a-f0-9]{64}$/), expectedHash: z.string().regex(/^[a-f0-9]{64}$/).nullable() }).strict().parse(req.body);
-    res.json(await desktopFiles.begin(projectSchema.parse(req.params.id), String(res.locals.deviceId), body));
-  });
-  app.put("/api/projects/:id/uploads/:upload", requireRole(["owner"]), async (req, res) => {
-    const body = z.object({ offset: z.number().int().min(0).max(DESKTOP_LIMITS.maxFileBytes), base64: z.string().max(DESKTOP_LIMITS.chunkBytes / 3 * 4) }).strict().parse(req.body);
-    res.json(await desktopFiles.chunk(projectSchema.parse(req.params.id), String(res.locals.deviceId), id.parse(req.params.upload), body.offset, body.base64));
-  });
-  app.post("/api/projects/:id/uploads/:upload/commit", requireRole(["owner"]), async (req, res) => {
-    const project = projectSchema.parse(req.params.id);
-    res.json(await changeProjectFiles(project, () => desktopFiles.commit(project, String(res.locals.deviceId), id.parse(req.params.upload))));
-  });
-  app.delete("/api/projects/:id/uploads/:upload", requireRole(["owner"]), async (req, res) => {
-    res.json(await desktopFiles.abort(projectSchema.parse(req.params.id), String(res.locals.deviceId), id.parse(req.params.upload)));
-  });
-  app.delete("/api/projects/:id/file", requireRole(["owner"]), async (req, res) => {
-    const project = projectSchema.parse(req.params.id), path = z.string().min(1).max(4096).parse(req.query.path);
-    const { expectedHash } = z.object({ expectedHash: z.string().regex(/^[a-f0-9]{64}$/) }).strict().parse(req.body);
-    res.json(await changeProjectFiles(project, () => desktopFiles.remove(project, path, expectedHash)));
-  });
-  app.post("/api/projects/:id/directories", requireRole(["owner"]), async (req, res) => {
-    const project = projectSchema.parse(req.params.id), { path } = z.object({ path: z.string().min(1).max(4096) }).strict().parse(req.body);
-    res.json(await changeProjectFiles(project, () => desktopFiles.directory(project, path)));
+  registerProjectRoutes(app, {
+    config, requireRole, desktopResources, desktopFiles, mirroredProjects, enrollment, projectSchema, id,
+    projectConfigChanges, projectFileChanges, projectSync, assertNoHandoff, teams, goals, projectRunning,
+    authority, permissionDelegation, permissionsUnavailable, bumpAuthority, setupJournal, projectSource, changeProjectFiles,
   });
   registerPushRoutes(app, config, pushStore);
   registerDeviceRoutes(app, { config, registry: deviceRegistry, hostKey, enrollment: enrollmentService, checkpointPublicKey, requireRole });
@@ -1505,6 +1397,8 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     const request = parsed.data;
     if (request.backend === "cmux" && (request.transport === "headless" || request.protocol !== undefined))
       throw new ContentError("cmux does not support headless transport or protocol", 400);
+    if (request.backend === "cmux" && !isBuiltInProvider(request.provider))
+      throw new ContentError("cmux supports Claude and Codex sessions", 400);
     assertNoHandoff(request.projectId);
     if (request.workspace && runtimeSecurity(config.deployment).tenancy !== "single-tenant")
       return void res.status(403).json({ error: "Laptop execution requires an owner device key and a single-tenant host" });

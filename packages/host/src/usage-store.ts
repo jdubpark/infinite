@@ -1,7 +1,8 @@
 import type { SQLInputValue } from "node:sqlite";
 import type { EvidenceDb, EvidenceModule, EvidenceTx } from "./evidence/types.js";
 import type { TeamAssignment } from "./team-types.js";
-import { SESSION_PURPOSES, type Provider, type SessionPurpose } from "./types.js";
+import { isBuiltInProvider, SESSION_PURPOSES, type Provider, type SessionProvider, type SessionPurpose } from "./types.js";
+import { isCustomDriverId } from "./provider-registry.js";
 import type { UsageCoverage, UsageCoverageReason } from "./transcript-usage.js";
 import { usageRecordKey } from "./transcript-usage.js";
 import { USAGE_RECORD_PROVIDERS, type UsageRecord, type UsageTokens } from "./usage.js";
@@ -20,7 +21,7 @@ export function combineCoverage(parts: readonly { coverage: UsageCoverage; cover
 }
 export interface LedgerHeader {
   sessionId: string;
-  provider: Provider;
+  provider: SessionProvider;
   projectId: string;
   createdAt: string;
   lastActiveAt?: string;
@@ -38,7 +39,7 @@ export interface LedgerState extends LedgerCoverage {
 }
 export interface StoredSession extends LedgerState {
   sessionId: string;
-  provider: Provider;
+  provider: SessionProvider;
   projectId: string;
   createdAt: string;
   lastActiveAt?: string;
@@ -59,7 +60,6 @@ const OPAQUE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const REASON = /^[a-z][a-z0-9-]{0,39}$/;
 const CONFIG_ID = /^[0-9a-f]{64}$/;
 const ROLE = /^[a-z][a-z0-9-]{0,39}$/;
-const PROVIDERS: readonly string[] = ["claude", "codex", "grok", "opencode", "antigravity", "demo"];
 const RECORD_PROVIDERS: readonly string[] = USAGE_RECORD_PROVIDERS;
 const SOURCES: readonly string[] = ["requested", "reported", "unknown"];
 const COVERAGES: readonly string[] = ["none", "partial", "complete"];
@@ -212,7 +212,7 @@ export function writeSession(tx: EvidenceTx, header: LedgerHeader, state: Ledger
   const createdAt = isoTime(header.createdAt);
   const lastActiveAt = header.lastActiveAt === undefined ? null : isoTime(header.lastActiveAt);
   const team = header.team;
-  if (!opaque(header.sessionId) || typeof header.provider !== "string" || !PROVIDERS.includes(header.provider)) return false;
+  if (!opaque(header.sessionId) || typeof header.provider !== "string" || !(isBuiltInProvider(header.provider) || isCustomDriverId(header.provider))) return false;
   if (typeof header.projectId !== "string" || !createdAt || lastActiveAt === undefined) return false;
   if (team && (!opaque(team.runId) || !opaque(team.memberId) || !isCount(team.revision))) return false;
   if (header.profileId !== undefined && !opaque(header.profileId)) return false;
@@ -397,7 +397,7 @@ function whereDefined(conditions: Condition[]) {
 }
 
 type SessionFilter = {
-  sessionIds?: readonly string[]; projectId?: string; runId?: string; memberId?: string; provider?: Provider;
+  sessionIds?: readonly string[]; projectId?: string; runId?: string; memberId?: string; provider?: SessionProvider;
   taskId?: string; revision?: number; latestRecordAt?: boolean;
 };
 
@@ -421,7 +421,7 @@ export function readSessions(db: EvidenceDb, filter: SessionFilter = {}): Stored
     const optional = <K extends string>(key: K, value: unknown) => value === null || value === undefined ? {} : { [key]: value };
     return {
       sessionId: row.session_id as string,
-      provider: row.provider as Provider,
+      provider: row.provider as SessionProvider,
       projectId: projectName(db, row, projects),
       createdAt: row.created_at as string,
       ...optional("lastActiveAt", row.last_active_at),

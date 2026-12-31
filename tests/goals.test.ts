@@ -40,8 +40,7 @@ async function fixture(scenario: string, linear?: Awaited<ReturnType<typeof star
   ].join("\n"));
   git(source, "init", "--initial-branch=main"); git(source, "add", "features", "check.mjs");
   git(source, "-c", "user.name=Example Developer", "-c", "user.email=dev@example.invalid", "-c", "core.hooksPath=/dev/null", "commit", "-m", "Initial goal fixture");
-  const base = git(source, "rev-parse", "HEAD");
-  const apiKeyFile = join(root, "linear-key");
+  const base = git(source, "rev-parse", "HEAD"), apiKeyFile = join(root, "linear-key");
   if (linear) writeFileSync(apiKeyFile, linear.apiKey, { mode: 0o600 });
   let host: Host;
   const bootstrapGoal = scenario === "bootstrap-goal";

@@ -1,9 +1,9 @@
 import { isAbsolute } from "node:path";
-import type { Attention, Provider } from "@infinite/attention";
+import { isBuiltInProvider, type Attention, type Provider, type SessionProvider } from "@infinite/attention";
 import { z } from "zod";
 import type { CodeModeLevel } from "./code-mode.js";
 export type Role = "owner" | "controller" | "viewer";
-export type { Provider } from "@infinite/attention";
+export { isBuiltInProvider, type Provider, type SessionProvider } from "@infinite/attention";
 export interface PublicDeviceEntry {
   id: string;
   label: string;
@@ -213,6 +213,10 @@ export function resolveBootstrapExecutionIdentity(
   }
   return sessionExecutionIdentity(bootstrap.session);
 }
+export interface SwarmSessionAssignment {
+  runId: string;
+  role: "lane" | "reviewer";
+}
 export interface Session {
   purpose?: SessionPurpose;
   executionIdentity?: ExecutionIdentity;
@@ -222,6 +226,7 @@ export interface Session {
   id: string;
   managedBy?: { kind: "mission"; missionId: string; teamId?: string };
   team?: import("./team-types.js").TeamAssignment;
+  swarm?: SwarmSessionAssignment;
   teamModelProfile?: import("./team-types.js").TeamModelProfile;
   workspaceTrusted?: true;
   backend?: "infinite" | "cmux";
@@ -229,7 +234,7 @@ export interface Session {
   executionLocation?: "cloud" | "laptop";
   resumedFrom?: string;
   resumeNativeSession?: { id: string; source: "hook" | "protocol" };
-  provider: Provider;
+  provider: SessionProvider;
   title: string;
   generatedTitle?: true;
   projectId: string;
@@ -417,18 +422,23 @@ export function profileUsesSplitIdentity(
   return profile.appServerCommand !== undefined && isSplitIdentityCommand(profile.appServerCommand, profile.appServerArgs);
 }
 export function hostUsesSplitIdentity(
-  config: Pick<Config, "agents" | "teams">,
-  providers?: Iterable<Provider>,
+  config: Pick<Config, "agents" | "teams" | "customDrivers">,
+  providers?: Iterable<SessionProvider>,
 ): boolean {
   if (config.teams?.splitIdentity === true) return true;
+  const driverProfile = (provider: SessionProvider): Pick<AgentProfile, "command" | "args" | "appServerCommand" | "appServerArgs" | "splitIdentity"> | undefined => {
+    if (isBuiltInProvider(provider)) return config.agents[provider];
+    const custom = config.customDrivers && Object.hasOwn(config.customDrivers, provider) ? config.customDrivers[provider] : undefined;
+    return custom ? { command: custom.command, args: custom.args ?? [] } : undefined;
+  };
   const profiles = providers
-    ? [...providers].map(provider => config.agents[provider])
-    : Object.values(config.agents);
+    ? [...providers].map(driverProfile)
+    : [...Object.values(config.agents), ...Object.values(config.customDrivers ?? {}).map(custom => ({ command: custom.command, args: custom.args ?? [] }))];
   return profiles.some(profile => profileUsesSplitIdentity(profile));
 }
 export function missingTeamExecutionIdentity(
-  config: Pick<Config, "agents" | "teams">,
-  providers?: Iterable<Provider>,
+  config: Pick<Config, "agents" | "teams" | "customDrivers">,
+  providers?: Iterable<SessionProvider>,
   commandPrefix = config.teams?.commandPrefix,
 ): boolean {
   return !commandPrefix && hostUsesSplitIdentity(config, providers);
@@ -492,6 +502,7 @@ export interface Config {
   devices?: PublicDeviceEntry[];
   projects: Project[];
   agents: Partial<Record<Provider, AgentProfile>>;
+  customDrivers?: Record<string, import("./provider-registry.js").CustomDriverEntry>;
   environment: "local" | "cloud";
   enableDemo: boolean;
   maxSessions: number;

@@ -19,7 +19,7 @@ import type { PermissionDelivery } from "./evidence/permission-journal.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import type { AuditChainPort, PermissionAuditAction } from "./evidence/audit-chain.js";
 import type { AuditGate } from "./audit/types.js";
-import type { AgentProfile, Event, PermissionChannelView, Provider, Session } from "./types.js";
+import { isBuiltInProvider, type AgentProfile, type Event, type PermissionChannelView, type Session, type SessionProvider } from "./types.js";
 
 export const CHANNEL_SOCKET = "permission-channel.sock";
 export const channelSocketPath = (runDir: string) => join(runDir, CHANNEL_SOCKET);
@@ -112,6 +112,7 @@ function permissionRoot(session: Session): string {
 }
 
 export function headlessRequest(session: Session, call: ChannelCall, id: string, task: { title: string; text: string }): PermissionRequest {
+  if (!isBuiltInProvider(session.provider)) throw new Error("Custom drivers have no headless permission channel");
   const sessionRoot = permissionRoot(session);
   const input = call.toolInput;
   const action = headlessAction(call.toolName, input);
@@ -248,7 +249,8 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
     return { result: "ok" };
   }
 
-  admit(input: { provider: Provider; profile: AgentProfile; session: Pick<Session, "projectId" | "team">; hooks: boolean }): HeadlessAdmission | undefined {
+  admit(input: { provider: SessionProvider; profile: AgentProfile; session: Pick<Session, "projectId" | "team">; hooks: boolean }): HeadlessAdmission | undefined {
+    if (!isBuiltInProvider(input.provider)) return undefined;
     const shape = headlessLaunch(input.provider, input.profile, Boolean(input.session.team));
     if (!shape.headless) return undefined;
     const refuse = (reason: string): HeadlessAdmission => ({ record: { channel: false, reason, ...(shape.allowlist.length ? { allowlist: shape.allowlist } : {}) } });
@@ -410,6 +412,7 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
     const expected = Buffer.from(sign(this.options.key, request.sessionId));
     if (!timingSafeEqual(Buffer.from(request.token), expected)) throw new Error("unbound");
     const session = this.options.sessions.meta(request.sessionId).session;
+    if (!isBuiltInProvider(session.provider)) return { reply: { result: "not-served" } };
     if (request.op === "relay-publication") {
       if (session.id !== request.sessionId || session.team?.role !== "delivery" || session.runtime?.transport !== "sprite" ||
           Object.keys(request).length !== 5 || !["inspect", "create", "merge"].includes(request.action) ||
@@ -527,7 +530,7 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
           if (permit?.signal.aborted) return false;
           const now = this.options.sessions.meta(session.id).session;
           const again = headlessTask(now, this.options.teamTask);
-          return permissionRoot(now) === built.requester.sessionRoot && again?.text === task.text &&
+          return now.provider === session.provider && permissionRoot(now) === built.requester.sessionRoot && again?.text === task.text &&
             this.teamServed(session) && pipeline.applicable(outcome.decisionId, built);
         } catch { return false; }
       })();
@@ -617,7 +620,7 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
       const id = String(row.id);
       let session: Session;
       try { session = this.options.sessions.meta(id).session; } catch { continue; }
-      if (!session.headless) continue;
+      if (!isBuiltInProvider(session.provider) || !session.headless) continue;
       const view = row.permissionChannel as PermissionChannelView | undefined;
       if (!session.headless.channel) {
         sessions.push({

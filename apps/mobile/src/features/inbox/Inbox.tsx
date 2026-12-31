@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Alert, Pressable, RefreshControl, ScrollView, StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import { useIsFocused, useRouter } from "expo-router";
-import { PROVIDER_NAMES, groupSessions, type InboxGroup } from "@infinite/attention";
+import { groupSessions, type InboxGroup } from "@infinite/attention";
 import {
   api,
   connectionHost,
@@ -21,7 +21,7 @@ import { SearchField } from "../../components/SearchField";
 import { Glyph, StatusIcon } from "../../components/Icon";
 import { HaltBanner } from "../halt/HaltBanner";
 import { FuseBanner } from "../halt/FuseBanner";
-import { age, SESSION_KIND, SESSION_LABELS, type StatusKind } from "../../status";
+import { age, providerName, SESSION_KIND, SESSION_LABELS, type StatusKind } from "../../status";
 import { readingWidth, theme } from "../../theme";
 import { goalGroup, pendingApprovals, ROLE_NAMES, teamGroup, type ProductGoal, type TeamListItem } from "../teams/model";
 import { GoalList, listStyles, TeamList } from "../teams/RunLists";
@@ -112,15 +112,16 @@ export function Inbox({
   const needsList = !data || (showingRuns && !runs.data);
   const listStale = stale || (showingRuns && runs.stale);
   const all = data?.sessions ?? [];
-  const sessions = all.filter(session => !session.team);
-  const teamAgents = all.length - sessions.length;
+  const visible = all.filter(session => !session.swarm);
+  const sessions = visible.filter(session => !session.team);
+  const teamAgents = visible.filter(session => Boolean(session.team)).length;
   const now = Math.max(data?.at ?? 0, clock);
   const waiting = {
     sessions: sessions.filter(session => session.attention.state === "needs-you").length,
     teams: teams.filter(team => teamGroup(team, pendingApprovals(team, all).length) === "attention").length,
     goals: goals.filter(goal => goalGroup(goal) === "attention").length,
   };
-  const matches = (query.trim() ? all : sessions).filter(session => [session.title, session.id, PROVIDER_NAMES[session.provider]]
+  const matches = (query.trim() ? visible : sessions).filter(session => [session.title, session.id, providerName(session.provider)]
     .some(value => value.toLowerCase().includes(query.trim().toLowerCase())));
   const openWaiting = (target: InboxView) => {
     if (target === "sessions") {
@@ -193,7 +194,7 @@ export function Inbox({
                 {folded ? null : group.rows.map((row) => (
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={`Open ${row.reading?.title?.text ?? row.title}, ${PROVIDER_NAMES[row.provider]}, ${SESSION_LABELS[row.attention.state]}${row.attention.prompt?.destructive ? ", destructive prompt" : ""}${row.attention.state === "turn-finished" && row.reading?.waitingOnYou ? ", asks you" : ""}`}
+                    accessibilityLabel={`Open ${row.reading?.title?.text ?? row.title}, ${providerName(row.provider)}, ${SESSION_LABELS[row.attention.state]}${row.attention.prompt?.destructive ? ", destructive prompt" : ""}${row.attention.state === "turn-finished" && row.reading?.waitingOnYou ? ", asks you" : ""}`}
                     key={row.id}
                     onPress={() => router.push({ pathname: "/session/[id]", params: { id: row.id, machine: connectionKey(connection) } })}
                     style={({ pressed }) => [listStyles.row, pressed && listStyles.pressed]}
@@ -205,7 +206,7 @@ export function Inbox({
                         <Text style={listStyles.age}>{age(row.attention.since, now)}</Text>
                       </View>
                       <View style={listStyles.line}>
-                        <Avatar label={PROVIDER_NAMES[row.provider]} provider={row.provider} size={theme.size.avatarSmall} />
+                        <Avatar label={providerName(row.provider)} provider={row.provider} size={theme.size.avatarSmall} />
                         <Text style={[s.now, row.attention.state === "needs-you" && listStyles.attentionText]} numberOfLines={2}>
                           {row.team ? <Text style={s.role}>{ROLE_NAMES[row.team.role]}{teamTitles.has(row.team.runId) && !row.title.includes(teamTitles.get(row.team.runId)!) ? ` · ${teamTitles.get(row.team.runId)}` : ""} · </Text> : null}
                           {row.attention.state === "turn-finished" ? (row.reading?.now?.text ?? row.attention.now) || SESSION_LABELS[row.attention.state] : row.attention.now || SESSION_LABELS[row.attention.state]}

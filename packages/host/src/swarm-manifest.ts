@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { canonicalJson } from "./evidence/crypto.js";
-import { isOwnedPath, isScopedPath } from "./schema-primitives.js";
+import { isOwnedPathSegmentSafe, isScopedPath } from "./schema-primitives.js";
 
 const boundedText = (limit: number) => z.string().max(limit).regex(/\S/).refine(value => !value.includes("\0"));
 export const swarmTextSchema = boundedText(256);
@@ -11,7 +11,7 @@ export const gitObjectIdSchema = z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})
 export const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/i);
 const instant = z.iso.datetime({ offset: true }).refine(value => value.length <= 256);
 const safePath = boundedText(1024).refine(value => !value.split("/").some(part => part.toLowerCase() === ".git"));
-const file = safePath.refine(isOwnedPath);
+const file = safePath.refine(isOwnedPathSegmentSafe);
 const unique = (values: readonly string[]) => new Set(values).size === values.length;
 const paths = z.array(safePath.refine(isScopedPath)).refine(unique).readonly();
 const pin = z.strictObject({
@@ -46,6 +46,7 @@ const payloadSchema = z.strictObject({
     durationMs: z.number().nonnegative(),
     metrics: z.record(metric, z.number()).readonly(),
     verifiedAt: instant,
+    reviewStatus: z.enum(["passed", "failed", "skipped"]).optional(),
   }).readonly(),
   provenance: z.strictObject({
     authorProvider: swarmTextSchema,
@@ -99,7 +100,7 @@ function scopeIntact(manifest: ArtifactManifest): boolean {
 }
 
 function passed(manifest: ArtifactManifest): boolean {
-  return manifest.verification.status === "passed" && manifest.verification.exitCode === 0;
+  return manifest.verification.status === "passed" && manifest.verification.exitCode === 0 && manifest.verification.reviewStatus !== "failed";
 }
 
 export function verifyArtifactManifest(input: unknown, expected: ManifestExpectation): ManifestVerdict {

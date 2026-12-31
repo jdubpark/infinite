@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import type { Config } from "./types.js";
+import { isBuiltInProvider, type Config } from "./types.js";
 import type { Manager } from "./manager.js";
 import type { TeamService } from "./teams.js";
 import { handoffEnvelopeSchema, handoffObjective, handoffPathsOverlap, type HandoffPolicy, type HandoffRequest, type HandoffView } from "./handoff-types.js";
@@ -166,6 +166,7 @@ export class HandoffService {
       await this.assertProjectAlone?.(record.sessionId, record.projectId);
       if (this.teams.activeForProject(record.projectId)) throw new Error("Another team is active in this project.");
       if (realpathSync(record.policy.path) !== record.policy.path) throw new Error("The source repository path changed.");
+      if (!isBuiltInProvider(source.provider)) throw new Error("Handoff requires a built-in Claude or Codex session.");
       this.teams.assertHandoffPolicy(record.policy, source.provider);
       const objective = handoffObjective(record.policy, record.request);
       await cleanTeamCheckpoint(record.policy.path, record.request.checkpointHead, record.policy.commandPrefix);

@@ -7,7 +7,7 @@ import {
 } from "react-native";
 import { useEffect } from "react";
 import { useRouter } from "expo-router";
-import { PROVIDER_NAMES } from "@infinite/attention";
+import { providerName } from "../../status";
 import {
   api,
   connectionHost,
@@ -120,7 +120,7 @@ export function Terminal({
             <View style={s.titleBlock}>
               <Text style={s.title} accessibilityRole="header" numberOfLines={2}>{session.title}</Text>
               <Text style={s.small}>
-                {PROVIDER_NAMES[session.provider]} · {session.status}
+                {providerName(session.provider)} · {session.status}
               </Text>
               <Text style={s.small}>
                 {environment === "local" ? "Local host" : "Cloud host"} ·{" "}

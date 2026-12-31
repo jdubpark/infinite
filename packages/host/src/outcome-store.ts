@@ -2,17 +2,7 @@ import { OUTCOME_KINDS, upgradeOutcomeProjector } from "./outcome-events.js";
 import type { AssignmentTreatment } from "./outcome-attribution.js";
 import type { EvidenceStore } from "./evidence/store.js";
 import type { EvidenceDb, EvidenceModule, EvidenceTx } from "./evidence/types.js";
-import type {
-  Coverage,
-  Disposition,
-  Exclusion,
-  Flag,
-  LandingMethod,
-  Level,
-  RowState,
-  ScanGap,
-  ScanPoint,
-} from "./outcome-rules.js";
+import type { Coverage, Disposition, Exclusion, Flag, LandingMethod, Level, RowState, ScanGap, ScanPoint } from "./outcome-rules.js";
 import type { ReplacementCause, RunSummaryCounts } from "./run-events.js";
 import type { TeamTask } from "./team-types.js";
 import type { Identity, RoutingEvidenceRow } from "./routing-types.js";

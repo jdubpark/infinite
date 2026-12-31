@@ -10,7 +10,7 @@ import { ContentError } from "../session-content.js";
 import { hasActiveControl, StopRefusalBackoff } from "../stall-recovery.js";
 import { activeMember, activeTeamRun, type TeamKernel } from "../team-kernel.js";
 import type { TeamRun } from "../team-types.js";
-import { isEvalSession, type Bootstrap, type Session, type WorkerState } from "../types.js";
+import { isBuiltInProvider, isEvalSession, type Bootstrap, type Session, type WorkerState } from "../types.js";
 import { unseal, writeSealed } from "../vault.js";
 import { codexMember } from "./codex-profile.js";
 import { viewerScript } from "./codex-viewer-protocol.js";
@@ -37,7 +37,7 @@ function assigned(run: TeamRun | undefined, session: Session, haltReplay = false
   const { team, runtime } = session;
   const revisionOk = run !== undefined && (run.revision === team?.revision || (haltReplay && team !== undefined && team.revision <= run.revision));
   const statusOk = run !== undefined && (activeTeamRun(run.status) || (haltReplay && ["paused", "cancelled", "blocked"].includes(run.status)));
-  if (!team || runtime?.transport !== "sprite" || !run || run.id !== team.runId || !revisionOk ||
+  if (!isBuiltInProvider(session.provider) || !team || runtime?.transport !== "sprite" || !run || run.id !== team.runId || !revisionOk ||
       run.projectId !== session.projectId || run.replay || !statusOk ||
       session.provider === "codex" && !codexMember(run, team.role)) return;
   const member = run.members.find(item => item.memberId === team.memberId);
@@ -156,9 +156,9 @@ export class SpriteWorkerRecovery {
     const retry = new SpriteWorkerRetry(dir, manager.key, id);
     if (retry.waiting() || this.failedStops.isActive(id, Date.now())) return;
     const { session } = manager.meta(id);
-    const { team, runtime } = session;
+    const { team, runtime, provider } = session;
     const haltReplay = this.isHaltedSession(dir, id);
-    if (!team || runtime?.transport !== "sprite" || !assigned(this.host.records.get(team.runId)?.run, session, haltReplay)) return;
+    if (!isBuiltInProvider(provider) || !team || runtime?.transport !== "sprite" || !assigned(this.host.records.get(team.runId)?.run, session, haltReplay)) return;
     const file = join(dir, "status.sealed");
     const starts = new SpriteWorkerStarts(dir, manager.key, id, this.tracer);
     const { name } = runtime.sprite;
@@ -308,7 +308,7 @@ export class SpriteWorkerRecovery {
           }
           stage = "profile";
           const plan = prior ?? {
-            profile: spriteProfile(manager.config, session.provider, session.teamModelProfile).profile,
+            profile: spriteProfile(manager.config, provider, session.teamModelProfile).profile,
             hooks: manager.config.attention?.hooks ?? DEFAULT_HOOKS,
           };
           stage = "lookup";

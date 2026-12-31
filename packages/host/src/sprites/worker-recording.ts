@@ -8,7 +8,7 @@ import type { Terminal } from "@xterm/headless";
 import { memberEntryEnvelopeSchema, memberEntryId, type MemberEntryEnvelope } from "../evidence/member-entry.js";
 import type { TerminalSnapshots } from "../terminal-snapshot.js";
 import { terminalSizeFromEvent, type TerminalBarrier } from "../terminal-size.js";
-import { sessionRuntimeSchema, type Bootstrap, type Event, type WorkerState } from "../types.js";
+import { isBuiltInProvider, sessionRuntimeSchema, type Bootstrap, type Event, type WorkerState } from "../types.js";
 import { readEvents, unseal, type Journal } from "../vault.js";
 import { CodexReviewLink } from "./codex-link.js";
 import { requireReviewModel } from "./codex-profile.js";
@@ -27,7 +27,7 @@ type Saved = WorkerState & { spriteJournalSeq?: number };
 function previousStatus({ session, sprite }: Bootstrap, dir: string, journal: Journal) {
   const saved = unseal<Saved>(journal.key, `${session.id}:status`, readFileSync(join(dir, "status.sealed"), "utf8"));
   const runtime = sessionRuntimeSchema.parse(saved.runtime);
-  if (!sprite || !session.team || !SPRITE_MEMBER_PROVIDERS.some(provider => provider === session.provider) ||
+  if (!sprite || !session.team || !isBuiltInProvider(session.provider) || !SPRITE_MEMBER_PROVIDERS.some(provider => provider === session.provider) ||
       runtime.transport !== "sprite" || !isDeepStrictEqual(runtime, session.runtime) ||
       runtime.sprite.name !== sprite.name || sprite.dir !== runnerDirectory(session.team.memberId) ||
       !["starting", "running", "recording-error", "unavailable"].includes(saved.status) || saved.exitCode !== undefined || saved.pid !== undefined ||
@@ -181,7 +181,7 @@ interface RecordingHost {
 
 export async function attachSprite(config: Bootstrap, host: RecordingHost) {
   const { sprite, stateDir, session } = config;
-  if (!sprite || !session.team) throw new Error("Missing Sprite member bootstrap");
+  if (!sprite || !session.team || !isBuiltInProvider(session.provider)) throw new Error("Missing Sprite member bootstrap");
   const { journal, terminalBarrier, recovery } = host;
   const key = journal.key;
   let disconnected = recovery?.replay.from ?? Date.now();

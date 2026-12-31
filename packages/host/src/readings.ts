@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { choice, noul } from "@typesafe-ai/sdk";
 import type { Questions, RequestOptions, SystemOneRequest, SystemOneResult } from "@typesafe-ai/sdk";
 import { firstSentence } from "@infinite/attention";
-import type { Attention, Provider } from "@infinite/attention";
+import type { Attention, SessionProvider } from "@infinite/attention";
 import { ROUTE_INPUT_LIMIT, type RouteReading } from "./intake-route.js";
 import type { Summarizer } from "./summary.js";
 import type { Manager } from "./manager.js";
@@ -16,7 +16,7 @@ export type SessionReading = {
   waitingOnYou?: boolean;
   title?: { text: string; source: "first-line" | "jev-first-line" | "writer"; model?: string };
 };
-export type ReadingRow = { id: string; title: string; provider: Provider; attention: Attention; reading?: SessionReading; backend?: string };
+export type ReadingRow = { id: string; title: string; provider: SessionProvider; attention: Attention; reading?: SessionReading; backend?: string };
 type LatestRow = { backend?: string; state: Attention["state"]; lastMessageHash: string; lastMessageLength: number };
 type LatestSession = { defaultTitle: boolean; promptLine: string; promptLineLength: number; promptHash?: string };
 type Key = "now" | "title";

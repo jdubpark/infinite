@@ -1,4 +1,4 @@
-import { PROVIDER_NAMES, type Attention, type Prompt, type Provider } from "@infinite/attention";
+import { isBuiltInProvider, PROVIDER_NAMES, type Attention, type Prompt, type SessionProvider } from "@infinite/attention";
 import { publicAttention, type Manager } from "./manager.js";
 import type { PushMessage, PushSender, PushStore, PushTarget } from "./push.js";
 import type { FuseService, FuseInterrupt } from "./fuse/service.js";
@@ -14,7 +14,8 @@ const fuseSubject = (projectId: string | undefined) =>
   projectId === undefined ? "host" : projectId.length <= 40 ? projectId : createHash("sha256").update(projectId, "utf8").digest("hex").slice(0, 32);
 
 type Row = {
-  id: string; title: string; provider: Provider; attention: Attention; reading?: { now?: { text: string } }; purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity;
+  id: string; title: string; provider: SessionProvider; attention: Attention; reading?: { now?: { text: string } }; purpose?: SessionPurpose; executionIdentity?: ExecutionIdentity;
+  swarm?: { runId: string; role: "lane" | "reviewer" };
   permissionChannel?: { waiting?: { interruptClass: string }; notice?: { id: string; interruptClass?: string } };
   permissionNotice?: true;
 };
@@ -107,7 +108,7 @@ export class Notifier {
   async tick() {
     const due: Row[] = [];
     try {
-      const rows = ((await this.manager.list({ includeFullMessage: true })) as unknown as Row[]).filter(row => !isEvalSession(row));
+      const rows = ((await this.manager.list({ includeFullMessage: true })) as unknown as Row[]).filter(row => !isEvalSession(row) && !row.swarm);
       const now = Date.now();
       const redact = (row: Row): Row => ({ ...row, attention: publicAttention(row.attention) });
       for (const row of rows) {
@@ -376,7 +377,7 @@ export class Notifier {
     return due;
   }
   private message(row: Row, to: string) {
-    const name = PROVIDER_NAMES[row.provider] ?? row.provider;
+    const name = isBuiltInProvider(row.provider) ? PROVIDER_NAMES[row.provider] : row.provider;
     const channel = row.permissionChannel;
     if (row.permissionNotice) {
       const named = channel?.notice?.interruptClass ? ` (${channel.notice.interruptClass})` : "";

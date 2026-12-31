@@ -367,7 +367,7 @@ export class HeadlessPermissionChannel implements PermissionHeadlessChannel {
   }
 
   async listen(): Promise<void> {
-    if (this.closed) return;
+    this.closed = false;
     const gen = ++this.listenGeneration;
     const primary = this.primarySocketPath();
     const paths = [primary, ...this.migrationSocketPaths(primary)];

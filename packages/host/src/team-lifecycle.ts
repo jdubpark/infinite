@@ -6,7 +6,7 @@ import type { LinearService } from "./linear.js";
 import { TeamError } from "./team-workspace.js";
 import { putSealedReceipt, sealedReceiptDigest } from "./operation-receipt-helpers.js";
 import { HALT_CENSUS_MS, stopFenceLifted, type CommandFence, type TakenCensus } from "./team-command-fence.js";
-import { activeMember, commitId, digest, filesystemEntryExists, hasQueuedAnswer, heldStage, ownerDeliveryRoute, teamRunDirectory, timestamp, type TeamKernel } from "./team-kernel.js";
+import { activeMember, commitId, digest, filesystemEntryExists, hasQueuedAnswer, heldStage, nextDeliveryReason, ownerDeliveryRoute, teamRunDirectory, timestamp, waitingDelivery, type TeamKernel } from "./team-kernel.js";
 import { heldWaiting } from "./team-mutations.js";
 import { completedChecks } from "./team-operations.js";
 import type { TeamIntent } from "./team-intent.js";
@@ -19,6 +19,8 @@ export const receiptDigest = <T extends object>(value: T & { source?: SteeringSo
   return digest({ ...body, ...(by && by !== "coordinator" ? { by } : {}),
     ...(typeof source === "object" ? { source: { kind: source.kind, id: source.id } } : {}) });
 };
+const resumedWhere = (stored: Stored, inPlace: TeamRun["status"] | undefined) => !inPlace ? "with a fresh plan" : waitingDelivery(stored) ? "where its next delivery agent waited"
+  : inPlace === "needs-input" ? "where it waited for input" : "with its queued member";
 export function validVerificationRecovery(stored: Stored) {
   const { run, pending, verificationRecovery } = stored;
   const head = run.headCommit;
@@ -112,7 +114,7 @@ export class TeamLifecycle {
       if (action === "resume") { const refusal = this.resumeRefusal(stored, verificationRecovery); if (refusal) throw refusal; }
       if (action === "resume" && verificationRecovery) return this.host.resumeVerificationRecovery(stored, body, verificationRecovery);
       const recheck = action === "resume" && this.host.failedChecksReplaced(stored);
-      const inPlace = recheck ? "verifying" : heldStage(stored, member => this.unlaunchedMember(member)), inPlaceWaited = inPlace === "needs-input";
+      const inPlace = recheck ? "verifying" : heldStage(stored, member => this.unlaunchedMember(member)), by = body.source ? ` by ${inputSourceLabel(body.source)}` : "";
       const receipt = this.host.admit(stored, action, body);
       if (!receipt) return this.host.view(stored);
       const record = () => this.host.recordReceipt(stored, body.requestId, receipt, action);
@@ -121,8 +123,10 @@ export class TeamLifecycle {
         this.host.fence.lift(stored);
         if (recheck) Object.assign(run, { round: run.round + 1, blockCode: undefined });
         await this.host.resumeRun(stored, inPlace, record);
-        this.host.event(stored, `Team ${recheck ? "resumed to run the changed checks on the same commit" : inPlace ? inPlaceWaited ? "resumed where it waited for input" : "resumed with its queued member" : "resumed with a fresh plan"}${body.source ? ` by ${inputSourceLabel(body.source)}` : ""}.`); this.host.save(stored);
-      } else { record(); await this.host.stopRun(stored, action, undefined, body.source, `Team ${action === "pause" ? "paused" : "cancelled"}${body.source ? ` by ${inputSourceLabel(body.source)}` : ""}.`); }
+        this.host.event(stored, `Team resumed ${recheck ? "to run the changed checks on the same commit" : resumedWhere(stored, inPlace)}${by}.`); this.host.save(stored);
+      } else if (action === "pause" && waitingDelivery(stored) && this.waitsWithNothingInFlight(stored)) {
+        record(); await this.haltStop(stored, { reason: `${body.source ? inputSourceLabel(body.source) : "The owner"} paused this run.` });
+      } else { record(); await this.host.stopRun(stored, action, undefined, body.source, `Team ${action === "pause" ? "paused" : "cancelled"}${by}.`); }
       return this.host.view(stored);
     });
   }
@@ -150,7 +154,7 @@ export class TeamLifecycle {
     const run = stored.run;
     if (!inPlace) await this.host.invalidatePermissionDecisions(stored, "A resume started before the permission request could be answered.");
     record?.();
-    if (inPlace) { run.status = inPlace; run.reason = undefined; return; }
+    if (inPlace) { run.status = inPlace; run.reason = waitingDelivery(stored) && nextDeliveryReason; return; }
     run.revision++; run.tasks = []; run.review = undefined; run.round = 0; stored.checkHead = undefined;
     this.host.emit(stored, "run.revision-advanced", [run.revision], {}, { cause: "resume", fromRevision: run.revision - 1, baseChanged: false });
     run.brief = undefined; run.noChange = undefined;
@@ -174,16 +178,17 @@ export class TeamLifecycle {
   }
   unlaunchedMember(member: TeamMember) { try { return member.status === "queued" && !this.host.hasLaunch(member); } catch { return false; } }
   waitsWithNothingInFlight(stored: Stored) {
-    const run = stored.run;
-    return (run.status === "needs-input" || hasQueuedAnswer(stored)) && !stored.halt && !stored.pending && !this.host.commands.has(run.id) &&
-      !run.members.some(member => activeMember(member) && member.role !== "permission-coordinator" && !this.unlaunchedMember(member));
+    const run = stored.run, delivery = waitingDelivery(stored);
+    return (run.status === "needs-input" || hasQueuedAnswer(stored) || delivery !== undefined) && !stored.halt && !stored.pending && !this.host.commands.has(run.id) &&
+      !run.members.some(member => member !== delivery && activeMember(member) && member.role !== "permission-coordinator" && !this.unlaunchedMember(member));
   }
-  async haltStop(stored: Stored, mark: { haltId: string; reason: string }) {
+  async haltStop(stored: Stored, mark: { haltId?: string; reason: string }) {
     const run = stored.run;
     if (this.waitsWithNothingInFlight(stored)) {
       const answeredQueued = run.status !== "needs-input";
-      stored.ownerHalt = { ...mark, waiting: true, resumeStage: run.status }; run.status = "paused"; run.reason = mark.reason;
-      this.host.event(stored, answeredQueued
+      stored.ownerHalt = { ...mark, waiting: true, resumeStage: heldStage(stored) ?? run.status }; run.status = "paused"; run.reason = mark.reason;
+      this.host.event(stored, waitingDelivery(stored)
+        ? `Team paused before its next delivery agent started: ${mark.reason} That agent can start after the run resumes.` : answeredQueued
         ? `Team paused before its queued member started: ${mark.reason} The answer is kept; the member starts after the release.`
         : `Team paused where it waits for input: ${mark.reason} Its questions stay open; an answer is kept until it resumes.`);
       await this.host.invalidatePermissionDecisions(stored, "The team was paused before the permission request could be answered.");
@@ -197,10 +202,10 @@ export class TeamLifecycle {
   }
   async haltResumeRun(stored: Stored) {
     this.host.fence.lift(stored);
-    const inPlace = heldStage(stored, member => this.unlaunchedMember(member)), waited = inPlace === "needs-input";
+    const inPlace = heldStage(stored, member => this.unlaunchedMember(member));
     await this.host.resumeRun(stored, inPlace);
     stored.ownerHalt = undefined;
-    this.host.event(stored, inPlace ? waited ? "Team resumed where it waited for input: the owner released the halt." : "Team resumed with its queued member: the owner released the halt." : "Team resumed with a fresh plan: the owner released the halt.");
+    this.host.event(stored, `Team resumed ${resumedWhere(stored, inPlace)}: the owner released the halt.`);
     this.host.save(stored);
   }
   haltPause(mark: HaltMark, covers: HaltCovers): Promise<HaltOutcome[]> {

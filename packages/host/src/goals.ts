@@ -779,7 +779,7 @@ export class GoalService {
         if (team.status === "paused") { goal.status = "paused"; goal.reason = "The active team was paused."; }
         else { goal.status = team.status === "needs-input" ? "needs-input" : "running"; goal.reason = team.reason; }
       } else if (goal.status === "paused" && goal.reason === stoppingReason && !stored.control && team.status === "paused"
-        && team.members.every(member => ["stopped", "waiting"].includes(member.status))) {
+        && (team.held || team.members.every(member => ["stopped", "waiting"].includes(member.status)))) {
         goal.reason = ownerStopReason.pause;
       }
       this.save(stored);

@@ -36,8 +36,19 @@ export function hasQueuedAnswer(stored: Stored) {
   });
 }
 
+export const nextDeliveryReason = "The host starts the next delivery agent by itself when its audit gate is open and the reviewed head is published. See `infinite audit status`.";
+export function waitingDelivery({ run, halt, deliveryAttempt }: Stored) {
+  const member = halt ? undefined : run.members.find(item => item.memberId === deliveryAttempt?.memberId);
+  const unused = member?.report?.kind === "delivery-reconciliation" ? member.status === "reported" && member.exitConfirmedAt
+    : member?.report?.kind === "blocked" && run.recovery?.status === "stopping";
+  return unused ? member : undefined;
+}
+
 export function heldStage(stored: Stored, unlaunched?: (member: TeamMember) => boolean) {
-  if (stored.run.status !== "paused" || !stored.ownerHalt?.waiting) return undefined;
+  if (stored.run.status !== "paused") return undefined;
+  const delivery = waitingDelivery(stored);
+  if (delivery) return delivery.status === "reported" ? "delivering" : "planning";
+  if (!stored.ownerHalt?.waiting) return undefined;
   if (stored.ownerHalt.resumeStage) return stored.ownerHalt.resumeStage;
   if (!unlaunched) return "needs-input";
   const { run } = stored, decisions = run.decisions.filter(item => item.revision === run.revision);

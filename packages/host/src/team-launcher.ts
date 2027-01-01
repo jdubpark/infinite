@@ -39,7 +39,7 @@ import { writeFencedLaunchContext } from "./authority/team-launch-fence.js";
 import { hostProcesses, type ProcessTable, type ProcessWitness } from "./process-census.js";
 import { isReadOnlyPinnedScoutProvider, isRenamedReadBase, isSharedReadWorkspace, prepareSharedReadWorkspace, sharedReadStagingPath } from "./scout-workspace.js";
 import { LaunchHeldError } from "./host-load.js";
-import { assignment, canReuseMemberPrompt, ownerDeliveryRoute, permissionCoordinatorDecision, teamRunDirectory, timestamp, type TeamKernel } from "./team-kernel.js";
+import { assignment, canReuseMemberPrompt, openGoalDelivery, ownerDeliveryRoute, permissionCoordinatorDecision, teamRunDirectory, timestamp, type TeamKernel } from "./team-kernel.js";
 import { applyLaunchHoldReason, commitProviderLimitSwitch, evaluateLaunchAdmission, evaluateLaunchAdmissionAsync, isDeferredWorkerMember, limitFallbackEligibility, resolveLaunchHoldReason, resolveProviderLimitLaunch, retargetForFallback, roleRoutingOptions } from "./team-diagnostics.js";
 import type { TeamReviewFeedback } from "./team-review-feedback.js";
 import type { TeamIntent } from "./team-intent.js";
@@ -332,7 +332,7 @@ export class TeamLauncher {
       }
       decision = { action: "replace", editing: false };
     }
-    if (decision.action === "block") { if (decision.code === "goal-deadline" && (run.goal || run.handoff)) run.stopReason = "deadline"; if (decision.code === "team-attempt-limit" && (run.goal || run.handoff)) run.stopReason = "member-limit"; return this.host.block(stored, new TeamError(409, decision.code, decision.message + (decision.code === "delivery-reconciliation-required" ? ownerDeliveryRoute(run, " Two minutes after the agent's end,") : ""))); }
+    if (decision.action === "block") { if (decision.code === "goal-deadline" && (run.goal || run.handoff) && !openGoalDelivery(stored)) run.stopReason = "deadline"; if (decision.code === "team-attempt-limit" && (run.goal || run.handoff)) run.stopReason = "member-limit"; return this.host.block(stored, new TeamError(409, decision.code, decision.message + (decision.code === "delivery-reconciliation-required" ? ownerDeliveryRoute(run, " Two minutes after the agent's end,") : ""))); }
     if (decision.action !== "replace") { if (decision.action !== "wait") this.host.save(stored); return; }
     const task = member.role === "implementer" ? run.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId) : undefined;
     const scout = member.role === "scout" ? (run.discovery?.tasks.find(item => item.id === member.taskId && item.memberId === member.memberId) ?? (member.taskId ? this.host.readPool.findScoutTask(stored, member.taskId) : undefined)) : undefined;

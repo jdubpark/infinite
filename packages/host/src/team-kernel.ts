@@ -91,7 +91,9 @@ export const activeTeamRun = (status: string) => !inactiveTeamStatuses.has(statu
 export const automaticRecoveryLimit = 2;
 export const deliveredAtRevision = (run: Pick<TeamRun, "pullRequest" | "revision">) => run.pullRequest?.revision === run.revision;
 export const ownerDeliveryRoute = (run: TeamRun, lead: string) => run.goal && (run.status !== "paused" || run.relayApplied) || run.missionId || run.handoff || run.workspaceRemovedAt || run.stopReason || run.members.length >= Math.min(60, memberLimit(run)) || run.pullRequest && !run.pullRequest.branch ? ""
-  : `${lead} \`infinite ${run.goal ? `goal resume ${run.goal.id}` : `team reconcile-delivery ${run.id}`} "TEXT"\` starts another delivery agent, which inspects the branch and the pull request first.`;
+  : `${lead} \`infinite ${run.goal ? `goal resume ${run.goal.id}` : `team reconcile-delivery ${run.id}`} "TEXT"\` starts another delivery agent, which inspects the branch and the pull request first.${run.goal ? ` After the goal's time limit, \`infinite goal extend ${run.goal.id} MINUTES\` comes before it.` : ""}`;
+export const openGoalDelivery = ({ run, deliveryAttempt }: Stored) => Boolean(run.goal && deliveryAttempt);
+export const recordsGoalDelivery = (stored: Stored) => openGoalDelivery(stored) && stored.pending?.kind === "result" && stored.pending.source?.memberId === stored.deliveryAttempt!.memberId;
 export const recoveriesUsed = (run: Pick<TeamRun, "deliveryRecovery" | "recovery" | "deliveryRecoveryAttempts">) =>
   Math.max(run.deliveryRecovery?.attempts ?? 0, run.recovery?.attempts ?? 0, run.deliveryRecoveryAttempts ?? 0);
 export const livePermissionRecoveryStatuses = new Set(["expanding", "diagnosing", "reviewing-evidence"]);

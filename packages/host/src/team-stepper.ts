@@ -15,7 +15,7 @@ import { TeamError, assertMemberReadOnly } from "./team-workspace.js";
 import { commandStopReasons, stopFenced } from "./team-command-fence.js";
 import { HOST_LOAD_REASON_PREFIX } from "./host-load.js";
 import { permissionEvidenceHash } from "./team-permissions.js";
-import { activeMember, answerFeedback, assignment, canReuseMemberPrompt, damagedReadStateReason, livePermissionRecoveryStatuses, permissionCoordinatorDecision, terminalPermissionCoordinator, timestamp, waitingDelivery, type TeamKernel } from "./team-kernel.js";
+import { activeMember, answerFeedback, assignment, canReuseMemberPrompt, damagedReadStateReason, livePermissionRecoveryStatuses, permissionCoordinatorDecision, recordsGoalDelivery, terminalPermissionCoordinator, timestamp, waitingDelivery, type TeamKernel } from "./team-kernel.js";
 import { expireQueuedPermissionReview, isBenignFenceError, isBenignStopError, type TeamDiagnostics } from "./team-diagnostics.js";
 import type { TeamReviewFeedback } from "./team-review-feedback.js";
 import { missingDeliveryReportReason, recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
@@ -205,7 +205,7 @@ export class TeamStepper {
       }
       if (!stored.halt && !["paused", "cancelled", "blocked", "ready-for-review", "merged", "no-change"].includes(run.status)) {
         assertTeamExecutionIdentity(this.host.config, run);
-        this.host.assertBudget(run);
+        if (!recordsGoalDelivery(stored)) this.host.assertBudget(run);
       }
       if (stored.halt) {
         let all = true;

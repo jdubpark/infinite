@@ -13,6 +13,7 @@ import { createIntakeAudienceGuard } from "../packages/host/src/intake-audience.
 import type { ProjectGroup } from "../packages/host/src/project-group-types.js";
 import { writeSealed } from "../packages/host/src/vault.js";
 import type { Project } from "../packages/host/src/types.js";
+import { beginSave, canSave, checkBeforeSave, edit, openEditor } from "../apps/mobile/src/features/session/contextModel.ts";
 import { startHost } from "./helpers.js";
 
 test("project context and links bind to the verified company and repository once per operation", async t => {
@@ -292,7 +293,7 @@ test("project context is isolated, linked explicitly in one direction, and revok
   } finally { await host.stop(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test("HTTP and Manager withhold same-path context after owner GitHub re-enrollment", { timeout: 30000 }, async () => {
+test("HTTP and Manager withhold same-path context after owner GitHub re-enrollment until the owner reviews it on the phone", { timeout: 30000 }, async () => {
   const host = await startHost();
   const configFile = join(host.root, "config.json"), contextMarker = "original repository owner note";
   const request = () => ({ requestId: randomUUID(), provider: "demo", projectId: "rehearsal", title: "Repository review", prompt: "Inspect this repository" });
@@ -331,11 +332,24 @@ test("HTTP and Manager withhold same-path context after owner GitHub re-enrollme
     const stale = await save({ text: "written for the original repository", expectedVersion: visible.body.version, expectedBindingId: bindingId });
     assert.equal(stale.status, 409, "the version alone does not prove which repository the text is for");
     assert.equal(readFileSync(file, "utf8"), sealed);
-    const blockedLaunch = await host.fetchApi("/sessions", "owner", request());
+    const refused = request(), blockedLaunch = await host.fetchApi("/sessions", "owner", refused);
     assert.equal(blockedLaunch.status, 409, "Manager refuses to construct a worker launch with stale context");
     assert.doesNotMatch(JSON.stringify(blockedLaunch.body), new RegExp(contextMarker));
     const sessions = await host.fetchApi("/sessions");
     assert.deepEqual(sessions.body.sessions.map((session: any) => session.id), [launchedId], "the rejected request creates no worker session");
+
+    const review = openEditor(visible.body);
+    assert.equal(review.draft, "");
+    assert.equal(canSave(review, true), true, "the phone can save empty text for the new repository");
+    const { state, body } = beginSave(review);
+    assert.equal(checkBeforeSave(state, (await host.fetchApi("/projects/rehearsal/context")).body).saving, true);
+    const emptied = await save(body);
+    assert.equal(emptied.status, 200, JSON.stringify(emptied.body));
+    const retried = await host.fetchApi("/sessions", "owner", refused);
+    assert.deepEqual([retried.status, retried.body.context], [201, ""], "the refused request starts a session after the review");
+    const written = await save(beginSave(edit(openEditor(emptied.body), "replacement repository note")).body);
+    assert.equal(written.status, 200, JSON.stringify(written.body));
+    assert.equal((await host.fetchApi("/sessions", "owner", request())).body.context, "replacement repository note");
   } finally { await host.stop(); }
 });
 

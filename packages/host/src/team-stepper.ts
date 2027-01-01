@@ -38,7 +38,7 @@ export type StepperHost = Pick<TeamKernel, "records" | "manager" | "config" | "c
   readonly replays: Pick<TeamReplay, "judgeStep" | "step" | "end">;
   readonly intentChecks: Pick<TeamIntent, "failed" | "step" | "settleReads">;
   readonly verdicts: Pick<TeamVerdicts, "recover" | "failed" | "step" | "reviewed">;
-  readonly memberWork: Pick<SpriteMemberWork, "collect"> & Partial<Pick<SpriteMemberWork, "syncWatchdog" | "tripIdleBreaker" | "launchHeld" | "unattachedSpriteActive">>;
+  readonly memberWork: Pick<SpriteMemberWork, "collect"> & Partial<Pick<SpriteMemberWork, "holdsReport" | "syncWatchdog" | "tripIdleBreaker" | "launchHeld" | "unattachedSpriteActive">>;
   readonly readPool: TeamReadPool;
   readonly searchRuntime: Pick<TeamSearchRuntime, "onTick" | "onMemberLeft" | "findMemberSearch" | "dispatchEvent" | "onMemberResult" | "resumeSelection" | "beforeFinalChecks">;
   readonly reviewFeedback: Pick<TeamReviewFeedback, "ensureLegacyPullRequestBranch">;
@@ -610,7 +610,7 @@ export class TeamStepper {
             });
           }
         }
-        if (!trackingReady) { member.status = "reported"; member.exitConfirmedAt ??= timestamp(); this.host.save(stored); continue; }
+        if (!trackingReady || member.sprite?.name && this.host.memberWork.holdsReport?.(stored, member)) { member.status = "reported"; member.exitConfirmedAt ??= timestamp(); this.host.save(stored); continue; }
         if (live && member.report?.kind === "result") {
           member.exitConfirmedAt ??= timestamp();
           if (this.host.searchRuntime.onMemberResult(stored, member)) continue;
@@ -629,7 +629,7 @@ export class TeamStepper {
           const position = run.tasks.findIndex(task => task.id === member.taskId);
           if (run.tasks.slice(0, position).some(task => task.status !== "integrated")) { member.status = "reported"; member.exitConfirmedAt ??= timestamp(); this.host.save(stored); continue; }
         }
-        if (member.report?.kind === "question" || member.report?.kind === "blocked") await this.host.memberWork.collect(stored, member);
+        if (member.report?.kind === "question" || member.report?.kind === "blocked") await this.host.memberWork.collect(stored, member, undefined, true);
         this.host.consume(stored, member);
         if (stored.halt || run.status === "blocked" || run.status === "no-change") return;
       }

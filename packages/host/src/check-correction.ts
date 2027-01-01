@@ -26,7 +26,8 @@ export function recordCheckCorrection(active: readonly Stored[], changed: string
 
 export function failedChecksReplaced({ run, checkHead }: Stored, commands: TeamConsumer["verificationCommands"]): boolean {
   if (run.status !== "blocked" || run.goal || run.missionId || checkHead === run.headCommit || run.blockCode !== "repair-limit" && run.blockCode !== "repeated-check-failure") return false;
-  const attempt = run.checks.filter(check => check.revision === run.revision && check.round === run.round && check.headCommit === run.headCommit);
+  const since = run.verificationReconciliations?.filter(item => item.revision === run.revision && item.round === run.round).at(-1)?.at ?? "";
+  const attempt = run.checks.filter(check => check.revision === run.revision && check.round === run.round && check.headCommit === run.headCommit && check.startedAt >= since);
   const listed = (entry: ReturnType<typeof commands>[number]) => [entry.phase, entry.command];
   return attempt.at(-1)?.status === "failed" && !isDeepStrictEqual(attempt.map(listed), commands(run).slice(0, attempt.length).map(listed));
 }

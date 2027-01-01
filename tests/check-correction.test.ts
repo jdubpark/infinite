@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import type { Manager } from "../packages/host/src/manager.js";
 import { type CensusResult, hostProcesses } from "../packages/host/src/process-census.js";
 import type { HandoffPolicy } from "../packages/host/src/handoff-types.js";
-import type { TeamProject, TeamView } from "../packages/host/src/team-types.js";
+import type { TeamCheck, TeamProject, TeamView } from "../packages/host/src/team-types.js";
 import { TeamError, TeamService } from "../packages/host/src/teams.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { hostEntryArgs, waitFor } from "./helpers.js";
@@ -137,4 +137,21 @@ test("a handoff run keeps the commands that it recorded when it started, and eve
     f.config.projects[0]!.team = { ...f.config.projects[0]!.team, handoff: "off" };
     assert.throws(() => (teams as unknown as { assertBudget(run: unknown): void }).assertBudget(run), changed);
   } finally { await teams.close(); f.close(); }
+});
+
+test("a retry of an interrupted check in the same round does not make an unchanged list look changed", async () => {
+  const f = schedulerFixture(), at = (minute: number) => `2026-11-02T00:${String(minute).padStart(2, "0")}:00.000Z`, lint = { command: "npm", args: ["run", "lint"] }, unit = { command: "npm", args: ["test"] };
+  const row = (command: typeof lint, status: "passed" | "failed" | "interrupted", minute: number): TeamCheck => ({ command, status, headCommit: f.run.baseCommit, startedAt: at(minute), finishedAt: at(minute), output: "", revision: 1, round: 0 }) as TeamCheck;
+  f.config.projects[0]!.team = { checks: [lint, unit] };
+  Object.assign(f.run, { status: "blocked", blockCode: "repeated-check-failure", reason: "The same required verification command failed again.", headCommit: f.run.baseCommit, members: [],
+    checks: [row(lint, "passed", 1), row(unit, "interrupted", 2), row(lint, "passed", 4), row(unit, "failed", 5)],
+    verificationReconciliations: [{ requestId: randomUUID(), pendingId: randomUUID(), revision: 1, round: 0, headCommit: f.run.baseCommit, interruptedChecks: 1, attestation: "The check stopped.", at: at(3) }] });
+  f.writeTeam();
+  const teams = f.openTeam();
+  try {
+    assert.equal(teams.get(f.run.id).resumable, false);
+    f.config.projects[0]!.team = { checks: [lint, { command: "npm", args: ["run", "unit"] }] };
+    teams.checksCorrected("fixture", "checks");
+    assert.equal(teams.get(f.run.id).resumable, true);
+  } finally { f.close(); }
 });

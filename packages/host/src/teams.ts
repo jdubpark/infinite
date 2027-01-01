@@ -692,8 +692,8 @@ export class TeamService {
     this.searchRuntime.close();
     this.objectiveTests.close();
     this.permissions.removeAgentSource?.();
-    while (this.activeTicks.size > 0) await Promise.allSettled([...this.activeTicks]);
-    await Promise.allSettled([reviewFeedback, this.queues.drain(), ...this.retention.retiringSprites.values()]);
+    while (this.activeTicks.size > 0) await Promise.allSettled([...this.activeTicks, this.memberWork.drain()]);
+    await Promise.allSettled([reviewFeedback, this.queues.drain(), this.memberWork.drain(), ...this.retention.retiringSprites.values()]);
     await this.memberWork.drain();
   }
   async idle() {

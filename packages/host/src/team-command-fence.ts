@@ -28,7 +28,7 @@ type Fenced = {
 export const preparesAgent = (pending: Fenced["pending"]) => pending?.kind === "member" && pending.source?.role !== "permission-coordinator";
 
 function failedPreparation({ pending }: Fenced) {
-  return preparesAgent(pending) && ["workspace-operation-failed", "team-setup-failed", "command-stop-unconfirmed"].includes(pending.failure?.code ?? "");
+  return preparesAgent(pending) && ["preparation-interrupted", "workspace-operation-failed", "team-setup-failed", "command-stop-unconfirmed"].includes(pending.failure?.code ?? "");
 }
 
 export function stopFenced(stored: Fenced) {

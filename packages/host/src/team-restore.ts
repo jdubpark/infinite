@@ -378,7 +378,7 @@ export class TeamRestore {
       }
       if (stored.pending) {
         stored.run.checks = stored.run.checks.map(check => check.status === "running" ? { ...check, status: "interrupted", finishedAt: timestamp() } : check);
-        const pending = stored.pending, run = stored.run, interruptedInFlight = !pending.failure;
+        const pending = stored.pending, run = stored.run, interruptedInFlight = !pending.failure || pending.failure.code === "preparation-interrupted";
         const resumingRead = Boolean(readWorkspaceRecovery(stored, pending));
         const recoverableMarker = validVerificationRecovery(stored);
         const legacyGuardFailure = run.reason === LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON;
@@ -388,7 +388,7 @@ export class TeamRestore {
         if (stored.run.status === "paused") {
           stored.halt = "pause";
           if (interruptedInFlight && preparesAgent(pending))
-            pending.failure = { code: "workspace-operation-failed", reason: "The host restarted while it prepared an agent for a paused team.", at: timestamp() };
+            pending.failure = { code: "preparation-interrupted", reason: "The host restarted while it prepared an agent for a paused team.", at: timestamp() };
           this.host.event(stored, "The host restarted with an unresolved operation from a paused team. The pause remains in effect and the intent will not be replayed.");
         } else if (stored.run.status === "cancelled") {
           stored.halt = "cancel";

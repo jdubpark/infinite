@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import type test from "node:test";
-import type { CensusResult, HostProcesses } from "../../packages/host/src/process-census.js";
+import { type CensusResult, type HostProcesses, newWitness } from "../../packages/host/src/process-census.js";
 import type { TeamRun } from "../../packages/host/src/team-types.js";
 import { CommandStopUnconfirmed, TeamError } from "../../packages/host/src/team-workspace.js";
 import type { TeamService } from "../../packages/host/src/teams.js";
@@ -34,6 +34,7 @@ class PreparationSim {
   private readonly id: string;
   private clock = Date.parse("2026-11-13T10:00:00.000Z");
   private truth: Processes = "ended";
+  private survivor = false;
   private command?: { signal: AbortSignal; end(error?: Error): void };
   private seen?: string;
   private readonly settled = new Set<string>();
@@ -44,7 +45,11 @@ class PreparationSim {
     this.id = f.run.id;
     const census = async (): Promise<CensusResult> => variant.blind || this.truth === "ended" ? { ok: true, findings: [] }
       : this.truth === "running" ? { ok: true, findings: [{ pid: 101, reason: "recorded-group" }] } : { ok: false, problem: "prefix-unsupported" };
-    const processes: HostProcesses = { table: async () => ({ boot: "test-boot", rows: [] }), start: async () => "test-start", census };
+    const table = async () => {
+      if (this.survivor) { this.survivor = false; this.truth = "ended"; }
+      return { boot: newWitness().boot, rows: [] };
+    };
+    const processes: HostProcesses = { table, start: async () => "test-start", census };
     this.host = new Host(f, { ...variant, world: { now: () => this.clock, processes } }, counts);
   }
 
@@ -60,7 +65,7 @@ class PreparationSim {
   async run() {
     this.f.run.members = [];
     this.f.run.headCommit = this.f.run.baseCommit;
-    this.f.config.projects[0]!.team = { checks: [] };
+    this.f.config.projects[0]!.team = { checks: [{ command: process.execPath, args: ["-e", "0"] }] };
     this.f.writeTeam();
     this.host.open();
     const total = STEPS.reduce((sum, step) => sum + WEIGHTS[step], 0);
@@ -127,7 +132,7 @@ class PreparationSim {
   }
 
   private async processes() {
-    if (this.command || this.truth === "ended") return;
+    if (this.command || this.survivor || this.truth === "ended") return;
     this.truth = this.r.pick(this.truth === "running" ? ["unknown", "ended"] : ["running", "ended"]);
   }
 
@@ -177,12 +182,15 @@ class PreparationSim {
 
   private async restart() {
     if (!this.paused) return;
-    bump(this.counts, this.command ? "restart:preparing" : "restart");
+    const twice = this.r.chance(0.5);
+    bump(this.counts, `restart${this.command ? ":preparing" : ""}${twice ? ":twice" : ""}`);
     await this.reopen();
+    if (twice) await this.reopen();
   }
 
   private async reopen() {
     await this.host.restart();
+    this.survivor ||= Boolean(this.command) && process.platform === "linux";
     this.command = undefined;
   }
 
@@ -190,7 +198,7 @@ class PreparationSim {
     if (this.command) { await this.end(); await this.check(); }
     if (!this.paused) return bump(this.counts, "finish:running");
     const held = Boolean(this.stored.pending);
-    this.truth = "ended";
+    if (!this.survivor) this.truth = "ended";
     const quiet = async () => {
       for (let pass = 0; pass < 3; pass++) {
         this.clock += 11 * 60_000;
@@ -199,6 +207,7 @@ class PreparationSim {
       }
     };
     await quiet();
+    if (this.survivor) this.fail("I10", "no stop reached the command that outlived the host, so its process holds the run");
     if (this.stored.pending) {
       await this.service.processesEnded(this.id, { requestId: randomUUID() });
       this.settled.add(this.stored.pending?.id ?? "");
@@ -227,13 +236,20 @@ async function simulatePreparation(seed: number, counts: Counts, variant: Prepar
 
 const CORPUS = 50;
 const CONCURRENCY = 8;
-const COVERED = ["paused:preparing", "ended:stopped", "ended:prepared", "restart:preparing", "cut:pass", "cut:resume", "cut:state", "state:accepted", "state:refused",
+const COVERED = ["paused:preparing", "ended:stopped", "ended:prepared", "restart:preparing", "restart:preparing:twice", "cut:pass", "cut:resume", "cut:state", "state:accepted", "state:refused",
   "resume:accepted", "resume:members-stopping", "resume:team-command-running", "finish:held", "finish:free", "finish:stated"];
 const MUTATIONS: readonly { name: string; invariant: string; variant: PreparationVariant }[] = [
   { name: "the census finds no process whatever runs", invariant: "I9", variant: { blind: true } },
   { name: "a restart leaves a paused run's interrupted preparation without a failure", invariant: "I10", variant: { patch: service => {
     for (const stored of (service as unknown as Internals).records.values())
       if (stored.run.status === "paused" && stored.pending?.failure?.reason.startsWith("The host restarted")) delete stored.pending.failure;
+  } } },
+  { name: "a second restart forgets the stop that the first one still owed", invariant: "I10", variant: { patch: service => {
+    const host = service as unknown as Internals;
+    for (const stored of host.records.values()) if (stored.pending?.failure?.code === "preparation-interrupted") {
+      stored.pending.failure.code = "workspace-operation-failed";
+      host.save(stored);
+    }
   } } },
 ];
 

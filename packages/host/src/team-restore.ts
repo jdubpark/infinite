@@ -77,9 +77,10 @@ function readWorkspaceRecovery(stored: Stored, pending: PendingOperation) {
   } else return;
   return { directory, witness: pending.witness, member, status };
 }
+const endedForOwner = (run: TeamRun) => run.status === "blocked" && Boolean(run.goal || run.missionId);
 function obsoletePermissionResult(stored: Stored, pending: PendingOperation) {
   const { run } = stored;
-  if (run.status === "paused" || run.status === "cancelled" || stored.halt === "pause" || stored.halt === "cancel" || pending.kind !== "result" || pending.revision !== run.revision) return undefined;
+  if (endedForOwner(run) || run.status === "paused" || run.status === "cancelled" || stored.halt === "pause" || stored.halt === "cancel" || pending.kind !== "result" || pending.revision !== run.revision) return undefined;
   const reported = run.members.filter(member => member.revision === pending.revision && member.report && roleAcceptsReport(member.role, member.report.kind));
   const candidates = reported.filter(member => {
     const report = member.report;
@@ -411,7 +412,7 @@ export class TeamRestore {
             run.status = "planning"; run.reason = undefined; run.blockCode = undefined;
             this.host.event(stored, "The host will check for remaining processes before dispositioning the terminal permission-review result.");
           }
-        } else if (recoverableOperationFailure(stored, pending) || recoverableUnattributedResult(stored, pending)) {
+        } else if (!endedForOwner(run) && (recoverableOperationFailure(stored, pending) || recoverableUnattributedResult(stored, pending))) {
           const sourceMember = recoverableOperationFailure(stored, pending);
           if (!pending.failure) pending.failure = {
             code: run.blockCode && automaticOperationRecoveryCodes.has(run.blockCode) ? run.blockCode : "unattributed-result",
@@ -444,6 +445,8 @@ export class TeamRestore {
           run.status = "blocked"; stored.halt = "block";
           run.reason ??= verificationRecoveryReason;
           this.host.event(stored, "The host restarted with a completed verification operation. Its rejected evidence and original integration workspace were preserved for review.");
+        } else if (endedForOwner(run) && pending.failure) {
+          stored.halt = "block";
         } else {
           stored.run.status = "blocked"; stored.halt = "block";
           stored.run.reason = interruptedOperationReason;
@@ -507,7 +510,7 @@ export class TeamRestore {
         this.host.save(stored);
       }
       this.recoverLegacyBlocked(stored);
-      this.host.admitBlockedDeliveryRecovery(stored);
+      if (!endedForOwner(stored.run)) this.host.admitBlockedDeliveryRecovery(stored);
     }
     if (this.host.options?.events) for (const stored of this.host.records.values()) if (stored.outbox?.length || stored.run.relayApplied || stored.run.searches?.length) this.host.flushOutbox(stored);
     if (this.host.options?.entries) {
@@ -520,7 +523,7 @@ export class TeamRestore {
   recoverLegacyBlocked(stored: Stored) {
     const run = stored.run, code = run.blockCode;
     if (run.status !== "blocked" || stored.run.recovery || !stored.prepared || stored.pending || stored.deliveryAttempt ||
-        run.deliveryReceipt || deliveredAtRevision(run) || run.goal || run.missionId || run.handoff || run.stopReason || run.permissionsRevokedAt ||
+        run.deliveryReceipt || deliveredAtRevision(run) || endedForOwner(run) || run.handoff || run.stopReason || run.permissionsRevokedAt ||
         run.linearTracking && run.linear?.status !== "synced" ||
         (run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering", "escalated", "uncertain"].includes(decision.status)) ||
         !code || !automaticRecoveryCodes.has(code)) return;

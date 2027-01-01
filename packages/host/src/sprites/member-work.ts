@@ -26,6 +26,7 @@ type Host = {
   tracer?: ConformanceTracer;
 };
 type Holder = { run: TeamRun };
+type FinalRead = { failures: number; after: number; error?: TeamError };
 const finalReadWaits = [30_000, 60_000, 120_000, 240_000];
 export const spriteFinished = (member: TeamMember) => member.status === "stopped" ||
   member.status === "waiting" && member.report?.kind === "question";
@@ -86,7 +87,7 @@ function joinCollect(transfer: Transfer, caller?: AbortSignal) {
 export class SpriteMemberWork {
   private readonly queue = new KeyedQueue();
   private readonly collecting = new Map<string, Transfer>();
-  private readonly finalReads = new WeakMap<TeamMember, { failures: number; after?: number }>();
+  private readonly finalReads = new WeakMap<TeamMember, FinalRead>();
   private readonly tracer: ConformanceTracer;
 
   constructor(
@@ -105,18 +106,20 @@ export class SpriteMemberWork {
     return this.queue.drain();
   }
 
-  holdsReport(stored: Holder, member: TeamMember) {
-    const read = this.finalReads.get(member) ?? { failures: 0, after: 0 };
-    if (spriteCollected(member) || read.after === undefined) return false;
-    if (this.now() < read.after) return true;
+  holdsReport(stored: Holder & { pending?: unknown }, member: TeamMember) {
+    const read: FinalRead = this.finalReads.get(member) ?? { failures: 0, after: 0 };
+    if (spriteCollected(member) || read.error?.code === "workspace-operation-failed") return false;
+    if (read.error && !stored.pending) throw read.error;
+    if (this.host?.closed || this.now() < read.after) return true;
     this.finalReads.set(member, { ...read, after: Infinity });
     const tell = (text: string) => { if (member.status === "reported") appendRunEvent(stored.run, text); };
     void this.collect(stored, member, undefined, true).then(() => {
+      this.finalReads.delete(member);
       if (read.failures) tell(`The host can read ${member.title}'s Sprite again. The run continues with this member's report.`);
     }, error => {
       const wait = error instanceof TeamError && error.code === "sprite-read-failed" ? finalReadWaits[read.failures] : undefined;
       if (wait && !read.failures) tell(`The connection to ${member.title}'s Sprite failed. The run holds back this member's report while the host tries again up to four times.`);
-      this.finalReads.set(member, { failures: read.failures + 1, after: wait && this.now() + wait });
+      this.finalReads.set(member, wait ? { failures: read.failures + 1, after: this.now() + wait } : { ...read, after: Infinity, error });
     });
     return true;
   }

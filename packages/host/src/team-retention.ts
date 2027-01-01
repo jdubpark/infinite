@@ -371,7 +371,7 @@ export class TeamRetention {
           await this.host.memberWork.collect(stored, member, controller.signal);
         }
         const saved = await this.host.enqueue(run.id, () => {
-          if (this.host.closed || this.host.records.get(run.id) !== stored || !spriteFinished(member) || !settled()) return false;
+          if (this.host.closed || this.host.records.get(run.id) !== stored || stored.run !== run || !spriteFinished(member) || !settled()) return false;
           this.host.save(stored);
           return true;
         });

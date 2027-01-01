@@ -387,7 +387,7 @@ export class TeamRestore {
       if (stored.pending) {
         stored.run.checks = stored.run.checks.map(check => check.status === "running" ? { ...check, status: "interrupted", finishedAt: timestamp() } : check);
         const pending = stored.pending, run = stored.run, interruptedInFlight = !pending.failure || pending.failure.code === "preparation-interrupted";
-        const interruptedReview = pending.kind === "result" && pending.source?.role === "permission-coordinator"
+        const interruptedReview = interruptedInFlight && pending.kind === "result" && pending.source?.role === "permission-coordinator"
           ? run.permissionDecisions?.find(decision => decision.coordinatorMemberId === pending.source!.memberId && openDecision(decision)) : undefined;
         if (interruptedReview) this.interruptReview(stored, interruptedReview);
         const resumingRead = Boolean(readWorkspaceRecovery(stored, pending));
@@ -418,7 +418,7 @@ export class TeamRestore {
           if (!pending.witness || processesCleared(stored)) {
             this.dispositionObsoletePermissionResult(stored);
           } else {
-            stored.halt = undefined;
+            stored.halt = "block";
             run.status = "planning"; run.reason = undefined; run.blockCode = undefined;
             this.host.event(stored, "The host will check for remaining processes before dispositioning the terminal permission-review result.");
           }
@@ -468,7 +468,7 @@ export class TeamRestore {
         if (stored.pending === pending && pending.witness) {
           if (interruptedInFlight) {
             if (resumingRead) this.restoredReads.add(pending);
-            else this.stops.remember(pending, (Boolean(interruptedReview) || ["paused", "blocked", "cancelled"].includes(run.status)) && (pending.prefixed ?? true));
+            else this.stops.remember(pending, (pending.source?.role === "permission-coordinator" || ["paused", "blocked", "cancelled"].includes(run.status)) && (pending.prefixed ?? true));
           } else if (stopFenced(stored) && !processesCleared(stored)) {
             this.stops.remember(pending, pending.prefixed ?? true, false);
           }

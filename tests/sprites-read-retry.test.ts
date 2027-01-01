@@ -5,6 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import timers from "node:timers/promises";
+import { repeatRead } from "../packages/host/src/sprites/api.js";
 import { SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
 import type { SpritesService } from "../packages/host/src/sprites/service.js";
 import { SpriteMemberWork } from "../packages/host/src/sprites/member-work.js";
@@ -63,6 +64,7 @@ function finished(t: TestContext) {
   run.status = "implementing";
   run.tasks.push({ id: "change", title: "Update", instructions: "Update the tracked file.", paths: ["tracked"],
     dependsOn: [], memberId: member.memberId, revision: run.revision, status: "running" });
+  Object.assign(s.f.config.projects[0]!, { team: { checks: [], establishChecks: true } });
   s.f.state.status = "exited";
   writeFileSync(join(guest, "tracked"), "from the Sprite");
   writeFileSync(join(scratch, "proof"), "saved");
@@ -78,7 +80,7 @@ function open(s: Fixture, clock = { now: 0 }) {
     for (;;) {
       const stored = read();
       if (done(stored)) return stored;
-      assert.ok(Date.now() < deadline, `The run stayed ${stored.run.status}: ${stored.run.reason}`);
+      assert.ok(Date.now() < deadline, `The run stayed ${stored.run.status}: ${stored.run.recovery?.source.reason ?? stored.run.reason}`);
       await sleep(25);
     }
   };
@@ -160,7 +162,10 @@ const refusals: [string, string, (s: Fixture) => void][] = [
   ["a Sprite the ledger no longer holds as live", "sprite-unavailable", s => { s.ledger.retire(s.name, new Date().toISOString()); }],
   ["HTTP 403", "sprite-unavailable", s => { s.api.getSprite = async () => { throw new SpritesHttpError("get", 403); }; }],
   ["a malformed answer", "sprite-unavailable", s => { s.api.getSprite = async () => { throw new Error("Invalid Sprites API response for get"); }; }],
-  ["a refused lockdown", "sprite-lockdown-failed", s => { s.faults.failLockdownAt = 1; }],
+  ["a refused lockdown", "sprite-lockdown-failed", s => {
+    const { exec } = s.api;
+    s.api.exec = (name, input) => input.user === "root" ? Promise.resolve({ exitStatus: 1, stdout: "", stderr: "", truncated: false }) : exec(name, input);
+  }],
   ["a changed host copy", "sprite-workspace-changed", s => { writeFileSync(join(s.member.cwd, "tracked"), "owner edit"); }],
   ["a missing Sprite", "sprite-work-lost", s => { s.faults.missing = true; }],
 ];
@@ -314,16 +319,20 @@ test("a run paused while it waits for a Sprite resumes with a fresh plan and kee
 test("steering is accepted while a run waits for a Sprite", async t => {
   const clock = fakeClock(t);
   const s = finished(t);
-  const reads = outage(s, clock);
+  let up = false;
+  const reads = outage(s, clock, () => up);
   s.f.writeTeam();
   const { service, until } = open(s, clock);
   try {
     await reads.waiting();
     await service.steer(s.run.id, { ...action(s.run), text: "Change the other file instead." });
-    const { run } = await until(stored => stored.run.members[0].status === "stopped" && !stored.halt);
+    up = true;
+    const { run } = await until(({ run, halt }) => !halt && run.members.length > 1 && Boolean(run.members[0].sprite?.collected));
     assert.equal(run.revision, 2);
-    assert.equal(run.status, "planning");
     assert.equal(run.tasks.length, 0);
+    assert.equal(run.members[0].status, "stopped");
+    assert.equal(git(run.workspace, "rev-parse", "HEAD"), s.base);
+    for (const cwd of [run.workspace, run.members[1].cwd]) assert.equal(readFileSync(join(cwd, "tracked"), "utf8"), "original");
   } finally { await service.close(); }
 });
 
@@ -406,7 +415,7 @@ test("the run takes another member's report while it waits for a Sprite", async 
   const clock = fakeClock(t);
   const s = finished(t);
   const { run, member } = s;
-  const evidence = [{ kind: "file" as const, reference: "tracked", detail: "The tracked file exists." }];
+  const evidence = [{ source: "tracked", observation: "The tracked file exists." }];
   const report = { kind: "findings" as const, summary: "The fixture has one tracked file.", evidence };
   run.tasks = [];
   run.status = "discovering";
@@ -433,6 +442,33 @@ test("the run takes another member's report while it waits for a Sprite", async 
   } finally { await service.close(); }
 });
 
+test("the run takes a question after one final read", async t => {
+  const clock = fakeClock(t);
+  const s = finished(t);
+  s.run.tasks = [];
+  s.run.status = "planning";
+  Object.assign(s.member, { role: "project-manager", taskId: undefined, report: { kind: "question", question: "Which file should change?", options: [] } });
+  s.f.writeTeam();
+  const { service, until } = open(s, clock);
+  try {
+    const { run } = await until(stored => ["needs-input", "blocked"].includes(stored.run.status));
+    assert.equal(run.status, "needs-input", run.reason);
+    assert.ok(run.members[0].sprite?.collected);
+    assert.equal(s.counts.manifests, 1);
+  } finally { await service.close(); }
+});
+
+test("an abort ends a short wait at once", async () => {
+  const controller = new AbortController();
+  let reads = 0;
+  const waiting = assert.rejects(repeatRead(() => { reads++; return Promise.reject(dropped()); }, [20_000], controller.signal), { name: "AbortError" });
+  const started = Date.now();
+  setTimeout(() => controller.abort(), 20);
+  await waiting;
+  assert.ok(Date.now() - started < 5_000);
+  assert.equal(reads, 1);
+});
+
 test("the run's deadline ends a wait for a Sprite", async t => {
   const clock = fakeClock(t);
   const s = finished(t);
@@ -457,7 +493,6 @@ test("recovery keeps an integrated member whose Sprite is dead and blocks on one
   const clock = fakeClock(t);
   const s = finished(t);
   s.f.writeTeam();
-  Object.assign(s.f.config.projects[0]!, { team: { checks: [], establishChecks: true } });
   const first = open(s);
   const integrated = await first.until(settled);
   await first.service.close();

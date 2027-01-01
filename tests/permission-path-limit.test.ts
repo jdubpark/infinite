@@ -35,6 +35,9 @@ test("a request whose paths take more text than the limit is not read, whatever 
     "a chain of git -C": () => bash(`git ${"-C a ".repeat(2_000)}status`),
     "a chain of env -C": () => bash(`${"env -C a ".repeat(2_000)}ls`),
     "a chain of sudo -D in the home directory": () => bash(`env -C ~/a ${"sudo -D a ".repeat(2_000)}ls`),
+    "operands written from the home directory": () => bash(`cat ${many(700, index => `${["~", "$HOME", "${HOME}"][index % 3]}/${"a".repeat(997)} `)}`),
+    "home paths that are long only as they are written": () => bash(`cat ${many(700, index => `~/${"a/../".repeat(199)}f${index} `)}`),
+    "words behind an unknown program, with a home path": () => bash(many(4, index => `x ${"v ".repeat(50)}~/${"a/".repeat(1_600)}f${index};`)),
     "redirects": () => bash(`cd ${DEEP}\necho ${many(400, index => `>f${index} `)}`),
     "lines of a document": () => judge("Bash", { workdir: DEEP, command: `cat <<E\n${many(400, index => `cat f${index}\n`)}E\n` }),
     "substitutions": () => judge("Bash", { workdir: DEEP, command: many(400, index => `$(cat f${index}) `) }),
@@ -51,11 +54,14 @@ test("paths up to the limit are read, and an owner command beside them keeps its
   assert.equal(bash(cat(most)).reading.targets.length, most);
   assert.throws(() => bash(cat(most + 1)), TOO_LONG);
   assert.equal(bash(`${cat(most - 10)}; npm login`).class, "credentials");
+});
+
+test("a path that the host cannot read is raised as unreadable and counts as 4,096 characters", () => {
   const unreadable = (count: number) => bash(`cat ${many(count, index => `f${index} `)}`, () => undefined);
   assert.deepEqual(unreadable(1).reading.opaqueReasons, ["unreadable-path"]);
-  assert.ok(unreadable(1).raised.includes("raise:opaque"), "a path that the host cannot read is never taken for a path inside the session");
+  assert.ok(unreadable(1).raised.includes("raise:opaque"), "raised as unreadable");
   assert.equal(unreadable(146).reading.targets.length, 146);
-  assert.throws(() => unreadable(147), TOO_LONG, "a path that the host cannot read counts as 4,096 characters");
+  assert.throws(() => unreadable(147), TOO_LONG);
 });
 
 test("words that are read as commands share the limit of the request, in the home directory and outside it", () => {

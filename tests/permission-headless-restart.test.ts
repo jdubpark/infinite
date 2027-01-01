@@ -360,6 +360,9 @@ test("a call whose paths are too long to read is denied, and the host takes the 
     assert.deepEqual(await raise(asked, long), { decision: "deny", reason: requesterNotice("needs-owner") });
     const { notice } = asked.channel.view();
     assert.ok(notice && !notice.interruptClass, "the decision hook leaves a notice without a class");
+    const mixed = r.worker(), words = Array.from({ length: 8 }, (_, word) => `'cat ${Array.from({ length: 60 }, (_, index) => `f${word}x${index}`).join(" ")}'`).join(" ");
+    assert.deepEqual(await mixed.pre(`npm login; cd /srv/${"a/".repeat(2_000)}\nx ${words}`, "toolu_4"), { decision: "deny", reason: requesterNotice("needs-owner") });
+    assert.equal(mixed.channel.view().notice?.interruptClass, "credentials", "a class that was found before the limit stays in the notice");
     assert.equal((await r.worker().pre("cat ~/.netrc", "toolu_3")).decision, "defer");
   } finally { await r.close(); }
 });

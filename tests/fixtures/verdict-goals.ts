@@ -118,6 +118,7 @@ export function stubTeams() {
   const delivering = new Set<string>();
   const deliveryAgents: { run: string; requestId: string; text: string }[] = [], refusing = new Set<string>();
   const details = new Map<string, unknown>();
+  const extensions = new Map<string, { deadlineAt: string; ceilingAt: string; stopReason?: TeamView["stopReason"] }>();
   const usage = () => ({ total: emptyUsage(), byProfile: {}, byProvider: {}, unmeasuredMembers: 0, partialMembers: 0 });
   const service = {
     launches, cancels, steers, deliveryAgents, refusing,
@@ -179,6 +180,14 @@ export function stubTeams() {
       return service.get(id);
     },
     async removeRun() {},
+    goalExtension: (id: string, requestId: string) => extensions.get(`${id} ${requestId}`),
+    async extendGoalTime(id: string, requestId: string, minutes: number) {
+      const context = views.get(id)!.goal!, deadlineAt = new Date(Math.max(Date.now(), Date.parse(context.deadlineAt)) + minutes * minute).toISOString();
+      const receipt = { deadlineAt, ceilingAt: deadlineAt, stopReason: views.get(id)!.stopReason };
+      context.deadlineAt = deadlineAt;
+      extensions.set(`${id} ${requestId}`, receipt);
+      return receipt;
+    },
   };
   return service;
 }

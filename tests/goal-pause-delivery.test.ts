@@ -383,17 +383,18 @@ test(`a goal takes the owner's text again after a pause while another delivery a
   } finally { await h.close(); }
 });
 
-test("a paused standing goal keeps the run that its time limit cancelled during a delivery", { timeout: 60_000 }, async () => {
+test("a paused standing goal keeps its paused run when its time limit passes during a delivery, and a resume waits for an extension (INF-786)", { timeout: 60_000 }, async () => {
   const h = await record("standing");
   try {
     await h.goals.pause(h.id, h.act());
     await stopped(h);
     h.goal().deadlineAt = ago(1);
     await settled(h);
-    assert.equal(h.run.status, "cancelled");
-    await refused(h, CANCEL(h.id), { text: TEXT });
-    await refused(h, CANCEL(h.id));
-    assert.match(h.goal().reason ?? "", CANCEL(h.id));
+    assert.equal(h.run.status, "paused");
+    await refused(h, /^goal-deadline: /, { text: TEXT });
+    await refused(h, /^goal-deadline: /);
+    assert.match(h.goal().reason ?? "", GO_ON(h.id));
+    assert.match(h.goal().reason ?? "", new RegExp(`\`infinite goal extend ${h.id} MINUTES\``));
     assert.deepEqual([h.goal().activeTeamId, h.runs().length], [h.run.id, 1]);
   } finally { await h.close(); }
 });

@@ -710,7 +710,7 @@ export class GoalService {
       } else if (["running", "needs-input"].includes(goal.status)) {
         if (team.status === "paused") { goal.status = "paused"; goal.reason = "The active team was paused."; }
         else { goal.status = team.status === "needs-input" ? "needs-input" : "running"; goal.reason = team.reason; }
-      } else if (goal.status === "paused" && goal.reason === stoppingReason && !stored.control && team.status === "paused"
+      } else if (goal.status === "paused" && goal.reason?.startsWith(stoppingReason) && !stored.control && team.status === "paused"
         && (team.held || team.members.every(member => ["stopped", "waiting"].includes(member.status)))) {
         goal.reason = this.teams.interruptedDelivery(team.id)?.reason ?? ownerStopReason.pause;
       }

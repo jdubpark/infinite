@@ -1,6 +1,7 @@
 import type { HandoffPolicy, TeamHandoffContext } from "./handoff-types.js";
 import { appendRunEvent as runEvent } from "./run-events.js";
 import { assertTeamExecutionIdentity } from "./team-creator.js";
+import { openGoalDelivery } from "./team-kernel.js";
 import { clock } from "./team-launcher.js";
 import { memberLimit, type TeamGoalContext, type TeamRun } from "./team-types.js";
 import { TeamError } from "./team-workspace.js";
@@ -31,11 +32,11 @@ function extendDeadline(host: BudgetHost, run: TeamRun, budget: TeamGoalContext 
 
 export function assertRunBudget(host: BudgetHost, run: TeamRun, addingMember = false) {
   assertTeamExecutionIdentity(host.config, run);
-  const policy = host.records.get(run.id)?.handoffPolicy;
-  if (policy) host.assertHandoffPolicy(policy);
+  const stored = host.records.get(run.id);
+  if (stored?.handoffPolicy) host.assertHandoffPolicy(stored.handoffPolicy);
   const budget = run.goal ?? run.handoff;
   if (budget && Date.now() >= Date.parse(budget.deadlineAt) && !extendDeadline(host, run, budget)) {
-    run.stopReason = "deadline";
+    if (!stored || !openGoalDelivery(stored)) run.stopReason = "deadline";
     throw new TeamError(409, "goal-deadline", "The goal reached its deadline. Active work is being stopped and retained for inspection.");
   }
   const limit = memberLimit(run);

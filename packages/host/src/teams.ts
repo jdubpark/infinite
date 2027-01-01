@@ -759,7 +759,7 @@ export class TeamService {
       get options() { return service.options; }, get recorders() { return service.recorders; },
       get sampleTimers() { return service.sampleTimers; }, get fence() { return service.fence; }, prefixFor: run => service.prefixFor(run),
       get replays() { return service.replays; }, get linear() { return service.linear; }, get searchRuntime() { return service.searchRuntime; },
-      canResume: stored => service.canResume(stored),
+      canResume: stored => service.canResume(stored), haltStop: (stored, mark) => service.lifecycle.haltStop(stored, mark),
       queueAutomaticDeliveryRecovery: (stored, member, reason) => service.queueAutomaticDeliveryRecovery(stored, member, reason),
       invalidatePermissionDecisions: (stored, reason, fenceAgent) => service.invalidatePermissionDecisions(stored, reason, fenceAgent),
       recordPermissionRecoveryStep: (stored, request, step) => service.recordPermissionRecoveryStep(stored, request, step),

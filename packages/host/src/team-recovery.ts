@@ -10,7 +10,7 @@ import { pullRequestBranch, recoveryAuthorityGuidance, teamDeliveryBranch, UNREP
 import type { LinearService } from "./linear.js";
 import { isAncestorCommit } from "./team-carry.js";
 import { assertMemberReadOnly, prepareRecoveredWorkspace, removeVerificationWorkspace, TeamError, teamHead } from "./team-workspace.js";
-import { activeMember, automaticRecoveryLimit, commitId, deliveredAtRevision, digest, heldReports, nextDeliveryReason, ownerDeliveryRoute, recoveriesUsed, type TeamKernel, teamRunDirectory, terminalPermissionCoordinator, timestamp } from "./team-kernel.js";
+import { activeMember, automaticRecoveryLimit, commitId, deliveredAtRevision, digest, heldReports, nextDeliveryReason, openGoalDelivery, ownerDeliveryRoute, recoveriesUsed, type TeamKernel, teamRunDirectory, terminalPermissionCoordinator, timestamp } from "./team-kernel.js";
 import { runObjectiveNote, steerRunObjective } from "./objective-runs.js";
 import type { SpriteMemberWork } from "./sprites/member-work.js";
 import type { SpritesService } from "./sprites/service.js";
@@ -657,8 +657,12 @@ export class TeamRecovery {
       if (tracer.enabled) tracer.record("git-delivery", run.id, "git.blocked", { code: "delivery-reconciliation-required" });
       return false;
     }
-    this.host.assertBudget(run, true);
-    if (this.host.publicationGate(stored, "delivery")) {
+    let limited = false;
+    try { this.host.assertBudget(run, true); } catch (error) {
+      if (!(error instanceof TeamError) || error.code !== "goal-deadline" || !openGoalDelivery(stored)) throw error;
+      limited = true;
+    }
+    if (limited || this.host.publicationGate(stored, "delivery")) {
       member.status = "reported"; member.exitConfirmedAt ??= timestamp();
       stored.deliveryAttempt!.waiting = true;
       heldReports.add(report);

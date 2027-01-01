@@ -6,20 +6,24 @@ import { commandStillRunningEvent, notedLeftover, settledLeftover } from "./team
 import type { TeamCommand, TeamMember, TeamPermissionRecoveryOutcome, TeamPermissionRecoveryRequest, TeamPermissionRecoveryStep, TeamRun } from "./team-types.js";
 import type { LinearService } from "./linear.js";
 import { CommandStopUnconfirmed, TeamError, commandScope, type CommandScope } from "./team-workspace.js";
-import type { CommandFence } from "./team-command-fence.js";
-import { automaticRecoveryLimit, commitId, deliveredAtRevision, livePermissionRecoveryStatuses, permissionUncertain, timestamp, type TeamKernel } from "./team-kernel.js";
+import { preparesAgent, type CommandFence } from "./team-command-fence.js";
+import { automaticRecoveryLimit, commitId, deliveredAtRevision, livePermissionRecoveryStatuses, openGoalDelivery, permissionUncertain, recordsGoalDelivery, timestamp, type TeamKernel } from "./team-kernel.js";
 import { endedForOwner, genericOperationFailureReason, recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
 import type { TeamReplay } from "./team-replay.js";
 import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import type { PendingOperation, Stored, TeamServiceOptions } from "./teams.js";
 
 const WITNESS_SAVE_MS = 200;
+const deliveryLimitReason = "The goal's time limit passed during its delivery, so this run paused.";
+const preparationLimitReason = "The goal's time limit passed before the host finished preparing another delivery agent.";
 export type OperationRecorder = { pendingId: string; inFlight: number; spawning: number; sampling?: true; save?: NodeJS.Timeout };
 export const automaticRecoveryCodes = new Set(["agent-blocked", "agent-question", "missing-agent-report", "invalid-no-change", "wrong-agent-report"]);
 export function completedChecks(stored: Stored, revision: number) {
   const checks = stored.run.checks.filter(check => check.revision === revision);
   return checks.length > 0 && checks.every(check => (check.status === "passed" || check.status === "failed") && Boolean(check.finishedAt));
 }
+
+const pausesAtLimit = (stored: Stored) => openGoalDelivery(stored) && !["blocked", "cancelled"].includes(stored.run.status);
 
 export type OperationsHost = Pick<TeamKernel, "commands" | "closed" | "save" | "event" | "enqueue" | "assertBudget"> & {
   readonly options: TeamServiceOptions | undefined;
@@ -31,6 +35,7 @@ export type OperationsHost = Pick<TeamKernel, "commands" | "closed" | "save" | "
   readonly linear: Pick<LinearService, "updateTeam"> | undefined;
   readonly searchRuntime: Pick<TeamSearchRuntime, "onHalt">;
   canResume(stored: Stored): boolean;
+  haltStop(stored: Stored, mark: { reason: string }): Promise<void>;
   queueAutomaticDeliveryRecovery(stored: Stored, member: TeamMember, reason: string): boolean;
   invalidatePermissionDecisions(stored: Stored, reason: string, fenceAgent?: boolean): Promise<boolean>;
   recordPermissionRecoveryStep(stored: Stored, request: TeamPermissionRecoveryRequest, step: Omit<TeamPermissionRecoveryStep, "id" | "requestId" | "at" | "execution"> & { at?: string }): void;
@@ -173,7 +178,15 @@ export class TeamOperations {
         this.host.fence.watch(stored);
         return;
       }
-      try { this.host.assertBudget(stored.run); } catch (error) { this.block(stored, error); return; }
+      try { this.host.assertBudget(stored.run); } catch (error) {
+        const limited = error instanceof TeamError && error.code === "goal-deadline";
+        if (!limited || !recordsGoalDelivery(stored)) {
+          if (limited && preparesAgent(pending) && pausesAtLimit(stored)) pending.failure = { code: "preparation-interrupted", reason: preparationLimitReason, at: timestamp() };
+          this.block(stored, error);
+          this.host.fence.watch(stored);
+          return;
+        }
+      }
       if (stored.run.stopReason) { this.block(stored, new TeamError(409, "goal-budget-exhausted", "The goal exhausted its execution budget.")); return; }
       const held = ["paused", "cancelled", "blocked"].includes(stored.run.status) ? stored.run.status : undefined;
       stored.pending = undefined;
@@ -209,6 +222,10 @@ export class TeamOperations {
     if (stored.run.replay) return void this.host.replays.blocked(stored, error);
     const pending = stored.pending, run = stored.run, ended = endedForOwner(run);
     const code = error instanceof TeamError ? error.code : undefined;
+    if (code === "goal-deadline" && pausesAtLimit(stored)) {
+      if (run.status !== "paused") void this.host.haltStop(stored, { reason: deliveryLimitReason }).catch(error => console.warn("Team pause at the goal's time limit failed.", error));
+      this.host.save(stored); return;
+    }
     if (!pending && sourceMember?.role === "delivery" && sourceMember.report?.kind === "blocked" &&
         this.host.queueAutomaticDeliveryRecovery(stored, sourceMember, sourceMember.report.summary)) return;
     const operationSource = pending && recoverableOperationFailure(stored, pending);

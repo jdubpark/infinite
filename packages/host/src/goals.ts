@@ -5,7 +5,7 @@ import { writeSealed, unseal } from "./vault.js";
 import { autonomyOf } from "./autonomy.js";
 import { autonomyStartEvent, startMode } from "./evaluator-profiles.js";
 import { TeamService, TeamError } from "./teams.js";
-import { checkInterruptedDelivery, deliverControl, dropLateSteer, holdForStoppedCommand, pauseUnsentText, supersedeWaiting } from "./goal-waiting-control.js";
+import { checkInterruptedDelivery, deliverControl, dropLateSteer, holdForStoppedCommand, keepInterruptedRun, pauseUnsentText, supersedeWaiting } from "./goal-waiting-control.js";
 import { goalActionSchema, goalOutcomeSchema, goalResumeSchema, goalSteerSchema, parseCreateGoal, type CreateGoal, type GoalCycle, type GoalOutcomeInput, type GoalReasonCode, type ProductGoal } from "./goal-types.js";
 import { SHARED_INPUT_LIMITS } from "./schema-primitives.js";
 import type { Config } from "./types.js";
@@ -678,9 +678,7 @@ export class GoalService {
             this.block(stored, reason); this.event(stored, reason);
           } else { this.save(stored); return; }
         }
-        const held = goal.status === "paused" && this.teams.interruptedDelivery(team.id);
-        if (held) goal.reason = held.reason;
-        else if (hasDrained(team)) goal.activeTeamId = undefined;
+        if (!keepInterruptedRun(this.teams, goal, team.id) && hasDrained(team)) goal.activeTeamId = undefined;
         if (goal.standing) { if (!goal.activeTeamId) this.settleCycle(stored, goal.cycles.find(value => value.teamId === team.id)!, team); }
         else if (["running", "needs-input"].includes(goal.status) && !classified) {
           stored.endedAs = { teamId: team.id, status: team.status, headCommit: team.headCommit };

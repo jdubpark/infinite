@@ -321,6 +321,18 @@ export class OperationReceiptStore {
     return this.openLookupRow<T>(db, row, expectedDigest);
   }
 
+  withdrawPendingInTx(tx: EvidenceTx, operationId: string): void {
+    if (!this.available()) return;
+    const row = tx.get<ReceiptRow>(
+      "SELECT scope_hmac, operation_id, request_digest, action, created_at_ms, encrypted_response "
+      + "FROM operation_receipts WHERE operation_id=? LIMIT 1",
+      canonicalOpId(operationId),
+    );
+    const receipt = this.openLookupRow(tx, row);
+    if (!row || !receipt.found || receipt.state !== "intent-pending") return;
+    tx.run("DELETE FROM operation_receipts WHERE scope_hmac=? AND operation_id=?", row.scope_hmac, row.operation_id);
+  }
+
   sweep(maxAgeMs = OPERATION_RECEIPT_RETENTION_MS): number {
     if (!this.available()) return 0;
     const cutoff = this.now() - maxAgeMs;

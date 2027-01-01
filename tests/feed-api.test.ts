@@ -29,13 +29,11 @@ import {
   type FeedTimelineResponse,
 } from "@infinite/attention/feed";
 import { createRemoteClient, RemoteError } from "@infinite/remote";
-import type { Mission } from "../packages/host/src/mission-types.js";
 import type { TeamRun } from "../packages/host/src/team-types.js";
-import type { Config } from "../packages/host/src/types.js";
 import { writeSealed } from "../packages/host/src/vault.js";
 import { feedProvider } from "./fixtures/feed-provider.js";
 import { inProcessHost, waitFor, type Host } from "./helpers.js";
-import { lineup, seedFixtureProvenance } from "./mission-harness.js";
+import { lineup, saveMission, seedFixtureProvenance } from "./mission-harness.js";
 import { httpRunner } from "./remote-fixture.js";
 import { fixture as teamFixture } from "./team-fixture.js";
 
@@ -83,24 +81,6 @@ async function discuss(api: ReturnType<typeof feedApi>, id: string) {
       assert.equal(note.post.quotePostId, target.quotePostId ?? null);
     }
   }
-}
-
-function saveMission(config: Config, id: string, decisionId: string) {
-  const at = new Date().toISOString();
-  const mission: Mission = {
-    id, groupId: "rehearsal", groupName: "Rehearsal", repoProjectIds: config.projects.map(project => project.id),
-    title: "Review pagination", objective: "Decide the initial page size", maxSubtasks: 1, maxMinutes: 60,
-    deadlineAt: new Date(Date.now() + 3_600_000).toISOString(), revision: 1, status: "needs-input",
-    createdAt: at, updatedAt: at, lineup, subtasks: [], steering: [], events: [],
-    decisions: [{ id: decisionId, question: "How many rows should we show?", answerMode: "single", options: ["Ten", "Twenty"], createdAt: at }],
-  };
-  const directory = join(config.stateDir, "missions");
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
-  writeSealed(join(directory, `${id}.sealed`), readFileSync(config.keyFile), `mission:${id}`, {
-    mission, fingerprint: "fixture", receipts: {}, folder: config.projects[0]!.path, repos: [], attempts: [],
-    inbox: [], notes: [], notified: [], launches: {}, ops: [], refusals: 0,
-  });
-  seedFixtureProvenance(config, "mission", id, mission.repoProjectIds);
 }
 
 test("Feed enforces device roles and delivers an owner's answer to the projected mission exactly once", { timeout: 45_000 }, async () => {

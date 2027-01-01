@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync
 import { join, resolve } from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
 import { endSessionWorkers, waitFor } from "./helpers.js";
-import { unseal } from "../packages/host/src/vault.js";
+import { unseal, writeSealed } from "../packages/host/src/vault.js";
 import { openAuthorityLedger, type ProvenanceEntityKind } from "../packages/host/src/authority/ledger.js";
 import { ProvenanceFlowState } from "../packages/host/src/authority/provenance.js";
 import { sha256Utf8 } from "../packages/host/src/authority/types.js";
@@ -59,6 +59,24 @@ export const lineup: MissionLineup = {
   integrator: { id: "integrator", label: "Integrator", provider: "claude", model: "claude-opus-5-5", effort: "high", tier: "strong" },
   reviewer: { id: "reviewer", label: "Reviewer", provider: "claude", model: "claude-opus-5-5", effort: "xhigh", tier: "strong" },
 };
+
+export function saveMission(config: Config, id: string, decisionId: string) {
+  const at = new Date().toISOString();
+  const mission: Mission = {
+    id, groupId: "rehearsal", groupName: "Rehearsal", repoProjectIds: config.projects.map(project => project.id),
+    title: "Review pagination", objective: "Decide the initial page size", maxSubtasks: 1, maxMinutes: 60,
+    deadlineAt: new Date(Date.now() + 3_600_000).toISOString(), revision: 1, status: "needs-input",
+    createdAt: at, updatedAt: at, lineup, subtasks: [], steering: [], events: [],
+    decisions: [{ id: decisionId, question: "How many rows should we show?", answerMode: "single", options: ["Ten", "Twenty"], createdAt: at }],
+  };
+  const directory = join(config.stateDir, "missions");
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  writeSealed(join(directory, `${id}.sealed`), readFileSync(config.keyFile), `mission:${id}`, {
+    mission, fingerprint: "fixture", receipts: {}, folder: config.projects[0]!.path, repos: [], attempts: [],
+    inbox: [], notes: [], notified: [], launches: {}, ops: [], refusals: 0,
+  });
+  seedFixtureProvenance(config, "mission", id, mission.repoProjectIds);
+}
 
 export function missionHarness(options?: { configure?: (config: Config) => void; hostProbe?: HostLoadProbe }) {
   const root = realpathSync(mkdtempSync("/tmp/inf-mission-"));

@@ -12,13 +12,15 @@ import {
   type FeedEngageKind,
   type FeedProfile,
 } from "@infinite/attention/feed";
+import { OperationReceiptStore } from "../packages/host/src/evidence/operation-receipts.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
-import { FeedEngine } from "../packages/host/src/feed-engine.js";
+import { FeedEngine, type FeedControls } from "../packages/host/src/feed-engine.js";
 import { FeedProjector, type FeedHost } from "../packages/host/src/feed-projector.js";
 import { FeedError, FeedStore, withFeedSpend } from "../packages/host/src/feed-store.js";
 import { FuseService } from "../packages/host/src/fuse/service.js";
 import { HaltService } from "../packages/host/src/halt/service.js";
 import type { Config } from "../packages/host/src/types.js";
+import { DIRECTION_FAULTS, DIRECTION_MUTANTS, DirectedGoals, stopsHost, type DirectionInvariant } from "./feed-direction-sim.js";
 import { WRITER_MUTANTS } from "./feed-writer-sim-mutants.js";
 import { WRITER_EFFECTS, WRITER_OPS, WriterViolation, simulateWriter } from "./feed-writer-sim-script.js";
 import { lineup } from "./mission-harness.js";
@@ -30,10 +32,11 @@ const OPS = [
   "self", "mute", "unmute", "pause",
   "resume", "request", "retry", "conflict", "speed", "halt", "fuse", "release", "restart", "rollback",
   "later-opportunity", "dismiss-opportunity", "restore-opportunity", "launch-opportunity", "reserve-opportunity", "rollback-opportunity",
+  "direct-goal", "retry-direction", "crowd-goal",
 ] as const;
 type Operation = typeof OPS[number];
 type Invariant = "seq-monotonic" | "counter-parity" | "projection-idempotency" | "request-idempotency"
-  | "follow-self-forbid" | "honesty-provenance" | "halt-and-fuse-fence" | "opportunity-state-parity";
+  | "follow-self-forbid" | "honesty-provenance" | "halt-and-fuse-fence" | "opportunity-state-parity" | DirectionInvariant;
 type Draft = Parameters<FeedStore["createPost"]>[0];
 type Expected = {
   draft: Draft;
@@ -49,6 +52,7 @@ type Mutant = {
   name: string;
   invariant: Invariant;
   mutate?: (store: FeedStore, databasePath: string) => void;
+  controls?: (host: FeedControls) => void;
   bypass?: "halt" | "fuse";
 };
 
@@ -135,6 +139,8 @@ async function simulate(seed: number, counts: Counts, mutant?: Mutant) {
   let gate: Gate = "clear";
   let turns = 0;
   let step = 0;
+  const directed = new DirectedGoals();
+  const faults = [...DIRECTION_FAULTS];
   let operation: Operation | "projected-arena" = "top";
   const requestAt = (index: number) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
   let evidence = new EvidenceStore(options);
@@ -148,14 +154,18 @@ async function simulate(seed: number, counts: Counts, mutant?: Mutant) {
   };
 
   function open(host?: FeedHost) {
+    const receipts = new OperationReceiptStore(evidence);
     const store = new FeedStore(evidence);
+    store.useOperationReceipts(receipts);
     mutant?.mutate?.(store, options.databasePath);
+    const controls = directed.host();
+    mutant?.controls?.(controls);
     const halt = new HaltService({ config, key: options.vaultKey });
     const fuse = new FuseService({
       config, key: options.vaultKey, store: evidence, sessionExists: () => false, now: () => 1_800_000_000_000 + step,
     });
     const engine = new FeedEngine({
-      store, config,
+      store, config, host: host ? undefined : controls,
       projector: host ? new FeedProjector(store, host) : { async sync() {} },
       halt: mutant?.bypass === "halt" ? { check: () => ({ state: "clear" }) } : halt,
       fuse: mutant?.bypass === "fuse" ? { check: () => ({ state: "closed" }) } : fuse,
@@ -167,11 +177,11 @@ async function simulate(seed: number, counts: Counts, mutant?: Mutant) {
         },
       },
     });
-    return { store, engine, halt, fuse };
+    return { store, engine, halt, fuse, receipts };
   }
 
   try {
-    let { store, engine, halt, fuse } = open();
+    let { store, engine, halt, fuse, receipts } = open();
     for (const actor of profiles) store.upsertProfile(actor);
     store.setSpeed(speed);
 
@@ -179,7 +189,29 @@ async function simulate(seed: number, counts: Counts, mutant?: Mutant) {
       await engine.stop();
       evidence.close();
       evidence = new EvidenceStore(options);
-      ({ store, engine, halt, fuse } = open(host));
+      ({ store, engine, halt, fuse, receipts } = open(host));
+      directed.restarted();
+    }
+
+    function addGoal() {
+      const id = `30000000-0000-4000-8000-${String(directed.goals.length).padStart(12, "0")}`;
+      const link = { kind: "goal", id, projectId: "rehearsal", label: "Directed goal" } as const;
+      const postId = publish({ authorId: TOP, kind: "post", authority: "agent-claim", stance: "neutral", body: `Goal ${id}`, linkedEntity: link });
+      directed.add(link, postId, () => evidence.close());
+    }
+
+    async function direct(write: (index: number) => DirectedGoals["sent"][number], count = 1) {
+      await engine.updateArenaConfig("owner", { requestId: requestAt(10_000 + step), speed: "paused" });
+      for (let index = 0; index < count; index++) {
+        const direction = write(index);
+        const fault = faults.shift() ?? random.pick(DIRECTION_FAULTS);
+        const post = await directed.send(direction, fault, { engine, evidence, receipts });
+        if (post) track(directed.draft(direction), post);
+        if (stopsHost(fault)) await restart();
+        directed.verify({ engine, evidence, receipts }, check);
+        bump(counts, `direction-${fault}`);
+      }
+      await engine.updateArenaConfig("owner", { requestId: requestAt(20_000 + step), speed });
     }
 
     async function setGate(next: Gate, requestId: string) {
@@ -198,10 +230,13 @@ async function simulate(seed: number, counts: Counts, mutant?: Mutant) {
       gate = next;
     }
 
-    function publish(draft: Draft) {
-      const { id, seq } = store.createPost(draft);
+    function track(draft: Draft, { id, seq }: { id: string; seq: number }) {
       posts.push({ draft, id, seq, actors: { like: new Set(), repost: new Set(), bookmark: new Set(), view: new Set() } });
       return id;
+    }
+
+    function publish(draft: Draft) {
+      return track(draft, store.createPost(draft));
     }
 
     function engage(kind: FeedEngageKind, active: boolean) {
@@ -322,6 +357,7 @@ async function simulate(seed: number, counts: Counts, mutant?: Mutant) {
           assert.equal(saved.version, versions.get(id));
         }
       });
+      if (directed.restartedSinceCheck) directed.verify({ engine, evidence, receipts }, check);
       assert.equal(store.getSpeed(), speed);
       assert.equal(engine.runtime().speed, speed);
       assert.equal(Boolean(halt.view().host), gate === "halt");
@@ -491,6 +527,22 @@ async function simulate(seed: number, counts: Counts, mutant?: Mutant) {
           await restart();
           break;
         }
+        case "direct-goal":
+          await direct(index => directed.write(requestAt(30_000 + step * 10 + index), `${body}, part ${index}`), faults.length || 1);
+          break;
+        case "retry-direction": {
+          const closed = directed.sent.filter(item => item.closed);
+          const direction = random.pick(closed.length ? closed : directed.sent);
+          if (!directed.reconcile(direction, { engine, evidence, receipts })) break;
+          await direct(() => direction);
+          bump(counts, "direction-sent-again");
+          break;
+        }
+        case "crowd-goal":
+          directed.current.crowd(index => requestAt(1_000 * (100 + step) + index));
+          await restart();
+          addGoal();
+          break;
         case "restart":
           await restart();
           break;
@@ -508,6 +560,8 @@ async function simulate(seed: number, counts: Counts, mutant?: Mutant) {
     await apply("request");
     await apply("later-opportunity");
     await apply("restart");
+    addGoal();
+    await apply("direct-goal");
     for (let cycle = 0; cycle < 2; cycle++) {
       const choices = [...OPS];
       while (choices.length) await apply(choices.splice(random.int(0, choices.length - 1), 1)[0]!);
@@ -516,6 +570,7 @@ async function simulate(seed: number, counts: Counts, mutant?: Mutant) {
     await apply("duplicate");
     await apply("conflict");
     await apply("release");
+    directed.verify({ engine, evidence, receipts }, check);
     operation = "projected-arena";
     const host = projectedGoal(seed);
     await restart(host);
@@ -771,7 +826,7 @@ test("Host credentials stay out of projected posts and control labels", async ()
 });
 
 const SEEDS = 40;
-test("Feed keeps eight invariants after every operation and SQLite restart", { timeout: 120_000 }, async t => {
+test("Feed keeps twelve invariants after every operation and SQLite restart", { timeout: 120_000 }, async t => {
   const counts: Counts = {};
   const only = process.env.FEED_SIM_SEED;
   const seeds = only === undefined ? Array.from({ length: SEEDS }, (_, index) => index + 1) : [Number(only)];
@@ -787,6 +842,8 @@ test("Feed keeps eight invariants after every operation and SQLite restart", { t
       "agent-follow", "agent-unfollow", "mute", "unmute", "pause", "resume"]) {
       assert.ok(counts[`changed-${op}`] >= 15, `${op} changed fewer than 15 records`);
     }
+    for (const event of [...DIRECTION_FAULTS, "sent-again"])
+      assert.ok(counts[`direction-${event}`] >= seeds.length, `${event} happened less than once per seed`);
   }
 });
 
@@ -865,6 +922,7 @@ const MUTANTS: Mutant[] = [
       store.setOpportunityState = (id, state) => { volatile.set(id, state); };
     },
   },
+  ...DIRECTION_MUTANTS,
   { invariant: "halt-and-fuse-fence", name: "the arena ignores a host halt", bypass: "halt" },
   { invariant: "halt-and-fuse-fence", name: "the arena ignores an open host fuse", bypass: "fuse" },
 ];

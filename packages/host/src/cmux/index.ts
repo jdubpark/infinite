@@ -15,6 +15,7 @@ import { CmuxClient, CmuxError, array, string, type Json, type Surface } from ".
 import { foregroundAgent, LAUNCH_ENV, processAlive, readHooks, type CmuxProvider, type HookSession } from "./discovery.js";
 import { digest, feedReply, matchingFeed, pendingPrompt, type PendingPrompt } from "./prompts.js";
 import { readTranscript } from "./transcripts.js";
+import { spriteKeyEcho } from "../sprites/worker-input.js";
 
 export { CmuxError } from "./client.js";
 
@@ -819,19 +820,28 @@ export class CmuxSessions {
     const choice = prompt.options[request.option ?? -1];
     if (!choice) throw new CmuxError("invalid-option");
     return async () => {
+      let text: string;
       const read = async (): Promise<Prompt | undefined> => {
         const screen = await this.client.rpc("surface.read_text", { surface_id: record.surfaceId, workspace_id: record.workspaceId, scrollback: false });
-        if (screen.surface_id && screen.surface_id !== record.surfaceId || screen.workspace_id && screen.workspace_id !== record.workspaceId) return undefined;
-        const current = pendingPrompt(record.session.provider as CmuxProvider, typeof screen.text === "string" ? screen.text : "");
+        const moved = screen.surface_id && screen.surface_id !== record.surfaceId || screen.workspace_id && screen.workspace_id !== record.workspaceId;
+        text = !moved && typeof screen.text === "string" ? screen.text.trimEnd() : "";
+        const current = pendingPrompt(record.session.provider as CmuxProvider, text);
         return current?.fingerprint === pending.fingerprint ? { ...current.prompt, id: pending.id } : undefined;
       };
       let current = await read();
       if (!current) return "changed";
       if (prompt.kind === "yes-no") {
+        const before = text!, letter = choice.role === "accept" ? "y" : "n";
         await this.guard(record, request);
-        await this.client.rpc("surface.send_text", { surface_id: record.surfaceId, workspace_id: record.workspaceId, text: `${choice.role === "accept" ? "y" : "n"}\r` });
+        await this.client.rpc("surface.send_text", { surface_id: record.surfaceId, workspace_id: record.workspaceId, text: letter });
+        for (const until = Date.now() + 500; text! === before && Date.now() < until; await read()) await new Promise((resolve) => setTimeout(resolve, 40));
+        await this.guard(record, request);
+        await read();
+        if (text! !== before && !spriteKeyEcho(before, text!, letter)) throw new CmuxError("delivery-uncertain");
+        await this.client.rpc("surface.send_key", { surface_id: record.surfaceId, key: "enter" });
         await new Promise((resolve) => setTimeout(resolve, 80));
-        return await read() ? "still-open" : "closed";
+        await read();
+        return text! === before ? "still-open" : "closed";
       } else {
         if (current.highlighted === undefined) return "refused";
         for (let count = 0; current.highlighted !== choice.index && count < 50; count++) {
@@ -839,7 +849,7 @@ export class CmuxSessions {
           await this.client.rpc("surface.send_key", { surface_id: record.surfaceId, key: current.highlighted! < choice.index ? "down" : "up" });
           await new Promise((resolve) => setTimeout(resolve, 40));
           current = await read();
-          if (!current) return "changed";
+          if (current?.highlighted === undefined) return "changed";
         }
         if (current.highlighted !== choice.index) return "refused";
       }

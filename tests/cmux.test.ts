@@ -43,7 +43,7 @@ else if(method==='feed.list') {
   if(state.feedChanges){state.feed=state.feedChanges;delete state.feedChanges;writeFileSync(file,JSON.stringify(state));}
   reply({items:state.feed});
 }
-else if(method==='surface.read_text') { if(state.nextScreens?.length){state.screen=state.nextScreens.shift();writeFileSync(file,JSON.stringify(state));} if(state.resizeAfterRead){state.columns=state.resizeAfterRead.columns;state.rows=state.resizeAfterRead.rows;delete state.resizeAfterRead;writeFileSync(file,JSON.stringify(state));} reply({text:state.screen??'> '}); }
+else if(method==='surface.read_text') { if(state.nextScreens?.length){state.screen=state.nextScreens.shift();writeFileSync(file,JSON.stringify(state));} if(state.screen===null) process.exit(2); if(state.resizeAfterRead){state.columns=state.resizeAfterRead.columns;state.rows=state.resizeAfterRead.rows;delete state.resizeAfterRead;writeFileSync(file,JSON.stringify(state));} reply({text:state.screen??'> '}); }
 else if(method==='terminal.replay') { if(state.replayOffline) process.exit(2); reply({...(state.omitReplaySize?{}:{columns:state.columns??80,rows:state.rows??24}),...(state.renderGrid?{render_grid:state.renderGrid}:{})}); }
 else {
   appendFileSync(join(root,'mutations.jsonl'),JSON.stringify({method,params})+'\n');
@@ -58,8 +58,8 @@ else {
   } else if(method==='surface.close'){
     state.workspaces=state.workspaces.map(w=>({...w,panes:w.panes.map(p=>({...p,surfaces:p.surfaces.filter(s=>s.id!==params.surface_id)}))}));
     writeFileSync(file,JSON.stringify(state));reply({});
-  } else if(method==='surface.send_key'&&state.screensAfterKey){
-    state.nextScreens=state.screensAfterKey;delete state.screensAfterKey;writeFileSync(file,JSON.stringify(state));reply({});
+  } else if(state.screensAfter?.[method]){
+    state.nextScreens=state.screensAfter[method];delete state.screensAfter[method];writeFileSync(file,JSON.stringify(state));reply({});
   } else reply({});
 }
 `;
@@ -306,7 +306,10 @@ test("cmux answers only a fresh explicit native approval and never approves on d
   f.setState({ feed: [], screen: "Continue? [y/N]" });
   const screenQuestion = await f.sessions.get(f.id);
   assert.equal((await f.sessions.call<Receipt>(f.id, { op: "answer", requestId: randomUUID(), promptId: screenQuestion.attention.prompt!.id, option: 1, ...control })).state, "delivered");
-  assert.deepEqual(f.mutations().at(-1), { method: "surface.send_text", params: { surface_id: "surface", workspace_id: "workspace", text: "n\r" } });
+  assert.deepEqual(f.mutations().slice(-2), [
+    { method: "surface.send_text", params: { surface_id: "surface", workspace_id: "workspace", text: "n" } },
+    { method: "surface.send_key", params: { surface_id: "surface", key: "enter" } },
+  ]);
   f.setState({ screen: "> " });
   f.setState({ workspaces: [{ id: "workspace", panes: [{ surfaces: [{ id: "surface", type: "terminal", title: "Conversation" }, { id: "adjacent", type: "terminal", title: "Other terminal" }] }] }] });
   assert.equal((await f.sessions.call<Receipt>(f.id, { op: "stop", requestId: randomUUID(), ...control })).state, "delivered");
@@ -318,14 +321,47 @@ test("cmux sends no Enter when the highlight moves off the chosen option before 
   const f = await fixture(t);
   const menu = (selected: number) => ["Do you want to proceed?", ...["Yes", "No"].map((label, index) => `${index === selected ? "❯" : " "} ${index + 1}. ${label}`)].join("\n");
   const control = await f.claim();
-  const reject = async (screensAfterKey: string[]) => {
-    f.setState({ screen: menu(0), nextScreens: [], screensAfterKey });
+  const reject = async (screens: string[]) => {
+    f.setState({ screen: menu(0), nextScreens: [], screensAfter: { "surface.send_key": screens } });
     const open = await f.sessions.get(f.id), typed = f.mutations().length;
     const { state, result } = await f.sessions.call<Receipt & { result: string }>(f.id, { op: "answer", requestId: randomUUID(), promptId: open.attention.prompt!.id, option: 1, ...control });
     return [state, result, f.mutations().slice(typed).map(row => row.params.key)];
   };
   assert.deepEqual(await reject([menu(1), menu(0)]), ["delivered", "changed", ["down"]]);
   assert.deepEqual(await reject([menu(1), menu(1), "> "]), ["delivered", "closed", ["down", "enter"]]);
+  assert.deepEqual(await reject([`${menu(1)}\n\nOverwrite the lockfile? [Y/n]`]), ["delivered", "changed", ["down"]], "a question below the old menu is live");
+});
+
+test("cmux sends the Enter of a yes-or-no answer only while the screen still shows the question", { timeout: 60000 }, async (t) => {
+  const f = await fixture(t), question = "Install dependencies\nContinue? [y/N]";
+  const control = await f.claim();
+  const decline = async (afterLetter?: (string | null)[], afterEnter?: string[]) => {
+    f.setState({ screen: question, nextScreens: [], screensAfter: { ...(afterLetter ? { "surface.send_text": afterLetter } : {}), ...(afterEnter ? { "surface.send_key": afterEnter } : {}) } });
+    const open = await f.sessions.get(f.id), typed = f.mutations().length;
+    const answer = { op: "answer" as const, requestId: randomUUID(), promptId: open.attention.prompt!.id, option: 1, ...control };
+    const { state, result } = await f.sessions.call<Receipt & { result?: string }>(f.id, answer);
+    return [state, result, f.mutations().slice(typed).map(row => row.params.key ?? row.params.text)];
+  };
+  assert.deepEqual(await decline([`${question} n`], ["> "]), ["delivered", "closed", ["n", "enter"]], "the letter is echoed");
+  assert.deepEqual(await decline(undefined, [`${question} n`]), ["delivered", "closed", ["n", "enter"]], "the echo comes after the wait of 500 ms, so Enter was sent on the unchanged question");
+  assert.deepEqual(await decline(["Delete the cache\nContinue? [y/N]"]), ["uncertain", undefined, ["n"]], "another question");
+  assert.deepEqual(await decline([`${question} n\n\n${question}`]), ["uncertain", undefined, ["n"]], "the same question again");
+  assert.deepEqual(await decline([question, null]), ["uncertain", undefined, ["n"]], "the screen cannot be read after the letter");
+});
+
+test("a cmux trust dialog that loses its marker for one reading keeps its card and takes no Enter meanwhile", { timeout: 30000 }, async (t) => {
+  const f = await fixture(t), control = await f.claim();
+  const trust = (no: string, yes: string) => `/srv/project\n\nIs this a project you created or one you trust?\n\n${no} No, exit\n${yes} Yes, I trust this folder`;
+  const card = async (screen: string) => { f.setState({ screen }); return (await f.sessions.get(f.id)).attention.prompt!.id; };
+  const first = await card(trust(" ", "❯")), typed = f.mutations().length;
+  assert.equal(await card(trust(" ", " ")), first);
+  const answer = (promptId: number) => f.sessions.call<Receipt & { result: string }>(f.id, { op: "answer", requestId: randomUUID(), promptId, option: 0, ...control });
+  assert.equal((await answer(first)).result, "refused");
+  assert.deepEqual(f.mutations().slice(typed), []);
+  assert.equal(await card(trust(" ", "❯")), first);
+  f.setState({ screensAfter: { "surface.send_key": [trust(" ", " ")] } });
+  assert.equal((await answer(first)).result, "changed");
+  assert.deepEqual(f.mutations().slice(typed).map(row => row.params.key), ["up"]);
 });
 
 test("an unanswered Feed approval remains guarded through repeated Feed outages and restart", { timeout: 20000 }, async (t) => {

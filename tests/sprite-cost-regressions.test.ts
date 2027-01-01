@@ -751,9 +751,12 @@ test("TeamStepper collects before retrying a Sprite scout and syncs watchdog plu
       m.exitConfirmedAt = new Date(now()).toISOString();
     };
     const implStepper = new TeamStepper(implHost);
-    await implStepper.step(implStored as unknown as Parameters<TeamStepper["step"]>[0]);
+    const nextStep = () => implStepper.step(implStored as unknown as Parameters<TeamStepper["step"]>[0]);
+    await nextStep();
     assert.equal(breaker.isTripped(), true);
     assert.equal(impl.sprite?.watchdog?.phase, "active");
+    await waitUntil(() => Boolean(impl.sprite?.collected), "the final collect of the exited member");
+    await nextStep();
     assert.equal(run2.members.length, 2, "answered question after confirmed exit and collect must admit replacement");
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { blockDestructive } from "../packages/attention/src/attention.js";
 import { detectPrompt, isIdleScreen } from "../packages/attention/src/prompts.js";
 import { roleForLabel } from "../packages/attention/src/roles.js";
 
@@ -201,6 +202,18 @@ test("two yes-or-no questions with one last line differ by the lines directly ab
   assert.notEqual(install.fingerprint, overwrite.fingerprint);
 });
 
+for (const [kind, ...rows] of [
+  ["a command with a pipe", "git reset --hard | cat"],
+  ["a list", "These packages will be removed:", "- package-a", "- package-b"],
+  ["a command on two lines", "git reset --hard \\", "| cat"],
+  ["a command that reads its input", "tar xf -"],
+  ["a shell function", "cleanup() { git reset --hard; }"],
+]) test(`${kind} above a yes-or-no question belongs to it`, () => {
+  const found = yesNo("Install dependencies", ...rows);
+  assert.equal(found.detail, ["Install dependencies", ...rows].join("\n"));
+  assert.deepEqual(blockDestructive(found), rows.some(row => row.includes("git reset --hard")) ? { pattern: "git-reset-hard" } : undefined);
+});
+
 test("the recorded question of apt shows what it installs, and no line above that", () => {
   const recorded = screen("apt-install"), rows = recorded.slice(0, 12).map(row => row.trim());
   const apt = detectPrompt(recorded, "demo")!;
@@ -218,7 +231,7 @@ for (const [border, ...rows] of [
   ["a frame", "──────────", "╭─ Setup ─╮"],
   ["a numbered option", "❯ 1. Yes", "  2. No"],
   ["a key hint", "Esc to cancel"],
-  ["a spinner", "⠙ Resolving packages", "✻ Resolving packages"],
+  ["a spinner", "⠙ Resolving packages", "✻ Resolving packages", "Installing build dependencies ... \\", "Solving environment: |"],
   ["a timer", "Resolving packages (12s)", "Elapsed 0:42", "Elapsed 0:43"],
   ["a percentage", "Resolving packages 40%", "Resolving packages 41%"],
   ["a counter", "Resolving 3 of 10", "Resolving 4 of 10", "Resolving [4/10]"],

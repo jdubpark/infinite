@@ -41,7 +41,7 @@ const PROVIDER_CHROME_RE = new RegExp(
 const PROVIDER_MODEL_STATUS_RE =
   /^(?:[\s\u2800-\u28ff◐◓◑◒◴◷◶◵·✢✳✶✻✽•◦]*)(?:claude(?:-[a-z0-9._-]+)?|gpt-[a-z0-9._-]+|codex|opencode|grok(?:-[a-z0-9._-]+)?|o[134](?:-[a-z0-9._-]+)?)\b.*(?:[|·•]\s*(?:\$\d|\d+(?:\.\d+)?%|\d[\d,]*(?:\.\d+)?[kKmM]?\s+tokens?|\d{1,2}:\d{2}|context|cached|reasoning))/i;
 const STATUS_PERCENT_RE = /\b\d+(?:\.\d+)?%/g;
-const PERCENT_OR_COUNTER_RE = /\d%|\b\d+\s*(?:of|\/)\s*\d+\b/i;
+const PROGRESS_RE = /\d%|\b\d+\s*(?:of|\/)\s*\d+\b|(?:\.\.\.|…|:)\s+[|/\\-]$/i;
 const EMPTY_PARENS_RE = /\(\s*[·•,|/\-\s]*\)/g;
 
 function isProviderStatusRow(line: string): boolean {
@@ -77,7 +77,8 @@ function normalizeLine(raw: string, provider: SessionProvider): string {
 }
 
 export function isProgressRow(line: string, provider: SessionProvider): boolean {
-  return PERCENT_OR_COUNTER_RE.test(line) || normalizeLine(line, provider) !== line.replace(/[ \t]+/g, " ").trim();
+  const text = line.replace(ASCII_SPIN_TOKEN_RE, " ").replace(EMPTY_PARENS_RE, " ").replace(/[ \t]+/g, " ").trim();
+  return PROGRESS_RE.test(line) || normalizeLine(line, provider) !== text;
 }
 
 export function substantiveScreenFingerprint(lines: readonly string[], provider: Provider): string {

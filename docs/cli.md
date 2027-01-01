@@ -242,8 +242,8 @@ minutes that are left instead. Mission controls read the
 current revision before submitting an action. If the host does not confirm a
 start or a control, it may still have applied it. The command does not send it
 again, and prints the `mission status` command that shows the current state.
-`board` refreshes every two
-seconds in a terminal (retaining the last received board with a notice on
+In a terminal, `board` opens the workbench. With `INFINITE_LEGACY_TUI=1` it
+opens the older board screen instead, which refreshes every two seconds (retaining the last received board with a notice on
 transient read failures instead of exiting): use Up/Down to select a row, Tab to
 change the composer target, Enter to open the selected row or submit a mission,
 `a` to answer the question that the row shows (reusing one `requestId` across
@@ -251,9 +251,10 @@ retries of the same pending answer and locking navigation while an answer is in
 flight), and `q` or Ctrl+C to exit. The first character of typed text on an
 empty line is the command, also when the terminal sends more text with it. In
 pasted text and in an answer, `a` and `q` are ordinary letters. The answer goes
-only to the question and revision that `GET /api/board` named in the row when
-you pressed `a`. If the question changes, or if the row cannot be answered, the
-board drops the text and ignores typing until you press Enter. A host without
+only to the question that `GET /api/board` named in the row when you pressed
+`a`, and for a team only to that revision. If the question changes, or if the
+row cannot be answered, the board drops the text and ignores typing until you
+press Enter. A host without
 the `decision` field in its board rows makes the board refuse `a` and name the
 `status` and `answer` commands. In an interactive terminal, opening a
 mission row launches `infinite mission watch` (non-TTY prints its decision and

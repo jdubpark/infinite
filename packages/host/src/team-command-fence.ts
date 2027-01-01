@@ -20,7 +20,7 @@ type OperationCensus = NonNullable<Stored["census"]>;
 type CensusState = OperationCensus["state"];
 const SEVERITY: CensusState[] = ["ended", "unknown", "in-use", "running"];
 type Fenced = {
-  pending?: { id: string; failure?: { code?: string }; processesEnded?: OwnerStatement };
+  pending?: { id: string; kind?: string; failure?: { code?: string }; processesEnded?: OwnerStatement };
   census?: { pendingId: string; state: CensusState };
 };
 
@@ -36,6 +36,10 @@ export function processesCleared(stored: Fenced) {
 
 export function stopFenceLifted(stored: Fenced) {
   return stopFenced(stored) && processesCleared(stored);
+}
+
+export function failedSetupSettled(stored: Fenced) {
+  return stored.pending?.kind === "member" && stored.pending.failure?.code === "team-setup-failed" && processesCleared(stored);
 }
 
 function stopFenceRefusal(id: string, state: CensusState | undefined, code = "team-command-running") {

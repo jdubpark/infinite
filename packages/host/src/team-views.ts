@@ -3,7 +3,7 @@ import type { LinearService } from "./linear.js";
 import type { PromptAssignment } from "./notifier.js";
 import type { ProviderLimits } from "./provider-limits.js";
 import { teamLastActivityAt } from "./team-activity.js";
-import { stopFenceLifted } from "./team-command-fence.js";
+import { failedSetupSettled, stopFenceLifted } from "./team-command-fence.js";
 import { repairLimitReason } from "./team-consumer.js";
 import { missingRunExecutionIdentity } from "./team-creator.js";
 import { activeMember, boundedRecoveryText, coordinatorPermissionPrompt, livePermissionRecoveryStatuses, permissionRequestCount, type TeamKernel } from "./team-kernel.js";
@@ -26,7 +26,7 @@ import { blockedTeamCanResume, type Stored } from "./teams.js";
 import { combineCoverage, type UsageService } from "./usage-service.js";
 
 const promptTooLargeReason = "The accumulated team requirements exceed the prompt limit. Start a new team with consolidated requirements.";
-const recoverableContinueCodes = new Set(["repair-limit", "team-prompt-too-large", "repeated-check-failure", "agent-blocked", "missing-agent-report"]);
+const recoverableContinueCodes = new Set(["repair-limit", "team-prompt-too-large", "repeated-check-failure", "agent-blocked", "missing-agent-report", "team-setup-failed"]);
 let nextViewVersion = 0;
 
 function blockedTeamCanContinue(run: TeamRun, allowRemovedWorkspace = false): boolean {
@@ -81,7 +81,7 @@ export class TeamViews {
   }
   canContinue(stored: Stored, linearStatus = stored.run.linear?.status, allowRemovedWorkspace = false) {
     const run = stored.run;
-    if (!blockedTeamCanContinue(run, allowRemovedWorkspace) || !stored.prepared || stored.pending || this.host.commands.has(run.id) || stored.halt ||
+    if (!blockedTeamCanContinue(run, allowRemovedWorkspace) || !stored.prepared || stored.pending && !failedSetupSettled(stored) || this.host.commands.has(run.id) || stored.halt ||
         stored.deliveryAttempt || run.deliveryReceipt || run.stopReason || run.members.length >= 60 || run.members.some(member =>
           member.status !== "stopped" && !(member.role === "permission-coordinator" && member.status === "waiting")) ||
         (run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering", "uncertain"].includes(decision.status))) return false;

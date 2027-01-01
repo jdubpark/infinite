@@ -2,10 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import type { Manager } from "../packages/host/src/manager.js";
+import { type CensusResult, hostProcesses } from "../packages/host/src/process-census.js";
 import type { TeamProject } from "../packages/host/src/team-types.js";
+import { TeamError, TeamService } from "../packages/host/src/teams.js";
+import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { hostEntryArgs, waitFor } from "./helpers.js";
 import { fixture } from "./team-fixture.js";
 
@@ -44,3 +48,49 @@ test("the owner corrects a blocked run's checks with repo init", { timeout: 2400
     assert.equal(ready.events.filter(event => /The owner changed the project's checks\./.test(event.text)).length, 1, JSON.stringify(ready.events.slice(-3)));
   } finally { await f.close(); }
 });
+
+const RUNNING: CensusResult = { ok: true, findings: [{ pid: 101, reason: "recorded-group" }] };
+const ENDED: CensusResult = { ok: true, findings: [] };
+const UNKNOWN: CensusResult = { ok: false, problem: "prefix-unsupported" };
+
+function setupFixture() {
+  const f = schedulerFixture(), log = join(f.config.stateDir, "..", "setup.log");
+  const setup = (name: string, exitCode = 0) => ({ command: process.execPath, args: ["-e", `require("node:fs").appendFileSync(${JSON.stringify(log)}, "${name} "); process.exitCode = ${exitCode}`] });
+  const checks = [{ command: "git", args: ["status"] }];
+  let census = ENDED;
+  f.run.members = [];
+  f.run.headCommit = f.run.baseCommit;
+  const open = () => {
+    const teams = new TeamService(f.config, f.key, f.manager as unknown as Manager, (_project, start) => start(), undefined, undefined, { processes: { ...hostProcesses, census: async () => census } });
+    teams.start();
+    return teams;
+  };
+  return { f, setup, checks, open, ran: () => readFileSync(log, "utf8").trim().split(" "), census: (next: CensusResult) => { census = next; } };
+}
+
+for (const settled of ["the census finds no process", "the owner states that the processes ended"] as const) {
+  test(`a run blocked by a failed member setup continues with the corrected setup once ${settled}`, { timeout: 60000 }, async () => {
+    const { f, setup, checks, open, ran, census } = setupFixture();
+    f.config.projects[0]!.team = { checks, setup: setup("old", 1) };
+    f.writeTeam();
+    census(RUNNING);
+    const teams = open(), id = f.run.id;
+    const go = () => teams.continueRun(id, { requestId: randomUUID(), revision: 1 });
+    const unavailable = (error: unknown) => error instanceof TeamError && error.code === "team-continuation-unavailable";
+    const records = (teams as unknown as { records: Map<string, { halt?: string }> }).records;
+    try {
+      const blocked = await waitFor(async () => teams.get(id), run => run.status === "blocked" && !records.get(id)!.halt, 30000);
+      assert.deepEqual([blocked.blockCode, blocked.pendingOperation?.failureCode, blocked.continuable], ["team-setup-failed", "team-setup-failed", false]);
+      await assert.rejects(go(), unavailable, "a process of the setup still runs");
+      census(UNKNOWN);
+      await assert.rejects(go(), unavailable, "the host cannot tell whether a process of the setup still runs");
+      if (settled === "the census finds no process") census(ENDED);
+      else assert.equal((await teams.processesEnded(id, { requestId: randomUUID() })).continuable, true);
+      f.config.projects[0]!.team = { checks, setup: setup("new") };
+      const continued = await go();
+      assert.deepEqual([continued.status, continued.revision, continued.pendingOperation, continued.blockCode], ["planning", 2, undefined, undefined]);
+      await waitFor(async () => f.launches.length, count => count === 1, 30000);
+      assert.equal(ran().at(-1), "new");
+    } finally { await teams.close(); f.close(); }
+  });
+}

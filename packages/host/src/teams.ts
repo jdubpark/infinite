@@ -525,7 +525,7 @@ export class TeamService {
   }
   createForGoal(...args: Parameters<TeamCreator["createForGoal"]>) { return this.creator.createForGoal(...args); }
   createForMission(request: CreateTeam, missionId: string, lineup: TeamLineup, options: { baseRunId?: string; parallelismCeiling?: number; linearTracking?: boolean; requestSource?: ConnectorSource } = {}): Promise<TeamView> { return this.creator.createForMission(request, missionId, lineup, options); }
-  assertHandoffPolicy(policy: HandoffPolicy, sourceProvider?: Provider) { return this.creator ? this.creator.assertHandoffPolicy(policy, sourceProvider) : TeamCreator.prototype.assertHandoffPolicy.call({ host: this } as never, policy, sourceProvider); }
+  assertHandoffPolicy(policy: HandoffPolicy, sourceProvider?: Provider, started = false) { return this.creator ? this.creator.assertHandoffPolicy(policy, sourceProvider, started) : TeamCreator.prototype.assertHandoffPolicy.call({ host: this } as never, policy, sourceProvider, started); }
   createForHandoff(request: CreateTeam, handoff: TeamHandoffContext, policy: HandoffPolicy): Promise<TeamView> { return this.creator.createForHandoff(request, handoff, policy); }
   private replay(stored: Stored, operation: string, body: Action | Mutation | TeamContinue | TeamParallelism | VerificationMutation) {
     return matchOrMigrateSealedReceipt(stored.receipts, body.requestId, receiptDigest({ operation, ...body }), operation, stored.run.revision, "This request ID belongs to a different team action.", () => this.save(stored));
@@ -758,7 +758,7 @@ export class TeamService {
   private assertBudget(run: TeamRun, addingMember = false) {
     assertTeamExecutionIdentity(this.config, run);
     const policy = this.records.get(run.id)?.handoffPolicy;
-    if (policy) this.assertHandoffPolicy(policy);
+    if (policy) this.assertHandoffPolicy(policy, undefined, true);
     const budget = run.goal ?? run.handoff;
     if (budget && Date.now() >= Date.parse(budget.deadlineAt) && !this.extendDeadline(run, budget)) {
       run.stopReason = "deadline";

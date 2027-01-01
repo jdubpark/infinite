@@ -96,9 +96,10 @@ export class TeamCreator {
     const project = this.host.config.projects.find(item => item.id === parsed.projectId);
     return this.createRun(parsed, { missionId, ...(options.requestSource ? { requestSource: structuredClone(options.requestSource) } : {}), ...(options.baseRunId ? { baseRunId: options.baseRunId } : {}), parallelismCeiling: options.parallelismCeiling ?? 4, lineup: teamLineupSchema.parse(lineup) }, options.linearTracking ?? Boolean(project?.linear));
   }
-  assertHandoffPolicy(policy: HandoffPolicy, sourceProvider?: Provider) {
+  assertHandoffPolicy(policy: HandoffPolicy, sourceProvider?: Provider, started = false) {
+    const settings = (team: HandoffPolicy["project"] | undefined) => JSON.stringify(team && { ...withoutMainCheck(team), ...(started ? { checks: undefined, setup: undefined } : {}) });
     const project = this.host.config.projects.find(item => item.id === policy.projectId);
-    if (!project || JSON.stringify(withoutMainCheck(project.team)) !== JSON.stringify(withoutMainCheck(policy.project)) || JSON.stringify(project.linear) !== JSON.stringify(policy.linear) || realpathSync(project.path) !== policy.path || this.host.config.teams?.workspaceDir !== policy.workspaceDir || JSON.stringify(this.host.config.teams?.commandPrefix) !== JSON.stringify(policy.commandPrefix))
+    if (!project || settings(project.team) !== settings(policy.project) || JSON.stringify(project.linear) !== JSON.stringify(policy.linear) || realpathSync(project.path) !== policy.path || this.host.config.teams?.workspaceDir !== policy.workspaceDir || JSON.stringify(this.host.config.teams?.commandPrefix) !== JSON.stringify(policy.commandPrefix))
       throw new TeamError(409, "handoff-policy-changed", "Project authority changed after the source session started; inspect the checkpoint before creating a new team.");
     const selections = lineupProfiles(policy.lineup);
     for (const selection of selections) {

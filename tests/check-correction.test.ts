@@ -7,11 +7,12 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { Manager } from "../packages/host/src/manager.js";
 import { type CensusResult, hostProcesses } from "../packages/host/src/process-census.js";
+import type { HandoffPolicy } from "../packages/host/src/handoff-types.js";
 import type { TeamProject, TeamView } from "../packages/host/src/team-types.js";
 import { TeamError, TeamService } from "../packages/host/src/teams.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { hostEntryArgs, waitFor } from "./helpers.js";
-import { fixture } from "./team-fixture.js";
+import { fixture, mixedLineup } from "./team-fixture.js";
 
 const exec = promisify(execFile);
 const AUTHORS = new Set(["project-manager", "implementer", "integrator"]);
@@ -117,14 +118,23 @@ for (const settled of ["the census finds no process", "the owner states that the
   });
 }
 
-test("a handoff run prepares its members with the setup that it recorded when it started", { timeout: 60000 }, async () => {
+test("a handoff run keeps the commands that it recorded when it started, and every other change of its project still stops it", { timeout: 60000 }, async () => {
   const { f, setup, checks, open, ran } = setupFixture();
-  f.config.projects[0]!.team = { checks, setup: setup("corrected") };
-  f.run.handoff = { sourceSessionId: randomUUID(), checkpointHead: f.run.baseCommit, deadlineAt: new Date(Date.now() + 3600000).toISOString(), maxMembers: 8, project: { checks, setup: setup("recorded") } };
-  f.writeTeam();
-  const teams = open();
+  const recorded: TeamProject = { checks, setup: setup("recorded") };
+  const profile = { command: process.execPath, args: [] };
+  f.config.agents = { claude: profile, codex: profile, opencode: profile };
+  f.config.projects[0]!.team = { checks: [{ command: "git", args: ["diff"] }], setup: setup("corrected") };
+  f.run.handoff = { sourceSessionId: randomUUID(), checkpointHead: f.run.baseCommit, deadlineAt: new Date(Date.now() + 3600000).toISOString(), maxMembers: 8, project: recorded };
+  const policy: HandoffPolicy = { sourceSessionId: f.run.handoff.sourceSessionId, projectId: f.run.projectId, path: f.run.workspace, userRequest: f.run.objective, lineup: mixedLineup,
+    project: recorded, workspaceDir: f.config.teams!.workspaceDir, maxMinutes: 60, maxMembers: 16, parallelism: 2 };
+  f.writeTeam({ handoffPolicy: policy });
+  const teams = open(), changed = (error: unknown) => error instanceof TeamError && error.code === "handoff-policy-changed";
   try {
-    await waitFor(async () => f.launches.length, count => count === 1, 30000);
+    const run = await waitFor(async () => teams.get(f.run.id), current => current.status === "blocked" || f.launches.length === 1, 30000);
+    assert.equal(run.blockCode, undefined);
     assert.deepEqual(ran(), ["recorded"]);
+    assert.throws(() => teams.assertHandoffPolicy(policy), changed, "a handoff that has not started a run needs the commands that it recorded");
+    f.config.projects[0]!.team = { ...f.config.projects[0]!.team, handoff: "off" };
+    assert.throws(() => (teams as unknown as { assertBudget(run: unknown): void }).assertBudget(run), changed);
   } finally { await teams.close(); f.close(); }
 });

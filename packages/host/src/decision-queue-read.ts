@@ -1,3 +1,4 @@
+import { ownerOnlyPrompt } from "@infinite/attention";
 import { publicAttention, type Manager } from "./manager.js";
 import { isEvalSession } from "./types.js";
 import type { CmuxSessions } from "./cmux/index.js";
@@ -38,6 +39,8 @@ export async function readDecisionQueue(input: {
     if (assignment.owner === "user" && fullAttention.prompt?.kind === "permission") {
       const reason = input.permissions.ownerClass?.(session.id, fullAttention.prompt.id);
       if (reason && Object.hasOwn(ownerReasons, reason)) assignment.reviewReason = ownerReasons[reason];
+      else if (fullAttention.prompt.pinned === false && !ownerOnlyPrompt(fullAttention.prompt))
+        assignment.reviewReason = "Infinite does not recognize the text below this dialog, so it leaves the answer to you.";
     }
     return { id: session.id, title: session.title, projectId: session.projectId, status: session.status, backend: session.backend, attention: publicAttention(fullAttention), ...assignment,
       team: assignment.owner === "user" && session.team ? input.teams.decisionQueueSessionOrigin(session.team.runId, session.team.role) : undefined };

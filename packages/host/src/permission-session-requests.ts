@@ -80,7 +80,7 @@ export function outsideRun(session: Partial<Pick<Session, "provider" | "team" | 
 }
 
 export const answerableDialog = (prompt: Prompt | null | undefined): prompt is Prompt =>
-  Boolean(prompt && !ownerOnlyPrompt(prompt) && prompt.kind === "permission" && prompt.hash && (prompt.source === "screen" || prompt.source === "hook"));
+  Boolean(prompt && !ownerOnlyPrompt(prompt) && prompt.kind === "permission" && prompt.hash && prompt.pinned !== false && (prompt.source === "screen" || prompt.source === "hook"));
 
 const personHolds = (control: WorkerState["control"]) => Boolean(control && control.label !== SESSION_PERMISSION_ACTOR_LABEL);
 

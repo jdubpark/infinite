@@ -38,7 +38,7 @@ const underReview = (run: TeamRun, sessionId: string, promptId?: number) => prom
     ["pending", "reviewing", "approved", "answering"].includes(decision.status)) || promptId !== undefined &&
   (run.permissionRecovery?.requests ?? []).some(request => request.targetSessionId === sessionId && request.promptId === promptId && livePermissionRecoveryStatuses.has(request.status));
 const unreadPermissionPrompt = (prompt: Prompt) => !ownerOnlyPrompt(prompt) && !prompt.hash && prompt.kind === "permission";
-const agentPermissionPrompt = (prompt: Prompt) => !ownerOnlyPrompt(prompt) && Boolean(prompt.hash) && (prompt.kind === "permission" || isCollapsedPermissionPrompt(prompt));
+const agentPermissionPrompt = (prompt: Prompt) => !ownerOnlyPrompt(prompt) && Boolean(prompt.hash) && prompt.pinned !== false && (prompt.kind === "permission" || isCollapsedPermissionPrompt(prompt));
 const coordinatorReviewLive = (run: TeamRun) =>
   run.members.some(member => member.revision === run.revision && member.role === "permission-coordinator" && activeMember(member) &&
     !(member.status === "unavailable" && terminalPermissionCoordinator(run, member))) ||

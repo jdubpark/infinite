@@ -11,6 +11,7 @@ import { requesterNotice } from "../packages/host/src/permission-policy.js";
 import { SessionPermissionRequests, sessionPermissionRequestId, type ListedSession, type SessionPermissionAnswer, type SessionPermissionHost } from "../packages/host/src/permission-session-requests.js";
 import type { PermissionDeliveryService, PermissionHandled, PermissionInteractiveTarget } from "../packages/host/src/permission-agent-types.js";
 import type { Config, ControlLease, Event, Project, Session, WorkerRequest, WorkerState } from "../packages/host/src/types.js";
+import { readDecisionQueue } from "../packages/host/src/decision-queue-read.js";
 import { Manager } from "../packages/host/src/manager.js";
 import { socketPath } from "../packages/host/src/ipc.js";
 import { writeSealed } from "../packages/host/src/vault.js";
@@ -178,6 +179,27 @@ test("a team member, a mission coordinator and a laptop session never take this 
     assert.equal(h.service.holder("owner-prompt", 1), "owner");
     assert.equal(h.service.holder("laptop", 1), "owner", "a dialog this path never handed is the owner's, whatever the delivery service says");
     assert.equal(h.service.holder("member", 1), "agent", "a team member's dialog is the delivery service's to place");
+  } finally { h.close(); }
+});
+
+test("the owner gets a dialog that the host does not recognize on the screen at once, with the reason", async () => {
+  const h = harness();
+  try {
+    const shown = async () => (await readDecisionQueue({
+      manager: { list: async () => h.rows() } as unknown as Pick<Manager, "list">, cmux: undefined, permissions: h.service,
+      teams: { decisionQueueCandidates: () => [], decisionQueueSessionOrigin: () => undefined, promptOwner: () => "user" },
+      goals: { decisionAnswerable: () => false }, missions: { decisionQueueCandidates: () => [] },
+    })).decisions.map(item => [item.origin.id, "reviewReason" in item ? item.reviewReason : undefined]);
+    h.add("recognized", "covered", {}, permissionPrompt(1, { pinned: true }));
+    h.add("unknown-hint", "covered", {}, permissionPrompt(1, { pinned: false }));
+    h.add("owner-only", "covered", {}, permissionPrompt(1, { pinned: false, ownerOnly: true }));
+    h.service.observe(h.rows());
+    assert.deepEqual(["recognized", "unknown-hint"].map(id => h.service.holder(id, 1)), ["undecided", "owner"]);
+    assert.deepEqual(await shown(), [
+      ["owner-only", undefined], ["unknown-hint", "Infinite does not recognize the text below this dialog, so it leaves the answer to you."]]);
+    await h.settle();
+    assert.deepEqual((h.delivery as FakeDelivery).targets.map(target => target.request.requester.sessionId), ["recognized"]);
+    assert.equal(await h.service.target("unknown-hint"), undefined);
   } finally { h.close(); }
 });
 

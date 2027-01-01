@@ -112,6 +112,7 @@ const READ_COMMANDS = new Set(["cat", "head", "tail", "less", "more", "grep", "e
 const WRITE_COMMANDS = new Set(["rm", "rmdir", "unlink", "shred", "truncate", "touch", "mkdir", "chmod", "chown", "chgrp", "tee", "dd", "chattr", "setfacl"]);
 const COPY_COMMANDS = new Set(["cp", "mv", "install", "rsync", "ln", "scp"]);
 const PATH_COMMANDS = new Set([...READ_COMMANDS, ...WRITE_COMMANDS, ...COPY_COMMANDS, "sed", "awk", "source", "."]);
+const HTTP_CLIENTS = new Set(["curl", "wget", "http", "https", "xh", "gh"]);
 const SHELL_TOOLS = new Set(["bash", "shell", "exec_command", "local_shell", "unified_exec", "dialog", "exec", "run_command", "terminal"]);
 const READ_TOOL = /^(?:read|view|glob|grep|ls|list|search|find|notebookread|webfetch)$/i;
 const WRITE_TOOL = /(?:write|edit|patch|create|delete|remove|move|rename|notebookedit)/i;
@@ -249,6 +250,10 @@ function operandTargets(command: SimpleCommand, cwd: string | undefined, add: (w
       else if (argv[index].startsWith("--git-dir=") || argv[index].startsWith("--work-tree=")) add(argv[index].slice(argv[index].indexOf("=") + 1), "unknown", base);
     }
   }
+  if (HTTP_CLIENTS.has(name)) for (const word of argv.slice(1)) {
+    const file = /^(?:-[A-Za-z]+(?=\.{0,2}\/)|[^@<]*[@<]"?)([^;,"]+)/.exec(word)?.[1];
+    if (file) add(file, "unknown", base);
+  }
   const operands: string[] = [];
   let afterDoubleDash = false;
   for (let index = 1; index < argv.length; index++) {
@@ -322,6 +327,7 @@ function runsPattern(argv: readonly string[], pattern: readonly string[], loose 
       for (;; index++) {
         const word = argv[index];
         if (word === undefined) return false;
+        if (loose && !skipAnyValue && !optionWord(word) && word.includes("$")) return true;
         if (wordMatches(word, want)) break;
         if (optionWord(word)) { if (!skipAnyValue && mayTakeValue(word) && valued.includes(word)) index++; continue; }
         if (skipAnyValue && mayTakeValue(argv[index - 1])) continue;
@@ -367,9 +373,14 @@ const hostListed = (host: string, list: readonly string[]) =>
   list.some(entry => entry.startsWith(".") ? host.endsWith(entry) || host === entry.slice(1) : host === entry);
 
 function isGlobalSettingsCommand(command: SimpleCommand, request: PermissionRequest, real?: PathResolver, loose = false): boolean {
-  return globalSettingsWords(command, commandWords(command), request, real)
-    || (loose && globalSettingsWords(command, commandWords(command, true), request, real));
+  const words = commandWords(command), at = SETTINGS_GROUPS.has(words[1] ?? "") ? 2 : 1;
+  return globalSettingsWords(command, words, request, real)
+    || (loose && globalSettingsWords(command, commandWords(command, true), request, real))
+    || (loose && SETTINGS_PROGRAMS.has(command.name) && Boolean(words[at]?.includes("$")));
 }
+
+const SETTINGS_PROGRAMS = new Set(["git", "npm", "pnpm", "yarn", "gh", "defaults", "claude", "codex", "opencode", "launchctl", "systemctl"]);
+const SETTINGS_GROUPS = new Set(["config", "extension", "alias", "features"]);
 
 function globalSettingsWords(command: SimpleCommand, words: readonly string[], request: PermissionRequest, real?: PathResolver): boolean {
   const [name, sub, third] = [posix.basename(words[0] ?? ""), words[1], words[2]];
@@ -536,7 +547,7 @@ function embeddedCommand(request: PermissionRequest, reading: RequestReading, fa
     const candidates: Array<{ source: string; depth: number }> = [];
     command.argv.forEach((word, index) => {
       if (index === 0) return;
-      if (!word.startsWith("-")) candidates.push({ source: command.argv.slice(index).map(quoteWord).join(" "), depth: command.depth });
+      if (!word.startsWith("-")) candidates.push({ source: [word.replace(/(?<=[\w.-])@[^@/\s]*$/, ""), ...command.argv.slice(index + 1)].map(quoteWord).join(" "), depth: command.depth });
       if (/\s/.test(word) && command.depth < MAX_SHELL_DEPTH) candidates.push({ source: word, depth: command.depth + 1 });
     });
     for (const { source, depth } of candidates) {

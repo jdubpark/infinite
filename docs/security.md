@@ -1058,9 +1058,13 @@ Limits that remain:
   marker, the dynamic install path protects only the install directory itself.
   A marked release directly below `/` also protects only its own directory,
   because the class rules never protect `/`.
-- A command whose effect the host cannot read (a script file, a remote shell,
-  a program name that a substitution prints) matches no class rule. It is
-  raised to the strong tier. The host reads a literal shell body
+- A command whose effect the host cannot read (a shell script file, a remote
+  shell, a program name that a substitution prints) matches no class rule. It is
+  raised to the strong tier. A shell script file is one that a shell runs
+  (`bash setup.sh`) or one that is run by a path that ends in `.sh`, `.bash`,
+  `.zsh`, `.ksh` or `.command` (`./setup.sh`). Other files that run are not
+  raised for that: `python3 setup.py`, `node setup.mjs` and `./configure` can
+  reach the light tier. The host reads a literal shell body
   (`sh -c '...'`) to three layers
   and applies a wrapper's working directory (`env -C`, `sudo -D`, `cd`). A
   deeper body, a body that the outer shell expands, and a directory that the
@@ -1070,12 +1074,16 @@ Limits that remain:
   as code and is raised.
   A wrapper that the host does not know
   is raised when its words contain a command that a class rule names; that
-  search is bounded, and a request past its bounds is raised too. Options
-  between a program and its subcommand do not hide the subcommand. Interpreter
+  search is bounded, and a request past its bounds is raised too. It leaves out
+  a version behind the program name (`npx wrangler@latest login`). Options
+  between a program and its subcommand do not hide the subcommand. A variable in
+  the place of a subcommand that a class rule names (`systemctl "$verb"`) is
+  raised. Interpreter
   code is not read: code in an option, attached or combined
   (`python3 -c'...'`, `perl -ne`, `node --eval=...`), a program piped into an
   interpreter, and interpreter code behind a wrapper the host does not know are
-  raised. The search
+  raised. After the first pipe of a command, each later interpreter without a
+  script counts as fed by a pipe. The search
   also raises some routine commands, for example a commit message that reads
   as a credential command. Those cost a strong turn. A command in backticks or
   in `$(...)` is read as a command that runs, also inside single quotes, so a
@@ -1088,6 +1096,11 @@ Limits that remain:
   relative module/library search paths or `GIT_DIR` values are exempt. These
   exemptions never apply to appends: the concatenated value is unknown. Node
   `data:` loader values and Perl `-M` values with a code suffix are inline code.
+- A file that `curl`, `wget`, `http`, `https`, `xh` or `gh` sends is a path of
+  the command like any other operand. The host reads the text after the first
+  `@` or `<` of a word (`-F file=@notes.txt`) and a path attached to a short
+  option (`-T/srv/notes.txt`). When one word names several files, only the first
+  is read.
 - The host resolves at most 600,000 characters of paths for one request. A path
   counts each time it is resolved, with the longer of its written and its real
   form, and a path that the host cannot read counts as 4,096 characters. A
@@ -1121,6 +1134,9 @@ Limits that remain:
   changes the directory of no later command, and the request is raised. A `cd`
   directly after `time` does change it, as in the shell, and is raised too. The
   host decodes `$'...'` and `$"..."` and raises every command that holds one.
+  A quote inside `${...}` in double quotes can end the string earlier for the
+  host than for the shell. Such a command is raised, and so is a text whose last
+  quote stays open.
   When a text holds a command substitution, a backtick or a process
   substitution, the request is raised, unless all of them stand in single
   quotes. In both cases the host reads each part between these openers, closing

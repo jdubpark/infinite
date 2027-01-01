@@ -16,7 +16,7 @@ import { feedProvider } from "./fixtures/feed-provider.js";
 import { inProcessHost, waitFor } from "./helpers.js";
 import { lineup, seedFixtureProvenance } from "./mission-harness.js";
 
-type Earlier = "allowed record" | "unknown record" | "no record" | "unreadable" | "never launched";
+type Earlier = "allowed record" | "unknown record" | "unreadable record" | "no record" | "unreadable" | "started and lost" | "never launched";
 type Seed = { name: string; id: string; answer: string; open: string; projects: string[]; earlier: Earlier[]; team?: "recorded" | "no record" };
 
 const seed = (name: string, earlier: Earlier[] = [], projects = ["rehearsal"]): Seed =>
@@ -29,9 +29,19 @@ function saveUnknownProvenance(config: Config, sessionId: string) {
   finally { evidence.close(); }
 }
 
+function damageProvenance(config: Config, sessionId: string) {
+  const evidence = new EvidenceStore({ databasePath: evidenceDatabasePath(config.stateDir), vaultKey: readFileSync(config.keyFile) });
+  try {
+    assert.ok(openAuthorityLedger(evidence));
+    assert.equal(evidence.write(tx => tx.run("UPDATE context_provenance SET encrypted_detail='unreadable' WHERE entity_key_hmac=?",
+      tx.index("provenance-entity", `session:${sessionId}`)).changes), 1);
+  } finally { evidence.close(); }
+}
+
 function saveEarlier(config: Config, item: Seed, earlier: Earlier, index: number) {
   const sessionId = randomUUID(), memberId = randomUUID(), at = new Date().toISOString();
-  if (earlier === "allowed record") seedFixtureProvenance(config, "session", sessionId, item.projects);
+  if (earlier === "allowed record" || earlier === "unreadable record") seedFixtureProvenance(config, "session", sessionId, item.projects);
+  if (earlier === "unreadable record") damageProvenance(config, sessionId);
   if (earlier === "unknown record") saveUnknownProvenance(config, sessionId);
   if (earlier === "no record" || earlier === "unreadable") {
     const directory = join(config.stateDir, "sessions", sessionId), file = join(directory, "meta.sealed");
@@ -42,7 +52,8 @@ function saveEarlier(config: Config, item: Seed, earlier: Earlier, index: number
       contextVersion: 0, context: "", initialPrompt: "", team: { runId: item.id, memberId, revision: index + 1, role: "mission-coordinator" },
     } }));
   }
-  return { memberId, sessionId, revision: index + 1, prompt: "Earlier", cursor: 0, stopRequestId: randomUUID(), status: "stopped", endedAt: at };
+  return { memberId, sessionId, revision: index + 1, prompt: "Earlier", cursor: 0, stopRequestId: randomUUID(), status: "stopped",
+    ...(earlier === "started and lost" ? { startedAt: at } : {}), endedAt: at };
 }
 
 function saveMission(config: Config, item: Seed) {
@@ -139,6 +150,7 @@ test("A waiting coordinator leaves the Feed's answer about the earlier coordinat
     [seed("a session without a record", ["no record"]), false],
     [seed("an unreadable session", ["unreadable"]), false],
     [damaged, false],
+    [seed("a started coordinator without files after an allowed record", ["allowed record", "started and lost"]), false],
     [seed("no launch", ["never launched"]), true],
     [seed("no launch after an allowed record", ["allowed record", "never launched"]), true],
     [seed("no launch after an unknown record", ["unknown record", "never launched"]), false],
@@ -160,6 +172,12 @@ test("A waiting coordinator leaves the Feed's answer about the earlier coordinat
     assert.equal(mission(item).coordinator?.status, "running");
   }
   assert.deepEqual(await answers(), expected, "during the wait");
+});
+
+test("An earlier record that the host cannot read refuses its mission and leaves the rest of the Feed", { timeout: 60_000 }, async t => {
+  const readable = seed("the readable list", ["allowed record", "never launched"]), damaged = seed("the damaged list", ["unreadable record", "never launched"]);
+  const { asks } = await openHost(t, [readable, damaged], "waits");
+  assert.deepEqual([await asks(readable), await asks(damaged)], [true, false]);
 });
 
 test("The Feed refuses a mission whose subteam has no record, before and during the wait", { timeout: 60_000 }, async t => {

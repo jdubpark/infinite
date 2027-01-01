@@ -33,6 +33,7 @@ const QUESTION_OPTION = /^(chat about this|other|skip|type something|yes,\s*impl
 const MULTI = /a to select all|n to select none/i;
 const YES_NO = /(\[(y\/N|Y\/n|y\/n)\]|\((y\/n|yes\/no)\))\s*:?\s*$/i;
 const KEY_HINT = /^(Enter to|Esc to|Press )/i;
+const ENTER_CHOOSES = /\benter to (confirm|continue|select)\b/i;
 const CODE_MODE_FOOTER = /^(Tellushowitgoeswith\/feedback)?(Entertoconfirm·?Esctostartwithoutit)?$/i;
 
 export function normalisedLines(text?: string): string[] {
@@ -206,8 +207,8 @@ const firstTextCol = (line: string) => line.search(/[^\s│┃]/);
 const numberCol = (line: string) => line.search(/\d{1,2}\.\s/);
 
 export function showsUnreadQuestion(lines: string[]): boolean {
-  const clean = lines.map(cleanLine);
-  return clean.some((line) => OPTION.exec(line)?.[1]) || YES_NO.test(clean[findLastIndex(clean, (line) => line !== "")] ?? "");
+  const clean = lines.map(cleanLine), last = clean[findLastIndex(clean, (line) => line !== "")] ?? "";
+  return clean.some((line) => OPTION.exec(line)?.[1]) || YES_NO.test(last) || ENTER_CHOOSES.test(last);
 }
 
 function continuesOption(clean: string[], raw: string[], row: number, column: number): boolean {

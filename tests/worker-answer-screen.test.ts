@@ -146,14 +146,32 @@ test("feedback is held back when another dialog is on the screen before attentio
 });
 
 const clipped = ["› 2. Keep existing files", "  3. Ask before replacing files [y/n]"];
+const unnumbered = {
+  trust: [" Trust this folder?", "", " /srv/project", "", " ❯ No, exit", "   Yes, I trust this folder", "", " enter to confirm · esc to cancel"],
+  "text style": [" Choose the text style that looks best with your terminal", "", " ❯ ✔ Auto (match terminal)", "     Dark mode", "", " ↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting"],
+};
 for (const [name, rows] of Object.entries({
-  "": clipped, " and its marker": clipped.map(row => row.replace("›", " ")), " and it does not end with [y/n]": clipped.map(row => row.replace(" [y/n]", "")),
-})) test(`feedback is held back when the next menu is drawn without its first option${name}`, { timeout: 30_000 }, async () => {
+  "is drawn without its first option": clipped, "is drawn without its first option and its marker": clipped.map(row => row.replace("›", " ")),
+  "is drawn without its first option and does not end with [y/n]": clipped.map(row => row.replace(" [y/n]", "")),
+  "is the trust menu of Claude Code 2.1.358, which has no numbers": unnumbered.trust,
+  "is the text style menu of Claude Code 2.1.358, which has no numbers": unnumbered["text style"],
+})) test(`feedback is held back when the next menu ${name}`, { timeout: 30_000 }, async () => {
   assert.deepEqual(await answerFirst([dialog("npm run check"), rows], { option: 1, text }), held);
 });
 
 test("the notice of a delegated session answer is held back when the next menu is drawn without its first option", { timeout: 30_000 }, async () => {
   await answerDelegated("session", [dialog("npm run check"), clipped], requesterNotice("unrelated"));
+});
+
+for (const [name, rows] of Object.entries(unnumbered)) test(`ordinary input reaches the ${name} menu without numbers once the card of an earlier dialog is closed`, { timeout: 30_000 }, async () => {
+  const worker = await fixture("demo");
+  try {
+    await worker.command(`show ${JSON.stringify(dialog("npm run check"))}`);
+    await waitFor(() => worker.call({ op: "state" }), state => Boolean(state.attention.prompt?.hash));
+    await worker.command(`show ${JSON.stringify(rows)}`);
+    await waitFor(() => worker.call({ op: "state", screen: true }), state => state.screen.includes("enter to") && state.attention.prompt === undefined);
+    assert.equal((await worker.call<Receipt>({ op: "input", requestId: randomUUID(), text: "hello", submit: true })).state, "delivered");
+  } finally { await worker.stop(); }
 });
 
 test("ordinary input is refused once another question stands below the open dialog, before attention holds that question", { timeout: 30_000 }, async () => {

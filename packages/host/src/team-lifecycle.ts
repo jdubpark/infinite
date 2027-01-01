@@ -134,9 +134,10 @@ export class TeamLifecycle {
     });
   }
   interruptedDelivery(stored: Stored): { reason: string; confirmable: boolean } | undefined {
-    if (stored.run.status !== "paused" || !stored.deliveryAttempt || heldWaiting(stored)) return undefined;
-    const route = stored.halt ? "" : unreportedDeliveryRoute(stored);
-    return { confirmable: route !== "", reason: route || (stored.halt ? stoppingReason : `The goal's run stopped during its delivery, and the host cannot start another delivery agent for it. Look at the branch and the pull request on GitHub. \`infinite goal cancel ${stored.run.goal?.id}\` ends the goal, and its existing work remains available.`) };
+    const { run, pending } = stored;
+    if (!["paused", "blocked", "cancelled"].includes(run.status) || !stored.deliveryAttempt || heldWaiting(stored)) return undefined;
+    const stopping = stored.halt && (!pending || this.host.commands.has(run.id)), route = stored.halt ? "" : unreportedDeliveryRoute(stored);
+    return { confirmable: route !== "", reason: route || (stopping ? stoppingReason : `The goal's run stopped during its delivery, and the host cannot start another delivery agent for it. Look at the branch and the pull request on GitHub. \`infinite goal cancel ${run.goal?.id}\` ends the goal, and its existing work remains available.`) };
   }
   resumeRefusal(stored: Stored, verificationRecovery: Stored["verificationRecovery"]): TeamError | undefined {
     const run = stored.run;

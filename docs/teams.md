@@ -1985,10 +1985,14 @@ reports the goal as refused. The goal's reason names the command:
 The host then starts another delivery agent under the conditions of this section,
 and the goal runs again only after the run accepted the request. The reason names
 only `infinite goal cancel GOAL_ID` when no other agent can start: the delivery
-agent had already reported, the run is at its member limit, or it belongs to an
-optimization relay. A resume with text is refused when no delivery waits for it.
-If the host stops after the run accepted the text and before the goal was saved, the
-goal still shows as paused while its run delivers. Resume it without text.
+agent had already reported, the run is at its member limit, it belongs to an
+optimization relay, or it is blocked or cancelled. It is also the only way on after a
+pause or a host stop that interrupted the preparation of the new agent. While the goal
+is paused, it keeps such a run and starts no other cycle. The new agent has the same
+bounded automatic retries as the delivery of a standalone run. A resume with text is
+refused when no delivery waits for it. If the host stops after the run accepted the
+text and before the goal was saved, the goal can still show as paused while its run
+delivers. Resume it without text.
 
 The route also refuses a run whose ended agent left changes in its clone. The
 refusal names the changed paths, or both commits when the checkout moved. Read the

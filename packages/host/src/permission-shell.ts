@@ -291,7 +291,7 @@ function readSubstitutions(source: string, start: Directory, real: PathResolver 
   }
 }
 
-function readLine(source: string, start: Directory, real: PathResolver | undefined, depth: number, reasons: Set<string>, rawLines?: SimpleCommand[][]): SimpleCommand[] {
+function readLine(source: string, start: Directory, real: PathResolver | undefined, depth: number, reasons: Set<string>, rawLines?: SimpleCommand[][], piped = false): SimpleCommand[] {
   const tokens = lex(source, reasons);
   const unplaced = tokens.some((token, index) => token.kind === "op" && REDIRECTS.has(token.text) && tokens[index + 1]?.kind !== "word");
   const hereDocument = rawLines !== undefined && /(?<!<)<<(?!<)/.test(source.replace(/\\+\n?/g, ""));
@@ -301,7 +301,6 @@ function readLine(source: string, start: Directory, real: PathResolver | undefin
   const commands: SimpleCommand[] = [];
   let current: Token[] = [];
   let directory = start;
-  let piped = false;
   const flush = () => {
     const inner = current.slice(reservedWords(current)), reserved = inner.length < current.length;
     read();
@@ -321,7 +320,7 @@ function readLine(source: string, start: Directory, real: PathResolver | undefin
     const command: SimpleCommand = { ...rest, depth };
     if (body !== undefined) {
       if (depth >= MAX_SHELL_DEPTH) { reasons.add("shell-depth"); commands.push(command); return; }
-      const inner = readLine(body, { path: command.cwd, unknown: Boolean(command.cwdUnknown) }, real, depth + 1, reasons, rawLines);
+      const inner = readLine(body, { path: command.cwd, unknown: Boolean(command.cwdUnknown) }, real, depth + 1, reasons, rawLines, piped);
       for (const nested of inner) commands.push(command.privileged ? { ...nested, privileged: true } : nested);
       if (command.redirects.length || command.writes?.length) commands.push({ ...command, argv: [], name: "", words: [] });
       return;
@@ -330,7 +329,7 @@ function readLine(source: string, start: Directory, real: PathResolver | undefin
     commands.push(command);
   };
   for (const token of tokens) {
-    if (token.kind === "op" && SEPARATORS.has(token.text)) { flush(); piped = token.text === "|" || token.text === "|&"; }
+    if (token.kind === "op" && SEPARATORS.has(token.text)) { flush(); piped ||= token.text === "|" || token.text === "|&"; }
     else current.push(token);
   }
   flush();
@@ -410,6 +409,7 @@ function lex(source: string, reasons: Set<string>): Token[] {
     }
     const processId = char === "$" ? /^\$(?:\\\n)*\$(?!\()/.exec(source.slice(index))?.[0] : undefined;
     if (processId) { word += "$$"; inWord = true; expands = true; index += processId.length - 1; continue; }
+    if (char === "$" && /^\$(?:\\\n)+["']/.test(source.slice(index))) reasons.add("dollar-quote");
     if (char === "$" && next === "\"") { reasons.add("dollar-quote"); expands = true; continue; }
     if (char === "$" && next === "'") {
       const from = index + 2;
@@ -420,20 +420,27 @@ function lex(source: string, reasons: Set<string>): Token[] {
     }
     if (char === "'") {
       const close = source.indexOf("'", index + 1);
+      if (close < 0) reasons.add("open-quote");
       const stop = close < 0 ? source.length : close;
       word += source.slice(index + 1, stop); inWord = true; index = stop;
       continue;
     }
     if (char === "\"") {
       inWord = true;
+      let expansions = 0;
       for (index++; index < source.length && source[index] !== "\""; index++) {
         const inner = source[index];
         if (inner === "\\" && source[index + 1] === "\n") reasons.add("line-continuation");
         if (inner === "\\" && "\"\\$`\n".includes(source[index + 1] ?? "")) { word += source[++index]; continue; }
         if (inner === "`" || (inner === "$" && source[index + 1] === "(")) reasons.add("command-substitution");
         if (inner === "$") expands = true;
+        if (inner === "$" && source[index + 1] === "{") expansions++;
+        if (inner === "}" && expansions > 0 && source[index - 1] !== "\\") expansions--;
+        if (inner === "'" && expansions > 0) reasons.add("nested-quote");
         word += inner;
       }
+      if (expansions > 0) reasons.add("nested-quote");
+      if (index >= source.length) reasons.add("open-quote");
       continue;
     }
     if (char === "`") { reasons.add("command-substitution"); word += char; inWord = true; continue; }
@@ -574,6 +581,7 @@ function build(tokens: Token[], reasons: Set<string>, directory: Directory, real
   if (codeEnvironment) reasons.add("code-environment");
   if (!argv.length && !redirects.length && body === undefined) return undefined;
   if (nameWord?.expands) reasons.add("variable-command");
+  if (/\/[^/]*\.(?:sh|bash|zsh|ksh|command)$/.test(nameWord?.text ?? "")) reasons.add("shell-script");
   if (name === "ssh") reasons.add("remote-command");
   if (name === "sftp" || argv.slice(1).some(word => remoteOperand(name, word))
     || (name === "rsync" && argv.some(word => word === "--rsh" || word.startsWith("--rsh=") || /^-[A-Za-z0-9]*e/.test(word))))

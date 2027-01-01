@@ -370,6 +370,7 @@ export class TeamRecovery {
           throw new TeamError(409, "linear-reconciliation-required", "Linear has not confirmed the current issue and requirements. Refresh tracking before continuing this run.");
       }
       if (run.workspaceRemovedAt) throw new TeamError(409, "team-workspace-removed", "This run's workspaces were removed under the retention policy; start a new run.");
+      if (stored.pending?.failure?.code === "team-setup-failed") await this.host.refreshOperationCensus(stored, true);
       if (!this.host.canContinue(stored, run.linear?.status, true))
         throw new TeamError(409, "team-continuation-unavailable", "This blocked run has unresolved work, an uncertain side effect, or no safely continuable standalone revision.");
       this.host.assertBudget(run, true);
@@ -403,6 +404,7 @@ export class TeamRecovery {
       next.run.review = undefined;
       next.run.round = 0;
       next.checkHead = undefined;
+      next.pending = undefined;
       next.verificationRecovery = undefined;
       next.run.brief = undefined;
       next.run.noChange = undefined;

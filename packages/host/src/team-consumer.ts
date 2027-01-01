@@ -15,7 +15,7 @@ import { pathField, planDigest, profileIdentity, type ReplacementCause } from ".
 import { taskFeatures } from "./task-features.js";
 import { recordedTaskLimitations } from "./team-task-limitations.js";
 import { TeamError, assertMemberReadOnly, assertMemberScope, captureDeliveryBaseline, captureMemberResult, integrateMemberResult, prepareRecoveryWorkspaceFromSource, prepareVerificationWorkspace, teamCommand, teamGitArgs, teamHead, teamOperationCommand, validateTeamPlan, type CommandResult } from "./team-workspace.js";
-import { automaticRecoveryLimit, canReuseMemberPrompt, digest, recoveriesUsed, timestamp, type TeamKernel } from "./team-kernel.js";
+import { automaticRecoveryLimit, canReuseMemberPrompt, digest, heldReports, recoveriesUsed, timestamp, type TeamKernel } from "./team-kernel.js";
 import { ENRICH_LIMIT, isBenignEnrichError, type TeamDiagnostics } from "./team-diagnostics.js";
 import { deliveryBranchMatches, deliveryInspectionHash, type DeliveryReconciliationReport } from "./team-recovery.js";
 import { planRunObjective, runObjectiveNote } from "./objective-runs.js";
@@ -418,7 +418,7 @@ export class TeamConsumer {
       }, member); return;
     }
     if (report.kind === "delivery-reconciliation" || report.kind === "delivery" || report.kind === "delivery-repair" || report.kind === "pull-request") {
-      const seam = armSeam(this.host.options?.tracer ?? NOOP_TRACER, "git-delivery", run.id, "git.delivery-report");
+      const seam = armSeam(!heldReports.has(report) && this.host.options?.tracer || NOOP_TRACER, "git-delivery", run.id, "git.delivery-report");
       const tracer = seam.tracer;
       try {
         if (run.relayApplied && (report.kind === "delivery-reconciliation" || report.kind === "delivery-repair"))

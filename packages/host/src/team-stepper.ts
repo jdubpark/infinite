@@ -15,7 +15,7 @@ import { TeamError, assertMemberReadOnly } from "./team-workspace.js";
 import { commandStopReasons, stopFenced } from "./team-command-fence.js";
 import { HOST_LOAD_REASON_PREFIX } from "./host-load.js";
 import { permissionEvidenceHash } from "./team-permissions.js";
-import { activeMember, answerFeedback, assignment, canReuseMemberPrompt, damagedReadStateReason, livePermissionRecoveryStatuses, permissionCoordinatorDecision, terminalPermissionCoordinator, timestamp, type TeamKernel } from "./team-kernel.js";
+import { activeMember, answerFeedback, assignment, canReuseMemberPrompt, damagedReadStateReason, livePermissionRecoveryStatuses, permissionCoordinatorDecision, terminalPermissionCoordinator, timestamp, waitingDelivery, type TeamKernel } from "./team-kernel.js";
 import { expireQueuedPermissionReview, isBenignFenceError, isBenignStopError, type TeamDiagnostics } from "./team-diagnostics.js";
 import type { TeamReviewFeedback } from "./team-review-feedback.js";
 import { missingDeliveryReportReason, recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
@@ -361,7 +361,7 @@ export class TeamStepper {
         }
         const base = liveBase(stored);
         if (stored.pending && (!live || member.status === "queued") && !(base && member.role === "implementer")) continue;
-        if (member.exitConfirmedAt && member.report?.kind === "delivery-reconciliation" && this.host.publicationGate(stored, "delivery")) continue;
+        if (member === waitingDelivery(stored) && this.host.publicationGate(stored, "delivery")) continue;
         if (member.status === "queued") {
           const decision = member.role === "permission-coordinator" && !this.host.hasLaunch(member) ? permissionCoordinatorDecision(run, member) : undefined;
           if (decision && this.host.currentDate().getTime() >= Date.parse(decision.expiresAt)) {

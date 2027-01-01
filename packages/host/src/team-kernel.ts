@@ -1,4 +1,4 @@
-import { ACTIVE_MEMBER_STATUSES, decisionAnswerLabel, type TeamDecision, type TeamAssignment, type TeamMember, type TeamPermissionDecision, type TeamRun } from "./team-types.js";
+import { ACTIVE_MEMBER_STATUSES, decisionAnswerLabel, type TeamDecision, type TeamAssignment, type TeamMember, type TeamPermissionDecision, type TeamReport, type TeamRun } from "./team-types.js";
 import { createHash } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { basename, dirname } from "node:path";
@@ -37,9 +37,10 @@ export function hasQueuedAnswer(stored: Stored) {
 }
 
 export const nextDeliveryReason = "The host starts the next delivery agent by itself when its audit gate is open and the reviewed head is published. See `infinite audit status`.";
+export const heldReports = new WeakSet<TeamReport>();
 export function waitingDelivery({ run, halt, deliveryAttempt }: Stored) {
   const member = halt ? undefined : run.members.find(item => item.memberId === deliveryAttempt?.memberId);
-  const unused = member?.report?.kind === "delivery-reconciliation" ? member.status === "reported" && member.exitConfirmedAt
+  const unused = member?.status === "reported" ? deliveryAttempt?.waiting
     : member?.report?.kind === "blocked" && run.recovery?.status === "stopping";
   return unused ? member : undefined;
 }

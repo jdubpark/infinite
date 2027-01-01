@@ -10,7 +10,7 @@ import { pullRequestBranch, recoveryAuthorityGuidance, teamDeliveryBranch, UNREP
 import type { LinearService } from "./linear.js";
 import { isAncestorCommit } from "./team-carry.js";
 import { assertMemberReadOnly, prepareRecoveredWorkspace, removeVerificationWorkspace, TeamError, teamHead } from "./team-workspace.js";
-import { activeMember, automaticRecoveryLimit, commitId, deliveredAtRevision, digest, nextDeliveryReason, ownerDeliveryRoute, recoveriesUsed, type TeamKernel, teamRunDirectory, terminalPermissionCoordinator, timestamp } from "./team-kernel.js";
+import { activeMember, automaticRecoveryLimit, commitId, deliveredAtRevision, digest, heldReports, nextDeliveryReason, ownerDeliveryRoute, recoveriesUsed, type TeamKernel, teamRunDirectory, terminalPermissionCoordinator, timestamp } from "./team-kernel.js";
 import { runObjectiveNote, steerRunObjective } from "./objective-runs.js";
 import type { SpriteMemberWork } from "./sprites/member-work.js";
 import type { SpritesService } from "./sprites/service.js";
@@ -509,13 +509,13 @@ export class TeamRecovery {
     const { run } = stored, recovery = run.recovery, delivery = run.deliveryRecovery;
     if (recovery?.status === "stopping" && delivery?.status === "stopping" && stored.pending?.kind === "member" &&
         !stored.pending.failure && this.host.commands.has(run.id)) return true;
-    if (this.host.publicationGate(stored, "delivery")) return true;
+    if (!trackingReady || this.host.publicationGate(stored, "delivery")) return true;
     const attempt = stored.deliveryAttempt;
     const previous = attempt && run.members.find(member => member.memberId === attempt.memberId);
     if (!recovery || !delivery || !attempt || !previous || previous.role !== "delivery" || previous.report?.kind !== "blocked" ||
         delivery.status !== "stopping" || delivery.revision !== run.revision || delivery.headCommit !== run.headCommit ||
         delivery.policyHash !== digest(run.delivery ?? null) || attempt.revision !== run.revision || attempt.headCommit !== run.headCommit ||
-        attempt.memberId !== previous.memberId || !trackingReady || stored.pending || this.host.commands.has(run.id) || run.deliveryReceipt || run.pullRequest ||
+        attempt.memberId !== previous.memberId || stored.pending || this.host.commands.has(run.id) || run.deliveryReceipt || run.pullRequest ||
         run.stopReason || run.permissionsRevokedAt || run.linearTracking && run.linear?.status !== "synced" ||
         run.members.some(member => member.revision === recovery.source.revision && activeMember(member) && !terminalPermissionCoordinator(run, member)) ||
         (run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering", "uncertain"].includes(decision.status))) {
@@ -657,6 +657,8 @@ export class TeamRecovery {
     this.host.assertBudget(run, true);
     if (this.host.publicationGate(stored, "delivery")) {
       member.status = "reported"; member.exitConfirmedAt ??= timestamp();
+      stored.deliveryAttempt!.waiting = true;
+      heldReports.add(report);
       run.reason = nextDeliveryReason;
       this.host.save(stored);
       return false;

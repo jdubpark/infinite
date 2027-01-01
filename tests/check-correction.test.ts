@@ -94,3 +94,15 @@ for (const settled of ["the census finds no process", "the owner states that the
     } finally { await teams.close(); f.close(); }
   });
 }
+
+test("a handoff run prepares its members with the setup that it recorded when it started", { timeout: 60000 }, async () => {
+  const { f, setup, checks, open, ran } = setupFixture();
+  f.config.projects[0]!.team = { checks, setup: setup("corrected") };
+  f.run.handoff = { sourceSessionId: randomUUID(), checkpointHead: f.run.baseCommit, deadlineAt: new Date(Date.now() + 3600000).toISOString(), maxMembers: 8, project: { checks, setup: setup("recorded") } };
+  f.writeTeam();
+  const teams = open();
+  try {
+    await waitFor(async () => f.launches.length, count => count === 1, 30000);
+    assert.deepEqual(ran(), ["recorded"]);
+  } finally { await teams.close(); f.close(); }
+});

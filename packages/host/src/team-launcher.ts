@@ -512,7 +512,7 @@ export class TeamLauncher {
       ? await this.host.searchRuntime.prepareSearchPins(stored, member, task as TeamTask, this.host.config.teams?.commandPrefix, signal) : undefined;
     const setup = role === "permission-coordinator" || role === "scout" || role === "intent-checker" || role === "evaluator" || role === "judge" ? undefined : run.establishChecks
       ? role === "reviewer" ? run.verification?.setup : undefined
-      : this.host.config.projects.find(project => project.id === run.projectId)!.team!.setup;
+      : (run.handoff?.project ?? this.host.config.projects.find(project => project.id === run.projectId)!.team!).setup;
     if (setup && run.relayApplied) await relayWorkspaceSetup(this.host, stored, cwd, member.baseCommit, setup, signal);
     else if (setup) {
       if (challengerOperation && signal.aborted) return { cwd, pins };

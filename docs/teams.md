@@ -3774,11 +3774,12 @@ host restarts while the run is paused and the preparation still runs, the host
 holds the run as above, also when the operation ended with
 `workspace-operation-failed` or `team-setup-failed`. It clears the operation as
 soon as a look finds none of its processes, or at the owner's statement, and the
-run stays paused. Resume then starts a fresh plan from the recorded commit. A
-Resume that arrives while the command still stops is answered
-`members-stopping`, and a goal or a mission retries it. A further turn of a
-permission reviewer is not covered. The stopped agent's directory under
-`members` stays until the run's workspaces are removed.
+run stays paused. While the look cannot tell, the paused run's reason names that
+statement. Resume then starts a fresh plan from the recorded commit. A Resume
+that arrives while the command still stops is answered `members-stopping`, and a
+goal or a mission retries it. A further turn of a permission reviewer is not
+covered. The stopped agent's directory under `members` stays until the run's
+workspaces are removed.
 
 The look supports no prefix, a `sudo` prefix whose launcher has the
 `process-census` wrapper beside it, and the instance skeleton's direct

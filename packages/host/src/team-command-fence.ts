@@ -25,9 +25,10 @@ type Fenced = {
   census?: { pendingId: string; state: CensusState };
 };
 
+export const preparesAgent = (pending: Fenced["pending"]) => pending?.kind === "member" && pending.source?.role !== "permission-coordinator";
+
 function failedPreparation({ pending }: Fenced) {
-  return pending?.kind === "member" && pending.source?.role !== "permission-coordinator"
-    && ["workspace-operation-failed", "team-setup-failed", "command-stop-unconfirmed"].includes(pending.failure?.code ?? "");
+  return preparesAgent(pending) && ["workspace-operation-failed", "team-setup-failed", "command-stop-unconfirmed"].includes(pending.failure?.code ?? "");
 }
 
 export function stopFenced(stored: Fenced) {
@@ -94,8 +95,8 @@ function applyOperationCensus(host: RestoreFenceHost, stored: Stored, at: string
         : counts;
   stored.census = { pendingId: pending.id, at, ...census };
   const changed = previous?.state !== census.state || previous.recorded !== census.recorded || previous.using !== census.using || previous.detail !== census.detail;
-  const lifted = run.status === "paused" && pending.kind === "member" && liftOperation(host, stored);
-  const reason = stopFenced(stored) && commandStopReasons.has(run.reason ?? "") ? (census.state === "unknown" ? COMMAND_STOP_STATEMENT_REASON : COMMAND_STOP_UNCONFIRMED_REASON) : run.reason;
+  const lifted = run.status === "paused" && preparesAgent(pending) && liftOperation(host, stored);
+  const reason = stopFenced(stored) && (commandStopReasons.has(run.reason ?? "") || run.status === "paused" && census.state === "unknown") ? (census.state === "unknown" ? COMMAND_STOP_STATEMENT_REASON : COMMAND_STOP_UNCONFIRMED_REASON) : run.reason;
   if (changed && !lifted) host.event(stored, operationCensusEvent(pending.kind, census));
   if (changed || lifted || reason !== run.reason) {
     run.reason = reason;
@@ -275,7 +276,7 @@ export class CommandFence {
     if (pending?.witness && census?.pendingId === pending.id && census.state === "unknown") {
       pending.processesEnded = { requestId, at: new Date(this.now()).toISOString(), detail: census.detail ?? "" };
       this.host.event(stored, ownerStatementEvent(pending.kind, pending.processesEnded.detail));
-      if (stored.run.status === "paused" && pending.kind === "member") liftOperation(this.host, stored);
+      if (stored.run.status === "paused" && preparesAgent(pending)) liftOperation(this.host, stored);
     }
     if (leftover?.census?.state === "unknown") {
       this.host.event(stored, leftoverStatementEvent(leftover.census.detail, leftover.directory));

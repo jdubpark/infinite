@@ -223,6 +223,7 @@ export class TeamRecovery {
       if (this.host.publicationGate(stored, "delivery")) throw new TeamError(409, "delivery-reconciliation-unavailable", "The host's audit gate holds every delivery at the moment, so the host started no delivery agent. See `infinite audit status`, and repeat the request when the gate is open.");
 
       const priorRun = structuredClone(run);
+      const priorReceipts = { ...stored.receipts };
       if (!this.host.mutation(stored, "reconcile-delivery", body)) return this.host.view(stored);
       const priorAttempt = structuredClone(attempt);
       const priorReport = structuredClone(previous.report);
@@ -266,7 +267,7 @@ export class TeamRecovery {
         stored.pending = pending;
         stored.run = priorRun;
         stored.deliveryAttempt = priorAttempt;
-        delete stored.receipts[body.requestId];
+        stored.receipts = priorReceipts;
         this.host.save(stored);
         throw error;
       }

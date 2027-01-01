@@ -3,10 +3,11 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { FEED_OWNER_PROFILE_ID, type FeedTimelineResponse } from "@infinite/attention/feed";
 import { OperationReconciler, prepareOperation } from "@infinite/remote";
-import { OperationReceiptStore } from "../packages/host/src/evidence/operation-receipts.js";
+import { OPERATION_RECEIPTS_MODULE, OperationReceiptStore } from "../packages/host/src/evidence/operation-receipts.js";
 import { EvidenceStore, evidenceDatabasePath } from "../packages/host/src/evidence/store.js";
 import type { MissionService } from "../packages/host/src/missions.js";
 import { createApp } from "../packages/host/src/server.js";
@@ -79,8 +80,12 @@ async function steeredMission(t: TestContext) {
         return replace(steer)(...args);
       };
     },
-    async restart() {
+    async restart(receiptVersionStep = 0) {
       await close();
+      const db = new DatabaseSync(evidenceDatabasePath(first.config.stateDir));
+      const { changes } = db.prepare("UPDATE schema_modules SET version=version+? WHERE name=?").run(receiptVersionStep, OPERATION_RECEIPTS_MODULE);
+      db.close();
+      assert.equal(changes, 1);
       active = createApp(first.config, readFileSync(first.config.keyFile));
       await new Promise<void>(resolve => active.server.listen(0, "127.0.0.1", resolve));
       const address = active.server.address();
@@ -165,6 +170,21 @@ test("A host start lets the phone send a direction again when the mission never 
   assert.equal(sent.status, 200, JSON.stringify(sent.body));
   assert.equal(await direction.reconcile(), "Settled");
   assert.deepEqual(mission.texts(), [text]);
+});
+
+test("A host without its receipt store closes no prepared request until the store is back", { timeout: 60_000 }, async t => {
+  const mission = await steeredMission(t);
+  const prepared = mission.direction("Sort the rows by name.");
+  mission.duringSteer(() => async () => { throw new Error("The host stopped before it closed the request."); });
+  assert.equal((await prepared.send()).status, 502);
+  await mission.restart(1);
+  await mission.change("pause");
+  const unprepared = mission.direction("Add a total row.");
+  assert.equal((await unprepared.send()).body.code, "stale-target");
+  await mission.restart(-1);
+  assert.equal(await prepared.reconcile(), "Replayable");
+  assert.equal(await unprepared.reconcile(), "Replayable");
+  assert.deepEqual(mission.texts(), []);
 });
 
 test("A host start keeps holding a direction that the mission recorded", { timeout: 60_000 }, async t => {

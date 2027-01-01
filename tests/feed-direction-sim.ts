@@ -35,7 +35,8 @@ export class DirectedGoal {
   revision = 1;
   running = true;
   fault: DirectionFault = "accepted";
-  readonly receipts: SealedReceiptsMap = {};
+  receipts: SealedReceiptsMap = {};
+  rollBack = (before: SealedReceiptsMap, _requestId: string) => { this.receipts = before; };
   readonly texts: string[] = [];
   private recorded = 0;
   constructor(readonly link: GoalLink, readonly postId: string, private readonly stopHost: () => void) {}
@@ -78,6 +79,9 @@ export class DirectedGoal {
 
   crowd(requestAt: (index: number) => string) {
     for (let index = 0; index < SEALED_RECEIPT_LIMIT; index++) this.record(requestAt(index), `other-${index}`);
+    const before = { ...this.receipts }, failed = requestAt(SEALED_RECEIPT_LIMIT);
+    this.record(failed, "failed");
+    this.rollBack(before, failed);
   }
 
   lookupOperation(operationId: string) {
@@ -94,6 +98,7 @@ export const DIRECTION_MUTANTS: {
   invariant: DirectionInvariant;
   mutate?: (store: FeedStore, databasePath: string) => void;
   controls?: (host: FeedControls) => void;
+  goal?: (goal: DirectedGoal) => void;
 }[] = [
   {
     invariant: "refusal-closes-request", name: "a closed request keeps its pending receipt",
@@ -122,6 +127,12 @@ export const DIRECTION_MUTANTS: {
     controls({ goals }) {
       const lookup = goals.lookupOperation;
       goals.lookupOperation = (...args) => ({ ...lookup(...args), receiptsFull: undefined });
+    },
+  },
+  {
+    invariant: "direction-applies-once", name: "a rolled back action leaves a full receipt list one short",
+    goal(goal) {
+      goal.rollBack = (_, requestId) => { delete goal.receipts[requestId]; };
     },
   },
   {

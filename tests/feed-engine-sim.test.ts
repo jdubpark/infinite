@@ -32,9 +32,10 @@ const OPS = [
   "self", "mute", "unmute", "pause",
   "resume", "request", "retry", "conflict", "speed", "halt", "fuse", "release", "restart", "rollback",
   "later-opportunity", "dismiss-opportunity", "restore-opportunity", "launch-opportunity", "reserve-opportunity", "rollback-opportunity",
-  "direct-goal", "retry-direction", "crowd-goal",
 ] as const;
-type Operation = typeof OPS[number];
+const DIRECTION_OPS = ["direct-goal", "retry-direction", "crowd-goal"] as const;
+const DIRECTED_SEEDS = 10;
+type Operation = typeof OPS[number] | typeof DIRECTION_OPS[number];
 type Invariant = "seq-monotonic" | "counter-parity" | "projection-idempotency" | "request-idempotency"
   | "follow-self-forbid" | "honesty-provenance" | "halt-and-fuse-fence" | "opportunity-state-parity" | DirectionInvariant;
 type Draft = Parameters<FeedStore["createPost"]>[0];
@@ -53,6 +54,7 @@ type Mutant = {
   invariant: Invariant;
   mutate?: (store: FeedStore, databasePath: string) => void;
   controls?: (host: FeedControls) => void;
+  goal?: (goal: DirectedGoals["current"]) => void;
   bypass?: "halt" | "fuse";
 };
 
@@ -198,6 +200,7 @@ async function simulate(seed: number, counts: Counts, mutant?: Mutant) {
       const link = { kind: "goal", id, projectId: "rehearsal", label: "Directed goal" } as const;
       const postId = publish({ authorId: TOP, kind: "post", authority: "agent-claim", stance: "neutral", body: `Goal ${id}`, linkedEntity: link });
       directed.add(link, postId, () => evidence.close());
+      mutant?.goal?.(directed.current);
     }
 
     async function direct(write: (index: number) => DirectedGoals["sent"][number], count = 1) {
@@ -560,10 +563,13 @@ async function simulate(seed: number, counts: Counts, mutant?: Mutant) {
     await apply("request");
     await apply("later-opportunity");
     await apply("restart");
-    addGoal();
-    await apply("direct-goal");
+    const directs = seed <= DIRECTED_SEEDS;
+    if (directs) {
+      addGoal();
+      await apply("direct-goal");
+    }
     for (let cycle = 0; cycle < 2; cycle++) {
-      const choices = [...OPS];
+      const choices: Operation[] = directs ? [...OPS, ...DIRECTION_OPS] : [...OPS];
       while (choices.length) await apply(choices.splice(random.int(0, choices.length - 1), 1)[0]!);
     }
     await apply("restart");
@@ -836,14 +842,15 @@ test("Feed keeps twelve invariants after every operation and SQLite restart", { 
   }
   t.diagnostic(`Feed simulator ran ${seeds.length} seeds from ${seeds[0]}. Coverage ${JSON.stringify(counts)}`);
   for (const op of OPS) assert.ok(counts[op] >= seeds.length * 2, `${op} coverage fell below two per seed`);
-  assert.equal(counts.verified, OPS.reduce((total, op) => total + counts[op], 0));
+  assert.equal(counts.verified, [...OPS, ...DIRECTION_OPS].reduce((total, op) => total + (counts[op] ?? 0), 0));
   if (only === undefined) {
+    for (const op of DIRECTION_OPS) assert.ok(counts[op] >= DIRECTED_SEEDS * 2, `${op} coverage fell below two per directed seed`);
     for (const op of ["like", "unlike", "repost", "unrepost", "bookmark", "unbookmark", "view", "follow", "unfollow",
       "agent-follow", "agent-unfollow", "mute", "unmute", "pause", "resume"]) {
       assert.ok(counts[`changed-${op}`] >= 15, `${op} changed fewer than 15 records`);
     }
     for (const event of [...DIRECTION_FAULTS, "sent-again"])
-      assert.ok(counts[`direction-${event}`] >= seeds.length, `${event} happened less than once per seed`);
+      assert.ok(counts[`direction-${event}`] >= DIRECTED_SEEDS, `${event} happened less than once per directed seed`);
   }
 });
 

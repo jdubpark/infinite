@@ -28,6 +28,7 @@ export function targetRecordedNothing(targets: RequestTargets | undefined, reque
 }
 
 export function closePreparation(tx: EvidenceTx, key: string, saved: Preparation, receipts?: OperationReceiptStore): void {
+  if (saved.prepared && saved.op && !receipts?.available()) return;
   if (saved.op) receipts?.withdrawPendingInTx(tx, saved.op.operationId);
   tx.run("DELETE FROM feed_meta WHERE meta_key=?", key);
 }

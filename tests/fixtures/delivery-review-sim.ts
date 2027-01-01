@@ -435,15 +435,16 @@ type End = typeof ENDS[number] | "blocked" | "report" | "inspection" | "unlaunch
 type Stop = "pause" | "halt";
 type EndFault = "none" | "blocked-report" | "forget-end-time" | "refuse-uncertain-answer" | "require-start" | "refuse-pull-request" | "refuse-inspection" | "refuse-paused"
   | "forget-halt-mark" | "skip-journal" | "save-late-report" | "ignore-incomplete-journal" | "trust-unconfirmed-stop" | "forget-delivered-revision" | "forget-foreign-head" | "forget-refused-inspection"
-  | "ignore-closed-gate" | "drop-held-retry";
+  | "ignore-closed-gate" | "drop-held-retry" | "lose-stopped-wait";
 const endCounts: Record<string, number> = {};
 const endFloors = [...(["merge", "pr"] as const).flatMap(mode => [...ENDS.map(end => `end:${mode}:${end}`), `found:${mode}:open`, `found:${mode}:merged`]),
   "owner-route", "refused-early", "restarted", "uncertain:no-report", "uncertain:blocked", "end:merge:inspection", "end:pr:inspection", "end:merge:unlaunched", "end:merge:unconfirmed",
   "stop:pause", "stop:halt", "reopened:continued", "reopened:inspection", "reopened:paused", "reopened:unlaunched",
   "journal:lost", "journal:damaged", "late:blocked", "late:delivery-reconciliation", "closed:delivery", "closed:pull-request",
-  "held:blocked", "held:delivery-reconciliation", "held:restarted", "held:retried", "held:owner-route"];
+  "held:blocked", "held:delivery-reconciliation", "held:restarted", "held:retried", "held:owner-route",
+  ...["pause", "halt", "taken-over", "restarted", "gate-opened", "resumed-closed", "resumed-open"].map(name => `stopped-wait:${name}`)];
 
-async function simulateEnds(seed: number, fault?: EndFault, script: readonly End[] = [], scriptedStop?: Stop, scriptedGate = false) {
+async function simulateEnds(seed: number, fault?: EndFault, script: readonly End[] = [], scriptedStop?: Stop, scriptedGate: boolean | Stop = false) {
   const random = rand(seed), mode = seed % 2 ? "merge" : "pr", continued = seed % 4 === 0, revision = continued ? 2 : 1;
   const f = schedulerFixture({ activeLaunches: true });
   const { run } = f, { id, workspace } = run, source = run.members[0]!;
@@ -478,7 +479,8 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
   let remote: "nothing" | "outdated" | "branch" | "open" | "merged" = continued ? "outdated" : "nothing", merge: { commit: string; cwd: string } | undefined;
   let service = f.openTeam({}), record = scheduler(service).record(id), step = 0, worked = 0, owned = true, silent = false, inspected = false;
   const gates = rand(seed + 7919);
-  let held = 0, waiting = false;
+  let held = 0, waiting = false, used = 0, stoppedWait: { how: Stop; haltId: string; steps: number; attempts: number } | undefined;
+  const attempts = () => record.run.deliveryRecovery?.attempts ?? 0;
   const setGate = (steps: number) => {
     held = steps;
     const { options } = service as unknown as { options: { audit?: unknown } };
@@ -572,8 +574,30 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
       assert.ok(!uninvited, message("owner-only"));
       if (held) assert.equal(f.launches.length, earlier + worked, message("closed-gate"));
       if (waiting) assert.ok(record.run.blockCode !== "delivery-reconciliation-required" || record.run.deliveryRecovery?.status === "exhausted", message("held-retry"));
+      if (stoppedWait) {
+        assert.deepEqual([f.launches.length, record.run.status, record.halt, service.get(id).held, attempts()], [earlier + worked, "paused", undefined, true, stoppedWait.attempts], message("stopped-wait"));
+        if (held === 1) count("stopped-wait:gate-opened");
+        if (held) setGate(held - 1);
+        if (gates.chance(0.3)) { await reopen(); count("stopped-wait:restarted"); }
+        if (stoppedWait.how === "halt" && gates.chance(0.2)) {
+          await service.pause(id, { requestId: randomUUID(), revision });
+          stoppedWait.how = "pause";
+          count("stopped-wait:taken-over");
+        }
+        if (stoppedWait.steps-- > 0) continue;
+        if (gates.chance(0.5)) setGate(gates.int(1, 3));
+        const resumed = stoppedWait.how === "halt" ? (await service.haltResume(stoppedWait.haltId, () => undefined, false))[0]?.result
+          : await service.resume(id, { requestId: randomUUID(), revision }).then(() => "resumed", String);
+        assert.equal(resumed, "resumed", message("stopped-wait"));
+        count(`stopped-wait:resumed-${held ? "closed" : "open"}`);
+        stoppedWait = undefined;
+        continue;
+      }
       for (const launch of f.launches.slice(earlier + worked)) {
-        if (waiting) count("held:retried");
+        if (waiting) {
+          assert.equal(attempts(), used + 1, message("held-retry"));
+          count("held:retried");
+        }
         waiting = false;
         const member = record.run.members.find(item => item.sessionId === launch.requestId)!;
         assert.equal(record.deliveryAttempt?.memberId, member.memberId);
@@ -585,7 +609,7 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
         if (!stop) {
           f.exitWithoutNativeSession(launch.requestId);
           if (own && ["blocked", "delivery-reconciliation"].includes(own.kind) && (fault ? scriptedGate && !waiting : gates.chance(0.6))) {
-            setGate(gates.int(3, 6)); waiting = true;
+            setGate(gates.int(3, 6)); waiting = true; used = attempts();
             count(`held:${own.kind}`);
           }
           continue;
@@ -601,6 +625,17 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
         if (random.chance(0.5)) unconfirmed = undefined;
       }
       if (!["blocked", "paused"].includes(record.run.status) || record.halt) {
+        const waits = waiting && held && !record.halt && (last?.status === "reported" && last.exitConfirmedAt || record.run.recovery?.status === "stopping");
+        const how = waits && (fault ? typeof scriptedGate === "string" && scriptedGate : gates.chance(0.4) && gates.pick(["pause", "halt"] as const));
+        if (how) {
+          stoppedWait = { how, haltId: randomUUID(), steps: gates.int(1, 5), attempts: attempts() };
+          scriptedGate = true;
+          if (how === "pause") await service.pause(id, { requestId: randomUUID(), revision });
+          else await service.haltPause({ haltId: stoppedWait.haltId, reason: "Halted by the owner for this simulation." }, () => true);
+          if (fault === "lose-stopped-wait") { last.status = "stopped"; record.ownerHalt = undefined; deliveryInternals(service).save(record as DeliveryStored); }
+          count(`stopped-wait:${how}`);
+          continue;
+        }
         if (fault === "drop-held-retry" && last?.status === "reported") { last.status = "stopped"; deliveryInternals(service).save(record as DeliveryStored); }
         if (random.chance(0.3)) await reopen();
         if (held) setGate(held - 1);
@@ -696,6 +731,7 @@ test("a delivery agent that ends without a report waits for the owner, who can f
 for (const [fault, invariant, seedValue, script, stop, gated] of [
   ["ignore-closed-gate", "closed-gate", 1, ["inspection"], undefined, true],
   ["drop-held-retry", "held-retry", 1, ["inspection"], undefined, true],
+  ["lose-stopped-wait", "stopped-wait", 1, ["inspection"], undefined, "pause"],
   ["blocked-report", "owner-only", 1, ["before-push"]],
   ["forget-end-time", "early-request", 1, ["before-push"]],
   ["refuse-uncertain-answer", "uncertain-answer", 1, ["before-push"]],
@@ -711,7 +747,7 @@ for (const [fault, invariant, seedValue, script, stop, gated] of [
   ["skip-journal", "finished-pause", 1, ["report"], "pause"],
   ["save-late-report", "unchanged-record", 1, ["report"], "pause"],
   ["ignore-incomplete-journal", "incomplete-journal", 1, ["blocked"], "pause"],
-] as const satisfies readonly (readonly [EndFault, string, number, readonly End[], Stop?, true?])[]) {
+] as const satisfies readonly (readonly [EndFault, string, number, readonly End[], Stop?, (true | Stop)?])[]) {
   test(`delivery end simulator catches ${fault} through ${invariant}`, { timeout: 60000, skip: process.env.TEAM_SIM_SEED !== undefined }, async () => {
     await simulateEnds(seedValue, "none", script, stop, gated);
     await assert.rejects(simulateEnds(seedValue, fault, script, stop, gated), new RegExp(`seed=${seedValue} step=\\d+ invariant=${invariant}`));

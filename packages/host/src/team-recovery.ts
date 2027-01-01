@@ -10,7 +10,7 @@ import { pullRequestBranch, recoveryAuthorityGuidance, teamDeliveryBranch, UNREP
 import type { LinearService } from "./linear.js";
 import { isAncestorCommit } from "./team-carry.js";
 import { assertMemberReadOnly, prepareRecoveredWorkspace, removeVerificationWorkspace, TeamError, teamHead } from "./team-workspace.js";
-import { activeMember, automaticRecoveryLimit, commitId, deliveredAtRevision, digest, ownerDeliveryRoute, recoveriesUsed, type TeamKernel, teamRunDirectory, terminalPermissionCoordinator, timestamp } from "./team-kernel.js";
+import { activeMember, automaticRecoveryLimit, commitId, deliveredAtRevision, digest, nextDeliveryReason, ownerDeliveryRoute, recoveriesUsed, type TeamKernel, teamRunDirectory, terminalPermissionCoordinator, timestamp } from "./team-kernel.js";
 import { runObjectiveNote, steerRunObjective } from "./objective-runs.js";
 import type { SpriteMemberWork } from "./sprites/member-work.js";
 import type { SpritesService } from "./sprites/service.js";
@@ -657,7 +657,7 @@ export class TeamRecovery {
     this.host.assertBudget(run, true);
     if (this.host.publicationGate(stored, "delivery")) {
       member.status = "reported"; member.exitConfirmedAt ??= timestamp();
-      run.reason = "The host holds the next delivery agent until its audit gate is open and the reviewed head is published. The agent then starts by itself. See `infinite audit status`.";
+      run.reason = nextDeliveryReason;
       this.host.save(stored);
       return false;
     }

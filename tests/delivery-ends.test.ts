@@ -1,12 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { git, limitLineup } from "./team-fixture.js";
 import { waitFor } from "./helpers.js";
 import { TeamError, type Stored } from "../packages/host/src/teams.js";
 import { AuthorityFenceError } from "../packages/host/src/authority/types.js";
+import { GoalService } from "../packages/host/src/goals.js";
+import type { ProductGoal } from "../packages/host/src/goal-types.js";
+import { writeSealed } from "../packages/host/src/vault.js";
 import { teamRetentionState } from "../packages/host/src/team-retention.js";
 import type { FuseGate } from "../packages/host/src/fuse/types.js";
 import type { TeamMember, TeamReport, TeamRun } from "../packages/host/src/team-types.js";
@@ -314,13 +317,20 @@ test("each condition alone keeps the owner's route of a paused delivery closed",
   } finally { await h.f.close(); }
 });
 
-test("a pause after the delivery agent reported keeps its path", { timeout: 60_000 }, async () => {
+for (const [when, kind, status, confirmed, checking] of [
+  ["a blocked report that no retry uses", "blocked", "running", false, false],
+  ["an inspection whose agent has no confirmed end", "inspection", "reported", false, false],
+  ["an inspection that the host still checks", "inspection", "reported", true, true],
+] as const) test(`a pause after ${when} keeps its path`, { timeout: 60_000 }, async () => {
   const h = await record("merge");
   try {
-    Object.assign(h.member, { status: "running", report: { kind: "blocked", summary: "The push was refused." } });
+    Object.assign(h.member, { status, report: kind === "blocked" ? { kind, summary: "The push was refused." } : inspection(h, "The pull request is open."), ...(confirmed ? { exitConfirmedAt: minutesAgo(1) } : {}) });
+    if (checking) h.stored.pending = { id: randomUUID(), kind: "result", revision: 1 };
     await h.teams.pause(h.id, { requestId: randomUUID(), revision: 1 });
+    assert.deepEqual([h.stored.halt, h.teams.get(h.id).held], ["pause", false], "the host still has to confirm that nothing runs");
+    h.stored.pending = undefined;
     await stepped(h);
-    assert.deepEqual([h.run.status, h.stored.halt, h.member.status, h.member.report?.kind], ["paused", undefined, "stopped", "blocked"], h.run.reason);
+    assert.deepEqual([h.run.status, h.stored.halt, h.member.status, h.member.report !== undefined, h.run.reason], ["paused", undefined, "stopped", true, undefined]);
     h.run.lastActivityAt = minutesAgo(3);
     await refused(h, /^delivery-reconciliation-unavailable/);
     assert.match(await code(h.teams.resume(h.id, { requestId: randomUUID(), revision: 1 })), RESUME_REFUSES);
@@ -473,38 +483,113 @@ test("a closed audit gate keeps the owner's route closed, and the owner can cont
   } finally { await h.f.close(); }
 });
 
-for (const [name, report] of [["an inspection", inspection], ["a blocked report", () => blockedReport]] as const) test(`${name} that arrives while the audit gate is closed starts one delivery agent by itself after the gate opens`, { timeout: 60_000 }, async () => {
+const auditOf = (h: Harness) => (h.teams as unknown as { options: { audit?: unknown } }).options;
+const CLOSED = { gate: { allows: () => false } };
+async function settled(h: Harness) {
+  await waitFor(() => Promise.resolve(h.stored.pending), pending => !pending || Boolean(pending.failure), 20_000);
+  await h.teams.idle();
+}
+async function steps(h: Harness, count: number) {
+  for (let index = 0; index < count; index++) { await internalsOf(h).step(h.stored); await settled(h); }
+}
+const WAITED = [["an inspection", inspection], ["a blocked report", () => blockedReport]] as const;
+const NEXT_STARTS = /^The host starts the next delivery agent by itself when its audit gate is open and the reviewed head is published\. See `infinite audit status`\.$/;
+
+for (const [name, report] of WAITED) test(`${name} that arrives while the audit gate is closed starts one delivery agent by itself after the gate opens`, { timeout: 60_000 }, async () => {
   const h = await record("merge");
   try {
-    const { options } = h.teams as unknown as { options: { audit?: unknown } }, before = h.run.members.length, answers: boolean[] = [];
+    const options = auditOf(h), before = h.run.members.length, answers: boolean[] = [];
     let asked = 0;
     options.audit = { gate: { allows: () => { asked++; return answers.shift() ?? false; } } };
-    const steps = async (count: number) => { for (let index = 0; index < count; index++) {
-      await internalsOf(h).step(h.stored);
-      await waitFor(() => Promise.resolve(h.stored.pending), pending => !pending || Boolean(pending.failure), 20_000);
-      await h.teams.idle();
-    } };
     const { stopTeamSession } = managerOf(h);
     let stops = 0;
     managerOf(h).stopTeamSession = async sessionId => ({ ...await stopTeamSession(sessionId), ...(++stops === 1 ? { status: "running" } : {}) });
     Object.assign(h.member, { status: "reported", report: report(h, "The pull request is open and its checks still run.") });
-    await steps(5);
+    await steps(h, 5);
     assert.ok(stops > 1, "the host asks again for a stop that was not confirmed");
     assert.deepEqual([h.run.status === "blocked", h.run.blockCode === "delivery-reconciliation-required", h.stored.halt, h.run.members.length, h.member.status],
       [false, false, undefined, before, report === inspection ? "reported" : "stopped"], h.run.reason);
-    if (report === inspection) assert.match(h.run.reason ?? "", /until its audit gate is open.*starts by itself.*`infinite audit status`/);
+    if (report === inspection) assert.match(h.run.reason ?? "", NEXT_STARTS);
     const file = join(h.f.host.config.stateDir, "teams", `${h.id}.sealed`), waiting = readFileSync(file, "utf8");
-    await steps(2);
+    await steps(h, 2);
     assert.equal(readFileSync(file, "utf8"), waiting, "a waiting retry writes nothing");
     asked = 0; answers.push(true);
-    await steps(1);
+    await steps(h, 1);
     assert.deepEqual([asked, h.run.members.length, h.run.status === "blocked"], [2, before, false], "the gate closed again before the agent was queued");
     delete options.audit;
-    await steps(1);
-    const next = latest(h);
-    assert.deepEqual([h.run.members.length, next.role, next.status, h.stored.deliveryAttempt?.memberId, h.run.deliveryRecovery?.attempts, h.member.status, h.run.blockCode, h.run.reason],
-      [before + 1, "delivery", "queued", next.memberId, 1, "stopped", undefined, undefined]);
+    await steps(h, 1);
+    retried(h, before);
   } finally { await h.f.close(); }
+});
+function retried(h: Harness, before: number) {
+  const next = latest(h);
+  assert.deepEqual([h.run.members.length, next.role, next.status, next.revision, h.stored.deliveryAttempt?.memberId, h.run.deliveryRecovery?.attempts, h.member.status, h.run.blockCode, h.run.reason],
+    [before + 1, "delivery", "queued", 1, next.memberId, 1, "stopped", undefined, undefined]);
+}
+
+const HALT = { haltId: randomUUID(), reason: "Halted by the owner for this test." };
+for (const [how, owner] of [["pause", "standalone"], ["halt", "standalone"], ["pause", "handoff"], ["pause", "mission"], ["halt", "mission"]] as const) for (const [name, report] of WAITED)
+test(`a ${owner} run that a ${how} stops while ${name} waits for the audit gate continues the wait after the resume`, { timeout: 60_000 }, async () => {
+  const h = await record("merge", owners[owner]!()), options = auditOf(h), before = h.run.members.length, { haltId, reason } = HALT;
+  const act = () => ({ requestId: randomUUID(), revision: h.run.revision });
+  const [stop, resume] = how === "pause" ? [() => code(h.teams.pause(h.id, act())), () => code(h.teams.resume(h.id, act()))]
+    : owner === "mission" ? [() => h.teams.haltPauseChild(h.id, haltId, reason), () => h.teams.haltResumeChild(h.id, haltId)]
+    : [() => h.teams.haltPause(HALT, () => true), async () => (await h.teams.haltResume(haltId, () => undefined, false))[0]?.result];
+  try {
+    options.audit = CLOSED;
+    Object.assign(h.member, { status: "reported", report: report(h, "The pull request is open and its checks still run.") });
+    await steps(h, 3);
+    const { status, deliveryRecovery } = structuredClone(h.run);
+    await stop();
+    await steps(h, 2);
+    if (how === "pause" && owner === "mission") await h.teams.setMissionParallelism(h.id, { ...act(), parallelism: 1 });
+    delete options.audit;
+    await steps(h, 3);
+    const { held } = h.teams.get(h.id);
+    assert.deepEqual([h.run.status, h.run.members.length, h.stored.halt, h.run.reason], ["paused", before, undefined, how === "halt" ? reason : "The owner paused this run."]);
+    assert.match(await code(h.teams.reconcileDelivery(h.id, request(h))), /^delivery-reconciliation-unavailable/, "the stored report needs no text from the owner");
+    options.audit = CLOSED;
+    assert.equal(await resume(), how === "pause" ? "accepted" : owner === "mission" ? true : "resumed", h.run.reason);
+    await steps(h, 2);
+    assert.deepEqual([held, h.run.status, h.run.revision, h.run.members.length, h.run.deliveryRecovery], [true, status, 1, before, deliveryRecovery]);
+    assert.match(h.run.reason ?? "", NEXT_STARTS);
+    assert.match(h.run.events.at(-1)?.text ?? "", /^Team resumed where its next delivery agent waited/);
+    delete options.audit;
+    await steps(h, 1);
+    retried(h, before);
+  } finally { await h.f.close(); }
+});
+
+for (const how of ["pause", "halt"]) test(`a goal that a ${how} stops while its run waits for the audit gate starts the next delivery agent after its resume`, { timeout: 60_000 }, async () => {
+  const h = await record("merge", owners.goal!()), options = auditOf(h), before = h.run.members.length, { config } = h.f.host;
+  const key = readFileSync(config.keyFile), { id, deadlineAt } = h.run.goal!, startedAt = minutesAgo(40);
+  const goal: ProductGoal = { id, projectId: h.run.projectId, title: "Improve the summary", objective: "Improve the summary of the fixture", successCriteria: "The change is delivered.",
+    nonGoals: [], allowedPaths: ["."], evidence: [], maxMinutes: 60, maxMembers: 30, maxRuns: 2, parallelism: 1, revision: 1, status: "running", createdAt: startedAt, updatedAt: startedAt, deadlineAt,
+    lineup: structuredClone(limitLineup), activeTeamId: h.id, memberCount: 0, steering: [], events: [], outcomes: [],
+    cycles: [{ teamId: h.id, cycle: 1, goalRevision: 1, status: "delivering", startedAt, memberCount: 0 }] };
+  mkdirSync(join(config.stateDir, "goals"), { recursive: true, mode: 0o700 });
+  writeSealed(join(config.stateDir, "goals", `${id}.sealed`), key, `goal:${id}`, { goal, receipts: {}, fingerprint: "fixture" });
+  const goals = new GoalService(config, key, h.teams), { records, step } = goals as unknown as { records: Map<string, { goal: ProductGoal }>; step(stored: { goal: ProductGoal }): Promise<void> };
+  const now = () => records.get(id)!.goal, act = () => ({ requestId: randomUUID(), revision: now().revision });
+  const both = async (count: number) => { for (let index = 0; index < count; index++) { await step.call(goals, records.get(id)!); await steps(h, 1); } };
+  try {
+    options.audit = CLOSED;
+    Object.assign(h.member, { status: "reported", report: inspection(h, "The pull request is open and its checks still run.") });
+    await both(3);
+    if (how === "pause") await goals.pause(id, act()); else await goals.haltPause(HALT, () => true);
+    await both(2);
+    delete options.audit;
+    await both(3);
+    assert.deepEqual([now().status, h.run.status, h.run.members.length, now().reason], ["paused", "paused", before, how === "halt" ? HALT.reason : "The owner paused this goal. No new work starts until it resumes."]);
+    options.audit = CLOSED;
+    if (how === "pause") await goals.resume(id, act()); else assert.equal((await goals.haltResume(HALT.haltId, () => undefined, false))[0]?.result, "resumed");
+    await both(3);
+    assert.deepEqual([now().status, h.run.status, h.run.members.length, now().cycles.length], ["running", "delivering", before, 1], now().reason);
+    assert.match(now().reason ?? "", NEXT_STARTS);
+    delete options.audit;
+    await both(1);
+    retried(h, before);
+  } finally { await goals.close(); await h.f.close(); }
 });
 
 test("a delivery continued during a halt that did not pause it starts no session before the release", { timeout: 60_000 }, async () => {

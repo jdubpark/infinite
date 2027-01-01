@@ -76,7 +76,7 @@ export function cleanLine(line: string): string {
   return line.slice(start, end);
 }
 
-function numberedHeader(clean: string[], start: number, top = -1) {
+function rowsAboveMenu(clean: string[], start: number, top = -1): string[] {
   const above: string[] = [];
   for (let i = start - 1; i > top && above.length < HEADER_LIMIT; i--) {
     if (OPTION.test(clean[i]) || BOX_TOP.test(clean[i])) break;
@@ -84,6 +84,11 @@ function numberedHeader(clean: string[], start: number, top = -1) {
     above.unshift(clean[i]);
     if (HEADER_TITLE.test(clean[i])) break;
   }
+  return above;
+}
+
+function numberedHeader(clean: string[], start: number, top = -1) {
+  const above = rowsAboveMenu(clean, start, top);
   const headerTitle = above.findIndex((l) => HEADER_TITLE.test(l));
   const permissionQuestion = findLastIndex(above, (l) => l.endsWith("?") && PERMISSION.test(l));
   const titleIndex = headerTitle >= 0 ? headerTitle : permissionQuestion >= 0 ? permissionQuestion : findLastIndex(above, (l) => l.endsWith("?"));
@@ -92,7 +97,11 @@ function numberedHeader(clean: string[], start: number, top = -1) {
   return { title, detailLines };
 }
 
-function yesNoHeader(clean: string[], question: number, provider: SessionProvider): string[] {
+function yesNoHeader(clean: string[], raw: string[], question: number, provider: SessionProvider): string[] {
+  let menu = question;
+  while (menu > 0 && belongsToOption(clean, raw, menu - 1)) menu--;
+  if (menu < question) return [...rowsAboveMenu(clean, menu, provider === "claude" ? claudeDialogTop(raw, clean, menu) : -1),
+    ...clean.slice(menu, question).map((row) => row.replace(OPTION, "$2. $3"))];
   const above: string[] = [];
   for (let i = question - 1; i >= 0 && above.length < HEADER_LIMIT; i--) {
     const row = clean[i];
@@ -165,7 +174,7 @@ export function detectPrompt(lines: string[], provider: SessionProvider): Detect
   if (codeMode) return codeMode;
   const lastIndex = findLastIndex(clean, (l) => l !== "");
   if (lastIndex >= 0 && YES_NO.test(clean[lastIndex]) && !belongsToOption(clean, lines, lastIndex)) {
-    const title = clean[lastIndex], above = yesNoHeader(clean, lastIndex, provider);
+    const title = clean[lastIndex], above = yesNoHeader(clean, lines, lastIndex, provider);
     return {
       kind: "yes-no", title, detail: boundedDetail(above), options: [
         { index: 0, label: "Yes", role: "accept" },

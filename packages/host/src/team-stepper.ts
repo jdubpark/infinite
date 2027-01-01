@@ -611,7 +611,9 @@ export class TeamStepper {
           }
         }
         if (stored.halt) return;
-        if (!trackingReady || member.sprite?.name && this.host.memberWork.holdsReport?.(stored, member)) { member.status = "reported"; member.exitConfirmedAt ??= timestamp(); this.host.save(stored); continue; }
+        const position = member.role === "implementer" && member.report?.kind === "result" ? run.tasks.findIndex(task => task.id === member.taskId) : 0;
+        const early = run.tasks.slice(0, position).some(task => task.status !== "integrated");
+        if (!trackingReady || member.sprite?.name && this.host.memberWork.holdsReport?.(stored, member, early && !live)) { member.status = "reported"; member.exitConfirmedAt ??= timestamp(); this.host.save(stored); continue; }
         if (live && member.report?.kind === "result") {
           member.exitConfirmedAt ??= timestamp();
           if (this.host.searchRuntime.onMemberResult(stored, member)) continue;
@@ -626,10 +628,7 @@ export class TeamStepper {
           }
           this.host.save(stored); continue;
         }
-        if (member.role === "implementer" && member.report?.kind === "result") {
-          const position = run.tasks.findIndex(task => task.id === member.taskId);
-          if (run.tasks.slice(0, position).some(task => task.status !== "integrated")) { member.status = "reported"; member.exitConfirmedAt ??= timestamp(); this.host.save(stored); continue; }
-        }
+        if (early) { member.status = "reported"; member.exitConfirmedAt ??= timestamp(); this.host.save(stored); continue; }
         if (member.report?.kind === "question" || member.report?.kind === "blocked") await this.host.memberWork.collect(stored, member);
         if (stored.halt) return;
         this.host.consume(stored, member);

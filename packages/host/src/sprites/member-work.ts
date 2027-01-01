@@ -106,10 +106,10 @@ export class SpriteMemberWork {
     return this.queue.drain();
   }
 
-  holdsReport(stored: Holder & { pending?: unknown }, member: TeamMember) {
+  holdsReport(stored: Holder & { pending?: unknown }, member: TeamMember, early = false) {
     const read: FinalRead = this.finalReads.get(member) ?? { failures: 0, after: 0 };
     if (spriteCollected(member) || read.error?.code === "workspace-operation-failed") return false;
-    if (read.error && !stored.pending) throw read.error;
+    if (read.error && !stored.pending && !early) throw read.error;
     if (this.host?.closed || this.now() < read.after) return true;
     this.finalReads.set(member, { ...read, after: Infinity });
     const tell = (text: string) => { if (member.status === "reported") appendRunEvent(stored.run, text); };
@@ -117,8 +117,9 @@ export class SpriteMemberWork {
       this.finalReads.delete(member);
       if (read.failures) tell(`The host can read ${member.title}'s Sprite again. The run continues with this member's report.`);
     }, error => {
-      const wait = error instanceof TeamError && error.code === "sprite-read-failed" ? finalReadWaits[read.failures] : undefined;
-      if (wait && !read.failures) tell(`The connection to ${member.title}'s Sprite failed. The run holds back this member's report while the host tries again up to four times.`);
+      const passed = early ? Math.min(read.failures, finalReadWaits.length - 1) : read.failures;
+      const wait = error instanceof TeamError && error.code === "sprite-read-failed" ? finalReadWaits[passed] : undefined;
+      if (wait && !read.failures) tell(`The connection to ${member.title}'s Sprite failed. The run holds back this member's report while the host tries again.`);
       this.finalReads.set(member, wait ? { failures: read.failures + 1, after: this.now() + wait } : { ...read, after: Infinity, error });
     });
     return true;
@@ -317,7 +318,7 @@ export class SpriteMemberWork {
             console.warn("The host could not confirm a Sprite lockdown stop.");
           });
         }
-        if (error instanceof TeamError && error.code === "sprite-workspace-changed") this.save(stored.run, member, error);
+        if (error instanceof TeamError && error.code === "sprite-workspace-changed" && !this.finalReads.has(member)) this.save(stored.run, member, error);
         if (error instanceof TeamError) throw error;
         throw passingReadFailure(error) ? readFailed() : unavailable();
       }

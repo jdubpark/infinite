@@ -20,7 +20,7 @@ const gitOutput = (cwd: string, ...args: string[]) => execFileSync("git", args, 
 const slackLink = (thread: IntakeThread) => `https://example.slack.com/archives/${thread.channelId}/p${thread.threadTs.replace(".", "")}`;
 
 async function intakeHost(withSlack: boolean, options: {
-  direct?: boolean; answerQuestions?: boolean; requestChannelIds?: string[]; ownerOnlyInJoinedChannels?: boolean; multiRepo?: boolean;
+  direct?: boolean; answerQuestions?: boolean; requestChannelIds?: string[]; ownerOnlyInJoinedChannels?: boolean; multiRepo?: boolean; noCapacity?: boolean;
 } = {}) {
   const { direct, answerQuestions, requestChannelIds, ownerOnlyInJoinedChannels } = options;
   const root = realpathSync(mkdtempSync("/tmp/inf-intake-e2e-"));
@@ -44,6 +44,7 @@ async function intakeHost(withSlack: boolean, options: {
     config.agents = { claude: agent, codex: agent };
     config.projects = repos.map(repo => ({ id: repo.id, name: repo.id.toUpperCase(), path: repo.path, team: { checks: [{ command: process.execPath, args: ["check.mjs"] }] } }));
     config.teams = { workspaceDir: join(root, "teams"), lineup };
+    if (options.noCapacity) config.hostLoad = { minAvailableMemoryGiB: 4096, maxLoadPerCpu: 64 };
     config.linear = { apiKeyFile: linear.apiKeyFile, endpoint: linear.endpoint };
     config.intake = {
       linear: { teamIds: [linear.teamId], creatorId: linear.ownerId, label: "infinite", commentsMirrorToSlack: false, ...(direct ? { admitIssues: false } : {}) },
@@ -109,6 +110,25 @@ test("a Slack-filed answer-only issue is acknowledged and reported in its thread
     ]);
     const postCalls = slack!.calls.filter(call => call.method === "chat.postMessage").length;
     assert.equal(postCalls, texts().length, "Each post the bot sent landed in the bound thread");
+  } finally {
+    await world.close();
+  }
+});
+
+test("a request whose coordinator waits for capacity still reports its start and its cancellation in the thread", { timeout: 150 * 1000 }, async () => {
+  const world = await intakeHost(true, { noCapacity: true });
+  const { host, linear, slack } = world;
+  try {
+    slack!.seedThread(BINDING, [{ user: OWNER, text: `<@${AGENT}> file this: which exports failed?` }]);
+    const issue = linear.file({ attachmentUrls: [slackLink(BINDING)] });
+    const texts = () => slack!.posts(BINDING).map(post => post.text);
+    const mission = await waitFor(async () => host.missions.list()[0], found => found?.reason?.startsWith("Waiting for host capacity: ") === true, 60000);
+    assert.throws(() => host.manager.meta(mission!.coordinator!.sessionId), { code: "ENOENT" });
+
+    await waitFor(async () => texts(), list => list.some(text => text.startsWith("Started on TEST-1")), 30000);
+    await waitFor(async () => linear.comments(issue.id), comments => comments.length === 1, 30000);
+    await host.missions.cancel(mission!.id, { requestId: randomUUID(), revision: host.missions.peek(mission!.id)!.revision });
+    await waitFor(async () => texts(), list => list.some(text => text.startsWith("Cancelled: ")), 30000);
   } finally {
     await world.close();
   }

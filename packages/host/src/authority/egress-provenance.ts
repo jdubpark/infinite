@@ -1,3 +1,4 @@
+import type { Mission } from "../mission-types.js";
 import type { ProjectContexts } from "../project-context.js";
 import type { AuthorityCoordinator } from "./coordinator.js";
 import type { AuthorityLedger, ProvenanceEntityKind } from "./ledger.js";
@@ -135,6 +136,15 @@ export function mergeSessionIntoEntityProvenance(
     [],
     { allowCreate: false, treatMissingIncomingAsUnknown: true },
   );
+}
+
+export interface CoordinatorSessionLookup {
+  latestCoordinatorSession?(missionId: string): string | undefined;
+}
+
+export function missionEgressSessions(lookup: CoordinatorSessionLookup, mission: Pick<Mission, "id" | "coordinator">): string[] {
+  const sessionId = lookup.latestCoordinatorSession ? lookup.latestCoordinatorSession(mission.id) : mission.coordinator?.sessionId;
+  return sessionId ? [sessionId] : [];
 }
 
 export function buildEntityEgressFlow(

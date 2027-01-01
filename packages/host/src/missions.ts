@@ -204,6 +204,10 @@ export class MissionService {
     return () => { this.listeners.delete(listener); };
   }
   peek(id: string): Mission | undefined { const stored = this.records.get(id); return stored && structuredClone(stored.mission); }
+  latestCoordinatorSession(id: string, recorded: (sessionId: string) => boolean): string | undefined {
+    const exists = (attempt: Attempt) => { try { return this.launched(attempt); } catch { return true; } };
+    return [...this.records.get(id)?.attempts ?? []].reverse().find(attempt => recorded(attempt.sessionId) || exists(attempt))?.sessionId;
+  }
   decisionQueueCandidates() { return missionDecisionQueueCandidates(this.records.values(), live); }
   private save(stored: Stored) {
     const attempt = stored.attempts.at(-1), mission = stored.mission;

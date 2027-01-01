@@ -4,7 +4,7 @@ import type { Mission } from "../mission-types.js";
 import type { Config } from "../types.js";
 import type { AuthorityCoordinator } from "./coordinator.js";
 import type { EffectGate, EffectPermit } from "./effect-gate.js";
-import { buildEntityEgressFlow } from "./egress-provenance.js";
+import { buildEntityEgressFlow, missionEgressSessions, type CoordinatorSessionLookup } from "./egress-provenance.js";
 import type { AuthorityLedger } from "./ledger.js";
 import {
   ProvenanceFlowState,
@@ -23,7 +23,7 @@ import {
   type ScopeKey,
 } from "./types.js";
 
-export interface IntakeAuthorityDeps {
+export interface IntakeAuthorityDeps extends CoordinatorSessionLookup {
   coordinator: AuthorityCoordinator;
   effectGate: EffectGate;
   ledger?: AuthorityLedger;
@@ -173,7 +173,7 @@ function buildIntakeFlow(
 ): ProvenanceFlowState {
   const missionId = record.missionId ?? input.mission?.id;
   const teamIds = input.mission?.subtasks.map(subtask => subtask.teamId).filter((v): v is string => Boolean(v)) ?? [];
-  const sessionIds = input.mission?.coordinator?.sessionId ? [input.mission.coordinator.sessionId] : [];
+  const sessionIds = input.mission ? missionEgressSessions(deps, input.mission) : [];
   const audienceRef = record.authorityStamp?.scopes.find(ref => ref.kind === "audience-slack");
   const enrollmentRefs = record.authorityStamp?.scopes.filter(ref => ref.kind === "enrollment") ?? [];
   const contentDigest = sha256Utf8(input.textForDigest ?? record.title);

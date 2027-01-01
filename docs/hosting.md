@@ -67,6 +67,9 @@ memory, which undercounts available memory, so a floor sized for Linux can hold
 every automatic launch on a Mac host. The reading is refreshed at
 most every 2 seconds. A held launch carries a reason that starts with
 `Waiting for host capacity:` and names the measured value and the limit.
+While a mission's next coordinator waits, the Feed, Slack and connectors check
+the mission's provenance with its latest coordinator session that was launched.
+A session that exists without a provenance record still blocks them.
 
 ### Second instance
 

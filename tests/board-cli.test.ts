@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   appendBoardComposer, answerPinnedDecision, boardItemIdentity, boardLines, handleBoardClientCommand,
-  createBoardInputParser, MissionSubmitter, orderedBoardItems, pinOpenDecision,
+  createBoardInputParser, MissionSubmitter, orderedBoardItems, type PinnedAnswer,
   projectsLines, reconcileBoardCursor, resolveMissionProject, runBoard,
 } from "../packages/host/src/board-cli.js";
 import type { Board, Mission } from "../packages/host/src/mission-types.js";
@@ -308,9 +308,7 @@ const decision = (id: string, answer?: string): Mission["decisions"][number] => 
 });
 
 test("answer submission stays pinned to the decision and revision observed when answer mode starts", async () => {
-  const observed = mission(7, [decision("decision-a"), decision("decision-b")]);
-  const pin = pinOpenDecision("mission", observed);
-  assert.deepEqual(pin, { kind: "mission", id: "mission-1", decisionId: "decision-a", revision: 7 });
+  const pin: PinnedAnswer = { kind: "mission", id: "mission-1", decisionId: "decision-a", revision: 7 };
   const calls: { path: string; body?: unknown }[] = [];
   const latest = mission(9, [decision("decision-b"), decision("decision-a")]);
   const api = {
@@ -319,7 +317,7 @@ test("answer submission stays pinned to the decision and revision observed when 
       return path === "/missions/mission-1" ? latest : undefined;
     },
   };
-  assert.equal(await answerPinnedDecision(api as never, pin!, "My answer"), "answered");
+  assert.equal(await answerPinnedDecision(api as never, pin, "My answer"), "answered");
   assert.deepEqual(calls[1], {
     path: "/missions/mission-1/answer/decision-a",
     body: { requestId: (calls[1]!.body as { requestId: string }).requestId, revision: 7, text: "My answer" },
@@ -327,10 +325,10 @@ test("answer submission stays pinned to the decision and revision observed when 
   assert.equal(typeof (calls[1]!.body as { requestId: string }).requestId, "string");
 
   const staleApi = { json: async (path: string) => path === "/missions/mission-1" ? mission(10, [decision("decision-a", "already answered")]) : undefined };
-  assert.equal(await answerPinnedDecision(staleApi as never, pin!, "Too late"), "stale");
+  assert.equal(await answerPinnedDecision(staleApi as never, pin, "Too late"), "stale");
   const changedRowCalls: string[] = [];
   const changedRowApi = { json: async (path: string) => { changedRowCalls.push(path); return latest; } };
-  assert.equal(await answerPinnedDecision(changedRowApi as never, pin!, "Moved", () => false), "stale");
+  assert.equal(await answerPinnedDecision(changedRowApi as never, pin, "Moved", () => false), "stale");
   assert.deepEqual(changedRowCalls, ["/missions/mission-1"]);
 });
 
@@ -476,7 +474,7 @@ test("runBoard answer submission reuses requestId across a 503 retry and ignores
       {
         json: async (path: string, body?: unknown) => {
           if (path === "/project-groups") return projects;
-          if (path === "/board") return { items: [board.items[0]!] };
+          if (path === "/board") return { items: [{ ...board.items[0]!, decision: { id: "dec-1", revision: 7 } }] };
           if (path === "/missions/m1") return openMission;
           if (path === "/missions/m1/answer/dec-1") {
             postRequestIds.push((body as { requestId: string }).requestId);
@@ -526,41 +524,51 @@ test("runBoard answer submission reuses requestId across a 503 retry and ignores
 });
 
 type TeamQuestions = { id: string; revision: number; decisions: { id: string; revision: number; answer?: string }[] };
-type TeamPost = { path: string; requestId: string; revision: number; objective?: string };
+type TeamPost = { path: string; requestId: string; revision: number; text?: string; objective?: string };
+type BoardHost = { rows: Board["items"]; post?: number; board?: number };
+type BoardView = { latest(): string; key(text: string): void; enter(): void; posts: TeamPost[]; host: BoardHost; done: Promise<void> };
 const asks = (id: string, revision: number, answer?: string) => ({ id, revision, ...(answer ? { answer } : {}) });
+const teamRow = board.items[1]!, missionRow = board.items[0]!;
+const pause = () => new Promise(resolve => setTimeout(resolve, 30));
 
-async function withTeamAnswer(
-  team: TeamQuestions, pollIntervalMs: number,
-  drive: (view: { latest(): string; key(text: string): void; enter(): void; posts: TeamPost[]; fail: { status?: number }; done: Promise<void> }) => Promise<void>,
-  row = board.items[1]!,
-) {
-  const frames: string[] = [], posts: TeamPost[] = [], fail: { status?: number } = {};
+async function onBoard(owners: TeamQuestions[], rows: Board["items"], pollIntervalMs: number, drive: (view: BoardView) => Promise<void>, withoutField = false) {
+  const frames: string[] = [], posts: TeamPost[] = [], host: BoardHost = { rows };
   const restore = withBoardTty(true);
   const key = (text: string) => { process.stdin.emit("data", text); };
+  const shown = (row: Board["items"][number]): Board["items"][number] => {
+    const owner = owners.find(item => item.id === row.id);
+    const open = owner?.decisions.find(item => !item.answer && (row.kind === "mission" || item.revision === owner.revision));
+    return { ...row, detail: open ? `Asks ${open.id}` : row.detail, ...(withoutField ? {} : { decision: open ? { id: open.id, revision: owner!.revision } : null }) };
+  };
   const done = runBoard({
     json: async (path: string, body?: TeamPost) => {
       if (path === "/project-groups") return projects;
-      if (path === "/board") return { items: [row] };
-      if (path === `/${row.kind}s/${row.id}`) return structuredClone(team);
+      if (path === "/board") {
+        if (host.board) throw Object.assign(new Error("No board"), { status: host.board });
+        return { items: host.rows.map(shown) };
+      }
+      const owner = owners.find(item => path === `/teams/${item.id}` || path === `/missions/${item.id}`);
+      if (owner) { await pause(); return structuredClone(owner); }
       if (!body) throw new Error(`Unexpected path: ${path}`);
-      posts.push({ path, requestId: body.requestId, revision: body.revision, ...(body.objective ? { objective: body.objective } : {}) });
-      if (fail.status) throw Object.assign(new Error("Temporary outage"), { status: fail.status });
-      return structuredClone(team);
+      const { requestId, revision, text, objective } = body;
+      posts.push({ path, requestId, revision, ...(text ? { text } : {}), ...(objective ? { objective } : {}) });
+      if (host.post) throw Object.assign(new Error("Temporary outage"), { status: host.post });
+      return {};
     },
   } as never, config, "/unused", {}, { pollIntervalMs, write: chunk => frames.push(chunk.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")) });
   const latest = () => frames.at(-1) ?? "";
   try {
-    await waitUntil(() => latest().includes(row.title.slice(0, 14)), "initial board rendered");
-    key("a");
-    await waitUntil(() => latest().includes("Type your answer for the selected row, then press Enter."), "answer mode active");
-    key("Ship now");
-    await drive({ latest, key, enter: () => key("\r"), posts, fail, done });
+    await waitUntil(() => latest().includes("Ended"), "initial board rendered");
+    await drive({ latest, key, enter: () => key("\r"), posts, host, done });
   } finally {
     key("\u0003");
     await done.catch(() => {});
     restore();
   }
 }
+
+const withTeamAnswer = (team: TeamQuestions, pollIntervalMs: number, drive: (view: BoardView) => Promise<void>, row = teamRow) =>
+  onBoard([team], [row], pollIntervalMs, async view => { view.key("a"); view.key("Ship now"); await drive(view); });
 const settled = /The selected decision changed|Answer submitted/;
 
 for (const [change, after] of [
@@ -588,12 +596,12 @@ test("the board drops a team answer on its next update once the question is answ
 
 test("the retry of a failed team answer does not reach the question that came after it", async () => {
   const team: TeamQuestions = { id: "t1", revision: 3, decisions: [asks("first", 3)] };
-  await withTeamAnswer(team, 60_000, async ({ latest, enter, posts, fail }) => {
-    fail.status = 503;
+  await withTeamAnswer(team, 60_000, async ({ latest, enter, posts, host }) => {
+    host.post = 503;
     enter();
     await waitUntil(() => latest().includes("Temporary outage"), "the first attempt to fail");
     team.decisions = [asks("first", 3, "elsewhere"), asks("second", 3)];
-    fail.status = undefined;
+    host.post = undefined;
     enter();
     await waitUntil(() => settled.test(latest()), "the board to settle the retry");
     assert.deepEqual(posts.map(post => post.path), ["/teams/t1/decisions/first/answer"]);
@@ -602,20 +610,20 @@ test("the retry of a failed team answer does not reach the question that came af
 
 test("a team answer goes to the question of the current revision, and its retry repeats the same request", async () => {
   const team: TeamQuestions = { id: "t1", revision: 3, decisions: [asks("left-open-before-steering", 2), asks("current", 3)] };
-  await withTeamAnswer(team, 60_000, async ({ latest, enter, posts, fail }) => {
-    fail.status = 503;
+  await withTeamAnswer(team, 60_000, async ({ latest, enter, posts, host }) => {
+    host.post = 503;
     enter();
     await waitUntil(() => latest().includes("Temporary outage"), "the first attempt to fail");
-    fail.status = undefined;
+    host.post = undefined;
     enter();
     await waitUntil(() => latest().includes("Answer submitted."), "the retry to be accepted");
-    const sent = { path: "/teams/t1/decisions/current/answer", requestId: posts[0]!.requestId, revision: 3 };
+    const sent = { path: "/teams/t1/decisions/current/answer", requestId: posts[0]!.requestId, revision: 3, text: "Ship now" };
     assert.deepEqual(posts, [sent, sent]);
   });
 });
 
 for (const [owner, row, id, pollIntervalMs] of [
-  ["team", board.items[1]!, "t1", 15], ["mission", board.items[0]!, "m1", 60_000],
+  ["team", teamRow, "t1", 15], ["mission", missionRow, "m1", 60_000],
 ] as const) test(`the rest of a ${owner} answer that the board dropped does not start a mission`, async () => {
   const asked: TeamQuestions = { id, revision: 3, decisions: [asks("first", 3)] };
   await withTeamAnswer(asked, pollIntervalMs, async ({ latest, key, enter, posts }) => {
@@ -624,10 +632,10 @@ for (const [owner, row, id, pollIntervalMs] of [
     await waitUntil(() => latest().includes("The selected decision changed"), "the review notice");
     for (const char of " on request") key(char);
     key("\u007f");
-    await new Promise(resolve => setTimeout(resolve, 30));
+    await pause();
     const waiting = latest();
     enter();
-    await new Promise(resolve => setTimeout(resolve, 30));
+    await pause();
     assert.deepEqual(posts, []);
     assert.match(waiting, /The selected decision changed[^]*Press Enter to go on\./);
     assert.doesNotMatch(latest(), /Press Enter to go on/);
@@ -638,22 +646,102 @@ for (const [owner, row, id, pollIntervalMs] of [
   }, row);
 });
 
-test("an answer typed while the board finds no open question does not start a mission, and an arrow key goes on", async () => {
+test("an answer is sent only to the question that the row showed when the owner pressed a", async () => {
   const team: TeamQuestions = { id: "t1", revision: 3, decisions: [asks("first", 3)] };
-  await withTeamAnswer(team, 60_000, async ({ latest, key, enter, posts }) => {
-    enter();
-    await waitUntil(() => latest().includes("Answer submitted."), "the first answer");
-    team.decisions = [asks("first", 3, "Ship now")];
+  await onBoard([team], [teamRow], 60_000, async ({ latest, key, enter, posts }) => {
+    team.decisions = [asks("first", 3, "elsewhere"), asks("second", 3)];
     key("a");
-    key("And then");
-    await waitUntil(() => latest().includes("The selected row has no open decision"), "the notice without a decision");
-    key(" clean up");
+    key("Yes");
+    await pause(); await pause();
+    enter();
+    await waitUntil(() => settled.test(latest()), "the board to settle the answer");
+    assert.deepEqual(posts, []);
+    assert.match(latest(), /The selected decision changed/);
+  });
+});
+
+test("a draft typed after the owner moved to another row does not become the answer of the first row", async () => {
+  const other = { ...teamRow, id: "t3", title: "Second team" };
+  await onBoard([{ id: "t1", revision: 3, decisions: [asks("first", 3)] }, { id: "t3", revision: 1, decisions: [asks("third", 1)] }], [teamRow, other], 60_000, async ({ latest, key, posts }) => {
+    key("a");
     key("\u001b[B");
-    assert.doesNotMatch(latest(), /Press Enter to go on/);
+    key("Meant for the second row");
+    key("\u001b[A");
+    await pause(); await pause();
+    assert.doesNotMatch(latest(), /Meant for the second row|Press Enter to go on/);
+    assert.deepEqual(posts, []);
+  });
+});
+
+for (const [selected, rows, notice, withoutField] of [
+  ["a goal", [{ ...teamRow, kind: "goal" as const, id: "g1" }], /Goals cannot be answered from this board/],
+  ["no row", [], /Select a board row with an open decision first/],
+  ["a row without an open question", [{ ...teamRow, id: "t3" }], /The selected row has no open decision/],
+  ["a team of an older host", [teamRow], /Run infinite team status t1 to read it, then infinite team answer t1 QUESTION_ID TEXT/, true],
+  ["a mission of an older host", [missionRow], /Run infinite mission status m1 to read it, then infinite mission answer m1 QUESTION_ID TEXT/, true],
+] as const) for (const typed of [["a", "Ship now"], ["aShip now"]]) test(`with ${selected} selected, ${JSON.stringify(typed.join("|"))} and Enter start no mission`, async () => {
+  const open = [{ id: "t1", revision: 3, decisions: [asks("first", 3)] }, { id: "m1", revision: 3, decisions: [asks("first", 3)] }];
+  await onBoard(open, [...rows], 60_000, async ({ latest, key, enter, posts }) => {
+    for (const text of typed) key(text);
+    await pause(); await pause();
+    const refused = latest();
+    enter();
+    await pause();
+    assert.deepEqual(posts, []);
+    assert.match(refused, notice);
+    assert.match(refused, /Press Enter to go on\./);
     key("Fix the board");
     enter();
     await waitUntil(() => latest().includes("Started mission"), "the new mission");
-    assert.deepEqual(posts.slice(1).map(post => [post.path, post.objective]), [["/missions", "Fix the board"]]);
+    assert.deepEqual(posts.map(post => [post.path, post.objective]), [["/missions", "Fix the board"]]);
+  }, withoutField);
+});
+
+for (const [chunks, text] of [[["aYes"], "Yes"], [["a", "quick"], "quick"], [["a", "q"], "q"], [["a", "apply it"], "apply it"]] as const)
+  test(`${JSON.stringify(chunks.join("|"))} on a row with a question answers it with ${JSON.stringify(text)}`, async () => {
+    await onBoard([{ id: "t1", revision: 3, decisions: [asks("first", 3)] }], [teamRow], 60_000, async ({ latest, key, enter, posts }) => {
+      for (const chunk of chunks) key(chunk);
+      await pause();
+      const draft = latest();
+      enter();
+      await waitUntil(() => /Answer submitted|Started mission/.test(latest()), "the host to take the text");
+      assert.deepEqual(posts.map(post => [post.path, post.text]), [["/teams/t1/decisions/first/answer", text]]);
+      assert.match(draft, /Type your answer for the selected row/);
+    });
+  });
+
+test("a pasted text that starts with a or q is the text of a new mission", async () => {
+  await onBoard([{ id: "t1", revision: 3, decisions: [asks("first", 3)] }], [teamRow], 60_000, async ({ latest, key, enter, posts }) => {
+    for (const text of ["add tests", "quote the error"]) {
+      key(`\u001b[200~${text}\u001b[201~`);
+      enter();
+      await waitUntil(() => latest().includes("Started mission") && posts.at(-1)?.objective === text, text);
+    }
+  });
+});
+
+test("q leaves the board also when the terminal sends more letters with it", async () => {
+  await onBoard([], [teamRow], 60_000, async ({ key, done }) => {
+    key("qls");
+    assert.equal(await Promise.race([done.then(() => "left"), new Promise(resolve => setTimeout(resolve, 2000, "stayed"))]), "left");
+  });
+});
+
+test("the notice of a dropped answer stays through a failed board update until the owner goes on", async () => {
+  const team: TeamQuestions = { id: "t1", revision: 3, decisions: [asks("first", 3)] };
+  await withTeamAnswer(team, 15, async ({ latest, key, enter, host, done }) => {
+    team.decisions = [asks("first", 3, "elsewhere")];
+    await waitUntil(() => latest().includes("The selected decision changed"), "the review notice");
+    host.board = 503;
+    await waitUntil(() => latest().includes("Update failed"), "the failed update");
+    assert.match(latest(), /The selected decision changed[^]*Press Enter to go on\./);
+    host.board = undefined;
+    await waitUntil(() => !latest().includes("Update failed"), "the next update");
+    key("quickly");
+    assert.equal(await Promise.race([done.then(() => "left"), pause().then(() => "stayed")]), "stayed");
+    assert.match(latest(), /The selected decision changed[^]*Press Enter to go on\./);
+    enter();
+    assert.doesNotMatch(latest(), /Press Enter to go on/);
   });
 });
 
@@ -670,13 +758,13 @@ test("q still leaves the board directly after it dropped an answer", async () =>
 
 test("a refused retry of an unconfirmed mission keeps its request, and the next retry repeats it", async () => {
   const team: TeamQuestions = { id: "t1", revision: 3, decisions: [asks("first", 3)] };
-  await withTeamAnswer(team, 60_000, async ({ latest, key, enter, posts, fail }) => {
+  await withTeamAnswer(team, 60_000, async ({ latest, key, enter, posts, host }) => {
     enter();
     await waitUntil(() => latest().includes("Answer submitted."), "the answer that opens the input line");
     key("Fix the board");
     let refused = "";
     for (const [status, shown] of [[503, "Delivery is unconfirmed"], [429, "Temporary outage"], [undefined, "Started mission"]] as const) {
-      fail.status = status;
+      host.post = status;
       enter();
       await waitUntil(() => latest().includes(shown), shown);
       if (status === 429) refused = latest();

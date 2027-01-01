@@ -5153,6 +5153,12 @@ permission-coordinator result with a terminal decision is ignored without
 answering or reapplying the permission report; unavailable session records
 remain visible.
 
+The host starts this recovery, and the retry of a blocked delivery, for a blocked
+run only when no goal and no mission owns the run. A goal or a mission has already
+received the block. After a restart, its blocked run keeps its status, reason,
+reports and delivery attempt, and the host starts no agent for it. An active run
+continues after a restart, also when a goal or a mission owns it.
+
 A project manager may explicitly report `no-change` with evidence when the
 request is already satisfied, no implementation tasks have been planned, and
 the integration head still equals the original source commit.

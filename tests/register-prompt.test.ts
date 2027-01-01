@@ -34,6 +34,7 @@ function runFor(options: { autonomy?: "supervised" | "autonomous"; entry?: boole
     branch: "infinite/register-prompt", baseCommit: "a".repeat(40), headCommit: "b".repeat(40), autonomy: options.autonomy ?? "supervised",
     lineup: { coordinator: lineupProfile, integrator: lineupProfile, reviewer: lineupProfile, implementers: [lineupProfile] },
     goal, tasks: [], members: [], decisions: [], checks: [], steering: [], events: [], round: 1,
+    changes: { headCommit: "b".repeat(40), recordedAt: "2026-11-01T00:00:00.000Z", files: [], truncated: false },
     ...(options.entry ? { blackboard: { tools: true } } : {}),
   } as unknown as TeamRun;
 }

@@ -16,6 +16,7 @@ import {
   type TeamPromptSection,
 } from "./team-prompt-sections.js";
 import { privateSearchAuthors, searchAuthorVisible, visibleSearchDecisions, visibleSearchTask, type SearchAuthor } from "./team-search-visibility.js";
+import { evidenceChangesText } from "./team-changes.js";
 import { TeamError } from "./team-workspace.js";
 import { redactCheckCommand } from "./sprites/guest-input.js";
 import type { BlockerEvidence, TeamMember, TeamModelProfile, TeamProject, TeamRun, TeamScout, TeamTask, TeamPermissionRecoveryStep, TeamPermissionRecoveryView, TeamView } from "./team-types.js";
@@ -567,6 +568,7 @@ Confirm the remote branch and PR head equal ${run.headCommit}. Confirm required 
         ? `Frozen paths: ${JSON.stringify(configuredProject.frozen)}. The host refuses a result that changes any of them, so leave them unchanged and report a blocker when the work needs one to change.` : "",
       !run.relayApplied && role === "project-manager" ? "When the objective requests an improvement such as faster, smaller, cheaper, or more reliable, include the measured baseline, a numeric target, and the command that measures both in the plan." : "",
       role === "reviewer" ? "For a rewrite or port, confirm the new behavior was compared with the original using generated inputs, not only hand-picked examples." : "",
+      role === "reviewer" ? evidenceChangesText(run, (run.verification ?? configuredProject)?.checks ?? [], configuredProject?.frozen) : "",
       !run.relayApplied && role === "delivery" && publishHeads && run.headCommit && run.publication?.commit === run.headCommit && run.publication.repository === run.delivery?.repository && !continuedPullRequest(run) && !carriedPullRequest(run)
         ? `The host has already published ${run.headCommit} to the pinned repository's branch ${run.publication.branch}, so a remote branch already at that exact commit is the expected unchanged head. That host publication alone is not a delivery: if no pull request exists for it and the base moved, report the "no-publication" disposition.` : "",
       role === "project-manager" && !run.goal && !run.handoff

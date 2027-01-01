@@ -609,7 +609,9 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     skipInitialReconcile: true,
   });
   reconcileDeviceAuth = () => { try { authority.coordinator.reconcileLiveConfig(["device-auth"]); } catch {} };
-  const authorityDeps = { coordinator: authority.coordinator, effectGate: authority.effectGate, ledger: authority.ledger };
+  const sessionRecorded = (sessionId: string) => authority.ledger?.readProvenanceState("session", sessionId) !== undefined;
+  const authorityDeps = { coordinator: authority.coordinator, effectGate: authority.effectGate, ledger: authority.ledger,
+    latestCoordinatorSession: (missionId: string) => missions.latestCoordinatorSession(missionId, sessionRecorded) };
   manager.useAuthority(authorityDeps);
   cmux?.useAuthority(authorityDeps);
   sprites?.operations.useBeforeDispatch(op => acquireSpriteDispatchPermit(authorityDeps, op, op.spec.env.INFINITE_PROJECT_ID));

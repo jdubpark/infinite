@@ -301,6 +301,7 @@ function readLine(source: string, start: Directory, real: PathResolver | undefin
   const commands: SimpleCommand[] = [];
   let current: Token[] = [];
   let directory = start;
+  let branched = false;
   const flush = () => {
     const inner = current.slice(reservedWords(current)), reserved = inner.length < current.length;
     read();
@@ -327,8 +328,9 @@ function readLine(source: string, start: Directory, real: PathResolver | undefin
     }
     if (command.name === "cd" || command.name === "pushd" || command.name === "popd") {
       directory = changeDirectory(command, directory, real, reasons);
-      if (commands.some(({ name }) => name === "case")) reasons.add("unresolved-directory");
+      if (branched) reasons.add("unresolved-directory");
     }
+    branched ||= command.name === "case";
     commands.push(command);
   };
   let restored = start, list = start;

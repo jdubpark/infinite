@@ -1427,7 +1427,10 @@ const teamStep: Record<string, string> = {
   reviewing: "Independent review", delivering: "Delivering", paused: "Paused", "ready-for-review": "Ready for review", merged: "Merged",
   "no-change": "No change needed", cancelled: "Cancelled",
 };
-const openTeamQuestion = (team: TeamView | undefined) => team?.decisions.find(decision => decision.revision === team.revision && !decision.answer)?.question;
+const openTeamDecision = (team: TeamView | undefined) => team?.decisions.find(decision => decision.revision === team.revision && !decision.answer);
+const openMissionDecision = (mission: Mission) => ["cancelled", "ready-for-review"].includes(mission.status) ? undefined : mission.decisions.find(decision => !decision.answer);
+const questionOr = (open: { id: string; question: string } | undefined, revision: number, otherwise: () => string) => open?.question
+  ? { detail: oneLine(open.question), decision: { id: open.id, revision } } : { detail: oneLine(otherwise()), decision: null };
 function currentAgentBlockerEvidence(team: TeamView): BlockerEvidence | undefined {
   if (team.status !== "blocked" || team.blockCode !== "agent-blocked") return undefined;
   const matches = team.members.filter(member => member.revision === team.revision && member.report?.kind === "blocked" && member.report.summary === team.reason);
@@ -1436,8 +1439,6 @@ function currentAgentBlockerEvidence(team: TeamView): BlockerEvidence | undefine
 }
 const waitsOnProvider = (team: TeamView | undefined) => Boolean(team && !["cancelled", "ready-for-review", "merged", "no-change"].includes(team.status) && team.reason === providerInputReason);
 function teamDetail(team: TeamView) {
-  const question = openTeamQuestion(team);
-  if (question) return question;
   if (waitsOnProvider(team)) return providerInputReason;
   if (team.status === "blocked" || team.status === "cancelled") return team.reason ?? teamStep[team.status] ?? team.status;
   const integrated = team.tasks.filter(task => task.status === "integrated").length;
@@ -1448,8 +1449,6 @@ const subtaskCounts = (mission: Mission) => ({ total: mission.subtasks.filter(it
 const promptedSubtask = (mission: Mission, teamById: Map<string, TeamView>) => ["planning", "working", "needs-input", "paused"].includes(mission.status)
   ? mission.subtasks.find(item => item.teamId && waitsOnProvider(teamById.get(item.teamId))) : undefined;
 function missionDetail(mission: Mission, teamById: Map<string, TeamView>) {
-  const question = ["cancelled", "ready-for-review"].includes(mission.status) ? undefined : mission.decisions.find(decision => !decision.answer)?.question;
-  if (question) return question;
   const prompted = promptedSubtask(mission, teamById);
   if (prompted) return `Subtask ${prompted.id}: ${providerInputReason}`;
   if (mission.status === "blocked" || mission.status === "cancelled" || mission.status === "paused") return mission.reason ?? mission.status;
@@ -1492,7 +1491,7 @@ export function missionBoard(
     const groupId = owner?.id.trim() || (mission.groupId.trim() ? unmappedGroupId("group", mission.groupId.trim()) : mission.repoProjectIds[0]?.trim() ? unmappedGroupId("project", mission.repoProjectIds[0].trim()) : unmappedGroupId("mission", mission.id));
     items.push({ kind: "mission", id: mission.id, title: mission.title, groupId, projectName: owner?.name ?? (mission.groupName || mission.groupId || groupId), column, status: mission.status,
       ...(mission.stopReason ? { stopReason: mission.stopReason } : {}),
-      detail: oneLine(missionDetail(mission, teamById)), createdAt: mission.createdAt, updatedAt: mission.updatedAt,
+      ...questionOr(openMissionDecision(mission), mission.revision, () => missionDetail(mission, teamById)), createdAt: mission.createdAt, updatedAt: mission.updatedAt,
       subtasks: subtaskCounts(mission) });
     attempts.push({ item: items.at(-1)!, scope: groupId, objective: mission.objective });
   }
@@ -1501,7 +1500,7 @@ export function missionBoard(
     const owner = containing(team.projectId);
     const groupId = owner?.id.trim() || (team.projectId.trim() ? unmappedGroupId("project", team.projectId.trim()) : unmappedGroupId("team", team.id));
     const column: BoardColumn = ["needs-input", "blocked"].includes(team.status) || waitsOnProvider(team) ? "needs-input" : team.status === "ready-for-review" ? "review" : ["merged", "no-change", "cancelled"].includes(team.status) ? "ended" : "working";
-    items.push({ kind: "team", id: team.id, title: team.title, groupId, projectName: owner?.name ?? projectName(team.projectId), column, status: team.status, detail: oneLine(teamDetail(team)), createdAt: team.createdAt, updatedAt: team.updatedAt });
+    items.push({ kind: "team", id: team.id, title: team.title, groupId, projectName: owner?.name ?? projectName(team.projectId), column, status: team.status, ...questionOr(openTeamDecision(team), team.revision, () => teamDetail(team)), createdAt: team.createdAt, updatedAt: team.updatedAt });
     attempts.push({ item: items.at(-1)!, scope: team.projectId, objective: team.objective });
   }
   for (const goal of goals) {
@@ -1509,7 +1508,7 @@ export function missionBoard(
     const groupId = owner?.id.trim() || (goal.projectId.trim() ? unmappedGroupId("project", goal.projectId.trim()) : unmappedGroupId("goal", goal.id));
     const column: BoardColumn = ["needs-input", "blocked"].includes(goal.status) || (["running", "paused"].includes(goal.status) && goal.activeTeamId && waitsOnProvider(teamById.get(goal.activeTeamId))) ? "needs-input" : ["running", "paused"].includes(goal.status) ? "working" : goal.status === "ready-for-review" ? "review" : "ended";
     const active = goal.activeTeamId ? teamById.get(goal.activeTeamId) : undefined;
-    const detail = openTeamQuestion(active) ?? (goal.status === "running" && active ? `Feature ${goal.cycles.length}: ${teamDetail(active)}` : goal.reason ?? goal.status);
+    const detail = openTeamDecision(active)?.question ?? (goal.status === "running" && active ? `Feature ${goal.cycles.length}: ${teamDetail(active)}` : goal.reason ?? goal.status);
     items.push({ kind: "goal", id: goal.id, title: goal.title, groupId, projectName: owner?.name ?? projectName(goal.projectId), column, status: goal.status, detail: oneLine(detail), createdAt: goal.createdAt, updatedAt: goal.updatedAt });
   }
   markAttempts(attempts);

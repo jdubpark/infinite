@@ -93,6 +93,21 @@ test("the board maps missions, standalone teams, and goals to columns and hides 
   items.forEach(assertMissionOnlyFields);
 });
 
+test("a row names the open question that its detail shows, and no row names another one", () => {
+  const ask = (id: string, revision: number, answer?: string) => ({ id, memberId: "m", revision, question: `Question  ${id}?`, options: [], createdAt: at(1), ...(answer ? { answer } : {}) });
+  const held = [ask("answered", 4, "Yes"), ask("open", 4), ask("later", 4)];
+  const { items } = missionBoard(
+    [mission("needs-input", 1, { revision: 7, decisions: held }), mission("paused", 2, { revision: 8, decisions: held }), mission("ready-for-review", 3, { revision: 9, decisions: held }),
+      mission("cancelled", 4, { revision: 9, decisions: held }), mission("working", 5, { revision: 2 })],
+    [team("needs-input", 6, { revision: 4, decisions: [ask("before-steering", 3), ...held] }), team("implementing", 7, { revision: 5, decisions: held }), team("blocked", 8, { reason: "Checks failed." })],
+    [goal("needs-input", 9)], projects, () => undefined);
+  assert.deepEqual(Object.fromEntries(items.map(item => [item.title, item.decision])), {
+    "Mission needs-input": { id: "open", revision: 7 }, "Mission paused": { id: "open", revision: 8 }, "Mission ready-for-review": null, "Mission cancelled": null, "Mission working": null,
+    "Team needs-input": { id: "open", revision: 4 }, "Team implementing": null, "Team blocked": null, "Goal needs-input": undefined,
+  });
+  for (const item of items) assert.equal(item.detail === "Question open?", Boolean(item.decision), item.title);
+});
+
 test("mission and team board details emit clean structured status without redundant subtask count suffixes", () => {
   const subtask = (id: string, title: string, status: Mission["subtasks"][number]["status"]) => ({
     id, repoProjectId: "api", title, objective: "x", size: "solo" as const, parallelism: 1, dependsOn: [], status,

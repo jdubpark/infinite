@@ -664,8 +664,11 @@ were not started by a mission. Subteams appear only inside their mission.
 Every item carries `groupId` and `projectName` for the project that contains its
 host project, including teams and goals, so a project filter keeps every run of
 that project. Rows are newest-updated first within a column. `detail` shows the
-open question, the block reason, or the current step. `createdAt` is the time the
-mission, run, or goal was created.
+open question, the block reason, or the current step. When `detail` is the open
+question of a mission or team row, `decision` names it with `{ id, revision }`,
+where `revision` is that of the mission or run. Otherwise `decision` is `null` on
+these rows. Goal rows have no `decision`. `createdAt` is the time the mission,
+run, or goal was created.
 
 ### Attempts
 

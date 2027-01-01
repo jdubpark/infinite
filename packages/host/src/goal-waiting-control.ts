@@ -30,6 +30,12 @@ export async function checkInterruptedDelivery(teams: TeamService, teamId: strin
   await teams.reconcileDelivery(teamId, { requestId, revision: teams.get(teamId).revision, text }, "check");
 }
 
+export function keepInterruptedRun(teams: TeamService, goal: Holder["goal"], teamId: string) {
+  const held = goal.status === "paused" ? teams.interruptedDelivery(teamId) : undefined;
+  if (held) goal.reason = held.reason;
+  return held !== undefined;
+}
+
 export function pauseUnsentText(stored: Holder) {
   if (stored.control?.action !== "resume" || stored.control.text === undefined) return;
   stored.control = undefined;

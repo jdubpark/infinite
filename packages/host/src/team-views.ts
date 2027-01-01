@@ -26,7 +26,7 @@ import { blockedTeamCanResume, type Stored } from "./teams.js";
 import { combineCoverage, type UsageService } from "./usage-service.js";
 
 const promptTooLargeReason = "The accumulated team requirements exceed the prompt limit. Start a new team with consolidated requirements.";
-const recoverableContinueCodes = new Set(["repair-limit", "team-prompt-too-large", "repeated-check-failure", "agent-blocked", "missing-agent-report", "team-setup-failed"]);
+const recoverableContinueCodes = new Set(["repair-limit", "team-prompt-too-large", "repeated-check-failure", "agent-blocked", "missing-agent-report", "team-setup-failed", "sprite-read-failed"]);
 let nextViewVersion = 0;
 
 function blockedTeamCanContinue(run: TeamRun, allowRemovedWorkspace = false): boolean {

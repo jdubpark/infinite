@@ -689,11 +689,12 @@ export class TeamService {
     for (const controller of this.publisher.publicationControllers.values()) controller.abort();
     for (const controller of this.retention.memberWorkSaveControllers.values()) controller.abort();
     for (const controller of this.permissions.agentControllers.values()) controller.abort();
+    void this.memberWork.drain();
     this.searchRuntime.close();
     this.objectiveTests.close();
     this.permissions.removeAgentSource?.();
-    while (this.activeTicks.size > 0) await Promise.allSettled([...this.activeTicks, this.memberWork.drain()]);
-    await Promise.allSettled([reviewFeedback, this.queues.drain(), this.memberWork.drain(), ...this.retention.retiringSprites.values()]);
+    while (this.activeTicks.size > 0) await Promise.allSettled([...this.activeTicks]);
+    await Promise.allSettled([reviewFeedback, this.queues.drain(), ...this.retention.retiringSprites.values()]);
     await this.memberWork.drain();
   }
   async idle() {

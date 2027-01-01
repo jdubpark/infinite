@@ -610,6 +610,7 @@ export class TeamStepper {
             });
           }
         }
+        if (stored.halt) return;
         if (!trackingReady || member.sprite?.name && this.host.memberWork.holdsReport?.(stored, member)) { member.status = "reported"; member.exitConfirmedAt ??= timestamp(); this.host.save(stored); continue; }
         if (live && member.report?.kind === "result") {
           member.exitConfirmedAt ??= timestamp();
@@ -629,7 +630,8 @@ export class TeamStepper {
           const position = run.tasks.findIndex(task => task.id === member.taskId);
           if (run.tasks.slice(0, position).some(task => task.status !== "integrated")) { member.status = "reported"; member.exitConfirmedAt ??= timestamp(); this.host.save(stored); continue; }
         }
-        if (member.report?.kind === "question" || member.report?.kind === "blocked") await this.host.memberWork.collect(stored, member, undefined, true);
+        if (member.report?.kind === "question" || member.report?.kind === "blocked") await this.host.memberWork.collect(stored, member);
+        if (stored.halt) return;
         this.host.consume(stored, member);
         if (stored.halt || run.status === "blocked" || run.status === "no-change") return;
       }

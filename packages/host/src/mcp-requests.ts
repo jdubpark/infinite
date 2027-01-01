@@ -56,7 +56,7 @@ export class McpRequestService implements McpRequestApi {
     authority?: IntakeAuthorityDeps,
   ) {
     this.authority = authority;
-    intake.useExternalAdmission(record => this.authorize(record));
+    intake.useExternalAdmission(record => this.authorize(record).source);
     intake.useExternalMigration(record => this.authorizeDetailed(record));
   }
 
@@ -92,7 +92,7 @@ export class McpRequestService implements McpRequestApi {
 
   private authorizeDetailed(
     record: IntakeRecord,
-  ): { ok: true; source: ConnectorSource } | { ok: false; retryable: boolean; code: string; reason: string } {
+  ): { ok: true; source: ConnectorSource; record: IntakeRecord } | { ok: false; retryable: boolean; code: string; reason: string } {
     if (!record?.external || !record.request || record.retiredReason) {
       return { ok: false, retryable: false, code: record?.retiredReason ?? "authority-unverifiable", reason: "External intake record is invalid or retired." };
     }
@@ -132,8 +132,8 @@ export class McpRequestService implements McpRequestApi {
           reason: ensured.reason,
         };
       }
-      const stamp = ensured.record.authorityStamp!;
-      const verdict = this.authority.coordinator.verifyStamp(stamp);
+      record = ensured.record;
+      const verdict = this.authority.coordinator.verifyStamp(record.authorityStamp!);
       if (!verdict.ok) {
         if (isRetirableIntakeFailure(verdict.code, verdict.retryable)) {
           retireIntakeRecord(this.store, record.issueId, verdict.code);
@@ -146,13 +146,13 @@ export class McpRequestService implements McpRequestApi {
         };
       }
     }
-    return { ok: true, source: { kind: "connector", id: connector.id, name: connector.name } };
+    return { ok: true, source: { kind: "connector", id: connector.id, name: connector.name }, record };
   }
 
-  private authorize(record: IntakeRecord): ConnectorSource {
+  private authorize(record: IntakeRecord) {
     const res = this.authorizeDetailed(record);
     if (!res.ok) throw denied();
-    return res.source;
+    return res;
   }
 
   listProjects(connectorId: string) {
@@ -174,9 +174,9 @@ export class McpRequestService implements McpRequestApi {
     const prior = this.store.get(issueId);
     if (prior) {
       if (prior.external?.connectorId !== connectorId) throw denied();
-      this.authorize(prior);
+      const { record } = this.authorize(prior);
       if (prior.external.fingerprint !== fingerprint) throw conflict();
-      return this.view(prior);
+      return this.view(record);
     }
     let scope: IntakeExternalScope;
     try { scope = this.scope(connector, this.groups.get(request.projectId)); }
@@ -217,8 +217,7 @@ export class McpRequestService implements McpRequestApi {
     this.connector(connectorId);
     const record = this.store.list().find(item => item.external?.connectorId === connectorId && item.request?.requestId === runId);
     if (!record) throw denied();
-    this.authorize(record);
-    return record;
+    return this.authorize(record).record;
   }
 
   getRequest(connectorId: string, runId: string): McpRequestView { return this.view(this.owned(connectorId, runId)); }
@@ -227,7 +226,7 @@ export class McpRequestService implements McpRequestApi {
     const record = this.owned(connectorId, runId);
     const mission = this.missions.peek(runId);
     if (!mission) throw notStarted();
-    const source = this.authorize(record);
+    const { source } = this.authorize(record);
     const authorize: MissionAuthorize = async () => {
       const latest = this.owned(connectorId, runId);
       if (!this.authority) return;

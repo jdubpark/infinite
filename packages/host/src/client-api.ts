@@ -380,7 +380,7 @@ export function createClientApi(config: ClientConfig, clientId: string = randomU
         guidance = detailMessage ?? "Permission replays are unavailable on this host.";
       } else if (code === "permission-replay-not-found" && response.status === 404 && replayItem) {
         guidance = detailMessage ?? "Check infinite permissions status for the latest replay result.";
-      } else if (code && detailMessage && ((method === "POST" && path === "/projects") || /^\/(?:goals|missions)(?:\/|$)/.test(path))) {
+      } else if (code && detailMessage && (code === "project-busy" || (method === "POST" && path === "/projects") || /^\/(?:goals|missions)(?:\/|$)/.test(path))) {
         guidance = detailMessage;
       } else if (code === "sync-failed" || code === "apply-failed") {
         guidance = detailMessage ?? "Inspect the cloud project sync status before retrying.";

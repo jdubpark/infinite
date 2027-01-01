@@ -221,8 +221,10 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
   validateLinearConfig(config);
   const app = express();
   const mirroredProjects = runtimeSecurity(config.deployment).tenancy === "single-tenant" ? new MirroredProjects(config, key) : undefined;
-  const enrollment = new RepoEnrollmentService(config, key, { isBusy: async projectId =>
-    projectSync.applying(projectId) || projectSource.refreshing(projectId) || await projectRunning(projectId, true) });
+  const correctionBlocker = (projectId: string) => projectSync.applying(projectId) || projectSource.refreshing(projectId) ? "A synchronization or a source refresh of the project is active."
+    : startsInFlight.has(projectId) || handoffs.activeForProject(projectId) ? "A session, a run or a handoff is starting in the project." : teams.correctionBlocker(projectId) ?? goals.correctionBlocker(projectId);
+  const enrollment = new RepoEnrollmentService(config, key, { correctionBlocker, corrected: (projectId, changed) => teams.checksCorrected(projectId, changed), isBusy: async (projectId, corrects) =>
+    projectSync.applying(projectId) || projectSource.refreshing(projectId) || await projectRunning(projectId, true, corrects) });
   if (mirroredProjects) for (const pending of enrollment.listPendingRetirements()) { mirroredProjects.ensureForgotten(pending.projectId); enrollment.completeRetire(pending.projectId); }
   validateMcpConfig(config);
   validateReviewerDirectory(config);
@@ -568,9 +570,9 @@ export function createApp(config: ProviderConfig, key: Buffer, options: {
     try { if (await hasUnreadableLiveSession()) return true; sessions = await listSessions(); } catch { return true; }
     return (await liveSessions(sessions.filter(s => s.projectId === projectId && s.executionLocation !== "laptop" && insideTree((s as { cwd?: unknown }).cwd)), sprites)).length > 0;
   }
-  const projectRunning = async (projectId: string, ignoreConfigChange = false) => {
+  const projectRunning = async (projectId: string, ignoreConfigChange = false, corrects = false) => {
     if (!ignoreConfigChange && projectConfigChanges.has(projectId)) return true;
-    if (startsInFlight.has(projectId) || handoffs.activeForProject(projectId) || teams.activeForProject(projectId) || goals.activeForProject(projectId)) return true;
+    if (corrects ? correctionBlocker(projectId) : startsInFlight.has(projectId) || handoffs.activeForProject(projectId) || teams.activeForProject(projectId) || goals.activeForProject(projectId)) return true;
     let sessions: Awaited<ReturnType<typeof listSessions>>;
     try { if (await hasUnreadableLiveSession()) return true; sessions = await listSessions(); } catch { return true; }
     return (await liveSessions(sessions.filter(s => s.projectId === projectId && s.executionLocation !== "laptop"), sprites)).length > 0;

@@ -82,14 +82,6 @@ export class MissionSubmitter {
 type DecisionOwner = { id: string; revision: number; decisions: { id: string; answer?: string; revision?: number }[] };
 export type PinnedAnswer = { kind: "mission" | "team"; id: string; decisionId: string; revision: number };
 
-const readDecisionOwner = (api: Api, { kind, id }: Pick<PinnedAnswer, "kind" | "id">, signal?: AbortSignal) =>
-  api.json<DecisionOwner>(`/${kind}s/${id}`, undefined, signal);
-
-export function pinOpenDecision(kind: PinnedAnswer["kind"], owner: DecisionOwner): PinnedAnswer | undefined {
-  const decision = owner.decisions.find(item => !item.answer && (kind === "mission" || item.revision === owner.revision));
-  return decision && { kind, id: owner.id, decisionId: decision.id, revision: owner.revision };
-}
-
 const stillOpen = (pin: PinnedAnswer, latest: DecisionOwner) =>
   (pin.kind === "mission" || latest.revision === pin.revision) && latest.decisions.some(item => item.id === pin.decisionId && !item.answer);
 
@@ -100,7 +92,7 @@ export async function answerPinnedDecision(
   stillSelected: () => boolean = () => true,
   requestId: string = randomUUID(),
 ): Promise<"answered" | "stale"> {
-  const latest = await readDecisionOwner(api, pin);
+  const latest = await api.json<DecisionOwner>(`/${pin.kind}s/${pin.id}`);
   if (!stillSelected() || !stillOpen(pin, latest)) return "stale";
   const path = pin.kind === "mission" ? `/missions/${pin.id}/answer/${pin.decisionId}` : `/teams/${pin.id}/decisions/${pin.decisionId}/answer`;
   await api.json(path, { requestId, revision: pin.revision, text });
@@ -463,11 +455,12 @@ export async function runBoard(
   const writeOut = runtime?.write ?? ((chunk: string) => { process.stdout.write(chunk); });
   const abort = new AbortController();
   const tty = Boolean(process.stdout.isTTY && process.stdin.isTTY && !options["--json"]);
-  let active = true, cursor = 0, projectIndex = 0, composer = "", answerMode = false, answerPreparing = false, answerInFlight = false, notice = "", board: Board = { items: [] };
-  let answerPin: { itemIdentity: string; decision: PinnedAnswer } | undefined;
-  let pendingAnswer: { pin: NonNullable<typeof answerPin>; text: string; requestId: string } | undefined;
+  let active = true, cursor = 0, projectIndex = 0, composer = "", answerInFlight = false, notice = "", board: Board = { items: [] };
+  let answerPin: PinnedAnswer | undefined;
+  let pendingAnswer: { pin: PinnedAnswer; text: string; requestId: string } | undefined;
   const missionSubmitter = new MissionSubmitter(api);
   const reviewNotice = "The selected decision changed. Review the latest state before answering.";
+  const answerNotice = "Type your answer for the selected row, then press Enter.";
   let dropped: { notice: string; typed: string } | undefined;
   let openAfterBoard: BoardItem | undefined;
   let previous: string | null = null;
@@ -483,55 +476,30 @@ export async function runBoard(
     : board;
   const selectedItem = () => boardItem(visibleBoard(), cursor);
   const clearAnswerMode = (reason: string) => {
-    answerMode = false; answerPreparing = false; answerPin = undefined; pendingAnswer = undefined; composer = "";
+    answerPin = undefined; pendingAnswer = undefined; composer = ""; notice = "";
     dropped = { notice: `${reason}\nPress Enter to go on.`, typed: "" };
-    notice = dropped.notice;
+  };
+  const rowShows = (pin: PinnedAnswer) => {
+    const item = selectedItem(), open = item?.decision;
+    return item?.kind === pin.kind && item.id === pin.id && open?.id === pin.decisionId && (pin.kind === "mission" || open.revision === pin.revision);
   };
   const reconcilePinnedSelection = () => {
-    if (answerInFlight) return;
-    if (answerPin && boardItemIdentity(selectedItem()) !== answerPin.itemIdentity) clearAnswerMode(reviewNotice);
+    if (!answerInFlight && answerPin && !rowShows(answerPin)) clearAnswerMode(reviewNotice);
   };
-  const validatePinnedDecision = async () => {
-    const pin = answerPin;
-    if (answerInFlight || !answerMode || !pin) return;
-    try {
-      const latest = await readDecisionOwner(api, pin.decision, abort.signal);
-      if (answerInFlight || !answerMode || answerPin !== pin) return;
-      if (!stillOpen(pin.decision, latest)) clearAnswerMode(reviewNotice);
-    } catch (error) {
-      if (!abort.signal.aborted && !answerInFlight && answerMode && answerPin === pin) notice = `Could not verify the selected decision: ${safe((error as Error).message)}`;
-    }
-  };
-  const beginAnswer = async () => {
+  const beginAnswer = () => {
     const item = selectedItem();
-    if (!item) { notice = "Select a board row with an open decision first."; paint(); return; }
-    const itemIdentity = boardItemIdentity(item)!;
-    const { kind } = item;
-    if (kind === "goal") { notice = "Goals cannot be answered from this board."; paint(); return; }
-    answerPreparing = true;
-    composer = "";
-    pendingAnswer = undefined;
-    notice = "Loading the selected decision…";
-    paint();
-    try {
-      const owner = await readDecisionOwner(api, { kind, id: item.id }, abort.signal);
-      if (boardItemIdentity(selectedItem()) !== itemIdentity) { clearAnswerMode(reviewNotice); paint(); return; }
-      const decision = pinOpenDecision(kind, owner);
-      if (!decision) { clearAnswerMode("The selected row has no open decision. Review the latest state."); paint(); return; }
-      answerPin = { itemIdentity, decision };
-      answerPreparing = false;
-      answerMode = true;
-      notice = "Type your answer for the selected row, then press Enter.";
-      paint();
-    } catch (error) {
-      clearAnswerMode(safe((error as Error).message));
-      paint();
-    }
+    if (!item) clearAnswerMode("Select a board row with an open decision first.");
+    else if (item.kind === "goal") clearAnswerMode("Goals cannot be answered from this board.");
+    else if (item.decision) {
+      answerPin = { kind: item.kind, id: item.id, decisionId: item.decision.id, revision: item.decision.revision };
+      notice = answerNotice;
+    } else clearAnswerMode(item.decision === null ? "The selected row has no open decision. Review the latest state."
+      : `This host is older than this command and does not say which question the row shows.\nRun infinite ${item.kind} status ${safe(item.id)} to read it, then infinite ${item.kind} answer ${safe(item.id)} QUESTION_ID TEXT.`);
   };
   const paint = (now = Date.now()) => {
     const visible = visibleBoard();
     const lines = boardLines(visible, projects, cursor, target(), composer, process.stdout.columns || 80, now);
-    const text = `${notice ? `${notice}\n\n` : ""}${lines.join("\n")}`;
+    const text = [[dropped?.notice, notice].filter(Boolean).join("\n"), lines.join("\n")].filter(Boolean).join("\n\n");
     if (tty) writeOut(`\x1b[H\x1b[J${text}\n`);
     else if (options["--json"]) {
       const encoded = JSON.stringify(board);
@@ -544,8 +512,8 @@ export async function runBoard(
     }
   };
   const submit = async () => {
-    if (answerPreparing || answerInFlight) return;
-    if (answerMode && !composer.trim()) {
+    if (answerInFlight) return;
+    if (answerPin && !composer.trim()) {
       notice = "Type an answer before pressing Enter.";
       return;
     }
@@ -555,24 +523,20 @@ export async function runBoard(
       return;
     }
     const text = composer.trim();
-    if (answerMode) {
-      const item = selectedItem();
-      if (!item || !answerPin || boardItemIdentity(item) !== answerPin.itemIdentity) {
-        clearAnswerMode(reviewNotice);
-        return;
-      }
+    if (answerPin) {
       const submittedPin = answerPin;
+      if (!rowShows(submittedPin)) { clearAnswerMode(reviewNotice); return; }
       if (!pendingAnswer || pendingAnswer.pin !== submittedPin || pendingAnswer.text !== text) {
         pendingAnswer = { pin: submittedPin, text, requestId: randomUUID() };
       }
       const request = pendingAnswer;
-      const isStillPinned = () => answerMode && answerPin === submittedPin && boardItemIdentity(selectedItem()) === submittedPin.itemIdentity;
+      const isStillPinned = () => answerPin === submittedPin && rowShows(submittedPin);
       answerInFlight = true;
       let result: "answered" | "stale";
       try {
-        result = await answerPinnedDecision(api, submittedPin.decision, request.text, isStillPinned, request.requestId);
+        result = await answerPinnedDecision(api, submittedPin, request.text, isStillPinned, request.requestId);
       } catch (error) {
-        if (answerMode && answerPin === submittedPin) {
+        if (answerPin === submittedPin) {
           const status = (error as { status?: unknown })?.status;
           if (typeof status === "number" && status >= 400 && status < 500) clearAnswerMode(reviewNotice);
           else notice = safe((error as Error).message);
@@ -581,13 +545,12 @@ export async function runBoard(
       } finally {
         answerInFlight = false;
       }
-      if (!answerMode || answerPin !== submittedPin) {
+      if (answerPin !== submittedPin) {
         if (pendingAnswer === request) pendingAnswer = undefined;
         return;
       }
       if (result === "stale") { clearAnswerMode(reviewNotice); return; }
       notice = "Answer submitted.";
-      answerMode = false;
       answerPin = undefined;
       pendingAnswer = undefined;
       composer = "";
@@ -615,7 +578,6 @@ export async function runBoard(
         if (token.key === "interrupt") { active = false; abort.abort(); return; }
         if (dropped && token.key !== "backspace") {
           dropped = undefined;
-          notice = "";
           if (token.key === "enter") { paint(); continue; }
         }
         if (token.key === "up") {
@@ -642,16 +604,17 @@ export async function runBoard(
           paint(); continue;
         }
       } else {
-        const text = token.text;
-        if (!token.pasted && text === "q" && !composer && !dropped?.typed) { active = false; abort.abort(); return; }
-        if (dropped) { dropped.typed += text; notice = dropped.notice; paint(); continue; }
-        if (!token.pasted && text === "a" && !composer && !answerMode && !answerPreparing) { void beginAnswer(); continue; }
-        if (missionSubmitter.hasPending) notice = "Delivery is unconfirmed. Press Enter to retry this exact request";
+        const [first, ...rest] = token.pasted || composer || answerPin ? [] : Array.from(token.text);
+        if (first === "q" && !(dropped && (dropped.typed || rest.length))) { active = false; abort.abort(); return; }
+        let text = token.text;
+        if (first === "a" && !dropped) { beginAnswer(); text = rest.join(""); }
+        if (dropped) dropped.typed += text;
+        else if (missionSubmitter.hasPending) notice = "Delivery is unconfirmed. Press Enter to retry this exact request";
         else if (answerInFlight) notice = "Answer submission is in progress.";
-        else {
+        else if (text) {
           composer = appendBoardComposer(composer, text);
           if (pendingAnswer && pendingAnswer.text !== composer.trim()) pendingAnswer = undefined;
-          notice = "";
+          notice = answerPin ? answerNotice : "";
         }
         paint();
       }
@@ -674,7 +637,6 @@ export async function runBoard(
         if (notice.startsWith("Update failed: ")) notice = "";
         cursor = reconcileBoardCursor(visibleBoard(), previousSelection, cursor);
         reconcilePinnedSelection();
-        await validatePinnedDecision();
         paint();
       } catch (error) {
         if (abort.signal.aborted) break;

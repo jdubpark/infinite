@@ -660,18 +660,37 @@ full key list.
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `--source github` | Chosen when `origin` is a `github.com` URL and the base branch can be inferred | The host follows the base branch and refuses laptop sync for the project. The followed branch comes from `origin/HEAD`, else the checked-out branch when it is `main` or `master`. If neither applies, pass `--base-branch`. |
+| `--source github` | Chosen at the first enrollment when `origin` is a `github.com` URL and the base branch can be inferred | The host follows the base branch and refuses laptop sync for the project. The followed branch comes from `origin/HEAD`, else the checked-out branch when it is `main` or `master`. If neither applies, pass `--base-branch`. |
 | `--source laptop` | Chosen otherwise | Workspace sync from this checkout. |
 | `--delivery review` | Default for new enrollments | Reviewed work stays on the host, with no provider delivery. |
 | `--delivery merge` | None | The delivery member merges the reviewed commit on GitHub. The host refreshes after the merge report. |
 | `--delivery pr` | None | The delivery member pushes the reviewed branch and opens a pull request. The owner merges on GitHub. |
 | `--repository OWNER/REPO` | Read from `origin` | Delivery target for `merge` and `pr`. |
-| `--base-branch BRANCH` | `origin/HEAD`, else the checked-out branch when it is `main` or `master` | The branch a GitHub source follows, and the delivery base for `merge` and `pr`. |
+| `--base-branch BRANCH` | `origin/HEAD`, else the checked-out branch when it is `main` or `master` | The branch a GitHub source follows, and the delivery base for `merge` and `pr`. With `--delivery`, an enrolled project in `laptop` mode stays in it. |
 | `--merge-method` | None | Squash, merge, or rebase, for `--delivery merge` only. |
 
-`--repository` requires `--delivery merge` or `pr`; `--base-branch` also works alone to name the followed branch. When
-`--delivery` is omitted, an existing enrollment keeps its delivery policy.
-Running `repo init` in an enrolled GitHub checkout switches it to `github` mode.
+`--repository` requires `--delivery merge` or `pr`; `--base-branch` also works alone to name the followed branch.
+
+On an enrolled project, `repo init` keeps every saved setting that you do not
+name: the setup, the checks, the handoff mode, the source, the delivery policy,
+the Linear mapping, the teamwork folder, the autonomy mode, the permissions and
+the other team settings. It prints one line on the error stream for each setting
+that it changed, with the old and the new value:
+
+```text
+[Infinite] Changed team.handoff: "off" -> "auto"
+```
+
+The command infers values only at the first enrollment. To return to the
+inferred values later, name them: `--setup-json '[{"command":"npm","args":["ci"]}]'`,
+`--check-json '[{"command":"npm","args":["run","check"]}]'`, `--handoff auto` or
+`--source github`. `--setup-json '[]'` removes the setup. A project that was
+enrolled before source modes existed stays in `laptop` mode until you give
+`--source github`, or `--base-branch` without `--delivery`.
+
+A checkout that this device has not enrolled needs `--check-json` when the
+command finds no check script, also when the host already knows the project. Give
+`--project PROJECT_ID` to keep the saved checks.
 
 For a `github` project, `repo init` refreshes the source once and prints its status
 line. A failed refresh prints a warning and keeps the enrollment. When a laptop
@@ -700,7 +719,7 @@ enrollment and verification commands. An enrolled Git repository also supplies
 its saved Linear mapping to repositories nested beneath it.
 
 Enrollment uses explicit Linear flags first, an existing host project mapping
-second, and the nearest parent default third. Parent changes affect future
+second, and, at the first enrollment, the nearest parent default third. Parent changes affect future
 enrollments; they do not rewrite enrolled repositories or historical runs. A
 different explicit team never retains a project from the previous team.
 Paths are resolved before looking up parents, so a symlink outside the parent
@@ -709,7 +728,7 @@ paired host and device key; another pairing needs its own setup.
 
 For a repository, `repo init` binds the canonical Git root to its cloud project in private client state. Existing repositories must have a clean checkout. `--teamwork PATH` selects a local folder outside the repository and below the local home; the host stores its matching home-relative path and uses it for new team runs. `--teamwork none` removes that setting, while omission preserves it. The option requires a Git repository. A freshly initialized, empty repository needs no first commit: the CLI creates an empty baseline only in the cloud snapshot and leaves local files, Git metadata, and history unchanged. The command infers `npm ci` when an npm lockfile exists and `npm run check` when `package.json` defines a `check` script. For a new empty repository without checks, onboarding authorizes the first team to establish them. Its coordinator must define verification commands before implementation; the host then runs them against the integrated work and requires independent review. Existing repositories without identifiable checks still need `--check-json` as a JSON array of `{ "command": "...", "args": [...] }` objects; `--setup-json` accepts one setup command in the same format. For a newly resolved local project, it uploads a one-time source snapshot from an isolated clone of the current commit. It does not start continuous sync or include ignored and untracked files. An explicit `--project` or existing directory binding configures the selected project without uploading local source. A pending cloud generation is refused; an already applied generation is retained without replacement.
 
-The host must have team workspace storage configured, and the project must have required checks or explicit authorization for the team to establish them, before `team start` can run. The host's configured lineup is used by default. `--provider PROVIDER` requests a single-provider team explicitly. `team start` uses the current directory's saved project binding, or an explicit `--project PROJECT_ID`. `team status` without an ID lists teams on the paired host; the other commands address a team by ID. `--linear-team` and `--linear-project` configure the optional project issue mapping during initialization. `--handoff auto|off` defaults to `auto` for this onboarding path.
+The host must have team workspace storage configured, and the project must have required checks or explicit authorization for the team to establish them, before `team start` can run. The host's configured lineup is used by default. `--provider PROVIDER` requests a single-provider team explicitly. `team start` uses the current directory's saved project binding, or an explicit `--project PROJECT_ID`. `team status` without an ID lists teams on the paired host; the other commands address a team by ID. `--linear-team` and `--linear-project` configure the optional project issue mapping during initialization. `--handoff auto|off` defaults to `auto` at the first enrollment.
 
 Run `team pull TEAM_ID` from the enrolled repository bound to that team's project to fetch its integrated branch as a local branch. It leaves your working tree and checked-out branch alone, skips a result already contained by that branch, and lets Git refuse a conflicting branch update.
 

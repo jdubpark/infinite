@@ -23,6 +23,11 @@ import { applySpriteWork } from "../packages/host/dist/team-workspace.js";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const git = (...args) => execFileSync("git", args, { cwd: root, stdio: ["ignore", "pipe", "ignore"], maxBuffer: 32 * 1024 * 1024 });
 const memberId = "smoke";
+const WATCHDOG_DISCONNECT_BUDGET_MS = 30_000;
+const WATCHDOG_INACTIVITY_BUDGET_MS = 120_000;
+const WATCHDOG_STOP_GRACE_MS = 5_000;
+const WATCHDOG_DRAIN_GRACE_MS = 5_000;
+const WATCHDOG_DETACH_MARGIN_MS = 20_000;
 const fakeProvider = readFileSync(new URL("./sprites-smoke-provider.mjs", import.meta.url), "utf8");
 const stop = new AbortController();
 for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
@@ -215,7 +220,8 @@ async function reclaimProbe(host, name) {
 async function verifyWatchdogV3(host, image, commit) {
   const wdMemberId = "smoke-wd";
   const dir = runnerDirectory(wdMemberId);
-  await host.gate.refresh();
+  await host.gate.refresh(stop.signal);
+  stop.signal.throwIfAborted();
   const launched = await host.operations.launch({
     owner: { kind: "team-member", runId: "smoke", memberId: wdMemberId },
     source: image.name,
@@ -231,7 +237,13 @@ async function verifyWatchdogV3(host, image, commit) {
       cols: 80,
       rows: 24,
       gateways: [],
-      watchdog: { enabled: true, disconnectBudgetMs: 30_000, inactivityBudgetMs: 60_000, stopGraceMs: 5_000, drainGraceMs: 5_000 },
+      watchdog: {
+        enabled: true,
+        disconnectBudgetMs: WATCHDOG_DISCONNECT_BUDGET_MS,
+        inactivityBudgetMs: WATCHDOG_INACTIVITY_BUDGET_MS,
+        stopGraceMs: WATCHDOG_STOP_GRACE_MS,
+        drainGraceMs: WATCHDOG_DRAIN_GRACE_MS,
+      },
     },
     context: { smoke: "watchdog-v3" },
   });
@@ -265,8 +277,8 @@ async function verifyWatchdogV3(host, image, commit) {
           grantSeq: 1,
           attempt: negotiated.attempt,
           guestBoot: negotiated.guestBoot,
-          disconnectBudgetMs: 30_000,
-          inactivityBudgetMs: 60_000,
+          disconnectBudgetMs: WATCHDOG_DISCONNECT_BUDGET_MS,
+          inactivityBudgetMs: WATCHDOG_INACTIVITY_BUDGET_MS,
         });
       },
       onWatchdogAck(ack) { acked.resolve(ack); },
@@ -281,7 +293,11 @@ async function verifyWatchdogV3(host, image, commit) {
     } finally {
       first.close();
     }
-    await delay(40_000, undefined, { signal: stop.signal });
+    await delay(
+      WATCHDOG_DISCONNECT_BUDGET_MS + WATCHDOG_STOP_GRACE_MS + WATCHDOG_DRAIN_GRACE_MS + WATCHDOG_DETACH_MARGIN_MS,
+      undefined,
+      { signal: stop.signal },
+    );
     const expiredExit = Promise.withResolvers();
     const refusedRelaunch = Promise.withResolvers();
     const second = new SpriteLinkClient({
@@ -319,7 +335,8 @@ async function verifyWatchdogV3(host, image, commit) {
 
 async function verifyIdleSuspend(host, image, commit, stateDir) {
   const idleMemberId = "smoke-idle";
-  await host.gate.refresh();
+  await host.gate.refresh(stop.signal);
+  stop.signal.throwIfAborted();
   const launched = await host.operations.launch({
     owner: { kind: "team-member", runId: "smoke", memberId: idleMemberId },
     source: image.name,
@@ -336,7 +353,13 @@ async function verifyIdleSuspend(host, image, commit, stateDir) {
       cols: 80,
       rows: 24,
       gateways: [],
-      watchdog: { enabled: true, disconnectBudgetMs: 30_000, inactivityBudgetMs: 60_000, stopGraceMs: 5_000, drainGraceMs: 5_000 },
+      watchdog: {
+        enabled: true,
+        disconnectBudgetMs: WATCHDOG_DISCONNECT_BUDGET_MS,
+        inactivityBudgetMs: WATCHDOG_INACTIVITY_BUDGET_MS,
+        stopGraceMs: WATCHDOG_STOP_GRACE_MS,
+        drainGraceMs: WATCHDOG_DRAIN_GRACE_MS,
+      },
     },
     context: { smoke: "idle-suspend" },
   });
@@ -434,7 +457,8 @@ async function run(parent, args, config, settings) {
   const host = new SpritesService(config, stateDir, key, { smoke: true });
   try {
     await check("usage", async () => {
-      await host.gate.refresh();
+      await host.gate.refresh(stop.signal);
+      stop.signal.throwIfAborted();
       return host.gate.status().hold === null;
     });
     const image = await check("golden", async () => {

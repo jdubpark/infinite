@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { Duplex, Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { retrySpriteRead } from "../packages/host/dist/sprites/api.js";
 import { collectBundle, collectManifest } from "../packages/host/dist/sprites/collect.js";
 import { collectScratch } from "../packages/host/dist/sprites/collect-scratch.js";
 import { spritesConfigSchema } from "../packages/host/dist/sprites/config.js";
@@ -17,7 +18,7 @@ import { SpriteLinkClient } from "../packages/host/dist/sprites/link-client.js";
 import { SPRITE_SCRATCH } from "../packages/host/dist/sprites/member-types.js";
 import { SpritesService } from "../packages/host/dist/sprites/service.js";
 import { cleanupSmoke, withSmokeLock } from "../packages/host/dist/sprites/smoke-state.js";
-import { isSuspendedSpriteStatus } from "../packages/host/dist/sprites/types.js";
+import { isSuspendedSpriteStatus, summarizeSpriteUsage } from "../packages/host/dist/sprites/types.js";
 import { applySpriteWork } from "../packages/host/dist/team-workspace.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -25,6 +26,9 @@ const git = (cwd, ...args) => execFileSync("git", args, { cwd, stdio: ["ignore",
 const IDLE_TIMEOUT_MS = 300_000;
 const SUSPEND_GRACE_MS = 120_000;
 const USAGE_WINDOW_MS = 10 * 60_000;
+const USAGE_SETTLE_INITIAL_MS = 30_000;
+const USAGE_SETTLE_POLL_MS = 30_000;
+const USAGE_SETTLE_DEADLINE_MS = 8 * 60_000;
 const stop = new AbortController();
 
 for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
@@ -114,12 +118,15 @@ async function guestDigest(api, name, filePath) {
 }
 
 async function reclaimProbe(host, name) {
-  if (!name) return;
+  if (!name) return true;
   try {
     await host.api.stopSprite(name, { cold: true }).catch(() => {});
     await host.api.deleteSprite(name);
     host.ledger.markDeleted(name);
-  } catch {}
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function openAttachFor(api, name, user, dir) {
@@ -188,21 +195,39 @@ async function inspectWakeState(api, name, user, dir) {
   };
 }
 
-async function usageDelta(api, spriteName, windowMs) {
-  const start = new Date().toISOString();
-  await delay(windowMs, undefined, { signal: stop.signal });
-  const end = new Date().toISOString();
-  const report = await api.usage({ start, end, groupBySprite: true });
-  const matching = report.buckets.filter(bucket => bucket.spriteRef === spriteName);
-  return {
-    start,
-    end,
-    partial: report.partial,
-    matchedBuckets: matching.length,
-    cpuTimeSec: matching.reduce((sum, bucket) => sum + bucket.cpuTimeSec, 0),
-    reservedMemoryByteSec: matching.reduce((sum, bucket) => sum + bucket.reservedMemoryByteSec, 0),
-    storageByteSec: matching.reduce((sum, bucket) => sum + bucket.storageByteSec, 0),
-  };
+async function collectSpriteUsage(api, start, end, spriteNames) {
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), USAGE_SETTLE_DEADLINE_MS);
+  timer.unref();
+  const pollSignal = AbortSignal.any([stop.signal, deadline.signal]);
+  let attempts = 0;
+  let summaries = Object.fromEntries(
+    spriteNames.map(name => [name, summarizeSpriteUsage({ start, end, partial: true, buckets: [] }, name)]),
+  );
+  try {
+    await delay(USAGE_SETTLE_INITIAL_MS, undefined, { signal: pollSignal });
+    while (true) {
+      pollSignal.throwIfAborted();
+      attempts += 1;
+      const settledPairs = await Promise.all(spriteNames.map(async name => {
+        if (summaries[name].settled) return [name, summaries[name]];
+        const report = await retrySpriteRead(
+          () => api.usage({ start, end, sprite: name, signal: pollSignal }),
+          pollSignal,
+        );
+        return [name, summarizeSpriteUsage(report, name)];
+      }));
+      summaries = Object.fromEntries(settledPairs);
+      if (spriteNames.every(name => summaries[name].settled)) break;
+      await delay(USAGE_SETTLE_POLL_MS, undefined, { signal: pollSignal });
+    }
+  } catch (error) {
+    if (stop.signal.aborted || !deadline.signal.aborted) throw error;
+  } finally {
+    deadline.abort();
+    clearTimeout(timer);
+  }
+  return { attempts, summaries };
 }
 
 async function cleanRun(host, stateDir, config) {
@@ -273,13 +298,15 @@ async function run(parent, args, config) {
   const createdProbes = new Set();
 
   try {
-    await host.gate.refresh();
+    await host.gate.refresh(stop.signal);
+    stop.signal.throwIfAborted();
     if (host.gate.status().hold !== null) throw new Error("Sprite budget gate is held");
     const image = await host.golden.ensure({ projectId: "spike", commit }, () => Readable.from(bundle(commit)), stop.signal);
     if (image.status !== "ready") throw new Error("Golden Sprite unavailable");
 
     const launchMember = async (memberId, argv, idlePolicy, watchdogOverride) => {
-      await host.gate.refresh();
+      await host.gate.refresh(stop.signal);
+      stop.signal.throwIfAborted();
       const result = await host.operations.launch({
         owner: { kind: "team-member", runId: "spike", memberId },
         source: image.name,
@@ -306,9 +333,10 @@ async function run(parent, args, config) {
     };
 
     const deleteTracked = async name => {
-      if (!name) return;
-      await reclaimProbe(host, name);
-      createdProbes.delete(name);
+      if (!name) return true;
+      const deleted = await reclaimProbe(host, name);
+      if (deleted) createdProbes.delete(name);
+      return deleted;
     };
 
     const q1Member = await runCheck("Q1-config-echo", receipt, async () => {
@@ -520,6 +548,12 @@ async function run(parent, args, config) {
     await runCheck("Q6-usage-billing-delta", receipt, async () => {
       const suspendedSprite = await launchMember("q6-suspend", ["/bin/sh", "-c", "sleep 2"], { mode: "suspend", idleTimeoutMs: IDLE_TIMEOUT_MS });
       let controlSprite;
+      let windowStart;
+      let windowEnd;
+      let suspendedAtEnd;
+      let controlAtEnd;
+      let deletedControl = true;
+      let deletedSuspended = true;
       try {
         const controlWatchdog = {
           enabled: true,
@@ -531,24 +565,50 @@ async function run(parent, args, config) {
         controlSprite = await launchMember("q6-control", ["/bin/sh", "-c", "trap '' TERM INT; exec sleep 86400"], { mode: "off" }, controlWatchdog);
         const status = await waitForSuspend(host.api, suspendedSprite.name, IDLE_TIMEOUT_MS + SUSPEND_GRACE_MS);
         if (!status) throw new Error("Q6 suspended Sprite did not suspend");
-        const [suspendedDelta, controlDelta] = await Promise.all([
-          usageDelta(host.api, suspendedSprite.name, USAGE_WINDOW_MS),
-          usageDelta(host.api, controlSprite.name, USAGE_WINDOW_MS),
-        ]);
-        if (suspendedDelta.partial || controlDelta.partial) {
-          throw new Error("Usage billing report was partial; Q6 inconclusive");
-        }
-        if (controlDelta.matchedBuckets === 0 || (controlDelta.cpuTimeSec <= 0 && controlDelta.reservedMemoryByteSec <= 0)) {
-          throw new Error("Control Sprite reported zero attributed usage; Q6 positive control failed");
-        }
-        if (suspendedDelta.cpuTimeSec > 0 || suspendedDelta.reservedMemoryByteSec > 0) {
-          throw new Error("Suspended Sprite continued accruing compute or RAM charges");
-        }
-        return { suspendedDelta, controlDelta, q1ConfigEcho: q1Member, q2Summary: q2Result };
+        windowStart = new Date().toISOString();
+        await delay(USAGE_WINDOW_MS, undefined, { signal: stop.signal });
+        windowEnd = new Date().toISOString();
+        suspendedAtEnd = (await retrySpriteRead(() => host.api.getSprite(suspendedSprite.name, stop.signal), stop.signal))?.status;
+        controlAtEnd = (await retrySpriteRead(() => host.api.getSprite(controlSprite.name, stop.signal), stop.signal))?.status;
       } finally {
-        await deleteTracked(controlSprite?.name);
-        await deleteTracked(suspendedSprite.name);
+        deletedControl = await deleteTracked(controlSprite?.name);
+        deletedSuspended = await deleteTracked(suspendedSprite.name);
       }
+      if (!deletedControl || !deletedSuspended) {
+        throw new Error("Could not delete Q6 probe Sprites before billing settlement");
+      }
+      if (!suspendedAtEnd || !isSuspendedSpriteStatus(suspendedAtEnd)) {
+        throw new Error("Q6 suspended Sprite left suspended state during billing window: " + (suspendedAtEnd ?? "missing"));
+      }
+      if (controlAtEnd !== "running") {
+        throw new Error("Q6 control Sprite did not stay running during billing window: " + (controlAtEnd ?? "missing"));
+      }
+      const { attempts, summaries } = await collectSpriteUsage(
+        host.api,
+        windowStart,
+        windowEnd,
+        [suspendedSprite.name, controlSprite.name],
+      );
+      const suspendedDelta = summaries[suspendedSprite.name];
+      const controlDelta = summaries[controlSprite.name];
+      if (!suspendedDelta.settled || !controlDelta.settled) {
+        throw new Error("Usage billing report did not settle for Q6 Sprites; Q6 inconclusive");
+      }
+      if (controlDelta.cpuTimeSec <= 0 && controlDelta.reservedMemoryByteSec <= 0) {
+        throw new Error("Control Sprite reported zero attributed usage; Q6 positive control failed");
+      }
+      if (suspendedDelta.cpuTimeSec > 0 || suspendedDelta.reservedMemoryByteSec > 0) {
+        throw new Error("Suspended Sprite continued accruing compute or RAM charges");
+      }
+      return {
+        attempts,
+        suspendedAtEnd,
+        controlAtEnd,
+        suspendedDelta,
+        controlDelta,
+        q1ConfigEcho: q1Member,
+        q2Summary: q2Result,
+      };
     });
 
     receipt.finishedAt = new Date().toISOString();

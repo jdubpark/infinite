@@ -48,11 +48,13 @@ const usageResponse = z.object({
   partial: z.boolean(),
   usage: z.array(z.object({
     sprite_ref: nonempty.optional(),
+    last_recorded_at: timestamp.nullish(),
     cpu_time_sec: quantity,
     reserved_memory_byte_sec: quantity,
     hot_storage_byte_sec: quantity,
     storage_byte_sec: quantity,
-    image_storage_byte_sec: quantity.optional(),
+    suspend_storage_byte_sec: quantity.nullish(),
+    image_storage_byte_sec: quantity.nullish(),
   })),
 });
 
@@ -118,18 +120,29 @@ async function readTerminalEvent(response: Response, operation: string): Promise
   return (await readStreamEvents(response, operation)).at(-1)!;
 }
 
-export async function retrySprite<T>(operation: () => Promise<T>, includeConflict = false, signal?: AbortSignal): Promise<T> {
+const DEFAULT_RETRY_STATUSES = new Set([429, 503]);
+const CONFLICT_RETRY_STATUSES = new Set([429, 503, 409]);
+const SAFE_READ_RETRY_STATUSES = new Set([429, 502, 503, 504]);
+
+async function retrySpriteStatuses<T>(operation: () => Promise<T>, statuses: ReadonlySet<number>, signal?: AbortSignal): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     signal?.throwIfAborted();
     try {
       return await operation();
     } catch (error) {
       signal?.throwIfAborted();
-      if (attempt >= 2 || !(error instanceof SpritesHttpError) ||
-        !(error.status === 429 || error.status === 503 || (includeConflict && error.status === 409))) throw error;
+      if (attempt >= 2 || !(error instanceof SpritesHttpError) || !statuses.has(error.status)) throw error;
       await delay(250 * 2 ** attempt, undefined, signal ? { signal } : undefined);
     }
   }
+}
+
+export function retrySprite<T>(operation: () => Promise<T>, includeConflict = false, signal?: AbortSignal): Promise<T> {
+  return retrySpriteStatuses(operation, includeConflict ? CONFLICT_RETRY_STATUSES : DEFAULT_RETRY_STATUSES, signal);
+}
+
+export function retrySpriteRead<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  return retrySpriteStatuses(operation, SAFE_READ_RETRY_STATUSES, signal);
 }
 
 export class HttpSpritesApi implements SpritesApi {
@@ -360,11 +373,15 @@ export class HttpSpritesApi implements SpritesApi {
     if (result.connection.id !== connectorId) throw new Error("Unexpected Sprites connector in update response");
   }
 
-  async usage(input: { start: string; end?: string; groupBySprite?: boolean }): Promise<SpriteUsageReport> {
+  async usage(input: { start: string; end?: string; sprite?: string; groupBySprite?: boolean; signal?: AbortSignal }): Promise<SpriteUsageReport> {
+    if (input.sprite !== undefined && input.groupBySprite) {
+      throw new Error("Cannot combine sprite filter with groupBySprite in Sprites usage request");
+    }
     const query = new URLSearchParams({ start: input.start });
     if (input.end !== undefined) query.set("end", input.end);
     if (input.groupBySprite) query.set("group_by", "sprite");
-    const response = await this.request("usage", `/v1/usage?${query}`);
+    const path = input.sprite === undefined ? `/v1/usage?${query}` : `/v1/usage/${segment(input.sprite)}?${query}`;
+    const response = await this.request("usage", path, { signal: input.signal });
     const result = await readJson(response, usageResponse, "usage");
     if (Date.parse(result.start) !== Date.parse(input.start) || (input.end !== undefined && Date.parse(result.end) !== Date.parse(input.end)))
       throw new Error("Unexpected period in Sprites usage response");
@@ -378,7 +395,9 @@ export class HttpSpritesApi implements SpritesApi {
         hotStorageByteSec: bucket.hot_storage_byte_sec,
         storageByteSec: bucket.storage_byte_sec,
         ...(bucket.sprite_ref === undefined ? {} : { spriteRef: bucket.sprite_ref }),
-        ...(bucket.image_storage_byte_sec === undefined ? {} : { imageStorageByteSec: bucket.image_storage_byte_sec }),
+        ...(bucket.last_recorded_at == null ? {} : { lastRecordedAt: bucket.last_recorded_at }),
+        ...(bucket.suspend_storage_byte_sec == null ? {} : { suspendStorageByteSec: bucket.suspend_storage_byte_sec }),
+        ...(bucket.image_storage_byte_sec == null ? {} : { imageStorageByteSec: bucket.image_storage_byte_sec }),
       })),
     };
   }

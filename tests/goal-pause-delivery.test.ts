@@ -50,17 +50,17 @@ async function refused(h: Harness, message: RegExp, extra: { text?: string } = {
   assert.deepEqual(after, before);
   assert.deepEqual(h.stored, run);
 }
-async function prepared(h: Harness) {
-  await waitFor(() => Promise.resolve(h.agents().length === 2 && !h.stored.pending), Boolean, 20_000);
+async function prepared(h: Harness, agents = 2) {
+  await waitFor(() => Promise.resolve(h.agents().length === agents && !h.stored.pending), Boolean, 20_000);
   await h.teams.idle();
 }
-async function goesOn(h: Harness) {
+async function goesOn(h: Harness, agents = 2) {
   await h.step();
-  await prepared(h);
+  await prepared(h, agents);
   await h.step();
   await h.step();
   const next = h.agents().at(-1)!;
-  assert.deepEqual([h.goal().status, h.held().control, h.run.status, h.agents().length, h.stored.deliveryAttempt?.memberId], ["running", undefined, "delivering", 2, next.memberId], h.goal().reason);
+  assert.deepEqual([h.goal().status, h.held().control, h.run.status, h.agents().length, h.stored.deliveryAttempt?.memberId], ["running", undefined, "delivering", agents, next.memberId], h.goal().reason);
   assert.ok(next.contextFeedback?.includes(`Owner reconciliation instructions: ${TEXT}`), next.contextFeedback);
   Object.assign(next, { status: "stopped", startedAt: ago(0), report: { kind: "pull-request", headCommit: h.headCommit, pullRequestUrl: "https://github.com/example/app/pull/1", summary: "Opened the reviewed head for owner review." } });
   h.inside.consume(h.stored, next);
@@ -95,6 +95,40 @@ test(`a ${kind} goal that a ${how} stopped during its delivery stays paused unti
     assert.deepEqual([h.goal().status, h.run.status, h.agents().length], ["paused", "paused", 1]);
     assert.equal(await resume(h, { text: TEXT }), "accepted");
     await goesOn(h);
+  } finally { await h.close(); }
+});
+
+test("the owner's text continues a goal whose queued delivery agent was stopped by a pause while the audit gate was closed", { timeout: 120_000 }, async () => {
+  const h = await record("finite"), { options, manager } = h.teams as unknown as { options: { audit?: unknown }; manager: { state?: unknown } }, closed = { gate: { allows: () => false } };
+  const turns = async (count: number) => {
+    for (let turn = 0; turn < count; turn++) {
+      await h.inside.step(h.stored);
+      await waitFor(() => Promise.resolve(h.stored.pending), pending => pending === undefined, 20_000);
+      await h.teams.idle();
+      await h.step();
+    }
+  };
+  try {
+    manager.state = async () => ({ status: "exited", seq: 0, attention: { state: "idle" } });
+    options.audit = closed;
+    Object.assign(h.member, { status: "reported", report: { kind: "blocked", summary: "The push was refused." } });
+    await turns(5);
+    delete options.audit;
+    await turns(1);
+    options.audit = closed;
+    await turns(2);
+    const queued = h.agents().at(-1)!;
+    assert.deepEqual([h.goal().status, h.agents().length, queued.status, queued.startedAt, h.stored.deliveryAttempt?.memberId], ["running", 2, "queued", undefined, queued.memberId], h.goal().reason);
+    await h.goals.pause(h.id, h.act());
+    await turns(2);
+    assert.deepEqual([...state(h), queued.status], ["paused", undefined, "paused", 2, 1, "stopped"], h.goal().reason);
+    assert.match(h.goal().reason ?? "", GO_ON(h.id));
+    h.run.lastActivityAt = ago(3);
+    await refused(h, /^delivery-reconciliation-required: The host recorded no report/);
+    await refused(h, /^delivery-reconciliation-unavailable: The host's audit gate holds every delivery/, { text: TEXT });
+    delete options.audit;
+    assert.equal(await resume(h, { text: TEXT }), "accepted");
+    await goesOn(h, 3);
   } finally { await h.close(); }
 });
 

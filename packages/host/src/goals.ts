@@ -5,7 +5,7 @@ import { writeSealed, unseal } from "./vault.js";
 import { autonomyOf } from "./autonomy.js";
 import { autonomyStartEvent, startMode } from "./evaluator-profiles.js";
 import { TeamService, TeamError } from "./teams.js";
-import { confirmInterruptedDelivery, deliverControl, dropLateSteer, holdForStoppedCommand, supersedeWaiting } from "./goal-waiting-control.js";
+import { checkInterruptedDelivery, deliverControl, dropLateSteer, holdForStoppedCommand, pauseUnsentText, supersedeWaiting } from "./goal-waiting-control.js";
 import { goalActionSchema, goalOutcomeSchema, goalResumeSchema, goalSteerSchema, parseCreateGoal, type CreateGoal, type GoalCycle, type GoalOutcomeInput, type GoalReasonCode, type ProductGoal } from "./goal-types.js";
 import { SHARED_INPUT_LIMITS } from "./schema-primitives.js";
 import type { Config } from "./types.js";
@@ -275,7 +275,7 @@ export class GoalService {
     stored.goal.revision++;
     putSealedReceipt(stored.receipts, body.requestId, { digest: digest({ action, ...body }), action, revision: stored.goal.revision, at: now() });
   }
-  private setControl(stored: Stored, action: PendingControl["action"], options: { text?: string; halt?: HaltRunMark } = {}) {
+  private setControl(stored: Stored, action: PendingControl["action"], options: { text?: string; halt?: HaltRunMark; waiting?: true } = {}) {
     if (!stored.goal.activeTeamId) return;
     let team: TeamView;
     try { team = this.teams.get(stored.goal.activeTeamId); }
@@ -287,7 +287,7 @@ export class GoalService {
       }
       throw error;
     }
-    if (["ready-for-review", "merged", "no-change", "cancelled", "blocked"].includes(team.status) || action === "resume" && team.status !== "paused") return;
+    if (["ready-for-review", "merged", "no-change", "cancelled", "blocked"].includes(team.status)) return;
     stored.control = { action, requestId: randomUUID(), teamId: team.id, revision: team.revision, ...options };
   }
   pause(id: string, input: Action) { return this.action(id, "pause", goalActionSchema.parse(input)); }
@@ -306,14 +306,14 @@ export class GoalService {
       if (action === "resume" && !goal.standing && Date.now() >= Date.parse(goal.deadlineAt)) throw new TeamError(409, "goal-deadline", "This goal's time limit has expired. Extend it or start a new goal to approve more time.");
       if (action === "resume") {
         this.validateAction(stored, body);
-        await confirmInterruptedDelivery(this.teams, goal.activeTeamId, body);
+        await checkInterruptedDelivery(this.teams, goal.activeTeamId, body);
       }
       this.commit(stored, draft => {
         if (action !== "resume" && body.revision === draft.goal.revision) supersedeWaiting(draft, `The owner's ${action}`, { event: text => this.event(draft, text) });
         this.admit(draft, action, body);
         draft.goal.status = action === "pause" ? "paused" : action === "cancel" ? "cancelled" : "running";
         if (draft.goal.standing) { draft.goal.reasonCode = undefined; if (action === "resume") draft.goal.failedCycles = 0; }
-        this.setControl(draft, action);
+        this.setControl(draft, action, body.text === undefined ? {} : { text: body.text, waiting: true });
         draft.goal.reason = action === "resume" ? undefined : draft.control ? stoppingReason : ownerStopReason[action];
         this.event(draft, `Goal ${action === "pause" ? "paused" : action === "resume" ? "resumed" : "cancelled"}.`);
       });
@@ -486,6 +486,7 @@ export class GoalService {
         catch (error) {
           if (this.closed) return;
           const reason = error instanceof TeamError ? error.message : "The goal could not advance. Its work and evidence remain available.";
+          pauseUnsentText(stored);
           if (stored.goal.status !== "blocked" || stored.goal.reason !== reason) this.event(stored, reason);
           if (!["paused", "cancelled", "limit-reached"].includes(stored.goal.status)) this.block(stored, reason);
           else stored.goal.reason = reason;
@@ -534,6 +535,7 @@ export class GoalService {
       await deliverControl(this.teams, control, body);
     } catch (error) {
       if (this.closed) return false;
+      pauseUnsentText(stored);
       if (!(error instanceof TeamError)) throw error;
       if (["members-stopping", "team-operation-running"].includes(error.code)) return false;
       if (dropLateSteer(stored, error, { event: text => this.event(stored, text), save: () => this.save(stored) })) return true;

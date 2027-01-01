@@ -31,7 +31,7 @@ export type Internals = {
   save(stored: Held): void;
   launch(stored: Held): Promise<void>;
   retainsTeamRun(run: string): boolean;
-  teams: Pick<TeamService, "createForGoal" | "hasDeliveryAttempt" | "interruptedDelivery" | "steer"> & { get(run: string): TeamView; reviewedMetricBounds(run: string, head?: string): CycleBound[] | undefined; reviewedObservations(run: string): CheckObservation[] | undefined; objectiveTests: Pick<TeamRegister, "reviewedReceipts" | "reviewedPins"> };
+  teams: Pick<TeamService, "createForGoal" | "hasDeliveryAttempt" | "interruptedDelivery" | "reconcileDelivery" | "steer"> & { get(run: string): TeamView; reviewedMetricBounds(run: string, head?: string): CycleBound[] | undefined; reviewedObservations(run: string): CheckObservation[] | undefined; objectiveTests: Pick<TeamRegister, "reviewedReceipts" | "reviewedPins"> };
   runCreated(requestId: string): boolean;
   afterFailure(stored: Held, team: TeamView | undefined): After;
   settleCycle(stored: Held, cycle: GoalCycle, team?: TeamView): void;
@@ -81,7 +81,7 @@ function world(t: TestContext) {
       checkObservations: structuredClone(observations.get(id)), ...(pass ? { register: { pass } } : {}) };
   };
   const register = new TeamRegister({ holder } as unknown as RegisterHost);
-  const readers: Omit<Internals["teams"], "createForGoal" | "get" | "hasDeliveryAttempt" | "interruptedDelivery" | "steer"> = { reviewedMetricBounds: (id, head) => register.reviewedBounds(id, head), reviewedObservations: id => reviewedObservationsOf(holder(id)),
+  const readers: Omit<Internals["teams"], "createForGoal" | "get" | "hasDeliveryAttempt" | "interruptedDelivery" | "reconcileDelivery" | "steer"> = { reviewedMetricBounds: (id, head) => register.reviewedBounds(id, head), reviewedObservations: id => reviewedObservationsOf(holder(id)),
     objectiveTests: { reviewedReceipts: (id, head) => register.reviewedReceipts(id, head), reviewedPins: (id, head) => register.reviewedPins(id, head) } };
   Object.assign(f.teams, readers);
   return { ...f, create: f.teams.createForGoal, observations, pins, receipts, approved };
@@ -97,6 +97,7 @@ export abstract class Sim {
   private service!: GoalService;
   private disk = "";
   private savesLeft = Infinity;
+  private saveFails = Infinity;
   private stopAtLaunch = false;
 
   constructor(protected readonly seed: number, protected readonly counts: Counts, protected readonly w: World, protected readonly options: Options) {
@@ -127,6 +128,7 @@ export abstract class Sim {
     const seal = this.internals.save.bind(this.service);
     this.internals.save = stored => {
       if (--this.savesLeft < 0) throw new Crash("The host stopped before a save.");
+      if (this.saveFails-- === 0) throw new Error("The goal could not be saved.");
       if (this.sealed) seal(stored);
       this.disk = JSON.stringify(stored);
       if (this.stopAtLaunch && stored.launch) throw new Crash("The host stopped before it created a run.");
@@ -135,11 +137,25 @@ export abstract class Sim {
     this.options.mutate?.(this.internals);
   }
 
-  protected async stoppedBeforeSave(action: () => Promise<unknown>) {
+  protected get saved() { return JSON.parse(this.disk) as Held & { receipts: Record<string, unknown> }; }
+
+  protected async unsaved(action: () => Promise<unknown>, hostStops: boolean) {
     this.savesLeft = 0;
-    await action().then(() => { throw new Error("The action saved nothing."); }, (error: unknown) => { if (!(error instanceof Crash)) throw error; });
+    await action().then(() => this.fail("I29", "an action of the owner", "it was accepted and nothing was saved"), (error: unknown) => { if (!(error instanceof Crash)) throw error; });
     this.savesLeft = Infinity;
-    this.open();
+    if (hostStops) this.open();
+  }
+
+  protected async tickWithFailedSave() {
+    const host = this.service as unknown as { start(): void; idle(): Promise<void>; timer?: NodeJS.Timeout };
+    this.saveFails = this.r.int(0, 3);
+    host.start();
+    await host.idle();
+    clearInterval(host.timer);
+    host.timer = undefined;
+    const failed = this.saveFails < 0;
+    this.saveFails = Infinity;
+    return failed;
   }
 
   protected async step(where: string) {

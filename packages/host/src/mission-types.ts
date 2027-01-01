@@ -188,6 +188,7 @@ interface BoardItemBase {
   createdAt: string;
   updatedAt: string;
   attempt?: BoardAttempt;
+  decision?: { id: string; revision: number } | null;
 }
 export type BoardItem =
   | (BoardItemBase & {

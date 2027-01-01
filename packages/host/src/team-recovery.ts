@@ -86,9 +86,10 @@ function interruptedGate(run: TeamRun, pending: PendingOperation) {
 
 export const interruptedOperationReason = "The host restarted during a workspace or verification operation. Inspect the isolated workspace before starting a new team; the operation will not be replayed.";
 export const genericOperationFailureReason = "A team operation failed. Its workspaces and recorded evidence were preserved for inspection.";
+export const endedForOwner = (run: TeamRun) => run.status === "blocked" && Boolean(run.goal || run.missionId);
 export function recoverableOperationFailure(stored: Stored, pending: PendingOperation) {
   const { run } = stored, source = pending.source, failure = pending.failure;
-  if (!source || !failure || !failure.code || !automaticOperationRecoveryCodes.has(failure.code) || pending.kind !== "result" || pending.revision !== run.revision ||
+  if (endedForOwner(run) || !source || !failure || !failure.code || !automaticOperationRecoveryCodes.has(failure.code) || pending.kind !== "result" || pending.revision !== run.revision ||
       source.role === "delivery" || source.role === "permission-coordinator" || source.headCommit !== run.headCommit ||
       stored.deliveryAttempt || run.deliveryReceipt || deliveredAtRevision(run) || run.stopReason || run.permissionsRevokedAt ||
       run.linearTracking && run.linear?.status !== "synced" || ["paused", "cancelled"].includes(run.status) || stored.halt === "pause" || stored.halt === "cancel" ||
@@ -102,7 +103,7 @@ export function recoverableUnattributedResult(stored: Stored, pending: PendingOp
   const failureCode = pending.failure?.code ?? run.blockCode ?? (run.reason === genericOperationFailureReason ? "unattributed-result" : undefined);
   const settledLegacy = !pending.failure && run.status === "blocked" && (run.reason === genericOperationFailureReason ||
     Boolean(failureCode && automaticOperationRecoveryCodes.has(failureCode)));
-  if (pending.kind !== "result" || pending.source || !failureCode ||
+  if (endedForOwner(run) || pending.kind !== "result" || pending.source || !failureCode ||
       !automaticOperationRecoveryCodes.has(failureCode) && failureCode !== "unattributed-result" || !pending.failure && !settledLegacy ||
       pending.revision !== run.revision || stored.deliveryAttempt || run.deliveryReceipt || deliveredAtRevision(run) ||
       run.stopReason || run.permissionsRevokedAt || run.linearTracking && run.linear?.status !== "synced" ||
@@ -468,7 +469,7 @@ export class TeamRecovery {
   }
   queueAutomaticDeliveryRecovery(stored: Stored, member: TeamMember, reason: string) {
     const { run } = stored, attempt = stored.deliveryAttempt, policyHash = run.delivery ? digest(run.delivery) : undefined;
-    if (run.relayApplied || !attempt || !policyHash || member.role !== "delivery" || member.status !== "stopped" || member.report?.kind !== "blocked" || attempt.memberId !== member.memberId ||
+    if (endedForOwner(run) || run.relayApplied || !attempt || !policyHash || member.role !== "delivery" || member.status !== "stopped" || member.report?.kind !== "blocked" || attempt.memberId !== member.memberId ||
         attempt.revision !== run.revision || attempt.headCommit !== run.headCommit || member.baseCommit !== run.headCommit ||
         run.deliveryReceipt || run.pullRequest || run.stopReason || run.permissionsRevokedAt || !run.delivery ||
         !run.lineup?.coordinator || run.lineup.coordinator.tier !== "strong" || !run.headCommit ||

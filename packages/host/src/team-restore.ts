@@ -17,7 +17,7 @@ import { parseReadsState } from "./read-phases.js";
 import { sharedReadBasePath, sharedReadStagingPath } from "./scout-workspace.js";
 import { activeTeamRun, automaticRecoveryLimit, commitId, deliveredAtRevision, livePermissionRecoveryStatuses, teamRunDirectory, terminalPermissionCoordinator, timestamp, type TeamKernel } from "./team-kernel.js";
 import type { TeamDiagnostics } from "./team-diagnostics.js";
-import { automaticOperationRecoveryCodes, interruptedOperationReason, recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
+import { automaticOperationRecoveryCodes, endedForOwner, interruptedOperationReason, recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
 import { agentQuestionReason, invalidNoChangeReason } from "./team-consumer.js";
 import { automaticRecoveryCodes, completedChecks } from "./team-operations.js";
 import { validVerificationRecovery } from "./team-lifecycle.js";
@@ -77,7 +77,7 @@ function readWorkspaceRecovery(stored: Stored, pending: PendingOperation) {
   } else return;
   return { directory, witness: pending.witness, member, status };
 }
-const endedForOwner = (run: TeamRun) => run.status === "blocked" && Boolean(run.goal || run.missionId);
+const openDecision = (decision: TeamPermissionDecision) => ["pending", "reviewing", "approved"].includes(decision.status);
 function obsoletePermissionResult(stored: Stored, pending: PendingOperation) {
   const { run } = stored;
   if (endedForOwner(run) || run.status === "paused" || run.status === "cancelled" || stored.halt === "pause" || stored.halt === "cancel" || pending.kind !== "result" || pending.revision !== run.revision) return undefined;
@@ -236,6 +236,13 @@ export class TeamRestore {
   private readonly stops = new RestoredCommandStops(() => this.host.options?.now?.() ?? Date.now());
   private readonly restoredReads = new WeakSet<PendingOperation>();
   constructor(private readonly host: RestoreHost) {}
+  private interruptReview(stored: Stored, decision: TeamPermissionDecision) {
+    decision.status = "stale";
+    decision.reason = "The host restarted during a team operation. Review this request with the user.";
+    this.host.finishLinkedPermissionRecovery(stored, decision, decision.reason, "restore-after-restart", "do-not-replay",
+      "No permission answer was sent; execution is unknown.");
+    this.host.save(stored);
+  }
   private dispositionObsoletePermissionResult(stored: Stored) {
     stored.pending = undefined;
     stored.halt = undefined;
@@ -380,6 +387,9 @@ export class TeamRestore {
       if (stored.pending) {
         stored.run.checks = stored.run.checks.map(check => check.status === "running" ? { ...check, status: "interrupted", finishedAt: timestamp() } : check);
         const pending = stored.pending, run = stored.run, interruptedInFlight = !pending.failure || pending.failure.code === "preparation-interrupted";
+        const interruptedReview = pending.kind === "result" && pending.source?.role === "permission-coordinator"
+          ? run.permissionDecisions?.find(decision => decision.coordinatorMemberId === pending.source!.memberId && openDecision(decision)) : undefined;
+        if (interruptedReview) this.interruptReview(stored, interruptedReview);
         const resumingRead = Boolean(readWorkspaceRecovery(stored, pending));
         const recoverableMarker = validVerificationRecovery(stored);
         const legacyGuardFailure = run.reason === LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON;
@@ -412,7 +422,7 @@ export class TeamRestore {
             run.status = "planning"; run.reason = undefined; run.blockCode = undefined;
             this.host.event(stored, "The host will check for remaining processes before dispositioning the terminal permission-review result.");
           }
-        } else if (!endedForOwner(run) && (recoverableOperationFailure(stored, pending) || recoverableUnattributedResult(stored, pending))) {
+        } else if (recoverableOperationFailure(stored, pending) || recoverableUnattributedResult(stored, pending)) {
           const sourceMember = recoverableOperationFailure(stored, pending);
           if (!pending.failure) pending.failure = {
             code: run.blockCode && automaticOperationRecoveryCodes.has(run.blockCode) ? run.blockCode : "unattributed-result",
@@ -445,7 +455,7 @@ export class TeamRestore {
           run.status = "blocked"; stored.halt = "block";
           run.reason ??= verificationRecoveryReason;
           this.host.event(stored, "The host restarted with a completed verification operation. Its rejected evidence and original integration workspace were preserved for review.");
-        } else if (endedForOwner(run) && pending.failure) {
+        } else if (endedForOwner(run)) {
           stored.halt = "block";
         } else {
           stored.run.status = "blocked"; stored.halt = "block";
@@ -458,7 +468,7 @@ export class TeamRestore {
         if (stored.pending === pending && pending.witness) {
           if (interruptedInFlight) {
             if (resumingRead) this.restoredReads.add(pending);
-            else this.stops.remember(pending, ["paused", "blocked", "cancelled"].includes(run.status) && (pending.prefixed ?? true));
+            else this.stops.remember(pending, (Boolean(interruptedReview) || ["paused", "blocked", "cancelled"].includes(run.status)) && (pending.prefixed ?? true));
           } else if (stopFenced(stored) && !processesCleared(stored)) {
             this.stops.remember(pending, pending.prefixed ?? true, false);
           }
@@ -482,14 +492,9 @@ export class TeamRestore {
         this.host.event(stored, decision.reason);
         this.host.save(stored);
       }
-      for (const decision of stored.run.permissionDecisions ?? []) if (["pending", "reviewing", "approved"].includes(decision.status) &&
-          (stored.pending || decision.recoveryRequestId && stored.run.permissionRecovery?.requests.some(request => request.id === decision.recoveryRequestId))) {
-        decision.status = "stale";
-        decision.reason = "The host restarted during a team operation. Review this request with the user.";
-        this.host.finishLinkedPermissionRecovery(stored, decision, decision.reason, "restore-after-restart", "do-not-replay",
-          "No permission answer was sent; execution is unknown.");
-        this.host.save(stored);
-      }
+      for (const decision of stored.run.permissionDecisions ?? []) if (openDecision(decision) &&
+          (stored.pending || decision.recoveryRequestId && stored.run.permissionRecovery?.requests.some(request => request.id === decision.recoveryRequestId)))
+        this.interruptReview(stored, decision);
       for (const decision of stored.run.permissionDecisions ?? []) if (["pending", "reviewing", "approved"].includes(decision.status) &&
           (stored.run.members.find(member => member.memberId === decision.targetMemberId)?.provider ?? stored.run.provider) === "codex") {
         decision.status = "stale";
@@ -510,7 +515,7 @@ export class TeamRestore {
         this.host.save(stored);
       }
       this.recoverLegacyBlocked(stored);
-      if (!endedForOwner(stored.run)) this.host.admitBlockedDeliveryRecovery(stored);
+      this.host.admitBlockedDeliveryRecovery(stored);
     }
     if (this.host.options?.events) for (const stored of this.host.records.values()) if (stored.outbox?.length || stored.run.relayApplied || stored.run.searches?.length) this.host.flushOutbox(stored);
     if (this.host.options?.entries) {

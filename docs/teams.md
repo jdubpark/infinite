@@ -5154,10 +5154,10 @@ answering or reapplying the permission report; unavailable session records
 remain visible.
 
 The host starts this recovery, and the retry of a blocked delivery, for a blocked
-run only when no goal and no mission owns the run. A goal or a mission has already
-received the block. After a restart, its blocked run keeps its status, reason,
-reports and delivery attempt, and the host starts no agent for it. An active run
-continues after a restart, also when a goal or a mission owns it.
+run only when no goal and no mission owns the run. After a restart, the blocked run
+of a goal or a mission stays blocked with its reason, block code and delivery
+attempt, and the host starts no agent for it. A run that is not blocked yet keeps
+both, also when a goal or a mission owns it.
 
 A project manager may explicitly report `no-change` with evidence when the
 request is already satisfied, no implementation tasks have been planned, and

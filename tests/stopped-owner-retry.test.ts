@@ -8,6 +8,7 @@ import type { ProductGoal } from "../packages/host/src/goal-types.js";
 import type { Manager } from "../packages/host/src/manager.js";
 import { MissionService } from "../packages/host/src/missions.js";
 import type { Mission } from "../packages/host/src/mission-types.js";
+import { bootId, hostProcesses } from "../packages/host/src/process-census.js";
 import type { TeamMember } from "../packages/host/src/team-types.js";
 import { TeamError, type TeamService } from "../packages/host/src/teams.js";
 import { writeSealed } from "../packages/host/src/vault.js";
@@ -16,7 +17,7 @@ import { waitFor } from "./helpers.js";
 import { limitLineup } from "./team-fixture.js";
 
 type Owner = "nobody" | "handoff" | "goal" | "mission";
-type Work = "delivery" | "result" | "review";
+type Work = "delivery" | "result" | "review" | "deadline";
 type Harness = Awaited<ReturnType<typeof deliveryRecord>>;
 
 const from = (minutes: number) => new Date(Date.now() + minutes * 60_000).toISOString();
@@ -86,13 +87,20 @@ function stopped(h: Harness, work: Work, blocked: boolean) {
     if (!blocked) return deliveryInternals(h.teams).save(h.stored);
     h.run.permissionDecisions = [{ ...decision, status: "pending" } as never];
     block(error);
+  } else if (work === "deadline") {
+    failed(h, h.run.members.find(member => member.role === "implementer")!);
+    delete h.stored.pending!.failure;
+    h.run.goal!.deadlineAt = from(-1);
+    try { (h.teams as unknown as { assertBudget(run: DeliveryStored["run"]): void }).assertBudget(h.run); } catch (error) { block(error); }
   } else {
     const reviewer: TeamMember = { ...h.member, memberId: randomUUID(), sessionId: randomUUID(), role: "permission-coordinator", title: "permission review",
       report: { kind: "permission-decision", decisionId: decision.id, verdict: "escalate", summary: "The owner must answer." } };
     const error = failed(h, reviewer);
     h.run.members.push(reviewer);
-    h.run.permissionDecisions = [{ ...decision, status: "escalated", coordinatorMemberId: reviewer.memberId } as never];
-    block(error);
+    h.run.permissionDecisions = [{ ...decision, status: blocked ? "escalated" : "reviewing", coordinatorMemberId: reviewer.memberId } as never];
+    if (blocked) return block(error);
+    Object.assign(h.stored.pending!, { failure: undefined, witness: { boot: bootId(), processes: [{ pid: 999999, start: "1" }], groups: [], sessions: [] } });
+    deliveryInternals(h.teams).save(h.stored);
   }
 }
 
@@ -116,7 +124,7 @@ async function scenario(owner: Owner, work: Work, blocked: boolean, play: (h: Ha
 const routes = (teams: TeamService, { id, run }: Harness) => Promise.all([teams.resume(id, request(run.revision)), teams.reconcileDelivery(id, { ...request(run.revision), text: "Nothing was published." })]
   .map(sent => sent.then(() => "accepted", (error: Error) => error.message)));
 
-for (const [owner, stop, work] of [["goal", "cancel", "delivery"], ["goal", "pause", "delivery"], ["goal", "cancel", "result"], ["goal", "cancel", "review"], ["mission", "none", "delivery"], ["mission", "pause", "result"]] as const)
+for (const [owner, stop, work] of [["goal", "cancel", "delivery"], ["goal", "pause", "delivery"], ["goal", "cancel", "result"], ["goal", "cancel", "review"], ["goal", "pause", "deadline"], ["mission", "none", "delivery"], ["mission", "pause", "result"]] as const)
 test(`a restart leaves the blocked run of a ${owner} as it was (${stop}, ${work})`, { timeout: 120_000 }, () => scenario(owner, work, true, async (h, owned, reopen) => {
   const before = { ...kept(h.stored), halt: undefined }, first = owned.open(h.teams)!;
   let second: ReturnType<typeof owned.open>;
@@ -134,11 +142,45 @@ test(`a restart leaves the blocked run of a ${owner} as it was (${stop}, ${work}
     const teams = await reopen(), stored = deliveryInternals(teams).records.get(h.id)!;
     assert.deepEqual({ ...kept(stored), halt: undefined }, before);
     second = owned.open(teams)!;
-    teams.start(); second.start();
-    for (let pass = 0; pass < 2; pass += 1) { await teams.idle(); await second.idle(); }
+    second.start();
+    for (let pass = 0; pass < 2; pass += 1) { await deliveryInternals(teams).step(stored); await second.idle(); }
     assert.deepEqual(kept(stored), before);
     assert.deepEqual(await routes(teams, h), refused);
   } finally { await first.close(); await second?.close(); }
+}));
+
+test("a pass that cannot save the end of its halt revives no blocked run of a goal", { timeout: 120_000 }, () => scenario("goal", "result", true, async (h, _owned, reopen) => {
+  const teams = await reopen(), internals = deliveryInternals(teams), stored = internals.records.get(h.id)!, save = internals.save.bind(teams), before = kept(stored);
+  let failures = 0;
+  internals.save = record => {
+    if (!record.halt && failures === 0) { failures += 1; throw new Error("The disk is full."); }
+    save(record);
+  };
+  for (let pass = 0; pass < 3; pass += 1) await internals.step(stored);
+  assert.equal(failures, 1);
+  const { status, revision, recovery, pending, members } = kept(stored);
+  assert.deepEqual({ ...before, status, revision, recovery, pending, members }, before);
+}));
+
+for (const owner of ["goal", "mission"] as const)
+test(`two restarts during a permission review never block the active run of a ${owner}`, { timeout: 120_000 }, () => scenario(owner, "review", false, async (h, owned, reopen) => {
+  const review = h.stored.pending!.id, seen: string[] = [];
+  for (const findings of [[{ pid: 999999, reason: "recorded-process" }], []]) {
+    const teams = await reopen(), internals = deliveryInternals(teams), stored = internals.records.get(h.id)!, save = internals.save.bind(teams);
+    const note = () => seen.push(stored.pending?.id === review ? `${stored.run.status}, result retained` : stored.run.status);
+    Object.assign((teams as unknown as { options: object }).options, { processes: { ...hostProcesses, table: async () => ({ boot: bootId(), rows: [] }), census: async () => ({ ok: true, findings }) } });
+    note();
+    internals.save = record => { note(); save(record); };
+    const second = owned.open(teams)!;
+    try {
+      second.start(); await second.idle();
+      await internals.step(stored); await second.idle();
+      assert.equal(stored.pending?.id === review, findings.length > 0);
+      if (second instanceof GoalService) assert.deepEqual([second.get(owned.id).status, second.get(owned.id).activeTeamId], ["running", h.id]);
+      else assert.equal(second.get(owned.id).subtasks[0]!.status, "running");
+    } finally { await second.close(); await teams.close(); }
+  }
+  assert.deepEqual([...new Set(seen)].slice(0, 2), ["planning, result retained", "planning"]);
 }));
 
 for (const [owner, work, blocked] of [["nobody", "delivery", true], ["nobody", "result", true], ["handoff", "delivery", true], ["goal", "delivery", false], ["goal", "result", false], ["mission", "delivery", false]] as const)

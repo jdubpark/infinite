@@ -3801,6 +3801,27 @@ matching code (`ui-review-evidence-required` or `acceptance-evidence-required`)
 for the first problem. All roles are prompted to write plain English and report
 only evidence and checks they observed.
 
+When a run changed files that judge its own work, the reviewer's prompt lists
+them and asks whether each still detects the fault it was written for. The host
+takes the list from the recorded changes between the run's base and its current
+head. It lists:
+
+- an existing test that the run modified, renamed or removed;
+- a file that a check command names, `package.json`, a file in a `scripts`,
+  `script` or `bin` folder, a makefile, and the settings file of a common test
+  runner, build tool or linter;
+- a file under a [frozen path](#frozen-paths), or one that the goal pins.
+
+The list is a fact about file names. The host draws no conclusion from it and
+blocks nothing because of it. It shows the 20 files that lost the most lines and
+counts the rest. The host records at most 400 changed files, and none when Git's
+list is longer than 64 KB. The prompt then says that the record is incomplete. A
+run that changed none of these files gets no extra text.
+
+The list can miss a file. The host does not follow a check command into the
+scripts that it starts. It does not know `pyproject.toml`, `tsconfig.json` or CI
+workflow files, and it sees only the new name of a renamed file.
+
 ## Model routing
 
 Add `lineup` to the private `teams` configuration. The Team form selects the

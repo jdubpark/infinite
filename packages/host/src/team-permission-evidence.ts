@@ -573,7 +573,7 @@ function looksLikeCommandSource(path: string): boolean {
   return path === "package.json" || /(?:^|\/)(?:playwright|vitest|jest|vite|webpack|rollup|babel|tsconfig|eslint|prettier|postcss|tailwind)\.config\.[^/]+$/i.test(path) || RELEVANT_EXTENSIONS.has(extension);
 }
 
-function looksLikeChangedCommandDefinition(path: string): boolean {
+export function looksLikeChangedCommandDefinition(path: string): boolean {
   const normalized = path.replaceAll("\\", "/");
   return /(?:^|\/)package\.json$/i.test(normalized) || /(?:^|\/)(?:scripts|script|bin)\/[^/]+$/i.test(normalized) ||
     /(?:^|\/)(?:Makefile|GNUmakefile|justfile|Taskfile\.[^/]+|(?:playwright|vitest|jest|vite|webpack|rollup|babel|tsconfig|eslint|prettier|postcss|tailwind)\.config\.[^/]+)$/i.test(normalized);

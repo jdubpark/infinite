@@ -181,7 +181,7 @@ test("a path frozen before the cherry-pick starts keeps the result out, whicheve
 test("read-only diagnostics identify the workspace context and safely bound changed paths", async () => {
   const { root, base } = repository();
   try {
-    writeFileSync(join(root, "!line\nbreak\u001b[31mred\u001b[0m.txt"), "private file contents");
+    writeFileSync(join(root, "!line\nbreak\u2028split\u2029\u001b[31mred\u001b[0m.txt"), "private file contents");
     for (let index = 0; index < 20; index++) writeFileSync(join(root, `change-${String(index).padStart(2, "0")}-${"x".repeat(180)}.txt`), "private file contents");
 
     let caught: unknown;
@@ -194,7 +194,8 @@ test("read-only diagnostics identify the workspace context and safely bound chan
     assert.match(caught.message, /changed paths/);
     assert.match(caught.message, /additional changed path/);
     assert.ok(caught.message.includes("u000abreak"), "newlines must be visible as quoted escapes");
-    assert.ok(!caught.message.includes("\u001b"), "terminal control characters must not reach the diagnostic");
+    assert.ok(caught.message.includes("u2028split"), "line separators must be visible as quoted escapes");
+    assert.doesNotMatch(caught.message, /[\u001b\u2028\u2029]/, "terminal control characters must not reach the diagnostic");
     assert.ok(!caught.message.includes("private file contents"), "diagnostics must not expose file contents");
     assert.ok(caught.message.length < 2000, "the diagnostic must remain bounded");
   } finally { rmSync(root, { recursive: true, force: true }); }

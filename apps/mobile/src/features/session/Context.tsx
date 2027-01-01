@@ -207,7 +207,7 @@ function ContextEditorScreen({ editor, online, onChange, onCancel, onSave, onUse
           <Text accessibilityRole="alert" style={s.warning}>The repository of this project changed or could not be verified, so this draft cannot be saved. Copy any text you need, close the editor, then start a new edit.</Text>
           <ScrollView style={s.fill}><Text selectable style={s.block}>{editor.draft}</Text></ScrollView>
         </> : <>
-          {editor.base.binding ? <Text accessibilityRole="alert" style={s.warning}>{reviewNotice(editor.base)}</Text> : null}
+          {editor.base.binding && !editor.conflict ? <Text accessibilityRole="alert" style={s.warning}>{reviewNotice(editor.base)}</Text> : null}
           <TextInput accessibilityLabel="Shared project context" value={editor.draft} onChangeText={onChange} editable={!editor.saving}
             multiline autoFocus maxLength={CONTEXT_LIMIT} scrollEnabled textAlignVertical="top" style={s.field}
             placeholder="Context for new sessions…" placeholderTextColor={theme.colors.placeholder} />

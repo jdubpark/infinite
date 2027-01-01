@@ -325,7 +325,10 @@ function readLine(source: string, start: Directory, real: PathResolver | undefin
       if (command.redirects.length || command.writes?.length) commands.push({ ...command, argv: [], name: "", words: [] });
       return;
     }
-    if (command.name === "cd" || command.name === "pushd" || command.name === "popd") directory = changeDirectory(command, directory, real, reasons);
+    if (command.name === "cd" || command.name === "pushd" || command.name === "popd") {
+      directory = changeDirectory(command, directory, real, reasons);
+      if (commands.some(({ name }) => name === "case")) reasons.add("unresolved-directory");
+    }
     commands.push(command);
   };
   let restored = start, list = start;

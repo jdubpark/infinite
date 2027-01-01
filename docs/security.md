@@ -1099,8 +1099,12 @@ Limits that remain:
 - A file that `curl`, `wget`, `http`, `https`, `xh` or `gh` sends is a path of
   the command like any other operand. The host reads the text after the first
   `@` or `<` of a word (`-F file=@notes.txt`) and a path attached to a short
-  option (`-T/srv/notes.txt`). When one word names several files, only the first
-  is read.
+  option (`-T/srv/notes.txt`), for `gh` only behind a single option letter. A
+  bare file name is followed, also when it is a link, behind `-F`, `-T`,
+  `--body-file`, `--notes-file`, `--post-file`, `--upload-file` and `--input`. A
+  name that holds `=` and a name that is a plain operand (`gh gist create
+  notes.txt`) are not followed. When one word names several files, only the
+  first is read.
 - The host resolves at most 600,000 characters of paths for one request. A path
   counts each time it is resolved, with the longer of its written and its real
   form, and a path that the host cannot read counts as 4,096 characters. A
@@ -1135,8 +1139,13 @@ Limits that remain:
   directly after `time` does change it, as in the shell, and is raised too. A
   `cd` inside parentheses, or in a list that ends with `&`, changes the
   directory of the later commands for the host, but not for the shell. The host
-  reads those commands in both directories and judges the paths of both. The
-  host decodes `$'...'` and `$"..."` and raises every command that holds one.
+  reads those commands in both directories and judges the paths of both. A `)`
+  behind a `case` pattern counts as the end of such parentheses. So a command in
+  a `case` inside parentheses can be read in one directory too many, and every
+  `cd` that follows a `case` in the same text is raised. The host does not see
+  that a `cd` in one part of a pipe, or in a compound command that runs in the
+  background, changes no later directory, and it takes each `cd` behind `&&` or
+  `||` as one that runs. The host decodes `$'...'` and `$"..."` and raises every command that holds one.
   A quote inside `${...}` in double quotes can end the string earlier for the
   host than for the shell. Such a command is raised, and so is a text whose last
   quote stays open.

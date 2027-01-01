@@ -3496,7 +3496,8 @@ with `--frozen none`. `PUT /api/projects/:id/team` also sets it, and a rerun of
 `infinite repo init` without the flag keeps it. The host answers `409` with
 `project-busy` while the project has an unfinished team run, goal or handoff, a
 live session on the host, or a running synchronization, so set the key before the
-work starts. A paused or blocked run counts as unfinished. A team that a session started through a handoff
+work starts. A paused or blocked run counts as unfinished here; only the checks and
+the setup can [change under one](#correct-the-checks-of-a-blocked-run). A team that a session started through a handoff
 keeps the project settings of that handoff. Setting or changing `frozen` changes
 the routine approval digest, so the project's active routines wait for the owner's
 approval again. An unset key keeps every stored digest valid.
@@ -5111,6 +5112,44 @@ infinite team continue TEAM_ID "Preserve the current checkout design" --request-
 The phone and Mac clients keep an unconfirmed request available as
 **Retry same request**. Do not cancel the run or create a new continuation to
 resolve an uncertain result.
+
+#### Correct the checks of a blocked run
+
+When a run is blocked because the project's checks or setup are wrong, correct
+them with `infinite repo init --check-json JSON`, `--setup-json JSON`, or
+`PUT /api/projects/:id/team`. The host accepts this change, and no other, while
+each unfinished run of the project is blocked or paused. A paused goal does not
+prevent it. The host refuses it with `project-busy` in these cases, and the
+message names what is in the way:
+
+- A run works, waits for an answer, stops, delivers, or holds an operation that
+  has not settled. A check that the host could not confirm as stopped is such an
+  operation.
+- A goal is running or needs input. Pause it first.
+- A relay run is paused. Its approval names the current commands.
+- A session of the project is live, or a synchronization, a source refresh, a
+  handoff or another start is active.
+
+The request may repeat the other settings unchanged. If it changes another
+setting, the message names that setting. `infinite repo init` sends all settings,
+so give `--handoff off` again when the project uses it, and give `--setup-json`
+when the setup differs from the one that the command infers.
+
+Each unfinished run records the change as an event. A handoff run, and a run that
+established its own checks, keeps the commands that it recorded when it started.
+Every other run uses the new commands when it continues, and checks that it
+passed before the change do not count.
+
+After the correction, `infinite team resume TEAM_ID` runs only the checks again,
+on the same commit and with the same plan, when all of these hold: the run is a
+standalone run, a failed check blocked it, and the commands up to the failed one
+differ from the present list. The attempt counts as the next round, so a run that
+fails again at its last correction round stays blocked. In every other case use
+`infinite team continue TEAM_ID`, which starts a fresh plan.
+
+A run blocked by a failed member setup is continuable when the host has confirmed
+that no process of the setup is left. If the host cannot tell, check the host and
+state it with `infinite team processes-ended TEAM_ID`.
 
 ## Reports and recovery
 

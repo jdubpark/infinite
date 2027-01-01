@@ -462,7 +462,7 @@ test("a live search blocks without an open operation when a contestant's Sprite 
   outage(s, clock);
   s.f.writeTeam();
   const service = serve(s, clock), stored = service["record"](s.run.id), { run } = stored;
-  bindSearchGoal(run, service.searchRuntime, check, { path: "tracked", mode: "100644", blob: git(run.workspace, "rev-parse", "HEAD:tracked") });
+  bindSearchGoal(run, service.searchRuntime, check, { path: "remove", mode: "100644", blob: git(run.workspace, "rev-parse", "HEAD:remove") });
   run.tasks[1]!.criterionRefs = run.tasks[0]!.criterionRefs;
   delete run.tasks[0]!.criterionRefs;
   run.searches = [{ id: randomUUID(), mode: "live", state: "admitting", start: "after-fail", baseCommit: s.base, criterionId: "c1",

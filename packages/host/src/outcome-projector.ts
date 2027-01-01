@@ -8,7 +8,6 @@ import { attribution, recordSearch } from "./outcome-attribution.js";
 import { applyOutcomeCost } from "./outcome-cost.js";
 import { applyScoutCompletedFinding, closeUnusedFindingWindows, reconcileRunFindingUses, taskUsesFor } from "./outcome-findings.js";
 import { modelName } from "./permission-families.js";
-import { integrationOf } from "./outcome-gauges.js";
 import { attemptsOf } from "./outcome-rollup.js";
 import { usageModule } from "./usage-store.js";
 import {
@@ -340,9 +339,6 @@ function taskIntegrated(ctx: Ctx): void {
   if (base !== undefined) row.payload.baseCommit = base;
   const diff = diffOf(data.diff);
   if (diff) row.payload.diff = diff;
-  const gauge = integrationOf(data.integration);
-  if (gauge) row.payload.integration = gauge;
-  else delete row.payload.integration;
   const uses = taskUsesFor(row.payload.taskId, row.revision, memberId, eventsOf(ctx, ["task.planned"]), [event]);
   if (uses.length > 0) row.payload.usedFindings = uses;
   else delete row.payload.usedFindings;

@@ -18,6 +18,7 @@ import {
   readSummary,
   selectOutcomes,
   selectRoutingEvidence,
+  writeOutcome,
 } from "../packages/host/src/outcome-store.js";
 import { runEventKey } from "../packages/host/src/run-events.js";
 
@@ -172,6 +173,29 @@ test("a replay run writes replay rows", () => {
     assert.equal(rowOf(h.store, "run-replay")?.accepted, null);
     const result = h.store.read(db => readMemberResult(db, "run-replay:rv1"));
     assert.equal(result?.source, "replay");
+  } finally {
+    h.close();
+  }
+});
+
+test("an event and a row that hold the removed integration gauge still load", () => {
+  const h = harness();
+  const integration = { writers: 1, staleBase: false, changedPaths: 1 };
+  try {
+    h.flush(runEvents("run-old", "work").map(event => event.kind === "task.integrated"
+      ? { ...event, data: { ...event.data, integration } }
+      : event));
+    const row = rowOf(h.store, "run-old");
+    assert.ok(row, "the old event projects");
+    assert.equal(row.accepted, 1);
+    assert.equal("integration" in row.payload, false);
+    const payload = { ...row.payload, integration };
+    h.store.write(tx => writeOutcome(tx, { ...row, payload }));
+    assert.deepEqual(rowOf(h.store, "run-old")?.payload, payload);
+    land(h, "run-old");
+    const landed = rowOf(h.store, "run-old");
+    assert.ok(landed?.holdUntil, "a later write updates the old row");
+    assert.equal(landed.accepted, 1);
   } finally {
     h.close();
   }

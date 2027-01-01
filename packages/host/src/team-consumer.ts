@@ -28,7 +28,6 @@ import { changeIndex, changedPathList, diffStat } from "./team-changes.js";
 import { recommendationLine } from "./question-recommendation.js";
 import { autonomyOf } from "./autonomy.js";
 import { evaluateAutonomousQuestion } from "./autonomous-questions.js";
-import { integrationGauge } from "./outcome-gauges.js";
 import { extractFindingCitations, resolveTaskFindingRefs, verifyFindingCitations } from "./outcome-findings.js";
 import type { TeamReplay } from "./team-replay.js";
 import { armSeam, NOOP_TRACER } from "./conformance/trace.js";
@@ -831,7 +830,6 @@ export class TeamConsumer {
       this.host.emitWith(stored, "task.integrated", [member.revision, task.id], { memberId: member.memberId, taskId: task.id, revision: member.revision }, () => ({
         commit, headCommit: head, baseCommit: run.baseCommit, memberBaseCommit: member.baseCommit, diff: task.diffStat,
         ...(uses.length ? { uses } : {}),
-        integration: integrationGauge({ tasks: run.tasks, taskId: task.id, memberBase: member.baseCommit, headBefore, changedPaths: task.changedPaths ?? (commit ? undefined : { paths: [], truncated: false }) }),
       }));
       if (commit && member.role === "implementer" && !run.replay) this.host.captureIntegrated(stored, member, task, commit, head);
       if (member.role === "implementer" && !run.replay) this.host.searchRuntime.onTaskIntegrated(stored, member, task, commit ?? "", tree ?? "", !commit);

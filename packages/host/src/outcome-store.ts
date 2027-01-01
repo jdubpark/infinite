@@ -32,7 +32,7 @@ export const ROUTING_ROWS_PER_SOURCE = 1000;
 
 export type MemberResultDisposition = "open" | "reported" | "stalled" | "no-report" | "limit" | "owner-stop" | "host-stop";
 
-export type OutcomePayload = import("./outcome-gauges.js").GaugePayload & import("./outcome-findings.js").FindingPayload & {
+export type OutcomePayload = import("./outcome-findings.js").FindingPayload & {
   projectId: string;
   taskId: string;
   area: string;

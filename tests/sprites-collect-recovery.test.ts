@@ -165,7 +165,7 @@ test("seeded Sprite restart completes a moved HEAD only with a durable marker an
   for (const mutation of ["marker", "drift"] as const) await assert.rejects(simulate(mutation), new RegExp(mutation + " must"));
 });
 
-test("a shared transfer deadline rejects every reader with sprite-unavailable", async t => {
+test("a shared transfer deadline rejects every reader with sprite-read-failed", async t => {
   const s = setup(t);
   const deadline = new AbortController();
   const timeout = AbortSignal.timeout;
@@ -176,7 +176,7 @@ test("a shared transfer deadline rejects every reader with sprite-unavailable", 
   };
   const caller = new AbortController();
   await Promise.all([undefined, caller.signal].map(signal => assert.rejects(s.work.collect(s, s.member, signal),
-    (error: unknown) => error instanceof TeamError && error.code === "sprite-unavailable")));
+    (error: unknown) => error instanceof TeamError && error.code === "sprite-read-failed")));
   assert.equal(caller.signal.aborted, false);
   assert.equal(s.ledger.get(s.name)?.state, "live");
 });

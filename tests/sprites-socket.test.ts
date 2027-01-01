@@ -6,7 +6,7 @@ import { PassThrough, Readable } from "node:stream";
 import { buffer, json } from "node:stream/consumers";
 import test, { type TestContext } from "node:test";
 import { WebSocketServer, type WebSocket } from "ws";
-import { HttpSpritesApi } from "../packages/host/src/sprites/api.js";
+import { HttpSpritesApi, passingReadFailure } from "../packages/host/src/sprites/api.js";
 import { fetchBundle } from "../packages/host/src/sprites/seed.js";
 
 const token = randomBytes(24).toString("hex");
@@ -244,6 +244,7 @@ for (const fault of ["malformed exit", "premature close"]) {
     if (fault === "malformed exit") peer.send(Buffer.from([3]));
     else peer.close(1011, `${secret} ${token}`);
     await assert.rejects(session.exit, safeFailure(/Sprites exec/));
+    await assert.rejects(session.exit, (error: unknown) => passingReadFailure(error) === (fault === "premature close"));
     assert.deepEqual(await buffer(session.stdout), Buffer.alloc(0));
     assert.deepEqual(await buffer(session.stderr), Buffer.alloc(0));
   });

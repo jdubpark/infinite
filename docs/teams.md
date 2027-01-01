@@ -2015,10 +2015,9 @@ run that still works pauses itself. Its goal pauses with it, keeps the run, and 
 `goal-deadline` until you extend the goal, also for a standing goal:
 `infinite goal extend GOAL_ID MINUTES`, then the resume with your text. The release of a
 halt is refused in the same way, and both answers name the command. A cancel is accepted
-at any time. A run whose next
-delivery agent waited goes on after a resume without a text, and its retry counts once.
-The host still records a report that it was recording when the limit passed. A
-preparation that ends after the limit starts no agent.
+at any time. A run whose next delivery agent waited goes on after a resume without a
+text, and its retry counts once. The host still records a report that it was recording
+when the limit passed. A preparation that ends after the limit starts no agent.
 
 A host whose earlier permission coordinator is not retired
 (`permissionAgent.retireLegacyCoordinator`) has one exception. If a permission review of

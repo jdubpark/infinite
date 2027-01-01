@@ -360,7 +360,7 @@ test(`a goal takes the owner's text again after a pause while another delivery a
   const statement = new RegExp(`The goal is stopping its active team\\..*\`infinite team processes-ended ${h.run.id}\``);
   const shows = (reason: RegExp) => waitFor(async () => { await settled(h); return h.goal().reason ?? ""; }, text => reason.test(text), 20_000);
   try {
-    if (census === "cannot tell") options.processes = { ...hostProcesses, census: async () => ({ ok: false, problem: "prefix-unsupported" }) };
+    options.processes = { ...hostProcesses, census: async () => census === "cannot tell" ? { ok: false, problem: "prefix-unsupported" } : { ok: true, findings: [] } };
     await h.goals.resume(h.id, await ready(h));
     await h.step();
     assert.equal(h.stored.pending?.kind, "member");
@@ -374,10 +374,12 @@ test(`a goal takes the owner's text again after a pause while another delivery a
       await h.teams.processesEnded(h.run.id, { requestId: randomUUID() });
     }
     await shows(GO_ON(h.id));
-    assert.deepEqual([...state(h), h.stored.pending, h.stored.halt], ["paused", undefined, "paused", 1, 1, undefined, undefined]);
+    assert.deepEqual([...state(h), h.stored.pending, h.stored.halt, h.stored.deliveryAttempt?.memberId], ["paused", undefined, "paused", 1, 1, undefined, undefined, h.member.memberId]);
+    await refused(h, /^delivery-reconciliation-required: The host recorded no report/);
     h.run.lastActivityAt = ago(3);
     assert.equal(await resume(h, { text: TEXT }), "accepted");
     await goesOn(h);
+    assert.ok(h.agents().at(-1)!.contextFeedback?.includes(`Prior delivery member: ${h.member.memberId};`), "the new agent works from the earlier attempt");
   } finally { await h.close(); }
 });
 

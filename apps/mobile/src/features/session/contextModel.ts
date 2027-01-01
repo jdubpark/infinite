@@ -68,7 +68,7 @@ function bindingRequiresReview(state: ContextEditor, latest: ProjectContext) {
 }
 
 export function conflictLoaded(state: ContextEditor, latest: ProjectContext): ContextEditor {
-  if (bindingRequiresReview(state, latest)) {
+  if (latest.binding === "review-required" || bindingRequiresReview(state, latest)) {
     return { ...state, saving: false, invalidated: true, conflict: undefined, error: undefined };
   }
   return { ...state, saving: false, conflict: latest };

@@ -145,6 +145,8 @@ test("after a project moved to another repository the owner can save new or empt
     const blocked = checkBeforeSave(saving.state, moved);
     assert.deepEqual([blocked.invalidated, canSave(blocked, true)], [true, false], JSON.stringify(moved));
   }
+  for (const back of [checkBeforeSave(saving.state, { ...review, version: 4 }), conflictLoaded(saveRefused(saving.state, { status: 409, message: "" }), review)])
+    assert.deepEqual([back.invalidated, back.conflict, back.draft], [true, undefined, "For the second repository"], "a project that moved away and came back offers no withheld text as the newer one, and the draft stays for copying");
   const elsewhere = beginSave(edit(openEditor({ ...base, bindingId: "second" }), "Mine")).state;
   assert.equal(checkBeforeSave(elsewhere, review).invalidated, true, "a draft of a verified text is not carried into a review");
   assert.match(reviewNotice({ ...review, bindingId: undefined }), /cannot verify/);

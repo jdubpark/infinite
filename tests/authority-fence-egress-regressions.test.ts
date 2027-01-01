@@ -5,12 +5,13 @@ import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "no
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { recordInitialEntityProvenance } from "../packages/host/src/authority/egress-provenance.js";
+import { mergePersistedProvenance, recordInitialEntityProvenance } from "../packages/host/src/authority/egress-provenance.js";
 import {
   acquireIntakeEffect,
   captureIntakeSlackStamp,
   createIntakeDispatchGuard,
   prepareIntakeEgress,
+  verifyMcpEgressProvenance,
 } from "../packages/host/src/authority/intake-fence.js";
 import { ProvenanceFlowState } from "../packages/host/src/authority/provenance.js";
 import { acquireAndVerifyLaunchSink, prepareSessionProvenance } from "../packages/host/src/authority/session-provenance.js";
@@ -18,17 +19,22 @@ import { acquireSpriteDispatchPermit } from "../packages/host/src/authority/team
 import { AuthorityFenceError } from "../packages/host/src/authority/types.js";
 import { Blackboard } from "../packages/host/src/evidence/blackboard.js";
 import type { HaltActor } from "../packages/host/src/halt/record.js";
+import { slackAudienceIdentity } from "../packages/host/src/intake-audience.js";
 import { IntakeLinear } from "../packages/host/src/intake-linear.js";
+import { IntakeSlackSurface } from "../packages/host/src/intake-slack.js";
+import { IntakeStore } from "../packages/host/src/intake-store.js";
 import { IntakeService } from "../packages/host/src/intake.js";
+import type { IntakeRecord } from "../packages/host/src/intake-types.js";
 import { LinearService } from "../packages/host/src/linear.js";
 import { McpRequestService } from "../packages/host/src/mcp-requests.js";
 import type { Mission } from "../packages/host/src/mission-types.js";
-import { SlackClient } from "../packages/host/src/slack-client.js";
+import { SlackClient, type SlackEnvelope } from "../packages/host/src/slack-client.js";
 import { SpriteLaunches } from "../packages/host/src/sprites/launch-operation.js";
 import { SPRITE_HOME, SPRITE_PATH, SPRITE_TMP, SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
 import { SpriteLaunchStore } from "../packages/host/src/sprites/launch-store.js";
 import { SpriteLedger } from "../packages/host/src/sprites/ledger.js";
 import { VirtualClock, createSimConfig, openSimHost } from "./authority-fence-sim-harness.js";
+import { waitFor } from "./helpers.js";
 
 const OWNER_ACTOR: HaltActor = { deviceId: "owner", label: "Owner" };
 
@@ -588,6 +594,194 @@ test("Medium 13: Blackboard.listForCrossProjectSink defaults to requiring record
 
       const tracked = bb.listForCrossProjectSink("tracked-run", "alpha", "beta", host.coordinator);
       assert.equal(tracked.ok, true);
+    } finally {
+      host.close();
+    }
+  });
+});
+
+const settled = () => new Promise(resolve => setTimeout(resolve, 150));
+const openMission = (id: string, question: string) => ({
+  id, revision: 1, status: "needs-input", subtasks: [], decisions: [{ id: "d1", question, options: [] }],
+}) as unknown as Mission;
+
+async function withStatusThread(run: (world: {
+  host: ReturnType<typeof openSimHost>;
+  sent: string[];
+  request(label: string, n: number, known: boolean): IntakeRecord;
+  forget(record: IntakeRecord): void;
+  open(options?: { store?: IntakeStore; authority?: false; onPost?: () => void }): Promise<{ close(): void; status(eventId: string): Promise<void> }>;
+}) => Promise<void>) {
+  await withTempDir(async (root, clock) => {
+    const thread = { channelId: "CSIM001", threadTs: "1700000000.000700" };
+    const { config, key } = createSimConfig(root);
+    config.intake!.slack!.requestChannelIds = [thread.channelId];
+    const host = openSimHost({ config, key, clock });
+    const surfaces: IntakeSlackSurface[] = [];
+    try {
+      host.reconcileStartup();
+      host.projectContexts.setContext("alpha", "a", 0);
+      await host.coordinator.settlePendingDrains();
+      const authority = { coordinator: host.coordinator, effectGate: host.effectGate, ledger: host.ledger };
+      const captured = captureIntakeSlackStamp(config, host.coordinator);
+      assert.ok(captured.ok);
+      const missions = new Map<string, Mission>(), sent: string[] = [];
+      await run({
+        host, sent,
+        request(label, n, known) {
+          const missionId = randomUUID(), at = new Date(Date.parse(host.coordinator.nowIso()) + n * 1000).toISOString();
+          const posted = { createdAt: at, attempts: 1, status: "sent" as const };
+          missions.set(missionId, openMission(missionId, `What does ${label} export?`));
+          if (known) recordInitialEntityProvenance(authority, host.projectContexts, "mission", missionId, ["alpha"]);
+          return host.intakeStore.create({
+            issueId: randomUUID(), identifier: label, url: `https://linear.app/sim/${label}`, title: label, description: "d",
+            slackAudienceId: slackAudienceIdentity(config), authorityStamp: captured.stamp, issueCreatedAt: at, issueUpdatedAt: at,
+            state: "started", rule: "owner Slack request", missionId, thread, comments: {}, questions: [{ decisionId: "d1", n }], inbound: [],
+            messages: [{ key: "ack", kind: "ack", text: `Started on ${label}.`, ts: "1700000000.000701", ...posted },
+              { key: "q:d1", kind: "question", text: `What does ${label} export?`, ts: "1700000000.000702", ...posted }],
+            createdAt: at, updatedAt: at,
+          });
+        },
+        forget(record) {
+          mergePersistedProvenance(host.ledger, "mission", record.missionId!, [undefined], [], { treatMissingIncomingAsUnknown: true });
+        },
+        async open(options = {}) {
+          let receive!: (envelope: SlackEnvelope) => Promise<void>;
+          const client = {
+            authTest: async () => ({ teamId: "TSIM001", userId: "UBOT", botId: "BBOT" }),
+            connect(handle: typeof receive) { receive = handle; return { close() {}, connected: () => true }; },
+            organizationChannelAllowed: async () => true,
+            thread: async () => [],
+            async post(_thread: unknown, text: string, _key: string, _blocks: unknown, _signal: unknown, beforeSend?: () => Promise<unknown>) {
+              options.onPost?.();
+              await beforeSend?.();
+              sent.push(text);
+              return { ts: `1700001000.${String(sent.length).padStart(6, "0")}` };
+            },
+          };
+          const surface = new IntakeSlackSurface(config, options.store ?? host.intakeStore,
+            { peek: (id: string) => missions.get(id), onChange: () => () => {} } as never, {} as never, client as never,
+            { audience: { recordAllowed: () => true }, direct: () => "accepted", log: () => {}, ...(options.authority === false ? {} : { authority }) });
+          surfaces.push(surface);
+          await surface.start();
+          return {
+            close: () => surface.close(),
+            status: eventId => receive({ envelopeId: randomUUID(), eventId, teamId: "TSIM001", event: { type: "message", channelType: "channel",
+              channel: thread.channelId, threadTs: thread.threadTs, ts: "1700000900.000001", user: "USIMOWNER", text: "status" } }),
+          };
+        },
+      });
+    } finally {
+      for (const surface of surfaces) surface.close();
+      host.close();
+    }
+  });
+}
+
+const statusOf = (label: string, n: number) => `${label} · Waiting for owner input\n1 open decision\nQ${n}: What does ${label} export?`;
+
+for (const refused of ["older", "newer"] as const) for (const when of ["before the status request", "at the send"] as const)
+  test(`a thread status leaves out the ${refused} request when its own check refuses it ${when}, and still reports the other one (INF-807)`, async () => {
+    await withStatusThread(async world => {
+      const later = when === "at the send";
+      const older = world.request("SIM-1", 1, later || refused === "newer"), newer = world.request("SIM-2", 2, later || refused === "older");
+      const slack = await world.open(later ? { onPost: () => world.forget(refused === "older" ? older : newer) } : {});
+      await slack.status("Ev-status");
+      await waitFor(async () => world.sent, sent => sent.length > 0, 5000);
+      await settled();
+      assert.deepEqual(world.sent, [refused === "older" ? statusOf("SIM-2", 2) : statusOf("SIM-1", 1)]);
+    });
+  });
+
+test("a thread status that a host stop cut in two is completed by the repeated event, and answers each request once (INF-807)", async () => {
+  await withStatusThread(async world => {
+    world.request("SIM-1", 1, true);
+    const newer = world.request("SIM-2", 2, true);
+    const stopping = new Proxy(world.host.intakeStore, { get(target, name) {
+      const value = Reflect.get(target, name, target) as unknown;
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        if (name === "update" && args[0] === newer.issueId) throw new Error("The host stopped.");
+        return Reflect.apply(value, target, args) as unknown;
+      };
+    } });
+    const before = await world.open({ store: stopping });
+    await assert.rejects(before.status("Ev-status"), /The host stopped/);
+    await waitFor(async () => world.sent, sent => sent.length === 1, 5000);
+    await settled();
+    before.close();
+
+    const store = new IntakeStore(world.host.config, world.host.key), after = await world.open({ store });
+    await after.status("Ev-status");
+    await waitFor(async () => world.sent, sent => sent.length === 2, 5000);
+    store.update(newer.issueId, draft => { draft.state = "finished"; });
+    await after.status("Ev-status");
+    await after.status("Ev-mention-of-the-same-message");
+    await settled();
+    assert.deepEqual([...world.sent].sort(), [statusOf("SIM-1", 1), statusOf("SIM-2", 2)]);
+  });
+});
+
+test("a host without the authority answers a thread status with one message for all its requests, once (INF-807)", async () => {
+  await withStatusThread(async world => {
+    world.request("SIM-1", 1, false);
+    world.request("SIM-2", 2, false);
+    const slack = await world.open({ authority: false });
+    for (const eventId of ["Ev-status", "Ev-status", "Ev-mention-of-the-same-message"]) await slack.status(eventId);
+    await waitFor(async () => world.sent, sent => sent.length > 0, 5000);
+    await settled();
+    assert.deepEqual(world.sent, [`${statusOf("SIM-1", 1)}\n\n${statusOf("SIM-2", 2)}`]);
+  });
+});
+
+for (const path of ["read", "repeated start"] as const)
+  test(`the first ${path} of an old connector request withholds what the next one withholds (INF-807)`, async t => {
+    await withTempDir(async (root, clock) => {
+      const { config, key } = createSimConfig(root);
+      const host = openSimHost({ config, key, clock });
+      try {
+        host.reconcileStartup();
+        host.projectContexts.setContext("alpha", "a", 0);
+        await host.coordinator.settlePendingDrains();
+        const authority = { coordinator: host.coordinator, effectGate: host.effectGate, ledger: host.ledger };
+        const missions = new Map<string, Mission>();
+        const source = { peek: (id: string) => missions.get(id), onChange: () => () => {} } as never;
+        const mcp = new McpRequestService(config, host.intakeStore, new IntakeService(config, host.intakeStore, source, {} as never), source, host.groups);
+        const oldRequest = (known: boolean) => {
+          const input = { requestId: randomUUID(), projectId: "alpha", objective: "Inspect alpha" };
+          const { runId } = mcp.startRequest("conn-1", input);
+          missions.set(runId, { ...openMission(runId, "Which table?"), result: { summary: "The table is orders.", revision: 1 } } as unknown as Mission);
+          if (known) recordInitialEntityProvenance(authority, host.projectContexts, "mission", runId, ["alpha"]);
+          return () => {
+            const view = path === "read" ? mcp.getRequest("conn-1", runId) : mcp.startRequest("conn-1", input);
+            return { questions: view.questions.map(item => item.question), result: view.result?.summary };
+          };
+        };
+        const refused = oldRequest(false), allowed = oldRequest(true), unsaved = oldRequest(true);
+        assert.ok(host.intakeStore.list().every(record => !record.authorityStamp));
+        mcp.useAuthority(authority);
+
+        assert.deepEqual([refused(), refused()], [{ questions: [], result: undefined }, { questions: [], result: undefined }]);
+        assert.deepEqual(allowed(), { questions: ["Which table?"], result: "The table is orders." });
+        t.mock.method(host.intakeStore, "update", () => { throw new Error("The disk is full."); });
+        assert.throws(unsaved, { code: "request-unavailable" });
+      } finally {
+        host.close();
+      }
+    });
+  });
+
+test("a connector record without a stamp shows no mission content while the authority is on (INF-807)", async () => {
+  await withTempDir(async (root, clock) => {
+    const { config, key } = createSimConfig(root);
+    const host = openSimHost({ config, key, clock });
+    try {
+      host.reconcileStartup();
+      const authority = { coordinator: host.coordinator, effectGate: host.effectGate, ledger: host.ledger };
+      const mission = openMission(randomUUID(), "Which table?");
+      const record = { issueId: randomUUID(), title: "Inspect alpha", external: { connectorId: "conn-1" } } as unknown as IntakeRecord;
+      assert.equal(verifyMcpEgressProvenance(authority, record, mission), false);
+      assert.equal(verifyMcpEgressProvenance(undefined, record, mission), true);
     } finally {
       host.close();
     }

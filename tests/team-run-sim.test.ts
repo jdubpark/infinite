@@ -53,12 +53,12 @@ test("team run requests keep their invariants across host stops", async t => {
   }
 });
 
-test("a restart leaves the blocked run of a goal or a mission as it was", async t => {
-  const counts: Counts = {}, violation = await sweep(SEEDS, counts, { start: "refused" });
+for (const [start, floors] of [["refused", { "kept:goal": 50, "kept:mission": 35 }], ["failed", { "kept:goal": 100, "kept:mission": 100, "pass:after-halt": 100 }]] as const)
+test(`restarts and passes leave the blocked run of a goal or a mission as it was (${start})`, async t => {
+  const counts: Counts = {}, violation = await sweep(SEEDS, counts, { start });
   if (violation) throw violation;
   t.diagnostic(`blocked runs with an owner: ${JSON.stringify(Object.fromEntries(sortedCounts(counts)))}`);
-  if (DEFAULT_CORPUS) for (const [owner, floor] of [["goal", 50], ["mission", 35]] as const)
-    assert.ok((counts[`kept:${owner}`] ?? 0) >= floor, `a start found the blocked run of a ${owner} ${counts[`kept:${owner}`] ?? 0} times, under its floor of ${floor}`);
+  if (DEFAULT_CORPUS) for (const [name, floor] of Object.entries(floors)) assert.ok((counts[name] ?? 0) >= floor, `${name} ran ${counts[name] ?? 0} times, under its floor of ${floor}`);
 });
 
 type Stored = { run: TeamRun; receipts: Record<string, string>; checkHead?: string; halt?: string };
@@ -66,6 +66,8 @@ type Body = { requestId: string; revision: number };
 type Private = {
   records: Map<string, Stored>;
   admitBlockedDeliveryRecovery(stored: Stored): void;
+  block(stored: Stored, error: unknown): void;
+  step(stored: Stored): Promise<void>;
   activity: { snapshots: Map<string, unknown> };
   admit(stored: Stored, operation: string, body: Body): string | undefined;
   replay(stored: Stored, operation: string, body: Body): boolean;
@@ -79,6 +81,12 @@ const internals = (service: TeamService) => service as unknown as Private;
 const forceSave = (host: Private, stored: Stored) => {
   host.activity.snapshots.delete(stored.run.id);
   host.save(stored);
+};
+
+const withoutOwner = (stored: Stored, work: () => void) => {
+  const { goal, missionId } = stored.run;
+  Object.assign(stored.run, { goal: undefined, missionId: undefined });
+  try { work(); } finally { Object.assign(stored.run, { goal, missionId }); }
 };
 
 type Mutation = { name: string; invariant: string; kind: "source" | "harness"; variant: Variant };
@@ -184,7 +192,15 @@ const MUTATIONS: readonly Mutation[] = [
   { name: "a start queues a blocked delivery again without asking for the run's owner (INF-796)", invariant: "I8", kind: "source",
     variant: { start: "refused", patch: service => {
       const host = internals(service);
-      for (const stored of host.records.values()) host.admitBlockedDeliveryRecovery(stored);
+      for (const stored of host.records.values()) withoutOwner(stored, () => host.admitBlockedDeliveryRecovery(stored));
+    } } },
+  { name: "a pass after the halt blocks the run again without asking for its owner (INF-796)", invariant: "I8", kind: "source",
+    variant: { start: "failed", patch: service => {
+      const host = internals(service), step = host.step.bind(host);
+      host.step = async stored => {
+        if (!stored.halt) withoutOwner(stored, () => host.block(stored, new Error("The record could not be saved.")));
+        await step(stored);
+      };
     } } },
 ];
 

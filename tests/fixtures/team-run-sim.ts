@@ -23,7 +23,7 @@ export type Kind = "pause" | "resume" | "cancel" | "steer" | "revoke" | "answer"
 const KINDS: readonly Kind[] = ["pause", "resume", "cancel", "steer", "revoke", "answer", "continue"];
 type Body = { requestId: string; revision: number; text?: string };
 type Request = { kind: Kind; body: Body; decisionId?: string };
-type Saved = { run: TeamRun; receipts: Record<string, SealedReceiptEntry>; halt?: string; deliveryAttempt?: object };
+type Saved = { run: TeamRun; receipts: Record<string, SealedReceiptEntry>; halt?: string; deliveryAttempt?: object; pending?: object };
 type Fixture = ReturnType<typeof schedulerFixture>;
 
 const EVENT: Record<Kind, string> = {
@@ -101,7 +101,7 @@ function difference(want: Projection, got: Projection): string {
     .map(key => `${key} is ${JSON.stringify(got[key])}, the model has ${JSON.stringify(want[key])}`).join("; ");
 }
 
-type Start = "working" | "paused" | "stalled" | "waiting" | "continuable" | "refused";
+type Start = "working" | "paused" | "stalled" | "waiting" | "continuable" | "refused" | "failed";
 const STARTS: readonly Start[] = ["working", "paused", "stalled", "waiting", "continuable"];
 type Step =
   | { do: "request"; kind: Kind; stale: boolean; stopAt: number; again: boolean; settle: boolean; requestId: string; text?: string; decision: "open" | "unknown" }
@@ -134,6 +134,7 @@ const KIND_WEIGHTS: Record<Start, readonly (readonly [number, Kind])[]> = {
   waiting: [[10, "pause"], [8, "resume"], [4, "cancel"], [10, "steer"], [8, "revoke"], [35, "answer"], [3, "continue"]],
   continuable: [[8, "pause"], [10, "resume"], [4, "cancel"], [8, "steer"], [12, "revoke"], [3, "answer"], [35, "continue"]],
   refused: [[10, "pause"], [10, "resume"], [5, "cancel"], [10, "steer"], [15, "revoke"], [3, "answer"], [5, "continue"]],
+  failed: [],
 };
 
 function script(seed: number, start = STARTS[seed % STARTS.length]!): Script {
@@ -143,7 +144,7 @@ function script(seed: number, start = STARTS[seed % STARTS.length]!): Script {
   const kinds = KIND_WEIGHTS[start];
   const steps: Step[] = [];
   for (let index = 0; index < STEPS_PER_SEED; index += 1) {
-    const what = weighted(r, [[64, "request"], [8, "retry"], [6, "conflict"], [12, "pass"], [8, "restart"]] as const);
+    const what = start === "failed" ? r.pick(["pass", "pass", "restart"] as const) : weighted(r, [[64, "request"], [8, "retry"], [6, "conflict"], [12, "pass"], [8, "restart"]] as const);
     if (what === "request") {
       const kind = weighted(r, kinds), direction = `Direction ${index}: ${r.pick(["keep the API stable", "drop the cache", "add a test"])}.`;
       const text = kind === "answer" ? r.pick(["a", "b"]) : kind === "steer" || kind === "continue" && r.chance(0.5) ? direction : undefined;
@@ -192,17 +193,20 @@ function setup(f: Fixture, s: Script): Model {
       evidenceHash: permissionEvidenceHash(prompt), prompt, option: 0, authorityHash: permissionAuthorityHash(run.permissions, []),
       expiresAt: "2099-01-01T00:00:00.000Z", answerRequestId, coordinatorMemberId, status: "approved" }];
   }
-  if (s.start === "refused") {
+  if (s.start === "refused" || s.start === "failed") {
     const policy = { mode: "pr" as const, repository: "example/app", baseBranch: "main" }, head = run.baseCommit;
     f.config.projects[0]!.team = { checks: [], delivery: policy };
     Object.assign(run, { status: "blocked", reason: "The provider refused the publication.", headCommit: head, delivery: policy, lineup: structuredClone(limitLineup),
       review: { verdict: "approved", summary: "Reviewed the head.", revision: 1 } } satisfies Partial<TeamRun>);
-    Object.assign(pm, { role: "delivery", report: { kind: "blocked", summary: "The provider refused the publication." } } satisfies Partial<TeamRun["members"][number]>);
+    Object.assign(pm, (s.start === "failed" ? { role: "implementer", report: { kind: "result", summary: "The part is done." } }
+      : { role: "delivery", report: { kind: "blocked", summary: "The provider refused the publication." } }) satisfies Partial<TeamRun["members"][number]>);
     if (s.owner === "mission") run.missionId = decisionId;
     else run.goal = { id: decisionId, revision: 1, cycle: 1, successCriteria: "The summary is better.", nonGoals: [], allowedPaths: ["."], evidence: [], previousWork: [], deadlineAt: "2099-01-01T00:00:00.000Z", maxMembers: 24 };
-    f.writeTeam({ checkHead: head, deliveryAttempt: { memberId: pm.memberId, revision: 1, headCommit: head } });
+    f.writeTeam(s.start === "failed" ? { pending: { id: permissionId, kind: "result", revision: 1, failure: { code: "integration-conflict", reason: run.reason, at: run.createdAt },
+      source: { memberId: pm.memberId, role: pm.role, cwd: pm.cwd, baseCommit: pm.baseCommit, headCommit: head, workspace: "member" } } }
+      : { checkHead: head, deliveryAttempt: { memberId: pm.memberId, revision: 1, headCommit: head } });
   } else f.writeTeam();
-  return { status: run.status, revision: 1, halted: false, steering: [], answers: {}, revoked: false, continued: 0, events, acked: {},
+  return { status: run.status, revision: 1, halted: s.start === "failed", steering: [], answers: {}, revoked: false, continued: 0, events, acked: {},
     replannable: s.start === "stalled" };
 }
 
@@ -361,13 +365,13 @@ class Sim {
     }
   }
 
-  private ownerCheck() {
-    const before = this.host.lastOpened(), { run } = before;
+  private ownerCheck(before = this.host.lastOpened(), what = "opening the service") {
+    const { run } = before;
     if (run.status !== "blocked" || !run.goal && !run.missionId) return;
-    const kept = ({ run: { status, revision, reason, blockCode, recovery, deliveryRecovery, members }, halt, deliveryAttempt }: Saved) =>
-      ({ status, revision, reason, blockCode, recovery, deliveryRecovery, halt, deliveryAttempt, members: members.map(member => [member.memberId, member.status, member.report]) });
+    const kept = ({ run: { status, revision, reason, blockCode, recovery, deliveryRecovery, members }, pending, deliveryAttempt }: Saved) =>
+      ({ status, revision, reason, blockCode, recovery, deliveryRecovery, pending, deliveryAttempt, members: members.map(member => [member.memberId, member.status, member.report]) });
     const want = kept(before), got = kept(this.host.read());
-    if (!isDeepStrictEqual(want, got)) this.fail("I8", `opening the service changed the blocked run of a ${run.goal ? "goal" : "mission"} from ${JSON.stringify(want)} to ${JSON.stringify(got)}`);
+    if (!isDeepStrictEqual(want, got)) this.fail("I8", `${what} changed the blocked run of a ${run.goal ? "goal" : "mission"} from ${JSON.stringify(want)} to ${JSON.stringify(got)}`);
     bump(this.counts, `kept:${run.goal ? "goal" : "mission"}`);
   }
 
@@ -493,8 +497,8 @@ class Sim {
   }
 
   private async pass(stopAt: number) {
-    if (!this.model.halted) return bump(this.counts, "pass:idle");
-    const pre = this.model, allowed: Allowed = [["the state before it", pre], ["the state with its halt ended", { ...pre, halted: false }]];
+    if (!this.model.halted && !this.host.lastOpened().pending) return bump(this.counts, "pass:idle");
+    const pre = this.model, before = this.host.read(), allowed: Allowed = [["the state before it", pre], ["the state with its halt ended", { ...pre, halted: false }]];
     const step = (service: TeamService) => {
       const internal = service as unknown as Internal;
       return internal.step(internal.record(this.f.run.id));
@@ -512,13 +516,16 @@ class Sim {
       }
     } else if (result.error !== undefined) throw result.error;
     const saved = this.host.read();
+    this.ownerCheck(before, "a host pass");
     if (match(saved, allowed) === undefined) this.unexpected(saved, allowed, "the record after the pass");
     this.model = { ...pre, halted: Boolean(saved.halt) };
-    bump(this.counts, saved.halt ? "pass:still-halted" : "pass:ended-halt");
+    bump(this.counts, saved.halt ? "pass:still-halted" : pre.halted ? "pass:ended-halt" : "pass:after-halt");
   }
 
   private async restart() {
-    const saved = await this.reopen(), allowed: Allowed = [["the model", this.model]];
+    const saved = await this.reopen();
+    if (this.host.lastOpened().pending) this.model = { ...this.model, halted: true };
+    const allowed: Allowed = [["the model", this.model]];
     if (match(saved, allowed) === undefined) this.unexpected(saved, allowed, "the record after a clean restart");
     bump(this.counts, "restart");
   }

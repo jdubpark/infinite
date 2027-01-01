@@ -276,10 +276,10 @@ export class TeamMutations {
       }
       const target = prior.target;
       if (target?.kind === "task") {
-        const matched = run.tasks.find(item => item.id === target.taskId && item.revision === target.revision)
+        const matched = run.tasks.find(item => item.id === target.taskId && (item.revision ?? run.revision) === target.revision)
           ?? (run.continuations ?? []).find(item => item.revision === target.revision)?.tasks.find(item => item.id === target.taskId);
         return matched && prior.result
-          ? { ...matched, ownerRating: prior.result }
+          ? { ...matched, revision: target.revision, ownerRating: prior.result }
           : { id: target.taskId, revision: target.revision, ...(target.memberId ? { memberId: target.memberId } : {}), ownerRating: prior.result };
       }
       if (target?.kind === "scout") {
@@ -322,7 +322,7 @@ export class TeamMutations {
     if (input.expectedRevision !== undefined && input.expectedRevision !== shownRevision)
       throw new TeamError(409, "stale-task-revision", "The task changed. Refresh the team before rating it.");
     const rating = { score: input.score as 1 | 2 | 3 | 4 | 5, ...(input.note ? { note: input.note } : {}), at: timestamp() };
-    const target = task ? { kind: "task" as const, revision: task.revision, taskId: task.id, memberId: task.memberId }
+    const target = task ? { kind: "task" as const, revision: shownRevision, taskId: task.id, memberId: task.memberId }
       : scout ? { kind: "scout" as const, revision: run.revision, taskId: scout.id, memberId: scout.memberId }
       : { kind: "read" as const, revision: readStep!.revision, taskId: readStep!.taskId, memberId: readStep!.memberId, findingKey: readStep!.findingKey };
     const rated = task ?? readFinding;
@@ -356,6 +356,6 @@ export class TeamMutations {
       }
       throw error;
     }
-    return scout ? { ...scout, ownerRating: rating } : rated!;
+    return scout ? { ...scout, ownerRating: rating } : task ? { ...task, revision: shownRevision } : readFinding!;
   }
 }

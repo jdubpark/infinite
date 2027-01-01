@@ -586,7 +586,7 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
       await service.idle();
       assert.ok(!uninvited, message("owner-only"));
       if (held) assert.equal(f.launches.length, earlier + worked, message("closed-gate"));
-      if (waiting) assert.ok(record.run.blockCode !== "delivery-reconciliation-required" || record.run.deliveryRecovery?.status === "exhausted", message("held-retry"));
+      if (waiting) assert.ok(record.run.blockCode !== "delivery-reconciliation-required" || record.run.deliveryRecovery?.status === "exhausted" && attempts() === used, message("held-retry"));
       assert.equal(new Set(reads).size, reads.length, message("one-report"));
       const reporter = record.run.members.find(member => member.memberId === record.deliveryAttempt?.memberId);
       if (reporter?.report?.kind === "delivery-reconciliation" && record.run.status !== "paused" && !record.halt) {

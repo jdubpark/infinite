@@ -5140,6 +5140,10 @@ established its own checks, keeps the commands that it recorded when it started.
 Every other run uses the new commands when it continues, and checks that it
 passed before the change do not count.
 
+A run that was ready for review before the correction keeps its approval, and the
+host does not run the new commands on it. The same holds for the cycles that a
+paused goal has already approved.
+
 After the correction, `infinite team resume TEAM_ID` runs only the checks again,
 on the same commit and with the same plan, when all of these hold: the run is a
 standalone run, a failed check blocked it, and the commands up to the failed one

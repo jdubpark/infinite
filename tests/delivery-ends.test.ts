@@ -270,7 +270,7 @@ for (const how of ["pause", "halt"]) test(`the owner can continue a delivery tha
     await refused(h, PAUSED, "its members are not confirmed stopped yet");
     assert.match(await code(h.teams.resume(h.id, { requestId: randomUUID(), revision: 1 })), /This team requires workspace reconciliation/, "the host has not read the journal yet");
     await internalsOf(h).step(h.stored);
-    assert.deepEqual([h.run.status, h.stored.halt, h.member.status], ["paused", undefined, "stopped"], h.run.reason);
+    assert.deepEqual([h.run.status, h.stored.halt, h.member.status, h.teams.get(h.id).held], ["paused", undefined, "stopped", false], "a run without a report is not held");
     await refused(h, how === "halt" ? PAUSED : /Try again after \d{4}-/);
     if (how === "halt") {
       h.run.lastActivityAt = minutesAgo(3);
@@ -317,15 +317,18 @@ test("each condition alone keeps the owner's route of a paused delivery closed",
   } finally { await h.f.close(); }
 });
 
-for (const [when, kind, status, confirmed, checking] of [
-  ["a blocked report that no retry uses", "blocked", "running", false, false],
-  ["an inspection whose agent has no confirmed end", "inspection", "reported", false, false],
-  ["an inspection that the host still checks", "inspection", "reported", true, true],
+for (const [when, kind, status, confirmed, checking, waiting] of [
+  ["a blocked report that no retry uses", "blocked", "running", false, false, false],
+  ["an inspection whose agent has no confirmed end", "inspection", "reported", false, false, false],
+  ["an inspection that the host still checks", "inspection", "reported", true, true, false],
+  ["an inspection that the host has not read yet", "inspection", "reported", true, false, false],
+  ["an inspection that waited for the audit gate and that the host checks again", "inspection", "reported", true, true, true],
 ] as const) test(`a pause after ${when} keeps its path`, { timeout: 60_000 }, async () => {
   const h = await record("merge");
   try {
     Object.assign(h.member, { status, report: kind === "blocked" ? { kind, summary: "The push was refused." } : inspection(h, "The pull request is open."), ...(confirmed ? { exitConfirmedAt: minutesAgo(1) } : {}) });
     if (checking) h.stored.pending = { id: randomUUID(), kind: "result", revision: 1 };
+    if (waiting) Object.assign(h.stored.deliveryAttempt!, { waiting });
     await h.teams.pause(h.id, { requestId: randomUUID(), revision: 1 });
     assert.deepEqual([h.stored.halt, h.teams.get(h.id).held], ["pause", false], "the host still has to confirm that nothing runs");
     h.stored.pending = undefined;
@@ -338,6 +341,30 @@ for (const [when, kind, status, confirmed, checking] of [
 });
 
 const blockedReport: TeamReport = { kind: "blocked", summary: "The push was refused." };
+for (const read of [false, true]) test(`a pause ${read ? "while the host stops the members of a run whose delivery agent reported blocked" : "before the host confirmed the end of an agent that reported blocked"} starts no other agent and leaves only the cancel`, { timeout: 60_000 }, async () => {
+  const h = await record("merge");
+  try {
+    const before = h.run.members.length, { state, stopTeamSession } = managerOf(h), resume = () => code(h.teams.resume(h.id, { requestId: randomUUID(), revision: 1 }));
+    Object.assign(h.member, { status: "running", report: blockedReport });
+    if (read) await internalsOf(h).step(h.stored);
+    Object.assign(managerOf(h), { state: async () => ({ status: "running", seq: 0, attention: { state: "working" } }), stopTeamSession: async () => ({ status: "running", seq: 0 }) });
+    await stepped(h);
+    assert.deepEqual([h.run.status, h.run.recovery?.status, h.stored.halt], read ? ["planning", "stopping", "block"] : ["delivering", undefined, undefined], "the host reads a report only after the confirmed end of its agent");
+    await h.teams.pause(h.id, { requestId: randomUUID(), revision: 1 });
+    assert.deepEqual([h.stored.halt, h.teams.get(h.id).held], ["pause", false]);
+    await stepped(h);
+    assert.deepEqual([h.run.status, h.stored.halt, h.teams.get(h.id).held, h.run.recovery?.status, h.run.members.length], ["paused", read ? undefined : "pause", false, read ? "exhausted" : undefined, before]);
+    assert.match(await resume(), RESUME_REFUSES);
+    Object.assign(managerOf(h), { state, stopTeamSession });
+    await stepped(h);
+    assert.deepEqual([h.run.status, h.stored.halt, h.teams.get(h.id).held, h.run.members.length], ["paused", undefined, false, before], h.run.reason);
+    assert.match(await resume(), RESUME_REFUSES);
+    h.run.lastActivityAt = minutesAgo(3);
+    await refused(h, /^delivery-reconciliation-unavailable/);
+    assert.equal(await code(h.teams.cancel(h.id, { requestId: randomUUID(), revision: 1 })), "accepted");
+  } finally { await h.f.close(); }
+});
+
 const finishedReport = (h: Harness): TeamReport => h.run.delivery?.mode === "merge" ? { kind: "delivery", headCommit: h.headCommit, mergeCommit: h.headCommit, pullRequestUrl: PULL_REQUEST, summary: "Merged pull request 7." }
   : { kind: "pull-request", headCommit: h.headCommit, pullRequestUrl: PULL_REQUEST, summary: "Opened pull request 7." };
 const journaled = (h: Harness, report: TeamReport, at: { page?: 1 | 2; exit?: number; revision?: number } = {}) => {
@@ -526,6 +553,69 @@ function retried(h: Harness, before: number) {
   assert.deepEqual([h.run.members.length, next.role, next.status, next.revision, h.stored.deliveryAttempt?.memberId, h.run.deliveryRecovery?.attempts, h.member.status, h.run.blockCode, h.run.reason],
     [before + 1, "delivery", "queued", 1, next.memberId, 1, "stopped", undefined, undefined]);
 }
+
+for (const owner of ["standalone", "mission"]) test(`a pause after the next delivery agent of a ${owner} run was queued and the audit gate closed again leaves ${owner === "standalone" ? "the owner's route" : "only the cancel"}`, { timeout: 60_000 }, async () => {
+  const h = await record("merge", owners[owner]!());
+  try {
+    const before = h.run.members.length, options = auditOf(h);
+    Object.assign(h.member, { status: "reported", report: inspection(h, "The pull request is open and its checks still run.") });
+    await steps(h, 1);
+    options.audit = CLOSED;
+    await steps(h, 2);
+    retried(h, before);
+    await h.teams.pause(h.id, { requestId: randomUUID(), revision: 1 });
+    await steps(h, 2);
+    assert.deepEqual([h.run.status, h.stored.halt, h.teams.get(h.id).held, latest(h).status], ["paused", undefined, false, "stopped"], h.run.reason);
+    delete options.audit;
+    assert.match(await code(h.teams.resume(h.id, { requestId: randomUUID(), revision: 1 })), owner === "standalone" ? RESUME_NAMES_IT : RESUME_REFUSES);
+    if (owner === "standalone") { endedSession({ ...h, member: latest(h) }); await replaced(h); return; }
+    await refused(h, /Only standalone teams can reconcile/);
+    assert.equal(await code(h.teams.cancel(h.id, { requestId: randomUUID(), revision: 1 })), "accepted");
+  } finally { await h.f.close(); }
+});
+
+const LINEAR_SILENT = { status: "pending", reason: "Waiting for Linear to confirm current requirements.", checkedAt: minutesAgo(5) } as const;
+const LINEAR_SYNCED = { status: "synced", issue: { id: "issue-1", identifier: "ABC-1", url: "https://linear.app/example/issue/ABC-1", title: "Deliver the change", description: null, state: { name: "Started", type: "started" }, updatedAt: minutesAgo(5) } } as const;
+for (const [mode, end] of [["pr", "ready-for-review"], ["merge", "blocked"]] as const) test(`an inspection that needs no other agent is read while the audit gate is closed, and the ${mode} run is ${end}`, { timeout: 60_000 }, async () => {
+  const h = await record(mode);
+  try {
+    const before = h.run.members.length;
+    if (mode === "merge") h.run.recovery = { attempts: 2, status: "planning", source: { code: "delivery-recovery", memberId: h.member.memberId, revision: 1, reason: "An earlier inspection.", at: minutesAgo(5) } };
+    auditOf(h).audit = CLOSED;
+    Object.assign(h.run, { linearTracking: true, linear: LINEAR_SILENT });
+    Object.assign(h.member, { status: "reported", report: inspection(h, "The pull request is open.") });
+    await steps(h, 2);
+    assert.deepEqual([h.run.status, h.member.status, h.member.exitConfirmedAt !== undefined, h.run.reason], ["delivering", "reported", true, undefined], "the report waits for Linear");
+    h.run.linear = LINEAR_SYNCED;
+    await steps(h, 2);
+    assert.deepEqual([h.run.status, h.stored.halt, h.run.members.length, h.run.pullRequest?.pullRequestUrl], [end, undefined, before, mode === "pr" ? PULL_REQUEST : undefined], h.run.reason);
+  } finally { await h.f.close(); }
+});
+
+for (const [name, report] of WAITED) test(`after ${name}, a restarted host whose audit gate opens before Linear answers waits for Linear and then starts one delivery agent`, { timeout: 60_000 }, async () => {
+  const h = await record("merge", { linearTracking: true, linear: LINEAR_SYNCED });
+  try {
+    const before = h.run.members.length;
+    auditOf(h).audit = CLOSED;
+    Object.assign(h.member, { status: "reported", report: report(h, "The pull request is open and its checks still run.") });
+    await steps(h, 3);
+    h.run.linear = LINEAR_SILENT;
+    internalsOf(h).save(h.stored);
+    h.teams.close(); await h.teams.idle();
+    h.teams = await h.f.openTeamService({ start: false });
+    h.stored = internalsOf(h).records.get(h.id)!;
+    h.run = h.stored.run;
+    h.member = h.run.members.find(member => member.memberId === h.member.memberId)!;
+    endedSession(h);
+    managerOf(h).state = async () => ({ status: "exited", seq: 0, attention: { state: "idle" } });
+    await steps(h, 3);
+    assert.deepEqual([h.run.status, h.stored.halt, h.run.members.length], [report === inspection ? "delivering" : "planning", undefined, before], h.run.reason);
+    assert.equal(h.teams.get(h.id).reason, `New work waits for Linear tracking: ${LINEAR_SILENT.reason}`);
+    h.run.linear = LINEAR_SYNCED;
+    await steps(h, 1);
+    retried(h, before);
+  } finally { await h.f.close(); }
+});
 
 const HALT = { haltId: randomUUID(), reason: "Halted by the owner for this test." };
 for (const [how, owner] of [["pause", "standalone"], ["halt", "standalone"], ["pause", "handoff"], ["pause", "mission"], ["halt", "mission"]] as const) for (const [name, report] of WAITED)

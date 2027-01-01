@@ -6,7 +6,7 @@ import { teamLastActivityAt } from "./team-activity.js";
 import { failedSetupSettled, stopFenceLifted } from "./team-command-fence.js";
 import { repairLimitReason } from "./team-consumer.js";
 import { missingRunExecutionIdentity } from "./team-creator.js";
-import { activeMember, boundedRecoveryText, coordinatorPermissionPrompt, livePermissionRecoveryStatuses, permissionRequestCount, type TeamKernel } from "./team-kernel.js";
+import { activeMember, boundedRecoveryText, coordinatorPermissionPrompt, livePermissionRecoveryStatuses, nextDeliveryReason, permissionRequestCount, type TeamKernel } from "./team-kernel.js";
 import { holdsWorkerSlot } from "./team-launcher.js";
 import { leftoverView } from "./team-leftover.js";
 import { validVerificationRecovery } from "./team-lifecycle.js";
@@ -94,7 +94,7 @@ export class TeamViews {
   }
   private trackingHold(stored: Stored, tracking: TeamRun["linear"]) {
     const run = stored.run;
-    if (!run.linearTracking || !tracking || (tracking.status !== "pending" && tracking.status !== "error") || run.reason || stored.halt
+    if (!run.linearTracking || !tracking || (tracking.status !== "pending" && tracking.status !== "error") || run.reason && run.reason !== nextDeliveryReason || stored.halt
       || ["paused", "ready-for-review", "merged", "no-change", "blocked", "cancelled"].includes(run.status)) return false;
     return tracking.status === "error" || Boolean(tracking.retryAt) || Date.now() - Date.parse(tracking.checkedAt ?? run.createdAt) > 60000;
   }

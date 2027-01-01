@@ -1845,6 +1845,15 @@ inspection of GitHub, the reason of the waiting run names `infinite audit status
 owner or a halt pauses the run during this wait, no agent starts, also when the gate
 opens. The run keeps the stored report. After the resume, or after the release of the
 halt, it continues the wait at the same revision, and the host counts the retry once.
+If the run is tracked in Linear, a due retry also waits until Linear has confirmed the
+issue. When Linear does not answer, the run shows "New work waits for Linear tracking:".
+
+One pause ends this automatic retry. The gate can close again after the host queued the
+next agent and before that agent started. The agent then stays queued until the gate
+opens. If the owner or a halt pauses the run at that time, the host stops the queued
+agent and refuses the resume. For a standalone run,
+`infinite team reconcile-delivery TEAM_ID "TEXT"` starts another agent. A run that belongs
+to a goal, a mission, or a handoff can only be cancelled.
 
 When the configured base moved, the coordinator submits a structured
 `delivery-reconciliation` report naming the reviewed head, repository, branch,
@@ -3221,8 +3230,10 @@ limit starts a new pause, and any answer without a limit reopens normal traffic.
 
 While the pause lasts, each waiting goal and each active run without a reason
 of its own shows "New work waits for Linear tracking:" with the retry time, and
-its tracking view carries `retryAt`. A run also shows this when its tracking has
-failed or its last confirmation is more than a minute old. The service journal
+its tracking view carries `retryAt`. A run whose delivery retry waits for the
+audit gate shows this in place of the reason that names the gate. A run also
+shows this when its tracking has failed or its last confirmation is more than a
+minute old. The service journal
 records one line a minute at most, with the remaining requests and complexity
 that Linear reported. `GET /api/linear/status` reports the last rate-limit
 headers, which rule set the last pause, any current pause, and the requests and

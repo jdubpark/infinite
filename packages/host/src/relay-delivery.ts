@@ -18,7 +18,7 @@ type Host = Pick<LauncherHost, "records" | "config" | "options" | "relayPermissi
   manager: Pick<LauncherHost["manager"], "projectContexts">;
 };
 
-export type DeliveryAttempt = { memberId: string; revision: number; headCommit: string; relay?: RelayPublicationState };
+export type DeliveryAttempt = { memberId: string; revision: number; headCommit: string; waiting?: true; relay?: RelayPublicationState };
 
 export function deliveryAttempt(run: TeamRun, member: TeamMember, previous?: DeliveryAttempt): DeliveryAttempt {
   if (previous && (previous.memberId !== member.memberId || previous.revision !== member.revision || previous.headCommit !== member.baseCommit))

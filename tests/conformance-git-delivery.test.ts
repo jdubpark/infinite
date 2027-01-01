@@ -452,6 +452,44 @@ test("GS5, GS6, GS7, GS8, GS9, GS10, post-save guard, and recovery retries on re
   }
 });
 
+for (const restarted of [false, true]) test(`an inspection that waits for the audit gate ${restarted ? "and is read again after a restart gives one report in each host process" : "gives one report, however often the host reads it"}`, async () => {
+  const h = createGitHarness({ mode: "merge" });
+  try {
+    const head = await h.authorAndIntegrate("claude", "waiting.txt");
+    await h.runCheck();
+    await h.review("gpt");
+    const first = await h.queueDeliveryMember();
+    await h.launchDelivery(first);
+    const audit = (closed: boolean) => { (h.service as unknown as { options: { audit?: unknown } }).options.audit = closed ? { gate: { allows: () => false } } : undefined; };
+    const read = () => {
+      const member = h.stored.run.members.find(item => item.memberId === first.memberId)!;
+      return h.reconcile(member, member.report as Parameters<typeof h.reconcile>[1]);
+    };
+    first.report = { kind: "delivery-reconciliation", repository: "example/app", branch: h.stored.run.branch, headCommit: head, baseHeadCommit: h.stored.run.baseCommit!,
+      disposition: "no-publication", summary: "No remote publication yet." };
+    audit(true);
+    await read();
+    if (restarted) { await h.crashAndRestart("while-waiting"); audit(true); }
+    await read();
+    assert.equal(h.stored.deliveryAttempt?.memberId, first.memberId);
+    audit(false);
+    await read();
+    const next = h.stored.run.members.find(member => member.memberId === h.stored.deliveryAttempt?.memberId)!;
+    assert.notEqual(next.memberId, first.memberId);
+    await h.launchDelivery(next);
+    await h.deliverMerge(next, 92);
+    assertPass(h.sink.steps(), {
+      name: "waiting-inspection", machine: "git-delivery", outcome: restarted ? "crash-cut" : "terminal",
+      required: [
+        { kind: "git.report", where: { memberId: first.memberId }, exactCount: restarted ? 2 : 1 },
+        { kind: "git.attempt-cleared", where: { cause: "reconciled" }, exactCount: 1 },
+        { kind: "git.recorded", where: { method: "merge" } },
+      ],
+      forbidden: [{ kind: "git.report-refused" }],
+    }, "waiting-inspection");
+  } finally { await h.close(); }
+});
+
 test("Red mutants M-GD1 through M-GD10 and stale mode/policy re-dispatch checks fail with exact class and rule", async () => {
   {
     const h = createGitHarness({ mode: "merge" });

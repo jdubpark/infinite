@@ -6,10 +6,11 @@ import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { checkGitDeliveryTrace } from "../../packages/host/src/conformance/check.js";
-import { MemoryTraceSink } from "../../packages/host/src/conformance/trace.js";
+import { MemoryTraceSink, type ConformanceTracer } from "../../packages/host/src/conformance/trace.js";
 import { automaticMergeReviewReason, deliveryReviewLineageAtBase, REVIEWER_FAMILY_REQUIRED } from "../../packages/host/src/delivery-review.js";
 import { familyOf } from "../../packages/host/src/permission-families.js";
-import { digest, recoveriesUsed } from "../../packages/host/src/team-kernel.js";
+import type { LinearTrackingView } from "../../packages/host/src/linear-types.js";
+import { digest, heldReports, recoveriesUsed } from "../../packages/host/src/team-kernel.js";
 import { teamDeliveryBranch } from "../../packages/host/src/team-prompts.js";
 import type { TeamBrief, TeamMember, TeamModelProfile, TeamReport } from "../../packages/host/src/team-types.js";
 import type { Stored, TeamService } from "../../packages/host/src/teams.js";
@@ -435,16 +436,19 @@ type End = typeof ENDS[number] | "blocked" | "report" | "inspection" | "unlaunch
 type Stop = "pause" | "halt";
 type EndFault = "none" | "blocked-report" | "forget-end-time" | "refuse-uncertain-answer" | "require-start" | "refuse-pull-request" | "refuse-inspection" | "refuse-paused"
   | "forget-halt-mark" | "skip-journal" | "save-late-report" | "ignore-incomplete-journal" | "trust-unconfirmed-stop" | "forget-delivered-revision" | "forget-foreign-head" | "forget-refused-inspection"
-  | "ignore-closed-gate" | "drop-held-retry" | "lose-stopped-wait";
+  | "ignore-closed-gate" | "drop-held-retry" | "lose-stopped-wait" | "mark-unread-report" | "report-every-reading";
 const endCounts: Record<string, number> = {};
 const endFloors = [...(["merge", "pr"] as const).flatMap(mode => [...ENDS.map(end => `end:${mode}:${end}`), `found:${mode}:open`, `found:${mode}:merged`]),
   "owner-route", "refused-early", "restarted", "uncertain:no-report", "uncertain:blocked", "end:merge:inspection", "end:pr:inspection", "end:merge:unlaunched", "end:merge:unconfirmed",
   "stop:pause", "stop:halt", "reopened:continued", "reopened:inspection", "reopened:paused", "reopened:unlaunched",
   "journal:lost", "journal:damaged", "late:blocked", "late:delivery-reconciliation", "closed:delivery", "closed:pull-request",
   "held:blocked", "held:delivery-reconciliation", "held:restarted", "held:retried", "held:owner-route",
-  ...["pause", "halt", "taken-over", "restarted", "gate-opened", "resumed-closed", "resumed-open"].map(name => `stopped-wait:${name}`)];
+  ...["pause", "halt", "taken-over", "restarted", "gate-opened", "resumed-closed", "resumed-open"].map(name => `stopped-wait:${name}`),
+  "linear:read-while-closed", "linear:after-the-gate:inspection", "linear:after-the-gate:blocked"];
+const LINEAR: readonly [LinearTrackingView, LinearTrackingView] = [{ status: "synced", issue: { id: "issue-1", identifier: "ABC-1", url: "https://linear.app/example/issue/ABC-1", title: "Deliver the feature",
+  description: null, state: { name: "Started", type: "started" }, updatedAt: "2026-01-01T00:00:00.000Z" } }, { status: "pending", reason: "Linear has not answered yet." }];
 
-async function simulateEnds(seed: number, fault?: EndFault, script: readonly End[] = [], scriptedStop?: Stop, scriptedGate: boolean | Stop = false) {
+async function simulateEnds(seed: number, fault?: EndFault, script: readonly End[] = [], scriptedStop?: Stop, scriptedGate: boolean | Stop = false, scriptedLinear = 0) {
   const random = rand(seed), mode = seed % 2 ? "merge" : "pr", continued = seed % 4 === 0, revision = continued ? 2 : 1;
   const f = schedulerFixture({ activeLaunches: true });
   const { run } = f, { id, workspace } = run, source = run.members[0]!;
@@ -477,8 +481,15 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
     deliveryReviewApproval: { reviewerMemberId: reviewer.memberId, revision, round: 0, headCommit: head } });
   const earlier = f.launches.length, foreign = git(workspace, ...author, "commit-tree", `${run.baseCommit}^{tree}`, "-p", run.baseCommit!, "-m", "A head outside the reviewed history");
   let remote: "nothing" | "outdated" | "branch" | "open" | "merged" = continued ? "outdated" : "nothing", merge: { commit: string; cwd: string } | undefined;
-  let service = f.openTeam({}), record = scheduler(service).record(id), step = 0, worked = 0, owned = true, silent = false, inspected = false;
-  const gates = rand(seed + 7919);
+  let reads: string[] = [], unanswered: number | undefined;
+  const everRead = new Set<string>(), delayed = new Set<string>();
+  const tracer: ConformanceTracer = { enabled: true, record: (_machine, _entity, kind, payload) => { if (kind === "git.report") { reads.push(String(payload.memberId)); everRead.add(String(payload.memberId)); } } };
+  let service = f.openTeam({ tracer }), record = scheduler(service).record(id), step = 0, worked = 0, owned = true, silent = false, inspected = false;
+  const gates = rand(seed + 7919), replies = rand(seed + 104729);
+  const setLinear = (steps?: number) => {
+    unanswered = steps;
+    Object.assign(record.run, { linearTracking: steps !== undefined, linear: steps === undefined ? undefined : LINEAR[steps ? 1 : 0] });
+  };
   let held = 0, waiting = false, used = 0, stoppedWait: { how: Stop; haltId: string; steps: number; attempts: number } | undefined;
   const attempts = () => record.run.deliveryRecovery?.attempts ?? 0;
   const setGate = (steps: number) => {
@@ -491,7 +502,8 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
   const count = (name: string) => { if (!fault) endCounts[name] = (endCounts[name] ?? 0) + 1; };
   const reopen = async () => {
     await service.close();
-    service = f.openTeam({}); record = scheduler(service).record(id); setGate(held);
+    reads = [];
+    service = f.openTeam({ tracer }); record = scheduler(service).record(id); setGate(held); setLinear(unanswered);
     count("restarted");
     if (held) count("held:restarted");
   };
@@ -547,6 +559,7 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
     return { kind: "delivery", ...evidence, mergeCommit: merge!.commit };
   }
   async function ask(waitedMs: number) {
+    setLinear();
     const endedAt = record.run.lastActivityAt!, before = structuredClone(record), bytes = readFileSync(file, "utf8");
     const last = record.run.members.find(member => member.memberId === record.deliveryAttempt?.memberId);
     record.run.lastActivityAt = new Date(Date.parse(endedAt) - waitedMs).toISOString();
@@ -574,6 +587,17 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
       assert.ok(!uninvited, message("owner-only"));
       if (held) assert.equal(f.launches.length, earlier + worked, message("closed-gate"));
       if (waiting) assert.ok(record.run.blockCode !== "delivery-reconciliation-required" || record.run.deliveryRecovery?.status === "exhausted", message("held-retry"));
+      assert.equal(new Set(reads).size, reads.length, message("one-report"));
+      const reporter = record.run.members.find(member => member.memberId === record.deliveryAttempt?.memberId);
+      if (reporter?.report?.kind === "delivery-reconciliation" && record.run.status !== "paused" && !record.halt) {
+        if (unanswered) { if (!everRead.has(reporter.memberId)) delayed.add(reporter.memberId); }
+        else assert.ok(everRead.has(reporter.memberId), message("unread-report"));
+      }
+      for (const memberId of delayed) if (everRead.has(memberId)) { delayed.delete(memberId); if (held) count("linear:read-while-closed"); }
+      if (waiting && unanswered && !held && !stoppedWait) {
+        if (record.run.recovery?.status === "stopping") count("linear:after-the-gate:blocked");
+        else if (reporter?.status === "reported" && everRead.has(reporter.memberId)) count("linear:after-the-gate:inspection");
+      }
       if (stoppedWait) {
         assert.deepEqual([f.launches.length, record.run.status, record.halt, service.get(id).held, attempts()], [earlier + worked, "paused", undefined, true, stoppedWait.attempts], message("stopped-wait"));
         if (held === 1) count("stopped-wait:gate-opened");
@@ -599,6 +623,7 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
           count("held:retried");
         }
         waiting = false;
+        setLinear();
         const member = record.run.members.find(item => item.sessionId === launch.requestId)!;
         assert.equal(record.deliveryAttempt?.memberId, member.memberId);
         assert.ok(launch.prompt.includes(member.contextFeedback ?? ""));
@@ -608,8 +633,9 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
         const stop = fault ? scriptedStop : random.chance(silent ? 0.4 : own!.kind === "blocked" ? 0.35 : 0.25) && random.pick(["pause", "halt"] as const);
         if (!stop) {
           f.exitWithoutNativeSession(launch.requestId);
-          if (own && ["blocked", "delivery-reconciliation"].includes(own.kind) && (fault ? scriptedGate && !waiting : gates.chance(0.6))) {
+          if (own && ["blocked", "delivery-reconciliation"].includes(own.kind) && (fault ? scriptedGate && !waiting : gates.chance(0.9))) {
             setGate(gates.int(3, 6)); waiting = true; used = attempts();
+            setLinear(fault ? scriptedLinear : replies.chance(0.3) ? replies.int(2, 4) : 0);
             count(`held:${own.kind}`);
           }
           continue;
@@ -625,7 +651,7 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
         if (random.chance(0.5)) unconfirmed = undefined;
       }
       if (!["blocked", "paused"].includes(record.run.status) || record.halt) {
-        const waits = waiting && held && !record.halt && (last?.status === "reported" && last.exitConfirmedAt || record.run.recovery?.status === "stopping");
+        const waits = waiting && held && !record.halt && (last?.status === "reported" && everRead.has(last.memberId) || record.run.recovery?.status === "stopping");
         const how = waits && (fault ? typeof scriptedGate === "string" && scriptedGate : gates.chance(0.4) && gates.pick(["pause", "halt"] as const));
         if (how) {
           stoppedWait = { how, haltId: randomUUID(), steps: gates.int(1, 5), attempts: attempts() };
@@ -637,8 +663,11 @@ async function simulateEnds(seed: number, fault?: EndFault, script: readonly End
           continue;
         }
         if (fault === "drop-held-retry" && last?.status === "reported") { last.status = "stopped"; deliveryInternals(service).save(record as DeliveryStored); }
+        if (fault === "mark-unread-report" && unanswered && last?.report) { record.deliveryAttempt!.waiting = true; deliveryInternals(service).save(record as DeliveryStored); }
+        if (fault === "report-every-reading" && last?.report) heldReports.delete(last.report);
         if (random.chance(0.3)) await reopen();
         if (held) setGate(held - 1);
+        if (unanswered !== undefined) setLinear(unanswered ? unanswered - 1 : !fault && replies.chance(0.3) ? replies.int(3, 6) : 0);
         continue;
       }
       const paused = record.run.status === "paused";
@@ -728,7 +757,9 @@ test("a delivery agent that ends without a report waits for the owner, who can f
   if (process.env.TEAM_SIM_SEED !== undefined) return;
   for (const name of endFloors) assert.ok((endCounts[name] ?? 0) > 0, `${name} never ran: the delivery end corpus stopped producing it`);
 });
-for (const [fault, invariant, seedValue, script, stop, gated] of [
+for (const [fault, invariant, seedValue, script, stop, gated, unanswered] of [
+  ["mark-unread-report", "unread-report", 1, ["inspection"], undefined, true, 2],
+  ["report-every-reading", "one-report", 1, ["inspection"], undefined, true],
   ["ignore-closed-gate", "closed-gate", 1, ["inspection"], undefined, true],
   ["drop-held-retry", "held-retry", 1, ["inspection"], undefined, true],
   ["lose-stopped-wait", "stopped-wait", 1, ["inspection"], undefined, "pause"],
@@ -747,9 +778,9 @@ for (const [fault, invariant, seedValue, script, stop, gated] of [
   ["skip-journal", "finished-pause", 1, ["report"], "pause"],
   ["save-late-report", "unchanged-record", 1, ["report"], "pause"],
   ["ignore-incomplete-journal", "incomplete-journal", 1, ["blocked"], "pause"],
-] as const satisfies readonly (readonly [EndFault, string, number, readonly End[], Stop?, (true | Stop)?])[]) {
+] as const satisfies readonly (readonly [EndFault, string, number, readonly End[], Stop?, (true | Stop)?, number?])[]) {
   test(`delivery end simulator catches ${fault} through ${invariant}`, { timeout: 60000, skip: process.env.TEAM_SIM_SEED !== undefined }, async () => {
-    await simulateEnds(seedValue, "none", script, stop, gated);
-    await assert.rejects(simulateEnds(seedValue, fault, script, stop, gated), new RegExp(`seed=${seedValue} step=\\d+ invariant=${invariant}`));
+    await simulateEnds(seedValue, "none", script, stop, gated, unanswered);
+    await assert.rejects(simulateEnds(seedValue, fault, script, stop, gated, unanswered), new RegExp(`seed=${seedValue} step=\\d+ invariant=${invariant}`));
   });
 }

@@ -10,7 +10,7 @@ import test, { type TestContext } from "node:test";
 import { Notifier } from "../packages/host/src/notifier.js";
 import { PushStore, type PushMessage } from "../packages/host/src/push.js";
 import { SpriteAlertFeed } from "../packages/host/src/sprites/alerts.js";
-import { HttpSpritesApi, retrySprite, retrySpriteRead, SpritesHttpError } from "../packages/host/src/sprites/api.js";
+import { HttpSpritesApi, passingReadFailure, retrySprite, retrySpriteRead, SpritesHttpError } from "../packages/host/src/sprites/api.js";
 import { SpriteBudget, sealedSpendFloor } from "../packages/host/src/sprites/budget.js";
 import { spritesConfigSchema } from "../packages/host/src/sprites/config.js";
 import { SpriteLedger } from "../packages/host/src/sprites/ledger.js";
@@ -140,6 +140,20 @@ test("the API refuses redirects, malformed or failed responses and streams witho
   await assert.rejects(api.checkpoint("image", "base"), safe);
   await assert.rejects(api.forkSprite("image", "base", { name: "copy" }), safe);
   await assert.rejects(api.setConnectorToken("conn_test", secret), safe);
+});
+
+test("only a lost connection, HTTP 429 and a server error are passing read failures", async t => {
+  const api = await serve(t, (_req, res, url) => {
+    const fault = url.pathname.split("/")[3]!;
+    if (fault === "refused") res.destroy();
+    else if (fault === "cut") { res.writeHead(200, { "Content-Length": "100" }); res.write("{"); setTimeout(() => res.destroy(), 20); }
+    else if (fault === "malformed") res.end("{");
+    else res.writeHead(Number(fault)).end();
+  });
+  const passing: Record<string, boolean> = { refused: true, cut: true, 429: true, 500: true, 503: true, malformed: false, 400: false, 403: false, 409: false };
+  for (const [fault, expected] of Object.entries(passing))
+    for (const read of [() => api.getSprite(fault), () => api.exec(fault, { argv: ["true"] })])
+      await assert.rejects(read(), (error: unknown) => passingReadFailure(error) === expected, fault);
 });
 
 const usageBucket = {

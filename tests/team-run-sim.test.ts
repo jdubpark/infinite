@@ -53,9 +53,19 @@ test("team run requests keep their invariants across host stops", async t => {
   }
 });
 
+test("a restart leaves the blocked run of a goal or a mission as it was", async t => {
+  const counts: Counts = {}, violation = await sweep(SEEDS, counts, { start: "refused" });
+  if (violation) throw violation;
+  t.diagnostic(`blocked runs with an owner: ${JSON.stringify(Object.fromEntries(sortedCounts(counts)))}`);
+  if (DEFAULT_CORPUS) for (const [owner, floor] of [["goal", 50], ["mission", 35]] as const)
+    assert.ok((counts[`kept:${owner}`] ?? 0) >= floor, `a start found the blocked run of a ${owner} ${counts[`kept:${owner}`] ?? 0} times, under its floor of ${floor}`);
+});
+
 type Stored = { run: TeamRun; receipts: Record<string, string>; checkHead?: string; halt?: string };
 type Body = { requestId: string; revision: number };
 type Private = {
+  records: Map<string, Stored>;
+  admitBlockedDeliveryRecovery(stored: Stored): void;
   activity: { snapshots: Map<string, unknown> };
   admit(stored: Stored, operation: string, body: Body): string | undefined;
   replay(stored: Stored, operation: string, body: Body): boolean;
@@ -171,6 +181,11 @@ const MUTATIONS: readonly Mutation[] = [
     variant: patchReplay(() => (stored, _operation, body) => Boolean(stored.receipts[body.requestId])) },
   { name: "admission ignores the revision a request names", invariant: "I7", kind: "source",
     variant: patchAdmit((_host, admit) => (stored, operation, body) => admit(stored, operation, { ...body, revision: stored.run.revision })) },
+  { name: "a start queues a blocked delivery again without asking for the run's owner (INF-796)", invariant: "I8", kind: "source",
+    variant: { start: "refused", patch: service => {
+      const host = internals(service);
+      for (const stored of host.records.values()) host.admitBlockedDeliveryRecovery(stored);
+    } } },
 ];
 
 for (const mutation of MUTATIONS) {

@@ -13,6 +13,7 @@ import { TeamError } from "../../packages/host/src/team-workspace.js";
 import { memberStallReason, TeamService } from "../../packages/host/src/teams.js";
 import { unseal } from "../../packages/host/src/vault.js";
 import { bump, type Counts, type Rand, rand } from "../outcome-sim-script.js";
+import { limitLineup } from "../team-fixture.js";
 import { schedulerFixture } from "./team-scheduler.js";
 
 export class Violation extends Error {}
@@ -22,7 +23,7 @@ export type Kind = "pause" | "resume" | "cancel" | "steer" | "revoke" | "answer"
 const KINDS: readonly Kind[] = ["pause", "resume", "cancel", "steer", "revoke", "answer", "continue"];
 type Body = { requestId: string; revision: number; text?: string };
 type Request = { kind: Kind; body: Body; decisionId?: string };
-type Saved = { run: TeamRun; receipts: Record<string, SealedReceiptEntry>; halt?: string };
+type Saved = { run: TeamRun; receipts: Record<string, SealedReceiptEntry>; halt?: string; deliveryAttempt?: object };
 type Fixture = ReturnType<typeof schedulerFixture>;
 
 const EVENT: Record<Kind, string> = {
@@ -100,7 +101,7 @@ function difference(want: Projection, got: Projection): string {
     .map(key => `${key} is ${JSON.stringify(got[key])}, the model has ${JSON.stringify(want[key])}`).join("; ");
 }
 
-type Start = "working" | "paused" | "stalled" | "waiting" | "continuable";
+type Start = "working" | "paused" | "stalled" | "waiting" | "continuable" | "refused";
 const STARTS: readonly Start[] = ["working", "paused", "stalled", "waiting", "continuable"];
 type Step =
   | { do: "request"; kind: Kind; stale: boolean; stopAt: number; again: boolean; settle: boolean; requestId: string; text?: string; decision: "open" | "unknown" }
@@ -108,7 +109,7 @@ type Step =
   | { do: "conflict"; pick: number; kind: Kind; text: string }
   | { do: "pass"; stopAt: number }
   | { do: "restart" };
-type Script = { start: Start; delegated: boolean; ids: readonly string[]; steps: Step[] };
+type Script = { start: Start; owner: "goal" | "mission"; delegated: boolean; ids: readonly string[]; steps: Step[] };
 
 function weighted<T>(r: Rand, table: readonly (readonly [number, T])[]): T {
   let roll = r.next() * table.reduce((sum, [weight]) => sum + weight, 0);
@@ -132,11 +133,11 @@ const KIND_WEIGHTS: Record<Start, readonly (readonly [number, Kind])[]> = {
   stalled: [[10, "pause"], [25, "resume"], [5, "cancel"], [15, "steer"], [10, "revoke"], [3, "answer"], [5, "continue"]],
   waiting: [[10, "pause"], [8, "resume"], [4, "cancel"], [10, "steer"], [8, "revoke"], [35, "answer"], [3, "continue"]],
   continuable: [[8, "pause"], [10, "resume"], [4, "cancel"], [8, "steer"], [12, "revoke"], [3, "answer"], [35, "continue"]],
+  refused: [[10, "pause"], [10, "resume"], [5, "cancel"], [10, "steer"], [15, "revoke"], [3, "answer"], [5, "continue"]],
 };
 
-function script(seed: number): Script {
+function script(seed: number, start = STARTS[seed % STARTS.length]!): Script {
   const r = rand(seed);
-  const start = STARTS[seed % STARTS.length]!;
   const delegated = r.chance(start === "continuable" ? 0.3 : 0.6);
   const ids = [uuid(r), uuid(r), uuid(r), uuid(r)];
   const kinds = KIND_WEIGHTS[start];
@@ -154,7 +155,7 @@ function script(seed: number): Script {
     else if (what === "pass") steps.push({ do: "pass", stopAt: r.chance(0.5) ? 1 : 0 });
     else steps.push({ do: "restart" });
   }
-  return { start, delegated, ids, steps };
+  return { start, owner: seed % 2 ? "goal" : "mission", delegated, ids, steps };
 }
 
 function describe(step: Step): string {
@@ -191,12 +192,21 @@ function setup(f: Fixture, s: Script): Model {
       evidenceHash: permissionEvidenceHash(prompt), prompt, option: 0, authorityHash: permissionAuthorityHash(run.permissions, []),
       expiresAt: "2099-01-01T00:00:00.000Z", answerRequestId, coordinatorMemberId, status: "approved" }];
   }
-  f.writeTeam();
+  if (s.start === "refused") {
+    const policy = { mode: "pr" as const, repository: "example/app", baseBranch: "main" }, head = run.baseCommit;
+    f.config.projects[0]!.team = { checks: [], delivery: policy };
+    Object.assign(run, { status: "blocked", reason: "The provider refused the publication.", headCommit: head, delivery: policy, lineup: structuredClone(limitLineup),
+      review: { verdict: "approved", summary: "Reviewed the head.", revision: 1 } } satisfies Partial<TeamRun>);
+    Object.assign(pm, { role: "delivery", report: { kind: "blocked", summary: "The provider refused the publication." } } satisfies Partial<TeamRun["members"][number]>);
+    if (s.owner === "mission") run.missionId = decisionId;
+    else run.goal = { id: decisionId, revision: 1, cycle: 1, successCriteria: "The summary is better.", nonGoals: [], allowedPaths: ["."], evidence: [], previousWork: [], deadlineAt: "2099-01-01T00:00:00.000Z", maxMembers: 24 };
+    f.writeTeam({ checkHead: head, deliveryAttempt: { memberId: pm.memberId, revision: 1, headCommit: head } });
+  } else f.writeTeam();
   return { status: run.status, revision: 1, halted: false, steering: [], answers: {}, revoked: false, continued: 0, events, acked: {},
     replannable: s.start === "stalled" };
 }
 
-export type Variant = { patch?: (service: TeamService) => void; stop?: "clean" | "torn" | "lost"; world?: { now: () => number; processes: HostProcesses } };
+export type Variant = { patch?: (service: TeamService) => void; stop?: "clean" | "torn" | "lost"; start?: Start; world?: { now: () => number; processes: HostProcesses } };
 type Outcome<T> = { value?: T; error?: unknown; writes: Saved[]; stopped: boolean };
 type Life = { stopped: boolean; label: string };
 
@@ -219,6 +229,7 @@ export class Host {
   private life: Life = { stopped: false, label: "open" };
   private before?: Buffer;
   private unblock?: () => void;
+  private opened?: Buffer;
   private atStop?: Map<string, Buffer>;
   private readonly file: string;
   private readonly skip: ReadonlySet<string>;
@@ -246,11 +257,13 @@ export class Host {
     } });
   }
 
+  lastOpened(): Saved { return this.read(this.opened); }
+
   open(): Saved[] {
     this.writes = [];
     const life: Life = { stopped: false, label: this.label };
     this.life = life;
-    let previous = this.bytes();
+    let previous = this.opened = this.bytes();
     const entries = { retryable: () => false, held: () => false, unread: () => false, mirror: () => {
       const current = this.bytes();
       if (current.equals(previous)) return true;
@@ -334,7 +347,9 @@ class Sim {
   async run(s: Script) {
     this.model = setup(this.f, s);
     this.durableCheck(this.host.read(), "the starting record");
-    this.durableChecks(this.host.open(), "the first open");
+    const writes = this.host.open();
+    this.ownerCheck();
+    this.durableChecks(writes, "the first open");
     this.effect(this.host.read(), "I3");
     for (const [index, step] of s.steps.entries()) {
       this.where = `step ${index + 1} (${describe(step)})`;
@@ -344,6 +359,16 @@ class Sim {
       else if (step.do === "pass") await this.pass(step.stopAt);
       else await this.restart();
     }
+  }
+
+  private ownerCheck() {
+    const before = this.host.lastOpened(), { run } = before;
+    if (run.status !== "blocked" || !run.goal && !run.missionId) return;
+    const kept = ({ run: { status, revision, reason, blockCode, recovery, deliveryRecovery, members }, halt, deliveryAttempt }: Saved) =>
+      ({ status, revision, reason, blockCode, recovery, deliveryRecovery, halt, deliveryAttempt, members: members.map(member => [member.memberId, member.status, member.report]) });
+    const want = kept(before), got = kept(this.host.read());
+    if (!isDeepStrictEqual(want, got)) this.fail("I8", `opening the service changed the blocked run of a ${run.goal ? "goal" : "mission"} from ${JSON.stringify(want)} to ${JSON.stringify(got)}`);
+    bump(this.counts, `kept:${run.goal ? "goal" : "mission"}`);
   }
 
   private durableCheck(saved: Saved, what: string) {
@@ -501,6 +526,7 @@ class Sim {
   private async reopen(): Promise<Saved> {
     let writes: Saved[];
     try { writes = await this.host.restart(); } catch (error) { this.fail("I3", `the record does not load after the stop (${code(error)})`); }
+    this.ownerCheck();
     this.durableChecks(writes, "the reopened service");
     let saved: Saved;
     try { saved = this.host.read(); } catch (error) { this.fail("I3", `the record does not load after the stop (${code(error)})`); }
@@ -510,7 +536,7 @@ class Sim {
 }
 
 export async function simulate(seed: number, counts: Counts, variant: Variant = {}): Promise<void> {
-  const s = script(seed);
+  const s = script(seed, variant.start);
   bump(counts, `start:${s.start}${s.delegated ? ":delegated" : ""}`);
   let f: Fixture | undefined, host: Host | undefined;
   try {

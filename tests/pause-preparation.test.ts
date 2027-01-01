@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runInTheWay } from "../packages/host/src/check-correction.js";
 import { GoalService } from "../packages/host/src/goals.js";
@@ -20,9 +20,16 @@ type Saved = { halt?: string; pending?: Operation; run: { blockCode?: string } }
 type Fixture = ReturnType<typeof schedulerFixture>;
 
 const POSIX = { timeout: 120_000, skip: process.platform === "win32" && "process groups are POSIX" };
-const HOLD = "process.on('SIGTERM', () => {}); setTimeout(() => {}, 120000);";
-const hangingSetup = (file: string, hangs: number) => ({ command: process.execPath,
-  args: ["-e", `const fs = require("node:fs"); fs.appendFileSync(process.argv[1], "x"); if (fs.readFileSync(process.argv[1], "utf8").length === ${hangs}) { ${HOLD} }`, file] });
+const HOLD_OUTPUT = `const { existsSync, writeFileSync } = require("node:fs"), file = process.argv[1]; writeFileSync(file + ".held", "");
+setInterval(() => { if (existsSync(file + ".release") || !existsSync(file)) process.exit(0); }, 50);`;
+const hangingSetup = (file: string, hangs: number) => ({ command: process.execPath, args: ["-e", `const { appendFileSync, readFileSync } = require("node:fs"), file = process.argv[1];
+appendFileSync(file, "x");
+if (readFileSync(file, "utf8").length === ${hangs}) {
+  require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(HOLD_OUTPUT)}, file], { detached: true, stdio: ["ignore", "inherit", "inherit"] }).unref();
+  setTimeout(() => {}, 120000);
+}`, file] });
+const held = (starts: string) => until(() => existsSync(`${starts}.held`), Boolean, "the agent's setup that holds its output", 30_000);
+const release = (starts: string) => writeFileSync(`${starts}.release`, "");
 const refusalOf = (action: Promise<unknown>) => action.then(() => "accepted", (error: unknown) => {
   if (error instanceof TeamError) return `${error.code}: ${error.message}`;
   throw error;
@@ -45,12 +52,13 @@ async function preparing(census?: () => CensusResult) {
   f.config.projects[0]!.team = { checks: [{ command: process.execPath, args: ["-e", "0"] }], setup: hangingSetup(starts, 2) } as Project["team"];
   let services = open(f, processes);
   const { id } = await services.goals.create(finite({ maxMinutes: 60 }));
-  await until(() => existsSync(starts) && readFileSync(starts, "utf8").length, length => length === 2, "the first agent's setup", 30_000);
+  await held(starts);
   const run = services.goals.get(id).activeTeamId!;
   const saved = () => f.readRecord<Saved>("team", run);
   const h = { run, saved, goal: () => services.goals.get(id), team: () => services.teams.get(run),
     get teams() { return services.teams; }, get goals() { return services.goals; },
     act: () => ({ requestId: randomUUID(), revision: services.goals.get(id).revision }),
+    release: () => release(starts),
     paused: () => until(() => services.teams.get(run).status, status => status === "paused", "the paused run"),
     settled: () => until(saved, record => !record.pending && !record.halt, "the settled pause", 30_000),
     async resumed() {
@@ -79,6 +87,7 @@ test(`a goal goes on after a ${how} while an agent of its run is prepared (INF-7
       await h.restart();
       assert.deepEqual([h.team().status, h.saved().pending?.failure?.code, h.team().blockCode], ["paused", "preparation-interrupted", undefined]);
     }
+    h.release();
     await h.settled();
     assert.deepEqual([h.team().status, h.team().blockCode, h.team().reason], ["paused", undefined, how === "halt" ? "Halted by the owner." : undefined],
       "a stopped setup is not shown as a failed one");
@@ -94,7 +103,8 @@ test("a goal's resume that arrives while the stopped setup still ends waits for 
     await h.goals.pause(h.goal().id, h.act());
     await h.paused();
     await h.goals.resume(h.goal().id, h.act());
-    assert.deepEqual([h.saved().pending?.kind, h.saved().pending?.failure], ["member", undefined], "the setup still runs when the resume arrives");
+    assert.deepEqual([h.saved().pending?.kind, h.saved().pending?.failure], ["member", undefined], "the stopped setup has not ended when the resume arrives");
+    h.release();
     await h.resumed();
   } finally { await h.close(); }
 });
@@ -106,6 +116,7 @@ test(`a paused goal${restarted ? " after a host restart" : ""} names the owner's
     await h.goals.pause(h.goal().id, h.act());
     await h.paused();
     if (restarted) await h.restart();
+    h.release();
     await until(h.saved, record => Boolean(record.pending?.failure) && !record.halt, "the stopped setup", 30_000);
     assert.match(h.team().reason ?? "", /`infinite team processes-ended RUN_ID`/, "the paused run names the statement before anyone tries to resume it");
     await h.goals.resume(h.goal().id, h.act());
@@ -126,9 +137,10 @@ async function stoppedDelivery(earlier: boolean) {
     h.run.members = h.run.members.filter(member => member !== h.member);
   }
   prepare(h.stored, "delivery", undefined, "Deliver the reviewed head.");
-  await until(() => existsSync(starts), Boolean, "the delivery agent's setup", 30_000);
+  await held(starts);
   const agents = h.run.members.length;
   await h.teams.pause(h.id, { requestId: randomUUID(), revision: 1 });
+  release(starts);
   await until(() => internals.commands.has(h.id), running => !running, "the stopped setup", 30_000);
   for (let pass = 0; pass < 20 && (h.stored.pending || h.stored.halt); pass++) await internals.step(h.stored);
   assert.deepEqual([h.run.status, h.stored.pending, h.stored.halt, h.run.members.length], ["paused", undefined, undefined, agents], h.run.reason);

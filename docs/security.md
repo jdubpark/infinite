@@ -1094,8 +1094,10 @@ Limits that remain:
   request past that limit is not read. It stays with the owner without a class
   name, and no model sees it. In a headless session such a call is denied. The
   check before the tool runs sends the owner no push notification for it. A call
-  that is denied only at the decision hook can send one, without a class. The
-  limit does not count how long the file system takes. One reading of a request
+  that is denied only at the decision hook can send one, without a class. When
+  the check before the tool runs has found a class and a later part of the
+  reading passes the limit, the call is denied and the owner gets a notification
+  with that class. The limit does not count how long the file system takes. One reading of a request
   that names directories of 2,000 levels, made by an earlier command, can take
   about four seconds.
 - The host does not work out where a here-document ends. When the text of a

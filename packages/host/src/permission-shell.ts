@@ -678,6 +678,7 @@ export function resolveWord(word: string, cwd: string | undefined, real?: PathRe
   if (home) {
     const rest = word.slice(home[0].length);
     if (rest.includes("$") || rest.includes("`")) return undefined;
+    real?.(`~${rest}`);
     return `~${posix.normalize(`/${rest}`).replace(/\/$/, "")}`;
   }
   if (word.includes("$") || word.includes("`")) return undefined;

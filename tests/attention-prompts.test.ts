@@ -242,6 +242,28 @@ for (const [border, ...rows] of [
   }
 });
 
+test("a yes-or-no question in the last row wins over a dialog that is still shown above it", () => {
+  const codex = ["  Would you like to run the following command?", "", "  $ npm run check", "", "› 1. Yes, proceed (y)", "  2. No, and tell Codex what to do differently (esc)", "", "  Press enter to confirm or esc to cancel"];
+  for (const [provider, above] of [["claude", screen("claude-permission")], ["claude", screen("claude-trust")], ["codex", codex]] as const) {
+    assert.equal(detectPrompt([...above], provider)?.kind, "permission");
+    const prompt = detectPrompt([...above, "", "Overwrite the lockfile? [Y/n]"], provider);
+    assert.deepEqual([prompt?.kind, prompt?.title], ["yes-no", "Overwrite the lockfile? [Y/n]"]);
+  }
+});
+
+test("a menu whose text ends with [y/n] is never a yes-or-no question, also while its last rows are missing", () => {
+  const footer = ["", "Enter to confirm · Esc to cancel"];
+  for (const [first, rows] of [
+    [1, ["Overwrite the lockfile? [y/n]", "❯ 1. Yes", "  2. No", ...footer]],
+    [2, ["Answer with [y/n]", "Do you want to proceed?", "❯ 1. Yes", "  2. No", ...footer]],
+    [1, ["Do you want to proceed?", "❯ 1. Yes [y/n]", "  2. No", ...footer]],
+    [1, ["Do you want to proceed?", "❯ 1. Yes, and answer the next question", "     with [y/n]", "  2. No, and answer the next question", "     with [y/n]", ...footer]],
+  ] as const) {
+    assert.equal(detectPrompt([...rows], "claude")?.options.length, 2, rows[0]);
+    for (let end = first + 1; end < rows.length; end++) assert.notEqual(detectPrompt(rows.slice(0, end), "claude")?.kind, "yes-no", rows.slice(0, end).join("\n"));
+  }
+});
+
 test("question with multi-select footer", () => {
   const lines = ["Which checks should run?", "❯ 1. Lint", "  2. Tests", "  3. Chat about this", "Enter to confirm, a to select all, n to select none"];
   const p = detectPrompt(lines, "claude");
@@ -384,6 +406,10 @@ test("the trust dialog's identity keeps the spaces in a folder name and survives
   const moved = trust("/srv/my  app", line => line === "❯ No, exit" ? "  No, exit" : line === "  Yes, I trust this folder" ? "❯ Yes, I trust this folder" : line);
   assert.deepEqual([first.highlighted, moved.highlighted], [0, 1]);
   assert.equal(moved.fingerprint, first.fingerprint);
+  for (const marker of [" ", "❯"]) {
+    const unclear = trust("/srv/my  app", line => line.replace(/^(?:❯|  )(?= ?(?:No, exit|Yes, I trust))/, marker === " " ? "  " : "❯ "));
+    assert.deepEqual([unclear.highlighted, unclear.fingerprint], [undefined, first.fingerprint], `both rows start with "${marker}"`);
+  }
   assert.notEqual(trust("/srv/my app").fingerprint, first.fingerprint);
   const ask = (...choices: string[]) => detectPrompt(["Quick safety check: Is this a project you created or one you trust?", "/srv/project", "", ...choices], "claude")!;
   const plain = ask("❯ No, exit", "  Yes, I trust this folder"), numbered = ask("❯ 1. No, exit", "  2. Yes, I trust this folder");

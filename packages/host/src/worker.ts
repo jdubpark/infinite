@@ -727,7 +727,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     : teamRequest.choice === "accept" ? agentAcceptOption(prompt) : oneShotPermissionOption(prompt);
   const showsReviewed = (now: ReturnType<typeof screenPrompt>) => Boolean(teamRequest && now &&
     hashOf(now.fingerprint) === prompt.hash && now.title === prompt.title && now.detail === prompt.detail &&
-    (prompt.tool || now.pinned) && now.options.some(option => option.index === teamRequest.option && delegatedRoles.includes(option.role)));
+    now.pinned && now.options.some(option => option.index === teamRequest.option && delegatedRoles.includes(option.role)));
   if (teamRequest && (teamRequest.promptId !== prompt.id || teamRequest.promptHash !== prompt.hash ||
       teamRequest.evidenceHash !== permissionEvidenceHash(prompt) ||
       delegatedOption !== teamRequest.option || !showsReviewed(current)))
@@ -737,6 +737,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
   if (request.option !== undefined && !current.options.some(option => option.index === request.option))
     throw new Refusal("invalid-option");
   const yesNo = current.kind === "yes-no";
+  if (!yesNo && current.highlighted === undefined) throw new Refusal("prompt-changed");
   if (teamRequest && yesNo) throw new Refusal("unsupported");
   const feedback = current.options.find(
     (o) => o.role === "reject-with-feedback",
@@ -841,7 +842,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
         beforeWrite();
         const now = unchanged();
         if (!now) break;
-        if (now.highlighted === undefined || now.highlighted === chosen.index) {
+        if (now.highlighted === chosen.index) {
           onTarget = true;
           break;
         }
@@ -1001,7 +1002,7 @@ async function answerSessionPermission(request: SessionPermissionAnswerRequest):
   if (text !== undefined && (role !== "reject" || !rejectTakesText(prompt, request.option))) throw new Refusal("text-not-accepted");
   const showsReviewed = (now: ReturnType<typeof screenPrompt>) => Boolean(now &&
     hashOf(now.fingerprint) === prompt.hash && now.title === prompt.title && now.detail === prompt.detail &&
-    (prompt.tool || now.pinned) && !now.multiSelect && (text === undefined || now.acceptsText) &&
+    now.pinned && !now.multiSelect && (text === undefined || now.acceptsText) &&
     now.options.some(option => option.index === request.option && (role === "accept" ? option.role === "accept"
       : text !== undefined ? option.role === "reject-with-feedback" : option.role === "reject" || option.role === "reject-with-feedback")));
   const current = screenPrompt();
@@ -1041,7 +1042,7 @@ async function answerSessionPermission(request: SessionPermissionAnswerRequest):
       beforeWrite();
       const now = unchanged();
       if (!now) break;
-      if (now.highlighted === undefined || now.highlighted === chosen.index) { onTarget = true; break; }
+      if (now.highlighted === chosen.index) { onTarget = true; break; }
       if (Date.now() >= until) break;
     }
     if (onTarget) { beforeWrite(); pty!.write("\r"); }

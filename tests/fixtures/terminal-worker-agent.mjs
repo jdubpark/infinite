@@ -18,12 +18,12 @@ let turning = false;
 const drawQueued = () => process.stdout.write("\x1b[2J\x1b[H" + queued[0].map(row => /^[› ] \d\. /.test(row) ? (row[2] === String(queueMarker + 1) ? "›" : " ") + row.slice(1) : row).join("\r\n") + "\r\n");
 process.on("SIGUSR2", () => fetch(process.env.INFINITE_HOOK_URL + "/claude", {
   method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + process.env.INFINITE_HOOK_TOKEN },
-  body: JSON.stringify({ hook_event_name: "PermissionRequest", session_id: "fixture-native-session", tool_name: "Bash", tool_input: { command: "rm -rf build" } }),
+  body: JSON.stringify({ hook_event_name: "PermissionRequest", session_id: "fixture-native-session", tool_name: "Bash", tool_input: { command: late?.command ?? "rm -rf build" } }),
 }));
 process.stdin.on("data", data => {
   if (queued) {
     if (queued.length === 1 || turning) process.stdout.write("QUEUE GOT " + JSON.stringify(data) + "\r\n");
-    else if (late && data === late.key) { turning = true; setTimeout(() => { turning = false; queued.shift(); drawQueued(); }, late.ms); }
+    else if (late && data === late.key) { turning = true; setTimeout(() => { turning = false; queued.shift(); queueMarker = late.marker ?? queueMarker; drawQueued(); }, late.ms); }
     else if (late) { if (late.echo) queued[0] = [...queued[0].slice(0, -1), queued[0].at(-1) + " " + data]; drawQueued(); }
     else if (data === "\x1b[B") { queueMarker = 1; drawQueued(); }
     else if (data === "\r" || data === "y") { queued.shift(); queueMarker = 0; drawQueued(); }

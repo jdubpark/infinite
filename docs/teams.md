@@ -1848,12 +1848,17 @@ halt, it continues the wait at the same revision, and the host counts the retry 
 If the run is tracked in Linear, a due retry also waits until Linear has confirmed the
 issue. When Linear does not answer, the run shows "New work waits for Linear tracking:".
 
-One pause ends this automatic retry. The gate can close again after the host queued the
+Two pauses end this automatic retry. The gate can close again after the host queued the
 next agent and before that agent started. The agent then stays queued until the gate
 opens. If the owner or a halt pauses the run at that time, the host stops the queued
 agent and refuses the resume. For a standalone run,
 `infinite team reconcile-delivery TEAM_ID "TEXT"` starts another agent. A run that belongs
 to a goal, a mission, or a handoff can only be cancelled.
+
+The other pause comes before the wait starts. When a delivery agent reports blocked, the
+host first stops that agent, which takes about half a second. If the owner or a halt
+pauses the run during that time, the run can only be cancelled, because the host has
+already recorded the agent's report.
 
 When the configured base moved, the coordinator submits a structured
 `delivery-reconciliation` report naming the reviewed head, repository, branch,

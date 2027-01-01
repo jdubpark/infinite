@@ -291,7 +291,7 @@ tailscale serve --bg http://127.0.0.1:4780
 tailscale serve status
 ```
 
-Use **Serve**, not Funnel. Verify the HTTPS hostname matches `origin`. The systemd unit requires a storage mount and runtime key and deliberately does not auto-create a new key after reboot. API restart keeps workers; host reboot does not. The unit uses RAM-backed `/tmp` and `/var/tmp`, disables core dumps, and applies initial CPU, memory, and task ceilings. The sudoers policy disables command-argument logging for `infinite-host` because those arguments can contain prompts. Validate these controls on the target OS. [Tailscale Serve reference](https://tailscale.com/docs/reference/tailscale-cli/serve).
+Use **Serve**, not Funnel. Verify the HTTPS hostname matches `origin`. The systemd unit requires a storage mount and runtime key and deliberately does not auto-create a new key after reboot. API restart keeps workers; host reboot does not. Restart the API only when no team run is active, because a restart while the host prepares an agent or runs a check blocks that run. The unit uses RAM-backed `/tmp` and `/var/tmp`, disables core dumps, and applies initial CPU, memory, and task ceilings. The sudoers policy disables command-argument logging for `infinite-host` because those arguments can contain prompts. Validate these controls on the target OS. [Tailscale Serve reference](https://tailscale.com/docs/reference/tailscale-cli/serve).
 
 ## pnpm store and agent temporary files
 

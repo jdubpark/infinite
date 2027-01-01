@@ -135,7 +135,7 @@ export class TeamRecovery {
     }
     return "unread" as const;
   }
-  reconcileDelivery(id: string, input: TeamDeliveryReconcile, forGoal = false) {
+  reconcileDelivery(id: string, input: TeamDeliveryReconcile, goal?: "check" | "send") {
     const body: TeamDeliveryReconcile = teamDeliveryReconcileSchema.parse(input);
     return this.host.confirmed(id).then(() => this.host.enqueue(id, async () => {
       const stored = this.host.record(id), run = stored.run;
@@ -164,7 +164,7 @@ export class TeamRecovery {
         throw new TeamError(409, "delivery-reconciliation-head-changed", "The attestation must name the current reviewed head.");
       const unreported = run.members.some(member => member.memberId === stored.deliveryAttempt?.memberId && !member.report);
       if (run.status !== "blocked" && (run.status !== "paused" || stored.ownerHalt?.haltId || !unreported) || !stored.prepared || this.host.commands.has(id) || stored.halt) throw unavailable();
-      if (run.goal && !(forGoal && run.status === "paused") || run.missionId || run.handoff)
+      if (run.goal && !(goal && run.status === "paused") || run.missionId || run.handoff)
         throw new TeamError(409, "delivery-reconciliation-unavailable", "Only standalone teams can reconcile a delivery attempt.");
       if (run.stopReason || run.members.length >= 60)
         throw new TeamError(409, "team-stopped-at-limit", "The team reached its execution limit and cannot retry delivery.");
@@ -222,6 +222,7 @@ export class TeamRecovery {
       await assertMemberReadOnly(previous.cwd, head, this.host.config.teams?.commandPrefix);
       if (this.host.publicationGate(stored, "delivery")) throw new TeamError(409, "delivery-reconciliation-unavailable", "The host's audit gate holds every delivery at the moment, so the host started no delivery agent. See `infinite audit status`, and repeat the request when the gate is open.");
 
+      if (goal === "check") return this.host.view(stored);
       const priorRun = structuredClone(run);
       const priorReceipts = { ...stored.receipts };
       if (!this.host.mutation(stored, "reconcile-delivery", body)) return this.host.view(stored);

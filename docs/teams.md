@@ -1982,17 +1982,22 @@ goal stays paused, and a resume without text is refused with
 `delivery-reconciliation-required` and changes nothing. The release of a halt
 reports the goal as refused. The goal's reason names the command:
 `infinite goal resume GOAL_ID "TEXT"`. The text records what you found on GitHub.
-The host then starts another delivery agent under the conditions of this section,
-and the goal runs again only after the run accepted the request. The reason names
-only `infinite goal cancel GOAL_ID` when no other agent can start: the delivery
-agent had already reported, the run is at its member limit, it belongs to an
-optimization relay, or it is blocked or cancelled. It is also the only way on after a
-pause or a host stop that interrupted the preparation of the new agent. While the goal
+The host checks the conditions of this section first and refuses a text that the run
+would not take. It then saves the goal as running with your text, and after that it
+gives the text to the run, which starts another delivery agent. A pause, a halt or a
+cancel that comes before the run has the text stops it, and no agent starts. If the
+run refuses the text after all, the goal is paused again and shows the run's reason.
+If the host stops after the goal was saved, it gives the same text to the run after
+the start, and the run starts one agent for it. If the host stops while that agent is
+prepared, the run and its goal are blocked.
+
+The goal's reason names only `infinite goal cancel GOAL_ID` when no other agent can
+start: the delivery agent had already reported, the run is at its member limit, it
+belongs to an optimization relay, or it is blocked or cancelled. It is also the only
+way on after a pause that interrupted the preparation of the new agent. While the goal
 is paused, it keeps such a run and starts no other cycle. The new agent has the same
 bounded automatic retries as the delivery of a standalone run. A resume with text is
-refused when no delivery waits for it. If the host stops after the run accepted the
-text and before the goal was saved, the goal can still show as paused while its run
-delivers. Resume it without text.
+refused when no delivery waits for it.
 
 The route also refuses a run whose ended agent left changes in its clone. The
 refusal names the changed paths, or both commits when the checkout moved. Read the

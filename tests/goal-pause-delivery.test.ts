@@ -55,6 +55,7 @@ async function prepared(h: Harness) {
   await h.teams.idle();
 }
 async function goesOn(h: Harness) {
+  await h.step();
   await prepared(h);
   await h.step();
   await h.step();
@@ -128,29 +129,6 @@ test("a goal whose delivery cannot go on names only the cancel, and the cancel e
   } finally { await h.close(); }
 });
 
-for (const again of ["without text", "with the same request"] as const)
-test(`a goal that a host stop left paused after its run took the owner's text goes on when the owner resumes it ${again}`, { timeout: 120_000 }, async () => {
-  const h = await record("finite"), requestId = randomUUID(), goals = h.goals as unknown as { save(stored: unknown): void }, save = goals.save;
-  try {
-    await h.goals.pause(h.id, h.act());
-    await stopped(h);
-    await h.step();
-    h.run.lastActivityAt = ago(3);
-    const before = structuredClone(h.goal());
-    goals.save = () => { throw new Error("The host stopped before this save."); };
-    await assert.rejects(h.goals.resume(h.id, { ...h.act({ text: TEXT }), requestId }), /The host stopped before this save/);
-    goals.save = save;
-    assert.deepEqual([h.goal(), h.run.status], [before, "delivering"]);
-    if (again === "without text") {
-      await prepared(h);
-      await refused(h, NO_TEXT, { text: TEXT });
-    }
-    assert.equal(await resume(h, again === "without text" ? {} : { text: TEXT, requestId }), "accepted");
-    assert.equal(h.held().control, undefined, "the run is not paused, so it gets no resume");
-    await goesOn(h);
-  } finally { await h.close(); }
-});
-
 test("a goal paused outside a delivery refuses text and resumes without it", { timeout: 60_000 }, async () => {
   const h = await record("finite");
   try {
@@ -178,66 +156,102 @@ test("a paused goal keeps a run that blocked by itself during its delivery, and 
   } finally { await h.close(); }
 });
 
-async function confirmed(h: Harness, goalSaved: boolean) {
-  const goals = h.goals as unknown as { save(stored: unknown): void }, save = goals.save;
+type Saved = { control?: unknown };
+async function unsaved(h: Harness, action: () => Promise<unknown>, fails = (_stored: Saved) => true) {
+  const goals = h.goals as unknown as { save(stored: Saved): void }, save = goals.save.bind(h.goals);
+  goals.save = stored => { if (fails(stored)) throw new Error("The goal could not be saved."); save(stored); };
+  try { await assert.rejects(action(), /^Error: The goal could not be saved\.$/); } finally { goals.save = save; }
+}
+async function ready(h: Harness) {
   await h.goals.pause(h.id, h.act());
   await stopped(h);
   await h.step();
   h.run.lastActivityAt = ago(3);
-  h.inside.save(h.stored);
-  const body = h.act({ text: TEXT });
-  if (!goalSaved) goals.save = () => { throw new Error("The host stopped before this save."); };
-  if (goalSaved) await h.goals.resume(h.id, body);
-  else await assert.rejects(h.goals.resume(h.id, body), /The host stopped before this save/);
-  goals.save = save;
-  return body;
+  return h.act({ text: TEXT });
 }
 async function settled(h: Harness) {
   for (let pass = 0; pass < 3; pass++) { await h.inside.step(h.stored); await h.step(); }
 }
+const state = (h: Harness) => [h.goal().status, h.held().control, h.run.status, h.agents().length, h.runs().length];
 
-for (const kind of ["finite", "standing"] as const)
-test(`a paused ${kind} goal keeps its run when the host stops while another delivery agent is prepared`, { timeout: 120_000 }, async () => {
+const STOPS = ["before the goal is saved", "after the goal is saved", "while the agent is prepared", "after the agent is prepared"] as const;
+for (const kind of ["finite", "standing"] as const) for (const at of STOPS)
+test(`a host stop ${at} leaves a ${kind} goal with one new delivery agent at most`, { timeout: 120_000 }, async () => {
   let h = await record(kind);
   try {
-    await confirmed(h, false);
-    assert.equal(h.stored.pending?.kind, "member");
+    const body = await ready(h), sent = at === STOPS[2] || at === STOPS[3];
+    if (at === STOPS[0]) await unsaved(h, () => h.goals.resume(h.id, body));
+    else await h.goals.resume(h.id, body);
+    assert.deepEqual([h.run.status, h.agents().length, h.stored.pending], ["paused", 1, undefined], "the run starts nothing before the goal is saved");
+    if (sent) await unsaved(h, () => h.step(), stored => stored.control === undefined);
+    if (at === STOPS[3]) await prepared(h);
+    const stop = Date.now();
     h = opened(await restarted(h));
-    await settled(h);
-    assert.deepEqual([h.run.status, h.stored.halt, h.agents().length, Boolean(h.stored.deliveryAttempt)], ["blocked", undefined, 1, true], h.run.reason);
-    const said = [await resume(h), await resume(h, { text: TEXT })];
-    await h.step();
-    assert.deepEqual([h.goal().status, h.goal().activeTeamId, h.runs().length], ["paused", h.run.id, 1], `${said.join(" | ")} | ${h.goal().reason}`);
-    for (const text of [...said, h.goal().reason ?? ""]) assert.match(text, CANCEL(h.id));
-    await h.goals.cancel(h.id, h.act());
-    await h.step();
-    assert.deepEqual([h.goal().status, h.goal().activeTeamId, h.runs().length], ["cancelled", undefined, 1], h.goal().reason);
+    if (at === STOPS[2]) {
+      await settled(h);
+      assert.deepEqual(state(h), ["blocked", undefined, "blocked", 1, 1], h.goal().reason);
+      return;
+    }
+    assert.ok(Date.parse(h.run.lastActivityAt!) <= stop, "a restart does not start the two minutes of the run again");
+    h.run.lastActivityAt = ago(3);
+    assert.equal(h.goal().status, at === STOPS[0] ? "paused" : "running", h.goal().reason);
+    assert.equal(await answer(h.goals.resume(h.id, body)), "accepted");
+    await goesOn(h);
   } finally { await h.close(); }
 });
 
-test("a host stop at either save starts one delivery agent at most for the owner's text", { timeout: 240_000 }, async t => {
-  for (const goalSaved of [false, true]) for (const agentPrepared of [false, true]) {
-    const at = `goal saved: ${goalSaved}, agent prepared: ${agentPrepared}`;
-    let h = await record("finite");
-    try {
-      const body = await confirmed(h, goalSaved);
-      if (agentPrepared) await prepared(h);
-      h = opened(await restarted(h));
-      const agents = agentPrepared ? 2 : 1;
-      assert.equal(h.agents().length, agents, at);
-      if (agentPrepared) assert.equal(h.stored.deliveryAttempt?.memberId, h.agents()[1]!.memberId, at);
-      else await settled(h);
-      const again = await answer(h.goals.resume(h.id, body));
-      await h.step();
-      await h.step();
-      t.diagnostic(`${at}: the same request was ${again}; the goal is ${h.goal().status}, the run is ${h.run.status}`);
-      assert.deepEqual([h.goal().status, h.run.status, h.agents().length, h.runs().length],
-        agentPrepared ? ["running", "delivering", agents, 1] : [goalSaved ? "blocked" : "paused", "blocked", agents, 1], `${at}: ${h.goal().reason}`);
-    } finally { await h.close(); }
-  }
+for (const how of ["pause", "cancel", "halt"] as const) for (const received of [false, true])
+test(`a ${how} stops a confirmed delivery that its run has ${received ? "" : "not "}received`, { timeout: 120_000 }, async () => {
+  const h = await record("finite"), haltId = randomUUID();
+  try {
+    await h.goals.resume(h.id, await ready(h));
+    if (received) { await h.step(); await prepared(h); }
+    if (how === "halt") assert.equal((await h.goals.haltPause({ haltId, reason: HALT }, () => true))[0]?.result, "paused");
+    else assert.equal(await answer(h.goals[how](h.id, h.act())), "accepted");
+    await settled(h);
+    const status = how === "cancel" ? "cancelled" : "paused";
+    assert.deepEqual(state(h), [status, undefined, status, received ? 2 : 1, 1], h.goal().reason);
+    assert.deepEqual(h.run.members.filter(member => member.status !== "stopped"), []);
+    if (how === "halt") assert.equal((await h.goals.haltResume(haltId, () => undefined, false))[0]?.result, "refused");
+    if (how !== "cancel") assert.match(h.goal().reason ?? "", GO_ON(h.id));
+  } finally { await h.close(); }
 });
 
-test("the same resume sent again over HTTP is accepted after the goal's save failed", { timeout: 120_000 }, async () => {
+test("a goal whose run does not take the confirmed text is paused again and can be resumed", { timeout: 120_000 }, async () => {
+  const h = await record("finite"), teams = h.teams as unknown as { reconcileDelivery?: unknown };
+  try {
+    await h.goals.resume(h.id, await ready(h));
+    h.run.permissionDecisions = [{ status: "pending" }] as unknown as typeof h.run.permissionDecisions;
+    await h.step();
+    assert.deepEqual(state(h), ["paused", undefined, "paused", 1, 1]);
+    assert.match(h.goal().reason ?? "", /^An unresolved permission decision must be reconciled/);
+    h.run.permissionDecisions = [];
+    assert.equal(await resume(h, { text: TEXT }), "accepted");
+    teams.reconcileDelivery = async () => { throw new Error("The run could not be saved."); };
+    await assert.rejects(h.step(), /^Error: The run could not be saved\.$/);
+    delete teams.reconcileDelivery;
+    await h.step();
+    assert.deepEqual(state(h), ["paused", undefined, "paused", 1, 1], "the goal sends the text only after a new confirmation");
+    assert.equal(await resume(h, { text: TEXT }), "accepted");
+    await goesOn(h);
+  } finally { await h.close(); }
+});
+
+test("a goal whose step fails before its run has the confirmed text is paused again", { timeout: 60_000 }, async () => {
+  const h = await record("finite"), goals = h.goals as unknown as { save(stored: Saved): void }, save = goals.save.bind(h.goals);
+  let failures = 1;
+  try {
+    await h.goals.resume(h.id, await ready(h));
+    goals.save = stored => { if (failures-- > 0) throw new Error("The goal could not be saved."); save(stored); };
+    h.goals.start();
+    await waitFor(() => Promise.resolve(h.goal().status), status => status === "paused", 10_000);
+    await h.step();
+    assert.deepEqual(state(h), ["paused", undefined, "paused", 1, 1], h.goal().reason);
+    assert.match(h.goal().reason ?? "", /^The goal could not advance\./);
+  } finally { await h.close(); }
+});
+
+test("a resume whose goal could not be saved changes nothing, and the same request is accepted over HTTP for good", { timeout: 120_000 }, async () => {
   const h = await record("finite"), { goals, teams } = h, saving = goals as unknown as { save(stored: unknown): void }, save = saving.save;
   const store = new EvidenceStore({ databasePath: join(h.f.host.root, "operations.sqlite3"), vaultKey: randomBytes(32) }), app = express();
   app.use(express.json());
@@ -249,11 +263,7 @@ test("the same resume sent again over HTTP is accepted after the goal's save fai
   app.use(((_error, _req, res, _next) => { res.status(500).json({ code: "not-saved" }); }) as express.ErrorRequestHandler);
   const server = createServer(app), url = await listen(server);
   try {
-    await goals.pause(h.id, h.act());
-    await stopped(h);
-    await h.step();
-    h.run.lastActivityAt = ago(3);
-    const body = h.act({ text: TEXT });
+    const body = await ready(h), before = structuredClone([h.held(), h.stored]);
     const send = async () => {
       const sent = await fetch(`${url}/api/goals/${h.id}/resume`, { method: "POST", headers: { "Content-Type": "application/json", "X-Infinite-Operation-Id": body.requestId }, body: JSON.stringify(body) });
       const said = await sent.json() as { code?: string; status?: string };
@@ -263,12 +273,12 @@ test("the same resume sent again over HTTP is accepted after the goal's save fai
     saving.save = () => { throw new Error("The goal could not be saved."); };
     assert.deepEqual(await send(), [500, "not-saved"]);
     saving.save = save;
-    assert.deepEqual([h.goal().status, h.run.status], ["paused", "delivering"]);
+    assert.deepEqual([h.held(), h.stored], before);
     assert.equal(await found(), false, "no record says that the goal applied the request");
-    await prepared(h);
     assert.deepEqual(await send(), [200, "running"]);
     assert.deepEqual([await send(), await found()], [[200, "running"], true]);
     await goesOn(h);
+    assert.deepEqual([await send(), h.agents().length], [[200, "running"], 2], "the same request is still answered after the delivery ended");
   } finally {
     await new Promise(resolve => server.close(resolve));
     store.close();
@@ -279,7 +289,9 @@ test("the same resume sent again over HTTP is accepted after the goal's save fai
 test("a pause while another delivery agent is prepared leaves a goal that names the cancel", { timeout: 120_000 }, async () => {
   const h = await record("finite");
   try {
-    await confirmed(h, true);
+    await h.goals.resume(h.id, await ready(h));
+    await h.step();
+    assert.equal(h.stored.pending?.kind, "member");
     await h.goals.pause(h.id, h.act());
     await h.step();
     assert.match(h.goal().reason ?? "", /^The goal is stopping its active team\./);

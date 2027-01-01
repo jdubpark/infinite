@@ -1,7 +1,7 @@
+import type { ProductGoal } from "./goal-types.js";
 import type { TeamService } from "./teams.js";
 import { TeamError } from "./teams.js";
 import { HALT_CENSUS_MS } from "./team-command-fence.js";
-import { deterministicUuid } from "./intake-types.js";
 
 export type WaitingControl = {
   action: "pause" | "resume" | "cancel" | "steer";
@@ -11,24 +11,29 @@ export type WaitingControl = {
   waiting?: true;
 };
 type Body = { requestId: string; revision: number };
-type Holder = { control?: WaitingControl; goal: { reason?: string } };
+type Holder = { control?: WaitingControl; goal: Pick<ProductGoal, "reason" | "status"> };
 type Sink = { event(text: string): void; save(): void };
 
 export async function deliverControl(teams: TeamService, control: WaitingControl, body: Body) {
   if (control.action === "steer") await teams.steer(control.teamId, { ...body, text: control.text! }, undefined, HALT_CENSUS_MS);
   else if (control.action === "pause" && control.halt) await teams.haltPauseChild(control.teamId, control.halt.token, control.halt.reason);
+  else if (control.action === "resume" && control.text !== undefined) await teams.reconcileDelivery(control.teamId, { ...body, text: control.text }, "send");
   else if (control.action === "resume") await teams.resume(control.teamId, body, undefined, HALT_CENSUS_MS);
   else await teams[control.action as "pause" | "cancel"](control.teamId, body);
 }
 
-export async function confirmInterruptedDelivery(teams: TeamService, teamId: string | undefined, { requestId, text }: { requestId: string; text?: string }) {
+export async function checkInterruptedDelivery(teams: TeamService, teamId: string | undefined, { requestId, text }: { requestId: string; text?: string }) {
   const held = teamId === undefined ? undefined : teams.interruptedDelivery(teamId);
   if (held && (text === undefined || !held.confirmable)) throw new TeamError(409, "delivery-reconciliation-required", held.reason);
   if (text === undefined) return;
-  const unneeded = new TeamError(409, "delivery-reconciliation-unavailable", "No delivery of this goal waits for your text. Resume the goal without text.");
-  if (teamId === undefined || !held && teams.get(teamId).status === "paused") throw unneeded;
-  await teams.reconcileDelivery(teamId, { requestId: deterministicUuid("goal-delivery", `${teamId}:${requestId}`), revision: teams.get(teamId).revision, text }, true)
-    .catch((error: unknown) => { throw held || !(error instanceof TeamError) ? error : unneeded; });
+  if (teamId === undefined || !held) throw new TeamError(409, "delivery-reconciliation-unavailable", "No delivery of this goal waits for your text. Resume the goal without text.");
+  await teams.reconcileDelivery(teamId, { requestId, revision: teams.get(teamId).revision, text }, "check");
+}
+
+export function pauseUnsentText(stored: Holder) {
+  if (stored.control?.action !== "resume" || stored.control.text === undefined) return;
+  stored.control = undefined;
+  stored.goal.status = "paused";
 }
 
 export function supersedeWaiting(stored: Holder, by: string, sink: Pick<Sink, "event">) {

@@ -26,6 +26,7 @@ export async function delivering(kind: Kind, extra: Partial<ProductGoal> = {}) {
     lineup: structuredClone(limitLineup), autonomy: "autonomous", activeTeamId: h.id, memberCount: 0, steering: [], events: [], outcomes: [],
     cycles: [{ teamId: h.id, cycle: 1, goalRevision: 1, status: "delivering", startedAt, memberCount: 0 }], ...extra };
   h.run.goal = { id, revision: 1, cycle: 1, successCriteria: goal.successCriteria, nonGoals: [], allowedPaths: ["."], evidence: [], previousWork: [], deadlineAt, maxMembers: 24 };
+  Object.assign(h.run, { parallelism: 4, parallelismCeiling: 4 });
   h.member.status = "running";
   mkdirSync(join(config.stateDir, "goals"), { recursive: true, mode: 0o700 });
   writeSealed(join(config.stateDir, "goals", `${id}.sealed`), key, `goal:${id}`, { goal, receipts: {}, fingerprint: "fixture" });

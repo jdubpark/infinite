@@ -76,17 +76,28 @@ class DeliverySim extends Sim {
 
 class StoppedDeliverySim extends Sim {
   private readonly standing = this.seed % 2 === 0;
+  private readonly asked = new Map<string, string>();
+  private readonly confirmed = new Set<string>();
+  private readonly early: string[] = [];
   private readonly texts: string[] = [];
   private halt?: string;
   private paused = false;
+  private blocked = false;
 
-  protected create() { return this.standing ? standing(CADENCE) : finite({ maxRuns: RUNS, maxMinutes: 60 }); }
+  protected create() {
+    this.w.teams.onDeliveryAgent = text => {
+      const request = this.asked.get(text);
+      if (request !== undefined && !this.saved.receipts[request]) this.early.push(text);
+    };
+    return this.standing ? standing(CADENCE) : finite({ maxRuns: RUNS, maxMinutes: 60 });
+  }
+
+  private get agents() { return this.w.teams.deliveryAgents.filter(item => this.goal.cycles.some(cycle => cycle.teamId === item.run)).map(item => item.text); }
 
   protected async events() {
     const { teams } = this.w, run = this.goal.activeTeamId, status = run === undefined ? undefined : teams.get(run).status, roll = this.r.next();
     if (this.paused) {
-      if (status === "delivering" && roll < 0.3) teams.settle(run!, "ready-for-review", {}, 1);
-      else if (roll < 0.8) await this.release(status === "paused" && teams.hasDeliveryAttempt(run!));
+      if (roll < 0.8) await this.release(status === "paused" && teams.hasDeliveryAttempt(run!));
     } else if (this.goal.status !== "running") return;
     else if (roll < 0.35) await this.stop(status);
     else if (run === undefined) this.w.advance(CADENCE);
@@ -103,43 +114,65 @@ class StoppedDeliverySim extends Sim {
   }
 
   private async release(held: boolean) {
-    const text = `Continue ${this.texts.length + 1}.`;
     if (this.halt) {
       await this.owner.haltResume(this.halt, () => undefined, false);
       this.halt = undefined;
       this.paused = held;
       bump(this.counts, held ? "release:held" : "release:resumed");
     } else if (!held) {
-      await this.resumed({});
+      await this.resumed(this.act());
       bump(this.counts, "resume:plain");
-    } else if (this.r.chance(0.4)) {
+    } else if (this.r.chance(0.3)) {
       await this.owner.resume(this.id, this.act()).catch((error: unknown) => { if (!(error instanceof TeamError)) throw error; });
       bump(this.counts, "resume:refused");
+    } else await this.confirm(this.goal.activeTeamId!);
+  }
+
+  private async confirm(run: string) {
+    const text = `Continue ${this.asked.size + 1}.`, body = this.act({ text });
+    this.asked.set(text, body.requestId);
+    if (this.r.chance(0.4)) {
+      const before = structuredClone(this.held), hostStops = this.r.chance(0.5);
+      await this.unsaved(() => this.owner.resume(this.id, body), hostStops);
+      bump(this.counts, hostStops ? "confirm:host-stopped-before-save" : "confirm:save-failed");
+      if (!hostStops && !isDeepStrictEqual(this.held, before)) this.fail("I29", "a confirmation", "the goal changed and was not saved");
+      if (this.r.chance(0.5)) return;
+      bump(this.counts, "confirm:sent-again");
+    }
+    await this.resumed(body);
+    this.confirmed.add(body.requestId);
+    bump(this.counts, "resume:confirmed");
+    const next = this.r.next();
+    if (next < 0.3) await this.stop("confirmed");
+    else if (next < 0.45) {
+      this.w.teams.refusing.add(run);
+      this.paused = true;
+      bump(this.counts, "confirm:run-refused");
     } else {
       this.texts.push(text);
-      if (this.r.chance(0.4)) {
-        await this.stoppedBeforeSave(() => this.owner.resume(this.id, this.act({ text })));
-        bump(this.counts, "resume:host-stopped-before-save");
-      } else {
-        await this.resumed({ text });
-        bump(this.counts, "resume:confirmed");
-      }
+      if (next > 0.6 || !await this.tickWithFailedSave()) return;
+      this.blocked = this.agents.includes(text);
+      this.paused = !this.blocked;
+      if (this.paused) this.texts.pop();
+      bump(this.counts, `confirm:step-failed-${this.paused ? "before" : "after"}-the-run-had-it`);
     }
   }
 
-  private async resumed(extra: { text?: string }) {
-    await this.owner.resume(this.id, this.act(extra)).catch((error: unknown) => this.fail("I26", "a resume", String(error)));
+  private async resumed(body: { requestId: string; revision: number; text?: string }) {
+    await this.owner.resume(this.id, body).catch((error: unknown) => this.fail("I26", "a resume", String(error)));
     this.paused = false;
   }
 
   protected invariants(goal: ProductGoal, where: string) {
-    const agents = this.w.teams.deliveryAgents.filter(item => goal.cycles.some(cycle => cycle.teamId === item.run)).map(item => item.text);
-    if (agents.join() !== this.texts.join()) this.fail("I27", where, `the delivery agents after a stop carry "${agents.join()}", and the owner sent "${this.texts.join()}"`);
-    const ended = !this.standing && goal.cycles.length === RUNS && goal.activeTeamId === undefined, expected = this.paused ? "paused" : ended ? "ready-for-review" : "running";
+    const { receipts } = this.saved, lost = [...this.confirmed].filter(request => !receipts[request]), run = goal.activeTeamId;
+    if (this.early.length || lost.length) this.fail("I29", where, `an agent started for "${this.early.join()}" before the goal was saved, and ${lost.length} accepted confirmations are not on disk`);
+    if (goal.status === "paused" && run !== undefined && this.w.teams.get(run).status === "delivering") this.fail("I28", where, "a delivery agent works while the goal is paused");
+    if (this.agents.join() !== this.texts.join()) this.fail("I27", where, `the delivery agents after a stop carry "${this.agents.join()}", and the runs had to receive "${this.texts.join()}"`);
+    const ended = !this.standing && goal.cycles.length === RUNS && goal.activeTeamId === undefined, expected = this.blocked ? "blocked" : this.paused ? "paused" : ended ? "ready-for-review" : "running";
     if (goal.status !== expected) this.fail("I26", where, `the goal is ${goal.status} and shows ${JSON.stringify(goal.reason)}; expected ${expected}`);
   }
 
-  protected tick() {}
+  protected tick() { this.w.teams.refusing.clear(); }
 
   protected outside() {}
 

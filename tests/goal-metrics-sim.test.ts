@@ -453,12 +453,13 @@ for (const mutation of DELIVERY_MUTATIONS) {
 }
 
 const STOPPED_FLOORS: Readonly<Record<string, number>> = {
-  "halt:between-cycles": 9, "halt:delivering": 21, "halt:planning": 33, "pause:between-cycles": 8, "pause:delivering": 20, "pause:planning": 31,
-  "release:held": 19, "release:resumed": 39, "resume:confirmed": 23, "resume:host-stopped-before-save": 14, "resume:plain": 49, "resume:refused": 17,
-  "host:crashed-in-step": 119, "host:restarted": 137,
+  "halt:between-cycles": 10, "halt:confirmed": 6, "halt:delivering": 22, "halt:planning": 44, "pause:between-cycles": 8, "pause:confirmed": 13, "pause:delivering": 21, "pause:planning": 41,
+  "release:held": 27, "release:resumed": 51, "resume:confirmed": 69, "resume:plain": 48, "resume:refused": 35,
+  "confirm:host-stopped-before-save": 21, "confirm:save-failed": 14, "confirm:sent-again": 13, "confirm:run-refused": 13, "confirm:step-failed-before-the-run-had-it": 3, "confirm:step-failed-after-the-run-had-it": 7,
+  "host:crashed-in-step": 152, "host:restarted": 177,
 };
 
-test("a goal stopped during a delivery goes on only with the owner's text, across host stops", async t => {
+test("a goal stopped during a delivery goes on only with the owner's text, across host stops, failed saves and halts", async t => {
   const counts: Counts = {}, started = performance.now(), violation = await simulateStoppedDelivery(t, DELIVERY_SEEDS, counts);
   if (violation) throw violation;
   t.diagnostic(`goal stopped delivery sim: ${DELIVERY_SEEDS.length} seeds from ${DELIVERY_SEEDS[0]} in ${((performance.now() - started) / 1000).toFixed(1)} s, ${JSON.stringify(Object.fromEntries(sortedCounts(counts)))}`);
@@ -468,17 +469,46 @@ test("a goal stopped during a delivery goes on only with the owner's text, acros
   }
 });
 
-type Actions = { resume(id: string, body: { text?: string }): unknown; setControl(stored: unknown, action: string, options?: unknown): void };
+type Waiting = Parameters<Parameters<SurvivalMutation>[0]["step"]>[0] & { control?: { text?: string } };
+type Actions = { resume(id: string, body: { requestId: string; revision: number; text?: string }): unknown; setControl(stored: Waiting, action: string, options?: unknown): void };
 const STOPPED_MUTATIONS: readonly { name: string; invariant: string; mutate: SurvivalMutation }[] = [
   { name: "a goal does not ask whether a stop interrupted its delivery", invariant: "I26", mutate: service => {
     service.teams = { ...service.teams, interruptedDelivery: () => undefined };
   } },
-  { name: "a goal sends its resume to a run that already delivers", invariant: "I26", mutate: service => {
-    const actions = service as unknown as Actions, setControl = actions.setControl.bind(service);
+  { name: "a run starts its agent before the goal is saved, as it did before", invariant: "I29", mutate: service => {
+    const actions = service as unknown as Actions, resume = actions.resume.bind(service), setControl = actions.setControl.bind(service);
+    actions.resume = async (id, { text, ...body }) => {
+      const run = service.records.get(id)!.goal.activeTeamId;
+      if (text !== undefined && run !== undefined) await service.teams.reconcileDelivery(run, { ...body, text }, "send");
+      return resume(id, body);
+    };
     actions.setControl = (stored, action, options) => {
-      const { teams } = service, get = (run: string) => { const team = teams.get(run); return action === "resume" && team.status === "delivering" ? { ...team, status: "paused" as const } : team; };
-      service.teams = { ...teams, get };
-      try { setControl(stored, action, options); } finally { service.teams = teams; }
+      const run = stored.goal.activeTeamId;
+      if (action !== "resume" || run === undefined || service.teams.get(run).status === "paused") setControl(stored, action, options);
+    };
+  } },
+  { name: "a goal accepts a confirmation that it did not save", invariant: "I29", mutate: service => {
+    const save = service.save;
+    service.save = stored => { if (!(stored as Waiting).control?.text) save(stored); };
+  } },
+  { name: "a pause leaves a confirmation that the run has not received", invariant: "I28", mutate: service => {
+    const actions = service as unknown as Actions, setControl = actions.setControl.bind(service);
+    let confirmed: Waiting["control"];
+    actions.setControl = (stored, action, options) => {
+      const run = stored.goal.activeTeamId;
+      if (action === "pause" && confirmed && run !== undefined && service.teams.interruptedDelivery(run)) stored.control = confirmed;
+      else setControl(stored, action, options);
+      confirmed = action === "resume" ? stored.control : undefined;
+    };
+  } },
+  { name: "a goal whose step failed still sends its confirmation", invariant: "I28", mutate: service => {
+    const step = service.step.bind(service), save = service.save;
+    let kept: Waiting["control"];
+    service.step = stored => step(stored).catch((error: unknown) => { kept = (stored as Waiting).control; throw error; });
+    service.save = stored => {
+      if (kept) Object.assign(stored, { control: kept });
+      kept = undefined;
+      save(stored);
     };
   } },
   { name: "a resume without text starts another delivery agent", invariant: "I27", mutate: service => {

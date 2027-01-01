@@ -130,6 +130,9 @@ test("project context and links bind to the verified company and repository once
   assert.equal(reenrolled.text, "", "owner re-enrollment to a different configured repository revokes same-path context");
   assert.equal("binding" in reenrolled ? reenrolled.binding : undefined, "review-required");
   assert.equal(calls.size, 0, "unscoped owner repository identity uses config without Git scans");
+  projects[4]!.source!.repository = "example/local-a";
+  assert.equal(contexts.context("local-repo").text, "reviewed local repository context", "the withheld text stays on disk until a save replaces it");
+  projects[4]!.source!.repository = "example/local-b";
   intake.slack!.organizationScope!.workspaces = intake.slack!.organizationScope!.workspaces!.filter(pin => pin.projectId !== "alpha");
   assert.equal(contexts.context("alpha").text, "", "removing the pin cannot turn a scoped record into local context");
   intake.slack!.organizationScope!.workspaces.push({ projectId: "alpha", path: alphaPath, repository: alpha.source!.repository });

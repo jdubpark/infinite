@@ -12,7 +12,7 @@ import type { SpritesService } from "../packages/host/src/sprites/service.js";
 import { SpriteMemberWork } from "../packages/host/src/sprites/member-work.js";
 import { SpritesConnectionError, SpritesHttpError } from "../packages/host/src/sprites/types.js";
 import { prepareMemberScratch, TeamError } from "../packages/host/src/team-workspace.js";
-import type { TeamRun } from "../packages/host/src/team-types.js";
+import type { TeamMember, TeamRun } from "../packages/host/src/team-types.js";
 import type { Stored } from "../packages/host/src/teams.js";
 import { bindSearchGoal } from "./fixtures/search-goal.js";
 import { git, setup } from "./fixtures/sprite-collect.js";
@@ -258,8 +258,8 @@ test("each member has its own tries, with waits of 30, 60, 120 and 240 seconds",
   assert.ok(other.sprite.collected);
   assert.equal(member.sprite!.collected, undefined);
   assert.deepEqual(run.events.map(event => event.text), [
-    "The connection to Coordinator's Sprite failed. The run holds back this member's report while the host tries again up to four times.",
-    "The connection to Second's Sprite failed. The run holds back this member's report while the host tries again up to four times.",
+    "The connection to Coordinator's Sprite failed. The run holds back this member's report while the host tries again.",
+    "The connection to Second's Sprite failed. The run holds back this member's report while the host tries again.",
     "The host can read Second's Sprite again. The run continues with this member's report.",
   ]);
 });
@@ -360,26 +360,115 @@ test("a run paused right after the last failed try resumes with a fresh plan", a
   } finally { await service.close(); }
 });
 
+async function drive(service: ReturnType<typeof serve>, stored: Stored, clock: { now: number }, done: () => boolean) {
+  const deadline = Date.now() + 30_000;
+  while (!done()) {
+    assert.ok(Date.now() < deadline, `The run stayed ${stored.run.status}: ${stored.run.reason}`);
+    await service["step"](stored);
+    await read(service["memberWork"]);
+    if (stored.pending) await sleep(20);
+    else clock.now += 10_000;
+  }
+}
+
+async function addFirst(s: Fixture, report?: TeamMember["report"]) {
+  const { run, member, f } = s;
+  const first: TeamMember = { ...structuredClone(member), memberId: randomUUID(), sessionId: randomUUID(), stopRequestId: randomUUID(), title: "First", taskId: "first",
+    cwd: join(dirname(member.cwd), "first"), scratchDirectory: undefined, sprite: undefined, report, status: report ? "reported" : "running" };
+  git(dirname(member.cwd), "clone", "-q", "--no-local", "--", run.workspace, first.cwd);
+  git(first.cwd, "checkout", "--detach", "-q", s.base);
+  writeFileSync(join(first.cwd, "remove"), "changed by the first member");
+  await f.manager.createTeamSession({ requestId: first.sessionId, provider: "demo", title: first.title, prompt: first.prompt },
+    { runId: run.id, memberId: first.memberId, revision: 1, role: "implementer", taskId: "first" }, first.cwd);
+  if (report) await f.manager.stopTeamSession(first.sessionId);
+  f.config.teams!.stallMinutes = 60;
+  run.parallelism = 2;
+  run.members.push(first);
+  run.tasks.unshift({ ...structuredClone(run.tasks[0]!), id: "first", title: "First", paths: ["remove"], memberId: first.memberId });
+  return { first, finish: () => f.report(first.sessionId, { requestId: randomUUID(), runId: run.id, memberId: first.memberId, revision: 1,
+    report: { kind: "result", summary: "Updated the other file." } }) };
+}
+
+for (const early of [true, false]) test(`after the fourth wait a result that is ${early ? "not " : ""}due ${early ? "is read again every 240 seconds" : "has no try left"}`, async t => {
+  fakeClock(t);
+  const s = finished(t);
+  let now = 0;
+  const work = new SpriteMemberWork(s.sprites, undefined, undefined, () => now * 1_000), tries = new Set<number>();
+  s.api.getSprite = async () => { tries.add(now); throw dropped(); };
+  const hold = async (due: boolean) => { assert.equal(work.holdsReport(s, s.member, !due), true); await read(work); };
+  for (; now <= 1_200; now += 10) {
+    if (!early && now > 450) break;
+    await hold(!early);
+  }
+  const expected = early ? [0, 30, 90, 210, 450, 690, 930, 1_170] : [0, 30, 90, 210, 450];
+  assert.deepEqual([...tries], expected);
+  if (early) for (; now <= 1_410; now += 10) await hold(true);
+  assert.throws(() => work.holdsReport(s, s.member), (error: unknown) => error instanceof TeamError && error.code === "sprite-read-failed");
+  assert.deepEqual([...tries], early ? [...expected, 1_410] : expected);
+  assert.equal(s.run.events.length, 1);
+});
+
+test("an early result whose Sprite stays unreadable for 20 minutes waits for its turn and stops no one", async t => {
+  const clock = fakeClock(t);
+  const s = finished(t);
+  const { first, finish } = await addFirst(s);
+  let up = false;
+  const reads = outage(s, clock, () => up);
+  s.f.writeTeam();
+  const service = serve(s, clock), stored = service["record"](s.run.id), { run } = stored;
+  const held = () => run.events.filter(event => event.text.includes("holds back")).length;
+  try {
+    await drive(service, stored, clock, () => clock.now > 1_200_000);
+    assert.ok(reads.failed > 20, String(reads.failed));
+    assert.equal(run.status, "implementing", run.reason);
+    assert.deepEqual(run.members.map(member => member.status), ["reported", "running"]);
+    assert.equal((await s.f.manager.state(first.sessionId)).status, "running");
+    assert.equal(held(), 1);
+    up = true;
+    finish();
+    await drive(service, stored, clock, () => run.tasks.every(task => task.status === "integrated") || run.status === "blocked");
+    assert.deepEqual(run.tasks.map(task => task.status), ["integrated", "integrated"], run.reason);
+    assert.equal(git(run.workspace, "show", `${run.headCommit}:tracked`), "from the Sprite");
+    assert.equal(git(run.workspace, "show", `${run.headCommit}:remove`), "changed by the first member");
+    assert.equal(held(), 1);
+  } finally { await service.close(); }
+});
+
+for (const [name, code, arrange] of refusals.filter(([name]) => ["HTTP 403", "a changed host copy"].includes(name))) test(`${name} blocks the run only when the result is due`, async t => {
+  const clock = fakeClock(t);
+  const s = finished(t);
+  const { finish } = await addFirst(s);
+  arrange(s);
+  s.f.writeTeam();
+  const service = serve(s, clock), stored = service["record"](s.run.id), { run } = stored;
+  try {
+    await drive(service, stored, clock, () => clock.now > 600_000);
+    assert.equal(run.status, "implementing", run.reason);
+    assert.equal(run.members[1]!.status, "running");
+    finish();
+    await drive(service, stored, clock, () => run.status === "blocked");
+    assert.equal(run.blockCode, code);
+    assert.equal(stored.pending, undefined);
+    assert.deepEqual(run.tasks.map(task => task.status), ["integrated", "running"]);
+  } finally { await service.close(); }
+});
+
 test("a live search blocks without an open operation when a contestant's Sprite stays unreadable", async t => {
   const clock = fakeClock(t);
   const s = finished(t);
   const check = { command: process.execPath, args: ["-e", "process.exit(1)"] };
   Object.assign(s.f.config.projects[0]!, { team: { checks: [check], search: { mode: "live" } } });
+  await addFirst(s);
   outage(s, clock);
   s.f.writeTeam();
   const service = serve(s, clock), stored = service["record"](s.run.id), { run } = stored;
   bindSearchGoal(run, service.searchRuntime, check, { path: "tracked", mode: "100644", blob: git(run.workspace, "rev-parse", "HEAD:tracked") });
+  run.tasks[1]!.criterionRefs = run.tasks[0]!.criterionRefs;
+  delete run.tasks[0]!.criterionRefs;
   run.searches = [{ id: randomUUID(), mode: "live", state: "admitting", start: "after-fail", baseCommit: s.base, criterionId: "c1",
     command: commandDigest(check), decisionKey: "change", contestants: [{ memberId: s.member.memberId, profileId: "primary" }] }];
   try {
-    const deadline = Date.now() + 20_000;
-    while (run.status !== "blocked") {
-      assert.ok(Date.now() < deadline, `The run stayed ${run.status}: ${run.reason}`);
-      await service["step"](stored);
-      await read(service["memberWork"]);
-      if (stored.pending) await sleep(20);
-      else clock.now += 10_000;
-    }
+    await drive(service, stored, clock, () => run.status === "blocked");
     assert.equal(run.searches[0]!.base?.result, "fail-check");
     assert.equal(run.blockCode, "sprite-read-failed");
     assert.equal(stored.pending, undefined);
@@ -558,21 +647,8 @@ test("the run takes another member's report while it waits for a Sprite", async 
 
 for (const moment of ["the use of another member's result", "the use of another member's question", "its own next step"]) test(`a Sprite that goes missing during ${moment} blocks the run once`, async t => {
   const s = finished(t);
-  const { run, member, f } = s, own = moment.startsWith("its own"), asks = moment.endsWith("question");
-  const other = { ...structuredClone(member), memberId: randomUUID(), sessionId: randomUUID(), stopRequestId: randomUUID(), title: "First", taskId: "first",
-    cwd: join(dirname(member.cwd), "first"), scratchDirectory: undefined, sprite: undefined };
-  if (!own) {
-    git(dirname(member.cwd), "clone", "-q", "--no-local", "--", run.workspace, other.cwd);
-    git(other.cwd, "checkout", "--detach", "-q", s.base);
-    writeFileSync(join(other.cwd, "remove"), "changed by the first member");
-    await f.manager.createTeamSession({ requestId: other.sessionId, provider: "demo", title: other.title, prompt: other.prompt },
-      { runId: run.id, memberId: other.memberId, revision: 1, role: "implementer", taskId: "first" }, other.cwd);
-    await f.manager.stopTeamSession(other.sessionId);
-    if (asks) other.report = { kind: "question", question: "Which file should change?", options: [] };
-    run.parallelism = 2;
-    run.members.push(other);
-    run.tasks.unshift({ ...structuredClone(run.tasks[0]!), id: "first", title: "First", paths: ["remove"], memberId: other.memberId });
-  }
+  const { f, member } = s, own = moment.startsWith("its own"), asks = moment.endsWith("question");
+  const other = own ? undefined : (await addFirst(s, asks ? { kind: "question", question: "Which file should change?", options: [] } : member.report)).first;
   const missing = Promise.withResolvers<void>();
   s.api.getSprite = async () => { await missing.promise; return undefined; };
   const { stopTeamSession } = f.manager;
@@ -580,7 +656,7 @@ for (const moment of ["the use of another member's result", "the use of another 
   const goMissing = async () => { missing.resolve(); await until(stored => stored.run.status === "blocked"); };
   f.manager.stopTeamSession = async (...args) => {
     const state = await stopTeamSession(...args);
-    if (own ? ++stops === 2 : !asks && args[0] === other.sessionId) await goMissing();
+    if (own ? ++stops === 2 : !asks && args[0] === other?.sessionId) await goMissing();
     return state;
   };
   f.writeTeam();
@@ -588,7 +664,7 @@ for (const moment of ["the use of another member's result", "the use of another 
   const work = service["memberWork"], { collect } = work;
   t.mock.method(work, "collect", async (...args: Parameters<typeof collect>) => {
     await collect.apply(work, args);
-    if (asks && args[1].memberId === other.memberId) await goMissing();
+    if (asks && args[1].memberId === other?.memberId) await goMissing();
   });
   try {
     await until(stored => stored.run.status === "blocked" && !stored.halt);

@@ -266,6 +266,8 @@ export class SpritesHttpError extends Error {
   }
 }
 
+export class SpritesConnectionError extends Error {}
+
 export class SpriteExecError extends Error {
   readonly exitStatus: number;
 

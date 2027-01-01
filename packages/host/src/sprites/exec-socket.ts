@@ -3,7 +3,7 @@ import { finished, pipeline } from "node:stream/promises";
 import { StringDecoder } from "node:string_decoder";
 import { WebSocket } from "ws";
 import { z } from "zod";
-import { SpritesHttpError } from "./types.js";
+import { SpritesConnectionError, SpritesHttpError } from "./types.js";
 import type { SpriteCommand, SpriteExecInput, SpriteExecResult, SpriteExecSession, SpriteSignal } from "./types.js";
 
 const sessionInfo = z.object({ type: z.literal("session_info"), session_id: z.string().min(1), tty: z.boolean().default(false) });
@@ -68,7 +68,7 @@ export function openExecSocket(
     const exit = new Promise<number>((accept, fail) => { resolveExit = accept; rejectExit = fail; });
     void exit.catch(() => {});
     let ready = false, done = false;
-    const timer = setTimeout(() => finish(new Error("Opening Sprites exec timed out")), 30_000);
+    const timer = setTimeout(() => finish(new SpritesConnectionError("Opening Sprites exec timed out")), 30_000);
     const abort = () => finish(new Error("Sprites exec aborted"));
     input.signal?.addEventListener("abort", abort, { once: true });
 
@@ -91,7 +91,7 @@ export function openExecSocket(
       stderr.end();
     }
 
-    const disconnect = () => finish(new Error("Sprites exec disconnected before exit"));
+    const disconnect = () => finish(new SpritesConnectionError("Sprites exec disconnected before exit"));
     function end() {
       if (tty) disconnect();
       else if (stdin.writable) stdin.end();

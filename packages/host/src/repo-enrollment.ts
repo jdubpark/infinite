@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { homedir } from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { validateLinearConfig } from "./config.js";
 import { missingTeamExecutionIdentity, type Config, type Project } from "./types.js";
@@ -88,10 +89,15 @@ interface EnrollmentStore {
   pendingRetirements?: Record<string, PendingEnrollmentRetirement>;
 }
 interface Options {
-  isBusy?: (projectId: string) => boolean | Promise<boolean>;
+  isBusy?: (projectId: string, correction: boolean) => boolean | Promise<boolean>;
+  correctionBlocker?: (projectId: string) => string | undefined;
+  corrected?: (projectId: string, changed: string) => void;
   effectGate?: EffectGate;
   onEnrollmentChanged?: (event: EnrollmentChangeEvent) => void;
 }
+const CORRECTABLE: ReadonlySet<string> = new Set(["team.checks", "team.setup"]);
+const changedFields = (before: object, after: object) => [...new Set([...Object.keys(before), ...Object.keys(after)])]
+  .filter(field => !isDeepStrictEqual(Reflect.get(before, field), Reflect.get(after, field)));
 
 const emptyStore = (): EnrollmentStore => ({ version: 2, projects: {}, requests: {}, generations: {} });
 const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
@@ -673,14 +679,7 @@ export class RepoEnrollmentService {
     if (!this.config.teams) throw new TeamError(409, "teams-not-configured", "Configure the host team workspace before enrolling a repository.");
     if (missingTeamExecutionIdentity(this.config))
       throw new TeamError(409, "team-execution-identity-required", "Configure a team command prefix for the provider execution identity before enrolling this repository.");
-    if (await this.options.isBusy?.(projectId)) throw new TeamError(409, "project-busy", "Repository enrollment cannot change while a team run or project synchronization is active.");
-
-    this.assertProjectPathAllowed(path);
     const teamworkPath = request.teamwork === undefined ? (current?.teamwork ? this.teamworkPath(current.teamwork) : project.teamworkDir) : request.teamwork === null ? undefined : this.teamworkPath(request.teamwork);
-    this.assertTeamworkPathAllowed(teamworkPath);
-    const commit = await this.assertCleanGitRoot(project.path, this.config.teams?.commandPrefix);
-    if (!commit) throw new TeamError(409, "project-git-head-required", "Commit the repository before enrolling it for team work.");
-
     const nextRevision = revision + 1;
     const inheritedLinear = current && Object.hasOwn(current, "linear") ? current.linear : project.linear ?? null;
     const entry: StoredEnrollment = {
@@ -692,13 +691,31 @@ export class RepoEnrollmentService {
       ...(request.autonomy !== undefined ? { autonomy: request.autonomy } : current?.autonomy !== undefined ? { autonomy: current.autonomy } : {}),
       revision: nextRevision,
     };
+    const changed = [...changedFields({ ...current, linear: inheritedLinear, ...(request.teamwork === undefined ? { teamwork: entry.teamwork } : {}), team: undefined, revision: undefined }, { ...entry, team: undefined, revision: undefined }),
+      ...changedFields(current?.team ?? {}, entry.team).map(field => `team.${field}`), ...(request.permissionOptOut ? ["permissionOptOut"] : [])];
+    const fixed = changed.filter(field => !CORRECTABLE.has(field));
+    const correction = Boolean(current) && changed.length > 0 && fixed.length === 0;
+    const refuseWhile = (busy: unknown) => {
+      if (!busy) return;
+      const detail = correction ? this.options.correctionBlocker?.(projectId) ?? "A session of the project is still active."
+        : current && fixed.length ? `While every run is blocked or paused, only the checks and the setup can change. This request also changes ${fixed.join(", ")}.` : undefined;
+      throw new TeamError(409, "project-busy", ["Repository enrollment cannot change while a team run or project synchronization is active.", ...(detail ? [detail] : [])].join(" "));
+    };
+    refuseWhile(await this.options.isBusy?.(projectId, correction));
+
+    this.assertProjectPathAllowed(path);
+    this.assertTeamworkPathAllowed(teamworkPath);
+    const commit = await this.assertCleanGitRoot(project.path, this.config.teams?.commandPrefix);
+    if (!commit) throw new TeamError(409, "project-git-head-required", "Commit the repository before enrolling it for team work.");
+
     const applied = enrollmentAutonomy(entry, this.config).mode;
     const prospective: Config = { ...this.config, projects: this.config.projects.map(item => item.id === projectId ? { ...item, team: entry.team, ...(entry.teamwork ? { teamworkDir: teamworkPath } : {}), ...(entry.linear === null ? { linear: undefined } : entry.linear ? { linear: entry.linear } : {}) } : item) };
     try { validateLinearConfig(prospective); }
     catch { throw new TeamError(409, "linear-configuration-invalid", "The requested Linear mapping conflicts with the host credential or protected workspace paths."); }
-    if (await this.options.isBusy?.(projectId)) throw new TeamError(409, "project-busy", "Repository enrollment cannot change while a team run or project synchronization is active.");
+    refuseWhile(await this.options.isBusy?.(projectId, correction));
     if (this.projectPath(project) !== path || await this.assertCleanGitRoot(project.path, this.config.teams.commandPrefix) !== commit)
       throw new TeamError(409, "project-changed", "The repository changed during enrollment validation. Refresh it before saving.");
+    if (correction) refuseWhile(this.options.correctionBlocker?.(projectId));
 
     const responseProject: Project = { ...project, team: entry.team as Project["team"] };
     if (entry.source) responseProject.source = entry.source; else delete responseProject.source;
@@ -722,6 +739,7 @@ export class RepoEnrollmentService {
     else delete project.teamworkDir;
     if (entry.linear === null) delete project.linear;
     else if (entry.linear) project.linear = entry.linear;
+    if (correction) this.options.corrected?.(projectId, changed.map(field => field.slice("team.".length)).sort().join(" and "));
     return { view: structuredClone(response), first: nextRevision === 1 };
   }
 

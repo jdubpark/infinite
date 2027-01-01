@@ -210,6 +210,10 @@ export class GoalService {
   activeForProject(projectId: string) {
     return [...this.records.values()].some(({ goal, launch, control }) => goal.projectId === projectId && (Boolean(launch || control || goal.activeTeamId) || ["running", "needs-input", "paused"].includes(goal.status)));
   }
+  correctionBlocker(projectId: string) {
+    const goal = [...this.records.values()].find(({ goal, launch, control }) => goal.projectId === projectId && (launch || control || goal.status === "running" || goal.status === "needs-input"))?.goal;
+    return goal && `Goal ${goal.id} is ${goal.status} and can start a run, so pause it first. Its title is "${goal.title}".`;
+  }
   create(input: CreateGoal, admit?: () => void, criteria?: CriterionInput[], promote?: true) {
     const request = parseCreateGoal(input);
     const payload = criteria ? { ...request, criteria, ...(promote ? { promote } : {}) } : request;

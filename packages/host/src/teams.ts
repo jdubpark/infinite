@@ -39,6 +39,7 @@ import type { ProjectSourceService } from "./project-source.js";
 import type { RepositoryGraphs } from "./repository-graphs.js";
 import { TeamError, assertTeamPath, ensureDefaultTeamRoot, ensureHostDirectory } from "./team-workspace.js";
 import { CommandFence, commandStopReasons } from "./team-command-fence.js";
+import { recordCheckCorrection, runInTheWay } from "./check-correction.js";
 import type { VolumeUsage } from "./storage.js";
 import type { PermissionAgentServices } from "./permission-agent-types.js";
 import { activeMember, activeTeamRun, assignment, damagedReadStateReason, digest, timestamp } from "./team-kernel.js";
@@ -489,7 +490,10 @@ export class TeamService {
   private persistRetiredRunId(...args: Parameters<TeamRestore["persistRetiredRunId"]>) { return this.restore.persistRetiredRunId(...args); }
   rateTask(id: string, taskId: string, input: { requestId: string; score: number; note?: string; expectedRevision?: number }) { return this.mutations.rateTask(id, taskId, input); }
   async bundle(id: string) { assertTeamExecutionIdentity(this.config, this.visible(id).run); return this.views.bundle(id); }
-  activeForProject(projectId: string) { return [...this.records.values()].some(({ run }) => !run.replay && run.projectId === projectId && activeTeamRun(run.status)); }
+  private activeRuns(projectId: string) { return [...this.records.values()].filter(({ run }) => !run.replay && run.projectId === projectId && activeTeamRun(run.status)); }
+  activeForProject(projectId: string) { return this.activeRuns(projectId).length > 0; }
+  correctionBlocker(projectId: string) { return runInTheWay(this.activeRuns(projectId)); }
+  checksCorrected(projectId: string, changed: string) { recordCheckCorrection(this.activeRuns(projectId), changed, { event: (stored, text) => this.event(stored, text), save: stored => this.save(stored) }); }
   projectHolders(projectId: string): Pick<TeamView, "id" | "projectId" | "status" | "reason" | "missionId">[] { return [...this.records.values()].flatMap(({ run }) => !run.replay && run.projectId === projectId && activeTeamRun(run.status) ? [{ id: run.id, projectId: run.projectId, status: run.status, ...(run.reason ? { reason: run.reason } : {}), ...(run.missionId ? { missionId: run.missionId } : {}) }] : []); }
   isActiveRun(id: string) { const stored = this.records.get(id); return Boolean(stored && activeTeamRun(stored.run.status)); }
   private creatorHost(): CreatorHost {

@@ -328,11 +328,27 @@ function readLine(source: string, start: Directory, real: PathResolver | undefin
     if (command.name === "cd" || command.name === "pushd" || command.name === "popd") directory = changeDirectory(command, directory, real, reasons);
     commands.push(command);
   };
+  let restored = start, list = start;
+  const groups: Array<[Directory, Directory]> = [];
+  const flushEach = () => {
+    const words = current, apart = restored.path !== directory.path || restored.unknown !== directory.unknown;
+    flush();
+    if (!apart) { restored = directory; return; }
+    const kept = directory;
+    current = words; directory = restored;
+    flush();
+    restored = directory; directory = kept;
+  };
   for (const token of tokens) {
-    if (token.kind === "op" && SEPARATORS.has(token.text)) { flush(); piped ||= token.text === "|" || token.text === "|&"; }
-    else current.push(token);
+    if (token.kind !== "op" || !SEPARATORS.has(token.text)) { current.push(token); continue; }
+    flushEach();
+    piped ||= token.text === "|" || token.text === "|&";
+    if (token.text === "(") groups.push([restored, list]);
+    if (token.text === ")") [restored, list] = groups.pop() ?? [restored, list];
+    if (token.text === "&") restored = list;
+    if (["(", ";", "&", "\n"].includes(token.text)) list = restored;
   }
-  flush();
+  flushEach();
   return commands;
 }
 

@@ -1132,7 +1132,10 @@ Limits that remain:
   after a reserved word (`if`, `then`, `do`, `!`, `time`), in a `{ }` group and
   in a function body a second time without that word. A `cd` in such a place
   changes the directory of no later command, and the request is raised. A `cd`
-  directly after `time` does change it, as in the shell, and is raised too. The
+  directly after `time` does change it, as in the shell, and is raised too. A
+  `cd` inside parentheses, or in a list that ends with `&`, changes the
+  directory of the later commands for the host, but not for the shell. The host
+  reads those commands in both directories and judges the paths of both. The
   host decodes `$'...'` and `$"..."` and raises every command that holds one.
   A quote inside `${...}` in double quotes can end the string earlier for the
   host than for the shell. Such a command is raised, and so is a text whose last

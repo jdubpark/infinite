@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { runInTheWay } from "../packages/host/src/check-correction.js";
 import { GoalService } from "../packages/host/src/goals.js";
 import type { Manager } from "../packages/host/src/manager.js";
 import { hostProcesses, newWitness, type CensusResult, type HostProcesses } from "../packages/host/src/process-census.js";
@@ -96,11 +97,15 @@ test("a goal's resume that arrives while the stopped setup still ends waits for 
   } finally { await h.close(); }
 });
 
-test("a paused goal names the owner's statement while the host cannot tell whether the stopped setup ended, and goes on after it (INF-795)", POSIX, async () => {
+for (const restarted of [false, true])
+test(`a paused goal${restarted ? " after a host restart" : ""} names the owner's statement while the host cannot tell whether the stopped setup ended, and goes on after it (INF-795)`, POSIX, async () => {
   const h = await preparing(() => ({ ok: false, problem: "prefix-unsupported" }));
   try {
     await h.goals.pause(h.goal().id, h.act());
+    await h.paused();
+    if (restarted) await h.restart();
     await until(h.saved, record => Boolean(record.pending?.failure) && !record.halt, "the stopped setup", 30_000);
+    assert.match(h.team().reason ?? "", /`infinite team processes-ended RUN_ID`/, "the paused run names the statement before anyone tries to resume it");
     await h.goals.resume(h.goal().id, h.act());
     await until(h.goal, goal => goal.status === "blocked" || Boolean(goal.reason?.includes(`\`infinite team processes-ended ${h.run}\``)), "the goal's reason");
     assert.deepEqual([h.goal().status, h.team().status, h.saved().pending?.kind], ["running", "paused", "member"], h.goal().reason);
@@ -151,10 +156,10 @@ function stopped(pending: Operation, extra: object = {}) {
   f.run.members = [];
   Object.assign(f.run, { status: "paused", headCommit: f.run.baseCommit, ...extra });
   f.writeTeam({ halt: "pause", census: { pendingId: id, at, state: "ended" },
-    pending: { id, revision: 1, prefixed: false, witness: newWitness(), ...pending, failure: { reason: "A team Git operation failed.", at, ...pending.failure } } });
+    pending: { id, revision: 1, prefixed: false, witness: newWitness(), ...pending, ...(pending.failure ? { failure: { reason: "A team Git operation failed.", at, ...pending.failure } } : {}) } });
   const teams = f.openTeam({ processes: { ...hostProcesses, census: async () => ({ ok: true, findings: [] }) } });
   const internals = deliveryInternals(teams), stored = internals.records.get(f.run.id)!;
-  return { stored, step: () => internals.step(stored), resume: () => refusalOf(teams.resume(f.run.id, { requestId: randomUUID(), revision: 1 })),
+  return { stored, blocksCorrection: () => Boolean(runInTheWay([stored] as unknown as Parameters<typeof runInTheWay>[0])), step: () => internals.step(stored), resume: () => refusalOf(teams.resume(f.run.id, { requestId: randomUUID(), revision: 1 })),
     async close() { await teams.close(); f.close(); } };
 }
 
@@ -162,24 +167,27 @@ for (const code of ["workspace-operation-failed", "team-setup-failed"])
 test(`a run that an earlier host left paused with ${code} becomes free after the update (INF-795)`, async () => {
   const h = stopped({ kind: "member", failure: { code } }, { blockCode: code, reason: "A member's configured setup command failed." });
   try {
+    assert.equal(h.blocksCorrection(), true, "before the first look the project's checks cannot be corrected");
     await h.step();
     assert.deepEqual([h.stored.run.status, h.stored.pending, h.stored.halt, h.stored.run.blockCode, h.stored.run.reason], ["paused", undefined, undefined, undefined, undefined]);
+    assert.equal(h.blocksCorrection(), false, "the first look frees the correction without a resume");
     assert.equal(await h.resume(), "accepted");
     assert.deepEqual([h.stored.run.status, h.stored.run.revision], ["planning", 2]);
   } finally { await h.close(); }
 });
 
 for (const [name, pending] of [
-  ["a further turn of the permission reviewer", { kind: "member", source: { role: "permission-coordinator" }, failure: { code: "workspace-operation-failed" } }],
+  ["a failed further turn of the permission reviewer", { kind: "member", source: { role: "permission-coordinator" }, failure: { code: "workspace-operation-failed" } }],
+  ["a further turn of the permission reviewer, interrupted by a restart,", { kind: "member", source: { role: "permission-coordinator" } }],
   ["a preparation that found an unsafe team root", { kind: "member", failure: { code: "team-root-unsafe" } }],
-  ["an integration", { kind: "result", failure: { code: "workspace-operation-failed" } }],
-  ["a check", { kind: "check", failure: { code: "workspace-operation-failed" } }],
+  ["a failed integration", { kind: "result", failure: { code: "workspace-operation-failed" } }],
+  ["a failed check", { kind: "check", failure: { code: "workspace-operation-failed" } }],
 ] as const)
-test(`a paused run keeps ${name} that failed, and its resume stays refused (INF-795)`, async () => {
-  const h = stopped(pending);
+test(`a paused run keeps ${name} and its resume stays refused (INF-795)`, async () => {
+  const h = stopped(pending), code = "failure" in pending ? pending.failure.code : undefined;
   try {
     await h.step();
     assert.match(await h.resume(), /^team-reconciliation-required: /);
-    assert.deepEqual([h.stored.pending?.kind, h.stored.halt, h.stored.run.status], [pending.kind, "pause", "paused"]);
+    assert.deepEqual([h.stored.pending?.kind, h.stored.pending?.failure?.code, h.stored.halt, h.stored.run.status], [pending.kind, code, "pause", "paused"]);
   } finally { await h.close(); }
 });

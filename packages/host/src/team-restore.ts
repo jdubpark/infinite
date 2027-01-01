@@ -9,7 +9,7 @@ import { TEAM_ROLE_VALUES } from "./team-role.js";
 import type { EntryIngestQueue } from "./team-entry-ingest.js";
 import type { TeamSaveTracker } from "./team-activity.js";
 import { COMMAND_STOP_UNCONFIRMED_REASON, LEGACY_READ_ONLY_ROLE_CHANGED_FILES_REASON, TeamError } from "./team-workspace.js";
-import { processesCleared, RestoredCommandStops, stopFenced } from "./team-command-fence.js";
+import { preparesAgent, processesCleared, RestoredCommandStops, stopFenced } from "./team-command-fence.js";
 import { censusCounts } from "./team-leftover.js";
 import { hostProcesses, sameOrUnverifiedBoot, type CensusResult } from "./process-census.js";
 import { isReadPoolMember, TeamReadPool } from "./team-read-pool.js";
@@ -387,7 +387,7 @@ export class TeamRestore {
           !stored.deliveryAttempt && !run.deliveryReceipt && !run.stopReason && completedChecks(stored, run.revision);
         if (stored.run.status === "paused") {
           stored.halt = "pause";
-          if (interruptedInFlight && pending.kind === "member")
+          if (interruptedInFlight && preparesAgent(pending))
             pending.failure = { code: "workspace-operation-failed", reason: "The host restarted while it prepared an agent for a paused team.", at: timestamp() };
           this.host.event(stored, "The host restarted with an unresolved operation from a paused team. The pause remains in effect and the intent will not be replayed.");
         } else if (stored.run.status === "cancelled") {

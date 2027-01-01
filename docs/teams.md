@@ -1987,11 +1987,13 @@ reports the goal as refused. The goal's reason names the command:
 The host checks the conditions of this section first and refuses a text that the run
 would not take. It then saves the goal as running with your text, and after that it
 gives the text to the run, which starts another delivery agent. A pause, a halt or a
-cancel that comes before the run has the text stops it, and no agent starts. If the
-run refuses the text after all, the goal is paused again and shows the run's reason.
-If the host stops after the goal was saved, it gives the same text to the run after
-the start, and the run starts one agent for it. If the host stops while that agent is
-prepared, the run and its goal are blocked.
+cancel that comes before the run has the text stops it, and no agent starts. One that
+comes later stops the new agent. An agent that is still queued can start before this
+stop reaches the run, and the host then ends its session. If the run refuses the text
+after all, the goal is paused again and shows the run's reason. If the host stops after
+the goal was saved, it gives the same text to the run after the start, and the run
+starts one agent for it. If the host stops while that agent is prepared, the run and its
+goal are blocked.
 
 The goal's reason names only `infinite goal cancel GOAL_ID` when no other agent can
 start: the delivery agent had already reported, the run is at its member limit, it

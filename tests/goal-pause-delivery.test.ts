@@ -234,6 +234,33 @@ test(`a host stop ${at} leaves a ${kind} goal with one new delivery agent at mos
   } finally { await h.close(); }
 });
 
+test("the owner's text continues a delivery whose run still holds an earlier question that a direction replaced", { timeout: 120_000 }, async () => {
+  const h = await record("finite"), { manager } = h.teams as unknown as { manager: { state?: unknown } };
+  const { members, tasks, review } = h.run, { checkHead, deliveryAttempt, deliveryReviewApproval } = h.stored;
+  const asker: typeof h.member = { ...structuredClone(h.member), memberId: randomUUID(), sessionId: randomUUID(), stopRequestId: randomUUID(), role: "project-manager", title: "project manager", status: "reported",
+    report: { kind: "question", question: "Which summary is right?", options: ["The short one", "The long one"] } };
+  try {
+    manager.state = async () => ({ status: "exited", seq: 0, attention: { state: "idle" } });
+    Object.assign(h.run, { status: "planning", members: [...members.filter(member => member !== h.member), asker], tasks: [], review: undefined });
+    h.stored.deliveryAttempt = undefined;
+    await h.inside.step(h.stored);
+    await h.step();
+    assert.deepEqual([h.goal().status, h.run.status, asker.status, h.run.decisions.length], ["needs-input", "needs-input", "waiting", 1], h.run.reason);
+    await h.goals.steer(h.id, h.act({ text: "Keep the short summary." }));
+    await h.step();
+    await h.inside.step(h.stored);
+    assert.deepEqual([h.goal().status, h.held().control, h.run.revision, h.stored.halt, asker.status, asker.revision], ["running", undefined, 2, undefined, "waiting", 1], h.goal().reason);
+    for (const item of [...members, ...tasks]) item.revision = 2;
+    Object.assign(h.run, { status: "delivering", members: [asker, ...members], tasks, review: { ...review, revision: 2 } });
+    Object.assign(h.stored, { checkHead, deliveryAttempt: { ...deliveryAttempt, revision: 2 }, deliveryReviewApproval: { ...deliveryReviewApproval, revision: 2 } });
+    const body = await ready(h);
+    assert.match(h.goal().reason ?? "", GO_ON(h.id));
+    assert.equal(await answer(h.goals.resume(h.id, body)), "accepted");
+    await goesOn(h);
+    assert.equal(asker.status, "waiting");
+  } finally { await h.close(); }
+});
+
 for (const how of ["pause", "cancel", "halt"] as const) for (const received of [false, true])
 test(`a ${how} stops a confirmed delivery that its run has ${received ? "" : "not "}received`, { timeout: 120_000 }, async () => {
   const h = await record("finite"), haltId = randomUUID();

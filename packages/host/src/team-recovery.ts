@@ -200,7 +200,8 @@ export class TeamRecovery {
         : `The delivery agent reported a finished delivery: ${late.pullRequestUrl}. The host starts no other delivery agent after such a report. Compare that pull request on GitHub with this run before you cancel it.`);
       if (run.deliveryReceipt || deliveredAtRevision(run) || run.pullRequest && (!run.pullRequest.branch || await isAncestorCommit(run.workspace, run.pullRequest.headCommit, run.headCommit, this.host.config.teams?.commandPrefix) !== true))
         throw new TeamError(409, "delivery-reconciliation-unavailable", "A recorded pull request or delivery receipt must be reconciled before starting another delivery attempt.");
-      if (run.members.some(member => member.status !== "stopped"))
+      const askedEarlier = (member: TeamMember) => member.status === "waiting" && member.role !== "permission-coordinator" && member.revision < run.revision;
+      if (run.members.some(member => member.status !== "stopped" && !askedEarlier(member)))
         throw new TeamError(409, "delivery-reconciliation-unavailable", "Every team member must be confirmed stopped before delivery reconciliation.");
       if ((run.permissionDecisions ?? []).some(decision => ["pending", "reviewing", "approved", "answering", "uncertain"].includes(decision.status)))
         throw new TeamError(409, "delivery-reconciliation-unavailable", "An unresolved permission decision must be reconciled before delivery can continue.");

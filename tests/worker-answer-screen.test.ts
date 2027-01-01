@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
+import { requesterNotice } from "../packages/host/src/permission-policy.js";
 import { permissionEvidenceHash } from "../packages/host/src/team-permissions.js";
 import type { ControlLease, Receipt } from "../packages/host/src/types.js";
 import { waitFor } from "./helpers.js";
@@ -51,6 +52,8 @@ const trust = (no: string, yes: string) => ["/srv/project", "", "Quick safety ch
 const menuWith = (title: string) => [title, "› 1. Yes", "  2. No"];
 for (const [name, first, next, option, key] of [
   ["a yes-or-no question appears below the menu", dialog("npm run check"), [...dialog("npm run check"), "", "Overwrite the lockfile? [Y/n]"], 1, "\x1b[B"],
+  ["a question that starts like a key hint appears below the menu", ["Permission needed", "› 1. No", "  2. Yes, proceed once"],
+    ["Permission needed", "  1. No", "› 2. Yes, proceed once", "     Press y to proceed or n to cancel [Y/n]"], 1, "\x1b[B"],
   ["only a title that ends with [y/n] is left of the menu", menuWith("Overwrite the lockfile? [y/n]"), ["Overwrite the lockfile? [y/n]"], 1, "\x1b[B"],
   ["the trust dialog is drawn without its marker", trust(" ", "❯"), trust(" ", " "), 0, "\x1b[A"],
 ] as const) test(`nothing more is typed for a menu answer when ${name} after the arrow key`, { timeout: 30_000 }, async () => {
@@ -73,12 +76,12 @@ test("a trust dialog without its marker takes no answer and keeps its card until
   } finally { await worker.stop(); }
 });
 
-for (const scope of ["session", "team"] as const) test(`a delegated ${scope} answer with the tool of a hook types no Enter once an unknown question stands below the dialog`, { timeout: 30_000 }, async () => {
-  const team = { runId: randomUUID(), memberId: randomUUID(), revision: 1, role: "implementer" as const }, menu = ["npm run check", "Permission needed", "› 1. No", "  2. Yes, proceed once"];
+async function answerDelegated(scope: "session" | "team", pages: string[][], text?: string, late?: { key: string; ms: number; marker: number }) {
+  const team = { runId: randomUUID(), memberId: randomUUID(), revision: 1, role: "implementer" as const };
   const worker = await fixture("demo", "", scope === "team" ? team : undefined, { 40: 600 });
   try {
-    await worker.command(`late ${JSON.stringify({ key: "\x1b[B", ms: 0, marker: 1, command: "npm run check" })}`);
-    await worker.command(`queue ${JSON.stringify([menu, [...menu, "", "Ok to proceed? (y)"]])}`);
+    await worker.command(`late ${JSON.stringify({ ...late, command: "npm run check" })}`);
+    await worker.command(`queue ${JSON.stringify(pages)}`);
     process.kill((await waitFor(() => worker.call({ op: "state" }), state => Boolean(state.attention.prompt?.hash))).pid!, "SIGUSR2");
     const prompt = (await waitFor(() => worker.call({ op: "state" }), state => Boolean(state.attention.prompt?.hash && state.attention.prompt.tool))).attention.prompt!;
     assert.equal(prompt.pinned, true);
@@ -86,7 +89,7 @@ for (const scope of ["session", "team"] as const) test(`a delegated ${scope} ans
     const { id: leaseId } = await worker.call<ControlLease>({ op: "control", action: "claim", actor });
     const common = { requestId: randomUUID(), decisionId, targetSessionId: worker.id, targetCwd: worker.cwd, promptId: prompt.id, promptHash: prompt.hash!,
       evidenceHash: permissionEvidenceHash(prompt), option: 1, actor, leaseId };
-    const receipt = await worker.call<Receipt>(scope === "session" ? { op: "session-permission-answer", ...common }
+    const receipt = await worker.call<Receipt>(scope === "session" ? { op: "session-permission-answer", ...common, ...(text === undefined ? {} : { text }) }
       : { op: "team-answer", ...common, choice: "accept", assignment: team, expiresAt: new Date(Date.now() + 60_000).toISOString(), policyHash: "a".repeat(64) }).catch((error: Error) => error.message);
     const { id } = await worker.call<ControlLease>({ op: "control", action: "claim", actor: phone, takeover: true });
     await worker.call({ op: "raw", requestId: randomUUID(), text: ".", actor: phone, leaseId: id });
@@ -94,6 +97,11 @@ for (const scope of ["session", "team"] as const) test(`a delegated ${scope} ans
     assert.equal(typed, ".");
     assert.match(typeof receipt === "string" ? receipt : receipt.state, /uncertain|result is unknown/);
   } finally { await worker.stop(); }
+}
+
+for (const scope of ["session", "team"] as const) test(`a delegated ${scope} answer with the tool of a hook types no Enter once an unknown question stands below the dialog`, { timeout: 30_000 }, async () => {
+  const menu = ["npm run check", "Permission needed", "› 1. No", "  2. Yes, proceed once"];
+  await answerDelegated(scope, [menu, [...menu, "", "Ok to proceed? (y)"]], undefined, { key: "\x1b[B", ms: 0, marker: 1 });
 });
 
 const text = "Use a dry run";
@@ -135,6 +143,32 @@ test("feedback is held back when another dialog is on the screen before attentio
     const kinds = await waitFor(async () => worker.events().map(event => event.data.kind), all => all.includes("answer"));
     assert.equal(kinds.slice(0, kinds.indexOf("answer")).filter(kind => kind === "prompt-open").length, 1, "attention held the new dialog before the feedback was checked");
   }, { 150: 150, 1000: 600_000 }), held);
+});
+
+const clipped = ["› 2. Keep existing files", "  3. Ask before replacing files [y/n]"];
+for (const [name, rows] of Object.entries({
+  "": clipped, " and its marker": clipped.map(row => row.replace("›", " ")), " and it does not end with [y/n]": clipped.map(row => row.replace(" [y/n]", "")),
+})) test(`feedback is held back when the next menu is drawn without its first option${name}`, { timeout: 30_000 }, async () => {
+  assert.deepEqual(await answerFirst([dialog("npm run check"), rows], { option: 1, text }), held);
+});
+
+test("the notice of a delegated session answer is held back when the next menu is drawn without its first option", { timeout: 30_000 }, async () => {
+  await answerDelegated("session", [dialog("npm run check"), clipped], requesterNotice("unrelated"));
+});
+
+test("ordinary input is refused once another question stands below the open dialog, before attention holds that question", { timeout: 30_000 }, async () => {
+  const worker = await fixture("demo", "", undefined, { 1000: 600_000 }), menu = ["Permission needed", "› 1. No", "  2. Yes, proceed once"];
+  const send = (force?: true) => worker.call<Receipt>({ op: "input", requestId: randomUUID(), text: "yes", submit: true, ...(force ? { force } : {}) });
+  try {
+    await worker.command(`show ${JSON.stringify(menu)}`);
+    const { id } = (await waitFor(() => worker.call({ op: "state" }), state => Boolean(state.attention.prompt?.hash))).attention.prompt!;
+    await worker.command(`show ${JSON.stringify([...menu, "", "Overwrite the lockfile? [Y/n]"])}`);
+    await waitFor(() => worker.call({ op: "state", screen: true }), state => state.screen.includes("Overwrite"));
+    await assert.rejects(send(), { code: "prompt-open" });
+    assert.equal((await worker.call({ op: "state" })).attention.prompt?.id, id);
+    assert.deepEqual(worker.events().filter(event => event.type === "input-intent" && event.data.op === "input"), []);
+    assert.equal((await send(true)).state, "delivered");
+  } finally { await worker.stop(); }
 });
 
 test("feedback is held back when a hook announces another request after the dialog closed", { timeout: 30_000 }, async () => {

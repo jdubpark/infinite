@@ -24,7 +24,7 @@ export function ownerOnlyPrompt(prompt: Pick<Prompt, "title" | "ownerOnly">): bo
 
 export function oneShotPermissionOption(prompt: Prompt): number | undefined {
   if (ownerOnlyPrompt(prompt) || prompt.kind !== "permission" || !["screen", "hook"].includes(prompt.source) || !prompt.hash ||
-      prompt.multiSelect || prompt.destructive || prompt.options.length < 2 || hasTruncatedEvidence(prompt.detail))
+      prompt.pinned === false || prompt.multiSelect || prompt.destructive || prompt.options.length < 2 || hasTruncatedEvidence(prompt.detail))
     return undefined;
   const toolEvidence = Boolean(prompt.tool?.name) && prompt.tool!.inputComplete === true && Object.keys(prompt.tool!.input).length > 0 && !hasTruncatedEvidence(prompt.tool!.input);
   const screenEvidence = !prompt.tool && prompt.source === "screen" && prompt.pinned === true && dialogCommand(prompt) !== undefined;

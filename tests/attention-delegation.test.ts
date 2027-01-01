@@ -53,6 +53,10 @@ test("one-shot review fails closed without complete and bounded evidence", () =>
   assert.equal(dialogCommand(truncated), undefined);
   assert.equal(oneShotPermissionOption(truncated), undefined);
 
+  const hooked: Prompt = { ...dialog, source: "hook", tool: { name: "Bash", input: { command: "npm run check" }, inputComplete: true } };
+  assert.deepEqual([true, undefined, false].map(pinned => oneShotPermissionOption({ ...hooked, pinned })), [0, 0, undefined],
+    "the tool of a hook does not stand in for a dialog that the host recognizes on the screen");
+
   const incompleteHook: Prompt = {
     ...dialog,
     source: "hook",

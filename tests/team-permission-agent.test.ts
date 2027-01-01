@@ -398,6 +398,10 @@ test("an applied relay keeps a delegated prompt with its owner if the policy cha
     run.permissions!.maxDecisions++;
     return answer(...args);
   };
+  const unknown = { ...state.attention, prompt: { ...state.attention.prompt!, pinned: false } };
+  agent.handOffPermission(stored, member, { ...state, attention: unknown });
+  assert.equal(agent.agentBusy(id), false);
+  assert.equal(promptOwner({ id: session.id, attention: unknown }, f.delivery, service), "user", "a dialog that the host does not recognize is never handed over");
   agent.handOffPermission(stored, member, state);
   assert.equal(agent.relayAuthority(project.id, [id]), undefined, "evidence collection already holds the prior run");
   assert.equal(agent.relayPublicationClear(project.id, id), false);

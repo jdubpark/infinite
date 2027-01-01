@@ -357,21 +357,31 @@ test("a host restart while a run waits for a Sprite continues the wait and integ
   } finally { await service.close(); }
 });
 
-test("a host shutdown ends a read in progress at once", async t => {
+for (const discard of [false, true]) test(`a host shutdown ends a read in progress at once${discard ? " when an owner's discard waits for it" : ""}`, async t => {
   const clock = fakeClock(t);
   const s = finished(t);
-  let reading = false;
-  s.api.getSprite = (_name, signal) => new Promise((_resolve, reject) => {
-    reading = true;
-    signal!.addEventListener("abort", () => reject(signal!.reason as Error), { once: true });
-  });
+  const started = Promise.withResolvers<void>(), stuck = Promise.withResolvers<never>();
+  s.api.getSprite = (_name, signal) => {
+    started.resolve();
+    if (!signal) return Promise.reject(new Error("The host is closing"));
+    signal.addEventListener("abort", () => stuck.reject(signal.reason), { once: true });
+    return stuck.promise;
+  };
   s.f.writeTeam();
-  const { service, read } = open(s, clock);
-  while (!reading) await sleep(10);
-  const started = Date.now();
-  await service.close();
-  assert.ok(Date.now() - started < 10_000);
-  assert.equal(read().run.members[0].status, "reported");
+  const { service, read, until } = open(s, clock);
+  await started.promise;
+  let removed: Promise<unknown> | undefined;
+  if (discard) {
+    await service.cancel(s.run.id, action(s.run));
+    await until(stored => stored.run.members[0].status === "stopped" && !stored.halt);
+    removed = assert.rejects(service.retireSprite(s.run.id, s.member.memberId, { revision: s.run.revision, sessionId: s.member.sessionId, discardUncollectedWork: true }));
+    await sleep(600);
+  }
+  const closed = service.close().then(() => "closed");
+  try { assert.equal(await Promise.race([closed, sleep(10_000).then(() => "still waiting")]), "closed"); }
+  finally { stuck.reject(new Error("The test ended")); }
+  await removed;
+  assert.equal(read().run.members[0].status, discard ? "stopped" : "reported");
 });
 
 for (const reading of [true, false]) test(`the owner can cancel and remove the Sprite while the host ${reading ? "reads it" : "waits for it"}`, async t => {

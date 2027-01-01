@@ -1852,8 +1852,10 @@ Two pauses end this automatic retry. The gate can close again after the host que
 next agent and before that agent started. The agent then stays queued until the gate
 opens. If the owner or a halt pauses the run at that time, the host stops the queued
 agent and refuses the resume. For a standalone run,
-`infinite team reconcile-delivery TEAM_ID "TEXT"` starts another agent. A run that belongs
-to a goal, a mission, or a handoff can only be cancelled.
+`infinite team reconcile-delivery TEAM_ID "TEXT"` starts another agent. For a run that
+belongs to a goal, `infinite goal resume GOAL_ID "TEXT"` does the same. Both commands are
+refused until the gate is open. A run that belongs to a mission or a handoff can only be
+cancelled.
 
 The other pause comes before the wait starts. When a delivery agent reports blocked, the
 host first stops that agent, which takes about half a second. If the owner or a halt

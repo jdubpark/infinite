@@ -5156,8 +5156,9 @@ remain visible.
 The host starts this recovery, and the retry of a blocked delivery, for a blocked
 run only when no goal and no mission owns the run. After a restart, the blocked run
 of a goal or a mission stays blocked with its reason, block code and delivery
-attempt, and the host starts no agent for it. A run that is not blocked yet keeps
-both, also when a goal or a mission owns it.
+attempt, and the host starts no agent for it. A goal or a mission that had not seen
+the block before the restart sees it afterwards. A run that is not blocked yet keeps
+this recovery and this retry, also when a goal or a mission owns it.
 
 A project manager may explicitly report `no-change` with evidence when the
 request is already satisfied, no implementation tasks have been planned, and

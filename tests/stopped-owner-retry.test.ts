@@ -162,8 +162,8 @@ test("a pass that cannot save the end of its halt revives no blocked run of a go
   assert.deepEqual({ ...before, status, revision, recovery, pending, members }, before);
 }));
 
-for (const owner of ["goal", "mission"] as const)
-test(`two restarts during a permission review never block the active run of a ${owner}`, { timeout: 120_000 }, () => scenario(owner, "review", false, async (h, owned, reopen) => {
+for (const owner of ["nobody", "goal", "mission"] as const)
+test(`two restarts during a permission review never block the active run of ${owner === "nobody" ? owner : `a ${owner}`}`, { timeout: 120_000 }, () => scenario(owner, "review", false, async (h, owned, reopen) => {
   const review = h.stored.pending!.id, seen: string[] = [];
   for (const findings of [[{ pid: 999999, reason: "recorded-process" }], []]) {
     const teams = await reopen(), internals = deliveryInternals(teams), stored = internals.records.get(h.id)!, save = internals.save.bind(teams);
@@ -171,14 +171,14 @@ test(`two restarts during a permission review never block the active run of a ${
     Object.assign((teams as unknown as { options: object }).options, { processes: { ...hostProcesses, table: async () => ({ boot: bootId(), rows: [] }), census: async () => ({ ok: true, findings }) } });
     note();
     internals.save = record => { note(); save(record); };
-    const second = owned.open(teams)!;
+    const second = owned.open(teams);
     try {
-      second.start(); await second.idle();
-      await internals.step(stored); await second.idle();
+      second?.start(); await second?.idle();
+      await internals.step(stored); await second?.idle();
       assert.equal(stored.pending?.id === review, findings.length > 0);
       if (second instanceof GoalService) assert.deepEqual([second.get(owned.id).status, second.get(owned.id).activeTeamId], ["running", h.id]);
-      else assert.equal(second.get(owned.id).subtasks[0]!.status, "running");
-    } finally { await second.close(); await teams.close(); }
+      else if (second) assert.equal(second.get(owned.id).subtasks[0]!.status, "running");
+    } finally { await second?.close(); await teams.close(); }
   }
   assert.deepEqual([...new Set(seen)].slice(0, 2), ["planning, result retained", "planning"]);
 }));

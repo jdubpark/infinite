@@ -7,6 +7,7 @@ import express from "express";
 import { EvidenceStore } from "../packages/host/src/evidence/store.js";
 import { OperationReceiptStore } from "../packages/host/src/evidence/operation-receipts.js";
 import { registerOperationRoutes } from "../packages/host/src/operation-routes.js";
+import { hostProcesses, type HostProcesses } from "../packages/host/src/process-census.js";
 import { TeamError } from "../packages/host/src/teams.js";
 import { ago, delivering, restarted } from "./fixtures/goal-delivery-record.js";
 import { deliveryInternals, endedSession } from "./fixtures/team-delivery-record.js";
@@ -136,6 +137,10 @@ const CLOSED: [string, (h: Harness) => void][] = [
   ["the delivery agent reported", h => { h.member.report = { kind: "blocked", summary: "The push was refused." }; }],
   ["the run is at its member limit", h => { h.run.goal!.maxMembers = h.run.members.length; }],
   ["the run belongs to an optimization relay", h => { h.run.relayApplied = true; }],
+  ["the preparation of another agent failed in a way that the host never clears", h => {
+    h.stored.pending = { id: randomUUID(), kind: "member", revision: 1, failure: { code: "team-root-unsafe", reason: "The team root is unsafe.", at: ago(1) } };
+    h.stored.halt = "pause";
+  }],
 ];
 test("a goal whose delivery cannot go on names only the cancel, and the cancel ends it", { timeout: 120_000 }, async () => {
   const h = await record("finite");
@@ -155,6 +160,8 @@ test("a goal whose delivery cannot go on names only the cancel, and the cancel e
       h.run.goal = structuredClone(run.goal);
       delete h.run.relayApplied;
       delete h.member.report;
+      h.stored.pending = undefined;
+      h.stored.halt = undefined;
       assert.deepEqual([h.run, h.member], [run, member], name);
     }
     await h.goals.cancel(h.id, h.act());
@@ -347,24 +354,30 @@ test("a resume whose goal could not be saved changes nothing, and the same reque
   }
 });
 
-test("a pause while another delivery agent is prepared leaves a goal that names the cancel", { timeout: 120_000 }, async () => {
-  const h = await record("finite");
+for (const census of ["sees that the preparation ended", "cannot tell"] as const)
+test(`a goal takes the owner's text again after a pause while another delivery agent was prepared, when the host ${census}`, { timeout: 120_000 }, async () => {
+  const h = await record("finite"), { options } = h.teams as unknown as { options: { processes?: HostProcesses } };
+  const statement = new RegExp(`The goal is stopping its active team\\..*\`infinite team processes-ended ${h.run.id}\``);
+  const shows = (reason: RegExp) => waitFor(async () => { await settled(h); return h.goal().reason ?? ""; }, text => reason.test(text), 20_000);
   try {
+    if (census === "cannot tell") options.processes = { ...hostProcesses, census: async () => ({ ok: false, problem: "prefix-unsupported" }) };
     await h.goals.resume(h.id, await ready(h));
     await h.step();
     assert.equal(h.stored.pending?.kind, "member");
     await h.goals.pause(h.id, h.act());
     await h.step();
     assert.match(h.goal().reason ?? "", /^The goal is stopping its active team\./);
-    await waitFor(() => Promise.resolve(h.stored.pending?.failure), Boolean, 20_000);
-    await h.teams.idle();
-    await settled(h);
-    assert.match(h.goal().reason ?? "", CANCEL(h.id));
-    await refused(h, CANCEL(h.id), { text: TEXT });
-    await refused(h, CANCEL(h.id));
-    await h.goals.cancel(h.id, h.act());
-    await settled(h);
-    assert.deepEqual([h.goal().status, h.goal().activeTeamId, h.run.status, h.agents().length], ["cancelled", undefined, "cancelled", 1], h.goal().reason);
+    if (census === "cannot tell") {
+      await shows(statement);
+      await refused(h, statement);
+      await refused(h, statement, { text: TEXT });
+      await h.teams.processesEnded(h.run.id, { requestId: randomUUID() });
+    }
+    await shows(GO_ON(h.id));
+    assert.deepEqual([...state(h), h.stored.pending, h.stored.halt], ["paused", undefined, "paused", 1, 1, undefined, undefined]);
+    h.run.lastActivityAt = ago(3);
+    assert.equal(await resume(h, { text: TEXT }), "accepted");
+    await goesOn(h);
   } finally { await h.close(); }
 });
 

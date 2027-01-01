@@ -5,7 +5,7 @@ import { HALT_PAUSED_TEAM, KEPT_PAUSED, LEFT_AS_IS, STILL_HALTED, pauseFailure, 
 import type { LinearService } from "./linear.js";
 import { TeamError } from "./team-workspace.js";
 import { putSealedReceipt, sealedReceiptDigest } from "./operation-receipt-helpers.js";
-import { HALT_CENSUS_MS, stopFenceLifted, type CommandFence, type TakenCensus } from "./team-command-fence.js";
+import { HALT_CENSUS_MS, preparesAgent, stopFenceLifted, type CommandFence, type TakenCensus } from "./team-command-fence.js";
 import { activeMember, commitId, digest, filesystemEntryExists, hasQueuedAnswer, heldStage, nextDeliveryReason, ownerDeliveryRoute, teamRunDirectory, timestamp, waitingDelivery, type TeamKernel } from "./team-kernel.js";
 import { stoppingReason } from "./goal-reasons.js";
 import { heldWaiting } from "./team-mutations.js";
@@ -136,8 +136,9 @@ export class TeamLifecycle {
   interruptedDelivery(stored: Stored): { reason: string; confirmable: boolean } | undefined {
     const { run, pending } = stored;
     if (!["paused", "blocked", "cancelled"].includes(run.status) || !stored.deliveryAttempt || heldWaiting(stored)) return undefined;
+    const clearing = run.status === "paused" && preparesAgent(pending) ? this.host.fence.refusal(stored, undefined)?.message : undefined;
     const stopping = stored.halt && (!pending || this.host.commands.has(run.id)), route = stored.halt ? "" : unreportedDeliveryRoute(stored);
-    return { confirmable: route !== "", reason: route || (stopping ? stoppingReason : `The goal's run stopped during its delivery, and the host cannot start another delivery agent for it. Look at the branch and the pull request on GitHub. \`infinite goal cancel ${run.goal?.id}\` ends the goal, and its existing work remains available.`) };
+    return { confirmable: route !== "", reason: route || (clearing ? `${stoppingReason} ${clearing}` : stopping ? stoppingReason : `The goal's run stopped during its delivery, and the host cannot start another delivery agent for it. Look at the branch and the pull request on GitHub. \`infinite goal cancel ${run.goal?.id}\` ends the goal, and its existing work remains available.`) };
   }
   resumeRefusal(stored: Stored, verificationRecovery: Stored["verificationRecovery"]): TeamError | undefined {
     const run = stored.run;

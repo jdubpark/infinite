@@ -1997,11 +1997,16 @@ goal are blocked.
 
 The goal's reason names only `infinite goal cancel GOAL_ID` when no other agent can
 start: the delivery agent had already reported, the run is at its member limit, it
-belongs to an optimization relay, or it is blocked or cancelled. It is also the only
-way on after a pause that interrupted the preparation of the new agent. While the goal
+belongs to an optimization relay, or it is blocked or cancelled. While the goal
 is paused, it keeps such a run and starts no other cycle. The new agent has the same
 bounded automatic retries as the delivery of a standalone run. A resume with text is
 refused when no delivery waits for it.
+
+After a pause or a halt that stopped the preparation of the new agent, the goal takes a
+text again as soon as the host has seen that nothing of the preparation runs. Until then
+the goal says that it is stopping its team. If the host cannot tell, the goal's reason
+names `infinite team processes-ended TEAM_ID`, and the goal takes the text after that
+statement.
 
 The route also refuses a run whose ended agent left changes in its clone. The
 refusal names the changed paths, or both commits when the checkout moved. Read the

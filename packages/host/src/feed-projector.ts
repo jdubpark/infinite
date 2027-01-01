@@ -224,9 +224,9 @@ export class FeedProjector {
   ): { ok: true; snapshot?: ProvenanceSnapshot } | { ok: false } {
     if (!this.deps.authority) return { ok: true };
     const allowHalted = extra?.allowHalted === true;
-    const flow = this.buildFeedFlow(entity);
     const targetProjectId = "projectId" in entity ? entity.projectId : undefined;
     try {
+      const flow = this.buildFeedFlow(entity);
       const snap = extra?.preCheckSnapshot ?? flow.snapshot(
         this.deps.authority.coordinator,
         targetProjectId ? [{ kind: "enrollment", scopeId: targetProjectId }] : [],

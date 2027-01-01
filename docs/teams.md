@@ -2009,6 +2009,22 @@ Until then the goal says that it is stopping its team. If the host cannot tell, 
 goal's reason names `infinite team processes-ended TEAM_ID`, and the goal takes the text
 after that statement.
 
+The time limit of a goal cancels nothing while the delivery of its run is unresolved. A
+run that still works pauses itself. Its goal pauses with it, keeps the run, and sends the
+"Goal needs you" push. A paused run stays as it is. The host refuses a resume with
+`goal-deadline` until you extend the goal, also for a standing goal:
+`infinite goal extend GOAL_ID MINUTES`, then the resume with your text. The release of a
+halt is refused in the same way, and both answers name the command. A cancel is accepted
+at any time. A run whose next
+delivery agent waited goes on after a resume without a text, and its retry counts once.
+The host still records a report that it was recording when the limit passed. A
+preparation that ends after the limit starts no agent.
+
+A host whose earlier permission coordinator is not retired
+(`permissionAgent.retireLegacyCoordinator`) has one exception. If a permission review of
+the delivery agent's request is pending when the limit passes, the paused run does not
+finish its stop, and the goal can only be cancelled.
+
 The route also refuses a run whose ended agent left changes in its clone. The
 refusal names the changed paths, or both commits when the checkout moved. Read the
 change first, because it can show that the agent did more than deliver. Then move
@@ -2412,6 +2428,8 @@ if the active team has a member with attention activity within the stall window
 old deadline, plus `extendMinutes`, and never passes `maxTotalMinutes`. The goal
 and its team record each extension with the policy that allowed it. A goal
 without that policy, or whose agents are all quiet, stops at its deadline as before.
+A goal whose run has an unresolved delivery pauses at its deadline; see
+[provider-side delivery](#optional-provider-side-delivery).
 Owners can also extend a running, paused, or time-stopped goal with
 `POST /api/goals/:id/extend`. A time-stopped goal returns to running once its
 stopped team has settled, and the ceiling rises to cover the new deadline.
@@ -3035,7 +3053,8 @@ time the previous cycle settled. `cadenceMinutes` is 30 to 10,080, default
 `maxMinutes`, `extendMinutes`, `maxTotalMinutes`, and `maxMembers` apply to each
 cycle. At each cycle start the host sets the deadline and the ceiling from that
 moment and gives the cycle `maxMembers` attempts, at most 60. A cycle that passes
-its time limit is stopped, and the goal goes on. Between cycles the goal has no
+its time limit is stopped, and the goal goes on. If the cycle's delivery is unresolved,
+the run and the goal pause. Between cycles the goal has no
 deadline, so the host refuses an extension then; an extension applies to the
 current cycle only. Each cycle takes the host's current lineup and records it.
 
@@ -3817,7 +3836,8 @@ soon as a look finds none of its processes, or at the owner's statement, and the
 run stays paused. A restarted host stops what still runs of the preparation, as
 it does for other interrupted operations. It records the failure code
 `preparation-interrupted`, and a further restart before the operation is cleared
-sends the stop again. While the look cannot tell, the paused run's reason names
+sends the stop again. The same code, with a reason that names the time limit, marks
+the preparation of another delivery agent that ended after the goal's time limit. While the look cannot tell, the paused run's reason names
 the owner's statement. Resume then starts a fresh plan from the recorded commit.
 A Resume that arrives while the command still stops is answered
 `members-stopping`, and a goal or a mission retries it. A further turn of a
@@ -5372,8 +5392,8 @@ Outcome `result` is `achieved`,
 `evidence` 8,000. An outcome requires a terminal goal with no active cycle or
 pending operation. Resume requires a paused goal whose deadline has not expired;
 extend the goal first if it has. A standing goal's deadline belongs to its
-cycle, so its resume ignores it; resume is refused while the project is not
-autonomous. A goal that was stopped during its delivery needs `text` in its resume
+cycle, so its resume ignores it unless the cycle's delivery is unresolved; resume is
+refused while the project is not autonomous. A goal that was stopped during its delivery needs `text` in its resume
 (see [provider-side delivery](#optional-provider-side-delivery)). Extending a standing goal between cycles returns
 `goal-not-extendable`.
 

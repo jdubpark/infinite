@@ -508,6 +508,7 @@ class Sim {
     if (result.stopped) {
       bump(this.counts, "cut:pass");
       const reopened = await this.reopen();
+      this.ownerCheck(before, "a stopped host pass");
       if (match(reopened, allowed) === undefined) this.unexpected(reopened, allowed, "the reopened record");
       if (reopened.halt) {
         const again = await this.host.call(step, "pass");

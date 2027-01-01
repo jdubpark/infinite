@@ -111,9 +111,14 @@ export function ratingTarget(machine: string, teamId: string, task: RatingTask):
   return { key: JSON.stringify([machine, teamId, id, revision]), id, revision, baseline };
 }
 
-export function ratingRequest(previous: { request: RatingRequest; baseline: string | null } | undefined, baseline: string, expectedRevision: number | undefined, score: OwnerRating["score"], createId: () => string): RatingRequest {
-  if (previous?.baseline === baseline && previous.request.score === score && previous.request.expectedRevision === expectedRevision) return previous.request;
+export function ratingRequest(previous: { request: RatingRequest; baseline: string | null; refused?: boolean } | undefined, baseline: string, expectedRevision: number | undefined, score: OwnerRating["score"], createId: () => string): RatingRequest {
+  if (previous?.baseline === baseline && previous.request.score === score && !previous.refused) return previous.request;
   return { requestId: createId(), score, ...(expectedRevision === undefined ? {} : { expectedRevision }) };
+}
+
+export function ratingRefused(failure: unknown, retry: boolean): boolean {
+  if (!failure || typeof failure !== "object" || !("status" in failure) || typeof failure.status !== "number") return false;
+  return failure.status >= 400 && failure.status < 500 && (!retry || ("code" in failure && failure.code === "task-revision-required"));
 }
 
 export function ratingConfirmed(target: RatingTarget, request: RatingRequest, receipt: unknown): boolean {

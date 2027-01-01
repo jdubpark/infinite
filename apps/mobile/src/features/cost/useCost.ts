@@ -3,7 +3,7 @@ import * as Crypto from "expo-crypto";
 import { repairLoopsPath, type RepairLoopReport } from "@infinite/attention/repair-metrics";
 import { api, connectionKey, type Connection } from "../../api/client";
 import { usePoll } from "../../api/usePoll";
-import { deviceTz, ratingConfirmed, ratingFailure, ratingRequest, ratingTarget, type DailySeries, type ModelsScorecard, type ProjectCost, type ProjectsList, type RatingRequest, type RatingTarget, type RatingTask, type UsageOverview } from "./model";
+import { deviceTz, ratingConfirmed, ratingFailure, ratingRefused, ratingRequest, ratingTarget, type DailySeries, type ModelsScorecard, type ProjectCost, type ProjectsList, type RatingRequest, type RatingTarget, type RatingTask, type UsageOverview } from "./model";
 import { refusedRepairLoad, type RepairLoad } from "./repair-model";
 
 const tz = () => `tz=${encodeURIComponent(deviceTz())}`;
@@ -38,7 +38,7 @@ export function useRepairLoops(connection: Connection, projectId?: string) {
   }, 30000, [connection, projectId]);
 }
 
-type RatingState = { request: RatingRequest; baseline: string | null; busy: boolean };
+type RatingState = { request: RatingRequest; baseline: string | null; busy: boolean; refused?: boolean };
 let ratings = new Map<string, RatingState>();
 const listeners = new Set<() => void>();
 function subscribe(listener: () => void) {
@@ -79,10 +79,11 @@ export function useTaskRating(connection: Connection, teamId: string, sendRevisi
     const busy = Boolean(state?.busy);
     async function onRate(score: RatingRequest["score"]) {
       if (!mounted.current || busy || !fresh || !target) return;
+      const held = ratings.get(target.key)?.request;
       const request = beginRating(target, sendRevision, score);
       if (!request) return;
       setError(null);
-      let message = "";
+      let message = "", refused = false;
       try {
         const receipt = await api(connection, `/teams/${encodeURIComponent(teamId)}/tasks/${encodeURIComponent(target.id)}/rating`, {
           method: "POST", body: request,
@@ -90,10 +91,10 @@ export function useTaskRating(connection: Connection, teamId: string, sendRevisi
         if (!ratingConfirmed(target, request, receipt)) {
           message = "The host did not confirm this task revision and score. Refresh the team before retrying.";
         }
-      } catch (failure) { message = ratingFailure(failure); }
+      } catch (failure) { message = ratingFailure(failure); refused = ratingRefused(failure, request === held); }
       const current = ratings.get(target.key);
       if (current?.request !== request || !current.busy) return;
-      publish(target.key, message && current.baseline !== null ? { ...current, busy: false } : undefined);
+      publish(target.key, message && current.baseline !== null ? { ...current, busy: false, refused } : undefined);
       if (!mounted.current) return;
       if (message) setError({ request, message });
       else onRecorded();

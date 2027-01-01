@@ -66,7 +66,12 @@ test("a rating names the task revision that the owner saw, and a replaced task i
     assert.equal((await shown()).revision, 3, "a task without its own revision is shown with the revision of the run");
     await refused({ expectedRevision: 2 }, 409, "stale-task-revision");
     for (const expectedRevision of [0, 1.5, "3"]) assert.equal((await rate({ expectedRevision })).status, 400);
-    assert.equal((await rate({ expectedRevision: 3 })).status, 200);
+    const unrevised = { requestId: randomUUID(), expectedRevision: 3 };
+    const rated = await rate(unrevised);
+    assert.deepEqual([rated.status, rated.body.title, rated.body.revision, rated.body.ownerRating.score], [200, "build", 3, 4]);
+    assert.deepEqual((await rate(unrevised)).body, rated.body, "a retry gets the same answer");
+    replace(buildTask(4));
+    assert.deepEqual((await rate(unrevised)).body, rated.body, "a retry gets the same answer after the task was replaced");
   } finally {
     await host.stop();
     f.close();

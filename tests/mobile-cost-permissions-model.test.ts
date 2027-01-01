@@ -31,7 +31,7 @@ test("retrying a score reuses the request ID and changing the score starts a new
   assert.deepEqual(ratingRequest(first, "original", 2, 4, () => "retry"), { requestId: "first", score: 4, expectedRevision: 2 });
   assert.deepEqual(ratingRequest(first, "original", 2, 5, () => "changed"), { requestId: "changed", score: 5, expectedRevision: 2 });
   assert.deepEqual(ratingRequest(first, "updated", 2, 4, () => "new"), { requestId: "new", score: 4, expectedRevision: 2 });
-  assert.deepEqual(ratingRequest(first, "original", undefined, 4, () => "older host"), { requestId: "older host", score: 4 });
+  assert.deepEqual(ratingRequest(first, "original", undefined, 4, () => "older host"), first.request);
 });
 
 const receipt = { id: "build", revision: 2, ownerRating: { score: 4, at: "2026-12-18T12:00:00.000Z" } };
@@ -115,6 +115,27 @@ test("a rating of a replaced task shows the host's message, and an older host ge
   }
   assert.deepEqual(requests.map(request => request.expectedRevision), [2, undefined]);
   assert.equal(harness.recorded(), 0);
+});
+
+test("an unconfirmed rating is sent again unchanged after a host update, and a clear refusal starts a new request", async t => {
+  const harness = ratingHarness(t, "updated");
+  if (!harness) return;
+  const requests: RatingRequest[] = [], task = { id: "build", revision: 2 };
+  const answers = [new Error("Connection lost"), failure(403, "remote-endpoint-denied"), failure(400, "task-revision-required", "Update the app."), failure(400, "invalid-request"), null];
+  harness.setRunRequestApiHandler(async body => {
+    const answer = answers[requests.push(body as RatingRequest) - 1];
+    if (answer) throw answer;
+    return receipt;
+  });
+  for (const sendRevision of [false, true, true, true, false]) {
+    const hook = harness.mount(sendRevision);
+    await hook.read().forTask(task, true).onRate(4);
+    hook.unmount();
+  }
+  assert.deepEqual(requests.slice(1, 3), [requests[0], requests[0]], "a refused retry leaves the first attempt unconfirmed");
+  assert.deepEqual(requests.map(request => request.expectedRevision), [undefined, undefined, undefined, 2, undefined]);
+  assert.equal(new Set(requests.map(request => request.requestId)).size, 3);
+  assert.equal(harness.recorded(), 1);
 });
 
 test("a new host score or timestamp ends an uncertain rating retry across remounts", async t => {

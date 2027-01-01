@@ -698,7 +698,7 @@ test("the host keeps a Sprite until the member of a continued run holds its work
   } finally { release.resolve(); await service.close(); }
 });
 
-test("the run takes a question after one final read", async t => {
+test("the run takes a question after one final read and replaces the member once the owner answers", async t => {
   const clock = fakeClock(t);
   const s = finished(t);
   s.run.tasks = [];
@@ -711,6 +711,11 @@ test("the run takes a question after one final read", async t => {
     assert.equal(run.status, "needs-input", run.reason);
     assert.ok(run.members[0].sprite?.collected);
     assert.equal(s.counts.manifests, 1);
+    await service.answer(run.id, run.decisions[0]!.id, { ...action(run), text: "The tracked file." });
+    const { members: [asked, next] } = (await until(stored => stored.run.members.length > 1)).run;
+    assert.equal(asked!.status, "stopped");
+    assert.equal(next!.role, "project-manager");
+    assert.match(next!.contextFeedback ?? "", /The tracked file\./);
   } finally { await service.close(); }
 });
 

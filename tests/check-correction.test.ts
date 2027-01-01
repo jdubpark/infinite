@@ -7,15 +7,16 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { Manager } from "../packages/host/src/manager.js";
 import { type CensusResult, hostProcesses } from "../packages/host/src/process-census.js";
-import type { TeamProject } from "../packages/host/src/team-types.js";
+import type { TeamProject, TeamView } from "../packages/host/src/team-types.js";
 import { TeamError, TeamService } from "../packages/host/src/teams.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { hostEntryArgs, waitFor } from "./helpers.js";
 import { fixture } from "./team-fixture.js";
 
 const exec = promisify(execFile);
+const AUTHORS = new Set(["project-manager", "implementer", "integrator"]);
 
-test("the owner corrects a blocked run's checks with repo init", { timeout: 240000 }, async () => {
+test("the owner corrects a blocked run's checks with repo init, and Resume runs the checks again on the same commit", { timeout: 240000 }, async () => {
   const f = await fixture("repeat-failed-check");
   const clientFile = join(f.host.root, "correction-client.json");
   writeFileSync(clientFile, JSON.stringify({ origin: f.host.origin, token: f.host.tokens.owner }), { mode: 0o600 });
@@ -38,6 +39,7 @@ test("the owner corrects a blocked run's checks with repo init", { timeout: 2400
     await f.settled(running.id);
     const blocked = await waitFor(() => f.get(running.id), run => run.status === "blocked" && run.continuable && run.members.every(member => member.status === "stopped"), 30000);
     assert.equal(blocked.blockCode, "repeated-check-failure");
+    assert.equal(blocked.resumable, false, "the failed list is still configured, so the same checks would fail again");
     assert.match(await refusal([], "--handoff", "off"), /team\.handoff/);
     assert.deepEqual((await saved()).team, enrolled.team, "a refused change leaves the settings alone");
 
@@ -46,6 +48,19 @@ test("the owner corrects a blocked run's checks with repo init", { timeout: 2400
     assert.deepEqual(corrected.team, { ...enrolled.team, checks: [check()] });
     const ready = await f.get(blocked.id);
     assert.equal(ready.events.filter(event => /The owner changed the project's checks\./.test(event.text)).length, 1, JSON.stringify(ready.events.slice(-3)));
+    assert.deepEqual([ready.resumable, ready.continuable], [true, true]);
+
+    const request = { requestId: randomUUID(), revision: blocked.revision };
+    const resumed = await f.host.fetchApi(`/teams/${blocked.id}/resume`, "owner", request);
+    assert.deepEqual([resumed.status, resumed.body.status, resumed.body.blockCode, resumed.body.reason], [200, "verifying", undefined, undefined], JSON.stringify(resumed.body));
+    const done: TeamView = await f.settled(blocked.id);
+    assert.equal(done.status, "ready-for-review", JSON.stringify(done.reason));
+    assert.deepEqual([done.revision, done.headCommit, done.round], [blocked.revision, blocked.headCommit, blocked.round + 1]);
+    assert.equal(done.members.filter(member => AUTHORS.has(member.role)).length, blocked.members.filter(member => AUTHORS.has(member.role)).length,
+      "no new plan, task or correction was started");
+    assert.deepEqual(done.checks.slice(blocked.checks.length).map(row => [row.command, row.status, row.round]), [[check(), "passed", blocked.round + 1]]);
+    const replay = await f.host.fetchApi(`/teams/${blocked.id}/resume`, "owner", request);
+    assert.deepEqual([replay.status, replay.body.status, replay.body.round], [200, "ready-for-review", done.round], "a retry of the same request runs nothing again");
   } finally { await f.close(); }
 });
 

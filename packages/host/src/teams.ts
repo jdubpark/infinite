@@ -39,7 +39,7 @@ import type { ProjectSourceService } from "./project-source.js";
 import type { RepositoryGraphs } from "./repository-graphs.js";
 import { TeamError, assertTeamPath, ensureDefaultTeamRoot, ensureHostDirectory } from "./team-workspace.js";
 import { CommandFence, commandStopReasons } from "./team-command-fence.js";
-import { recordCheckCorrection, runInTheWay } from "./check-correction.js";
+import { failedChecksReplaced, recordCheckCorrection, runInTheWay } from "./check-correction.js";
 import type { VolumeUsage } from "./storage.js";
 import type { PermissionAgentServices } from "./permission-agent-types.js";
 import { activeMember, activeTeamRun, assignment, damagedReadStateReason, digest, timestamp } from "./team-kernel.js";
@@ -291,7 +291,7 @@ export class TeamService {
       get publisher() { return service.publisher; },
       saveVersion: id => service.activity.version(id),
       currentDate: () => service.currentDate(),
-      visible: id => service.visible(id),
+      visible: id => service.visible(id), failedChecksReplaced: stored => failedChecksReplaced(stored, run => service.verificationCommands(run)),
       agentEligible: stored => service.agentEligible(stored), agentServes: stored => service.agentServes(stored),
     };
   }
@@ -639,7 +639,7 @@ export class TeamService {
       resumeVerificationRecovery: (stored, body, recovery) => service.resumeVerificationRecovery(stored, body, recovery),
       canResume: (stored, linearStatus, allowRemovedWorkspace) => service.canResume(stored, linearStatus, allowRemovedWorkspace),
       emit: (stored, kind, keyParts, ids, data) => service.emit(stored, kind, keyParts, ids, data),
-      hasLaunch: member => service.hasLaunch(member),
+      hasLaunch: member => service.hasLaunch(member), failedChecksReplaced: stored => failedChecksReplaced(stored, run => service.verificationCommands(run)),
       resumeRun: (stored, inPlace, record) => service.resumeRun(stored, inPlace, record),
       stopRun: (stored, action, ownerHalt, source, line, reason) => service.stopRun(stored, action, ownerHalt, source, line, reason),
     };

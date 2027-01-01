@@ -48,6 +48,7 @@ export type LifecycleHost = Pick<TeamKernel, "records" | "commands" | "config" |
   canResume(stored: Stored, linearStatus?: NonNullable<TeamRun["linear"]>["status"], allowRemovedWorkspace?: boolean): boolean;
   emit(stored: Stored, kind: string, keyParts: readonly (string | number)[], ids: { memberId?: string; taskId?: string; revision?: number }, data: Record<string, unknown>): void;
   hasLaunch(member: TeamMember): boolean;
+  failedChecksReplaced(stored: Stored): boolean;
   resumeRun(stored: Stored, inPlace?: TeamRun["status"], record?: () => void): Promise<void>;
   stopRun(stored: Stored, action: "pause" | "cancel", ownerHalt?: Stored["ownerHalt"], source?: ConnectorSource, line?: string, reason?: string): Promise<void>;
 };
@@ -110,15 +111,17 @@ export class TeamLifecycle {
       const verificationRecovery = action === "resume" && validVerificationRecovery(stored) ? stored.verificationRecovery : undefined;
       if (action === "resume") { const refusal = this.resumeRefusal(stored, verificationRecovery); if (refusal) throw refusal; }
       if (action === "resume" && verificationRecovery) return this.host.resumeVerificationRecovery(stored, body, verificationRecovery);
-      const inPlace = heldStage(stored, member => this.unlaunchedMember(member)), inPlaceWaited = inPlace === "needs-input";
+      const recheck = action === "resume" && this.host.failedChecksReplaced(stored);
+      const inPlace = recheck ? "verifying" : heldStage(stored, member => this.unlaunchedMember(member)), inPlaceWaited = inPlace === "needs-input";
       const receipt = this.host.admit(stored, action, body);
       if (!receipt) return this.host.view(stored);
       const record = () => this.host.recordReceipt(stored, body.requestId, receipt, action);
       if (action === "resume") {
         if (run.status !== "paused" && !this.host.canResume(stored)) { record(); this.host.save(stored); return this.host.view(stored); }
         this.host.fence.lift(stored);
+        if (recheck) Object.assign(run, { round: run.round + 1, blockCode: undefined });
         await this.host.resumeRun(stored, inPlace, record);
-        this.host.event(stored, `Team ${inPlace ? inPlaceWaited ? "resumed where it waited for input" : "resumed with its queued member" : "resumed with a fresh plan"}${body.source ? ` by ${inputSourceLabel(body.source)}` : ""}.`); this.host.save(stored);
+        this.host.event(stored, `Team ${recheck ? "resumed to run the changed checks on the same commit" : inPlace ? inPlaceWaited ? "resumed where it waited for input" : "resumed with its queued member" : "resumed with a fresh plan"}${body.source ? ` by ${inputSourceLabel(body.source)}` : ""}.`); this.host.save(stored);
       } else { record(); await this.host.stopRun(stored, action, undefined, body.source, `Team ${action === "pause" ? "paused" : "cancelled"}${body.source ? ` by ${inputSourceLabel(body.source)}` : ""}.`); }
       return this.host.view(stored);
     });

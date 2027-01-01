@@ -607,6 +607,7 @@ const openMission = (id: string, question: string) => ({
 
 async function withStatusThread(run: (world: {
   host: ReturnType<typeof openSimHost>;
+  missions: Map<string, Mission>;
   sent: string[];
   request(label: string, n: number, known: boolean): IntakeRecord;
   forget(record: IntakeRecord): void;
@@ -627,7 +628,7 @@ async function withStatusThread(run: (world: {
       assert.ok(captured.ok);
       const missions = new Map<string, Mission>(), sent: string[] = [];
       await run({
-        host, sent,
+        host, missions, sent,
         request(label, n, known) {
           const missionId = randomUUID(), at = new Date(Date.parse(host.coordinator.nowIso()) + n * 1000).toISOString();
           const posted = { createdAt: at, attempts: 1, status: "sent" as const };
@@ -695,8 +696,8 @@ for (const refused of ["older", "newer"] as const) for (const when of ["before t
 
 test("a thread status that a host stop cut in two is completed by the repeated event, and answers each request once (INF-807)", async () => {
   await withStatusThread(async world => {
-    world.request("SIM-1", 1, true);
-    const newer = world.request("SIM-2", 2, true);
+    const older = world.request("SIM-1", 1, true), newer = world.request("SIM-2", 2, true), done = world.request("SIM-3", 3, true);
+    world.host.intakeStore.update(done.issueId, draft => { draft.state = "finished"; });
     const stopping = new Proxy(world.host.intakeStore, { get(target, name) {
       const value = Reflect.get(target, name, target) as unknown;
       if (typeof value !== "function") return value;
@@ -711,10 +712,11 @@ test("a thread status that a host stop cut in two is completed by the repeated e
     await settled();
     before.close();
 
+    world.missions.set(older.missionId!, openMission(older.missionId!, "A longer question. ".repeat(200)));
     const store = new IntakeStore(world.host.config, world.host.key), after = await world.open({ store });
     await after.status("Ev-status");
     await waitFor(async () => world.sent, sent => sent.length === 2, 5000);
-    store.update(newer.issueId, draft => { draft.state = "finished"; });
+    for (const record of [older, newer]) store.update(record.issueId, draft => { draft.state = "finished"; });
     await after.status("Ev-status");
     await after.status("Ev-mention-of-the-same-message");
     await settled();

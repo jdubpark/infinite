@@ -97,6 +97,11 @@ the host. Decisions and the agent's result use the existing Slack outbox,
 including its recovery after a restart or a lost send response. After a request
 finishes, mention the bot to start another request in that thread.
 
+When several requests are open in one thread, the reply to `status` is one message
+for each of them. Before each send, the host checks where the content of that
+request's mission came from. A message that this check refuses is not sent, and the
+messages of the other requests still go out.
+
 Slack timestamps determine which ordinary replies count. The owner's request
 opens a direct conversation. For a request filed through Linear, the first
 confirmed bot post opens it. An answer must also follow the question in Slack.

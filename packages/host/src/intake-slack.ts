@@ -667,17 +667,20 @@ export class IntakeSlackSurface {
     if (!bound.length) return;
     if (!await this.organizationChannelAllowed(thread.channelId)) return;
     const key = `reply:thread-status:${ts}`;
-    if (bound.some(record => isDuplicateInbound(record, eventId, ts) || record.messages.some(message => message.key === key || message.key.startsWith(`${key}#`)))) return;
+    if (bound.some(record => isDuplicateInbound(record, eventId, ts))) return;
     const visible = bound.filter(record => afterThreadBinding(record, ts));
     if (!visible.length) return;
     const active = visible.filter(record => record.state !== "finished");
     const records = active.length ? active : visible.slice(-1);
-    const text = records.map(record => formatThreadStatus(record, record.missionId ? this.missions.peek(record.missionId) : undefined, owner)).join("\n\n");
-    this.store.update(records.at(-1)!.issueId, draft => {
-      if (isDuplicateInbound(draft, eventId, ts)) return;
-      rememberHandledInbound(draft, eventId, ts);
-      addParts(this.config, draft, key, "reply", text, now());
-    });
+    const replies = this.authority ? records.map(record => [record]) : [records];
+    for (const reply of replies) {
+      const text = reply.map(record => formatThreadStatus(record, record.missionId ? this.missions.peek(record.missionId) : undefined, owner)).join("\n\n");
+      this.store.update(reply.at(-1)!.issueId, draft => {
+        if (isDuplicateInbound(draft, eventId, ts)) return;
+        if (reply === replies.at(-1)) rememberHandledInbound(draft, eventId, ts);
+        if (!draft.messages.some(message => message.key === key || message.key.startsWith(`${key}#`))) addParts(this.config, draft, key, "reply", text, now());
+      });
+    }
   }
 
   private async receiveInteraction(envelope: SlackEnvelope): Promise<void> {

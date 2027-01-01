@@ -491,8 +491,8 @@ export function verifyMcpEgressProvenance(
   record: IntakeRecord,
   mission: Mission | undefined,
 ): boolean {
-  if (!deps || !record.external || !record.authorityStamp) return true;
-  if (!mission) return true;
+  if (!deps || !record.external || !mission) return true;
+  if (!record.authorityStamp) return false;
   const destination: SinkDestination = {
     kind: "mcp-connector-egress",
     audienceScope: "connector",

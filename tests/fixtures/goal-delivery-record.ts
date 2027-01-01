@@ -49,9 +49,10 @@ function services(h: Base, id: string, teams: Base["teams"]) {
     async close() { await goals.close(); await teams.idle(); await h.f.close(); } };
 }
 export type Harness = Awaited<ReturnType<typeof delivering>>;
-export async function restarted(h: Harness): Promise<Harness> {
+export async function restarted(h: Harness, between: () => void = () => {}): Promise<Harness> {
   const { id } = h.goal();
   await h.goals.close();
   await h.teams.close();
+  between();
   return services(h, id, await h.f.openTeamService({ start: false }));
 }

@@ -75,14 +75,14 @@ class DeliverySim extends Sim {
 }
 
 class StoppedDeliverySim extends Sim {
-  private readonly standing = this.seed % 2 === 0;
+  protected readonly standing = this.seed % 2 === 0;
   private readonly asked = new Map<string, string>();
   private readonly confirmed = new Set<string>();
   private readonly early: string[] = [];
   private readonly texts: string[] = [];
-  private halt?: string;
-  private paused = false;
-  private blocked = false;
+  protected halt?: string;
+  protected paused = false;
+  protected blocked = false;
 
   protected create() {
     this.w.teams.onDeliveryAgent = text => {
@@ -105,7 +105,7 @@ class StoppedDeliverySim extends Sim {
     else if (roll < 0.9) teams.settle(run, "ready-for-review", {}, 1);
   }
 
-  private async stop(status: string | undefined) {
+  protected async stop(status: string | undefined) {
     this.halt = this.r.chance(0.5) ? randomUUID() : undefined;
     if (this.halt) await this.owner.haltPause({ haltId: this.halt, reason: "Halted by the owner." }, (_projects, id) => id === this.id);
     else await this.owner.pause(this.id, this.act());
@@ -168,8 +168,13 @@ class StoppedDeliverySim extends Sim {
     if (this.early.length || lost.length) this.fail("I29", where, `an agent started for "${this.early.join()}" before the goal was saved, and ${lost.length} accepted confirmations are not on disk`);
     if (goal.status === "paused" && run !== undefined && this.w.teams.get(run).status === "delivering") this.fail("I28", where, "a delivery agent works while the goal is paused");
     if (this.agents.join() !== this.texts.join()) this.fail("I27", where, `the delivery agents after a stop carry "${this.agents.join()}", and the runs had to receive "${this.texts.join()}"`);
-    const ended = !this.standing && goal.cycles.length === RUNS && goal.activeTeamId === undefined, expected = this.blocked ? "blocked" : this.paused ? "paused" : ended ? "ready-for-review" : "running";
+    const expected = this.expected(goal);
     if (goal.status !== expected) this.fail("I26", where, `the goal is ${goal.status} and shows ${JSON.stringify(goal.reason)}; expected ${expected}`);
+  }
+
+  protected expected(goal: ProductGoal) {
+    const ended = !this.standing && goal.cycles.length === RUNS && goal.activeTeamId === undefined;
+    return this.blocked ? "blocked" : this.paused ? "paused" : ended ? "ready-for-review" : "running";
   }
 
   protected tick() { this.w.teams.refusing.clear(); }
@@ -179,5 +184,76 @@ class StoppedDeliverySim extends Sim {
   protected reference() {}
 }
 
+class LimitedDeliverySim extends StoppedDeliverySim {
+  private limited?: string;
+  private over = false;
+  private cancelled?: string;
+
+  protected async events() {
+    const run = this.goal.activeTeamId;
+    if (this.cancelled !== undefined) return;
+    if (this.over) return this.extend("ended");
+    if (this.limited !== undefined) return this.atLimit(this.limited);
+    if (this.blocked || run === undefined || !this.w.teams.hasDeliveryAttempt(run) || !this.r.chance(0.4)) return super.events();
+    this.w.advance(Math.max(0, Date.parse(this.goal.deadlineAt) - Date.now()) / 60_000);
+    this.limited = run;
+    bump(this.counts, `limit:${this.paused ? "paused" : "running"}`);
+  }
+
+  private async atLimit(run: string) {
+    const { teams } = this.w, working = teams.get(run).status === "delivering", roll = this.r.next();
+    if (roll < 0.1) {
+      await this.owner.cancel(this.id, this.act());
+      this.cancelled = run;
+      this.limited = undefined;
+      bump(this.counts, `limit:cancelled-while-${working ? "working" : "paused"}`);
+    } else if (!working) {
+      if (roll < 0.35) await this.refused();
+      else if (this.halt && roll < 0.6) {
+        await this.owner.haltResume(this.halt, () => undefined, false);
+        this.halt = undefined;
+        bump(this.counts, "limit:halt-released");
+      } else if (roll < 0.85) await this.extend("paused");
+    } else if (roll < 0.25) bump(this.counts, "limit:not-seen-by-the-run");
+    else if (roll < 0.35) await this.stop("at-the-limit");
+    else if (roll < 0.55) {
+      teams.settle(run, "ready-for-review", {}, 1);
+      this.limited = undefined;
+      this.over = !this.standing;
+      bump(this.counts, "limit:report-recorded");
+    } else {
+      teams.settle(run, "paused");
+      this.paused = true;
+      bump(this.counts, "limit:run-paused");
+    }
+  }
+
+  private async refused() {
+    const before = structuredClone(this.held), body = this.act(this.r.chance(0.5) ? { text: "Nobody extended the limit." } : {});
+    const said = await this.owner.resume(this.id, body).then(() => "accepted", (error: unknown) => error instanceof TeamError ? error.code : String(error));
+    if (said !== "goal-deadline" || !isDeepStrictEqual(this.held, before)) this.fail("I30", "a resume after the limit", `the goal answered ${said}${isDeepStrictEqual(this.held, before) ? "" : " and changed"}`);
+    bump(this.counts, "limit:resume-refused");
+  }
+
+  private async extend(when: string) {
+    await this.owner.extend(this.id, this.act({ minutes: 60 })).catch((error: unknown) => this.fail("I30", "an extension", String(error)));
+    this.limited = undefined;
+    this.over = false;
+    bump(this.counts, `extend:${when}`);
+  }
+
+  protected expected(goal: ProductGoal) { return this.over ? "limit-reached" : super.expected(goal); }
+
+  protected invariants(goal: ProductGoal, where: string) {
+    const last = this.launched.at(-1), run = this.limited ?? this.cancelled;
+    if (this.limited !== undefined && (!["running", "paused"].includes(goal.status) || goal.activeTeamId !== run || goal.stopReason !== undefined || last !== run))
+      this.fail("I30", where, `the limit passed during a delivery, and the goal is ${goal.status} with ${goal.activeTeamId === run ? "that run" : goal.activeTeamId === undefined ? "no run" : "another run"}`);
+    if (this.cancelled === undefined) return super.invariants(goal, where);
+    if (goal.status !== "cancelled" || this.w.teams.get(this.cancelled).status !== "cancelled" || last !== run)
+      this.fail("I31", where, `the owner cancelled the goal at its limit, and it is ${goal.status} with a run that is ${this.w.teams.get(this.cancelled).status}`);
+  }
+}
+
 export const simulateDelivery = (t: TestContext, seeds: readonly number[], counts: Counts, options: Options = {}) => simulateKind(t, DeliverySim, seeds, counts, options);
 export const simulateStoppedDelivery = (t: TestContext, seeds: readonly number[], counts: Counts, options: Options = {}) => simulateKind(t, StoppedDeliverySim, seeds, counts, options);
+export const simulateLimitedDelivery = (t: TestContext, seeds: readonly number[], counts: Counts, options: Options = {}) => simulateKind(t, LimitedDeliverySim, seeds, counts, options);

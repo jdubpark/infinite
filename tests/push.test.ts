@@ -279,6 +279,23 @@ test("goal and team lifecycle events fire once per category transition with prio
   rmSync(dir, { recursive: true, force: true });
 });
 
+test("a goal that paused at its time limit sends one push, and a goal that its owner paused sends none (INF-792)", async () => {
+  const dir = mkdtempSync("/tmp/inf-push-");
+  const store = new PushStore(dir, randomBytes(32));
+  store.add("owner", "ExponentPushToken[a]", "ios");
+  const sent: { title: string; body: string; priority: string }[][] = [];
+  const sender = async (messages: never[]) => { sent.push(messages); return messages.map(() => ({ status: "ok" as const, id: "x" })); };
+  const goals: { id: string; title: string; status: string; reasonCode?: string }[] = ["Limited", "Paused"].map(title => ({ id: title, title, status: "running" }));
+  const notifier = new Notifier({ list: async () => [] } as never, store, sender, { detail: "minimal", events: ["goal-stuck"], intervalMs: 100000, quietAutonomous: true }, undefined, { statuses: () => goals });
+  await notifier.tick();
+  Object.assign(goals[0]!, { status: "paused", reasonCode: "time-limit" });
+  goals[1]!.status = "paused";
+  await notifier.tick();
+  await notifier.tick();
+  assert.deepEqual(sent.flat().map(({ title, body, priority }) => [title, body, priority]), [["Goal needs you", "Limited reached its limit and needs you.", "high"]]);
+  rmSync(dir, { recursive: true, force: true });
+});
+
 test("goal-owned team runs do not send lifecycle messages", async () => {
   const dir = mkdtempSync("/tmp/inf-push-");
   const store = new PushStore(dir, randomBytes(32));

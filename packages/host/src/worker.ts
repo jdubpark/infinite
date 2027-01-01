@@ -842,7 +842,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
         await sleep(40);
         beforeWrite();
         const now = unchanged();
-        if (!now) break;
+        if (!now || current.pinned && !now.pinned) break;
         if (now.highlighted === chosen.index) {
           onTarget = true;
           break;

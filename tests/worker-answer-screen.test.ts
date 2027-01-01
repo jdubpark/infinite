@@ -54,11 +54,19 @@ for (const [name, first, next, option, key] of [
   ["a yes-or-no question appears below the menu", dialog("npm run check"), [...dialog("npm run check"), "", "Overwrite the lockfile? [Y/n]"], 1, "\x1b[B"],
   ["a question that starts like a key hint appears below the menu", ["Permission needed", "› 1. No", "  2. Yes, proceed once"],
     ["Permission needed", "  1. No", "› 2. Yes, proceed once", "     Press y to proceed or n to cancel [Y/n]"], 1, "\x1b[B"],
+  ["a question with a key hint under it appears below the menu", ["Permission needed", "› 1. No", "  2. Yes, proceed once"],
+    ["Permission needed", "  1. No", "› 2. Yes, proceed once", "     Press y to proceed or n to cancel [Y/n]", "", "Esc to cancel"], 1, "\x1b[B"],
+  ["an unknown question appears below the menu", dialog("npm run check"), [...dialog("npm run check"), "", "Ok to proceed? (y)"], 1, "\x1b[B"],
   ["only a title that ends with [y/n] is left of the menu", menuWith("Overwrite the lockfile? [y/n]"), ["Overwrite the lockfile? [y/n]"], 1, "\x1b[B"],
   ["the trust dialog is drawn without its marker", trust(" ", "❯"), trust(" ", " "), 0, "\x1b[A"],
 ] as const) test(`nothing more is typed for a menu answer when ${name} after the arrow key`, { timeout: 30_000 }, async () => {
   assert.deepEqual(await answerFirst([[...first], [...next]], { option }, undefined, undefined, { key, ms: 0, marker: 1 }),
     { first: ["delivered", "changed"], retry: ["delivered", "changed"], typed: "" });
+});
+
+test("a menu that already has unknown text below it still takes the owner's answer", { timeout: 30_000 }, async () => {
+  assert.deepEqual(await answerFirst([[...dialog("npm run check"), "", "Ok to proceed? (y)"], ["> "]], { option: 1 }),
+    { first: ["delivered", "closed"], retry: ["delivered", "closed"], typed: "" });
 });
 
 test("a trust dialog without its marker takes no answer and keeps its card until the marker is back", { timeout: 30_000 }, async () => {
@@ -138,6 +146,20 @@ test("a yes-or-no question that is replaced without an answer gets a new ID, and
   } finally { await worker.stop(); }
 });
 
+test("an answer types nothing when only the question of the menu above a yes-or-no question is replaced", { timeout: 30_000 }, async () => {
+  const worker = await fixture("demo", "", undefined, { 1000: 600_000 });
+  try {
+    const show = (title: string) => worker.command(`show ${JSON.stringify([title, "  1. Yes", "› 2. No", "     Press y to proceed or n to cancel [Y/n]"])}`);
+    await show("Overwrite build.log?");
+    const first = (await waitFor(() => worker.call({ op: "state" }), state => Boolean(state.attention.prompt?.hash))).attention.prompt!;
+    assert.equal(first.kind, "yes-no");
+    await show("Overwrite production.conf?");
+    await waitFor(() => worker.call({ op: "state", screen: true }), state => state.screen.startsWith("Overwrite production.conf?"));
+    await assert.rejects(worker.call({ op: "answer", requestId: randomUUID(), promptId: first.id, option: 0 }), { code: "prompt-changed" });
+    assert.deepEqual(worker.events().filter(event => event.type === "input-intent" && event.data.op === "answer"), []);
+  } finally { await worker.stop(); }
+});
+
 test("feedback is held back when another dialog is on the screen before attention holds it", { timeout: 30_000 }, async () => {
   assert.deepEqual(await answerFirst([dialog("npm run check"), dialog("rm -rf build")], { option: 1, text }, async worker => {
     const kinds = await waitFor(async () => worker.events().map(event => event.data.kind), all => all.includes("answer"));
@@ -153,6 +175,7 @@ const unnumbered = {
 for (const [name, rows] of Object.entries({
   "is drawn without its first option": clipped, "is drawn without its first option and its marker": clipped.map(row => row.replace("›", " ")),
   "is drawn without its first option and does not end with [y/n]": clipped.map(row => row.replace(" [y/n]", "")),
+  "is drawn without its marked first option and ends with a key hint": ["  2. Keep existing files", "  3. Replace existing files", "", "Enter to confirm · Esc to cancel"],
   "is the trust menu of Claude Code 2.1.358, which has no numbers": unnumbered.trust,
   "is the text style menu of Claude Code 2.1.358, which has no numbers": unnumbered["text style"],
 })) test(`feedback is held back when the next menu ${name}`, { timeout: 30_000 }, async () => {

@@ -229,7 +229,6 @@ test("the recorded question of openssl stands alone, because a row with a clock 
 for (const [border, ...rows] of [
   ["a blank row", ""],
   ["a frame", "──────────", "╭─ Setup ─╮"],
-  ["a numbered option", "❯ 1. Yes", "  2. No"],
   ["a key hint", "Esc to cancel"],
   ["a spinner", "⠙ Resolving packages", "✻ Resolving packages", "Installing build dependencies ... \\", "Solving environment: |"],
   ["a timer", "Resolving packages (12s)", "Elapsed 0:42", "Elapsed 0:43"],
@@ -239,6 +238,19 @@ for (const [border, ...rows] of [
   for (const row of rows) {
     assert.deepEqual([yesNo("Install dependencies", row).fingerprint, yesNo("Install dependencies", row).detail], [yesNo().fingerprint, undefined], row);
     assert.equal(yesNo(row, "Install dependencies").detail, "Install dependencies", row);
+  }
+});
+
+test("a question directly below a menu holds the menu and its question, and one below other text or a blank row does not", () => {
+  const below = (title: string, marked: number) => detectPrompt(["$ make", "╭─ Setup ─╮", "", title, "", ...["Yes", "No"].map((label, i) => `${i === marked ? "›" : " "} ${i + 1}. ${label}`),
+    "     Press y to proceed or n to cancel [Y/n]"], "claude")!;
+  const log = below("Overwrite build.log?", 1);
+  assert.deepEqual([log.kind, log.detail], ["yes-no", "Overwrite build.log?\n1. Yes\n2. No"]);
+  assert.notEqual(below("Overwrite production.conf?", 1).fingerprint, log.fingerprint);
+  assert.equal(below("Overwrite build.log?", 0).fingerprint, log.fingerprint);
+  for (const option of ["❯ 1. Yes", "  2. No"]) {
+    assert.equal(yesNo("Install dependencies", option, "").fingerprint, yesNo().fingerprint);
+    assert.equal(yesNo(option, "Install dependencies").detail, "Install dependencies");
   }
 });
 

@@ -1,4 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
 import { stopFenced } from "./team-command-fence.js";
+import type { TeamConsumer } from "./team-consumer.js";
 import { heldStage, type TeamKernel } from "./team-kernel.js";
 import type { Stored } from "./teams.js";
 
@@ -20,4 +22,11 @@ export function recordCheckCorrection(active: readonly Stored[], changed: string
     host.event(stored, `The owner changed the project's ${changed}. ${pinned ? "This run keeps the commands that it recorded when it started." : "This run uses the new commands when it continues."}`);
     try { host.save(stored); } catch (error) { console.warn("The host could not save a run's record of the changed checks.", error); }
   }
+}
+
+export function failedChecksReplaced({ run, checkHead }: Stored, commands: TeamConsumer["verificationCommands"]): boolean {
+  if (run.status !== "blocked" || run.goal || run.missionId || checkHead === run.headCommit || run.blockCode !== "repair-limit" && run.blockCode !== "repeated-check-failure") return false;
+  const attempt = run.checks.filter(check => check.revision === run.revision && check.round === run.round && check.headCommit === run.headCommit);
+  const listed = (entry: ReturnType<typeof commands>[number]) => [entry.phase, entry.command];
+  return attempt.at(-1)?.status === "failed" && !isDeepStrictEqual(attempt.map(listed), commands(run).slice(0, attempt.length).map(listed));
 }

@@ -43,6 +43,7 @@ export type ViewsHost = Pick<TeamKernel, "records" | "commands" | "config" | "as
   readonly limits: Pick<ProviderLimits, "active">;
   readonly publisher: Pick<TeamPublisher, "isPublicationPending">;
   saveVersion?(runId: string): number;
+  failedChecksReplaced(stored: Stored): boolean;
   currentDate(): Date;
   visible(id: string): Stored;
   agentEligible(stored: Stored): boolean;
@@ -76,7 +77,7 @@ export class TeamViews {
       prepared: stored.prepared,
       stopReason: run.stopReason,
       linearStatus,
-      verificationRecovery,
+      verificationRecovery: verificationRecovery || this.host.failedChecksReplaced(stored),
     }) && !missingRunExecutionIdentity(this.host.config, run);
   }
   canContinue(stored: Stored, linearStatus = stored.run.linear?.status, allowRemovedWorkspace = false) {

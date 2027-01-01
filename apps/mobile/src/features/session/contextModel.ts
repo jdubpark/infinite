@@ -21,8 +21,18 @@ export function startingContext(context: string | undefined) {
   return context?.trim() ? context : NO_STARTING_CONTEXT;
 }
 
+export function unverified(context: ProjectContext | null) {
+  return context?.binding === "review-required" && !context.bindingId;
+}
+
+export function reviewNotice(context: ProjectContext) {
+  return unverified(context)
+    ? "The host cannot verify the repository of this project, so its saved text stays hidden and new sessions cannot start."
+    : "The saved text was written for another repository or an earlier setup of this project, so it stays hidden, and new sessions start only after you save new or empty text in its place.";
+}
+
 export function openEditor(base: ProjectContext): ContextEditor {
-  return { base, draft: base.text, saving: false, invalidated: base.binding === "review-required" };
+  return { base, draft: base.text, saving: false, invalidated: unverified(base) };
 }
 
 export function edit(state: ContextEditor, text: string): ContextEditor {
@@ -35,7 +45,7 @@ export function isDirty(state: ContextEditor) {
 }
 
 export function canSave(state: ContextEditor, online: boolean) {
-  return online && !state.invalidated && !state.saving && state.conflict === undefined && isDirty(state);
+  return online && !state.invalidated && !state.saving && state.conflict === undefined && (isDirty(state) || state.base.binding === "review-required");
 }
 
 export function beginSave(state: ContextEditor): { state: ContextEditor; body: { text: string; expectedVersion: number; expectedBindingId?: string } } {
@@ -54,7 +64,7 @@ export function refusalMessage(refusal: Refusal) {
 }
 
 function bindingRequiresReview(state: ContextEditor, latest: ProjectContext) {
-  return state.invalidated || latest.binding === "review-required" || latest.binding !== state.base.binding || latest.bindingId !== state.base.bindingId;
+  return state.invalidated || latest.bindingId !== state.base.bindingId || (latest.binding !== undefined && latest.binding !== state.base.binding);
 }
 
 export function conflictLoaded(state: ContextEditor, latest: ProjectContext): ContextEditor {

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   CONTEXT_LIMIT, NO_STARTING_CONTEXT, beginSave, canSave, checkBeforeSave, conflictLoaded, conflictMessage, conflictUnavailable, edit, isDirty, keepMine,
-  openEditor, refusalMessage, remaining, saveRefused, startingContext, takeLatest,
+  openEditor, refusalMessage, remaining, reviewNotice, saveRefused, startingContext, takeLatest,
 } from "../apps/mobile/src/features/session/contextModel.ts";
 import { REFRESH_UNAVAILABLE, canRefresh, refreshErrorMessage, refreshLabel } from "../apps/mobile/src/features/create/sourceRefresh.ts";
 
@@ -128,4 +128,24 @@ test("a repository change invalidates a draft even at the same version and on co
   const moved = checkBeforeSave(first, { version: 0, text: "", bindingId: "second" });
   assert.deepEqual([moved.saving, moved.invalidated, moved.draft], [false, true, "Only for A"], "a new repository invalidates the draft when no context was saved yet");
   assert.equal(canSave(edit(openEditor(newer), "New"), true), true);
+});
+
+test("after a project moved to another repository the owner can save new or empty text for the repository that the editor opened with", () => {
+  const review = { version: 3, text: "", binding: "review-required" as const, bindingId: "second" }, opened = openEditor(review);
+  assert.match(reviewNotice(review), /written for another repository/);
+  assert.deepEqual([canSave(opened, true), canSave(opened, false), isDirty(opened)], [true, false, false], "empty text can be saved, and closing the untouched editor discards nothing");
+  const saving = beginSave(edit(opened, "For the second repository"));
+  assert.deepEqual(saving.body, { text: "For the second repository", expectedVersion: 3, expectedBindingId: "second" });
+  assert.equal(checkBeforeSave(saving.state, review).saving, true);
+  assert.equal(canSave(saving.state, true), false);
+
+  const saved = { version: 4, text: "From another device", bindingId: "second" };
+  assert.deepEqual(checkBeforeSave(saving.state, saved).conflict, saved, "a save from another device for the same repository is a conflict that the owner can settle");
+  for (const moved of [{ ...review, bindingId: "third" }, { ...saved, bindingId: "third" }, { version: 3, text: "", binding: "review-required" as const }]) {
+    const blocked = checkBeforeSave(saving.state, moved);
+    assert.deepEqual([blocked.invalidated, canSave(blocked, true)], [true, false], JSON.stringify(moved));
+  }
+  const elsewhere = beginSave(edit(openEditor({ ...base, bindingId: "second" }), "Mine")).state;
+  assert.equal(checkBeforeSave(elsewhere, review).invalidated, true, "a draft of a verified text is not carried into a review");
+  assert.match(reviewNotice({ ...review, bindingId: undefined }), /cannot verify/);
 });

@@ -137,6 +137,7 @@ test("the API refuses redirects, malformed or failed responses and streams witho
   });
   assert.equal(await api.getSprite("missing"), undefined);
   for (const name of ["redirect", "bad"]) await assert.rejects(api.getSprite(name), safe);
+  await assert.rejects(api.getSprite("redirect"), (error: unknown) => error instanceof SpritesHttpError && error.status === 307 && !passingReadFailure(error));
   await assert.rejects(api.checkpoint("image", "base"), safe);
   await assert.rejects(api.forkSprite("image", "base", { name: "copy" }), safe);
   await assert.rejects(api.setConnectorToken("conn_test", secret), safe);

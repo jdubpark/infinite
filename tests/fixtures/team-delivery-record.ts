@@ -86,6 +86,17 @@ export async function deliveryRecord(mode: "merge" | "pr", onMerged?: (projectId
   return { f, teams, run, member, stored, headCommit, id, store, consume(report: TeamReport) { member.report = report; internals.consume(stored, member); } };
 }
 
+export function endedSession(h: { teams: TeamService; id: string; member: TeamMember }) {
+  const { member } = h, meta = (sessionId: string) => {
+    if (sessionId !== member.sessionId) throw Object.assign(new Error("Session metadata is unavailable."), { code: "ENOENT" });
+    return { session: { team: { runId: h.id, memberId: member.memberId, revision: member.revision, role: member.role }, cwd: member.cwd, provider: "codex", title: member.title } };
+  };
+  Object.assign((h.teams as unknown as { manager: object }).manager, {
+    meta, stopTeamSession: async () => ({ status: "exited", seq: 0, attention: { state: "idle" } }), events: (_sessionId: string, cursor: number) => ({ cursor, events: [], more: false }),
+  });
+  return meta;
+}
+
 type MovedBaseSource = Pick<ProjectSourceService, "refresh" | "mirrorPath" | "isGithub" | "status">;
 
 export async function movedBaseRecord() {

@@ -45,10 +45,11 @@ export type FreshnessEvent =
 export type DeepView =
   | { kind: "team"; teamId: string; tab: TeamSubTab }
   | { kind: "mission"; missionId: string }
+  | { kind: "goal"; goalId: string; cycleTeamId?: string }
   | { kind: "session"; sessionId: string; tab: SessionSubTab };
 
 export interface SelectedTarget {
-  readonly kind: "team" | "mission" | "session";
+  readonly kind: "team" | "mission" | "goal" | "session";
   readonly ids: readonly string[];
 }
 
@@ -66,8 +67,10 @@ export type MutationKind =
   | "session-create"
   | "mission-steer"
   | "team-steer"
+  | "goal-steer"
   | "team-control"
   | "mission-control"
+  | "goal-control"
   | "entry-withdraw"
   | "halt"
   | "fuse"
@@ -575,6 +578,7 @@ export type WorkbenchAction =
   | { type: "swarm-cycle-subview" }
   | { type: "swarm-set-subview"; subView: SwarmSubView }
   | { type: "swarm-select-unit"; unitKey: string | null }
+  | { type: "goal-select-cycle"; teamId: string }
   | { type: "sessions-snapshot"; items: SessionSummary[] }
   | { type: "sessions-select"; sessionId: string | null }
   | { type: "sessions-set-tab"; tab: SessionSubTab }

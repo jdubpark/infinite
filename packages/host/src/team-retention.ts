@@ -25,7 +25,7 @@ function retentionEventAt(run: TeamRun) {
       case "merged": return item.text.includes("reported a merged pull request");
       case "no-change": return item.text.includes("reported no justified change");
       case "cancelled": return item.text.startsWith("Team cancelled.");
-      case "ready-for-review": return item.text.includes("Ready for human review") || item.text.includes("reported an open pull request");
+      case "ready-for-review": return ["Ready for human review", "reported an open pull request", "reported a pull request for the reviewed commit"].some(text => item.text.includes(text));
       case "blocked": return item.text === run.reason || item.text.includes("recovery stopped after repeated unchanged remote evidence");
       default: return false;
     }

@@ -9,16 +9,17 @@ type Worker = Awaited<ReturnType<typeof fixture>>;
 const phone = { id: "phone", label: "Phone" }, laptop = { id: "laptop", label: "Laptop" };
 const dialog = (command: string) => ["Bash command", command, "", "Do you want to proceed?", "› 1. Yes", "  2. No, and tell Claude what to do differently (esc)"];
 
-async function answerFirst(pages: string[][], choice: { option: number; text?: string }, meanwhile?: (worker: Worker, leaseId: string, promptId: number) => Promise<unknown>, waits?: Record<number, number>) {
+async function answerFirst(pages: string[][], choice: { option: number; text?: string }, meanwhile?: (worker: Worker, leaseId: string, promptId: number) => Promise<unknown>, waits?: Record<number, number>, late?: { key: string; ms: number; echo?: boolean }) {
   const worker = await fixture("demo", "", undefined, { 40: 600, 150: 1200, ...waits });
   try {
+    if (late) await worker.command(`late ${JSON.stringify(late)}`);
     await worker.command(`queue ${JSON.stringify(pages)}`);
     const open = await waitFor(() => worker.call({ op: "state" }), state => Boolean(state.attention.prompt?.hash));
     const promptId = open.attention.prompt!.id, requestId = randomUUID();
     const claim = () => worker.call<ControlLease>({ op: "control", action: "claim", actor: phone, takeover: true });
     const { id: leaseId } = await claim();
     const answer = () => worker.call<Receipt & { result?: string }>({ op: "answer", requestId, promptId, ...choice, actor: phone, leaseId })
-      .then(({ state, result }) => [state, result], (error: { code?: string }) => error.code);
+      .then(({ state, result }) => [state, result], (error: Error & { code?: string }) => error.code ?? error.message);
     const [first] = await Promise.all([answer(), meanwhile?.(worker, leaseId, promptId)]);
     const retry = await answer();
     await worker.call({ op: "raw", requestId: randomUUID(), text: ".", actor: phone, leaseId: (await claim()).id });
@@ -31,9 +32,10 @@ for (const [name, next] of Object.entries({
   "another question": ["Overwrite existing configuration? [Y/n]"],
   "another question with the same last line": ["Overwrite existing configuration", "Continue? [Y/n]"],
   "a screen without a question": ["Installing"],
+  "the same letter on another row": ["Install dependencies", "Continue? [Y/n]", "", "  y"],
 })) test(`the Enter of a yes-or-no answer is held back when its letter brings up ${name}`, { timeout: 30_000 }, async () => {
   assert.deepEqual(await answerFirst([["Install dependencies", "Continue? [Y/n]"], next], { option: 0 }),
-    { first: "prompt-changed", retry: ["uncertain", "refused"], typed: "" });
+    { first: "The answer was sent, but its result is unknown: prompt-changed", retry: ["uncertain", "refused"], typed: "" });
 });
 
 test("a release during the arrow keys stops the next arrow", { timeout: 30_000 }, async () => {
@@ -47,6 +49,20 @@ test("a release during the arrow keys stops the next arrow", { timeout: 30_000 }
 const text = "Use a dry run";
 const closed = (worker: Worker, promptId: number) => waitFor(async () => worker.events(), events => events.some(event => event.data.kind === "prompt-closed" && event.data.promptId === promptId));
 const held = { first: ["uncertain", "closed"], retry: ["uncertain", "closed"], typed: "" };
+
+test("the Enter of a yes-or-no answer is held back when the program takes 100 ms to ask the next question", { timeout: 30_000 }, async () => {
+  assert.deepEqual(await answerFirst([["Install dependencies", "Continue? [Y/n]"], ["Overwrite existing configuration", "Continue? [Y/n]"]], { option: 0 }, undefined, { 40: 40 }, { key: "y", ms: 100 }),
+    { first: "The answer was sent, but its result is unknown: prompt-changed", retry: ["uncertain", "refused"], typed: "" });
+});
+
+for (const echo of [true, false]) test(`after a yes-or-no answer to a program that ${echo ? "echoes" : "does not echo"} the letter, the next question with the same last line has its own ID`, { timeout: 30_000 }, async () => {
+  assert.deepEqual(await answerFirst([["Install dependencies", "Continue? [Y/n]"], ["Overwrite existing configuration", "Continue? [Y/n]"]], { option: 0 }, async (worker, leaseId, promptId) => {
+    await waitFor(async () => worker.events(), events => events.some(event => event.data.kind === "answer"));
+    await waitFor(() => worker.call({ op: "state", screen: true }), state => state.screen.startsWith("Overwrite"));
+    await assert.rejects(worker.call({ op: "answer", requestId: randomUUID(), promptId, option: 0, actor: phone, leaseId }), { code: "prompt-changed" });
+    await waitFor(() => worker.call({ op: "state" }), state => state.attention.prompt !== undefined && state.attention.prompt.id !== promptId);
+  }, undefined, { key: "\r", ms: 500, echo }), { first: ["delivered", "closed"], retry: ["delivered", "closed"], typed: "" });
+});
 
 test("feedback is held back when another dialog is on the screen before attention holds it", { timeout: 30_000 }, async () => {
   assert.deepEqual(await answerFirst([dialog("npm run check"), dialog("rm -rf build")], { option: 1, text }, async worker => {

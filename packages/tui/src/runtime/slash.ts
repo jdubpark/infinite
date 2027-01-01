@@ -29,6 +29,8 @@ export interface ParsedMention {
   readonly end: number;
 }
 
+type ControlTarget = { kind: "team" | "mission" | "goal"; id: string; revision?: number };
+
 export type SlashExecutionPlan =
   | { kind: "noop" }
   | { kind: "error"; message: string }
@@ -36,7 +38,7 @@ export type SlashExecutionPlan =
   | {
       kind: "mutation";
       mutation: Omit<BeginMutationInput, "now">;
-      needsRevision?: { targetKind: "team" | "mission"; id: string };
+      needsRevision?: { targetKind: ControlTarget["kind"]; id: string };
       statusMessage?: string;
     }
   | { kind: "confirm"; overlay: Extract<OverlayState, { kind: "confirm" }> }
@@ -209,29 +211,27 @@ function resolveActiveControlTarget(
   state: WorkbenchState,
   explicitId: string | undefined,
   mentions: readonly ParsedMention[],
-): { kind: "team" | "mission"; id: string; revision?: number } | null {
+): ControlTarget | null {
   const deep = currentDeepView(state);
   const teamMention = mentions.find(item => item.scope === "team")?.value;
   if (teamMention) {
     return { kind: "team", id: teamMention };
   }
+  if (explicitId) {
+    const listed = state.board.snapshot.items.find(item => item.id === explicitId);
+    return { kind: [listed?.kind, deep?.kind].find(kind => kind !== undefined && kind !== "session") ?? "team", id: explicitId };
+  }
   if (deep?.kind === "team") {
-    return { kind: "team", id: explicitId || deep.teamId };
+    return { kind: "team", id: deep.teamId };
   }
   if (deep?.kind === "mission") {
     return {
       kind: "mission",
-      id: explicitId || deep.missionId,
+      id: deep.missionId,
       revision: state.missionView.snapshot?.mission.revision,
     };
   }
-  if (explicitId) {
-    const boardMatch = state.board.snapshot.items.find(item => item.id === explicitId);
-    if (boardMatch?.kind === "team") return { kind: "team", id: explicitId };
-    if (boardMatch?.kind === "mission") return { kind: "mission", id: explicitId };
-    return { kind: "team", id: explicitId };
-  }
-  return null;
+  return deep?.kind === "goal" ? { kind: "goal", id: deep.goalId } : null;
 }
 
 function resolveSessionTarget(
@@ -244,7 +244,7 @@ function resolveSessionTarget(
   if (explicitId) return explicitId;
   const deep = currentDeepView(state);
   if (deep?.kind === "session") return deep.sessionId;
-  return state.activeWorkspace === "sessions" ? selectedSession(state)?.id ?? null : null;
+  return !deep && state.activeWorkspace === "sessions" ? selectedSession(state)?.id ?? null : null;
 }
 
 export function planSlashExecution(
@@ -416,19 +416,18 @@ export function planSlashExecution(
     }
     case "steer": {
       const target = resolveActiveControlTarget(state, undefined, mentions);
-      if (!target) return { kind: "error", message: "Open a team or mission inspector before running /steer." };
+      if (!target) return { kind: "error", message: "Open a team, mission or goal before running /steer." };
       const text = stripScopeMentions(parsed.rawArgs, ["team"]);
       if (!text) return { kind: "error", message: "Usage: /steer <direction>" };
-      const kind: MutationKind = target.kind === "team" ? "team-steer" : "mission-steer";
+      const kind: MutationKind = `${target.kind}-steer`;
       const gate = checkMutationGate(state, kind);
       if (!gate.ok) return { kind: "error", message: gate.message };
-      const path = target.kind === "team" ? `/teams/${encodeURIComponent(target.id)}/steer` : `/missions/${encodeURIComponent(target.id)}/steer`;
       return {
         kind: "mutation",
         mutation: {
-          targetKey: `${target.kind}-steer:${target.id}`,
+          targetKey: `composer:${target.kind}:${target.id}`,
           kind,
-          path,
+          path: `/${target.kind}s/${encodeURIComponent(target.id)}/steer`,
           method: "POST",
           ...(target.revision !== undefined ? { revision: target.revision } : {}),
           payload: { text },
@@ -449,20 +448,17 @@ export function planSlashExecution(
         if (parsed.name === "resume" && parsed.args[0]) {
           return { kind: "handoff", request: { sessionId: parsed.args[0], reason: "attach" } };
         }
-        return { kind: "error", message: `Open a team or mission inspector before running /${parsed.name}.` };
+        return { kind: "error", message: `Open a team, mission or goal before running /${parsed.name}.` };
       }
-      const kind: MutationKind = target.kind === "team" ? "team-control" : "mission-control";
+      const kind: MutationKind = `${target.kind}-control`;
       const gate = checkMutationGate(state, kind);
       if (!gate.ok) return { kind: "error", message: gate.message };
-      const path = target.kind === "team"
-        ? `/teams/${encodeURIComponent(target.id)}/${parsed.name}`
-        : `/missions/${encodeURIComponent(target.id)}/${parsed.name}`;
       return {
         kind: "mutation",
         mutation: {
           targetKey: `${target.kind}-${parsed.name}:${target.id}`,
           kind,
-          path,
+          path: `/${target.kind}s/${encodeURIComponent(target.id)}/${parsed.name}`,
           method: "POST",
           ...(target.revision !== undefined ? { revision: target.revision } : {}),
           payload: {},
@@ -495,9 +491,8 @@ export function planSlashExecution(
     }
     case "cancel": {
       const target = resolveActiveControlTarget(state, parsed.args[0], mentions);
-      if (!target) return { kind: "error", message: "Open a team or mission inspector before running /cancel." };
-      const kind: MutationKind = target.kind === "team" ? "team-control" : "mission-control";
-      const gate = checkMutationGate(state, kind);
+      if (!target) return { kind: "error", message: "Open a team, mission or goal before running /cancel." };
+      const gate = checkMutationGate(state, `${target.kind}-control`);
       if (!gate.ok) return { kind: "error", message: gate.message };
       return {
         kind: "confirm",
@@ -685,12 +680,11 @@ export function planSlashExecution(
 
 export async function resolveMissingRevision(
   api: WorkbenchApi,
-  targetKind: "team" | "mission",
+  targetKind: ControlTarget["kind"],
   id: string,
   signal?: AbortSignal,
 ): Promise<number> {
-  const path = targetKind === "team" ? `/teams/${encodeURIComponent(id)}` : `/missions/${encodeURIComponent(id)}`;
-  const record = await api.json<{ revision?: unknown }>(path, undefined, signal);
+  const record = await api.json<{ revision?: unknown }>(`/${targetKind}s/${encodeURIComponent(id)}`, undefined, signal);
   if (typeof record?.revision !== "number" || !Number.isInteger(record.revision) || record.revision < 1) {
     throw new Error(`Could not read current revision for ${targetKind} ${id}.`);
   }
@@ -701,7 +695,7 @@ export type ComposerMutationPlan =
   | {
       ok: true;
       mutation: BeginMutationInput;
-      needsRevision?: { targetKind: "team" | "mission"; id: string };
+      needsRevision?: { targetKind: ControlTarget["kind"]; id: string };
     }
   | { ok: false; message: string; overlay?: Extract<OverlayState, { kind: "decision-inline" }> };
 
@@ -768,40 +762,23 @@ export function planComposerMutation(
       },
     };
   }
-  if (deep?.kind === "team") {
-    const gate = canPerformMutation(state, "team-steer");
-    if (!gate.allowed) return { ok: false, message: gate.reason ?? "Team steering blocked." };
+  const target = resolveActiveControlTarget(state, undefined, []);
+  if (target) {
+    const { kind, id, revision } = target, gate = canPerformMutation(state, `${kind}-steer`);
+    if (!gate.allowed) return { ok: false, message: gate.reason ?? "Steering blocked." };
     return {
       ok: true,
       mutation: {
-        targetKey: `composer:team:${deep.teamId}`,
-        kind: "team-steer",
-        path: `/teams/${encodeURIComponent(deep.teamId)}/steer`,
-        method: "POST",
-        payload: { text },
-        requestId,
-        now,
-      },
-      needsRevision: { targetKind: "team", id: deep.teamId },
-    };
-  }
-  if (deep?.kind === "mission") {
-    const gate = canPerformMutation(state, "mission-steer");
-    if (!gate.allowed) return { ok: false, message: gate.reason ?? "Mission steering blocked." };
-    const revision = state.missionView.snapshot?.mission.revision;
-    return {
-      ok: true,
-      mutation: {
-        targetKey: `composer:mission:${deep.missionId}`,
-        kind: "mission-steer",
-        path: `/missions/${encodeURIComponent(deep.missionId)}/steer`,
+        targetKey: `composer:${kind}:${id}`,
+        kind: `${kind}-steer`,
+        path: `/${kind}s/${encodeURIComponent(id)}/steer`,
         method: "POST",
         ...(revision !== undefined ? { revision } : {}),
         payload: { text },
         requestId,
         now,
       },
-      ...(revision === undefined ? { needsRevision: { targetKind: "mission", id: deep.missionId } } : {}),
+      ...(revision === undefined ? { needsRevision: { targetKind: kind, id } } : {}),
     };
   }
   if (state.activeWorkspace === "decisions") {

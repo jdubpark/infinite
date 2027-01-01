@@ -4,6 +4,7 @@ import { currentDeepView } from "../state/store.js";
 import { renderBoardView } from "./board.js";
 import { renderDecisionsView } from "./decisions.js";
 import { renderWorkbenchFrame } from "./frame.js";
+import { renderGoalView } from "./goal.js";
 import type { InspectorDataBundle, InspectorRenderContext } from "./inspector-helpers.js";
 import { renderMissionView } from "./mission.js";
 import { renderOverlay } from "./palette.js";
@@ -108,6 +109,10 @@ export function createWorkbenchScreenRenderer(
       }
       if (deep?.kind === "mission") {
         renderMissionView(targetGrid, bodyRect, inspectorCtx);
+        return;
+      }
+      if (deep?.kind === "goal") {
+        renderGoalView(targetGrid, bodyRect, inspectorCtx);
         return;
       }
       if (deep?.kind === "session") {

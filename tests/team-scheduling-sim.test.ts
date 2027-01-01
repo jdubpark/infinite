@@ -594,6 +594,29 @@ test("the save tracker visits shared member, event and task content once per com
   }
 });
 
+test("the save tracker keeps the snapshot of a team that is not in the list yet, and drops those of deleted teams", () => {
+  const tracker = new TeamSaveTracker(checkpoint);
+  const records = new Map<string, Stored>();
+  const named = (id: string) => {
+    const stored = initialRecord();
+    stored.run.id = id;
+    return stored;
+  };
+  const save = (stored: Stored) => tracker.commit(stored, () => {}, () => stored.run.createdAt, records);
+  const deleted = Array.from({ length: 64 }, (_, i) => named(`deleted-${i}`));
+  for (const stored of deleted) save(stored);
+  const created = named("created");
+  save(created);
+  assert.equal(tracker.version("created"), 1);
+  assert.deepEqual(deleted.filter(({ run }) => tracker.version(run.id) !== 0), []);
+  records.set("created", created);
+  created.run.status = "cancelled";
+  const text = checkpoint(created);
+  save(created);
+  assert.equal(created.run.events.at(-1)?.text, text);
+  assert.equal(tracker.version("created"), 2);
+});
+
 const saveFaults: [SaveFault, RegExp][] = [
   ["missed-edit", /write decision .*op=member/],
   ["redundant-write", /write payload .*op=no-change/],

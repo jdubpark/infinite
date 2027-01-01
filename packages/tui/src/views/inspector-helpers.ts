@@ -18,6 +18,7 @@ import type { XtermPane } from "../render/xterm-pane.js";
 import type { ComposerState } from "../state/composer.js";
 import type { EntryHead, SessionSummary, WorkbenchState } from "../state/types.js";
 import { formatAgentState, type AgentState, type Theme } from "../theme/tokens.js";
+import type { GoalViewData } from "./goal.js";
 import type { SwarmViewData } from "./swarm-rows.js";
 
 export type ThemeTokens = Theme;
@@ -291,6 +292,7 @@ export interface SystemInspectorData {
 export interface InspectorDataBundle {
   readonly team?: TeamInspectorData;
   readonly mission?: MissionInspectorData;
+  readonly goal?: GoalViewData;
   readonly sessionMetaById?: Readonly<Record<string, SessionMetaExtraView>>;
   readonly sessionDetail?: SessionDetailData;
   readonly system?: SystemInspectorData;

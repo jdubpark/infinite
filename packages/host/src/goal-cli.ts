@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
+import { cycleText, foldedCycles, goalFacts, metricLines } from "@infinite/attention";
 import { z } from "zod";
 import type { MissionProjectTarget } from "./board-cli.js";
 import type { ClientApi } from "./client-api.js";
 import type { FuseView } from "./fuse/service.js";
 import type { FusePeriodReading } from "./fuse/types.js";
 import type { GoalMetricsView } from "./goal-metrics.js";
-import { foldedCycles } from "./goal-standing.js";
 import { goalActionSchema, goalExtendSchema, goalOutcomeSchema, goalSteerSchema, type ProductGoal } from "./goal-types.js";
-import { boundText, clean, readJsonFile } from "./objective-cli.js";
+import { clean, readJsonFile } from "./objective-cli.js";
 import { parseGoalCreateBody } from "./objective-input.js";
 import type { ProjectGroupList } from "./project-group-types.js";
 import { formatUsd } from "./usage.js";
@@ -62,45 +62,18 @@ export async function confirmed<T>(request: Promise<T>, check: string): Promise<
   }
 }
 
-function cycleText(goal: ProductGoal): string {
-  const count = goal.cycles.length + foldedCycles(goal);
-  return goal.standing ? `${count} ${count === 1 ? "cycle" : "cycles"}, one every ${goal.standing.cadenceMinutes} minutes` : `${count} of ${goal.maxRuns} cycles`;
-}
-
 export function goalListLines(goals: ProductGoal[]): string[] {
   if (goals.length === 0) return ['No goals. Start one with infinite goal start "SENTENCE".'];
   return goals.map(goal => clean(`${goal.id}  ${goal.status}  ${goal.title}  · project ${goal.projectId} · ${cycleText(goal)}${goal.reason ? ` · ${goal.reason}` : ""}`));
 }
 
-function metricLines(view: GoalMetricsView | undefined): string[] {
-  if (!view) return ["The metric values could not be read."];
-  const missing = [
-    ...(view.omittedSeries ? [`  ${view.omittedSeries} more ${view.omittedSeries === 1 ? "metric is" : "metrics are"} not shown.`] : []),
-    ...(view.omittedValues ? [`  ${view.omittedValues} more ${view.omittedValues === 1 ? "value was" : "values were"} not kept.`] : []),
-    ...(view.dropped ? [`  The values of ${view.dropped} earlier ${view.dropped === 1 ? "cycle" : "cycles"} were discarded.`] : []),
-  ];
-  if (view.series.length === 0) return missing.length ? ["No metric values are kept.", ...missing] : ["No reviewed cycle reported a metric."];
-  const lines = view.series.map(series => {
-    const latest = series.points.at(-1)!;
-    const bounds = (latest.bounds ?? []).map(bound => `bound ${boundText(bound)}`);
-    return `  ${series.name} (${series.label ?? `command ${series.command.slice(0, 12)}`}): ${latest.value} in cycle ${latest.cycle} · ${bounds.join(" · ") || "no bound"}`;
-  });
-  return ["Latest metric values the project's checks reported:", ...lines, ...missing];
-}
-
 function goalStatusLines(goal: ProductGoal, metrics: GoalMetricsView | undefined): string[] {
   const folded = foldedCycles(goal);
-  const outcome = goal.outcomes.at(-1), direction = goal.steering.at(-1);
   return [
     `${goal.title}  ${goal.id}`,
     `Project ${goal.projectId} · ${goal.status} · revision ${goal.revision} · ${cycleText(goal)}${goal.standing?.wakeOn ? ` · wakes on ${goal.standing.wakeOn.join(", ")}` : ""}`,
     `Objective: ${goal.objective}`,
-    ...(direction ? [`Latest of ${goal.steering.length} ${goal.steering.length === 1 ? "direction" : "directions"}: ${direction.text}`] : []),
-    ...(goal.reason ? [`Reason: ${goal.reason}`] : []),
-    ...(goal.nextCycleAt ? [`Next cycle due ${goal.nextCycleAt}`] : []),
-    ...(goal.nextBase ? [`Next cycle starts from cycle ${goal.nextBase.cycle}. ${goal.nextBase.reason}`] : []),
-    ...(goal.activeTeamId || !goal.standing ? [`Time limit ${goal.deadlineAt}`] : []),
-    ...(outcome ? [`Recorded outcome: ${outcome.result} · ${outcome.summary}`] : []),
+    ...goalFacts(goal),
     goal.cycles.length ? "Cycles:" : "No cycle has started.",
     ...(folded ? [`  ${folded} earlier cycles are summarized`] : []),
     ...goal.cycles.map(cycle => `  ${cycle.cycle}  ${cycle.status} · started ${cycle.startedAt} · team ${cycle.teamId}${cycle.reason ? ` · ${cycle.reason}` : ""}`),

@@ -540,6 +540,7 @@ export class CmuxSessions {
         ? await acquireAndVerifyLaunchSink(this.authority, preparedProvenance)
         : undefined;
       try {
+        persistSessionProvenanceToLedger(this.authority, "session", request.requestId, preparedProvenance?.persisted);
         const record = this.newRecord(request.provider, projectCwd(project.path, request.cwd), request.title, request.requestId);
         if (!record) throw new CmuxError("unknown-project");
         record.session.initialPrompt = request.prompt;
@@ -570,7 +571,6 @@ export class CmuxSessions {
         await this.launch(record, profile.command, argv);
         record.creation.state = "delivered";
         this.save(record);
-        persistSessionProvenanceToLedger(this.authority, "session", record.session.id, record.session.provenance);
         await this.refresh(record.session.id);
         return { ...record.session, ...this.state(record) };
       } finally {

@@ -1,4 +1,5 @@
 import type { SessionSummary } from "../state/types.js";
+import type { GoalViewData } from "../views/goal.js";
 import type {
   MeasuredSpend, RepositoryBriefData, SessionDetailData, SystemFuseHaltData, SystemFuseScopeView, SystemHaltScopeView, SystemPermissionLogEntryView,
   SystemPermissionsData, SystemUnderstandingData, SystemUsageData,
@@ -79,6 +80,17 @@ export function mapPermissionLog(raw: unknown): SystemPermissionsData {
       markedWrong: asRows(entry.marks).some(mark => mark.label === "wrong"),
     })),
   };
+}
+
+export function mapGoal(raw: unknown): GoalViewData {
+  const goal = asRecord(raw);
+  if (!asString(goal?.status) || !Array.isArray(goal?.cycles)) throw new Error("The host returned no goal.");
+  return { record: raw as GoalViewData["record"] };
+}
+
+export function mapGoalMetrics(raw: unknown): GoalViewData {
+  if (!Array.isArray(asRecord(raw)?.series)) throw new Error("The host returned no metric values.");
+  return { metrics: raw as GoalViewData["metrics"] };
 }
 
 export function mapSession(raw: unknown): SessionSummary {

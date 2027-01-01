@@ -65,8 +65,12 @@ export function setupWorkspacePhone() {
           import NewGoal from "../apps/mobile/src/app/goal/new";
           import { GoalDetail } from "../apps/mobile/src/features/teams/GoalDetail";
           import { TeamDetail } from "../apps/mobile/src/features/teams/TeamDetail";
+          import { SwarmScreen } from "../apps/mobile/src/features/swarm/SwarmScreen";
           import { TreeCard } from "../apps/mobile/src/features/swarm/TreeCard";
           import { WorkBriefScreen } from "../apps/mobile/src/features/understanding/WorkBriefScreen";
+          import { GoalCriteriaPanel } from "../apps/mobile/src/features/teams/GoalCriteriaPanel";
+          import { Lifecycle } from "../apps/mobile/src/features/session/Lifecycle";
+          import { PermissionDecision } from "../apps/mobile/src/features/permissions/PermissionDecision";
           import Index from "../apps/mobile/src/app/(tabs)/understanding";
           import Projects from "../apps/mobile/src/app/projects/index";
           import { MachineAccess } from "../apps/mobile/src/components/MachineAccess";
@@ -93,8 +97,13 @@ export function setupWorkspacePhone() {
             : path === "/goal/new" ? <NewGoal />
             : path.startsWith("/goal/") ? <GoalDetail connection={connection} id={path.split("/").pop()} />
             : path.startsWith("/team/") ? <TeamDetail connection={connection} id={path.split("/").pop()} />
+            : path === "/swarm" ? <SwarmScreen connection={connection} />
             : path === "/tree" ? <TreeCard width={320} onOpenTeam={() => {}} onPressMonkey={() => {}}
                 tree={{ kind: "team", title: "Search", subtitle: "", detail: "", waiting: 0, branches: [], cost: { text: "≥ $5.00", spoken: "at least $5.00" } }} />
+            : path === "/criteria" ? <Reopened><GoalCriteriaPanel connection={connection} goalId="sync" stamp="1" checks={[]} canEdit /></Reopened>
+            : path === "/lifecycle" ? <Reopened><Lifecycle connection={connection} role="owner" online refresh={() => {}} actionsShown
+                session={{ id: "request", status: "exited", resumable: true }} /></Reopened>
+            : path.startsWith("/permissions/") ? <Reopened><PermissionDecision connection={connection} id={path.split("/").pop()} /></Reopened>
             : path === "/sessions" ? <Inbox connection={connection} machines={[connection]} />
             : path === "/feed" ? <FeedHomeScreen connection={connection} />
             : path === "/understanding" ? <Index />

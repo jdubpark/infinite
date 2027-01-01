@@ -13,7 +13,7 @@ import { teamPrompt } from "../packages/host/src/team-prompts.js";
 import { missingDeliveryReportReason } from "../packages/host/src/team-recovery.js";
 import type { EvidenceStore } from "../packages/host/src/evidence/store.js";
 import type { RunEvent } from "../packages/host/src/evidence/types.js";
-import { type DeliveryStored, deliveryInternals, deliveryRecord } from "./fixtures/team-delivery-record.js";
+import { type DeliveryStored, deliveryInternals, deliveryRecord, endedSession } from "./fixtures/team-delivery-record.js";
 
 async function blockedDeliveryRecord() {
   const h = await deliveryRecord("merge", undefined, undefined, { reviewLineage: true });
@@ -26,6 +26,7 @@ async function blockedDeliveryRecord() {
 }
 
 function endWithoutReport(h: Awaited<ReturnType<typeof blockedDeliveryRecord>>, agoMs: number) {
+  endedSession(h);
   h.member.report = undefined; h.run.blockCode = "missing-agent-report";
   h.run.lastActivityAt = new Date(Date.now() - agoMs).toISOString();
 }
@@ -151,7 +152,7 @@ test("pull-request delivery records the reviewed pull request and ends ready for
     assert.equal(ready.pullRequest?.headCommit, ready.headCommit);
     assert.equal(ready.pullRequest?.pullRequestUrl, "https://github.com/example/app/pull/1");
     assert.equal(ready.deliveryReceipt, undefined);
-    assert.ok(ready.events.some(event => event.text === "The delivery agent reported an open pull request for the reviewed commit. Review and merge it on GitHub; the host refreshes the project after the merge."));
+    assert.ok(ready.events.some(event => event.text === "The delivery agent reported a pull request for the reviewed commit. The host did not read its state on GitHub. Review it there, and merge it if it is still open; the host refreshes the project after the merge."));
     assert.deepEqual(await h.teams.bundle(ready.id), { workspace: ready.workspace, branch: ready.branch, head: ready.headCommit });
   } finally { await h.f.close(); }
 });
@@ -557,7 +558,7 @@ test("a moved README base with no publication is reconciled, rechecked, strongly
 });
 
 test("owner delivery reconciliation refuses unsafe prior attempts without changing team state", { timeout: 90000 }, async () => {
-  const scenarios = ["dirty", "head-drift", "active-member", "uncertain-permission", "wrong-role", "unreachable", "never-started", "too-early"] as const;
+  const scenarios = ["dirty", "head-drift", "active-member", "uncertain-permission", "wrong-role", "unreachable", "unconfirmed-start", "too-early"] as const;
   for (const scenario of scenarios) {
     const h = await blockedDeliveryRecord();
     try {
@@ -568,9 +569,9 @@ test("owner delivery reconciliation refuses unsafe prior attempts without changi
         targetSessionId: h.member.sessionId, targetCwd: h.member.cwd, promptId: 1, promptHash: "prompt", evidenceHash: "evidence", prompt: {} as never,
         option: 0, expiresAt: new Date(Date.now() + 60000).toISOString(), answerRequestId: randomUUID(), status: "uncertain" }];
       if (scenario === "wrong-role") h.member.role = "reviewer";
-      if (["unreachable", "never-started", "too-early"].includes(scenario)) endWithoutReport(h, scenario === "too-early" ? 100_000 : 121_000);
-      if (scenario === "unreachable") h.member.status = "unavailable";
-      if (scenario === "never-started") h.member.startedAt = undefined;
+      if (["unreachable", "unconfirmed-start", "too-early"].includes(scenario)) endWithoutReport(h, scenario === "too-early" ? 100_000 : 121_000);
+      if (["unreachable", "unconfirmed-start"].includes(scenario)) h.member.status = "unavailable";
+      if (scenario === "unconfirmed-start") h.member.startedAt = undefined;
       const before = { revision: h.run.revision, status: h.run.status, members: h.run.members.length, attempt: structuredClone(h.stored.deliveryAttempt), events: h.run.events.length };
       await assert.rejects(h.teams.reconcileDelivery(h.id, { requestId: randomUUID(), revision: h.run.revision, text: "Inspect current remote state before any delivery action." }),
         error => error instanceof TeamError && error.status === 409);
@@ -631,9 +632,10 @@ test("an escalated request and an uncertain answer of the permission agent leave
 });
 
 test("the reason for a missing delivery report names the owner's route only where the host accepts it", () => {
-  const run = { id: "run-1" } as TeamRun;
-  assert.match(missingDeliveryReportReason(run), /`infinite team reconcile-delivery run-1 "TEXT"`/);
-  for (const other of [{ goal: {} }, { missionId: "mission-1" }, { handoff: {} }, { pullRequest: {} }])
+  const run = { id: "run-1", members: [] as unknown[] } as TeamRun;
+  for (const open of [{}, { pullRequest: { branch: "infinite/team-run-1" } }, { members: Array(59).fill({}) }])
+    assert.match(missingDeliveryReportReason({ ...run, ...open } as TeamRun), /`infinite team reconcile-delivery run-1 "TEXT"`/);
+  for (const other of [{ goal: {} }, { missionId: "mission-1" }, { handoff: {} }, { pullRequest: {} }, { stopReason: "deadline" }, { members: Array(60).fill({}) }])
     assert.match(missingDeliveryReportReason({ ...run, ...other } as TeamRun), /report\. A person must look at the pull request\.$/);
 });
 

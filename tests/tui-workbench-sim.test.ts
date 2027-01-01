@@ -411,9 +411,10 @@ function simulateSeed(seed: number, counts: Counts): void {
         apply({ type: "navigate-workspace", workspace: r.pick(WORKSPACES) }, step);
         bump(counts, "nav:workspace");
       } else if (navRoll < 0.55) {
-        const viewRoll = r.int(0, 2);
+        const viewRoll = r.int(0, 3);
         if (viewRoll === 0) apply({ type: "push-deep-view", view: { kind: "team", teamId: "t-1", tab: r.pick(TEAM_TABS) } }, step);
         else if (viewRoll === 1) apply({ type: "push-deep-view", view: { kind: "mission", missionId: missionUuid } }, step);
+        else if (viewRoll === 2) apply({ type: "push-deep-view", view: { kind: "goal", goalId: "g-1" } }, step);
         else apply({ type: "push-deep-view", view: { kind: "session", sessionId: sessionUuid, tab: r.pick(SESSION_TABS) } }, step);
         bump(counts, "nav:push-deep");
       } else if (navRoll < 0.72) {
@@ -540,7 +541,7 @@ function simulateSeed(seed: number, counts: Counts): void {
       if (r.chance(0.65)) { apply({ type: "mutation-retry", targetKey: target.targetKey, now }, step); bump(counts, "mutation:manual-retry"); }
       else { apply({ type: "mutation-discard", targetKey: target.targetKey }, step); bump(counts, "mutation:discard"); }
     } else {
-      const kind = r.pick<MutationKind>(["mission-create", "team-steer", "team-control", "mission-steer", "halt", "decision-answer"]);
+      const kind = r.pick<MutationKind>(["mission-create", "team-steer", "team-control", "mission-steer", "goal-steer", "goal-control", "halt", "decision-answer"]);
       const targetKey = kind === "team-steer" ? "team:t-1:steer" : kind === "team-control" ? "team:t-1:control" : kind === "mission-steer" ? "mission:m-1:steer" : kind === "decision-answer" ? "decision:mission:m-1:d-2" : `op:${kind}`;
       apply({
         type: "mutation-begin",

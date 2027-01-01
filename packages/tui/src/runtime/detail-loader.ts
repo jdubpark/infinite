@@ -7,8 +7,8 @@ import type {
 import { swarmRows, type SwarmViewData } from "../views/swarm-rows.js";
 import { loadChat, type ChatData } from "./chat-loader.js";
 import {
-  mapBehaviors, mapBrief, mapFiles, mapFuse, mapHalt, mapPermissionLog, mapPermissionStatus, mapProjectUsage, mapRepositoryBrief, mapSession,
-  mapUnderstanding, mapUsage,
+  mapBehaviors, mapBrief, mapFiles, mapFuse, mapGoal, mapGoalMetrics, mapHalt, mapPermissionLog, mapPermissionStatus, mapProjectUsage, mapRepositoryBrief,
+  mapSession, mapUnderstanding, mapUsage,
 } from "./detail-mapping.js";
 import { asNumber, asRecord, asString, mapRawTeamToInspectorData, readErrorText, readHttpErrorStatus } from "./runner-helpers.js";
 import { loadSwarmContext } from "./swarm-context.js";
@@ -29,7 +29,7 @@ export type SwarmReader = (signal: AbortSignal) => Promise<SwarmModel>;
 interface Panel {
   readonly path: string;
   readonly label: string;
-  readonly into: "team" | "sessionDetail" | "briefs" | "usage" | "fuseHalt" | "permissions" | "understanding" | "swarm";
+  readonly into: "team" | "goal" | "sessionDetail" | "briefs" | "usage" | "fuseHalt" | "permissions" | "understanding" | "swarm";
   readonly topics: readonly string[];
   readonly restMs: number;
   readonly polls?: boolean;
@@ -48,6 +48,7 @@ interface Slot {
 }
 
 const briefPath = (sessionId: string) => `/sessions/${encodeURIComponent(sessionId)}/summary?status=1`;
+const goalPath = (goalId: string) => `/goals/${encodeURIComponent(goalId)}`;
 
 export class DetailLoader {
   private readonly slots = new Map<string, Slot>();
@@ -95,11 +96,12 @@ export class DetailLoader {
       if (data) parts[panel.into] = { ...parts[panel.into], ...data };
       if (error) problems.push(data ? `Could not refresh ${panel.label}. The last loaded data is shown. ${error}` : `Could not load ${panel.label}: ${error}`);
     }
-    const { team, sessionDetail, briefs, understanding, swarm, ...system } = parts;
+    const { team, goal, sessionDetail, briefs, understanding, swarm, ...system } = parts;
     const deep = currentDeepView(state), run = team as TeamInspectorData | undefined, loaded = (briefs ?? {}) as Record<string, object>;
     const workspace = understanding as SystemUnderstandingData | undefined, status = deep?.kind === "session" ? loaded[deep.sessionId] : undefined;
     return {
       ...(run && deep?.kind === "team" && run.id === deep.teamId ? { team: { ...run, brief: this.teamBrief(run, loaded) } } : {}),
+      ...(goal && deep?.kind === "goal" && this.slots.has(goalPath(deep.goalId)) ? { goal } : {}),
       ...(sessionDetail && deep?.kind === "session"
         ? { sessionDetail: { ...sessionDetail, sessionId: deep.sessionId, ...(status ? { brief: mapBrief(status) } : {}) } } : {}),
       system: {
@@ -220,6 +222,13 @@ export class DetailLoader {
         path: `${path}/entries/${encodeURIComponent(entryId)}`, label: "the entry", into: "team", topics: [], restMs: INSPECTOR_REST_MS,
         map: raw => ({ entryDetails: { [entryId]: { entryId, body: asRecord(raw)?.body } } }),
       }] : [run];
+    }
+    if (deep?.kind === "goal") {
+      const path = goalPath(deep.goalId), common = { into: "goal", topics: ["teams"], polls: true } as const;
+      return [
+        { ...common, path, label: "the goal", restMs: INSPECTOR_REST_MS, map: mapGoal },
+        { ...common, path: `${path}/metrics`, label: "the metric values", restMs: SYSTEM_REST_MS, map: mapGoalMetrics },
+      ];
     }
     if (deep?.kind === "session") {
       const path = `/sessions/${encodeURIComponent(deep.sessionId)}`;

@@ -6,6 +6,7 @@ import { api, ApiError, connectionKey, type Connection, type Me, type SessionDet
 import { Button } from "../../components/Button";
 import { theme } from "../../theme";
 import { lifecycles } from "../../store/requests";
+import { ClearRequest } from "../teams/parts";
 
 export function Lifecycle({ connection, session, role, online, control, refresh, actionsShown }: {
   connection: Connection; session: SessionDetail; role?: Me["role"]; online: boolean; control?: string; refresh: () => void; actionsShown: boolean;
@@ -31,9 +32,11 @@ export function Lifecycle({ connection, session, role, online, control, refresh,
   }, [key, online, session.status, session.id, running, pending, lifecycle.result]);
   async function act(action: "stop" | "resume") {
     if (!online || role !== "owner") return;
-    const request = lifecycles.begin(key, { action, requestId: Crypto.randomUUID() });
+    const fresh = { action, requestId: Crypto.randomUUID() };
+    const request = lifecycles.begin(key, fresh);
     if (inFlight.current.has(request.requestId)) return;
     inFlight.current.add(request.requestId);
+    lifecycles.clearMessage(key);
     setSendingId(request.requestId);
     try {
       const result = await api<SessionDetail & { state?: string }>(connection, `/sessions/${session.id}/${request.action}`, { body: { requestId: request.requestId }, control });
@@ -42,8 +45,8 @@ export function Lifecycle({ connection, session, role, online, control, refresh,
       if (settled && mounted.current && request.action === "resume" && result.id) router.replace({ pathname: "/session/[id]", params: { id: result.id, machine: connectionKey(connection) } });
       if (mounted.current) refresh();
     } catch (error) {
-      const refused = error instanceof ApiError && error.status >= 400 && error.status < 500 && (error.status !== 409 || Boolean(error.code));
-      lifecycles.fail(key, request.requestId, refused ? (error as Error).message : `${(error as Error).message} Check the session state before retrying. Retry keeps the same request ID.`, refused);
+      const refused = request === fresh && error instanceof ApiError && error.status >= 400 && error.status < 500 && (error.status !== 409 || Boolean(error.code) && error.code !== "delivery-uncertain");
+      lifecycles.fail(key, request.requestId, refused ? (error as Error).message : `${(error as Error).message}${request === fresh ? "" : " The first attempt is unconfirmed."} Check the session state before retrying. Retry keeps the same request ID.`, refused);
     }
     finally { inFlight.current.delete(request.requestId); if (mounted.current) setSendingId(current => current === request.requestId ? undefined : current); }
   }
@@ -104,6 +107,7 @@ export function Lifecycle({ connection, session, role, online, control, refresh,
                   ])} />
               </> : null}
             </>}
+      {pending && lifecycle.message ? <ClearRequest onClear={() => lifecycles.clear(key)} /> : null}
     </View> : null}
     {lifecycle.message ? <Text style={s.note} accessibilityRole="alert">{lifecycle.message}</Text> : null}
     {record.error ? <Text style={s.note} accessibilityRole="alert">{record.error}</Text> : null}

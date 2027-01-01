@@ -1899,14 +1899,69 @@ For merge mode with an open pull request:
 When a delivery agent ends without a report, the run blocks with
 `missing-agent-report` and the host starts no other agent. The host knows that the
 session ended. It does not know what the agent published, or whether a GitHub
-command that the agent started still runs. For a standalone run, the block reason
-names the command below. For a run of a goal, a mission or a handoff, and for a run
-that continues an earlier pull request, a person must look at the pull request.
-The route below refuses those runs. It accepts a standalone run whose delivery agent
-the host stopped after a stall or at a provider limit.
+command that the agent started still runs.
 
-After a delivery attempt that reported blocked, or whose agent ended without a
-report, an owner can request a fresh strong-coordinator reconciliation through
+For a standalone run, the owner can then start another delivery agent with the
+route below. The route accepts these ends:
+
+- The delivery agent reported blocked.
+- The delivery agent ended without a report. This includes an agent that the host
+  stopped after a stall or at a provider limit, and an agent whose session the host
+  could not create. If a session record exists, the host must first confirm that
+  the session has ended.
+- A `merge` delivery reported the open pull request while the base branch did not
+  move, and the host starts no further agent by itself. This happens after a second
+  report of that kind, or after one report when the automatic recovery attempts are
+  used up. The next agent is told to wait for the required checks and to merge that
+  pull request if they pass and the pinned policy allows the merge. Otherwise it
+  reports blocked.
+- The owner paused the run, or a halt paused it, before the host recorded a report
+  from the delivery agent. The route stays closed while the halt holds the run. If
+  the host had already recorded a report, the run can only be cancelled.
+
+The host can stop an agent before it has read the agent's last output. The route
+therefore reads the rest of the ended session's journal, up to the confirmed end of
+the session. It stores nothing from this read.
+
+- If it finds a report of a finished delivery, it refuses the request and names the
+  pull request. Compare that pull request with the run before you cancel the run.
+- If the host cannot read the journal up to the confirmed end of the session, it
+  refuses the request and says so. This includes a session that the host recorded as
+  started and whose record is missing. The run can still be cancelled.
+- After any other late report, the route continues as after an end without a report.
+  The next agent inspects GitHub first.
+
+The route also refuses the request while the host's audit gate holds deliveries, for
+example while the host checks its audit chain after a restart. It starts no agent and
+stores nothing. `infinite audit status` shows the reason. Repeat the request when the
+gate is open.
+
+The block reason names the command after an end without a report, a stall, a
+provider limit and a repeated inspection. The refusal of `resume` names it for a
+paused run that no halt holds. When the host could not create the session, the reason is only a
+general failure, and the command still works. A run that reached its execution limit
+or the limit of 60 members does not name the command, because the route refuses it.
+
+A run that continues an earlier pull request follows the same rules, and the new
+agent updates that pull request. The host refuses the request when the run already
+delivered at its current revision, when the pull request has no recorded branch,
+and when the reviewed head does not contain the pull request's recorded head. In
+the last case only a force push could update the pull request. The route also accepts
+such a run when its agent found no open pull request and the host refused that
+report. The next report must still name the recorded pull request.
+
+The route refuses a run of a goal, a mission or a handoff. After the automatic
+recovery is used up, a person must look at the pull request and finish it on
+GitHub. Then cancel the run and start the next goal from the base branch. The
+coordinator of a mission can cancel the subtask and dispatch another one.
+
+The route also refuses a run whose ended agent left changes in its clone. The
+refusal names the changed paths, or both commits when the checkout moved. Read the
+change first, because it can show that the agent did more than deliver. Then move
+the file away, or check out the reviewed commit in that clone, and repeat the
+command.
+
+To use the route, an owner requests a fresh strong-coordinator reconciliation through
 `POST /api/teams/:id/reconcile-delivery` with `requestId`, `revision`, and a
 `text` field recording the resolved dependency and remote evidence. The CLI is
 `infinite team reconcile-delivery ID TEXT... [--pending ID --head COMMIT
@@ -1948,7 +2003,7 @@ strong delivery member must inspect the current remote branch, pull request,
 CI, and pinned base head, then return a new structured report before any write.
 The attestation is an operator claim, not host verification. Unknown or
 interrupted operations, publication or permission uncertainty, dirty work,
-changed policy, paused runs, and exhausted recovery budget remain blocked.
+changed policy, and exhausted recovery budget remain blocked.
 Refusals include `delivery-reconciliation-unavailable`,
 `delivery-reconciliation-operation-changed`,
 `delivery-reconciliation-head-changed`, `delivery-policy-changed`,
@@ -2046,7 +2101,9 @@ member pushes the reviewed `infinite/team-*` branch at exactly the reviewed comm
 It opens a pull request against the base branch, then stops. Its report names the
 head commit and the pull request URL. The host checks that the URL belongs to the
 configured repository, records it on the run as `pullRequest`, and sets the run to
-`ready-for-review`. The owner reviews and merges on GitHub. For a `github` project,
+`ready-for-review`. The host does not read the pull request's state at that point,
+and its event says so, because an agent also uses this report for a pull request
+that is already merged. The owner reviews and merges on GitHub. For a `github` project,
 the refresh timer then picks up the merge. `team pull` works on the run as usual.
 `pr` requires the same strong coordinator and independent strong reviewer as
 `merge`. `--merge-method` does not apply to it. A delivery report whose kind does
@@ -2070,7 +2127,8 @@ applies to every such steer, whether or not review feedback (below) is switched 
 - The host refuses a delivery report that names another pull request, and the
   `no-publication` and `owned-branch` dispositions.
 - When the delivery of a continued revision fails, the run blocks for the owner
-  without automatic delivery recovery.
+  without automatic delivery recovery. The owner can start another delivery agent
+  with `infinite team reconcile-delivery`.
 - A pull request recorded before the host kept its branch has no recorded branch,
   and the host does not infer one locally. On steer or continued delivery, the
   host performs an on-demand read-only `gh pr view` against the pinned delivery

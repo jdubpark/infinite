@@ -18,6 +18,7 @@ import {
 } from "@infinite/attention";
 import { Journal, writeSealed } from "./vault.js";
 import { ensureSocketDir, socketPath } from "./ipc.js";
+import { Refusal } from "./worker-refusal.js";
 import { startHookServer, HookPayloadError, type HookAnswer, type HookReply, type HookRoute } from "./hooks.js";
 import { readEntryRun } from "./team-search-visibility.js";
 import { EvidenceReader } from "./evidence/reader.js";
@@ -664,13 +665,6 @@ function deliver(request: DeliveryRequest, generation?: number): InputReply {
   };
 }
 
-type RefusalCode = "prompt-open" | "prompt-changed" | "unsupported" | "invalid-option" | "text-not-accepted"
-  | "control-busy" | "control-lost" | "snapshot-unavailable" | "resize-refused";
-class Refusal extends Error {
-  constructor(readonly code: RefusalCode, message: string = code) {
-    super(message);
-  }
-}
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const arrow = (key: "up" | "down") =>
   (terminal?.modes.applicationCursorKeysMode ? "\x1bO" : "\x1b[") +
@@ -685,7 +679,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
   const previous = receipts.get(reqId);
   if (previous) {
     if (previous.digest !== digest || (previous.result === undefined && !teamRequest && session.runtime?.transport !== "sprite"))
-      throw new Error("Request ID already belongs to different input");
+      throw new Refusal("unsupported", "Request ID already belongs to different input");
     return publicReceipt(previous);
   }
   if (teamRequest) {
@@ -806,7 +800,8 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     const now = screenPrompt();
     return now && hashOf(now.fingerprint) === prompt.hash ? now : null;
   };
-  const beforeWrite = (reviewedScreen = true, beforeEcho?: string) => {
+  let beforeLetter: string | undefined;
+  const beforeWrite = (reviewedScreen = true) => {
     if (teamRequest && invalidatedTeamPermissionDecisions.has(teamRequest.decisionId)) throw new Refusal("control-lost");
     if (teamRequest && Date.parse(teamRequest.expiresAt) <= Date.now()) throw new Refusal("prompt-changed");
     if (teamRequest) checkControl(teamRequest);
@@ -816,23 +811,23 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
         session.team.memberId !== teamRequest.assignment.memberId || session.team.revision !== teamRequest.assignment.revision ||
         session.team.role !== teamRequest.assignment.role || session.team.taskId !== teamRequest.assignment.taskId))
       throw new Refusal("unsupported");
-    const echoed = beforeEcho && spriteKeyEcho(beforeEcho, screen(), keys[0]);
-    if (pty instanceof SpritePty) {
-      if (generation === undefined || generation !== pty.answerGeneration || !pty.writesNow) throw new Refusal("prompt-changed");
-      if (reviewedScreen && !unchanged() && !echoed) throw new Refusal("prompt-changed");
-    } else if (beforeEcho && screen() !== beforeEcho && !echoed) throw new Refusal("prompt-changed");
+    if (pty instanceof SpritePty && (generation === undefined || generation !== pty.answerGeneration || !pty.writesNow)) throw new Refusal("prompt-changed");
+    if (reviewedScreen && beforeLetter === undefined && pty instanceof SpritePty && !unchanged()) throw new Refusal("prompt-changed");
+    if (reviewedScreen && beforeLetter !== undefined && screen() !== beforeLetter && !spriteKeyEcho(beforeLetter, screen(), keys[0])) throw new Refusal("prompt-changed");
     if (teamRequest && reviewedScreen && !showsReviewed(screenPrompt())) throw new Refusal("prompt-changed");
     if (!reviewedScreen && screenPrompt()) throw new Refusal("prompt-changed");
   };
   answering = prompt.id;
+  let chosenKeySent = false;
   try {
     let result: AnswerResult = "still-open";
     if (yesNo) {
       beforeWrite();
-      const beforeEcho = screen();
+      beforeLetter = screen();
+      chosenKeySent = true;
       write(keys[0], false);
-      await sleep(40);
-      beforeWrite(true, beforeEcho);
+      for (const until = Date.now() + 500; screen() === beforeLetter && Date.now() < until; ) await sleep(40);
+      beforeWrite();
       write("\r", true);
     } else {
       for (const key of keys.slice(0, -1)) {
@@ -852,13 +847,13 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
         }
         if (Date.now() >= until) break;
       }
-      if (onTarget) { beforeWrite(); write("\r", answerText === undefined); answeringLease = request.leaseId; }
+      if (onTarget) { beforeWrite(); chosenKeySent = true; write("\r", answerText === undefined); answeringLease = request.leaseId; }
       else result = "changed";
     }
     if (result !== "changed")
       for (const until = Date.now() + 1500; Date.now() < until; ) {
         await sleep(100);
-        if (!unchanged()) {
+        if (!unchanged() || beforeLetter !== undefined && screen() !== beforeLetter) {
           result = "closed";
           break;
         }
@@ -915,6 +910,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     };
   } catch (error) {
     if (teamRequest) return publicReceipt(receipt);
+    if (chosenKeySent) throw new Error(`The answer was sent, but its result is unknown: ${(error as Error).message}`, { cause: error });
     throw error;
   } finally {
     answering = answeringLease = undefined;
@@ -1223,6 +1219,7 @@ const server = createServer((socket) => {
         const generation = child instanceof SpritePty ? child.answerGeneration : undefined;
         result = await serializeInput(() => {
           if (state.status === "recording-error") throw new Error("Recording failed");
+          if (receipts.has(request.requestId.toLowerCase())) return answer(request);
           if (child instanceof SpritePty && (generation === undefined || child.answerGeneration !== generation))
             throw new Refusal("prompt-changed");
           if (!permissionChannel?.owns(request.promptId, request.requestId)) return answer(request);

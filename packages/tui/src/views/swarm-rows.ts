@@ -94,7 +94,15 @@ export function swarmRows(state: WorkbenchState, model: SwarmModel): SwarmRow[] 
     } satisfies SwarmRow],
     urgency: urgencyOf({ agents: [], waiting: status === "needs-input" ? 1 : waiting, blocked: status === "blocked" }),
   }));
-  return [...live, ...held].sort((a, b) => a.urgency - b.urgency).flatMap(({ rows }) => rows);
+  const { snapshot, projectFilterId } = state.board;
+  const goals = snapshot.items.filter(({ kind, column, groupId }) =>
+    kind === "goal" && ["needs-input", "working"].includes(column) && (!projectFilterId || groupId === projectFilterId)).map(({ id, title, status, detail }) => ({
+    rows: [{
+      key: `goal:${id}`, target: { kind: "goal", ids: [id] }, title, detail: `goal, ${words(status)}`, note: detail, agents: [], waiting: 0, unmeasured: 0,
+    } satisfies SwarmRow],
+    urgency: urgencyOf({ agents: [], waiting: status === "needs-input" ? 1 : 0, blocked: status === "blocked" }),
+  }));
+  return [...live, ...held, ...goals].sort((a, b) => a.urgency - b.urgency).flatMap(({ rows }) => rows);
 }
 
 export function quietRuns(state: WorkbenchState, model: SwarmModel): number {

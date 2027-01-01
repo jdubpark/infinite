@@ -6,7 +6,7 @@ import type { InterruptClass } from "./permission-policy.js";
 import { canonicalJson } from "./evidence/crypto.js";
 import { MAX_SHELL_DEPTH, quoteWord, RAW_LINE_LIMITS, readShell, remoteOperand, resolveWord, type PathResolver, type SimpleCommand } from "./permission-shell.js";
 
-export const CLASS_RULES_VERSION = 10;
+export const CLASS_RULES_VERSION = 11;
 export const PATH_TEXT_LIMITS = { request: 600_000, unreadable: 4_096 } as const;
 
 export const PERMISSION_CLASS_LISTS = {
@@ -113,6 +113,7 @@ const WRITE_COMMANDS = new Set(["rm", "rmdir", "unlink", "shred", "truncate", "t
 const COPY_COMMANDS = new Set(["cp", "mv", "install", "rsync", "ln", "scp"]);
 const PATH_COMMANDS = new Set([...READ_COMMANDS, ...WRITE_COMMANDS, ...COPY_COMMANDS, "sed", "awk", "source", "."]);
 const HTTP_CLIENTS = new Set(["curl", "wget", "http", "https", "xh", "gh"]);
+const FILE_OPTION = /^(?:-[A-WYZa-z]*[FT]|--(?:body|notes|post|upload)-file|--input)$/;
 const SHELL_TOOLS = new Set(["bash", "shell", "exec_command", "local_shell", "unified_exec", "dialog", "exec", "run_command", "terminal"]);
 const READ_TOOL = /^(?:read|view|glob|grep|ls|list|search|find|notebookread|webfetch)$/i;
 const WRITE_TOOL = /(?:write|edit|patch|create|delete|remove|move|rename|notebookedit)/i;
@@ -250,8 +251,11 @@ function operandTargets(command: SimpleCommand, cwd: string | undefined, add: (w
       else if (argv[index].startsWith("--git-dir=") || argv[index].startsWith("--work-tree=")) add(argv[index].slice(argv[index].indexOf("=") + 1), "unknown", base);
     }
   }
-  if (HTTP_CLIENTS.has(name)) for (const word of argv.slice(1)) {
-    const file = /^(?:-[A-Za-z]+(?=\.{0,2}\/)|[^@<]*[@<]"?)([^;,"]+)/.exec(word)?.[1];
+  const words = HTTP_CLIENTS.has(name) ? argv.slice(1).flatMap(word => /^(--[\w-]+(?==)|-[FT](?!\.{0,2}\/))=?(.+)$/s.exec(word)?.slice(1) ?? [word]) : [];
+  for (const [index, word] of words.entries()) {
+    const attached = name === "gh" ? /^-[A-Za-z](?=\.{0,2}\/)/ : /^-[A-Za-z]+(?=\.{0,2}\/)/;
+    const named = FILE_OPTION.test(words[index - 1] ?? "") && !word.includes("=");
+    const file = named ? word : /^[^@<]*[@<]"?([^;,"]+)/.exec(word.replace(attached, "@"))?.[1];
     if (file) add(file, "unknown", base);
   }
   const operands: string[] = [];
@@ -312,6 +316,7 @@ function relativeToSession(request: PermissionRequest, path: string): string | u
   return undefined;
 }
 
+const VARIABLE = /\$[\w{(@*#?!$-]/;
 const optionWord = (word: string | undefined) => word !== undefined && word.length > 1 && word.startsWith("-");
 const mayTakeValue = (word: string | undefined) => optionWord(word) && !word!.includes("=");
 const wordMatches = (have: string, want: string) => want.endsWith("*") ? have.startsWith(want.slice(0, -1)) : have === want;
@@ -327,7 +332,7 @@ function runsPattern(argv: readonly string[], pattern: readonly string[], loose 
       for (;; index++) {
         const word = argv[index];
         if (word === undefined) return false;
-        if (loose && !skipAnyValue && !optionWord(word) && word.includes("$")) return true;
+        if (loose && !skipAnyValue && !optionWord(word) && VARIABLE.test(word)) return true;
         if (wordMatches(word, want)) break;
         if (optionWord(word)) { if (!skipAnyValue && mayTakeValue(word) && valued.includes(word)) index++; continue; }
         if (skipAnyValue && mayTakeValue(argv[index - 1])) continue;
@@ -376,7 +381,7 @@ function isGlobalSettingsCommand(command: SimpleCommand, request: PermissionRequ
   const words = commandWords(command), at = SETTINGS_GROUPS.has(words[1] ?? "") ? 2 : 1;
   return globalSettingsWords(command, words, request, real)
     || (loose && globalSettingsWords(command, commandWords(command, true), request, real))
-    || (loose && SETTINGS_PROGRAMS.has(command.name) && Boolean(words[at]?.includes("$")));
+    || (loose && SETTINGS_PROGRAMS.has(command.name) && VARIABLE.test(words[at] ?? ""));
 }
 
 const SETTINGS_PROGRAMS = new Set(["git", "npm", "pnpm", "yarn", "gh", "defaults", "claude", "codex", "opencode", "launchctl", "systemctl"]);

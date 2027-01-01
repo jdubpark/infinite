@@ -894,10 +894,12 @@ test("readiness needs a current replay result under the threshold; a policy, cla
   assert.notEqual(permissionBinding(settings(), { protectedPaths: ["/srv/agent-host/state"] }), binding);
 
   current = settings();
-  const version8 = createHash("sha256").update(canonicalJson({ version: 8, lists: PERMISSION_CLASS_LISTS, protectedPaths: [], releaseCommands: [] })).digest("hex");
   results.clear();
-  results.set(bindingDigest({ ...parts, classRules: version8 }), { ...summary(150, 0.03), binding: bindingDigest({ ...parts, classRules: version8 }) });
-  assert.match(reasons(), /No replay result exists/, "a replay of rules version 8 does not cover the present rules");
+  for (const version of [8, 10]) {
+    const classRules = createHash("sha256").update(canonicalJson({ version, lists: PERMISSION_CLASS_LISTS, protectedPaths: [], releaseCommands: [] })).digest("hex");
+    results.set(bindingDigest({ ...parts, classRules }), { ...summary(150, 0.03), binding: bindingDigest({ ...parts, classRules }) });
+    assert.match(reasons(), /No replay result exists/, `a replay of rules version ${version} does not cover the present rules`);
+  }
 
   current = settings({ light: undefined, strong: [strongClaude, { ...strongClaude, id: "strong-claude-2", model: "sonnet" }] });
   assert.match(reasons(), /No light profile is configured/);

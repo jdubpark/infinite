@@ -217,16 +217,17 @@ test("a host that restarts twice still stops the setup that outlived it, and the
     Object.assign(f.run, { status: "paused", headCommit: f.run.baseCommit });
     f.writeTeam({ halt: "pause", pending: { id: randomUUID(), kind: "member", revision: 1, prefixed: false, witness: { ...newWitness(), processes: [{ pid: child.pid!, start }] } } });
     await f.openTeam().close();
-    assert.equal(f.readRecord<Saved>("team", f.run.id).pending?.failure?.code, "preparation-interrupted");
+    const recorded = f.readRecord<Saved>("team", f.run.id).pending?.failure?.code;
     assert.deepEqual([child.exitCode, child.signalCode], [null, null], "the first host closed before it stopped the process");
     const teams = f.openTeam(), internals = deliveryInternals(teams), stored = internals.records.get(f.run.id)!;
     for (let pass = 0; pass < 100 && stored.pending; pass++) {
       await internals.step(stored);
       await new Promise(resolve => setTimeout(resolve, 100));
     }
-    assert.deepEqual(await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 2_000, "still runs"))]), [null, "SIGKILL"]);
+    assert.deepEqual(await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 2_000, "still runs"))]), [null, "SIGKILL"], "the second host stops the process that outlived the first");
     assert.deepEqual([stored.run.status, stored.pending, stored.halt], ["paused", undefined, undefined], stored.run.reason);
     assert.equal(await refusalOf(teams.resume(f.run.id, { requestId: randomUUID(), revision: 1 })), "accepted");
+    assert.equal(recorded, "preparation-interrupted");
   } finally {
     child.kill("SIGKILL");
     f.close();

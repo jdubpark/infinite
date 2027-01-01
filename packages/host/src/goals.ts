@@ -5,7 +5,7 @@ import { writeSealed, unseal } from "./vault.js";
 import { autonomyOf } from "./autonomy.js";
 import { autonomyStartEvent, startMode } from "./evaluator-profiles.js";
 import { TeamService, TeamError } from "./teams.js";
-import { deliverControl, holdForStoppedCommand, supersedeWaiting } from "./goal-waiting-control.js";
+import { deliverControl, dropLateSteer, holdForStoppedCommand, supersedeWaiting } from "./goal-waiting-control.js";
 import { goalActionSchema, goalExtendSchema, goalOutcomeSchema, goalSteerSchema, parseCreateGoal, type CreateGoal, type GoalCycle, type GoalOutcomeInput, type GoalReasonCode, type ProductGoal } from "./goal-types.js";
 import { SHARED_INPUT_LIMITS } from "./schema-primitives.js";
 import type { Config } from "./types.js";
@@ -482,6 +482,7 @@ export class GoalService {
         throw new TeamError(409, "goal-steering-limit", "Start a new goal with consolidated directions.");
       this.commit(stored, draft => {
         this.admit(draft, "steer", body);
+        if (draft.goal.activeTeamId && this.teams.hasDeliveryAttempt(draft.goal.activeTeamId)) throw new TeamError(409, "delivery-reconciliation-required", "The goal's active run has started its delivery, so this direction cannot change it. If the goal still runs when the delivery has ended, send the direction again. Otherwise start a new goal for further changes.");
         draft.goal.steering.push({ text: body.text, revision: draft.goal.revision, at: now() });
         { const note = goalObjectiveNote(draft, steerGoalObjective(draft, body.requestId, now())); if (note) this.event(draft, note); }
         if (draft.goal.standing && !draft.goal.activeTeamId) draft.goal.pendingWake = { ...(draft.goal.pendingWake ?? { signals: [], dropped: 0, since: now() }), owner: true };
@@ -601,6 +602,7 @@ export class GoalService {
       if (this.closed) return false;
       if (!(error instanceof TeamError)) throw error;
       if (["members-stopping", "team-operation-running"].includes(error.code)) return false;
+      if (dropLateSteer(stored, error, { event: text => this.event(stored, text), save: () => this.save(stored) })) return true;
       if (holdForStoppedCommand(stored, control, error, { event: text => this.event(stored, text), save: () => this.save(stored) })) return false;
       if (error.code === "stale-team-revision" && ["pause", "cancel"].includes(control.action)) {
         let team: TeamView;

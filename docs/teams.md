@@ -5211,7 +5211,14 @@ project, optional `linearIssueId` accepts an existing issue UUID or identifier
 (up to 100 characters); omitting it creates a new parent issue.
 
 Goal steering accepts up to 8,000 characters while running or awaiting input.
-It leaves scope and budgets unchanged. Outcome `result` is `achieved`,
+It leaves scope and budgets unchanged. Once the goal's active run has started its
+delivery, the host refuses a direction with `delivery-reconciliation-required` and
+does not change the goal. Send the direction again after the delivery if the goal
+still runs, or start a new goal. If the delivery starts after the host accepted a
+direction and before the run received it, the goal goes on and its history says that
+this run did not receive the direction. The direction stays in the goal's steering.
+If another run starts, it reads it. The host starts no extra run for it.
+Outcome `result` is `achieved`,
 `not-achieved`, or `inconclusive`; `summary` permits 4,000 characters and
 `evidence` 8,000. An outcome requires a terminal goal with no active cycle or
 pending operation. Resume requires a paused goal whose deadline has not expired;

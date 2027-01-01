@@ -9,6 +9,8 @@ import { simulate, type Variant, Violation } from "./fixtures/goal-metrics-sim.j
 import { settleBest } from "../packages/host/src/goal-parent.js";
 import { latestReviewed } from "../packages/host/src/goal-standing.js";
 import { simulateBase } from "./fixtures/goal-base-sim.js";
+import { LATE_DIRECTION, simulateDelivery } from "./fixtures/goal-delivery-sim.js";
+import { TeamError } from "../packages/host/src/teams.js";
 import { type Internals, simulateSurvival, type Mutation as SurvivalMutation } from "./fixtures/goal-survival-sim.js";
 
 const DEFAULT_SEEDS = 200;
@@ -392,6 +394,59 @@ for (const mutation of SURVIVAL_MUTATIONS) {
   test(`the survival simulator catches a mutant: ${mutation.name} (${mutation.invariant})`, { skip: ONLY !== undefined && "GOAL_METRICS_SIM_SEED reruns one corpus seed" }, async t => {
     const seeds = SURVIVAL_SEEDS[mutation.kind], violation = await simulateSurvival(t, mutation.kind, seeds, {}, { mutate: mutation.mutate, ...(mutation.reference === false ? { reference: false } : {}) });
     assert.ok(violation, `none of ${seeds.length} seeds caught it`);
+    assert.match(violation.message, new RegExp(`: ${mutation.invariant}: `), `caught by another invariant first: ${violation.message}`);
+    t.diagnostic(`caught at ${violation.message.split("; rerun")[0]}`);
+  });
+}
+
+const DELIVERY_SEEDS = SEEDS.slice(0, 60);
+const DELIVERY_FLOORS: Readonly<Record<string, number>> = {
+  "direction:between-cycles": 35, "direction:in-time": 47, "direction:refused": 86, "direction:too-late-finite": 16, "direction:too-late-standing": 20,
+  "host:crashed-in-step": 118, "host:restarted": 126, "run:reads-a-late-direction": 59,
+};
+
+test("a direction never ends a goal, and one that comes too late for a run reaches the next one, across host stops", async t => {
+  const counts: Counts = {}, started = performance.now(), violation = await simulateDelivery(t, DELIVERY_SEEDS, counts);
+  if (violation) throw violation;
+  t.diagnostic(`goal delivery sim: ${DELIVERY_SEEDS.length} seeds from ${DELIVERY_SEEDS[0]} in ${((performance.now() - started) / 1000).toFixed(1)} s, ${JSON.stringify(Object.fromEntries(sortedCounts(counts)))}`);
+  if (!DEFAULT_CORPUS) return;
+  for (const [name, floor] of Object.entries(DELIVERY_FLOORS)) {
+    assert.ok((counts[name] ?? 0) >= floor, `${name} ran ${counts[name] ?? 0} times, under its floor of ${floor}: the generator stopped producing it`);
+  }
+});
+
+const DELIVERY_MUTATIONS: readonly { name: string; invariant: string; mutate: SurvivalMutation }[] = [
+  { name: "a goal does not know the refusal of a direction that came too late", invariant: "I22", mutate: service => {
+    const { steer } = service.teams;
+    service.teams = { ...service.teams, steer: (...args) => steer(...args).catch((error: Error) => { throw new TeamError(409, "code-of-a-later-release", error.message); }) };
+  } },
+  { name: "a goal does not ask whether its run delivers before it records a direction", invariant: "I24", mutate: service => {
+    service.teams = { ...service.teams, hasDeliveryAttempt: () => false };
+  } },
+  { name: "a goal drops a direction that its run could still receive", invariant: "I25", mutate: service => {
+    const step = service.step.bind(service);
+    service.step = stored => {
+      const held = stored as typeof stored & { control?: { action: string; teamId: string } };
+      if (held.control?.action === "steer" && !service.teams.hasDeliveryAttempt(held.control.teamId)) held.control = undefined;
+      return step(stored);
+    };
+  } },
+  { name: "a direction that came too late leaves the goal", invariant: "I23", mutate: service => {
+    const step = service.step.bind(service), late = (goal: { events: { text: string }[] }) => goal.events.filter(event => LATE_DIRECTION.test(event.text)).length;
+    service.step = async stored => {
+      const before = late(stored.goal);
+      await step(stored);
+      if (late(stored.goal) === before) return;
+      stored.goal.steering.pop();
+      service.save(stored);
+    };
+  } },
+];
+
+for (const mutation of DELIVERY_MUTATIONS) {
+  test(`the delivery simulator catches a mutant: ${mutation.name} (${mutation.invariant})`, { skip: ONLY !== undefined && "GOAL_METRICS_SIM_SEED reruns one corpus seed" }, async t => {
+    const violation = await simulateDelivery(t, DELIVERY_SEEDS, {}, { mutate: mutation.mutate });
+    assert.ok(violation, `none of ${DELIVERY_SEEDS.length} seeds caught it`);
     assert.match(violation.message, new RegExp(`: ${mutation.invariant}: `), `caught by another invariant first: ${violation.message}`);
     t.diagnostic(`caught at ${violation.message.split("; rerun")[0]}`);
   });

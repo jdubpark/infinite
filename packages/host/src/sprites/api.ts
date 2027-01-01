@@ -154,13 +154,13 @@ export function retrySpriteRead<T>(operation: () => Promise<T>, signal?: AbortSi
 export const passingReadFailure = (error: unknown) => error instanceof SpritesConnectionError ||
   error instanceof SpritesHttpError && (error.status === 429 || error.status >= 500);
 
-export async function repeatRead<T>(read: () => Promise<T>, waits: number[], passing: (error: unknown) => boolean, signal: AbortSignal): Promise<T> {
+export async function repeatRead<T>(read: () => Promise<T>, waits: number[], signal: AbortSignal): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
       return await read();
     } catch (error) {
       signal.throwIfAborted();
-      if (attempt >= waits.length || !passing(error)) throw error;
+      if (attempt >= waits.length || !passingReadFailure(error)) throw error;
       await delay(waits[attempt], undefined, { signal });
     }
   }
@@ -199,7 +199,7 @@ export class HttpSpritesApi implements SpritesApi {
           ...(options.body === undefined ? {} : { "Content-Type": "application/json" }),
         },
         body: options.body === undefined ? undefined : JSON.stringify(options.body),
-        redirect: "error",
+        redirect: "manual",
         signal: options.signal ? AbortSignal.any([deadline, options.signal]) : deadline,
       });
     } catch {

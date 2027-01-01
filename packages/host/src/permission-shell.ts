@@ -302,7 +302,12 @@ function readLine(source: string, start: Directory, real: PathResolver | undefin
   let current: Token[] = [];
   let directory = start;
   let branched = false;
+  const repeat = (words: Token[]) => {
+    real?.again?.(words.reduce((length, word) => length + word.text.length + 1, 0));
+    current = words;
+  };
   const flush = () => {
+    if (current[0]?.text === "time") repeat(current);
     const inner = current.slice(reservedWords(current)), reserved = inner.length < current.length;
     read();
     if (!reserved) return;
@@ -340,7 +345,8 @@ function readLine(source: string, start: Directory, real: PathResolver | undefin
     flush();
     if (!apart) { restored = directory; return; }
     const kept = directory;
-    current = words; directory = restored;
+    repeat(words);
+    directory = restored;
     flush();
     restored = directory; directory = kept;
   };
@@ -718,7 +724,7 @@ export function resolveWord(word: string, cwd: string | undefined, real?: PathRe
   return raw.startsWith("~") ? `~${posix.normalize(`/${raw.slice(1)}`).replace(/\/$/, "")}` : found ?? posix.resolve(raw);
 }
 
-export type PathResolver = (path: string) => string | undefined;
+export type PathResolver = ((path: string) => string | undefined) & { again?: (length: number) => void };
 
 const missing = (error: unknown) => ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "");
 const absent = (path: string) => {

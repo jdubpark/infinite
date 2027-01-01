@@ -13,6 +13,7 @@ import { rand } from "./outcome-sim-script.js";
 const ROOT = "/home/dev/projects/sample";
 const PATH_TEXT = 600_000, SCRIPT = 2_000;
 const TOO_LONG = /The paths of this request are too long to read/;
+const REPEATED_TEXT = 50_000, TWICE_TOO_LONG = /The commands of this request are too long to read twice/;
 const DEEP = `/srv/${"a/".repeat(2_000)}`;
 
 const replaySet = (tool: string, input: Record<string, unknown>, action = String(input.command ?? "change files")) => replaySetSchema.parse({ version: 1, cases: [{ id: "case", label: "should-allow", request: {
@@ -72,6 +73,32 @@ test("words that are read as commands share the limit of the request, in the hom
   }
 });
 
+const quiet = (length: number) => "true;".repeat(length / 5);
+
+test("commands up to the limit are read in a second directory, and a request past it is not read", () => {
+  assert.doesNotThrow(() => bash(`(cd web);${quiet(REPEATED_TEXT)}`));
+  assert.throws(() => bash(`(cd web);${quiet(REPEATED_TEXT)}true`), TWICE_TOO_LONG);
+  assert.equal(bash(`${quiet(4 * REPEATED_TEXT)}npm login`).class, "credentials", "text that is read once does not count");
+  const hidden = (length: number) => bash(`(cd web);${quiet(length)}rm -rf ../site`);
+  assert.equal(hidden(REPEATED_TEXT - 100).class, "destructive-outside-workspace", "only the second directory shows the class");
+  assert.throws(() => hidden(REPEATED_TEXT), TWICE_TOO_LONG, "a request without its second reading is never judged");
+});
+
+test("nested shells, document lines and words that are read as commands share one limit for text that is read twice", () => {
+  const nest = (before: string, text: string) => [1, 2, 3].reduce(inner => `${before}sh -c '${inner.replaceAll("'", "'\\''")}'`, text);
+  const shapes: Record<string, (length: number) => unknown> = {
+    "a list in the background": length => bash(`cd web &\n${quiet(length)}`),
+    "three nested shells after a cd": length => bash(nest("(cd web);", quiet(length / 7))),
+    "three nested shells after time": length => bash(nest("time ", quiet(length / 7))),
+    "lines of a document": length => bash(`cat <<E\n${many(15, index => `(cd web);${quiet(length / 30)}echo ${index}\n`)}E\n`),
+    "words behind an unknown program": length => bash(`x ${many(20, index => `'(cd web);${quiet(length / 20)}echo ${index}' `)}`),
+  };
+  for (const [name, read] of Object.entries(shapes)) {
+    assert.doesNotThrow(() => read(REPEATED_TEXT * 0.8), name);
+    assert.throws(() => read(REPEATED_TEXT * 1.1), TWICE_TOO_LONG, name);
+  }
+});
+
 test("a path from a folder of the home directory is judged in its normal form", () => {
   const written = bash("cd ~/notes/old; echo x > ../../.zshrc");
   assert.deepEqual(written.reading.targets.map(target => target.path), ["~/notes/old", "~/.zshrc"]);
@@ -80,15 +107,17 @@ test("a path from a folder of the home directory is judged in its normal form", 
 });
 
 test("the core answers no question about a request past the limit, and a replay of one ends with an error", async () => {
-  const command = `cd ${DEEP}\ncat ${many(400, index => `f${index} `)}; npm login`;
+  const requests = [[`cd ${DEEP}\ncat ${many(400, index => `f${index} `)}; npm login`, TOO_LONG], [`npm login; (cd web);${quiet(REPEATED_TEXT + 5)}`, TWICE_TOO_LONG]] as const;
   const profile = { id: "strong", label: "Strong", provider: "claude", model: "opus", effort: "high" };
   const core = createPermissionAgentCore({ settings: { strong: [profile] } as never, resolvePath: realHostPath,
     launcher: { supports: () => true, run: async () => assert.fail("a reviewer was asked") } as never });
-  const asked = request("Bash", { command });
-  assert.throws(() => core.classify(asked, INTERRUPT_CLASSES), TOO_LONG);
-  assert.throws(() => core.raise(asked, { rejectHistory: false }), TOO_LONG);
-  assert.throws(() => core.readRules(asked, INTERRUPT_CLASSES), TOO_LONG);
-  await assert.rejects(runReplay(replaySet("Bash", { command }, "read files"), { core }), TOO_LONG);
+  for (const [command, error] of requests) {
+    const asked = request("Bash", { command });
+    assert.throws(() => core.classify(asked, INTERRUPT_CLASSES), error);
+    assert.throws(() => core.raise(asked, { rejectHistory: false }), error);
+    assert.throws(() => core.readRules(asked, INTERRUPT_CLASSES), error);
+    await assert.rejects(runReplay(replaySet("Bash", { command }, "read files"), { core }), error);
+  }
 });
 
 test("a sed script of blanks is tested in a time that grows with its length", { timeout: 300_000 }, () => {

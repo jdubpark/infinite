@@ -8,6 +8,7 @@ import { MAX_SHELL_DEPTH, quoteWord, RAW_LINE_LIMITS, readShell, remoteOperand, 
 
 export const CLASS_RULES_VERSION = 11;
 export const PATH_TEXT_LIMITS = { request: 600_000, unreadable: 4_096 } as const;
+export const REPEATED_TEXT_LIMIT = 50_000;
 
 export const PERMISSION_CLASS_LISTS = {
   hostReleaseCommands: [
@@ -172,7 +173,7 @@ export function readRequest(request: PermissionRequest, resolvePath?: PathResolv
   const targets: Target[] = [];
   const unresolved: string[] = [];
   const reasons = new Set<string>();
-  let pathText = 0;
+  let pathText = 0, repeatedText = 0;
   const real: PathResolver = path => {
     const read = resolvePath ? resolvePath(path) : posix.resolve(path);
     const found = path.startsWith("~") ? path : read;
@@ -181,6 +182,10 @@ export function readRequest(request: PermissionRequest, resolvePath?: PathResolv
     if (pathText > PATH_TEXT_LIMITS.request) throw new Error("The paths of this request are too long to read");
     return found;
   };
+  real.again = resolvePath?.again ?? (length => {
+    repeatedText += length;
+    if (repeatedText > REPEATED_TEXT_LIMIT) throw new Error("The commands of this request are too long to read twice");
+  });
   const cwdInput = typeof input.workdir === "string" ? input.workdir : typeof input.cwd === "string" ? input.cwd : undefined;
   const cwd = cwdInput ? resolveWord(cwdInput, root, real) ?? root : root;
   const commands: SimpleCommand[] = [];

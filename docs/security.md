@@ -1117,6 +1117,14 @@ Limits that remain:
   with that class. The limit does not count how long the file system takes. One reading of a request
   that names directories of 2,000 levels, made by an earlier command, can take
   about four seconds.
+- The host reads at most 50,000 characters of one request a second time. It reads
+  a command twice when two directories are possible for it, which is the case
+  after a `cd` in parentheses or in the background, and when `time` stands before
+  it. Nested shells, document lines and words that are read as commands share
+  this limit. A request past it ends like one past the path limit: it stays with
+  the owner without a class name, and a headless call is denied. The host does
+  not skip the second reading and raise the request instead, because only the
+  second reading can show that a command belongs to the owner.
 - The host does not work out where a here-document ends. When the text of a
   command holds `<<`, also inside quotes, or a redirection operator with no word
   after it, the command is raised, and the host also reads each line of the raw

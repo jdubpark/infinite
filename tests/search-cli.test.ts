@@ -73,7 +73,8 @@ test("owner CLI saves search and relay modes, preserves owner settings, and repo
 
     const activated = await enroll("--search", "live", "--optimization-relay", "auto");
     assert.match(activated.stderr, /routing.*shadow/i);
-    assert.ok(!activated.stdout.includes(profile.environmentDigest), "the enrollment summary omits private profile details");
+    assert.ok(!(activated.stdout + activated.stderr).includes(profile.environmentDigest), "the output omits private profile details");
+    assert.match(activated.stderr, /Changed team\.optimizationRelay: \{"mode":"shadow"\} -> \{"mode":"auto"\}/);
     const configured = await getTeam("sample");
     assert.deepEqual(configured.team.search, { mode: "live", start: "together", share: 0.15, attempts: 4, gateMinutes: 11 });
     assert.deepEqual(configured.team.optimizationRelay, { mode: "auto", profile });

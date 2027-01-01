@@ -141,6 +141,8 @@ export class TeamLifecycle {
       if (stored.halt) return new TeamError(409, "members-stopping", "Wait for the team's active members to stop before resuming.");
       return undefined;
     }
+    if (run.status === "paused" && stored.pending && this.host.commands.has(run.id))
+      return new TeamError(409, "members-stopping", "Wait for the team's active members to stop before resuming.");
     if ((stored.pending && !verificationRecovery && !stopFenceLifted(stored)) || stored.deliveryAttempt || run.deliveryReceipt)
       return new TeamError(409, "team-reconciliation-required", run.status === "paused" && !stored.ownerHalt?.haltId && !stored.halt && !stored.pending && run.members.some(member => member.memberId === stored.deliveryAttempt?.memberId && !member.report) && ownerDeliveryRoute(run, "The host recorded no report from the delivery agent before the stop. Two minutes after its end,") || "This team requires workspace reconciliation. Inspect its evidence and start a new team rather than replaying uncertain work.");
     if (run.workspaceRemovedAt) return new TeamError(409, "team-workspace-removed", "This run's workspaces were removed under the retention policy; start a new run.");

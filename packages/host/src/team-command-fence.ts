@@ -20,12 +20,18 @@ type OperationCensus = NonNullable<Stored["census"]>;
 type CensusState = OperationCensus["state"];
 const SEVERITY: CensusState[] = ["ended", "unknown", "in-use", "running"];
 type Fenced = {
-  pending?: { id: string; kind?: string; failure?: { code?: string }; processesEnded?: OwnerStatement };
+  run: { status: string };
+  pending?: { id: string; kind?: string; source?: { role: string }; failure?: { code?: string }; processesEnded?: OwnerStatement };
   census?: { pendingId: string; state: CensusState };
 };
 
+function failedPreparation({ pending }: Fenced) {
+  return pending?.kind === "member" && pending.source?.role !== "permission-coordinator"
+    && ["workspace-operation-failed", "team-setup-failed", "command-stop-unconfirmed"].includes(pending.failure?.code ?? "");
+}
+
 export function stopFenced(stored: Fenced) {
-  return stored.pending?.failure?.code === "command-stop-unconfirmed";
+  return stored.pending?.failure?.code === "command-stop-unconfirmed" || stored.run.status === "paused" && failedPreparation(stored);
 }
 
 export function processesCleared(stored: Fenced) {
@@ -39,7 +45,7 @@ export function stopFenceLifted(stored: Fenced) {
 }
 
 export function failedSetupSettled(stored: Fenced) {
-  return stored.pending?.kind === "member" && stored.pending.failure?.code === "team-setup-failed" && processesCleared(stored);
+  return failedPreparation(stored) && stored.pending?.failure?.code === "team-setup-failed" && processesCleared(stored);
 }
 
 function stopFenceRefusal(id: string, state: CensusState | undefined, code = "team-command-running") {
@@ -67,6 +73,17 @@ function censusFailure(error: unknown): CensusResult {
   return { ok: false, problem: error instanceof Error ? error.message : "The census failed." };
 }
 
+function liftOperation(host: Pick<FenceHost, "event">, stored: Stored) {
+  if (!stopFenceLifted(stored)) return false;
+  const stated = stored.census?.state === "unknown";
+  stored.pending = undefined;
+  if (stored.run.status === "paused") Object.assign(stored.run, { reason: stored.ownerHalt?.reason, blockCode: undefined });
+  host.event(stored, stated
+    ? "The host cleared the stopped command's operation on the owner's statement that its processes ended."
+    : "The host sees no process of the stopped command's operation and cleared it.");
+  return true;
+}
+
 function applyOperationCensus(host: RestoreFenceHost, stored: Stored, at: string, counts: ReturnType<typeof censusCounts>, recorder?: { inFlight: number }): CensusState {
   const { run } = stored, pending = stored.pending!;
   const previous = stored.census?.pendingId === pending.id ? stored.census : undefined;
@@ -77,9 +94,10 @@ function applyOperationCensus(host: RestoreFenceHost, stored: Stored, at: string
         : counts;
   stored.census = { pendingId: pending.id, at, ...census };
   const changed = previous?.state !== census.state || previous.recorded !== census.recorded || previous.using !== census.using || previous.detail !== census.detail;
+  const lifted = run.status === "paused" && pending.kind === "member" && liftOperation(host, stored);
   const reason = stopFenced(stored) && commandStopReasons.has(run.reason ?? "") ? (census.state === "unknown" ? COMMAND_STOP_STATEMENT_REASON : COMMAND_STOP_UNCONFIRMED_REASON) : run.reason;
-  if (changed) host.event(stored, operationCensusEvent(pending.kind, census));
-  if (changed || reason !== run.reason) {
+  if (changed && !lifted) host.event(stored, operationCensusEvent(pending.kind, census));
+  if (changed || lifted || reason !== run.reason) {
     run.reason = reason;
     host.save(stored);
   }
@@ -257,6 +275,7 @@ export class CommandFence {
     if (pending?.witness && census?.pendingId === pending.id && census.state === "unknown") {
       pending.processesEnded = { requestId, at: new Date(this.now()).toISOString(), detail: census.detail ?? "" };
       this.host.event(stored, ownerStatementEvent(pending.kind, pending.processesEnded.detail));
+      if (stored.run.status === "paused" && pending.kind === "member") liftOperation(this.host, stored);
     }
     if (leftover?.census?.state === "unknown") {
       this.host.event(stored, leftoverStatementEvent(leftover.census.detail, leftover.directory));
@@ -290,6 +309,7 @@ export class CommandFence {
   refusal(stored: Stored, taken: TakenCensus | undefined, code?: string): TeamError | undefined {
     if (!stopFenced(stored) || this.host.commands.has(stored.run.id)) return undefined;
     if (taken) this.apply(stored, taken);
+    if (!stopFenced(stored)) return undefined;
     const census = stored.census?.pendingId === stored.pending?.id ? stored.census : undefined;
     return stopFenceLifted(stored) ? undefined : stopFenceRefusal(stored.run.id, census?.state, code);
   }
@@ -298,11 +318,6 @@ export class CommandFence {
     if (refusal) throw refusal;
   }
   lift(stored: Stored) {
-    if (!stopFenceLifted(stored)) return;
-    const stated = stored.census?.state === "unknown";
-    stored.pending = undefined;
-    this.host.event(stored, stated
-      ? "The host cleared the stopped command's operation on the owner's statement that its processes ended."
-      : "The host sees no process of the stopped command's operation and cleared it.");
+    liftOperation(this.host, stored);
   }
 }

@@ -5,6 +5,7 @@ import type { TeamService } from "../packages/host/src/teams.js";
 import type { Counts } from "./outcome-sim-script.js";
 import { simulate, type Variant, Violation } from "./fixtures/team-run-sim.js";
 import { registerGoalPlanSimulator } from "./fixtures/goal-plan-sim.js";
+import { registerPreparationSimulator } from "./fixtures/preparation-sim.js";
 import "./fixtures/delivery-review-sim.js";
 
 const DEFAULT_SEEDS = 50;
@@ -189,3 +190,4 @@ for (const [seed, kind] of [[5, "pause"], [29, "cancel"]] as const) {
 }
 
 registerGoalPlanSimulator(test);
+registerPreparationSimulator(test);

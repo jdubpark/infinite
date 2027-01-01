@@ -83,23 +83,30 @@ function setupFixture() {
   return { f, setup, checks, open, ran: () => readFileSync(log, "utf8").trim().split(" "), census: (next: CensusResult) => { census = next; } };
 }
 
-for (const settled of ["the census finds no process", "the owner states that the processes ended"] as const) {
+for (const settled of ["the census finds no process", "the owner states that the processes ended", "the host restarted and the census finds no process"] as const) {
   test(`a run blocked by a failed member setup continues with the corrected setup once ${settled}`, { timeout: 60000 }, async () => {
     const { f, setup, checks, open, ran, census } = setupFixture();
     f.config.projects[0]!.team = { checks, setup: setup("old", 1) };
     f.writeTeam();
     census(RUNNING);
-    const teams = open(), id = f.run.id;
+    let teams = open();
+    const id = f.run.id;
     const go = () => teams.continueRun(id, { requestId: randomUUID(), revision: 1 });
     const unavailable = (error: unknown) => error instanceof TeamError && error.code === "team-continuation-unavailable";
-    const records = (teams as unknown as { records: Map<string, { halt?: string }> }).records;
+    const settledBlock = () => waitFor(async () => teams.get(id), run => run.status === "blocked" && !(teams as unknown as { records: Map<string, { halt?: string }> }).records.get(id)!.halt, 30000);
+    const failed = (run: TeamView) => [run.blockCode, run.pendingOperation?.failureCode, run.reason, run.continuable];
     try {
-      const blocked = await waitFor(async () => teams.get(id), run => run.status === "blocked" && !records.get(id)!.halt, 30000);
-      assert.deepEqual([blocked.blockCode, blocked.pendingOperation?.failureCode, blocked.continuable], ["team-setup-failed", "team-setup-failed", false]);
+      const blocked = await settledBlock();
+      assert.deepEqual(failed(blocked), ["team-setup-failed", "team-setup-failed", "A member's configured setup command failed. Its isolated workspace was preserved.", false]);
+      if (settled.startsWith("the host restarted")) {
+        await teams.close();
+        teams = open();
+        assert.deepEqual(failed(await settledBlock()), failed(blocked), "a restart keeps the reason of an operation that had already failed");
+      }
       await assert.rejects(go(), unavailable, "a process of the setup still runs");
       census(UNKNOWN);
       await assert.rejects(go(), unavailable, "the host cannot tell whether a process of the setup still runs");
-      if (settled === "the census finds no process") census(ENDED);
+      if (settled !== "the owner states that the processes ended") census(ENDED);
       else assert.equal((await teams.processesEnded(id, { requestId: randomUUID() })).continuable, true);
       f.config.projects[0]!.team = { checks, setup: setup("new") };
       const continued = await go();

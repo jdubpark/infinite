@@ -396,6 +396,9 @@ export class TeamRestore {
           stored.halt = "block";
           run.reason ??= COMMAND_STOP_UNCONFIRMED_REASON;
           this.host.event(stored, "The host restarted while a configured command it had stopped may still run. The run keeps its reason and its record of that operation's processes.");
+        } else if (pending.kind === "member" && pending.failure?.code === "team-setup-failed") {
+          run.status = "blocked"; stored.halt = "block";
+          run.reason ??= pending.failure.reason; run.blockCode = pending.failure.code;
         } else if (resumingRead) {
           this.host.event(stored, "The host will check for remaining processes before resuming the read-only workspace operation.");
         } else if (obsoletePermissionResult(stored, pending)) {

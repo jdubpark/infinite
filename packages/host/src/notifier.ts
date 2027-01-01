@@ -23,7 +23,7 @@ type TeamRow = { id: string; title: string; status: string; reason?: string; res
 export type PromptOwner = "coordinator" | "user" | "undecided";
 export type PromptAssignment = { owner: PromptOwner; reviewReason?: string };
 type Teams = { statuses(): TeamRow[]; promptOwner?(sessionId: string, prompt: Prompt): PromptOwner; promptAssignment?(sessionId: string, prompt: Prompt): PromptAssignment };
-type GoalRow = { id: string; title: string; status: string; reason?: string; autonomy?: AutonomyMode };
+type GoalRow = { id: string; title: string; status: string; reason?: string; reasonCode?: string; autonomy?: AutonomyMode };
 type Lifecycle = { id: string; title: string; status: string; reason?: string; resumable?: boolean; kind: "goal" | "team"; event: string; titleText: string; body: string; priority: "default" | "high" };
 type StorageVolume = { label: string; path: string; fullness: number; availableInodes: number; availableBytes: number; fullnessBy?: "bytes" | "inodes" };
 type StorageAlert = { label: string; fullness: number; availableInodes: number; availableBytes: number; fullnessBy: "bytes" | "inodes"; critical: boolean };
@@ -325,7 +325,7 @@ export class Notifier {
       const base = { id: row.id, title: row.title, status: row.status, reason: row.reason, resumable: (row as TeamRow).resumable, kind };
       if (!quiet && previous === undefined && this.enabled(`${kind}-started`))
         due.push({ ...base, event: `${kind}-started`, titleText: startedTitle, body: "started", priority: "default" });
-      const category = map[row.status];
+      const category = map[row.status === "paused" && (row as GoalRow).reasonCode === "time-limit" ? "limit-reached" : row.status];
       if (category && (!quiet || category.priority === "high") && this.enabled(category.event))
         due.push({ ...base, event: category.event, titleText: category.title, body: category.body, priority: category.priority });
     }

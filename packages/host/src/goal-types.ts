@@ -48,7 +48,7 @@ export function parseCreateGoal(input: unknown): CreateGoal {
   return ordered as CreateGoal;
 }
 export type CycleClass = "reviewed" | "no-change" | "failed" | "excluded";
-export type GoalReasonCode = "supervised-mode" | "repeated-failures" | "external-operation";
+export type GoalReasonCode = "supervised-mode" | "repeated-failures" | "external-operation" | "time-limit";
 export interface CycleWake { signalIds: string[]; dropped: number; owner?: true }
 export const goalActionSchema = z.object({ requestId: z.uuid(), revision: z.number().int().min(1) }).strict();
 export const goalExtendSchema = goalActionSchema.extend({ minutes: z.number().int().min(5).max(1440) }).strict();

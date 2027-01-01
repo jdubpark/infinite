@@ -126,7 +126,7 @@ test("dialog text printed in the transcript is never delegable", () => {
   assert.equal(printed.pinned, false);
   assert.equal(oneShotPermissionOption(printed), undefined);
   const aboveYesNo = screenPromptOf([...codexDialog, "", "Overwrite the lockfile? [Y/n]"])!;
-  assert.equal(aboveYesNo.pinned, false);
+  assert.equal(aboveYesNo.kind, "yes-no");
   assert.equal(oneShotPermissionOption(aboveYesNo), undefined);
 });
 

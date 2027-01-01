@@ -162,6 +162,18 @@ export function detectPrompt(lines: string[], provider: SessionProvider): Detect
   const clean = lines.map(cleanLine);
   const codeMode = detectCodeModeConfirmation(clean);
   if (codeMode) return codeMode;
+  const lastIndex = findLastIndex(clean, (l) => l !== "");
+  if (lastIndex >= 0 && YES_NO.test(clean[lastIndex]) && !belongsToOption(clean, lines, lastIndex)) {
+    const title = clean[lastIndex], above = yesNoHeader(clean, lastIndex, provider);
+    return {
+      kind: "yes-no", title, detail: boundedDetail(above), options: [
+        { index: 0, label: "Yes", role: "accept" },
+        { index: 1, label: "No", role: "reject" },
+      ],
+      acceptsText: true, multiSelect: false, pinned: true, fingerprint: [title, ...above].join("\n"),
+      blockStart: lastIndex, blockEnd: lastIndex,
+    };
+  }
   const block = lastOptionBlock(clean, lines);
   if (block) {
     const { start, end, options, highlighted } = block;
@@ -187,24 +199,19 @@ export function detectPrompt(lines: string[], provider: SessionProvider): Detect
   }
   const trust = detectWorkspaceTrust(clean);
   if (trust) return trust;
-  const lastIndex = findLastIndex(clean, (l) => l !== "");
-  if (lastIndex >= 0 && YES_NO.test(clean[lastIndex])) {
-    const title = clean[lastIndex], above = yesNoHeader(clean, lastIndex, provider);
-    return {
-      kind: "yes-no", title, detail: boundedDetail(above), options: [
-        { index: 0, label: "Yes", role: "accept" },
-        { index: 1, label: "No", role: "reject" },
-      ],
-      acceptsText: true, multiSelect: false, pinned: true, fingerprint: [title, ...above].join("\n"),
-      blockStart: lastIndex, blockEnd: lastIndex,
-    };
-  }
   return null;
 }
 
+const firstTextCol = (line: string) => line.search(/[^\s│┃]/);
+const numberCol = (line: string) => line.search(/\d{1,2}\.\s/);
+
+function belongsToOption(clean: string[], raw: string[], row: number): boolean {
+  let top = row, column = Infinity;
+  while (top > 0 && clean[top] !== "" && !OPTION.test(clean[top])) column = Math.min(column, firstTextCol(raw[top--]));
+  return OPTION.test(clean[top]) && column > numberCol(raw[top]);
+}
+
 function lastOptionBlock(clean: string[], raw: string[]) {
-  const firstTextCol = (line: string) => line.search(/[^\s│┃]/);
-  const numberCol = (line: string) => line.search(/\d{1,2}\.\s/);
   let best: { start: number; end: number; options: PromptOption[]; highlighted?: number } | null = null;
   let i = 0;
   while (i < clean.length) {
@@ -270,6 +277,10 @@ function pinnedAfter(clean: string[], end: number): boolean {
   return true;
 }
 
+function marked(line: string): boolean {
+  return line.includes("❯") || line.includes("›") || line.trimStart().startsWith(">");
+}
+
 function compactedOptionAt(clean: string[], start: number, expected: string) {
   let accumulated = "";
   for (let end = start; end < Math.min(clean.length, start + 4); end++) {
@@ -277,8 +288,7 @@ function compactedOptionAt(clean: string[], start: number, expected: string) {
     if (!part || !expected.startsWith(accumulated + part)) return undefined;
     accumulated += part;
     if (accumulated === expected) {
-      const line = clean[start];
-      return { start, end, highlighted: line.includes("❯") || line.includes("›") || line.trimStart().startsWith(">") };
+      return { start, end, highlighted: marked(clean[start]) };
     }
   }
   return undefined;
@@ -316,7 +326,6 @@ function detectCodeModeConfirmation(clean: string[]): DetectedPrompt | null {
         { index: 0, label: "Yes, turn on Code Mode", role: "accept" as const },
         { index: 1, label: "No, start without it", role: "reject" as const },
       ];
-  const marked = firstOption.highlighted ? 0 : 1;
   const detailLines = clean.slice(titleIndex + 1, firstOption.start).filter(line => line !== "" && !RULE.test(line));
   const detail = boundedDetail(detailLines);
   return {
@@ -324,7 +333,7 @@ function detectCodeModeConfirmation(clean: string[]): DetectedPrompt | null {
     title: clean[titleIndex],
     detail,
     options,
-    highlighted: marked,
+    highlighted: firstOption.highlighted ? 0 : 1,
     acceptsText: false,
     multiSelect: false,
     pinned: true,
@@ -359,15 +368,14 @@ function detectWorkspaceTrust(clean: string[]): DetectedPrompt | null {
         { index: 0, label: "Yes, I trust this folder", role: "accept" },
         { index: 1, label: "No, exit", role: "reject" },
       ];
-  const marked = clean[yes].includes("❯") || clean[yes].trimStart().startsWith(">") ? options.find((option) => option.role === "accept")!.index
-    : options.find((option) => option.role === "reject")!.index;
+  const highlighted = marked(clean[start]) === marked(clean[end]) ? undefined : marked(clean[start]) ? 0 : 1;
   const title = clean[question];
   return {
     kind: "permission",
     title,
     detail,
     options,
-    highlighted: marked,
+    highlighted,
     acceptsText: false,
     multiSelect: false,
     pinned: pinnedAfter(clean, end),

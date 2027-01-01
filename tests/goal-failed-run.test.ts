@@ -6,6 +6,7 @@ import type { CreateGoal, ProductGoal } from "../packages/host/src/goal-types.js
 import type { Manager } from "../packages/host/src/manager.js";
 import { newWitness } from "../packages/host/src/process-census.js";
 import type { TeamView } from "../packages/host/src/team-types.js";
+import { CommandStopUnconfirmed } from "../packages/host/src/team-workspace.js";
 import { repeatedCheckFailureReason, TeamService } from "../packages/host/src/teams.js";
 import { schedulerFixture } from "./fixtures/team-scheduler.js";
 import { finite, hostFixture, lineup, stubFixture, SWITCHES, until } from "./fixtures/verdict-goals.js";
@@ -159,8 +160,9 @@ for (const drain of DRAINS) {
   });
 }
 
-for (const crashed of [true, false]) {
-  test(`with the real team service, a goal ${crashed ? "ends after a host crash left its run's check command pending" : "continues after a failed run with nothing pending"}`, async t => {
+for (const left of ["crash", "stop", "nothing"] as const) {
+  const crashed = left === "crash";
+  test(`with the real team service, a goal ${crashed ? "ends after a host crash left its run's check command pending" : left === "stop" ? "ends after the host could not confirm the stop of its failed run's command" : "continues after a failed run with nothing pending"}`, async t => {
     const f = schedulerFixture(), at = new Date().toISOString(), deadlineAt = new Date(Date.now() + 3_600_000).toISOString();
     f.config.projects[0]!.autonomy = "autonomous";
     const goal: ProductGoal = { ...finite({ projectId: f.run.projectId, maxRuns: 3, maxMinutes: 60 }), id: randomUUID(), revision: 1, status: "running", autonomy: "autonomous", createdAt: at, updatedAt: at,
@@ -170,21 +172,31 @@ for (const crashed of [true, false]) {
     f.run.members.forEach(member => { member.status = "stopped"; });
     f.run.status = crashed ? "verifying" : "blocked";
     if (!crashed) Object.assign(f.run, { blockCode: "repeated-check-failure", reason: failed });
-    const witness = { ...newWitness(), processes: [{ pid: 101, start: "start-101" }], sessions: [101], groups: [101] };
-    f.writeTeam({ prepared: true, ...(crashed ? { pending: { id: randomUUID(), kind: "check", revision: 1, witness } } : {}) });
+    const witness = { ...newWitness(), processes: [{ pid: 101, start: "start-101" }], sessions: [101], groups: [101] }, unconfirmed = new CommandStopUnconfirmed("");
+    f.writeTeam({ prepared: true, ...(left !== "nothing" ? { pending: { id: randomUUID(), kind: "check", revision: 1, witness, ...(crashed ? {} : { failure: { code: unconfirmed.code, reason: unconfirmed.message, at } }) } } : {}) });
     f.writeRecord("goal", goal.id, { goal, receipts: {}, fingerprint: "fixture" });
-    const processes = { table: async () => ({ boot: "test-boot", rows: [] }), start: async () => "test-start", census: async () => ({ ok: true as const, findings: [{ pid: 101, reason: "recorded-group" as const }] }) };
+    const processes = { table: async () => ({ boot: "test-boot", rows: [] }), start: async () => "test-start", census: async () => crashed ? { ok: true as const, findings: [{ pid: 101, reason: "recorded-group" as const }] } : { ok: false as const, problem: "prefix-unsupported" } };
     const teams = new TeamService(f.config, f.key, f.manager as unknown as Manager, (_project, start) => start(), undefined, undefined, { processes });
     let launches = 0;
     teams.createForGoal = () => { launches++; return new Promise<never>(() => {}); };
     const goals = new GoalService(f.config, f.key, teams);
     t.after(async () => { await teams.close(); void goals.close(); f.close(); });
+    if (left === "stop") {
+      const { records, block } = teams as unknown as { records: Map<string, object>; block(stored: object, error: Error): void };
+      block.call(teams, records.get(f.run.id)!, unconfirmed);
+    }
     teams.start();
     goals.start();
-    if (!crashed) return void await until(() => launches, count => count === 1, "the next run");
+    if (left === "nothing") return void await until(() => launches, count => count === 1, "the next run");
     const ended = await until(() => goals.get(goal.id), value => value.status !== "running", "the goal to end");
     assert.equal(ended.status, "blocked");
-    assert.equal(teams.get(f.run.id).pendingOperation?.failed, false, "the crash recorded no failure");
+    const run = teams.get(f.run.id);
+    assert.equal(run.pendingOperation?.failed, !crashed, "a crash records no failure, an unconfirmed stop does");
+    if (!crashed) {
+      assert.deepEqual([run.blockCode, run.reason, ended.reason], ["repeated-check-failure", failed, failed]);
+      assert.ok(run.events.some(event => event.text === unconfirmed.message), "the unconfirmed stop is in the run's events");
+      await assert.rejects(teams.resume(f.run.id, { requestId: randomUUID(), revision: 1 }), { code: "team-command-running", message: new RegExp(`infinite team processes-ended ${f.run.id}`) });
+    }
     await pass();
     assert.equal(launches, 0);
   });

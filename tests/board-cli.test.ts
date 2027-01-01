@@ -662,15 +662,55 @@ test("an answer is sent only to the question that the row showed when the owner 
 
 test("a draft typed after the owner moved to another row does not become the answer of the first row", async () => {
   const other = { ...teamRow, id: "t3", title: "Second team" };
-  await onBoard([{ id: "t1", revision: 3, decisions: [asks("first", 3)] }, { id: "t3", revision: 1, decisions: [asks("third", 1)] }], [teamRow, other], 60_000, async ({ latest, key, posts }) => {
+  await onBoard([{ id: "t1", revision: 3, decisions: [asks("first", 3)] }, { id: "t3", revision: 1, decisions: [asks("third", 1)] }], [teamRow, other], 60_000, async ({ latest, key, enter, posts }) => {
     key("a");
     key("\u001b[B");
     key("Meant for the second row");
     key("\u001b[A");
     await pause(); await pause();
-    assert.doesNotMatch(latest(), /Meant for the second row|Press Enter to go on/);
+    assert.doesNotMatch(latest(), /Meant for the second row/);
+    assert.match(latest(), /Press Enter to go on\./);
+    enter();
+    await pause();
     assert.deepEqual(posts, []);
   });
+});
+
+for (const [name, sequence] of [["Up", "\u001b[A"], ["Down", "\u001b[B"], ["Tab", "\t"]] as const) test(`${name} after a dropped answer does not turn the rest of it into a mission`, async () => {
+  const team: TeamQuestions = { id: "t1", revision: 3, decisions: [asks("first", 3)] };
+  await withTeamAnswer(team, 15, async ({ latest, key, enter, posts }) => {
+    team.decisions = [asks("first", 3, "elsewhere")];
+    await waitUntil(() => latest().includes("The selected decision changed"), "the review notice");
+    key(sequence);
+    key(" only after review");
+    const waiting = latest();
+    enter();
+    await pause();
+    assert.deepEqual(posts, []);
+    assert.match(waiting, /The selected decision changed[^]*Press Enter to go on\./);
+    assert.doesNotMatch(latest(), /Press Enter to go on/);
+  });
+});
+
+test("a mission answer carries the newest revision that the row showed, and its retry repeats the first request", async () => {
+  const asked: TeamQuestions = { id: "m1", revision: 3, decisions: [asks("first", 3)] };
+  await withTeamAnswer(asked, 15, async ({ latest, enter, posts, host }) => {
+    const raise = async (revision: number) => {
+      asked.revision = revision;
+      host.rows = [{ ...missionRow, title: `Revision ${revision}` }];
+      await waitUntil(() => latest().includes(`Revision ${revision}`), `the row of revision ${revision}`);
+    };
+    await raise(4);
+    host.post = 503;
+    enter();
+    await waitUntil(() => latest().includes("Temporary outage"), "the first attempt to fail");
+    await raise(5);
+    host.post = undefined;
+    enter();
+    await waitUntil(() => latest().includes("Answer submitted."), "the retry");
+    const sent = { path: "/missions/m1/answer/first", requestId: posts[0]!.requestId, revision: 4, text: "Ship now" };
+    assert.deepEqual(posts, [sent, sent]);
+  }, missionRow);
 });
 
 for (const [selected, rows, notice, withoutField] of [

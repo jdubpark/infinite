@@ -484,7 +484,9 @@ export async function runBoard(
     return item?.kind === pin.kind && item.id === pin.id && open?.id === pin.decisionId && (pin.kind === "mission" || open.revision === pin.revision);
   };
   const reconcilePinnedSelection = () => {
-    if (!answerInFlight && answerPin && !rowShows(answerPin)) clearAnswerMode(reviewNotice);
+    if (answerInFlight || !answerPin) return;
+    if (!rowShows(answerPin)) clearAnswerMode(reviewNotice);
+    else if (!pendingAnswer) answerPin.revision = selectedItem()?.decision?.revision ?? answerPin.revision;
   };
   const beginAnswer = () => {
     const item = selectedItem();
@@ -576,10 +578,7 @@ export async function runBoard(
     for (const token of parseInputChunk(data)) {
       if (token.type === "key") {
         if (token.key === "interrupt") { active = false; abort.abort(); return; }
-        if (dropped && token.key !== "backspace") {
-          dropped = undefined;
-          if (token.key === "enter") { paint(); continue; }
-        }
+        if (dropped && token.key === "enter") { dropped = undefined; paint(); continue; }
         if (token.key === "up") {
           if (answerInFlight) { notice = "Answer submission is in progress."; paint(); continue; }
           cursor = Math.max(0, cursor - 1); reconcilePinnedSelection(); paint(); continue;

@@ -13,6 +13,8 @@ import { discoveryReason, ownerInterests, rankedWindow, suggestAgents } from "./
 import { feedRunIds, liveTeamPostKeysSince, readPostSourceInfo, removeFeedMaterial, removeFeedPostsBySourceKeys, teamEntryKeyTeams, type Deletion } from "./feed-retention.js";
 export { feedGoalKey } from "./feed-retention.js";
 import { feedEntityId } from "./feed-projector.js";
+import { closeLeftPreparations, closePreparation, targetRecordedNothing, type Preparation, type RequestTargets } from "./feed-requests.js";
+import { TeamError } from "./team-workspace.js";
 import { canonicalJson } from "./evidence/crypto.js";
 import type { OperationReceiptStore } from "./evidence/operation-receipts.js";
 import { assertFeedCachedIdentity, currentOperationReceiptMeta, recordFeedOperationInTx, type StoredOperationIdentity } from "./operation-receipt-helpers.js";
@@ -64,6 +66,10 @@ export class FeedError extends Error {
     super(message);
     this.name = "FeedError";
   }
+}
+
+function refused(error: unknown): boolean {
+  return (error instanceof FeedError || error instanceof TeamError) && error.status < 500;
 }
 
 function wire(value: unknown): unknown {
@@ -438,7 +444,12 @@ export class FeedStore {
   private transaction?: EvidenceTx;
   private receipts?: OperationReceiptStore;
   private readonly inFlight = new Map<string, { fingerprint: string; done: Promise<void> }>();
+  private targets?: RequestTargets;
   useOperationReceipts(store: OperationReceiptStore) { this.receipts = store; }
+  useTargets(targets: RequestTargets) {
+    this.targets = targets;
+    if (this.available()) this.evidence.tryWrite(tx => closeLeftPreparations(tx, targets, this.receipts));
+  }
 
   constructor(private readonly evidence: EvidenceStore, manager?: Pick<import("./manager.js").Manager, "observeDeletions">) {
     evidence.register({ ...feedModule, runIds: feedRunIds, deleteRun: (tx, run) => this.purge(tx, { run }) });
@@ -544,9 +555,10 @@ export class FeedStore {
             if (!this.read(db => cached(db, key))) this.completeRequest(requestId, payload, () => result);
           } catch (error) {
             this.write(tx => {
-              const saved = meta<{ fingerprint: string; prepared?: boolean }>(tx, key.preparation);
-              if (saved?.fingerprint === key.fingerprint && saved.prepared !== true)
-                tx.run("DELETE FROM feed_meta WHERE meta_key=?", key.preparation);
+              const saved = meta<Preparation>(tx, key.preparation);
+              if (saved?.fingerprint !== key.fingerprint) return;
+              if (saved.prepared !== true || refused(error) && targetRecordedNothing(this.targets, requestId, saved))
+                closePreparation(tx, key.preparation, saved, this.receipts);
             });
             throw error;
           }

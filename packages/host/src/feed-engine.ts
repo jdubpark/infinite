@@ -106,6 +106,7 @@ export class FeedEngine {
 
   constructor(private readonly deps: FeedDependencies) {
     this.store = deps.store;
+    if (deps.host) this.store.useTargets(deps.host);
     this.speed = (this.store.available() ? this.store.getSpeed() : undefined) ?? deps.config.feed?.speed ?? "paused";
     this.spaces = new FeedSpaces(this.store, deps.runner, phase => {
       if (this.stopped || deps.config.feed?.enabled === false) return "Feed discussions are off.";

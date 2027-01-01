@@ -246,6 +246,8 @@ export function inspectSealedReceipt(
   };
 }
 
+export type SealedEntityLookup = OperationLookupResponse & { readonly hasRequestDigest?: boolean; readonly receiptsFull?: boolean };
+
 export function lookupSealedEntityOperation(input: {
   readonly targetKind: OperationTargetKind;
   readonly targetId: string;
@@ -262,7 +264,7 @@ export function lookupSealedEntityOperation(input: {
     readonly fingerprint: string;
     readonly receipts: Record<string, SealedReceiptEntry>;
   };
-}): OperationLookupResponse & { readonly hasRequestDigest?: boolean } {
+}): SealedEntityLookup {
   const opId = input.operationId.toLowerCase();
   const baseTarget: OperationTarget = { kind: input.targetKind, id: input.targetId.toLowerCase() };
   const record = input.record;
@@ -314,6 +316,7 @@ export function lookupSealedEntityOperation(input: {
     target: baseTarget,
     currentEntityRevision: record.revision,
     entityExists: true,
+    ...(Object.keys(record.receipts).length < SEALED_RECEIPT_LIMIT ? {} : { receiptsFull: true }),
   };
 }
 
@@ -476,7 +479,7 @@ export function lookupPendingGoalExtension(input: {
   readonly callerSubject?: string;
   readonly callerRole?: string;
   readonly mode?: "lookup" | "mutation";
-}): (OperationLookupResponse & { readonly hasRequestDigest?: boolean }) | undefined {
+}): SealedEntityLookup | undefined {
   const { intent } = input;
   const opId = input.operationId.toLowerCase();
   if (!intent || intent.requestId.toLowerCase() !== opId) return undefined;

@@ -2,19 +2,9 @@ import { isOpenSearch as isOpen } from "@infinite/attention";
 import { z } from "zod";
 import type { Criterion } from "./objective-types.js";
 import { SHARE_EPSILON } from "./routing-guards.js";
+import { MAX_SEARCH_ATTEMPTS, teamSearchSchema, type SearchPolicy, type TeamSearch } from "./search-schema.js";
 
-const MAX_SEARCH_ATTEMPTS = 32;
-
-export const teamSearchSchema = z.object({
-  mode: z.enum(["off", "measure", "live"]).optional(),
-  start: z.enum(["after-fail", "together"]).optional(),
-  share: z.number().min(0).max(0.25).optional(),
-  attempts: z.number().int().min(2).max(MAX_SEARCH_ATTEMPTS).optional(),
-  gateMinutes: z.number().int().min(1).max(60).optional(),
-  waitMinutes: z.number().int().min(5).max(120).optional(),
-}).strict();
-export type TeamSearch = z.infer<typeof teamSearchSchema>;
-export type SearchPolicy = Required<TeamSearch>;
+export { teamSearchSchema, type SearchPolicy, type TeamSearch };
 
 const SEARCH_DEFAULTS: SearchPolicy = { mode: "off", start: "after-fail", share: 0.1, attempts: 3, gateMinutes: 15, waitMinutes: 60 };
 

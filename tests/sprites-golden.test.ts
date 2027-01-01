@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { GoldenSprites } from "../packages/host/src/sprites/golden.js";
+import { goldenRuntime } from "../packages/host/src/sprites/golden-runtime.js";
 import { SpriteLaunches } from "../packages/host/src/sprites/launch-operation.js";
 import { SPRITE_HOME, SPRITE_PATH, SPRITE_SCRIPT_SHELL, SPRITE_WORK } from "../packages/host/src/sprites/launch-spec.js";
 import { SpriteLaunchStore } from "../packages/host/src/sprites/launch-store.js";
@@ -313,4 +316,30 @@ test("a warm stop event cannot confirm a cold golden stop", async t => {
   state.stopEvent = { type: "sprite_stopped", status: "warm_stopped" };
   await assert.rejects(build(), /golden stop failed/);
   assert.deepEqual(reopen().ledger.records().map(record => record.state), ["retiring"]);
+});
+
+test("the golden runtime archive imports guest entrypoints without workspace dependencies", t => {
+  const repoRoot = fileURLToPath(new URL("../", import.meta.url));
+  const { archive } = goldenRuntime(repoRoot);
+  const isolated = mkdtempSync(join(tmpdir(), "infinite-golden-probe-"));
+  t.after(() => rmSync(isolated, { recursive: true, force: true }));
+  execFileSync("tar", ["-xzf", "-", "-C", isolated], { input: archive });
+  const ptyDir = join(isolated, "packages/host/node_modules/node-pty");
+  mkdirSync(ptyDir, { recursive: true });
+  writeFileSync(join(ptyDir, "package.json"), JSON.stringify({ name: "node-pty", version: "0.0.0", main: "index.cjs" }));
+  writeFileSync(join(ptyDir, "index.cjs"), "module.exports = { spawn() { throw new Error('stub'); } };\n");
+  const probe = `
+    await import("./sprites/runner.js");
+    await import("./sprites/sandbox.js");
+    await import("./team-entry-client.js");
+    await import("./team-report-client.js");
+    await import("./hook-relay.js");
+  `;
+  const result = spawnSync(
+    process.execPath,
+    ["--no-global-search-paths", "--input-type=module", "-e", probe],
+    { cwd: join(isolated, "packages/host/dist"), encoding: "utf8" },
+  );
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
 });

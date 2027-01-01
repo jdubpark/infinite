@@ -6,14 +6,14 @@ import { autonomyOf } from "./autonomy.js";
 import { autonomyStartEvent, startMode } from "./evaluator-profiles.js";
 import { TeamService, TeamError } from "./teams.js";
 import { deliverControl, dropLateSteer, holdForStoppedCommand, supersedeWaiting } from "./goal-waiting-control.js";
-import { goalActionSchema, goalExtendSchema, goalOutcomeSchema, goalSteerSchema, parseCreateGoal, type CreateGoal, type GoalCycle, type GoalOutcomeInput, type GoalReasonCode, type ProductGoal } from "./goal-types.js";
+import { goalActionSchema, goalOutcomeSchema, goalSteerSchema, parseCreateGoal, type CreateGoal, type GoalCycle, type GoalOutcomeInput, type GoalReasonCode, type ProductGoal } from "./goal-types.js";
 import { SHARED_INPUT_LIMITS } from "./schema-primitives.js";
 import type { Config } from "./types.js";
 import { DEFAULT_TEAM_RETENTION, hostClosedBlockedReason, readMemberAttempts, type TeamView } from "./team-types.js";
 import { addRollups, type StoredRollup } from "./team-usage.js";
-import { ceilingOf, cycleUsageSnapshot, snapshotRollup } from "./goal-cycle-usage.js";
+import { cycleUsageSnapshot, snapshotRollup } from "./goal-cycle-usage.js";
 import { formatPreviousWork, normalizeStoredGoalDigest, recordGoalDigest, withValidGoalDigest, type GoalDigestOrigin } from "./goal-cycle-digest.js";
-import { terminal, timeLimitReason, stoppingReason, ownerStopReason, trackingHoldPrefix, trackingHoldReason, repeatedFailuresReason, stoppedRunReason, failedRunEvent, maxExtensionFailures, correctionEvent, launchRetryMs } from "./goal-reasons.js";
+import { terminal, timeLimitReason, stoppingReason, ownerStopReason, trackingHoldPrefix, trackingHoldReason, repeatedFailuresReason, stoppedRunReason, failedRunEvent, correctionEvent, launchRetryMs } from "./goal-reasons.js";
 import type { LinearService } from "./linear.js";
 import { applyFuseReason } from "./fuse/rules.js";
 import type { FuseGate } from "./fuse/types.js";
@@ -33,15 +33,14 @@ import type { PinReader } from "./pin-reader.js";
 import { objectiveError, recordView, type ObjectiveRecordView } from "./objective-record.js";
 import { fillBounds, goalMetricsRead, pruneMetrics, settleBestGaps, settleMetrics, type BestCycle } from "./goal-metrics.js";
 import { foldCycles, parentCycle, settleBest } from "./goal-parent.js";
+import { GoalExtensions, type ExtensionHost, type GoalExtensionIntent } from "./goal-extension.js";
 import { cancelReleasedGoalRun } from "./goal-released-run.js";
-import { currentOperationContext } from "./operation-context.js";
-import { assertGoalExtensionOwner, lookupPendingGoalExtension, lookupSealedEntityOperation, matchOrMigrateSealedReceipt, putSealedReceipt, type SealedReceiptEntry } from "./operation-receipt-helpers.js";
+import { lookupPendingGoalExtension, lookupSealedEntityOperation, matchOrMigrateSealedReceipt, putSealedReceipt, type SealedReceiptEntry } from "./operation-receipt-helpers.js";
 import { publishGoalPostCommit, wireGoalChangeBus, type WorkChangeBus } from "./work-change-wiring.js";
 
 type Action = { requestId: string; revision: number };
 type PendingControl = { action: "pause" | "resume" | "cancel" | "steer"; requestId: string; teamId: string; revision: number; text?: string; halt?: HaltRunMark; waiting?: true };
 type HaltRunMark = { token: string; reason: string };
-type GoalExtensionIntent = Action & { minutes: number; fingerprint: string; teamId?: string; targetDeadlineAt?: string; targetCeilingAt?: string; failures?: number; requestDigest?: string; subject?: string; role?: string };
 
 type InboxState = "current" | "behind" | "unknown";
 type Stored = {
@@ -71,6 +70,7 @@ export class GoalService {
   private readonly queues = new KeyedQueue();
   private readonly pendingCreates = new PendingCreates();
   private readonly activeTicks = new Set<Promise<unknown>>();
+  private readonly extensions = new GoalExtensions<Stored>(this.extensionHost());
   private timer?: NodeJS.Timeout;
   private closed = false;
   private tickQueued = false;
@@ -390,91 +390,15 @@ export class GoalService {
       this.event(stored, `The halt's reason on the goal's run could not be updated: ${error instanceof Error ? error.message : "the run could not be reached."}`);
     }
   }
-  private async finishExtension(stored: Stored, intent: GoalExtensionIntent) {
-    try {
-      let effective = intent.teamId ? this.teams.goalExtension(intent.teamId, intent.requestId) : undefined;
-      if (!effective) {
-        this.validateExtension(stored, intent);
-        if (intent.teamId !== stored.goal.activeTeamId) throw new TeamError(409, "goal-extension-stale", "The active team changed before the time extension could be applied.");
-        const target = intent.targetDeadlineAt && intent.targetCeilingAt
-          ? { deadlineAt: intent.targetDeadlineAt, ceilingAt: intent.targetCeilingAt } : undefined;
-        if (intent.teamId) effective = await this.teams.extendGoalTime(intent.teamId, intent.requestId, intent.minutes, stored.goal.deadlineAt, ceilingOf(stored.goal), target);
-        else {
-          if (!target) throw new TeamError(409, "goal-extension-pending", "The pending time extension has no recorded target.");
-          effective = { ...target, stopReason: undefined };
-        }
-      }
-      const next = structuredClone(stored), goal = next.goal;
-      const wasDeadlineStopped = goal.stopReason === "deadline" || effective.stopReason === "deadline";
-      goal.deadlineAt = new Date(Math.max(Date.parse(goal.deadlineAt), Date.parse(effective.deadlineAt))).toISOString();
-      goal.ceilingAt = new Date(Math.max(Date.parse(ceilingOf(goal)), Date.parse(effective.ceilingAt), Date.parse(goal.deadlineAt))).toISOString();
-      if (goal.revision === intent.revision) {
-        if (goal.status === "limit-reached" && wasDeadlineStopped) { goal.status = "running"; goal.reason = undefined; }
-        if (wasDeadlineStopped && intent.teamId) goal.deadlineContinuation = true;
-        else if (!intent.teamId) goal.deadlineContinuation = false;
-        if (goal.stopReason === "deadline") goal.stopReason = undefined;
-      }
-      goal.revision++; putSealedReceipt(next.receipts, intent.requestId, { digest: intent.fingerprint, action: "extend", revision: goal.revision, at: now(), ...(intent.requestDigest ? { requestDigest: intent.requestDigest } : {}), ...(intent.subject ? { subject: intent.subject } : {}), ...(intent.role ? { role: intent.role } : {}) });
-      if (intent.failures) this.event(next, "The pending time extension recovered successfully.");
-      this.event(next, `The owner extended the time limit by ${intent.minutes} minutes.`);
-      next.extensionIntent = undefined;
-      this.save(next); Object.assign(stored, next);
-      return withValidGoalDigest(goal, next.digestOrigin);
-    } catch (error) {
-      if (error instanceof TeamError) {
-        stored.extensionIntent = undefined;
-        this.event(stored, `The time extension was ${intent.failures ? "abandoned" : "rejected"}: ${error.message}`);
-      } else {
-        intent.failures = (intent.failures ?? 0) + 1;
-        if (intent.failures === 1) this.event(stored, `The time extension could not be recorded. Recovery will retry, up to ${maxExtensionFailures} failed attempts; goal controls remain available.`);
-        if (intent.failures >= maxExtensionFailures) {
-          const applied = intent.teamId && this.teams.goalExtension(intent.teamId, intent.requestId);
-          if (!applied) stored.extensionIntent = undefined;
-          if (intent.failures === maxExtensionFailures) this.event(stored, applied
-            ? `Automatic time extension recovery was abandoned after ${maxExtensionFailures} failed attempts. The team receipt is retained; retry the same request to reconcile it.`
-            : `The time extension was abandoned after ${maxExtensionFailures} failed attempts. Submit a new extension request to try again.`);
-        }
-      }
-      this.save(stored);
-      throw error;
-    }
+  private extensionHost(): ExtensionHost<Stored> {
+    const service = this;
+    return {
+      get teams() { return service.teams; }, enqueue: (id, task) => service.enqueue(id, task), record: id => service.record(id),
+      commit: (stored, mutate) => service.commit(stored, mutate), save: stored => service.save(stored), event: (stored, text) => service.event(stored, text),
+      replay: (stored, action, body) => service.replay(stored, action, body), validateAction: (stored, body) => service.validateAction(stored, body),
+    };
   }
-  private validateExtension(stored: Stored, body: Action) {
-    const goal = stored.goal;
-    this.validateAction(stored, body);
-    const timeStopped = goal.status === "limit-reached" && goal.stopReason === "deadline";
-    if (!timeStopped && !["running", "needs-input", "paused"].includes(goal.status)) throw new TeamError(409, "goal-not-extendable", "Only a goal that reached its time limit, or one still running, can be extended.");
-    if (goal.standing && !goal.activeTeamId) throw new TeamError(409, "goal-not-extendable", "A standing goal has no time limit between cycles. An extension applies to the current cycle only.");
-    if (stored.launch) throw new TeamError(409, "goal-launch-pending", "The next feature is being attached. Retry the extension after it appears.");
-  }
-  private async recoverExtension(stored: Stored) {
-    if (!stored.extensionIntent || (stored.extensionIntent.failures ?? 0) >= maxExtensionFailures) return;
-    try { await this.finishExtension(stored, stored.extensionIntent); }
-    catch { }
-  }
-  extend(id: string, input: Action & { minutes: number }) {
-    const body = goalExtendSchema.parse(input);
-    return this.enqueue(id, async () => {
-      const stored = this.record(id), goal = stored.goal;
-      const fingerprint = digest({ action: "extend", ...body });
-      if (stored.extensionIntent) {
-        if (stored.extensionIntent.requestId.toLowerCase() !== body.requestId.toLowerCase() || stored.extensionIntent.fingerprint !== fingerprint)
-          throw new TeamError(409, "goal-extension-pending", "The previous time extension is still being applied.");
-        assertGoalExtensionOwner(stored.extensionIntent, body.requestId);
-        return this.finishExtension(stored, stored.extensionIntent);
-      }
-      if (this.replay(stored, "extend", body)) return withValidGoalDigest(goal, stored.digestOrigin);
-      this.validateExtension(stored, body);
-      const ctx = currentOperationContext();
-      const intent: GoalExtensionIntent = { ...body, fingerprint, ...(goal.activeTeamId ? { teamId: goal.activeTeamId } : {}), ...(ctx?.operationId === body.requestId.toLowerCase() ? { ...(ctx.requestDigest ? { requestDigest: ctx.requestDigest } : {}), ...(ctx.subject ? { subject: ctx.subject } : {}), ...(ctx.role ? { role: ctx.role } : {}) } : {}) };
-      if (!intent.teamId) {
-        intent.targetDeadlineAt = new Date(Math.max(Date.now(), Date.parse(goal.deadlineAt)) + body.minutes * 60000).toISOString();
-        intent.targetCeilingAt = new Date(Math.max(Date.parse(ceilingOf(goal)), Date.parse(intent.targetDeadlineAt))).toISOString();
-      }
-      this.commit(stored, draft => { draft.extensionIntent = intent; });
-      return this.finishExtension(stored, stored.extensionIntent!);
-    });
-  }
+  extend(id: string, input: Action & { minutes: number }) { return this.extensions.extend(id, input); }
   steer(id: string, input: Action & { text: string }) {
     const body = goalSteerSchema.parse(input);
     return this.enqueue(id, () => {
@@ -666,7 +590,7 @@ export class GoalService {
   }
   private async step(stored: Stored) {
     if (this.closed) return;
-    await this.recoverExtension(stored);
+    await this.extensions.recover(stored);
     const goal = stored.goal;
     this.closeStaleBlocked(stored);
     goal.linear = this.linear?.updateGoal(goal, goal.linearTracking === true) ?? goal.linear;

@@ -1,11 +1,12 @@
 import { lstatSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import type { TeamProject } from "./team-types.js";
+import type { ProjectSource, TeamProject } from "./team-types.js";
 
 type Options = Record<string, string | boolean>;
 const commandSchema = z.object({ command: z.string().min(1).max(4096).refine(value => !value.includes("\0")), args: z.array(z.string().max(4096).refine(value => !value.includes("\0"))).max(64).default([]) }).strict();
-export const projectConfigSchema = z.object({ setup: commandSchema.optional(), checks: z.array(commandSchema).max(8), establishChecks: z.literal(true).optional() }).strict();
+const projectConfigSchema = z.object({ setup: commandSchema.optional(), checks: z.array(commandSchema).max(8), establishChecks: z.literal(true).optional() }).strict();
 
 function commandArray(text: string, flag: string) {
   let value: unknown;
@@ -42,6 +43,24 @@ export function inferredProjectConfig(root: string, options: Options, allowUncon
   if (!checks.length && !allowUnconfiguredChecks && !preserveEstablishChecks) throw new Error("No package check script was found. Supply --check-json with a JSON array of command objects.");
   if (setup.length > 1) throw new Error("--setup-json contains one setup command at most.");
   return projectConfigSchema.parse({ ...(setup[0] ? { setup: setup[0] } : {}), checks, ...(!checks.length ? { establishChecks: true } : {}) });
+}
+
+export function keptSource(options: Options, saved: ProjectSource | undefined, inferred: ProjectSource): ProjectSource | undefined {
+  if (options["--source"] !== undefined) return inferred;
+  if (options["--base-branch"] === undefined) return saved;
+  if (saved?.mode === "github") return { ...saved, baseBranch: String(options["--base-branch"]) };
+  return options["--delivery"] !== undefined ? saved : inferred;
+}
+
+type SavedSettings = { team?: object; linear?: unknown; teamwork?: string | null; source?: unknown; autonomy?: unknown };
+export function changedSettings(before: SavedSettings, after: SavedSettings): string[] {
+  const settings = ({ team, linear, teamwork, source, autonomy }: SavedSettings): Record<string, unknown> => ({
+    ...Object.fromEntries(Object.entries(team ?? {}).map(([name, value]) => [`team.${name}`, value])), linear, teamwork: teamwork ?? undefined, source, autonomy,
+  });
+  const old = settings(before);
+  const next = settings(after);
+  const shown = (value: unknown) => value === undefined ? "none" : JSON.stringify(value).replace(/[\x7f-\x9f]/g, " ");
+  return Object.keys({ ...old, ...next }).filter(name => !isDeepStrictEqual(old[name], next[name])).map(name => `Changed ${name}: ${shown(old[name])} -> ${shown(next[name])}`);
 }
 
 const MAX_MANIFEST_BYTES = 1024 * 1024;

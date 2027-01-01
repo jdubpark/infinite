@@ -22,14 +22,16 @@ test("the owner corrects a blocked run's checks with repo init, and Resume runs 
   const clientFile = join(f.host.root, "correction-client.json");
   writeFileSync(clientFile, JSON.stringify({ origin: f.host.origin, token: f.host.tokens.owner }), { mode: 0o600 });
   const check = (...args: string[]) => ({ command: process.execPath, args: ["check.mjs", ...args] });
+  const setup = { command: process.execPath, args: ["-e", "0"] };
   const init = (args: string[], ...flags: string[]) => exec(process.execPath, [...hostEntryArgs("client-entry"), "--client-config", clientFile,
     "repo", "init", f.source, "--project", "rehearsal", "--check-json", JSON.stringify([check(...args)]), ...flags, "--json"]);
   const refusal = (args: string[], ...flags: string[]) => init(args, ...flags).then(
     () => assert.fail("The host accepted a change that it must refuse"), (error: { stderr?: string }) => String(error.stderr));
   const saved = async () => (await f.host.fetchApi("/projects/rehearsal/team", "owner")).body as { revision: number; team: TeamProject };
   try {
-    await init(["--fail"], "--permissions", "off");
+    await init(["--fail"], "--permissions", "off", "--handoff", "off", "--setup-json", JSON.stringify([setup]));
     const enrolled = await saved();
+    assert.deepEqual([enrolled.team.handoff, enrolled.team.setup], ["off", setup]);
     const created = await f.host.fetchApi("/teams", "owner", f.create());
     const running = await waitFor(() => f.get(created.body.id), run => run.members.length > 0, 60000);
     const early = await f.host.fetchApi("/projects/rehearsal/team", "owner",
@@ -41,7 +43,7 @@ test("the owner corrects a blocked run's checks with repo init, and Resume runs 
     const blocked = await waitFor(() => f.get(running.id), run => run.status === "blocked" && run.continuable && run.members.every(member => member.status === "stopped"), 30000);
     assert.equal(blocked.blockCode, "repeated-check-failure");
     assert.equal(blocked.resumable, false, "the failed list is still configured, so the same checks would fail again");
-    assert.match(await refusal([], "--handoff", "off"), /team\.handoff/);
+    assert.match(await refusal([], "--handoff", "auto"), /team\.handoff/);
     assert.deepEqual((await saved()).team, enrolled.team, "a refused change leaves the settings alone");
 
     await init([]);
@@ -59,7 +61,7 @@ test("the owner corrects a blocked run's checks with repo init, and Resume runs 
     assert.deepEqual([done.revision, done.headCommit, done.round], [blocked.revision, blocked.headCommit, blocked.round + 1]);
     assert.equal(done.members.filter(member => AUTHORS.has(member.role)).length, blocked.members.filter(member => AUTHORS.has(member.role)).length,
       "no new plan, task or correction was started");
-    assert.deepEqual(done.checks.slice(blocked.checks.length).map(row => [row.command, row.status, row.round]), [[check(), "passed", blocked.round + 1]]);
+    assert.deepEqual(done.checks.slice(blocked.checks.length).map(row => [row.command, row.status, row.round]), [[setup, "passed", blocked.round + 1], [check(), "passed", blocked.round + 1]]);
     const replay = await f.host.fetchApi(`/teams/${blocked.id}/resume`, "owner", request);
     assert.deepEqual([replay.status, replay.body.status, replay.body.round], [200, "ready-for-review", done.round], "a retry of the same request runs nothing again");
   } finally { await f.close(); }

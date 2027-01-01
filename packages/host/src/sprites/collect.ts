@@ -3,7 +3,7 @@ import { z } from "zod";
 import { SPRITE_WORK } from "./launch-spec.js";
 import type { SpriteCollectManifest } from "./member-types.js";
 import { commitId } from "./seed.js";
-import type { SpriteCommand, SpritesApi } from "./types.js";
+import { SpritesConnectionError, type SpriteCommand, type SpritesApi } from "./types.js";
 import { TeamError } from "../team-workspace.js";
 
 const manifestSchema: z.ZodType<SpriteCollectManifest> = z.strictObject({
@@ -87,6 +87,8 @@ with tempfile.TemporaryDirectory() as tmp:
         dirty_paths.update(p for p in links if dirty(p))
         tree = read("write-tree")
     if tree != original and not dirty_paths and ancestry == 0:
+        date = read("-c", "log.showSignature=false", "show", "-s", "--format=@%ct +0000", head)
+        os.environ.update(GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
         commit = read("commit-tree", tree, "-p", head, "-m", "Collect team member work")
         read("update-ref", "--no-deref", "refs/infinite/collect", commit)
 print(json.dumps(dict(head=head, tree=tree, treeChanged=tree != original,
@@ -121,7 +123,7 @@ export async function collectBundle(api: Pick<SpritesApi, "openExec">, name: str
   let size = 0;
   let interrupt!: (reason: Error) => void;
   const interrupted = new Promise<never>((_, reject) => { interrupt = reject; });
-  const abort = () => interrupt(new Error("Sprite bundle transfer interrupted"));
+  const abort = () => interrupt(new SpritesConnectionError("Sprite bundle transfer interrupted"));
   deadline.addEventListener("abort", abort, { once: true });
   try {
     deadline.throwIfAborted();

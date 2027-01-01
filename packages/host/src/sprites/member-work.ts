@@ -4,6 +4,7 @@ import { appendRunEvent } from "../run-events.js";
 import { activeTeamRun, type TeamKernel } from "../team-kernel.js";
 import { DEFAULT_TEAM_RETENTION, type TeamCommand, type TeamMember, type TeamRun } from "../team-types.js";
 import { applySpriteWork, assertSpriteManifest, assertSpriteSnapshot, commandScope, memberRead, prepareMemberScratch, snapshotMemberWork, TeamError, type CommandScope } from "../team-workspace.js";
+import { passingReadFailure, repeatRead } from "./api.js";
 import { collectBundle, collectManifest } from "./collect.js";
 import { collectScratch } from "./collect-scratch.js";
 import { memberCommands, SpriteLockdownError } from "./guest-boot.js";
@@ -36,6 +37,7 @@ export function migrateSpriteScratch(run: TeamRun, member: TeamMember) {
 }
 
 const unavailable = () => new TeamError(409, "sprite-unavailable", "The member's Sprite is missing or unreachable. The host cannot read its work.");
+const readFailed = () => new TeamError(409, "sprite-read-failed", "The connection to the member's Sprite or the Sprites service failed. The host has not read the member's work.");
 const lost = () => new TeamError(409, "sprite-work-lost", "The member's Sprite work is lost. Inspect the last host copy before continuing.");
 const retirementFailed = (discard: boolean) => new TeamError(409, "sprite-retirement-failed", "The host could not checkpoint and retire the member's Sprite. " +
   (discard ? "Refresh the run before retrying the owner request." : "The host will retry."));
@@ -67,7 +69,7 @@ function joinCollect(transfer: Transfer, caller?: AbortSignal) {
   waiting.add(reader);
   return new Promise<void>((resolve, reject) => {
     const abort = () => {
-      const reason = transfer.signal.aborted ? unavailable() : signal.reason;
+      const reason = transfer.signal.aborted ? readFailed() : signal.reason;
       waiting.delete(reader);
       if (waiting.size === 0) transfer.cancel.abort();
       reject(reason);
@@ -161,7 +163,8 @@ export class SpriteMemberWork {
       member ? undefined : memberRead.getStore()?.collect;
     if (!collect) return perform;
     return (signal: AbortSignal) => memberRead.exit(async () => {
-      await collect(signal);
+      await repeatRead(() => collect(signal), [30_000, 60_000, 120_000, 240_000],
+        error => error instanceof TeamError && error.code === "sprite-read-failed", signal);
       signal.throwIfAborted();
       return perform(signal);
     });
@@ -196,7 +199,8 @@ export class SpriteMemberWork {
         }
         const { state, api, ownerLabel, ledger, source, lockdownStops } = this.owned(stored, member, name);
         if (state !== "live") throw unavailable();
-        const sprite = await api.getSprite(name, signal);
+        const repeat = <T>(read: () => Promise<T>) => repeatRead(read, [1_000, 4_000, 16_000], passingReadFailure, signal);
+        const sprite = await repeat(() => api.getSprite(name, signal));
         signal.throwIfAborted();
         if (!sprite) {
           const tracer = this.sprites?.tracer ?? NOOP_TRACER;
@@ -233,11 +237,11 @@ export class SpriteMemberWork {
             : undefined,
         );
         const base = member.baseCommit;
-        const manifest = await collectManifest(commands, name, base, signal);
+        const manifest = await repeat(() => collectManifest(commands, name, base, signal));
         assertSpriteManifest(manifest);
         const last = placement.applied;
         const same = last?.head === manifest.head && last.tree === manifest.tree;
-        const bundle = same ? undefined : await collectBundle(commands, name, base, manifest, signal);
+        const bundle = same ? undefined : await repeat(() => collectBundle(commands, name, base, manifest, signal));
         signal.throwIfAborted();
         if (this.owned(stored, member, name).state !== "live") throw unavailable();
         await applySpriteWork(member.cwd, base, manifest, bundle, prefix, signal, placement, () => {
@@ -252,15 +256,16 @@ export class SpriteMemberWork {
           await snapshotMemberWork(member.cwd, base, { skipIfResultTree: true, collectedTree: manifest.tree }, prefix, signal);
           await assertSpriteSnapshot(member.cwd, manifest, prefix, signal);
         }
-        if (member.scratchDirectory && member.scratchDirectory !== placement.scratch) {
+        const scratch = member.scratchDirectory;
+        if (scratch && scratch !== placement.scratch) {
           try {
-            const truncated = await collectScratch(commands, name, member.scratchDirectory, member.cwd, prefix, signal);
+            const truncated = await repeat(() => collectScratch(commands, name, scratch, member.cwd, prefix, signal));
             if (truncated) placement.scratchIssue = "truncated";
             else delete placement.scratchIssue;
           } catch (error) {
             signal.throwIfAborted();
             placement.scratchIssue = "unavailable";
-            if (error instanceof SpriteLockdownError) throw error;
+            if (error instanceof SpriteLockdownError || stopped && passingReadFailure(error)) throw error;
           }
         }
         signal.throwIfAborted();
@@ -292,7 +297,7 @@ export class SpriteMemberWork {
         }
         if (error instanceof TeamError && error.code === "sprite-workspace-changed") this.save(stored.run, member, error);
         if (error instanceof TeamError) throw error;
-        throw unavailable();
+        throw passingReadFailure(error) ? readFailed() : unavailable();
       }
     })).finally(() => {
       if (this.collecting.get(key)?.promise === promise) this.collecting.delete(key);

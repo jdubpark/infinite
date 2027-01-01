@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { SpritesConfig } from "./config.js";
 import { collectExec, openExecSocket } from "./exec-socket.js";
 import { readLogTail } from "./service-logs.js";
-import { SpritesHttpError } from "./types.js";
+import { SpritesConnectionError, SpritesHttpError } from "./types.js";
 import type {
   SpritesApi, SpriteCommand, SpriteCreateInput, SpriteExecInput, SpriteExecResult, SpriteExecSession,
   SpriteForkInput, SpriteServiceDefinition, SpriteSummary, SpriteUpdate, SpriteUsageReport,
@@ -89,15 +89,21 @@ function parse<T>(schema: z.ZodType<T>, value: unknown, operation: string): T {
 }
 
 async function readJson<T>(response: Response, schema: z.ZodType<T>, operation: string): Promise<T> {
-  const value: unknown = await response.json().catch(() => {
-    throw new Error(`Invalid Sprites API response for ${operation}`);
+  const body = await response.text().catch(() => {
+    throw new SpritesConnectionError(`Could not read Sprites API response for ${operation}`);
   });
+  let value: unknown;
+  try {
+    value = JSON.parse(body);
+  } catch {
+    throw new Error(`Invalid Sprites API response for ${operation}`);
+  }
   return parse(schema, value, operation);
 }
 
 async function readStreamEvents(response: Response, operation: string): Promise<z.infer<typeof streamEvent>[]> {
   const body = await response.text().catch(() => {
-    throw new Error(`Could not read Sprites API stream for ${operation}`);
+    throw new SpritesConnectionError(`Could not read Sprites API stream for ${operation}`);
   });
   const events: z.infer<typeof streamEvent>[] = [];
   for (const line of body.split("\n")) {
@@ -145,6 +151,21 @@ export function retrySpriteRead<T>(operation: () => Promise<T>, signal?: AbortSi
   return retrySpriteStatuses(operation, SAFE_READ_RETRY_STATUSES, signal);
 }
 
+export const passingReadFailure = (error: unknown) => error instanceof SpritesConnectionError ||
+  error instanceof SpritesHttpError && (error.status === 429 || error.status >= 500);
+
+export async function repeatRead<T>(read: () => Promise<T>, waits: number[], passing: (error: unknown) => boolean, signal: AbortSignal): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await read();
+    } catch (error) {
+      signal.throwIfAborted();
+      if (attempt >= waits.length || !passing(error)) throw error;
+      await delay(waits[attempt], undefined, { signal });
+    }
+  }
+}
+
 export class HttpSpritesApi implements SpritesApi {
   constructor(
     private readonly config: Pick<SpritesConfig, "apiUrl" | "apiVersion">,
@@ -183,7 +204,7 @@ export class HttpSpritesApi implements SpritesApi {
       });
     } catch {
       options.signal?.throwIfAborted();
-      throw new Error(`Could not send Sprites API request for ${operation}`);
+      throw new SpritesConnectionError(`Could not send Sprites API request for ${operation}`);
     }
     if (response.status === (options.status ?? 200)) return response;
     if (options.allowEmpty && response.status === 204) return response;

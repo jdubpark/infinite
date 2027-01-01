@@ -3768,7 +3768,9 @@ with the reason for an operation that a restart interrupted, and its process
 record holds the run's directories in the same way. A restart after the failure
 was recorded keeps the failure, its reason and its process record.
 
-The run's reason says that the earlier command may still be running. Until the
+The run's reason says that the earlier command may still be running. The run of a
+goal or a mission that was already blocked keeps its first reason and block code
+instead, also after a restart, and the unconfirmed stop is in its events. Until the
 host looks and finds none of that operation's processes and none using the run
 directory, it starts nothing more for the run: no Git command, no further setup
 or check, no member, and no workspace removal. Resume and steering answer
@@ -3781,7 +3783,8 @@ anchor's SIGKILL, so the anchor's group has time to exit) followed by up to
 eight one-second retries while the census still reports `running`, applying
 only the final result. The retention sweep looks every
 ten minutes. The run shows as resumable once a look has found the operation
-ended.
+ended. For a run that kept its first reason, that reason decides whether it is
+resumable.
 
 The host clears the operation only in the step that accepts a request: a
 Resume, a steer, the owner's release of a halt, or a mission's release of its
@@ -3828,7 +3831,8 @@ there the host runs `sudo -n -H -u infinite[-NAME]-agent` on the `process-census
 wrapper in the launcher's directory. Under any other prefix, or a direct
 launcher without the wrapper beside it, the look cannot tell whether the
 command ended. The run's reason then says that the owner's statement is the
-only way out and names its command. After checking the host, the owner runs
+only way out and names its command. For a run that kept its first reason, a
+refused Resume names that command. After checking the host, the owner runs
 `infinite team processes-ended RUN_ID`, which sends
 `POST /api/teams/:id/processes-ended` with `{ "requestId": "<uuid>" }`. The
 route takes the owner role only, accepts no other field, and answers a repeated
@@ -5158,7 +5162,9 @@ run only when no goal and no mission owns the run. After a restart, the blocked 
 of a goal or a mission stays blocked with its reason, block code and delivery
 attempt, and the host starts no agent for it. A goal or a mission that had not seen
 the block before the restart sees it afterwards. A run that is not blocked yet keeps
-this recovery and this retry, also when a goal or a mission owns it.
+this recovery and this retry, also when a goal or a mission owns it. If the host
+restarts while it still checks a permission coordinator's report and has not recorded
+the decision, the run of a goal or a mission is blocked and waits for the owner.
 
 A project manager may explicitly report `no-change` with evidence when the
 request is already satisfied, no implementation tasks have been planned, and

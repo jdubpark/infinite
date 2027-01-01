@@ -2,13 +2,15 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import timers from "node:timers/promises";
 import { SPRITE_SCRATCH } from "../packages/host/src/sprites/member-types.js";
 import type { SpritesService } from "../packages/host/src/sprites/service.js";
+import { SpriteMemberWork } from "../packages/host/src/sprites/member-work.js";
 import { SpritesConnectionError, SpritesHttpError } from "../packages/host/src/sprites/types.js";
 import { prepareMemberScratch, TeamError } from "../packages/host/src/team-workspace.js";
+import type { TeamRun } from "../packages/host/src/team-types.js";
 import type { Stored } from "../packages/host/src/teams.js";
 import { git, setup } from "./fixtures/sprite-collect.js";
 
@@ -18,11 +20,11 @@ const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const dropped = () => new SpritesConnectionError("Connection dropped");
 
 function fakeClock(t: TestContext) {
-  const clock = { now: 0, waits: [] as number[], hold: false };
+  const clock = { now: 0, waits: [] as number[] };
   const original = timers.setTimeout;
   const fake = t.mock.method(timers, "setTimeout", async (ms: number, value: unknown, options?: { signal?: AbortSignal }) => {
     clock.waits.push(ms);
-    if (clock.hold && ms >= 30_000) return original(ms, value, options);
+    if (ms >= 30_000) return original(ms, value, options);
     options?.signal?.throwIfAborted();
     clock.now += ms;
   });
@@ -67,8 +69,9 @@ function finished(t: TestContext) {
   return s;
 }
 
-function open(s: Fixture) {
-  const service = s.f.openTeam({ sprites: s.sprites as unknown as SpritesService });
+function open(s: Fixture, clock = { now: 0 }) {
+  const opened = Date.now();
+  const service = s.f.openTeam({ sprites: s.sprites as unknown as SpritesService, now: () => opened + clock.now });
   const read = () => s.f.readRecord<Stored>("team", s.run.id);
   const until = async (done: (stored: Stored) => boolean) => {
     const deadline = Date.now() + 20_000;
@@ -161,21 +164,82 @@ const refusals: [string, string, (s: Fixture) => void][] = [
   ["a changed host copy", "sprite-workspace-changed", s => { writeFileSync(join(s.member.cwd, "tracked"), "owner edit"); }],
   ["a missing Sprite", "sprite-work-lost", s => { s.faults.missing = true; }],
 ];
-for (const [name, code, arrange] of refusals) test(`the result step reads once after ${name}`, async t => {
+async function read(work: SpriteMemberWork) {
+  const { collecting } = work as unknown as { collecting: Map<string, unknown> };
+  do await sleep(1); while (collecting.size);
+  await sleep(1);
+}
+
+for (const [name, code, arrange] of refusals) test(`the run stops waiting at once after ${name}`, async t => {
   const clock = fakeClock(t);
   const s = finished(t);
-  s.member.status = "stopped";
+  s.member.status = "reported";
   arrange(s);
   let lookups = 0;
   onRead(s, step => { if (step === "lookup") lookups++; });
+  assert.equal(s.work.holdsReport(s, s.member), true);
+  await read(s.work);
+  const once = lookups;
+  assert.ok(once <= (name === "a refused lockdown" ? 2 : 1), "Only the stop after a refused lockdown looks the Sprite up again");
+  assert.equal(s.work.holdsReport(s, s.member), false);
+  assert.equal(s.work.holdsReport(s, s.member), false);
+  assert.equal(lookups, once);
+  assert.deepEqual(clock.waits, []);
+  assert.deepEqual(s.run.events.filter(event => event.text.includes("holds back")), []);
+  s.member.status = "stopped";
   const perform = s.work.result(s, s.member, async () => assert.fail("The result was used without the member's work"));
   await assert.rejects(perform(new AbortController().signal), (error: unknown) => error instanceof TeamError && error.code === code);
-  assert.deepEqual(clock.waits, []);
-  assert.ok(lookups <= (name === "a refused lockdown" ? 2 : 1), "Only the stop after a refused lockdown looks the Sprite up again");
 });
+
+test("each member has its own tries, with waits of 30, 60, 120 and 240 seconds", async t => {
+  fakeClock(t);
+  const s = finished(t);
+  const { run, member } = s;
+  const memberId = randomUUID(), cwd = join(dirname(member.cwd), memberId);
+  const { name } = s.ledger.begin({ kind: "team-member", runId: run.id, memberId });
+  s.ledger.bindSource(name, s.source);
+  s.ledger.markLive(name);
+  git(dirname(cwd), "clone", "-q", "--no-local", "--", run.workspace, cwd);
+  git(cwd, "checkout", "--detach", "-q", s.base);
+  const other = { ...structuredClone(member), memberId, sessionId: randomUUID(), title: "Second", cwd,
+    scratchDirectory: prepareMemberScratch(run.workspace, memberId), sprite: { ...structuredClone(member.sprite!), name } };
+  run.members.push(other);
+  let now = 0;
+  const work = new SpriteMemberWork(s.sprites, undefined, undefined, () => now * 1_000);
+  const { getSprite } = s.api;
+  const tries = new Map<string, Set<number>>([[s.name, new Set()], [name, new Set()]]), released = new Map<string, number>();
+  s.api.getSprite = async (target, signal) => {
+    tries.get(target)!.add(now);
+    if (target === s.name || now < 30) throw dropped();
+    return getSprite(target, signal);
+  };
+  for (; now <= 600; now += 10) for (const pass of ["start", "observe"]) {
+    for (const item of [member, other]) {
+      item.status = "reported";
+      if (!work.holdsReport(s, item) && !released.has(item.sprite!.name!)) released.set(item.sprite!.name!, now);
+    }
+    if (pass === "start") await read(work);
+  }
+  assert.deepEqual([...tries.get(s.name)!], [0, 30, 90, 210, 450]);
+  assert.deepEqual([...tries.get(name)!], [0, 30]);
+  assert.deepEqual([...released], [[name, 30], [s.name, 450]]);
+  assert.ok(other.sprite.collected);
+  assert.equal(member.sprite!.collected, undefined);
+  assert.deepEqual(run.events.map(event => event.text), [
+    "The connection to Coordinator's Sprite failed. The run holds back this member's report while the host tries again up to four times.",
+    "The connection to Second's Sprite failed. The run holds back this member's report while the host tries again up to four times.",
+    "The host can read Second's Sprite again. The run continues with this member's report.",
+  ]);
+});
+
+const passing = (t: TestContext, clock: { now: number }) => {
+  const timer = setInterval(() => { clock.now += 1_000; }, 10);
+  t.after(() => clearInterval(timer));
+};
 
 for (const first of ["lookup", "scratch"] as const) test(`a run integrates a finished member after an outage of five minutes that starts at the ${first}`, async t => {
   const clock = fakeClock(t);
+  passing(t, clock);
   const s = finished(t);
   let down = false, failures = 0;
   onRead(s, step => {
@@ -185,81 +249,207 @@ for (const first of ["lookup", "scratch"] as const) test(`a run integrates a fin
     throw dropped();
   });
   s.f.writeTeam();
-  const { service, until } = open(s);
+  const { service, until } = open(s, clock);
   try {
     const { run } = await until(settled);
     assert.equal(run.tasks[0].status, "integrated", run.reason);
     assert.equal(git(run.workspace, "show", "HEAD:tracked"), "from the Sprite");
     assert.ok(run.members[0].sprite?.collected);
-    assert.equal(failures, 16);
-    assert.deepEqual(clock.waits, [30_000, 60_000, 120_000, 240_000].flatMap(wait => [...short, wait]));
+    assert.ok(failures >= 8 && failures % 4 === 0, String(failures));
+    for (const text of ["The run holds back", "The run continues with"])
+      assert.equal(run.events.filter(event => event.text.includes(text)).length, 1, text);
   } finally { await service.close(); }
 });
 
-test("a run blocks with the read failure once every repeat has failed", async t => {
+test("a run blocks with the read failure once every try has failed", async t => {
   const clock = fakeClock(t);
+  passing(t, clock);
   const s = finished(t);
-  onRead(s, () => { throw dropped(); });
+  const reads = outage(s, clock);
   s.f.writeTeam();
-  const { service, until } = open(s);
+  const { service, until } = open(s, clock);
   try {
     const { run, pending } = await until(settled);
     assert.equal(run.blockCode, "sprite-read-failed");
     assert.equal(pending?.failure?.code, "sprite-read-failed");
     assert.equal(run.tasks[0].status, "running");
-    assert.deepEqual(clock.waits.slice(0, 19), [30_000, 60_000, 120_000, 240_000].flatMap(wait => [...short, wait]).concat(short));
+    assert.ok(clock.now >= 450_000);
+    assert.ok(reads.failed >= 24);
   } finally { await service.close(); }
 });
 
-test("an abort ends the wait of the result step at once and starts no further read", async t => {
+function outage(s: Fixture, clock: { now: number }, up = () => false) {
+  const reads = { failed: 0 };
+  onRead(s, () => { if (up()) return; reads.failed++; throw dropped(); });
+  return Object.assign(reads, { async waiting() {
+    while (reads.failed < 4) await sleep(10);
+    await sleep(600);
+    assert.equal(reads.failed, 4);
+    assert.ok(clock.now < 30_000);
+  } });
+}
+const action = (run: TeamRun) => ({ requestId: randomUUID(), revision: run.revision });
+
+test("a run paused while it waits for a Sprite resumes with a fresh plan and keeps the work", async t => {
   const clock = fakeClock(t);
-  clock.hold = true;
   const s = finished(t);
-  s.member.status = "stopped";
-  let reads = 0;
-  onRead(s, () => { reads++; throw dropped(); });
-  const controller = new AbortController();
-  const waiting = s.work.result(s, s.member, async () => assert.fail("The result was used without the member's work"))(controller.signal);
-  const ended = assert.rejects(waiting, { name: "AbortError" });
-  while (!clock.waits.includes(30_000)) await sleep(10);
-  const started = Date.now();
-  controller.abort();
-  await ended;
-  assert.ok(Date.now() - started < 5_000);
-  await sleep(100);
-  assert.equal(reads, 4);
-  assert.deepEqual(clock.waits, [...short, 30_000]);
+  let up = false;
+  const reads = outage(s, clock, () => up);
+  s.f.writeTeam();
+  const { service, until } = open(s, clock);
+  try {
+    await reads.waiting();
+    await service.pause(s.run.id, action(s.run));
+    await until(({ run, halt }) => run.status === "paused" && !halt);
+    up = true;
+    await service.resume(s.run.id, action(s.run));
+    const { run, pending } = await until(stored => Boolean(stored.run.members[0].sprite?.collected));
+    assert.equal(run.revision, 2);
+    assert.notEqual(run.status, "blocked");
+    assert.equal(pending?.failure, undefined);
+    assert.equal(readFileSync(join(run.members[0].cwd, "tracked"), "utf8"), "from the Sprite");
+  } finally { await service.close(); }
 });
 
-for (const stop of ["pause", "cancel", "deadline", "shutdown"] as const) test(`${stop} ends a run's wait for an unreachable Sprite`, async t => {
+test("steering is accepted while a run waits for a Sprite", async t => {
   const clock = fakeClock(t);
-  clock.hold = true;
+  const s = finished(t);
+  const reads = outage(s, clock);
+  s.f.writeTeam();
+  const { service, until } = open(s, clock);
+  try {
+    await reads.waiting();
+    await service.steer(s.run.id, { ...action(s.run), text: "Change the other file instead." });
+    const { run } = await until(stored => stored.run.members[0].status === "stopped" && !stored.halt);
+    assert.equal(run.revision, 2);
+    assert.equal(run.status, "planning");
+    assert.equal(run.tasks.length, 0);
+  } finally { await service.close(); }
+});
+
+test("a host restart while a run waits for a Sprite continues the wait and integrates the work", async t => {
+  const clock = fakeClock(t);
+  const s = finished(t);
+  let up = false;
+  const reads = outage(s, clock, () => up);
+  s.f.writeTeam();
+  const first = open(s, clock);
+  try { await reads.waiting(); }
+  finally { await first.service.close(); }
+  const held = first.read();
+  assert.equal(held.pending, undefined);
+  assert.equal(held.run.members[0].status, "reported");
+  up = true;
+  const { service, until } = open(s, clock);
+  try {
+    const { run } = await until(settled);
+    assert.equal(run.tasks[0].status, "integrated", run.reason);
+    assert.equal(git(run.workspace, "show", "HEAD:tracked"), "from the Sprite");
+  } finally { await service.close(); }
+});
+
+test("a host shutdown ends a read in progress at once", async t => {
+  const clock = fakeClock(t);
+  const s = finished(t);
+  let reading = false;
+  s.api.getSprite = (_name, signal) => new Promise((_resolve, reject) => {
+    reading = true;
+    signal!.addEventListener("abort", () => reject(signal!.reason as Error), { once: true });
+  });
+  s.f.writeTeam();
+  const { service, read } = open(s, clock);
+  while (!reading) await sleep(10);
+  const started = Date.now();
+  await service.close();
+  assert.ok(Date.now() - started < 10_000);
+  assert.equal(read().run.members[0].status, "reported");
+});
+
+for (const reading of [true, false]) test(`the owner can cancel and remove the Sprite while the host ${reading ? "reads it" : "waits for it"}`, async t => {
+  const clock = fakeClock(t);
+  const s = finished(t);
+  const release = Promise.withResolvers<void>();
+  const { exec } = s.api;
+  let manifests = 0;
+  s.api.exec = async (name, input) => {
+    if (input.user !== "root") {
+      manifests++;
+      if (!reading) throw dropped();
+      await release.promise;
+    }
+    return exec(name, input);
+  };
+  s.f.writeTeam();
+  const { service, until } = open(s, clock);
+  try {
+    while (manifests < (reading ? 1 : 4)) await sleep(10);
+    await service.cancel(s.run.id, action(s.run));
+    await until(stored => stored.run.members[0].status === "stopped" && !stored.halt);
+    const removed = service.retireSprite(s.run.id, s.member.memberId, { revision: s.run.revision, sessionId: s.member.sessionId, discardUncollectedWork: true });
+    await sleep(100);
+    if (reading) assert.equal(s.counts.stops, 0);
+    release.resolve();
+    await removed;
+    const before = manifests;
+    clock.now += 600_000;
+    await sleep(600);
+    const { run } = await until(() => s.reopen().get(s.name)?.state === "retiring");
+    assert.equal(s.counts.stops, 1);
+    assert.equal(run.status, "cancelled");
+    assert.equal(run.members[0].savedWork?.state === "lost", !reading);
+    assert.equal(Boolean(run.members[0].sprite?.collected), reading);
+    if (!reading) assert.equal(manifests, before);
+  } finally { release.resolve(); await service.close(); }
+});
+
+test("the run takes another member's report while it waits for a Sprite", async t => {
+  const clock = fakeClock(t);
+  const s = finished(t);
+  const { run, member } = s;
+  const evidence = [{ kind: "file" as const, reference: "tracked", detail: "The tracked file exists." }];
+  const report = { kind: "findings" as const, summary: "The fixture has one tracked file.", evidence };
+  run.tasks = [];
+  run.status = "discovering";
+  run.parallelism = 2;
+  const other = { ...structuredClone(member), memberId: randomUUID(), sessionId: randomUUID(), stopRequestId: randomUUID(), title: "Second scout", taskId: "second", role: "scout" as const, report,
+    cwd: join(dirname(member.cwd), "second"), scratchDirectory: undefined, sprite: undefined };
+  git(dirname(member.cwd), "clone", "-q", "--no-local", "--", run.workspace, other.cwd);
+  git(other.cwd, "checkout", "--detach", "-q", s.base);
+  await s.f.manager.createTeamSession({ requestId: other.sessionId, provider: "demo", title: other.title, prompt: other.prompt },
+    { runId: run.id, memberId: other.memberId, revision: 1, role: "scout" }, other.cwd);
+  await s.f.manager.stopTeamSession(other.sessionId);
+  Object.assign(member, { role: "scout", taskId: "first", report });
+  run.members.push(other);
+  run.discovery = { revision: 1, summary: "Read the fixture", tasks: [member, other].map(item =>
+    ({ id: item.taskId!, title: item.title, instructions: "Read the tracked file.", status: "running" as const, memberId: item.memberId })) };
+  const reads = outage(s, clock);
+  s.f.writeTeam();
+  const { service, until } = open(s, clock);
+  try {
+    await reads.waiting();
+    const { run: now } = await until(stored => stored.run.discovery?.tasks[1].status === "complete");
+    assert.equal(now.discovery!.tasks[0].status, "running");
+    assert.equal(now.members[0].status, "reported");
+  } finally { await service.close(); }
+});
+
+test("the run's deadline ends a wait for a Sprite", async t => {
+  const clock = fakeClock(t);
   const s = finished(t);
   const { run } = s;
   const later = new Date(Date.now() + 3_600_000).toISOString();
-  if (stop === "deadline") run.goal = { id: randomUUID(), revision: 1, cycle: 1, successCriteria: "The file is updated", nonGoals: [], allowedPaths: ["."],
+  run.goal = { id: randomUUID(), revision: 1, cycle: 1, successCriteria: "The file is updated", nonGoals: [], allowedPaths: ["."],
     evidence: [], previousWork: [], deadlineAt: later, maxMembers: 4, extendMinutes: 0, ceilingAt: later };
-  onRead(s, () => { throw dropped(); });
+  const reads = outage(s, clock);
   s.f.writeTeam();
-  const { service, read, until } = open(s);
-  const { commands, records } = service as unknown as { commands: Map<string, AbortController>; records: Map<string, Stored> };
+  const { service, until } = open(s, clock);
+  const { records } = service as unknown as { records: Map<string, Stored> };
   try {
-    while (!clock.waits.includes(30_000)) await sleep(10);
-    assert.equal(read().run.status, "integrating");
-    assert.equal(s.ledger.get(s.name)?.state, "live");
-    const controller = commands.get(run.id)!, started = Date.now();
-    if (stop === "shutdown") await service.close();
-    else if (stop === "deadline") records.get(run.id)!.run.goal!.deadlineAt = new Date(0).toISOString();
-    else await service[stop](run.id, { requestId: randomUUID(), revision: run.revision });
-    while (!controller.signal.aborted) await sleep(10);
-    if (stop !== "shutdown") {
-      const stored = await until(value => Boolean(value.pending?.failure));
-      assert.equal(stored.run.status, { pause: "paused", cancel: "cancelled", deadline: "blocked" }[stop]);
-      assert.equal(stored.run.tasks[0].status, "running");
-      if (stop === "deadline") assert.equal(stored.run.stopReason, "deadline");
-    }
-    assert.ok(Date.now() - started < 10_000);
-    assert.equal(clock.waits.filter(ms => ms >= 30_000).length, 1);
+    await reads.waiting();
+    records.get(run.id)!.run.goal!.deadlineAt = new Date(0).toISOString();
+    const stored = await until(value => value.run.status === "blocked" && !value.halt);
+    assert.equal(stored.run.stopReason, "deadline");
+    assert.equal(stored.run.tasks[0].status, "running");
   } finally { await service.close(); }
 });
 

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { fixture, git, independentDeliveryLineup, limitLineup } from "./team-fixture.js";
 import { waitFor } from "./helpers.js";
+import { SEALED_RECEIPT_LIMIT } from "../packages/host/src/operation-receipt-helpers.js";
 import { TeamError } from "../packages/host/src/teams.js";
 import { teamDeliveryReconcileSchema, type TeamDeliveryReconcile, type TeamReport, type TeamRun } from "../packages/host/src/team-types.js";
 import { unseal, writeSealed } from "../packages/host/src/vault.js";
@@ -851,6 +852,7 @@ test("attested reconciliation rolls back a synchronous preparation failure on di
   const h = await failedMovedBaseDeliveryRecord();
   try {
     await restartDeliveryRecord(h);
+    while (Object.keys(h.stored.receipts).length < SEALED_RECEIPT_LIMIT) h.stored.receipts[randomUUID()] = "0".repeat(64);
     const request = failedDeliveryRequest(h), before = structuredClone(h.stored);
     const internals = deliveryInternals(h.teams), save = internals.save;
     const failure = new Error("Fixture refused the replacement member intent write");

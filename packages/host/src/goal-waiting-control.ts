@@ -1,6 +1,7 @@
 import type { TeamService } from "./teams.js";
 import { TeamError } from "./teams.js";
 import { HALT_CENSUS_MS } from "./team-command-fence.js";
+import { deterministicUuid } from "./intake-types.js";
 
 export type WaitingControl = {
   action: "pause" | "resume" | "cancel" | "steer";
@@ -26,7 +27,7 @@ export async function confirmInterruptedDelivery(teams: TeamService, teamId: str
   if (text === undefined) return;
   const unneeded = new TeamError(409, "delivery-reconciliation-unavailable", "No delivery of this goal waits for your text. Resume the goal without text.");
   if (teamId === undefined || !held && teams.get(teamId).status === "paused") throw unneeded;
-  await teams.reconcileDelivery(teamId, { requestId, revision: teams.get(teamId).revision, text }, true)
+  await teams.reconcileDelivery(teamId, { requestId: deterministicUuid("goal-delivery", `${teamId}:${requestId}`), revision: teams.get(teamId).revision, text }, true)
     .catch((error: unknown) => { throw held || !(error instanceof TeamError) ? error : unneeded; });
 }
 

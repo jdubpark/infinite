@@ -676,7 +676,9 @@ export class GoalService {
             this.block(stored, reason); this.event(stored, reason);
           } else { this.save(stored); return; }
         }
-        if (hasDrained(team)) goal.activeTeamId = undefined;
+        const held = goal.status === "paused" && this.teams.interruptedDelivery(team.id);
+        if (held) goal.reason = held.reason;
+        else if (hasDrained(team)) goal.activeTeamId = undefined;
         if (goal.standing) { if (!goal.activeTeamId) this.settleCycle(stored, goal.cycles.find(value => value.teamId === team.id)!, team); }
         else if (["running", "needs-input"].includes(goal.status) && !classified) {
           stored.endedAs = { teamId: team.id, status: team.status, headCommit: team.headCommit };

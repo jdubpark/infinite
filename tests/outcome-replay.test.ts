@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { configId } from "../packages/host/src/config-identity.js";
@@ -21,6 +21,10 @@ import {
   writeOutcome,
 } from "../packages/host/src/outcome-store.js";
 import { runEventKey } from "../packages/host/src/run-events.js";
+import type { TeamMember, TeamRun } from "../packages/host/src/team-types.js";
+import { prepareMemberWorkspace } from "../packages/host/src/team-workspace.js";
+import { until } from "./fixtures/sprite-queued-host.js";
+import { schedulerFixture } from "./fixtures/team-scheduler.js";
 
 const PROJECT = "example";
 const REPO = "example-repo";
@@ -199,6 +203,49 @@ test("an event and a row that hold the removed integration gauge still load", ()
   } finally {
     h.close();
   }
+});
+
+test("two members integrate one after the other and their outcome rows replay identically", async () => {
+  const f = schedulerFixture();
+  const store = new EvidenceStore({ databasePath: evidenceDatabasePath(f.config.stateDir), vaultKey: f.key });
+  try {
+    const base = f.run.baseCommit, lead = f.run.members[0]!, ids = [randomUUID(), randomUUID()], heads: string[] = [];
+    const members: TeamMember[] = [];
+    for (const [index, taskId] of ["a", "b"].entries()) {
+      const memberId = ids[index]!;
+      const cwd = await prepareMemberWorkspace(f.run.workspace, memberId, base, f.config.teams?.commandPrefix);
+      writeFileSync(join(cwd, `${taskId}.txt`), `${taskId}\n`);
+      f.run.tasks.push({ id: taskId, title: `Write ${taskId}`, instructions: `Write ${taskId}.txt`, paths: [`${taskId}.txt`], dependsOn: [], status: "running", memberId });
+      members.push({ ...lead, memberId, role: "implementer", taskId, cwd, status: "reported", report: { kind: "result", summary: `Wrote ${taskId}.txt` } });
+    }
+    f.run.members = members;
+    f.run.headCommit = base;
+    f.writeTeam();
+    const teams = f.openTeam({ events: new EventOutbox(store) });
+    const consumer = teams as unknown as { record(id: string): { run: TeamRun; pending?: unknown }; consume(stored: unknown, member: unknown): void };
+    const stored = consumer.record(f.run.id);
+    for (const memberId of ids) {
+      consumer.consume(stored, stored.run.members.find(member => member.memberId === memberId));
+      await until(() => stored.pending === undefined, `member ${memberId} is integrated`, 60_000);
+      heads.push(stored.run.headCommit!);
+    }
+    await teams.idle();
+    const events = store.events({ runId: f.run.id, after: 0, limit: 500 }).events;
+    assert.equal(new Set([base, ...heads]).size, 3, "each result moves the head");
+    assert.deepEqual(events.filter(event => event.kind === "task.integrated")
+      .map(({ memberId, taskId, data }) => [memberId, taskId, data.headCommit, data.memberBaseCommit]), [[ids[0], "a", heads[0], base], [ids[1], "b", heads[1], base]]);
+    const project = () => {
+      const h = harness();
+      try {
+        h.flush(events.map(({ seq: _seq, ...event }) => event));
+        return ids.map(memberId => h.store.read(db => readOutcome(db, `${f.run.id}:${memberId}`)))
+          .map(row => Object.fromEntries(Object.entries(row ?? {}).filter(([key]) => !key.endsWith("Ref"))));
+      } finally { h.close(); }
+    };
+    const rows = project();
+    assert.deepEqual(rows.map(row => row.disposition), ["integrated", "integrated"]);
+    assert.deepEqual(project(), rows, "a replay writes the same rows");
+  } finally { store.close(); f.close(); }
 });
 
 test("a gate run writes replay rows with its trial id", () => {

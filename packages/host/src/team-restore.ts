@@ -387,6 +387,8 @@ export class TeamRestore {
           !stored.deliveryAttempt && !run.deliveryReceipt && !run.stopReason && completedChecks(stored, run.revision);
         if (stored.run.status === "paused") {
           stored.halt = "pause";
+          if (interruptedInFlight && pending.kind === "member")
+            pending.failure = { code: "workspace-operation-failed", reason: "The host restarted while it prepared an agent for a paused team.", at: timestamp() };
           this.host.event(stored, "The host restarted with an unresolved operation from a paused team. The pause remains in effect and the intent will not be replayed.");
         } else if (stored.run.status === "cancelled") {
           stored.halt = "cancel";

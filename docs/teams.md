@@ -3768,6 +3768,18 @@ way; a replaced steer's direction stays in the goal's steering and does not
 reach the run. A mission's pause or cancel is not held by such a request: the
 request waits while the mission is paused, and a cancel drops it.
 
+The preparation of an agent, which is the copy of the repository and the
+configured setup, has one more rule. When a pause or a halt stops it, or the
+host restarts while the run is paused and the preparation still runs, the host
+holds the run as above, also when the operation ended with
+`workspace-operation-failed` or `team-setup-failed`. It clears the operation as
+soon as a look finds none of its processes, or at the owner's statement, and the
+run stays paused. Resume then starts a fresh plan from the recorded commit. A
+Resume that arrives while the command still stops is answered
+`members-stopping`, and a goal or a mission retries it. A further turn of a
+permission reviewer is not covered. The stopped agent's directory under
+`members` stays until the run's workspaces are removed.
+
 The look supports no prefix, a `sudo` prefix whose launcher has the
 `process-census` wrapper beside it, and the instance skeleton's direct
 `/usr/local/libexec/infinite[-NAME]/team-command` launcher with no arguments:

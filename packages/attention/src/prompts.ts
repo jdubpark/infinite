@@ -205,10 +205,21 @@ export function detectPrompt(lines: string[], provider: SessionProvider): Detect
 const firstTextCol = (line: string) => line.search(/[^\s│┃]/);
 const numberCol = (line: string) => line.search(/\d{1,2}\.\s/);
 
+export function showsUnreadQuestion(lines: string[]): boolean {
+  const clean = lines.map(cleanLine);
+  return clean.some((line) => OPTION.exec(line)?.[1]) || YES_NO.test(clean[findLastIndex(clean, (line) => line !== "")] ?? "");
+}
+
+function continuesOption(clean: string[], raw: string[], row: number, column: number): boolean {
+  const line = clean[row];
+  return line !== "" && !OPTION.test(line) && firstTextCol(raw[row]) > column && !line.endsWith("?") && !MULTI.test(line) && !KEY_HINT.test(line);
+}
+
 function belongsToOption(clean: string[], raw: string[], row: number): boolean {
-  let top = row, column = Infinity;
-  while (top > 0 && clean[top] !== "" && !OPTION.test(clean[top])) column = Math.min(column, firstTextCol(raw[top--]));
-  return OPTION.test(clean[top]) && column > numberCol(raw[top]);
+  const top = findLastIndex(clean.slice(0, row + 1), (line) => OPTION.test(line));
+  if (top < 0) return false;
+  while (row > top && continuesOption(clean, raw, row, numberCol(raw[top]))) row--;
+  return row === top;
 }
 
 function lastOptionBlock(clean: string[], raw: string[]) {
@@ -230,7 +241,7 @@ function lastOptionBlock(clean: string[], raw: string[]) {
         options.push({ index: options.length, label: om[3].trim(), role: "other" });
         expected++;
         j++;
-      } else if (options.length && clean[j] !== "" && !om && firstTextCol(raw[j]) > optionCol && !clean[j].endsWith("?") && !MULTI.test(clean[j]) && !KEY_HINT.test(clean[j])) {
+      } else if (options.length && continuesOption(clean, raw, j, optionCol)) {
         options[options.length - 1].label += " " + clean[j].trim();
         j++;
       } else break;
@@ -272,7 +283,7 @@ function boundedDetail(lines: string[]): string | undefined {
 function pinnedAfter(clean: string[], end: number): boolean {
   for (let i = end + 1; i < clean.length; i++) {
     const line = clean[i];
-    if (line !== "" && !RULE.test(line) && !KEY_HINT.test(line)) return false;
+    if (line !== "" && !RULE.test(line) && (!KEY_HINT.test(line) || YES_NO.test(line))) return false;
   }
   return true;
 }

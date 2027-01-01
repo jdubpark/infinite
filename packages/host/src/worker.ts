@@ -13,7 +13,7 @@ import { HeadlessProcessRuntime, type HeadlessExit } from "./headless-runtime.js
 import {
   applyLifecycle, applySignal, blockDestructive, claudeAgent, correlates, describeNow, detectPrompt, dropsPrompt,
   initialAttention, isBuiltInProvider, isIdleScreen, mapClaudeHook, mapCodexHook, mapCodexNotify, mapCodexOsc, mapCodexOsc777,
-  mergeHookIntoPrompt, mergeScreenIntoPrompt, recoveryTurnEnd, screenDecision, type AnswerResult, type Attention,
+  mergeHookIntoPrompt, mergeScreenIntoPrompt, recoveryTurnEnd, screenDecision, showsUnreadQuestion, type AnswerResult, type Attention,
   type Prompt, type Signal, type SignalData, type SignalEvent,
 } from "@infinite/attention";
 import { Journal, writeSealed } from "./vault.js";
@@ -246,6 +246,7 @@ function screen() {
   return lines.join("\n").trimEnd();
 }
 const screenPrompt = () => detectPrompt(screen().split("\n"), provider);
+const questionShown = () => screenPrompt() !== null || showsUnreadQuestion(screen().split("\n"));
 const hashOf = (text: string) =>
   createHash("sha256").update(text).digest("hex");
 
@@ -602,7 +603,7 @@ function deliver(request: DeliveryRequest, generation?: number): InputReply {
   if (state.status !== "running" || !target) throw new Refusal("unsupported", "Session is not running");
   if (child instanceof SpritePty && request.op !== "stop" && (generation === undefined || child.inputGeneration !== generation))
     throw new Refusal("unsupported", "The Sprite terminal has not caught up. Check the screen before sending input.");
-  if (request.op === "input" && !request.force && attention.state === "needs-you" && attention.prompt && blockShown(attention.prompt))
+  if (request.op === "input" && !request.force && attention.state === "needs-you" && attention.prompt?.hash !== undefined && questionShown())
     throw new Refusal("prompt-open");
   if (terminal && request.op === "input" && request.text.includes("\n") && !terminal.modes.bracketedPasteMode)
     throw new Refusal("text-not-accepted", "This terminal has not enabled multiline paste. Send one line or use native attach.");
@@ -816,7 +817,7 @@ async function answer(request: AnswerRequest | TeamAnswerRequest): Promise<Input
     if (reviewedScreen && beforeLetter === undefined && pty instanceof SpritePty && !unchanged()) throw new Refusal("prompt-changed");
     if (reviewedScreen && beforeLetter !== undefined && screen() !== beforeLetter && !spriteKeyEcho(beforeLetter, screen(), keys[0])) throw new Refusal("prompt-changed");
     if (teamRequest && reviewedScreen && !showsReviewed(screenPrompt())) throw new Refusal("prompt-changed");
-    if (!reviewedScreen && screenPrompt()) throw new Refusal("prompt-changed");
+    if (!reviewedScreen && questionShown()) throw new Refusal("prompt-changed");
   };
   answering = prompt.id;
   let chosenKeySent = false;
@@ -1056,7 +1057,7 @@ async function answerSessionPermission(request: SessionPermissionAnswerRequest):
       record({ kind: "prompt-closed", promptId: prompt.id, reason: "answered-here", label: chosen.label }, "host");
     if (result === "closed" && text !== undefined) {
       await sleep(150);
-      const noDialog = () => { assertTarget(); if (screenPrompt() || attention.prompt && attention.prompt.id !== prompt.id) throw new Refusal("prompt-changed"); };
+      const noDialog = () => { assertTarget(); if (questionShown() || attention.prompt && attention.prompt.id !== prompt.id) throw new Refusal("prompt-changed"); };
       noDialog();
       pty!.write(terminal?.modes.bracketedPasteMode ? `\x1b[200~${text}\x1b[201~` : text);
       noDialog();

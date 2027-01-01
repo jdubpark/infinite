@@ -24,9 +24,9 @@ process.stdin.on("data", data => {
   if (queued) {
     if (queued.length === 1 || turning) process.stdout.write("QUEUE GOT " + JSON.stringify(data) + "\r\n");
     else if (late && data === late.key) { turning = true; setTimeout(() => { turning = false; queued.shift(); queueMarker = late.marker ?? queueMarker; drawQueued(); }, late.ms); }
-    else if (late) { if (late.echo) queued[0] = [...queued[0].slice(0, -1), queued[0].at(-1) + " " + data]; drawQueued(); }
+    else if (late?.key) { if (late.echo) queued[0] = [...queued[0].slice(0, -1), queued[0].at(-1) + " " + data]; drawQueued(); }
     else if (data === "\x1b[B") { queueMarker = 1; drawQueued(); }
-    else if (data === "\r" || data === "y") { queued.shift(); queueMarker = 0; drawQueued(); }
+    else if (data === "\r" || data === "y") { queued.shift(); queueMarker = Number(/^› (\d)\. /m.exec(queued[0].join("\n"))?.[1] ?? 1) - 1; drawQueued(); }
     return;
   }
   if (feedbackText !== undefined) {

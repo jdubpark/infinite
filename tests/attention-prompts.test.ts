@@ -251,6 +251,14 @@ test("a yes-or-no question in the last row wins over a dialog that is still show
   }
 });
 
+test("a question that starts like a key hint is a question below a menu, and the menu above it is not pinned", () => {
+  const menu = ["Permission needed", "  1. No", "› 2. Yes, proceed once"], question = "     Press y to proceed or n to cancel [Y/n]";
+  const prompt = detectPrompt([...menu, question], "claude");
+  assert.deepEqual([prompt?.kind, prompt?.title], ["yes-no", question.trim()]);
+  const above = detectPrompt([...menu, question, "", "Esc to cancel"], "claude");
+  assert.deepEqual([above?.kind, above?.pinned], ["permission", false]);
+});
+
 test("a menu whose text ends with [y/n] is never a yes-or-no question, also while its last rows are missing", () => {
   const footer = ["", "Enter to confirm · Esc to cancel"];
   for (const [first, rows] of [

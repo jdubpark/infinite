@@ -60,12 +60,15 @@ async function planning() {
   f.config.projects[0]!.team = { checks: [{ command: process.execPath, args: ["-e", "0"] }] };
   f.writeTeam();
   const linear = await tracker(f.config, f.key, "fixture", f.run.id);
-  const teams = f.openTeam({ linear: linear.service }), stored = deliveryInternals(teams).records.get(f.run.id)!;
-  await passes(teams, stored, 1);
+  const open = () => { const teams = f.openTeam({ linear: linear.service }); return { teams, stored: deliveryInternals(teams).records.get(f.run.id)! }; };
+  const h = { f, linear, ...open(),
+    async restart() { await h.teams.close(); linear.restart(); Object.assign(h, open()); await passes(h.teams, h.stored, 2); },
+    async close() { await h.teams.close(); await linear.close(); f.close(); } };
+  await passes(h.teams, h.stored, 1);
   await linear.synced();
-  await passes(teams, stored, 1);
-  assert.deepEqual([stored.run.status, stored.run.linear?.status, stored.halt], ["planning", "synced", undefined], stored.run.reason);
-  return { f, linear, teams, stored, async close() { await teams.close(); await linear.close(); f.close(); } };
+  await passes(h.teams, h.stored, 1);
+  assert.deepEqual([h.stored.run.status, h.stored.run.linear?.status, h.stored.halt], ["planning", "synced", undefined], h.stored.run.reason);
+  return h;
 }
 
 test("control: a steer of a run with an open Linear issue starts a new planner", { timeout: 90_000 }, async () => {
@@ -125,29 +128,57 @@ test(`a run whose Linear issue was closed and reopened, ${operation ? "with" : "
   } finally { await h.close(); }
 });
 
-test("a paused run whose Linear issue is closed is blocked again on every pass", { timeout: 90_000 }, async (t: TestContext) => {
-  const h = await planning(), { linear, teams, stored } = h, inside = deliveryInternals(teams), { save } = inside;
+test("a paused run records its closed Linear issue once and keeps the reason of its pause", { timeout: 120_000 }, async (t: TestContext) => {
+  const h = await planning(), { linear, teams, stored } = h, inside = deliveryInternals(teams), { save } = inside, pause = "The owner halted this project.";
   let saves = 0;
+  const recorded = () => h.stored.run.events.filter(event => event.text === CLOSED).length;
   try {
-    assert.equal(await outcome(teams.pause(stored.run.id, act(stored.run))), "accepted");
+    assert.equal(await teams.haltPauseChild(stored.run.id, randomUUID(), pause), true);
     await passes(teams, stored, 2);
-    assert.deepEqual([stored.run.status, stored.halt], ["paused", undefined], JSON.stringify(shown(stored)));
+    assert.deepEqual([stored.run.status, stored.halt, stored.run.reason], ["paused", undefined, pause], JSON.stringify(shown(stored)));
     inside.save = record => { saves++; save.call(teams, record); };
     const watch = async () => {
       const from = stored.run.events.length;
       saves = 0;
       await new Promise(resolve => setTimeout(resolve, 5_000));
-      return { entries: stored.run.events.slice(from).map(event => event.text), saves, ...shown(stored) };
+      return { entries: stored.run.events.slice(from).map(event => event.text), saves, recorded: recorded(), view: teams.get(stored.run.id).reason, ...shown(stored) };
     };
     teams.start();
     const open = await watch();
     await linear.move("completed");
     await until(() => stored.run.linear?.status, status => status === "blocked", "the run's view of the closed issue", 10_000);
-    const closed = await watch(), repeated = closed.entries.filter(text => text === CLOSED).length;
-    t.diagnostic(JSON.stringify({ seconds: 5, open: { ...open, entries: open.entries.length }, closed: { ...closed, entries: closed.entries.length, repeated } }));
-    assert.deepEqual([open.status, open.entries], ["paused", []], "control: nothing is written while the issue is open");
-    assert.deepEqual([closed.status, closed.blockCode, closed.reason], ["paused", "linear-issue-changed", CLOSED]);
-    assert.ok(repeated >= 5, `${repeated} entries in 5 seconds`);
+    const closed = await watch();
+    await linear.move("started");
+    await until(() => stored.run.linear?.issue?.state.type, type => type === "started", "the run's view of the reopened issue", 10_000);
+    const reopened = await watch();
+    await h.restart();
+    const restarted = { recorded: recorded(), view: h.teams.get(stored.run.id).reason, ...shown(h.stored) };
+    t.diagnostic(JSON.stringify({ seconds: 5, open, closed, reopened, restarted }));
+    assert.deepEqual([open.status, open.entries, open.recorded, open.view], ["paused", [], 0, pause], "control: nothing is written while the issue is open");
+    for (const [when, state] of Object.entries({ closed, reopened, restarted }))
+      assert.deepEqual([state.status, state.blockCode, state.reason, state.view, state.recorded], ["paused", undefined, pause, `${pause} ${CLOSED}`, 1], when);
+    for (const [when, state] of Object.entries({ closed, reopened })) {
+      assert.deepEqual(state.entries, [], when);
+      assert.ok(state.saves <= 2, `${state.saves} saves in 5 seconds after the issue was ${when}`);
+    }
+  } finally { await h.close(); }
+});
+
+test("a resume of a paused run with a closed Linear issue blocks the run and starts no agent", { timeout: 90_000 }, async (t: TestContext) => {
+  const h = await planning(), { linear, teams, stored } = h, id = stored.run.id;
+  try {
+    assert.equal(await outcome(teams.pause(id, act(stored.run))), "accepted");
+    await passes(teams, stored, 2);
+    await linear.move("completed");
+    await passes(teams, stored, 2);
+    const paused = { view: teams.get(id).reason, ...shown(stored) };
+    const resume = await outcome(teams.resume(id, act(stored.run))), resumed = shown(stored);
+    await passes(teams, stored, 3);
+    const after = { view: teams.get(id).reason, ...shown(stored) };
+    t.diagnostic(JSON.stringify({ paused, resume, resumed, after, launches: h.f.launches.length }));
+    assert.deepEqual([paused.status, paused.reason, paused.view], ["paused", undefined, CLOSED]);
+    assert.deepEqual([resume, resumed.status], ["accepted", "planning"]);
+    assert.deepEqual([after.status, after.blockCode, after.reason, after.view, h.f.launches.length], ["blocked", "linear-issue-changed", CLOSED, CLOSED, 0]);
   } finally { await h.close(); }
 });
 

@@ -32,9 +32,11 @@ const EVENT: Record<Kind, string> = {
   continue: "Owner continued the run from its clean integration commit",
 };
 const SETTLED: ReadonlySet<TeamStatus> = new Set(["cancelled", "merged", "no-change", "ready-for-review"]);
+export const CLOSED_ISSUE = "The Linear issue is closed.";
 const STOP_REASON = "Stopping active team members; any human input lease remains authoritative.";
 const OPEN_DECISIONS: ReadonlySet<string> = new Set(["pending", "reviewing", "approved", "answering"]);
 const openDecisions = (saved: Saved) => (saved.run.permissionDecisions ?? []).filter(decision => OPEN_DECISIONS.has(decision.status)).length;
+const pausedByOwner = ({ run }: Saved) => run.status === "paused" && run.linear?.status === "blocked";
 const T0 = Date.parse("2026-11-13T10:00:00.000Z");
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
 export const RERUN = (seed: number) => `TEAM_SIM_SEED=${seed} node --import tsx --test tests/team-run-sim.test.ts`;
@@ -101,7 +103,7 @@ function difference(want: Projection, got: Projection): string {
     .map(key => `${key} is ${JSON.stringify(got[key])}, the model has ${JSON.stringify(want[key])}`).join("; ");
 }
 
-type Start = "working" | "paused" | "stalled" | "waiting" | "continuable" | "refused" | "failed";
+type Start = "working" | "paused" | "stalled" | "waiting" | "continuable" | "refused" | "failed" | "held";
 const STARTS: readonly Start[] = ["working", "paused", "stalled", "waiting", "continuable"];
 type Step =
   | { do: "request"; kind: Kind; stale: boolean; stopAt: number; again: boolean; settle: boolean; requestId: string; text?: string; decision: "open" | "unknown" }
@@ -134,7 +136,7 @@ const KIND_WEIGHTS: Record<Start, readonly (readonly [number, Kind])[]> = {
   waiting: [[10, "pause"], [8, "resume"], [4, "cancel"], [10, "steer"], [8, "revoke"], [35, "answer"], [3, "continue"]],
   continuable: [[8, "pause"], [10, "resume"], [4, "cancel"], [8, "steer"], [12, "revoke"], [3, "answer"], [35, "continue"]],
   refused: [[10, "pause"], [10, "resume"], [5, "cancel"], [10, "steer"], [15, "revoke"], [3, "answer"], [5, "continue"]],
-  failed: [],
+  failed: [], held: [],
 };
 
 function script(seed: number, start = STARTS[seed % STARTS.length]!): Script {
@@ -144,7 +146,7 @@ function script(seed: number, start = STARTS[seed % STARTS.length]!): Script {
   const kinds = KIND_WEIGHTS[start];
   const steps: Step[] = [];
   for (let index = 0; index < STEPS_PER_SEED; index += 1) {
-    const what = start === "failed" ? r.pick(["pass", "pass", "restart"] as const) : weighted(r, [[64, "request"], [8, "retry"], [6, "conflict"], [12, "pass"], [8, "restart"]] as const);
+    const what = kinds.length === 0 ? r.pick(["pass", "pass", "restart"] as const) : weighted(r, [[64, "request"], [8, "retry"], [6, "conflict"], [12, "pass"], [8, "restart"]] as const);
     if (what === "request") {
       const kind = weighted(r, kinds), direction = `Direction ${index}: ${r.pick(["keep the API stable", "drop the cache", "add a test"])}.`;
       const text = kind === "answer" ? r.pick(["a", "b"]) : kind === "steer" || kind === "continue" && r.chance(0.5) ? direction : undefined;
@@ -193,6 +195,7 @@ function setup(f: Fixture, s: Script): Model {
       evidenceHash: permissionEvidenceHash(prompt), prompt, option: 0, authorityHash: permissionAuthorityHash(run.permissions, []),
       expiresAt: "2099-01-01T00:00:00.000Z", answerRequestId, coordinatorMemberId, status: "approved" }];
   }
+  if (s.start === "held") Object.assign(run, { status: "paused", reason: "The owner halted this project.", linearTracking: true, linear: { status: "blocked", reason: CLOSED_ISSUE } } satisfies Partial<TeamRun>);
   if (s.start === "refused" || s.start === "failed") {
     const policy = { mode: "pr" as const, repository: "example/app", baseBranch: "main" }, head = run.baseCommit;
     f.config.projects[0]!.team = { checks: [], delivery: policy };
@@ -375,6 +378,15 @@ class Sim {
     bump(this.counts, `kept:${run.goal ? "goal" : "mission"}`);
   }
 
+  private pauseCheck(before: Saved, writes: number, what: string) {
+    if (!pausedByOwner(before)) return;
+    const recorded = ({ run }: Saved) => run.events.filter(event => event.text === CLOSED_ISSUE).length, { run } = this.host.read();
+    const got = { status: run.status, reason: run.reason, blockCode: run.blockCode, recorded: recorded({ ...before, run }), again: recorded(before) > 0 && writes > 0 };
+    const want = { status: "paused", reason: before.run.reason, blockCode: undefined, recorded: 1, again: false };
+    if (!isDeepStrictEqual(want, got)) this.fail("I11", `${what} over a paused run with a closed Linear issue left ${JSON.stringify(got)}, not ${JSON.stringify(want)}`);
+    bump(this.counts, `kept:pause${recorded(before) ? ":again" : ""}`);
+  }
+
   private durableCheck(saved: Saved, what: string) {
     const run = saved.run, d = this.durable;
     if (run.revision < d.revision) this.fail("I4", `${what} is at revision ${run.revision}, behind the written revision ${d.revision}`);
@@ -497,7 +509,7 @@ class Sim {
   }
 
   private async pass(stopAt: number) {
-    if (!this.model.halted && !this.host.lastOpened().pending) return bump(this.counts, "pass:idle");
+    if (!this.model.halted && !this.host.lastOpened().pending && !pausedByOwner(this.host.lastOpened())) return bump(this.counts, "pass:idle");
     const pre = this.model, before = this.host.read(), allowed: Allowed = [["the state before it", pre], ["the state with its halt ended", { ...pre, halted: false }]];
     const step = (service: TeamService) => {
       const internal = service as unknown as Internal;
@@ -518,6 +530,7 @@ class Sim {
     } else if (result.error !== undefined) throw result.error;
     const saved = this.host.read();
     this.ownerCheck(before, "a host pass");
+    this.pauseCheck(before, result.writes.length, "a host pass");
     if (match(saved, allowed) === undefined) this.unexpected(saved, allowed, "the record after the pass");
     this.model = { ...pre, halted: Boolean(saved.halt) };
     bump(this.counts, saved.halt ? "pass:still-halted" : pre.halted ? "pass:ended-halt" : "pass:after-halt");

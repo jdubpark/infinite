@@ -3247,6 +3247,11 @@ changed scope; a network recovery alone does not authorize different work. A cyc
 recorded source issue as context; that context cannot expand its approved goal
 paths, non-goals, or limits.
 
+A paused run keeps the reason of its pause when Linear refuses its issue. Its
+page and the command line show Linear's reason after it, and the run's history
+records the refusal once. A resume is still accepted. The run then becomes
+`blocked` with Linear's reason, and no agent starts.
+
 A goal starts no new cycle while its tracking is not `synced`, for example
 during a Linear outage or a rate limit. The goal stays `running`, and its
 reason is `New work waits for Linear tracking: ` followed by the tracking

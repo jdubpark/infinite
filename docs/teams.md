@@ -2016,8 +2016,10 @@ run that still works pauses itself. Its goal pauses with it, keeps the run, and 
 `infinite goal extend GOAL_ID MINUTES`, then the resume with your text. The release of a
 halt is refused in the same way, and both answers name the command. A cancel is accepted
 at any time. A run whose next delivery agent waited goes on after a resume without a
-text, and its retry counts once. The host still records a report that it was recording
-when the limit passed. A preparation that ends after the limit starts no agent.
+text, and its retry counts once. The host still records a report of the delivery agent
+that it had read when the limit passed, also while it waits for the agent's end, its
+Sprite or Linear. A preparation that ends after the limit starts no agent. A run that is
+blocked stays blocked after the extension, and the goal can only be cancelled.
 
 A host whose earlier permission coordinator is not retired
 (`permissionAgent.retireLegacyCoordinator`) has one exception. If a permission review of

@@ -56,7 +56,8 @@ async function planning() {
   const f = schedulerFixture(), now = new Date().toISOString();
   f.state.attention = initialAttention(now, true);
   f.run.members[0]!.startedAt = now;
-  f.run.linearTracking = true;
+  Object.assign(f.run, { linearTracking: true, headCommit: f.run.baseCommit });
+  f.config.projects[0]!.team = { checks: [{ command: process.execPath, args: ["-e", "0"] }] };
   f.writeTeam();
   const linear = await tracker(f.config, f.key, "fixture", f.run.id);
   const teams = f.openTeam({ linear: linear.service }), stored = deliveryInternals(teams).records.get(f.run.id)!;
@@ -71,7 +72,7 @@ test("control: a steer of a run with an open Linear issue starts a new planner",
   const h = await planning();
   try {
     assert.equal(await outcome(h.teams.steer(h.f.run.id, { ...act(h.stored.run), text: "Plan the smaller change." })), "accepted");
-    for (const end = Date.now() + 40_000; !h.f.launches.length && Date.now() < end;) {
+    for (const end = Date.now() + 40_000; !h.f.launches.length && h.stored.run.status !== "blocked" && Date.now() < end;) {
       await passes(h.teams, h.stored, 1);
       await new Promise(resolve => setTimeout(resolve, 200));
     }

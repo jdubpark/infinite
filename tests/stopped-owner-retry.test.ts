@@ -136,11 +136,13 @@ const routes = (teams: TeamService, { id, run }: Harness) => Promise.all([teams.
 for (const [owner, stop, work] of [["goal", "cancel", "delivery"], ["goal", "pause", "delivery"], ["goal", "cancel", "result"], ["goal", "cancel", "review"], ["goal", "pause", "deadline"], ["goal", "pause", "setup"], ["mission", "none", "delivery"], ["mission", "pause", "result"]] as const)
 test(`a restart leaves the blocked run of a ${owner} as it was (${stop}, ${work})`, { timeout: 120_000 }, () => scenario(owner, work, true, async (h, owned, reopen) => {
   const before = { ...kept(h.stored), halt: undefined }, first = owned.open(h.teams)!;
+  const settled = (goal: ProductGoal) => stop === "pause" && work === "delivery"
+    ? goal.activeTeamId === h.id && Boolean(goal.reason?.includes(`\`infinite goal cancel ${owned.id}\``)) : goal.activeTeamId === undefined;
   let second: ReturnType<typeof owned.open>;
   try {
     if (stop === "pause") await first.pause(owned.id, request(1));
     h.teams.start(); first.start();
-    if (first instanceof GoalService) await waitFor(async () => first.get(owned.id), goal => goal.activeTeamId === undefined);
+    if (first instanceof GoalService) await waitFor(async () => first.get(owned.id), settled);
     else await waitFor(async () => first.get(owned.id), mission => mission.subtasks[0]!.status === "blocked");
     if (stop === "cancel") await first.cancel(owned.id, request(1));
     await waitFor(async () => h.stored.halt, halt => halt === undefined);
@@ -154,6 +156,7 @@ test(`a restart leaves the blocked run of a ${owner} as it was (${stop}, ${work}
     second.start();
     for (let pass = 0; pass < 2; pass += 1) { await deliveryInternals(teams).step(stored); await second.idle(); }
     assert.deepEqual(kept(stored), before);
+    if (second instanceof GoalService) assert.ok(settled(second.get(owned.id)), second.get(owned.id).reason);
     assert.deepEqual(await routes(teams, h), refused);
   } finally { await first.close(); await second?.close(); }
 }));

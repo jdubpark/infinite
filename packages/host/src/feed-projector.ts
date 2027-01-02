@@ -90,6 +90,10 @@ type ProfileControl = { target: FeedControlTarget; paused: boolean };
 
 const owner = FEED_OWNER_PROFILE_ID;
 const absent = "No longer in host decision queue";
+const askedAgain = "The host asks this again in a newer post.";
+const withheldText = "The host withholds this question because it cannot confirm where its content came from.";
+const withheldOpen = `${withheldText} Answer it in Decisions.`;
+const decisionKey = ({ kind, targetId, decisionId }: FeedDecisionAttachment) => `${kind}:${targetId}:${decisionId}`;
 const REPORT_PREFIX = /^([a-z]+(?:-[a-z]+)*):\s*/;
 const DIRECTION_PREFIX = /^owner (?:steering|answer):\s*/;
 
@@ -913,6 +917,7 @@ class HostProjection {
 
   reconcile(sessionControls: ReadonlyMap<string, boolean>): void {
     const live = new Set<string>();
+    const withheld = new Set<string>();
     for (const item of this.decisions) {
       const decision = feedDecision(item, sessionControls.get(item.origin.id) ?? true);
       const sourceKey = digest("decision", item.key, decision.revision, decision.question, decision.options, decision.promptKind, decision.answerMode);
@@ -925,7 +930,10 @@ class HostProjection {
       const linkedEntity: Entity = { kind: item.kind, id: item.origin.id, label,
         ...(item.kind !== "mission" ? { projectId: item.origin.projectId } : {}),
         ...(item.kind !== "session" ? { revision: item.revision } : {}) };
-      if (!this.provenanceAllowsFeed(linkedEntity).ok) continue;
+      if (!this.provenanceAllowsFeed(linkedEntity).ok) {
+        withheld.add(decisionKey(decision));
+        continue;
+      }
       live.add(sourceKey);
       const post = this.store.postBySourceKey(sourceKey);
       if (post) {
@@ -944,12 +952,21 @@ class HostProjection {
         linkedEntity, decision, body: composeFeedPost(feedVoice(authorId), sourceKey, { kind: "decision" }), createdAt: item.since,
       });
     }
-    for (const post of this.store.openDecisions()) {
-      if (post.sourceKey && !live.has(post.sourceKey)) {
-        this.store.updatePostDecision(post.id, prior => prior.resolved ? prior : {
-          ...prior, resolved: true, resolvedSummary: absent,
-        });
-      }
+    const open = this.store.openDecisions();
+    const asked = new Map<string, number>();
+    for (const { sourceKey, decision } of open) {
+      if (decision && sourceKey && live.has(sourceKey)) asked.set(decisionKey(decision), decision.revision ?? 0);
+    }
+    for (const { id, sourceKey, decision: prior } of open) {
+      if (!prior || !sourceKey || live.has(sourceKey)) continue;
+      const key = decisionKey(prior);
+      const next = withheld.has(key) ? { ...prior, question: withheldOpen, options: [], needsControl: true } : {
+        ...prior,
+        question: prior.question === withheldOpen ? withheldText : prior.question,
+        resolved: true,
+        resolvedSummary: (asked.get(key) ?? 0) > (prior.revision ?? 0) ? askedAgain : absent,
+      };
+      if (!isDeepStrictEqual(prior, next)) this.store.updatePostDecision(id, () => next);
     }
     for (const stale of this.previous.values()) {
       if (stale.controlTarget || stale.status !== "stopped" && !stale.paused)

@@ -302,4 +302,14 @@ test("The debate button says why no debate started, and only an accepted request
   assert.equal(retried.status, 200);
   assert.deepEqual((retried.body as FeedArenaConfigResponse).burstPosts.map(post => post.id).sort(), posts);
   assert.equal(await speed(), "fast");
+
+  const { effectGate } = host.authority;
+  t.mock.method(effectGate, "acquireEffect", async (...permit: Parameters<typeof effectGate.acquireEffect>) => {
+    t.mock.restoreAll();
+    await host.halt.engage({ scope: "host" }, { requestId: randomUUID(), reason: "The owner stops the lists" }, { deviceId: "owner", label: "Owner" });
+    return effectGate.acquireEffect(...permit);
+  });
+  const halted = await arena({ requestId: randomUUID(), triggerBurst: true });
+  assert.equal(halted.status, 200);
+  assert.deepEqual([halted.body.engine.runtime, halted.body.engine.haltReason, halted.body.burstPosts], ["halted", "The owner stops the lists", []]);
 });

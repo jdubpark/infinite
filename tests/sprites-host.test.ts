@@ -10,12 +10,14 @@ import test, { type TestContext } from "node:test";
 import { Notifier } from "../packages/host/src/notifier.js";
 import { PushStore, type PushMessage } from "../packages/host/src/push.js";
 import { SpriteAlertFeed } from "../packages/host/src/sprites/alerts.js";
-import { HttpSpritesApi } from "../packages/host/src/sprites/api.js";
+import { HttpSpritesApi, retrySprite, retrySpriteRead, SpritesHttpError } from "../packages/host/src/sprites/api.js";
 import { SpriteBudget, sealedSpendFloor } from "../packages/host/src/sprites/budget.js";
 import { spritesConfigSchema } from "../packages/host/src/sprites/config.js";
 import { SpriteLedger } from "../packages/host/src/sprites/ledger.js";
 import { SpriteSweep } from "../packages/host/src/sprites/sweep.js";
-import type { SpriteHoldCause, SpriteOwner } from "../packages/host/src/sprites/types.js";
+import {
+  matchesSpriteUsageRef, summarizeSpriteUsage, type SpriteHoldCause, type SpriteOwner,
+} from "../packages/host/src/sprites/types.js";
 
 const initial = Date.UTC(2026, 10, 14, 12);
 const iso = (at: number) => new Date(at).toISOString();
@@ -302,6 +304,210 @@ test("a partial Sprite breakdown preserves bucket identities and a new budget ho
   assert.equal(messages.length, 1);
   assert.equal(messages[0].title, "Sprite launches paused");
   assert.match(messages[0].body, /monthly Sprite budget.*Running Sprites keep running/);
+});
+
+test("budget refresh retries transient 502 and 504 usage errors, keeps write retries off 502/504, and aborts active retry backoff on close", async t => {
+  const { config, ledger, now } = fixture(t);
+  let attempts = 0;
+  let phase: "recover" | "cancel" = "recover";
+  const api = await serve(t, (_req, res, url) => {
+    attempts += 1;
+    const { start, end } = Object.fromEntries(url.searchParams);
+    if (phase === "recover") {
+      if (attempts === 1) { res.writeHead(502).end(); return; }
+      if (attempts === 2) { res.writeHead(504).end(); return; }
+      res.end(JSON.stringify({ start, end, interval: null, partial: false, usage: [{ ...usageBucket, start, end, cpu_time_sec: 0 }] }));
+      return;
+    }
+    res.writeHead(502).end();
+  });
+  const gate = new SpriteBudget(config, ledger, api, now);
+  await gate.refresh();
+  assert.equal(attempts, 3);
+  assert.deepEqual(gate.admit(owner), { admitted: true });
+  assert.equal(gate.status().monthToDateUsd, 11);
+
+  let writeAttempts = 0;
+  await assert.rejects(
+    retrySprite(async () => {
+      writeAttempts += 1;
+      throw new SpritesHttpError("exec", 502);
+    }),
+    /HTTP 502/,
+  );
+  assert.equal(writeAttempts, 1);
+
+  let readAttempts = 0;
+  const readValue = await retrySpriteRead(async () => {
+    readAttempts += 1;
+    if (readAttempts === 1) throw new SpritesHttpError("get", 504);
+    return "ok";
+  });
+  assert.equal(readValue, "ok");
+  assert.equal(readAttempts, 2);
+
+  phase = "cancel";
+  const beforeCancel = attempts;
+  let usageRejected = false;
+  const closingApi = new Proxy(api, {
+    get(target, prop, receiver) {
+      if (prop !== "usage") return Reflect.get(target, prop, receiver);
+      return async (input: Parameters<HttpSpritesApi["usage"]>[0]) => {
+        try {
+          return await target.usage(input);
+        } catch (error) {
+          usageRejected = true;
+          setImmediate(() => closing.close());
+          throw error;
+        }
+      };
+    },
+  });
+  const closing = new SpriteBudget(config, ledger, closingApi, now);
+  await closing.refresh();
+  assert.equal(usageRejected, true);
+  assert.equal(attempts - beforeCancel, 1);
+  assert.equal(closing.status().hold?.cause, "unmeasured");
+
+  await closing.refresh();
+  assert.equal(attempts - beforeCancel, 1);
+});
+
+test("usage parsing preserves nullable recorded and suspend fields and requires complete per-Sprite responses to settle", async t => {
+  const windowStart = "2027-01-01T07:48:10.296Z";
+  const windowEnd = "2027-01-01T07:58:10.652Z";
+  const seenPaths: string[] = [];
+  const api = await serve(t, (_req, res, url) => {
+    seenPaths.push(url.pathname);
+    const { start, end } = Object.fromEntries(url.searchParams);
+    if (url.pathname === "/v1/usage/inf-p0-m-suspended") {
+      res.end(JSON.stringify({
+        start,
+        end,
+        interval: null,
+        partial: false,
+        usage: [{
+          start,
+          end,
+          sprite_ref: "default/inf-p0-m-suspended",
+          last_recorded_at: "2027-01-01T07:58:07.064Z",
+          cpu_time_sec: 0,
+          reserved_memory_byte_sec: 0,
+          hot_storage_byte_sec: 0,
+          storage_byte_sec: 127454378.088,
+          suspend_storage_byte_sec: 0,
+        }],
+      }));
+      return;
+    }
+    if (url.pathname === "/v1/usage/inf-p0-m-control") {
+      res.end(JSON.stringify({
+        start,
+        end,
+        interval: null,
+        partial: false,
+        usage: [{
+          start,
+          end,
+          sprite_ref: "default/inf-p0-m-control",
+          last_recorded_at: "2027-01-01T07:58:09.928Z",
+          cpu_time_sec: 2.5,
+          reserved_memory_byte_sec: 339149890486.272,
+          hot_storage_byte_sec: 119453433.676,
+          storage_byte_sec: 179754722.34,
+          suspend_storage_byte_sec: null,
+          image_storage_byte_sec: null,
+        }],
+      }));
+      return;
+    }
+    res.end(JSON.stringify({
+      start,
+      end,
+      interval: null,
+      partial: true,
+      usage: [
+        {
+          start,
+          end,
+          sprite_ref: "default/inf-p0-m-suspended",
+          last_recorded_at: "2027-01-01T07:58:07.064Z",
+          cpu_time_sec: 0,
+          reserved_memory_byte_sec: 0,
+          hot_storage_byte_sec: 0,
+          storage_byte_sec: 127454378.088,
+          suspend_storage_byte_sec: 0,
+        },
+        {
+          start,
+          end,
+          sprite_ref: "default/inf-p0-m-unrecorded",
+          last_recorded_at: null,
+          cpu_time_sec: 0,
+          reserved_memory_byte_sec: 0,
+          hot_storage_byte_sec: 0,
+          storage_byte_sec: 0,
+          suspend_storage_byte_sec: 42,
+        },
+      ],
+    }));
+  });
+
+  await assert.rejects(
+    api.usage({ start: windowStart, end: windowEnd, sprite: "inf-p0-m-suspended", groupBySprite: true }),
+    /Cannot combine sprite filter with groupBySprite/,
+  );
+
+  const singleSuspended = await api.usage({ start: windowStart, end: windowEnd, sprite: "inf-p0-m-suspended" });
+  const singleControl = await api.usage({ start: windowStart, end: windowEnd, sprite: "inf-p0-m-control" });
+  const orgPartial = await api.usage({ start: windowStart, end: windowEnd, groupBySprite: true });
+  assert.deepEqual(seenPaths, ["/v1/usage/inf-p0-m-suspended", "/v1/usage/inf-p0-m-control", "/v1/usage"]);
+
+  assert.equal(singleSuspended.partial, false);
+  assert.equal(singleSuspended.buckets[0].lastRecordedAt, "2027-01-01T07:58:07.064Z");
+  assert.equal(singleSuspended.buckets[0].suspendStorageByteSec, 0);
+  assert.equal(singleControl.buckets[0].suspendStorageByteSec, undefined);
+  assert.equal(singleControl.buckets[0].imageStorageByteSec, undefined);
+  assert.equal(orgPartial.buckets[1].lastRecordedAt, undefined);
+  assert.equal(orgPartial.buckets[1].suspendStorageByteSec, 42);
+
+  assert.equal(matchesSpriteUsageRef("inf-p0-m-suspended", "inf-p0-m-suspended"), true);
+  assert.equal(matchesSpriteUsageRef("default/inf-p0-m-suspended", "inf-p0-m-suspended"), true);
+  assert.equal(matchesSpriteUsageRef("org/default/inf-p0-m-suspended", "inf-p0-m-suspended"), true);
+  assert.equal(matchesSpriteUsageRef("DEFAULT/INF-P0-M-SUSPENDED", "inf-p0-m-suspended"), true);
+  assert.equal(matchesSpriteUsageRef("default/other-inf-p0-m-suspended", "inf-p0-m-suspended"), false);
+  assert.equal(matchesSpriteUsageRef("/inf-p0-m-suspended", "inf-p0-m-suspended"), false);
+  assert.equal(matchesSpriteUsageRef("default//inf-p0-m-suspended", "inf-p0-m-suspended"), false);
+  assert.equal(matchesSpriteUsageRef(undefined, "inf-p0-m-suspended"), false);
+
+  const suspended = summarizeSpriteUsage(singleSuspended, "inf-p0-m-suspended");
+  assert.equal(suspended.settled, true);
+  assert.equal(suspended.partial, false);
+  assert.equal(suspended.matchedBuckets, 1);
+  assert.equal(suspended.lastRecordedAt, "2027-01-01T07:58:07.064Z");
+  assert.equal(suspended.cpuTimeSec, 0);
+  assert.equal(suspended.reservedMemoryByteSec, 0);
+  assert.equal(suspended.hotStorageByteSec, 0);
+  assert.equal(suspended.suspendStorageByteSec, 0);
+
+  const control = summarizeSpriteUsage(singleControl, "inf-p0-m-control");
+  assert.equal(control.settled, true);
+  assert.equal(control.cpuTimeSec, 2.5);
+  assert.equal(control.suspendStorageByteSec, null);
+
+  const partialEvenIfRecent = summarizeSpriteUsage(orgPartial, "inf-p0-m-suspended");
+  assert.equal(partialEvenIfRecent.settled, false);
+  assert.equal(partialEvenIfRecent.partial, true);
+
+  const partialNumericSuspend = summarizeSpriteUsage(orgPartial, "inf-p0-m-unrecorded");
+  assert.equal(partialNumericSuspend.settled, false);
+  assert.equal(partialNumericSuspend.lastRecordedAt, null);
+  assert.equal(partialNumericSuspend.suspendStorageByteSec, 42);
+
+  const missingComplete = summarizeSpriteUsage({ ...singleSuspended, buckets: [] }, "inf-p0-m-missing");
+  assert.equal(missingComplete.settled, false);
+  assert.equal(missingComplete.matchedBuckets, 0);
+  assert.equal(missingComplete.suspendStorageByteSec, null);
 });
 
 test("the Antigravity token command needs an absolute path and both Antigravity connectors, and connectors stay distinct", () => {

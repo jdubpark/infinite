@@ -179,10 +179,12 @@ export interface SpriteUpdate {
 
 export interface SpriteUsageBucket {
   spriteRef?: string;
+  lastRecordedAt?: string;
   cpuTimeSec: number;
   reservedMemoryByteSec: number;
   hotStorageByteSec: number;
   storageByteSec: number;
+  suspendStorageByteSec?: number;
   imageStorageByteSec?: number;
 }
 
@@ -191,6 +193,68 @@ export interface SpriteUsageReport {
   end: string;
   partial: boolean;
   buckets: SpriteUsageBucket[];
+}
+
+export interface SpriteUsageSummary {
+  start: string;
+  end: string;
+  partial: boolean;
+  settled: boolean;
+  lastRecordedAt: string | null;
+  matchedBuckets: number;
+  cpuTimeSec: number;
+  reservedMemoryByteSec: number;
+  hotStorageByteSec: number;
+  storageByteSec: number;
+  suspendStorageByteSec: number | null;
+}
+
+export function matchesSpriteUsageRef(spriteRef: string | undefined, spriteName: string): boolean {
+  if (!spriteRef || !spriteName) return false;
+  const target = spriteName.toLowerCase();
+  const ref = spriteRef.toLowerCase();
+  if (ref === target) return true;
+  const parts = ref.split("/");
+  return parts.length >= 2 && parts.every(part => part.length > 0) && parts.at(-1) === target;
+}
+
+export function summarizeSpriteUsage(report: SpriteUsageReport, spriteName: string): SpriteUsageSummary {
+  const matching = report.buckets.filter(bucket => matchesSpriteUsageRef(bucket.spriteRef, spriteName));
+  let latestRecordedMs = Number.NEGATIVE_INFINITY;
+  let lastRecordedAt: string | null = null;
+  let cpuTimeSec = 0;
+  let reservedMemoryByteSec = 0;
+  let hotStorageByteSec = 0;
+  let storageByteSec = 0;
+  let suspendStorageByteSec: number | null = matching.length > 0 ? 0 : null;
+  for (const bucket of matching) {
+    cpuTimeSec += bucket.cpuTimeSec;
+    reservedMemoryByteSec += bucket.reservedMemoryByteSec;
+    hotStorageByteSec += bucket.hotStorageByteSec;
+    storageByteSec += bucket.storageByteSec;
+    if (bucket.suspendStorageByteSec === undefined) suspendStorageByteSec = null;
+    else if (suspendStorageByteSec !== null) suspendStorageByteSec += bucket.suspendStorageByteSec;
+    if (bucket.lastRecordedAt !== undefined) {
+      const parsed = Date.parse(bucket.lastRecordedAt);
+      if (Number.isFinite(parsed) && parsed > latestRecordedMs) {
+        latestRecordedMs = parsed;
+        lastRecordedAt = bucket.lastRecordedAt;
+      }
+    }
+  }
+  return {
+    start: report.start,
+    end: report.end,
+    partial: report.partial,
+    settled: !report.partial && matching.length > 0,
+    lastRecordedAt,
+    matchedBuckets: matching.length,
+    cpuTimeSec,
+    reservedMemoryByteSec,
+    hotStorageByteSec,
+    storageByteSec,
+    suspendStorageByteSec,
+  };
 }
 
 export class SpritesHttpError extends Error {
@@ -231,7 +295,7 @@ export interface SpritesApi {
   stopSprite(name: string, options?: { cold: true }, signal?: AbortSignal): Promise<void>;
   deleteSprite(name: string): Promise<void>;
   setConnectorToken(connectorId: string, accessToken: string): Promise<void>;
-  usage(input: { start: string; end?: string; groupBySprite?: boolean }): Promise<SpriteUsageReport>;
+  usage(input: { start: string; end?: string; sprite?: string; groupBySprite?: boolean; signal?: AbortSignal }): Promise<SpriteUsageReport>;
 }
 
 export type SpriteHoldCause = "count" | "budget" | "unmeasured" | "idle-policy";

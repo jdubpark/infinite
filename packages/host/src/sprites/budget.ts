@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { unsealWith, writeSealed } from "../vault.js";
+import { retrySpriteRead } from "./api.js";
 import type { SpritesConfig } from "./config.js";
 import type { SpriteIdleBreaker } from "./idle-breaker.js";
 import type { SpriteLedger } from "./ledger.js";
@@ -58,6 +59,7 @@ export class SpriteBudget implements SpriteGate {
   private requested = 0;
   private applied = 0;
   private floor?: SpendFloor;
+  private abort = new AbortController();
 
   private readonly idleBreaker?: Pick<SpriteIdleBreaker, "isTripped" | "state">;
 
@@ -75,6 +77,7 @@ export class SpriteBudget implements SpriteGate {
 
   start() {
     if (this.timer) return;
+    if (this.abort.signal.aborted) this.abort = new AbortController();
     void this.refresh();
     this.timer = setInterval(() => void this.refresh(), refreshMs);
     this.timer.unref();
@@ -83,21 +86,23 @@ export class SpriteBudget implements SpriteGate {
   close() {
     clearInterval(this.timer);
     this.timer = undefined;
+    this.abort.abort();
   }
 
-  async refresh() {
+  async refresh(signal?: AbortSignal) {
     const at = this.now();
     const start = new Date(monthStart(at)).toISOString();
     const end = new Date(at).toISOString();
     const request = ++this.requested;
+    const effectiveSignal = signal ? AbortSignal.any([this.abort.signal, signal]) : this.abort.signal;
     try {
-      const report = await this.api.usage({ start, end });
+      const report = await retrySpriteRead(() => this.api.usage({ start, end, signal: effectiveSignal }), effectiveSignal);
       const rates = this.config.pricing;
       const usd = report.buckets.reduce((sum, bucket) => sum + bucket.cpuTimeSec / 3600 * rates.cpuPerHour
         + (bucket.reservedMemoryByteSec * rates.ramPerGibHour
           + bucket.hotStorageByteSec * rates.hotStoragePerGibHour
           + bucket.storageByteSec * rates.coldStoragePerGibHour) / gibHour, 0);
-      if (request < this.applied) return;
+      if (effectiveSignal.aborted || request < this.applied) return;
       this.applied = request;
       if (!(report.partial && report.buckets.length === 0)) {
         const month = monthStart(at);

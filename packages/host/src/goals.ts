@@ -520,9 +520,8 @@ export class GoalService {
     if (["ready-for-review", "merged", "no-change", "blocked", "cancelled"].includes(team.status)) cycle.finishedAt ??= now();
     stored.goal.memberCount = stored.goal.cycles.reduce((sum, value) => sum + value.memberCount, 0) + (stored.goal.foldedMembers ?? 0);
   }
-  private limitWaits({ activeTeamId, deadlineAt }: ProductGoal) {
-    return activeTeamId !== undefined && Date.now() >= Date.parse(deadlineAt) && this.teams.hasDeliveryAttempt(activeTeamId);
-  }
+  private deliveryOpen({ activeTeamId }: ProductGoal) { return activeTeamId !== undefined && this.teams.hasDeliveryAttempt(activeTeamId); }
+  private limitWaits(goal: ProductGoal) { return Date.now() >= Date.parse(goal.deadlineAt) && this.deliveryOpen(goal); }
   private limitRefusal(goal: ProductGoal) {
     if ((goal.standing || Date.now() < Date.parse(goal.deadlineAt)) && !this.limitWaits(goal)) return undefined;
     return `This goal's time limit has expired. Extend it with \`infinite goal extend ${goal.id} MINUTES\`, then resume it.`;
@@ -644,9 +643,9 @@ export class GoalService {
         }
       }
     }
-    const teamDecides = this.limitWaits(goal) || ["running", "needs-input"].includes(goal.status) && this.teamExtendable(stored);
+    const teamDecides = ["running", "needs-input"].includes(goal.status) && this.teamExtendable(stored);
     if (goal.standing) this.stopExpiredCycle(stored, teamDecides);
-    else if (["running", "needs-input", "paused"].includes(goal.status) && Date.now() >= Date.parse(goal.deadlineAt) && !teamDecides) {
+    else if (["running", "needs-input", "paused"].includes(goal.status) && Date.now() >= Date.parse(goal.deadlineAt) && !teamDecides && !this.deliveryOpen(goal)) {
       goal.status = "limit-reached"; goal.stopReason = "deadline"; goal.deadlineContinuation = true; goal.reason = timeLimitReason;
       this.setControl(stored, "cancel"); this.event(stored, goal.reason); this.save(stored);
     }
@@ -876,7 +875,7 @@ export class GoalService {
   }
   private stopExpiredCycle(stored: Stored, teamDecides: boolean) {
     const goal = stored.goal;
-    if (!goal.activeTeamId || teamDecides || !["running", "needs-input", "paused"].includes(goal.status) || Date.now() < Date.parse(goal.deadlineAt)) return;
+    if (!goal.activeTeamId || teamDecides || !["running", "needs-input", "paused"].includes(goal.status) || Date.now() < Date.parse(goal.deadlineAt) || this.deliveryOpen(goal)) return;
     const cycle = goal.cycles.find(value => value.teamId === goal.activeTeamId);
     if (!cycle || cycle.deadlineStop) return;
     this.setControl(stored, "cancel");

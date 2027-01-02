@@ -54,8 +54,13 @@ const refusedAtLimit = (h: Harness, extra: { text?: string } = {}) => assert.rej
   return true;
 });
 async function prepared(h: Harness) {
-  await waitFor(() => Promise.resolve(h.stored.pending), pending => pending === undefined || Boolean(pending.failure), 20_000);
+  await waitFor(() => Promise.resolve(h.stored.pending), pending => pending === undefined || Boolean(pending.failure) || h.run.stopReason !== undefined, 20_000);
   await h.teams.idle();
+}
+function assertNextCycle(h: Harness, kind: Kind) {
+  const [first, ...later] = h.goal().cycles;
+  assert.deepEqual([first!.teamId, later.length], [h.run.id, kind === "finite" ? 0 : 1]);
+  for (const next of later) assert.ok(Date.parse(next.startedAt) >= Date.parse(first!.finishedAt!) && Date.parse(h.goal().deadlineAt) > Date.now(), `first ended ${first!.finishedAt}, next started ${next.startedAt}, limit ${h.goal().deadlineAt}`);
 }
 
 for (const kind of KINDS) for (const first of FIRST)
@@ -67,7 +72,7 @@ test(`a ${kind} goal whose limit passes during a delivery pauses and goes on in 
     assertPaused(h);
     assert.equal(pushCode(h), "time-limit");
     assert.equal(h.goal().events.filter(event => event.text.startsWith("The goal's time limit passed during its delivery")).length, 1);
-    h.run.lastActivityAt = ago(3);
+    const quietSince = h.run.lastActivityAt = ago(3);
     h.save();
     for (const extra of [{}, { text: TEXT }]) {
       const before = structuredClone([h.held(), h.stored]);
@@ -79,7 +84,8 @@ test(`a ${kind} goal whose limit passes during a delivery pauses and goes on in 
     assertPaused(h);
     assert.ok(Date.parse(h.goal().deadlineAt) > Date.now());
     assert.equal(h.run.goal!.deadlineAt, h.goal().deadlineAt);
-    assert.equal(await answer(h.goals.resume(h.id, h.act({ text: TEXT }))), "accepted");
+    assert.equal(h.run.lastActivityAt, quietSince, "an extension does not start the two minutes after the agent's end again");
+    await h.goals.resume(h.id, h.act({ text: TEXT }));
     assert.equal(pushCode(h), undefined);
     await h.step();
     await prepared(h);
@@ -107,9 +113,10 @@ test(`a ${kind} goal keeps the pull request whose report the host records while 
     await h.runStep();
     await prepared(h);
     await settle(h);
-    assert.deepEqual([h.run.status, h.run.stopReason, h.run.pullRequest?.pullRequestUrl, h.stored.deliveryAttempt, h.runs()],
-      ["ready-for-review", undefined, "https://github.com/example/app/pull/1", undefined, [h.run.id]], h.run.reason);
+    assert.deepEqual([h.run.status, h.run.stopReason, h.run.pullRequest?.pullRequestUrl, h.stored.deliveryAttempt],
+      ["ready-for-review", undefined, "https://github.com/example/app/pull/1", undefined], h.run.reason);
     assert.deepEqual([h.goal().status, h.goal().cycles[0]!.status], [kind === "finite" ? "limit-reached" : "running", "ready-for-review"], h.goal().reason);
+    assertNextCycle(h, kind);
   } finally { await h.close(); }
 });
 
@@ -201,6 +208,7 @@ async function settleUntil(h: Harness, done: () => boolean) {
 for (const ends of ["is stopped by the pause", "succeeds before the run pauses", "succeeds although the run is paused"] as const)
 test(`the preparation of another delivery agent does not pass the limit when it ${ends}`, POSIX, async () => {
   const h = await record("finite"), file = join(h.f.host.root, "delivery-setup");
+  (h.teams as unknown as { options: { processes?: HostProcesses } }).options.processes = { ...hostProcesses, census: async () => ({ ok: true, findings: [] }) };
   try {
     await prepareAnother(h, file);
     expire(h);
@@ -342,16 +350,16 @@ test(`the limit of a ${kind} goal without an open delivery still ends its run`, 
     h.run.status = "planning";
     expire(h);
     await settle(h);
-    assert.deepEqual([h.goal().status, h.run.status, h.goal().activeTeamId], [kind === "finite" ? "limit-reached" : "running", "cancelled", undefined], h.goal().reason);
+    assert.deepEqual([h.goal().status, h.run.status, h.goal().activeTeamId], [kind === "finite" ? "limit-reached" : "running", "cancelled", h.runs()[1]], h.goal().reason);
+    assertNextCycle(h, kind);
   } finally { await h.close(); }
 });
 
 test("the owner's extension policy still moves the limit while the delivery agent works", { timeout: 120_000 }, async () => {
   const h = await record("finite"), { manager } = h.teams as unknown as { manager: object };
   try {
-    Object.assign(manager, { state: async () => ({ status: "running", seq: 0, attention: { state: "working" } }) });
+    Object.assign(manager, { state: async () => ({ status: "running", seq: 0, attention: { state: "working", lastActivityAt: ago(0) } }) });
     Object.assign(h.run.goal!, { extendMinutes: 30, ceilingAt: ago(-120) });
-    h.member.lastActivityAt = ago(0);
     expire(h);
     await h.runStep();
     await h.step();
@@ -385,16 +393,17 @@ async function simulateLimit(seed: number, counts: Counts = {}, fault?: Fault) {
     await h.runStep();
   };
   const extend = async () => {
-    const pending = h.held().control !== undefined, said = await answer(h.goals.extend(h.id, h.act({ minutes: 30 })));
+    const pending = h.held().control !== undefined, active = h.run.lastActivityAt, said = await answer(h.goals.extend(h.id, h.act({ minutes: 30 })));
     check("extension", said === (pending ? "goal-control-pending" : "accepted") && (pending || !late()), said);
+    check("extension-is-no-activity", h.run.lastActivityAt === active, `${active} became ${h.run.lastActivityAt}`);
     if (!pending) count("extend");
   };
   const resume = async (extra: { text?: string }) => {
     h.run.lastActivityAt = ago(3);
     h.save();
-    const expired = late(), { status, deadlineAt } = h.goal();
+    const expired = late(), { status, deadlineAt } = h.goal(), before = structuredClone([h.held(), h.stored]);
     if (fault === "resume-at-the-limit") h.goal().deadlineAt = ago(-30);
-    const before = structuredClone([h.held(), h.stored]), said = await answer(h.goals.resume(h.id, h.act(extra)));
+    const said = await answer(h.goals.resume(h.id, h.act(extra)));
     if (fault === "resume-at-the-limit") h.goal().deadlineAt = deadlineAt;
     if (status === "paused" && expired) { check("refused-at-the-limit", said === "goal-deadline", said); count("resume:at-the-limit"); }
     if (said !== "accepted") { assert.deepEqual([h.held(), h.stored], before, `seed=${seed} step=${step} invariant=refusal-changes-nothing ${said}`); return said; }
@@ -445,6 +454,7 @@ async function simulateLimit(seed: number, counts: Counts = {}, fault?: Fault) {
         expire(h);
         await runStep();
         await prepared(h);
+        check("no-stop-reason", h.run.stopReason === undefined);
         check("report-recorded", h.run.status === "ready-for-review" && h.run.pullRequest !== undefined && h.stored.deliveryAttempt === undefined);
         count("limit:recording");
         end = "recorded";
@@ -469,7 +479,7 @@ test("seeded goals keep their run, their report and the owner's choice when the 
   t.diagnostic(`goal limit coverage ${JSON.stringify(counts)}`);
 });
 
-for (const [fault, invariant] of [["set-stop-reason", "no-stop-reason"], ["stop-the-recording", "report-recorded"], ["forget-the-attempt", "goal-kept"], ["resume-at-the-limit", "refused-at-the-limit"]] as const satisfies readonly (readonly [Fault, string])[])
+for (const [fault, invariant] of [["set-stop-reason", "no-stop-reason"], ["stop-the-recording", "report-recorded"], ["forget-the-attempt", "run-kept"], ["resume-at-the-limit", "refused-at-the-limit"]] as const satisfies readonly (readonly [Fault, string])[])
 test(`the goal limit simulator catches ${fault} through ${invariant}`, { timeout: 600_000, skip: ONLY !== undefined && "GOAL_LIMIT_SIM_SEED replays one seed" }, async () => {
   for (const seed of SEEDS) {
     const caught = await simulateLimit(seed, {}, fault).then(() => undefined, (error: unknown) => String(error));

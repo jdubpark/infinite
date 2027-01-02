@@ -125,6 +125,32 @@ test(`a run whose Linear issue was closed and reopened, ${operation ? "with" : "
   } finally { await h.close(); }
 });
 
+test("a paused run whose Linear issue is closed is blocked again on every pass", { timeout: 90_000 }, async (t: TestContext) => {
+  const h = await planning(), { linear, teams, stored } = h, inside = deliveryInternals(teams), { save } = inside;
+  let saves = 0;
+  try {
+    assert.equal(await outcome(teams.pause(stored.run.id, act(stored.run))), "accepted");
+    await passes(teams, stored, 2);
+    assert.deepEqual([stored.run.status, stored.halt], ["paused", undefined], JSON.stringify(shown(stored)));
+    inside.save = record => { saves++; save.call(teams, record); };
+    const watch = async () => {
+      const from = stored.run.events.length;
+      saves = 0;
+      await new Promise(resolve => setTimeout(resolve, 5_000));
+      return { entries: stored.run.events.slice(from).map(event => event.text), saves, ...shown(stored) };
+    };
+    teams.start();
+    const open = await watch();
+    await linear.move("completed");
+    await until(() => stored.run.linear?.status, status => status === "blocked", "the run's view of the closed issue", 10_000);
+    const closed = await watch(), repeated = closed.entries.filter(text => text === CLOSED).length;
+    t.diagnostic(JSON.stringify({ seconds: 5, open: { ...open, entries: open.entries.length }, closed: { ...closed, entries: closed.entries.length, repeated } }));
+    assert.deepEqual([open.status, open.entries], ["paused", []], "control: nothing is written while the issue is open");
+    assert.deepEqual([closed.status, closed.blockCode, closed.reason], ["paused", "linear-issue-changed", CLOSED]);
+    assert.ok(repeated >= 5, `${repeated} entries in 5 seconds`);
+  } finally { await h.close(); }
+});
+
 for (const closes of [false, true])
 test(`a delivery agent reports its merge ${closes ? "after Linear closed the issue" : "while the issue is open (control)"}`, { timeout: 120_000 }, async (t: TestContext) => {
   const h = await deliveryRecord("merge", undefined, undefined, { reviewLineage: true }), { config } = h.f.host;

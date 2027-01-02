@@ -130,7 +130,7 @@ export class TeamViews {
     const run = stored.run;
     const trackingReason = linear && held
       ? { reason: `New work waits for Linear tracking: ${linear.reason ?? "Linear has not confirmed current requirements."}` }
-      : {};
+      : run.status === "paused" && linear?.status === "blocked" ? { reason: [...new Set([run.reason, linear.reason])].filter(Boolean).join(" ") } : {};
     const resumable = this.canResume(stored, linear?.status);
     const continuable = this.canContinue(stored, linear?.status);
     const withUsage = teamUsage(run.members, run.provider, this.host.usage);

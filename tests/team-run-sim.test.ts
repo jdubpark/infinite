@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { TeamRun } from "../packages/host/src/team-types.js";
-import type { TeamService } from "../packages/host/src/teams.js";
+import { TeamError, type TeamService } from "../packages/host/src/teams.js";
 import type { Counts } from "./outcome-sim-script.js";
-import { simulate, type Variant, Violation } from "./fixtures/team-run-sim.js";
+import { CLOSED_ISSUE, simulate, type Variant, Violation } from "./fixtures/team-run-sim.js";
 import { registerGoalPlanSimulator } from "./fixtures/goal-plan-sim.js";
 import { registerPreparationSimulator } from "./fixtures/preparation-sim.js";
 import "./fixtures/delivery-review-sim.js";
@@ -53,11 +53,11 @@ test("team run requests keep their invariants across host stops", async t => {
   }
 });
 
-for (const [start, floors] of [["refused", { "kept:goal": 50, "kept:mission": 35 }], ["failed", { "kept:goal": 100, "kept:mission": 100, "pass:after-halt": 100 }]] as const)
-test(`restarts and passes leave the blocked run of a goal or a mission as it was (${start})`, async t => {
+for (const [start, floors] of [["refused", { "kept:goal": 50, "kept:mission": 35 }], ["failed", { "kept:goal": 100, "kept:mission": 100, "pass:after-halt": 100 }], ["held", { "kept:pause": 50, "kept:pause:again": 200, "cut:pass": 10 }]] as const)
+test(`restarts and passes keep the reason of a blocked or paused run (${start})`, async t => {
   const counts: Counts = {}, violation = await sweep(SEEDS, counts, { start });
   if (violation) throw violation;
-  t.diagnostic(`blocked runs with an owner: ${JSON.stringify(Object.fromEntries(sortedCounts(counts)))}`);
+  t.diagnostic(`stopped runs that keep their reason: ${JSON.stringify(Object.fromEntries(sortedCounts(counts)))}`);
   if (DEFAULT_CORPUS) for (const [name, floor] of Object.entries(floors)) assert.ok((counts[name] ?? 0) >= floor, `${name} ran ${counts[name] ?? 0} times, under its floor of ${floor}`);
 });
 
@@ -201,6 +201,16 @@ const MUTATIONS: readonly Mutation[] = [
         if (!stored.halt) withoutOwner(stored, () => host.block(stored, new Error("The record could not be saved.")));
         await step(stored);
       };
+    } } },
+  { name: "a pass blocks a paused run for its closed Linear issue (INF-814)", invariant: "I11", kind: "source",
+    variant: { start: "held", patch: service => {
+      const host = internals(service), step = host.step.bind(host);
+      host.step = async stored => { host.block(stored, new TeamError(409, "linear-issue-changed", CLOSED_ISSUE)); await step(stored); };
+    } } },
+  { name: "a pass records the closed Linear issue of a paused run again (INF-814)", invariant: "I11", kind: "source",
+    variant: { start: "held", patch: service => {
+      const host = internals(service), step = host.step.bind(host);
+      host.step = async stored => { await step(stored); host.event(stored, CLOSED_ISSUE); forceSave(host, stored); };
     } } },
 ];
 

@@ -189,7 +189,9 @@ export class TeamStepper {
       const tracking = this.host.linear?.updateTeam(run, run.linearTracking === true) ?? run.linear;
       if (JSON.stringify(run.linear) !== JSON.stringify(tracking)) { run.linear = tracking; this.host.save(stored); }
       if (tracking?.status === "blocked" && !stored.halt && !["cancelled", "blocked", "ready-for-review", "merged", "no-change"].includes(run.status)) {
-        this.host.block(stored, new TeamError(409, "linear-issue-changed", tracking.reason ?? "The Linear issue no longer permits this work. Review its requirements before starting another team."));
+        const refused = new TeamError(409, "linear-issue-changed", tracking.reason ?? "The Linear issue no longer permits this work. Review its requirements before starting another team.");
+        if (run.status !== "paused") this.host.block(stored, refused);
+        else if (!run.events.some(event => event.text === refused.message)) { this.host.event(stored, refused.message); this.host.save(stored); }
       }
       const trackingReady = !tracking || tracking.status === "synced";
       const budget = run.goal ?? run.handoff;

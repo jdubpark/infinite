@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { interruptedOperationReason } from "../packages/host/src/team-recovery.js";
 import type { TeamRun } from "../packages/host/src/team-types.js";
 import { TeamError, type TeamService } from "../packages/host/src/teams.js";
 import type { Counts } from "./outcome-sim-script.js";
@@ -53,7 +54,7 @@ test("team run requests keep their invariants across host stops", async t => {
   }
 });
 
-for (const [start, floors] of [["refused", { "kept:goal": 50, "kept:mission": 35 }], ["failed", { "kept:goal": 100, "kept:mission": 100, "pass:after-halt": 100 }], ["held", { "kept:pause": 50, "kept:pause:again": 200, "cut:pass": 10 }]] as const)
+for (const [start, floors] of [["refused", { "kept:goal": 50, "kept:mission": 35 }], ["failed", { "kept:goal": 100, "kept:mission": 100, "pass:after-halt": 100 }], ["closed", { "kept:closed issue": 200, "pass:after-halt": 100 }], ["held", { "kept:pause": 50, "kept:pause:again": 200, "cut:pass": 10 }]] as const)
 test(`restarts and passes keep the reason of a blocked or paused run (${start})`, async t => {
   const counts: Counts = {}, violation = await sweep(SEEDS, counts, { start });
   if (violation) throw violation;
@@ -211,6 +212,22 @@ const MUTATIONS: readonly Mutation[] = [
     variant: { start: "held", patch: service => {
       const host = internals(service), step = host.step.bind(host);
       host.step = async stored => { await step(stored); host.event(stored, CLOSED_ISSUE); forceSave(host, stored); };
+    } } },
+  { name: "a pass after the halt blocks the run again without asking for its closed Linear issue (INF-811)", invariant: "I12", kind: "source",
+    variant: { start: "closed", patch: service => {
+      const host = internals(service), step = host.step.bind(host);
+      host.step = async stored => {
+        if (!stored.halt) { stored.run.blockCode = undefined; host.block(stored, new Error("The record could not be saved.")); }
+        await step(stored);
+      };
+    } } },
+  { name: "a start gives a run with a closed Linear issue the reason of its interrupted operation (INF-811)", invariant: "I12", kind: "source",
+    variant: { start: "closed", patch: service => {
+      const host = internals(service);
+      for (const stored of host.records.values()) {
+        Object.assign(stored.run, { reason: interruptedOperationReason, blockCode: undefined });
+        forceSave(host, stored);
+      }
     } } },
 ];
 

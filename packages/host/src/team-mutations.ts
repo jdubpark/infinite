@@ -20,6 +20,13 @@ import { SealedDirectorySyncError } from "./vault.js";
 export const heldWaiting = (stored: Stored) => heldStage(stored) !== undefined;
 export const runtimeUnavailableReason = "An agent runtime is unavailable; the team is waiting for confirmed state.";
 
+function linearRefusal({ run, checkHead }: Stored) {
+  const { publication, headCommit } = run, passed = checkHead === headCommit && run.review?.verdict === "approved";
+  const refusal = `${run.linear?.reason ?? "The Linear issue no longer permits this work."} This run takes no further work, also when the issue is open again. Start a new run to continue the work.`;
+  if (!publication?.commit || publication.commit !== headCommit) return refusal;
+  return `${refusal} The recorded work is on branch ${publication.branch} of ${publication.repository}.${passed ? "" : " It has not passed both this run's checks and its review."}`;
+}
+
 export type MutationsHost = Pick<TeamKernel, "commands" | "manager" | "config" | "closed" | "save" | "event" | "record" | "enqueue" | "assertBudget" | "block"> & {
   readonly diag: Pick<TeamDiagnostics, "warnUnexpected">;
   readonly fence: Pick<CommandFence, "recent" | "check" | "lift">;
@@ -53,6 +60,7 @@ export class TeamMutations {
       if (this.host.replay(stored, "steer", body)) return this.host.view(stored);
       assertTeamExecutionIdentity(this.host.config, stored.run);
       if (stored.deliveryAttempt || stored.run.deliveryReceipt) throw new TeamError(409, "delivery-reconciliation-required", "Inspect the recorded pull request before starting another run; steering cannot replay a started delivery.");
+      if (stored.run.linear?.status === "blocked") throw new TeamError(409, "linear-issue-changed", linearRefusal(stored));
       this.host.fence.check(stored, taken);
       const pending = stopFenceLifted(stored) ? undefined : stored.pending;
       if (pending && !this.host.commands.has(id)) throw new TeamError(409, "team-reconciliation-required", "This team has an unresolved workspace or verification operation. Inspect its evidence and start a new team rather than replaying uncertain work.");

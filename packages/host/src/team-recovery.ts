@@ -87,6 +87,7 @@ function interruptedGate(run: TeamRun, pending: PendingOperation) {
 export const interruptedOperationReason = "The host restarted during a workspace or verification operation. Inspect the isolated workspace before starting a new team; the operation will not be replayed.";
 export const genericOperationFailureReason = "A team operation failed. Its workspaces and recorded evidence were preserved for inspection.";
 export const endedForOwner = (run: TeamRun) => run.status === "blocked" && Boolean(run.goal || run.missionId);
+export const keepsFirstReason = (run: TeamRun) => endedForOwner(run) || run.status === "blocked" && run.blockCode === "linear-issue-changed";
 export function recoverableOperationFailure(stored: Stored, pending: PendingOperation) {
   const { run } = stored, source = pending.source, failure = pending.failure;
   if (endedForOwner(run) || !source || !failure || !failure.code || !automaticOperationRecoveryCodes.has(failure.code) || pending.kind !== "result" || pending.revision !== run.revision ||

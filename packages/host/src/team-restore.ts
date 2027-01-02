@@ -17,7 +17,7 @@ import { parseReadsState } from "./read-phases.js";
 import { sharedReadBasePath, sharedReadStagingPath } from "./scout-workspace.js";
 import { activeTeamRun, automaticRecoveryLimit, commitId, deliveredAtRevision, livePermissionRecoveryStatuses, teamRunDirectory, terminalPermissionCoordinator, timestamp, type TeamKernel } from "./team-kernel.js";
 import type { TeamDiagnostics } from "./team-diagnostics.js";
-import { automaticOperationRecoveryCodes, endedForOwner, interruptedOperationReason, recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
+import { automaticOperationRecoveryCodes, endedForOwner, interruptedOperationReason, keepsFirstReason, recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
 import { agentQuestionReason, invalidNoChangeReason } from "./team-consumer.js";
 import { automaticRecoveryCodes, completedChecks } from "./team-operations.js";
 import { validVerificationRecovery } from "./team-lifecycle.js";
@@ -399,7 +399,7 @@ export class TeamRestore {
           run.reason ??= COMMAND_STOP_UNCONFIRMED_REASON;
           this.host.event(stored, "The host restarted while a configured command it had stopped may still run. The run keeps its reason and its record of that operation's processes.");
         } else if (pending.kind === "member" && pending.failure?.code === "team-setup-failed") {
-          if (!endedForOwner(run)) run.blockCode = pending.failure.code;
+          if (!keepsFirstReason(run)) run.blockCode = pending.failure.code;
           run.status = "blocked"; stored.halt = "block";
           run.reason ??= pending.failure.reason;
         } else if (resumingRead) {
@@ -445,7 +445,7 @@ export class TeamRestore {
           run.status = "blocked"; stored.halt = "block";
           run.reason ??= verificationRecoveryReason;
           this.host.event(stored, "The host restarted with a completed verification operation. Its rejected evidence and original integration workspace were preserved for review.");
-        } else if (endedForOwner(run)) {
+        } else if (keepsFirstReason(run)) {
           stored.halt = "block";
         } else {
           stored.run.status = "blocked"; stored.halt = "block";

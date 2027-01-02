@@ -103,7 +103,7 @@ function difference(want: Projection, got: Projection): string {
     .map(key => `${key} is ${JSON.stringify(got[key])}, the model has ${JSON.stringify(want[key])}`).join("; ");
 }
 
-type Start = "working" | "paused" | "stalled" | "waiting" | "continuable" | "refused" | "failed" | "held";
+type Start = "working" | "paused" | "stalled" | "waiting" | "continuable" | "refused" | "failed" | "closed" | "held";
 const STARTS: readonly Start[] = ["working", "paused", "stalled", "waiting", "continuable"];
 type Step =
   | { do: "request"; kind: Kind; stale: boolean; stopAt: number; again: boolean; settle: boolean; requestId: string; text?: string; decision: "open" | "unknown" }
@@ -136,7 +136,7 @@ const KIND_WEIGHTS: Record<Start, readonly (readonly [number, Kind])[]> = {
   waiting: [[10, "pause"], [8, "resume"], [4, "cancel"], [10, "steer"], [8, "revoke"], [35, "answer"], [3, "continue"]],
   continuable: [[8, "pause"], [10, "resume"], [4, "cancel"], [8, "steer"], [12, "revoke"], [3, "answer"], [35, "continue"]],
   refused: [[10, "pause"], [10, "resume"], [5, "cancel"], [10, "steer"], [15, "revoke"], [3, "answer"], [5, "continue"]],
-  failed: [], held: [],
+  failed: [], closed: [], held: [],
 };
 
 function script(seed: number, start = STARTS[seed % STARTS.length]!): Script {
@@ -196,20 +196,22 @@ function setup(f: Fixture, s: Script): Model {
       expiresAt: "2099-01-01T00:00:00.000Z", answerRequestId, coordinatorMemberId, status: "approved" }];
   }
   if (s.start === "held") Object.assign(run, { status: "paused", reason: "The owner halted this project.", linearTracking: true, linear: { status: "blocked", reason: CLOSED_ISSUE } } satisfies Partial<TeamRun>);
-  if (s.start === "refused" || s.start === "failed") {
+  const failed = s.start === "failed" || s.start === "closed";
+  if (s.start === "refused" || failed) {
     const policy = { mode: "pr" as const, repository: "example/app", baseBranch: "main" }, head = run.baseCommit;
     f.config.projects[0]!.team = { checks: [], delivery: policy };
     Object.assign(run, { status: "blocked", reason: "The provider refused the publication.", headCommit: head, delivery: policy, lineup: structuredClone(limitLineup),
       review: { verdict: "approved", summary: "Reviewed the head.", revision: 1 } } satisfies Partial<TeamRun>);
-    Object.assign(pm, (s.start === "failed" ? { role: "implementer", report: { kind: "result", summary: "The part is done." } }
+    Object.assign(pm, (failed ? { role: "implementer", report: { kind: "result", summary: "The part is done." } }
       : { role: "delivery", report: { kind: "blocked", summary: "The provider refused the publication." } }) satisfies Partial<TeamRun["members"][number]>);
-    if (s.owner === "mission") run.missionId = decisionId;
+    if (s.start === "closed") Object.assign(run, { linearTracking: true, linear: { status: "blocked", reason: CLOSED_ISSUE }, blockCode: "linear-issue-changed", reason: CLOSED_ISSUE } satisfies Partial<TeamRun>);
+    else if (s.owner === "mission") run.missionId = decisionId;
     else run.goal = { id: decisionId, revision: 1, cycle: 1, successCriteria: "The summary is better.", nonGoals: [], allowedPaths: ["."], evidence: [], previousWork: [], deadlineAt: "2099-01-01T00:00:00.000Z", maxMembers: 24 };
-    f.writeTeam(s.start === "failed" ? { pending: { id: permissionId, kind: "result", revision: 1, failure: { code: "integration-conflict", reason: run.reason, at: run.createdAt },
+    f.writeTeam(failed ? { pending: { id: permissionId, kind: "result", revision: 1, failure: { code: "integration-conflict", reason: "The provider refused the publication.", at: run.createdAt },
       source: { memberId: pm.memberId, role: pm.role, cwd: pm.cwd, baseCommit: pm.baseCommit, headCommit: head, workspace: "member" } } }
       : { checkHead: head, deliveryAttempt: { memberId: pm.memberId, revision: 1, headCommit: head } });
   } else f.writeTeam();
-  return { status: run.status, revision: 1, halted: s.start === "failed", steering: [], answers: {}, revoked: false, continued: 0, events, acked: {},
+  return { status: run.status, revision: 1, halted: failed, steering: [], answers: {}, revoked: false, continued: 0, events, acked: {},
     replannable: s.start === "stalled" };
 }
 
@@ -369,13 +371,13 @@ class Sim {
   }
 
   private ownerCheck(before = this.host.lastOpened(), what = "opening the service") {
-    const { run } = before;
-    if (run.status !== "blocked" || !run.goal && !run.missionId) return;
+    const { run } = before, owner = run.goal ? "goal" : run.missionId ? "mission" : run.blockCode === "linear-issue-changed" ? "closed issue" : undefined;
+    if (run.status !== "blocked" || !owner) return;
     const kept = ({ run: { status, revision, reason, blockCode, recovery, deliveryRecovery, members }, pending, deliveryAttempt }: Saved) =>
       ({ status, revision, reason, blockCode, recovery, deliveryRecovery, pending, deliveryAttempt, members: members.map(member => [member.memberId, member.status, member.report]) });
     const want = kept(before), got = kept(this.host.read());
-    if (!isDeepStrictEqual(want, got)) this.fail("I8", `${what} changed the blocked run of a ${run.goal ? "goal" : "mission"} from ${JSON.stringify(want)} to ${JSON.stringify(got)}`);
-    bump(this.counts, `kept:${run.goal ? "goal" : "mission"}`);
+    if (!isDeepStrictEqual(want, got)) this.fail(owner === "closed issue" ? "I12" : "I8", `${what} changed the blocked run of a ${owner} from ${JSON.stringify(want)} to ${JSON.stringify(got)}`);
+    bump(this.counts, `kept:${owner}`);
   }
 
   private pauseCheck(before: Saved, writes: number, what: string) {

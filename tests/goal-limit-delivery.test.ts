@@ -102,14 +102,29 @@ test(`a ${kind} goal whose limit passes during a delivery pauses and goes on in 
   } finally { await h.close(); }
 });
 
-for (const kind of KINDS)
-test(`a ${kind} goal keeps the pull request whose report the host records while its limit passes`, { timeout: 120_000 }, async () => {
+const sessionEnds = (h: Harness, ended: () => boolean) => Object.assign((h.teams as unknown as { manager: object }).manager,
+  { stopTeamSession: async () => ({ status: ended() ? "exited" : "running", seq: 0, attention: { state: "idle" } }) });
+for (const kind of KINDS) for (const at of ["records", "holds back until it has read the agent's Sprite", "has read before the agent's session ends"] as const)
+test(`a ${kind} goal keeps the pull request whose report the host ${at} while its limit passes`, { timeout: 120_000 }, async () => {
   const h = await record(kind);
+  let waits = at !== "records";
   try {
-    Object.assign(h.member, { status: "stopped", report: REPORT(h.headCommit) });
-    h.inside.consume(h.stored, h.member);
-    assert.equal(h.stored.pending?.kind, "result");
+    Object.assign(h.member, { status: waits ? "reported" : "stopped", report: REPORT(h.headCommit) });
+    if (!waits) h.inside.consume(h.stored, h.member);
+    else if (at === "has read before the agent's session ends") sessionEnds(h, () => !waits);
+    else {
+      Object.assign(h.member, { sprite: { name: "held-sprite", cwd: "/work", scratch: "/scratch" } });
+      Object.assign((h.teams as unknown as { memberWork: object }).memberWork, { holdsReport: () => waits });
+    }
+    assert.equal(h.stored.pending?.kind, waits ? undefined : "result");
     expire(h);
+    if (waits) {
+      await settle(h);
+      assert.deepEqual([h.goal().status, h.run.status, h.run.stopReason, h.stored.pending, h.agents().length, h.stored.deliveryAttempt?.memberId],
+        ["running", "delivering", undefined, undefined, 1, h.member.memberId], h.run.reason);
+      waits = false;
+      delete h.member.sprite;
+    }
     await h.runStep();
     await prepared(h);
     await settle(h);
@@ -145,6 +160,39 @@ test(`a ${kind} goal that a ${how} stopped during its delivery keeps its run whe
     await h.step();
     await prepared(h);
     assert.deepEqual([h.goal().status, h.agents().length, h.runs()], ["running", 2, [h.run.id]], h.goal().reason);
+  } finally { await h.close(); }
+});
+
+for (const kind of KINDS)
+test(`a paused ${kind} goal keeps the blocked run of its delivery through the limit, an extension and a restart, and starts no agent`, { timeout: 120_000 }, async () => {
+  let h = await record(kind);
+  const kept = () => ({ goal: h.goal().status, active: h.goal().activeTeamId, run: h.run.status, code: h.run.blockCode, reason: h.run.reason, limits: [h.goal().stopReason, h.run.stopReason],
+    halt: h.stored.halt, attempt: h.stored.deliveryAttempt?.memberId, agents: h.agents().map(member => member.status), runs: h.runs(), push: pushCode(h) });
+  try {
+    const team = h.f.host.config.projects.find(project => project.id === h.run.projectId)!.team!, policy = team.delivery!;
+    team.delivery = { ...policy, repository: "example/changed" };
+    Object.assign(h.member, { status: "stopped", report: { kind: "blocked", summary: "The provider refused the publication, and nothing was published." } });
+    h.inside.consume(h.stored, h.member);
+    await h.goals.pause(h.id, h.act());
+    await settle(h);
+    const before = kept();
+    assert.deepEqual([before.goal, before.active, before.run, before.halt, before.attempt], ["paused", h.run.id, "blocked", undefined, h.member.memberId], h.goal().reason);
+    expire(h);
+    await settle(h);
+    assert.deepEqual(kept(), before, "the limit leaves the blocked run as it was");
+    await refusedAtLimit(h, { text: TEXT });
+    await h.goals.extend(h.id, h.act({ minutes: 30 }));
+    await settle(h);
+    assert.deepEqual(kept(), before, "the extension leaves the blocked run as it was");
+    h = opened(await restarted(h, () => { team.delivery = policy; }));
+    await settle(h);
+    assert.deepEqual(kept(), before, "a restart after the extension leaves the blocked run as it was");
+    for (const extra of [{}, { text: TEXT }]) await assert.rejects(h.goals.resume(h.id, h.act(extra)), (error: TeamError) => {
+      assert.equal(error.code, "delivery-reconciliation-required");
+      assert.match(error.message, new RegExp(`\`infinite goal cancel ${h.id}\` ends the goal`));
+      return true;
+    });
+    assert.deepEqual(kept(), before);
   } finally { await h.close(); }
 });
 
@@ -389,7 +437,7 @@ async function simulateLimit(seed: number, counts: Counts = {}, fault?: Fault) {
     }
   };
   const runStep = async () => {
-    if (fault === "stop-the-recording" && h.stored.pending && late()) (h.teams as unknown as { block(stored: unknown, error: unknown): void }).block(h.stored, new TeamError(409, "goal-deadline", "The goal reached its deadline."));
+    if (fault === "stop-the-recording" && (h.stored.pending || current.report) && late()) (h.teams as unknown as { block(stored: unknown, error: unknown): void }).block(h.stored, new TeamError(409, "goal-deadline", "The goal reached its deadline."));
     await h.runStep();
   };
   const extend = async () => {
@@ -449,14 +497,21 @@ async function simulateLimit(seed: number, counts: Counts = {}, fault?: Fault) {
         count(`cancel:${sent}`);
         end = "cancelled";
       } else if (!late() && h.goal().status === "running" && h.run.status === "delivering") {
-        Object.assign(current, { status: "stopped", report: REPORT(h.headCommit) });
-        h.inside.consume(h.stored, current);
+        const held = random.chance(0.5);
+        Object.assign(current, { status: held ? "reported" : "stopped", report: REPORT(h.headCommit) });
+        if (held) sessionEnds(h, () => false);
+        else h.inside.consume(h.stored, current);
         expire(h);
+        if (held) {
+          await runStep();
+          check("report-recorded", h.run.status === "delivering" && h.stored.deliveryAttempt?.memberId === current.memberId);
+          sessionEnds(h, () => true);
+        }
         await runStep();
         await prepared(h);
         check("no-stop-reason", h.run.stopReason === undefined);
         check("report-recorded", h.run.status === "ready-for-review" && h.run.pullRequest !== undefined && h.stored.deliveryAttempt === undefined);
-        count("limit:recording");
+        count(held ? "limit:held-report" : "limit:recording");
         end = "recorded";
       }
       if (!end) invariants();

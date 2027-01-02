@@ -8,7 +8,7 @@ import type { LinearService } from "./linear.js";
 import { CommandStopUnconfirmed, TeamError, commandScope, type CommandScope } from "./team-workspace.js";
 import { preparesAgent, type CommandFence } from "./team-command-fence.js";
 import { automaticRecoveryLimit, commitId, deliveredAtRevision, livePermissionRecoveryStatuses, openGoalDelivery, permissionUncertain, recordsGoalDelivery, timestamp, type TeamKernel } from "./team-kernel.js";
-import { endedForOwner, genericOperationFailureReason, recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
+import { genericOperationFailureReason, keepsFirstReason, recoverableOperationFailure, recoverableUnattributedResult } from "./team-recovery.js";
 import type { TeamReplay } from "./team-replay.js";
 import type { TeamSearchRuntime } from "./team-search-runtime.js";
 import type { PendingOperation, Stored, TeamServiceOptions } from "./teams.js";
@@ -220,7 +220,7 @@ export class TeamOperations {
   }
   block(stored: Stored, error: unknown, sourceMember?: TeamMember) {
     if (stored.run.replay) return void this.host.replays.blocked(stored, error);
-    const pending = stored.pending, run = stored.run, ended = endedForOwner(run);
+    const pending = stored.pending, run = stored.run, kept = keepsFirstReason(run);
     const code = error instanceof TeamError ? error.code : undefined;
     if (code === "goal-deadline" && pausesAtLimit(stored)) {
       if (run.status !== "paused") void this.host.haltStop(stored, { reason: deliveryLimitReason }).catch(error => console.warn("Team pause at the goal's time limit failed.", error));
@@ -295,7 +295,7 @@ export class TeamOperations {
     const reason = stored.run.stopReason === "deadline" ? "The goal reached its deadline. Active work is being stopped and retained for inspection."
       : stored.run.stopReason === "member-limit" ? "The goal reached this run's agent attempt limit. Active work is being stopped and retained for inspection."
         : error instanceof TeamError ? error.message : genericOperationFailureReason;
-    if (!ended) { stored.run.blockCode = code; stored.run.reason = reason; }
+    if (!kept) { stored.run.blockCode = code; stored.run.reason = reason; }
     if (this.host.options?.events) stored.ledgerBlockSource = sourceMember?.memberId ?? pending?.source?.memberId;
     this.host.event(stored, reason); this.host.save(stored); this.trackBlocked(stored);
     if (code === "delivery-reconciliation-required" || code === "delivery-recovery-exhausted" || code === "relay-publication-refused") {

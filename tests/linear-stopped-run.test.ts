@@ -17,10 +17,11 @@ import { until } from "./fixtures/verdict-goals.js";
 
 const CLOSED = "The Linear issue is closed, archived, or uses an unsupported workflow state. Further execution is stopped.";
 const PULL_REQUEST = "https://github.com/example/app/pull/7";
-const outcome = (action: Promise<unknown>) => action.then(() => "accepted", (error: unknown) => {
-  if (error instanceof TeamError) return error.code;
+const answer = (action: Promise<unknown>): Promise<[code: string, message?: string]> => action.then(() => ["accepted"], (error: unknown) => {
+  if (error instanceof TeamError) return [error.code, error.message];
   throw error;
 });
+const outcome = async (action: Promise<unknown>) => (await answer(action))[0];
 
 async function tracker(config: Config, key: Buffer, projectId: string, runId: string) {
   const server = await startLinearServer(), apiKeyFile = join(config.stateDir, "..", "linear-key");
@@ -71,7 +72,7 @@ async function planning() {
   return h;
 }
 
-test("control: a steer of a run with an open Linear issue starts a new planner", { timeout: 90_000 }, async () => {
+test("control: with an open Linear issue a steer starts a new planner, and a later stop replaces the reason of the first", { timeout: 90_000 }, async () => {
   const h = await planning();
   try {
     assert.equal(await outcome(h.teams.steer(h.f.run.id, { ...act(h.stored.run), text: "Plan the smaller change." })), "accepted");
@@ -80,13 +81,19 @@ test("control: a steer of a run with an open Linear issue starts a new planner",
       await new Promise(resolve => setTimeout(resolve, 200));
     }
     assert.deepEqual([h.f.launches.length, h.stored.run.status, h.stored.run.revision], [1, "planning", 2], JSON.stringify(shown(h.stored)));
+    const { block } = h.teams as unknown as { block(stored: DeliveryStored, error: TeamError): void };
+    for (const [code, reason] of [["agent-blocked", "The agent stopped."], ["workspace-operation-failed", "The operation failed."]] as const) {
+      block.call(h.teams, h.stored, new TeamError(409, code, reason));
+      assert.deepEqual([h.stored.run.status, h.stored.run.blockCode, h.stored.run.reason], ["blocked", code, reason]);
+    }
   } finally { await h.close(); }
 });
 
-for (const operation of [false, true])
-test(`a run whose Linear issue was closed and reopened, ${operation ? "with" : "without"} an open operation`, { timeout: 120_000 }, async (t: TestContext) => {
-  const h = await planning(), { f, linear, teams, stored } = h;
+for (const operation of [false, true]) for (const restarts of [false, true])
+test(`a run keeps its closed Linear issue as its reason after the issue is open again, ${operation ? "with" : "without"} an open operation${restarts ? ", over a host restart" : ""}`, { timeout: 120_000 }, async (t: TestContext) => {
+  const h = await planning(), { f, linear } = h;
   try {
+    const { teams, stored } = h;
     if (operation) {
       const inside = teams as unknown as { operation(stored: DeliveryStored, kind: "result", perform: (signal: AbortSignal) => Promise<void>, complete: () => void): void };
       inside.operation(stored, "result", async signal => {
@@ -104,27 +111,48 @@ test(`a run whose Linear issue was closed and reopened, ${operation ? "with" : "
     await passes(teams, stored, 2);
     const settled = shown(stored);
 
+    if (restarts) await h.restart();
     const reopened = await linear.move("started");
-    const asked = { resume: await outcome(teams.resume(f.run.id, act(stored.run))), continue: await outcome(teams.continueRun(f.run.id, act(stored.run))),
-      steer: await outcome(teams.steer(f.run.id, { ...act(stored.run), text: "The issue is open again. Go on." })) };
-    const steered = shown(stored);
-    await passes(teams, stored, 3);
-    const after = shown(stored);
-    linear.restart();
-    const restarted = await until(linear.view, value => value?.issue?.state.type === "started", "the issue after a restart", 20_000);
-    t.diagnostic(JSON.stringify({ first, settled, reopened: [reopened?.status, reopened?.issue?.state.type], asked, steered, after,
-      restarted: [restarted?.status, restarted?.issue?.state.type], launches: f.launches.length }));
+    const asked = { resume: await outcome(h.teams.resume(f.run.id, act(h.stored.run))), continue: await outcome(h.teams.continueRun(f.run.id, act(h.stored.run))),
+      steer: await outcome(h.teams.steer(f.run.id, { ...act(h.stored.run), text: "The issue is open again. Go on." })) };
+    await passes(h.teams, h.stored, 3);
+    const after = shown(h.stored);
+    t.diagnostic(JSON.stringify({ first, settled, reopened: [reopened?.status, reopened?.issue?.state.type], asked, after, launches: f.launches.length }));
 
-    assert.deepEqual([first.status, first.blockCode, first.reason], ["blocked", "linear-issue-changed", CLOSED]);
-    assert.deepEqual([reopened?.status, reopened?.reason, restarted?.status, restarted?.reason], ["blocked", CLOSED, "blocked", CLOSED], "Linear's refusal does not end when the issue is open again");
+    for (const [when, state] of Object.entries({ first, settled, after }))
+      assert.deepEqual([state.status, state.blockCode, state.reason, state.revision], ["blocked", "linear-issue-changed", CLOSED, 1], when);
+    assert.deepEqual(settled.pending, operation ? ["result", "workspace-operation-failed"] : undefined);
+    assert.deepEqual([reopened?.status, reopened?.reason], ["blocked", CLOSED], "Linear's refusal does not end when the issue is open again");
+    assert.deepEqual(asked, { resume: "team-reconciliation-required", continue: "linear-reconciliation-required", steer: "linear-issue-changed" });
     assert.equal(f.launches.length, 0, "no agent starts after the issue was closed");
-    if (operation) {
-      assert.deepEqual([settled.status, settled.blockCode, settled.pending], ["blocked", "workspace-operation-failed", ["result", "workspace-operation-failed"]]);
-      assert.equal(asked.steer, "team-reconciliation-required");
-    } else {
-      assert.deepEqual([settled.blockCode, asked.steer, steered.status, steered.revision], ["linear-issue-changed", "accepted", "planning", 2]);
-      assert.deepEqual([after.status, after.blockCode, after.reason], ["blocked", "linear-issue-changed", CLOSED]);
+  } finally { await h.close(); }
+});
+
+test("the refused steer of a paused run names the branch only when it holds the recorded commit", { timeout: 90_000 }, async () => {
+  const h = await planning(), { linear, teams, stored } = h, head = stored.run.headCommit!;
+  try {
+    assert.equal(await outcome(teams.pause(stored.run.id, act(stored.run))), "accepted");
+    await passes(teams, stored, 2);
+    await linear.move("completed");
+    await passes(teams, stored, 2);
+    const at = stored.run.createdAt, target = { repository: "example/app", branch: "infinite/summary" };
+    const published = { publication: { ...target, commit: head, publishedAt: at } }, approved = { review: { verdict: "approved", summary: "Reviewed the head.", revision: 1 } };
+    const refused = `${CLOSED} This run takes no further work, also when the issue is open again. Start a new run to continue the work.`;
+    const named = `${refused} The recorded work is on branch infinite/summary of example/app.`, unproven = `${named} It has not passed both this run's checks and its review.`;
+    for (const [name, run, checkHead, message] of [
+      ["no publication", {}, undefined, refused],
+      ["an older commit", { publication: { ...published.publication, commit: "0".repeat(40) } }, undefined, refused],
+      ["no commit at all", { headCommit: undefined, publication: { ...target, failure: { commit: head, category: "network", attempts: 1, at, retryAt: at } } }, undefined, refused],
+      ["the recorded commit", published, undefined, unproven],
+      ["the recorded commit after its checks", published, head, unproven],
+      ["the recorded commit after its review", { ...published, ...approved }, undefined, unproven],
+      ["the recorded commit after its checks and its review", { ...published, ...approved }, head, named],
+    ] as const) {
+      Object.assign(stored.run, { headCommit: head, publication: undefined, review: undefined }, run);
+      stored.checkHead = checkHead;
+      assert.deepEqual(await answer(teams.steer(stored.run.id, { ...act(stored.run), text: "Go on." })), ["linear-issue-changed", message], name);
     }
+    assert.deepEqual([stored.run.status, stored.run.revision, stored.run.steering], ["paused", 1, []]);
   } finally { await h.close(); }
 });
 

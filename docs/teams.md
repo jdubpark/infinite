@@ -3247,6 +3247,13 @@ changed scope; a network recovery alone does not authorize different work. A cyc
 recorded source issue as context; that context cannot expand its approved goal
 paths, non-goals, or limits.
 
+Linear's refusal of a run is permanent, also when the issue is open again. The
+run keeps the code `linear-issue-changed` and Linear's reason when its open
+operation fails afterwards and when the host restarts. The host refuses a steer
+with that reason and asks for a new run. If the run's published branch holds its
+recorded commit, the refusal names the branch and says when that commit has not
+passed both the run's checks and its review.
+
 A paused run keeps the reason of its pause when Linear refuses its issue. Its
 page and the command line show Linear's reason after it, and the run's history
 records the refusal once. A resume is still accepted. The run then becomes

@@ -300,12 +300,12 @@ export class TeamService {
   private canContinue(...args: Parameters<TeamViews["canContinue"]>) { return this.views.canContinue(...args); }
   private permissionRecoveryHistory(...args: Parameters<TeamViews["permissionRecoveryHistory"]>) { return this.views.permissionRecoveryHistory(...args); }
   private view(stored: Stored) { return this.views.view(stored); }
-  private save(stored: Stored) {
+  private save(stored: Stored, countsAsActivity = true) {
     const retention = this.retentionState(stored);
     if (this.options?.events) this.emitStatusEvents(stored, retention.statusAt);
     this.endPermissionTask(stored);
     if (!missingRunExecutionIdentity(this.config, stored.run)) this.objectiveTests.mark(stored);
-    const wrote = this.activity.commit(stored, () => writeSealed(join(this.directory, `${stored.run.id}.sealed`), this.key, `team:${stored.run.id}`, storedWithPrunedPromptSections(stored)), timestamp, this.records);
+    const wrote = this.activity.commit(stored, () => writeSealed(join(this.directory, `${stored.run.id}.sealed`), this.key, `team:${stored.run.id}`, storedWithPrunedPromptSections(stored)), timestamp, this.records, countsAsActivity);
     if (wrote) publishTeamPostCommit(this.options?.changeBus, stored.run);
     if (this.options?.events && (wrote || stored.outbox?.length)) this.flushOutbox(stored);
     if (wrote || this.entryBacklog.has(stored.run.id) && this.options?.entries?.retryable()) this.mirrorEntries(stored.run);
@@ -740,7 +740,7 @@ export class TeamService {
       goal.ownerExtendedDeadlineAt = goal.deadlineAt;
       const receipt = { deadlineAt: goal.deadlineAt, ceilingAt: goal.ceilingAt };
       const next = { ...stored, run: { ...stored.run, goal }, goalExtensions: { ...stored.goalExtensions, [requestId]: receipt } };
-      this.save(next);
+      this.save(next, false);
       Object.assign(stored.run, next.run); stored.goalExtensions = next.goalExtensions;
       return { ...receipt, stopReason: stored.run.stopReason };
     });

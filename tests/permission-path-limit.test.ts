@@ -84,6 +84,12 @@ test("commands up to the limit are read in a second directory, and a request pas
   assert.throws(() => hidden(REPEATED_TEXT), TWICE_TOO_LONG, "a request without its second reading is never judged");
 });
 
+test("a long command behind time counts only when it is read again without that word", () => {
+  const long = `echo ${"x".repeat(REPEATED_TEXT)}`;
+  assert.equal(bash(`time -p ${long}; npm login`).class, "credentials");
+  assert.throws(() => bash(`time ${long}; npm login`), TWICE_TOO_LONG);
+});
+
 test("nested shells, document lines and words that are read as commands share one limit for text that is read twice", () => {
   const nest = (before: string, text: string) => [1, 2, 3].reduce(inner => `${before}sh -c '${inner.replaceAll("'", "'\\''")}'`, text);
   const shapes: Record<string, (length: number) => unknown> = {

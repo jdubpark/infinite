@@ -307,8 +307,8 @@ function readLine(source: string, start: Directory, real: PathResolver | undefin
     current = words;
   };
   const flush = () => {
-    if (current[0]?.text === "time") repeat(current);
     const inner = current.slice(reservedWords(current)), reserved = inner.length < current.length;
+    if (reserved && current[0]?.text === "time") repeat(current);
     read();
     if (!reserved) return;
     const before = directory;

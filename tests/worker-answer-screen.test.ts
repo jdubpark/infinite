@@ -56,7 +56,7 @@ for (const [name, first, next, option, key] of [
     ["Permission needed", "  1. No", "› 2. Yes, proceed once", "     Press y to proceed or n to cancel [Y/n]"], 1, "\x1b[B"],
   ["a question with a key hint under it appears below the menu", ["Permission needed", "› 1. No", "  2. Yes, proceed once"],
     ["Permission needed", "  1. No", "› 2. Yes, proceed once", "     Press y to proceed or n to cancel [Y/n]", "", "Esc to cancel"], 1, "\x1b[B"],
-  ["an unknown question appears below the menu", dialog("npm run check"), [...dialog("npm run check"), "", "Ok to proceed? (y)"], 1, "\x1b[B"],
+  ["an unknown question appears below the menu", dialog("npm run check"), [...dialog("npm run check"), "", "Delete which cache? (type the name)"], 1, "\x1b[B"],
   ["only a title that ends with [y/n] is left of the menu", menuWith("Overwrite the lockfile? [y/n]"), ["Overwrite the lockfile? [y/n]"], 1, "\x1b[B"],
   ["the trust dialog is drawn without its marker", trust(" ", "❯"), trust(" ", " "), 0, "\x1b[A"],
 ] as const) test(`nothing more is typed for a menu answer when ${name} after the arrow key`, { timeout: 30_000 }, async () => {
@@ -65,7 +65,7 @@ for (const [name, first, next, option, key] of [
 });
 
 test("a menu that already has unknown text below it still takes the owner's answer", { timeout: 30_000 }, async () => {
-  assert.deepEqual(await answerFirst([[...dialog("npm run check"), "", "Ok to proceed? (y)"], ["> "]], { option: 1 }),
+  assert.deepEqual(await answerFirst([[...dialog("npm run check"), "", "Delete which cache? (type the name)"], ["> "]], { option: 1 }),
     { first: ["delivered", "closed"], retry: ["delivered", "closed"], typed: "" });
 });
 
@@ -109,7 +109,7 @@ async function answerDelegated(scope: "session" | "team", pages: string[][], tex
 
 for (const scope of ["session", "team"] as const) test(`a delegated ${scope} answer with the tool of a hook types no Enter once an unknown question stands below the dialog`, { timeout: 30_000 }, async () => {
   const menu = ["npm run check", "Permission needed", "› 1. No", "  2. Yes, proceed once"];
-  await answerDelegated(scope, [menu, [...menu, "", "Ok to proceed? (y)"]], undefined, { key: "\x1b[B", ms: 0, marker: 1 });
+  await answerDelegated(scope, [menu, [...menu, "", "Delete which cache? (type the name)"]], undefined, { key: "\x1b[B", ms: 0, marker: 1 });
 });
 
 const text = "Use a dry run";

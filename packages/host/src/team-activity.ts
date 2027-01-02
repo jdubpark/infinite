@@ -191,7 +191,7 @@ export class TeamSaveTracker {
     return this.snapshots.get(runId)?.version ?? 0;
   }
 
-  commit(stored: Stored, write: () => void, now: () => string, records?: ReadonlyMap<string, Stored>): boolean {
+  commit(stored: Stored, write: () => void, now: () => string, records?: ReadonlyMap<string, Stored>, countsAsActivity = true): boolean {
     const id = stored.run.id;
     const prior = this.snapshots.get(id);
     const { run } = stored;
@@ -210,7 +210,7 @@ export class TeamSaveTracker {
     const previousLastActivityAt = stored.run.lastActivityAt;
     if (runStateChanged || activityChanged) {
       const at = now();
-      if (activityChanged) {
+      if (activityChanged && countsAsActivity) {
         stored.run.lastActivityAt = latestIso([stored.run.lastActivityAt, ...runActivityTimestamps(stored.run), at], at);
       }
       if (runStateChanged) {

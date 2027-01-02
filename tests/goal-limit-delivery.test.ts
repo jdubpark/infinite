@@ -543,7 +543,7 @@ async function simulateLimit(seed: number, counts: Counts = {}, fault?: Fault) {
         count(`cancel:${sent}`);
         end = "cancelled";
       } else if (!late() && h.goal().status === "running" && h.run.status === "delivering") {
-        const held = random.chance(0.5);
+        const held = random.chance(0.7);
         Object.assign(current, { status: held ? "reported" : "stopped", report: REPORT(h.headCommit) });
         if (held) sessionEnds(h, () => false);
         else h.inside.consume(h.stored, current);
@@ -573,11 +573,20 @@ async function simulateLimit(seed: number, counts: Counts = {}, fault?: Fault) {
   } finally { await h.close(); }
 }
 
+const LIMIT_FLOORS: Readonly<Record<string, number>> = {
+  "limit:running": 8, "limit:paused": 1, "limit:recording": 1, "limit:held-report": 1, "resume:at-the-limit": 7, "resume:accepted": 4,
+  "cancel:at-the-limit": 2, "extend": 8, "goes-on": 2, "pause": 2, "restart": 10,
+};
+
 test("seeded goals keep their run, their report and the owner's choice when the time limit passes during a delivery", { timeout: 600_000 }, async t => {
   const counts: Counts = {};
   t.diagnostic(`goal limit seeds ${SEEDS.join(",")} (GOAL_LIMIT_SIM_SEED replays one)`);
   for (const seed of SEEDS) await simulateLimit(seed, counts);
   t.diagnostic(`goal limit coverage ${JSON.stringify(counts)}`);
+  if (ONLY !== undefined) return;
+  for (const [name, floor] of Object.entries(LIMIT_FLOORS)) {
+    assert.ok((counts[name] ?? 0) >= floor, `${name} ran ${counts[name] ?? 0} times, under its floor of ${floor}: the generator stopped producing it`);
+  }
 });
 
 for (const [fault, invariant] of [["set-stop-reason", "no-stop-reason"], ["stop-the-recording", "report-recorded"], ["forget-the-attempt", "run-kept"], ["resume-at-the-limit", "refused-at-the-limit"]] as const satisfies readonly (readonly [Fault, string])[])

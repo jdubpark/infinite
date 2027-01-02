@@ -226,6 +226,14 @@ test("the recorded question of openssl stands alone, because a row with a clock 
   assert.deepEqual([signing.kind, signing.title, signing.detail], ["yes-no", "Sign the certificate? [y/n]:", undefined]);
 });
 
+test("a row that only mentions (y), (Y/n) or (yes/no), or that wants a whole word, is no yes-or-no question", () => {
+  for (const row of ["Use option (y)", "Is this OK? (yes)", "Answer with (Y/n) here.", "Did you mean yarn? (y) or (n)", "Proceed (Y/n)? y", "Ok to proceed? (y) n", "Are you sure you want to continue connecting (yes/no)?"])
+    assert.equal(detectPrompt(["Install dependencies", row], "demo"), null, row);
+  const menu = ["Would you like to run the following command?", "  $ npm run check", "› 1. Yes, proceed (y)", "  2. No, and tell Codex what to do differently (esc)"];
+  assert.equal(detectPrompt(menu, "codex")?.kind, "permission");
+  assert.equal(detectPrompt([...menu.slice(0, 3), "  2. Stop this command? (y)"], "codex")?.kind, "permission");
+});
+
 for (const [border, ...rows] of [
   ["a blank row", ""],
   ["a frame", "──────────", "╭─ Setup ─╮"],

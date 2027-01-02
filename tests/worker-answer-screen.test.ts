@@ -40,6 +40,11 @@ for (const [name, next] of Object.entries({
     { first: "The answer was sent, but its result is unknown: prompt-changed", retry: ["uncertain", "refused"], typed: "" });
 });
 
+test("a program that reads one key behind Ok to proceed? (y) gets the letter, and its next question gets no Enter", { timeout: 30_000 }, async () => {
+  assert.deepEqual(await answerFirst([["Need to install the following packages:", "cowsay@1.6.0", "Ok to proceed? (y)"], ["Would remove:", "cowsay.js", "Proceed (Y/n)?"]], { option: 0 }),
+    { first: "The answer was sent, but its result is unknown: prompt-changed", retry: ["uncertain", "refused"], typed: "" });
+});
+
 test("a release during the arrow keys stops the next arrow", { timeout: 30_000 }, async () => {
   const menu = [...dialog("npm run check").slice(0, -1), "  2. Yes, and don't ask again", "  3. No, and tell Claude what to do differently (esc)"];
   assert.deepEqual(await answerFirst([menu], { option: 2 }, async (worker, leaseId) => {

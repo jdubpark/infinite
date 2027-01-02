@@ -226,6 +226,12 @@ test("the recorded question of openssl stands alone, because a row with a clock 
   assert.deepEqual([signing.kind, signing.title, signing.detail], ["yes-no", "Sign the certificate? [y/n]:", undefined]);
 });
 
+for (const [name, title] of [["npx-install", "Ok to proceed? (y)"], ["pip-uninstall", "Proceed (Y/n)?"]] as const)
+  test(`the recorded question of ${name} is a yes-or-no question with every row above it`, () => {
+    const recorded = screen(name), found = detectPrompt(recorded, "demo"), rows = recorded.map(row => row.trim()).filter(Boolean);
+    assert.deepEqual([found?.kind, found?.title, found?.detail], ["yes-no", title, rows.slice(0, -1).join("\n")]);
+  });
+
 test("a row that only mentions (y), (Y/n) or (yes/no), or that wants a whole word, is no yes-or-no question", () => {
   for (const row of ["Use option (y)", "Is this OK? (yes)", "Answer with (Y/n) here.", "Did you mean yarn? (y) or (n)", "Proceed (Y/n)? y", "Ok to proceed? (y) n", "Are you sure you want to continue connecting (yes/no)?"])
     assert.equal(detectPrompt(["Install dependencies", row], "demo"), null, row);

@@ -1,0 +1,6 @@
+Found existing installation: six 1.17.0
+Uninstalling six-1.17.0:
+  Would remove:
+    /home/dev/projects/infinite/.venv/lib/python3.12/site-packages/six-1.17.0.dist-info/*
+    /home/dev/projects/infinite/.venv/lib/python3.12/site-packages/six.py
+Proceed (Y/n)?

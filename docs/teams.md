@@ -1861,7 +1861,8 @@ The second pause comes before the wait starts. When a delivery agent reports blo
 host first stops that agent, which takes about half a second. If the owner or a halt
 pauses the run during that time, the run can only be cancelled, because the host has
 already recorded the agent's report. The same holds for a pause while the host prepares
-the agent of its own retry.
+the agent of its own retry, and for the time limit of a goal that passes during that
+preparation.
 
 When the configured base moved, the coordinator submits a structured
 `delivery-reconciliation` report naming the reviewed head, repository, branch,
@@ -2018,8 +2019,10 @@ halt is refused in the same way, and both answers name the command. A cancel is 
 at any time. A run whose next delivery agent waited goes on after a resume without a
 text, and its retry counts once. The host still records a report of the delivery agent
 that it had read when the limit passed, also while it waits for the agent's end, its
-Sprite or Linear. A preparation that ends after the limit starts no agent. A run that is
-blocked stays blocked after the extension, and the goal can only be cancelled.
+Sprite or Linear. If that report asks for a repair, no delivery is unresolved any more,
+and the run ends at the limit without a repair round. A preparation that ends after the
+limit starts no agent. A run that is blocked stays blocked after the extension, and the
+goal can only be cancelled.
 
 A host whose earlier permission coordinator is not retired
 (`permissionAgent.retireLegacyCoordinator`) has one exception. If a permission review of

@@ -1163,7 +1163,9 @@ Limits that remain:
   reads those commands in both directories and judges the paths of both. A `)`
   behind a `case` pattern counts as the end of such parentheses. So a command in
   a `case` inside parentheses can be read in one directory too many, and every
-  `cd` that follows a `case` in the same text is raised. The host does not see
+  `cd` that follows a `case` in the same text is raised. The body of a nested
+  shell is a text of its own, because a `case` in it cannot change the directory
+  of the shell around it. The host does not see
   that a `cd` in one part of a pipe, or in a compound command that runs in the
   background, changes no later directory, and it takes each `cd` behind `&&` or
   `||` as one that runs. The host decodes `$'...'` and `$"..."` and raises every command that holds one.

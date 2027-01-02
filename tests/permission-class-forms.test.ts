@@ -73,6 +73,12 @@ test("a variable in the place of a subcommand that a rule names is raised", () =
   assert.deepEqual(read("git -C $HOME/other status").raised, ["raise:outside-root"], "the value of an option is no subcommand");
 });
 
+test("a case inside a nested shell makes a later cd uncertain only in that shell", () => {
+  const uncertain = (command: string) => read(command).reading.opaqueReasons.includes("unresolved-directory");
+  assert.equal(uncertain("sh -c 'case x in x) true;; esac'; cd ."), false);
+  assert.equal(uncertain("sh -c 'case x in x) true;; esac; cd .'"), true);
+});
+
 test("a directory change in a subshell does not hide a path outside the session from the commands after it", () => {
   strong("raise:outside-root", [
     "(cd web && npm run build) && cp -r dist ../site", "(cd web && (npm run build; cd app)); cp -r dist ../site", "sh -c '(cd web && npm run build) && cp -r dist ../site'",

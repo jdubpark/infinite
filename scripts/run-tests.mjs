@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { memoryTemp, removeTemp } from "./memory-temp.mjs";
 
 const teamOperationFailureFile = "team-operation-failure.test.ts";
-const teamCheckStopFiles = ["team-check-stop.test.ts", "team-host-death-survivor.test.ts"];
+const teamCheckStopFiles = ["team-check-stop.test.ts", "team-host-death-survivor.test.ts", "pause-preparation.test.ts"];
 const mainCheckRealFile = "main-check-real.test.ts";
 const processIsolationImage = "buildpack-deps@sha256:c4e7382cc1abefe0bbaaf99324fad5122f9def4d3840fbfad17d3c2fd77b9dc9";
 const privateSuites = new Map([

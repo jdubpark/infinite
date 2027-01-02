@@ -9,7 +9,7 @@ import { theme } from "../../theme";
 import { useReduceMotion } from "../swarm/motion";
 import {
   CONTEXT_LIMIT, LOAD_FAILED, SAVED_MESSAGE, beginSave, canSave, checkBeforeSave, conflictLoaded, conflictMessage, conflictUnavailable, edit,
-  isDirty, keepMine, openEditor, remaining, saveRefused, startingContext, takeLatest, type ContextEditor, type ProjectContext, type Refusal,
+  isDirty, keepMine, openEditor, remaining, reviewNotice, saveRefused, startingContext, takeLatest, unverified, type ContextEditor, type ProjectContext, type Refusal,
 } from "./contextModel";
 
 function refusalOf(error: unknown): Refusal {
@@ -67,7 +67,7 @@ function ProjectContextPanel({ connection, session, role, online }: ContextProps
   async function startEditing() {
     setMessage("");
     const latest = await load();
-    if (latest && !latest.binding && mounted.current) setEditor(openEditor(latest));
+    if (latest && !unverified(latest) && mounted.current) setEditor(openEditor(latest));
   }
 
   async function loadConflict() {
@@ -159,14 +159,13 @@ function ProjectContextPanel({ connection, session, role, online }: ContextProps
       </View>
       {!path ? <Text style={s.note}>This session has no project.</Text> : <>
         <Text style={s.note}>Only the owner can link other projects. Edits leave running conversations unchanged.</Text>
-        {shared?.binding === "review-required" ? <Text accessibilityRole="alert" style={s.warning}>The saved context belongs to an unverified or changed codebase. Review the repository and save fresh context on the host before editing here.</Text> : null}
-        {shared ? <Text selectable style={s.block}>{shared.text || "No saved context."}</Text> : loadError ? null : <Text style={s.note}>Loading project context…</Text>}
+        {shared?.binding ? <Text accessibilityRole="alert" style={s.warning}>{reviewNotice(shared)}</Text> : shared ? <Text selectable style={s.block}>{shared.text || "No saved context."}</Text> : loadError ? null : <Text style={s.note}>Loading project context…</Text>}
         {loadError ? <View style={s.row}>
           <Text accessibilityRole="alert" style={[s.error, s.fill]}>{loadError}</Text>
           <Button compact secondary title="Retry" disabled={!online || loading} onPress={() => void load()} />
         </View> : null}
         {role === "owner"
-          ? <Button secondary busy={loading && !editor} glyph={shared?.binding ? "refresh" : "edit"} title={shared?.binding ? "Check again" : "Edit context"} disabled={!online || loading} onPress={() => { if (shared?.binding) void load(); else void startEditing(); }} />
+          ? <Button secondary busy={loading && !editor} glyph={unverified(shared) ? "refresh" : "edit"} title={unverified(shared) ? "Check again" : "Edit context"} disabled={!online || loading} onPress={() => { if (unverified(shared)) void load(); else void startEditing(); }} />
           : role ? <Text style={s.note}>Only the owner can edit shared context.</Text> : null}
         {message ? <Text accessibilityLiveRegion="polite" style={s.success}>{message}</Text> : null}
       </>}
@@ -205,11 +204,14 @@ function ContextEditorScreen({ editor, online, onChange, onCancel, onSave, onUse
         </View> : null}
         {editor.error ? <Text accessibilityRole="alert" style={s.error}>{editor.error}</Text> : null}
         {editor.invalidated ? <>
-          <Text accessibilityRole="alert" style={s.warning}>The repository needs review. This draft cannot be saved. Copy any text you need, then close the editor and start a new edit after review.</Text>
+          <Text accessibilityRole="alert" style={s.warning}>The repository of this project changed or could not be verified, so this draft cannot be saved. Copy any text you need, close the editor, then start a new edit.</Text>
           <ScrollView style={s.fill}><Text selectable style={s.block}>{editor.draft}</Text></ScrollView>
-        </> : <TextInput accessibilityLabel="Shared project context" value={editor.draft} onChangeText={onChange} editable={!editor.saving}
-          multiline autoFocus maxLength={CONTEXT_LIMIT} scrollEnabled textAlignVertical="top" style={s.field}
-          placeholder="Context for new sessions…" placeholderTextColor={theme.colors.placeholder} />}
+        </> : <>
+          {editor.base.binding && !editor.conflict ? <Text accessibilityRole="alert" style={s.warning}>{reviewNotice(editor.base)}</Text> : null}
+          <TextInput accessibilityLabel="Shared project context" value={editor.draft} onChangeText={onChange} editable={!editor.saving}
+            multiline autoFocus maxLength={CONTEXT_LIMIT} scrollEnabled textAlignVertical="top" style={s.field}
+            placeholder="Context for new sessions…" placeholderTextColor={theme.colors.placeholder} />
+        </>}
       </View>
     </View> : null}
   </Modal>;

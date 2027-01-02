@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { Prompt } from "@infinite/attention";
 import type { Blackboard } from "../../packages/host/src/evidence/blackboard.js";
 import type { Manager } from "../../packages/host/src/manager.js";
+import type { HostProcesses } from "../../packages/host/src/process-census.js";
 import type { SealedReceiptEntry } from "../../packages/host/src/operation-receipt-helpers.js";
 import { permissionAuthorityHash, permissionEvidenceHash } from "../../packages/host/src/team-permissions.js";
 import type { TeamRun, TeamStatus, TeamView } from "../../packages/host/src/team-types.js";
@@ -195,7 +196,7 @@ function setup(f: Fixture, s: Script): Model {
     replannable: s.start === "stalled" };
 }
 
-export type Variant = { patch?: (service: TeamService) => void; stop?: "clean" | "torn" | "lost" };
+export type Variant = { patch?: (service: TeamService) => void; stop?: "clean" | "torn" | "lost"; world?: { now: () => number; processes: HostProcesses } };
 type Outcome<T> = { value?: T; error?: unknown; writes: Saved[]; stopped: boolean };
 type Life = { stopped: boolean; label: string };
 
@@ -210,7 +211,7 @@ function files(root: string, skip: ReadonlySet<string>, at = ""): Map<string, Bu
   return found;
 }
 
-class Host {
+export class Host {
   service?: TeamService;
   private writes: Saved[] = [];
   private stopAt = 0;
@@ -261,9 +262,9 @@ class Host {
       } else previous = current;
       return true;
     } };
-    const given = this.guard(life, { now: () => T0, start: (_project: string, start: () => unknown) => start() });
+    const given = this.guard(life, { now: this.variant.world?.now ?? (() => T0), start: (_project: string, start: () => unknown) => start() });
     const service = new TeamService(this.f.config, this.f.key, this.guard(life, this.f.manager) as unknown as Manager, given.start as never,
-      undefined, undefined, { entries: this.guard(life, entries) as unknown as Blackboard, now: given.now });
+      undefined, undefined, { entries: this.guard(life, entries) as unknown as Blackboard, now: given.now, processes: this.variant.world?.processes });
     this.variant.patch?.(service);
     this.service = service;
     return this.writes;

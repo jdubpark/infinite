@@ -14,7 +14,7 @@ import { writeSealed } from "./vault.js";
 import type { AttentionState, Prompt } from "@infinite/attention";
 import { clearStopRefusedReason, evaluateStallRecovery, MEMBER_STALL_REASON, StopRefusalBackoff, type LivePromptRef } from "./stall-recovery.js";
 import { PERMISSION_AGENT_REASON, PERMISSION_REVIEW_REASON, PROVIDER_INPUT_REASON } from "./team-wait-reasons.js";
-import { teamContinueSchema, teamDeliveryReconcileSchema, teamVerificationReconcileSchema, type CreateTeam, type TeamContinue, type TeamGoalContext, type TeamLineup, type TeamMember, type TeamMemberRetire, type TeamParallelism, type TeamProcessesEnded, type TeamRun, type TeamTask, type TeamView, type TeamVerificationReconcile, type TeamDeliveryReconcile, memberLimit, type SteeringSource } from "./team-types.js";
+import { teamContinueSchema, teamDeliveryReconcileSchema, teamVerificationReconcileSchema, type CreateTeam, type TeamContinue, type TeamLineup, type TeamMember, type TeamMemberRetire, type TeamParallelism, type TeamProcessesEnded, type TeamRun, type TeamTask, type TeamView, type TeamVerificationReconcile, type TeamDeliveryReconcile, type SteeringSource } from "./team-types.js";
 import { storedWithPrunedPromptSections, type StoredMemberPromptSections } from "./team-prompts.js";
 import { reviewedObservationsOf } from "./check-observations.js";
 import type { UsageService } from "./usage-service.js";
@@ -56,10 +56,11 @@ import { TeamConsumer, checkSpriteFailedReason, checkTimeoutReason, type Consume
 import { assessRelay, relayCalibration, relayReadiness, type CalibrationRequest } from "./goal-relay-launch.js";
 import { TeamCreator, assertTeamExecutionIdentity, missingRunExecutionIdentity, teamExecutionIdentityRequiredReason, type CreatorHost } from "./team-creator.js";
 import { TeamMutations, runtimeUnavailableReason, type MutationsHost } from "./team-mutations.js";
-import { TeamLauncher, clock, holdsWorkerSlot, type LauncherHost } from "./team-launcher.js";
+import { TeamLauncher, holdsWorkerSlot, type LauncherHost } from "./team-launcher.js";
 import { TeamReadPool, type ReadStepFinding, type ReadStepSpec } from "./team-read-pool.js";
 import { TeamSearchRuntime } from "./team-search-runtime.js";
 import { createTeamSearchHost } from "./team-search-host.js";
+import { assertRunBudget } from "./team-budget.js";
 import { TeamOperations, type OperationRecorder, type OperationsHost } from "./team-operations.js";
 import { TeamLifecycle, receiptDigest, type LifecycleHost } from "./team-lifecycle.js";
 import { TeamStepper, type StepperHost } from "./team-stepper.js";
@@ -717,19 +718,6 @@ export class TeamService {
     await this.replaceStalledMember(stored, member, attentionState, activePrompt);
     return Boolean(stored.pending || stored.run.status === "blocked");
   }
-  private extendDeadline(run: TeamRun, budget: TeamGoalContext | TeamHandoffContext) {
-    if (!budget.extendMinutes || !budget.ceilingAt) return false;
-    const ceiling = Date.parse(budget.ceilingAt);
-    if (Date.now() >= ceiling) return false;
-    const windowMs = this.stallWindow();
-    if (!run.members.some(member => member.revision === run.revision && member.status === "running" && !member.report && !member.pendingLimit && member.lastActivityAt && Date.now() - Date.parse(member.lastActivityAt) <= windowMs)) return false;
-    const requested = Math.max(Date.now(), Date.parse(budget.deadlineAt)) + budget.extendMinutes * 60000;
-    budget.deadlineAt = new Date(Math.min(requested, ceiling)).toISOString();
-    runEvent(run, `The time limit was extended by ${budget.extendMinutes} minutes under the approved extension policy (ceiling ${clock(budget.ceilingAt)}) because an agent showed activity within the ${this.config.teams?.stallMinutes ?? 30}-minute stall window.`);
-    const stored = this.records.get(run.id);
-    if (stored) this.save(stored);
-    return true;
-  }
   goalExtension(teamId: string, requestId: string) {
     const stored = this.record(teamId), receipt = stored.goalExtensions?.[requestId];
     return receipt && { ...receipt, stopReason: stored.run.stopReason };
@@ -756,19 +744,8 @@ export class TeamService {
     });
   }
   private assertBudget(run: TeamRun, addingMember = false) {
-    assertTeamExecutionIdentity(this.config, run);
-    const policy = this.records.get(run.id)?.handoffPolicy;
-    if (policy) this.assertHandoffPolicy(policy, undefined, true);
-    const budget = run.goal ?? run.handoff;
-    if (budget && Date.now() >= Date.parse(budget.deadlineAt) && !this.extendDeadline(run, budget)) {
-      run.stopReason = "deadline";
-      throw new TeamError(409, "goal-deadline", "The goal reached its deadline. Active work is being stopped and retained for inspection.");
-    }
-    const limit = memberLimit(run);
-    if (run.members.length + (addingMember ? 1 : 0) > limit) {
-      if (run.goal || run.handoff) run.stopReason = "member-limit";
-      throw new TeamError(409, "team-attempt-limit", `The team reached its limit of ${limit} agent attempts. Review its evidence before continuing.`);
-    }
+    assertRunBudget({ config: this.config, records: this.records, save: stored => this.save(stored), stallWindow: () => this.stallWindow(),
+      assertHandoffPolicy: policy => this.assertHandoffPolicy(policy, undefined, true) }, run, addingMember);
   }
   private operationsHost(): OperationsHost {
     const service = this;

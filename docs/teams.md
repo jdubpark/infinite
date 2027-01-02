@@ -130,7 +130,7 @@ when no reviewer profile is configured; `--permissions off` opts out.
 The repository policy bounds that authority; see
 [Delegating permission decisions](#delegating-permission-decisions).
 
-`--source` picks where the host gets the repository. `infinite repo init` records
+`--source` picks where the host gets the repository. The first `infinite repo init` records
 `github` when `origin` is an HTTPS or SSH `github.com` URL without embedded
 credentials and the base branch is known from `--base-branch`, `origin/HEAD` or a
 checked-out `main` or `master`. Otherwise it records `laptop`. `--source laptop` keeps workspace sync for
@@ -139,7 +139,7 @@ Enrolling a `github` project still uploads a one-time snapshot so the project
 directory exists at once. The first refresh then fast-forwards it to the base
 branch. See [GitHub-tracked sources](#github-tracked-sources).
 
-A rerun keeps every team setting that the command does not set itself: the handoff time limits, the feature map, and eval capture.
+A rerun keeps every saved setting that the command does not name, and prints each setting that it changes. See the [Team CLI](cli.md#team-cli).
 
 A new empty repository can enroll immediately after `git init`. Its cloud source
 gets an empty baseline commit; local Git history and files stay unchanged. When
@@ -1848,12 +1848,17 @@ halt, it continues the wait at the same revision, and the host counts the retry 
 If the run is tracked in Linear, a due retry also waits until Linear has confirmed the
 issue. When Linear does not answer, the run shows "New work waits for Linear tracking:".
 
-One pause ends this automatic retry. The gate can close again after the host queued the
+Two pauses end this automatic retry. The gate can close again after the host queued the
 next agent and before that agent started. The agent then stays queued until the gate
 opens. If the owner or a halt pauses the run at that time, the host stops the queued
 agent and refuses the resume. For a standalone run,
 `infinite team reconcile-delivery TEAM_ID "TEXT"` starts another agent. A run that belongs
 to a goal, a mission, or a handoff can only be cancelled.
+
+The other pause comes before the wait starts. When a delivery agent reports blocked, the
+host first stops that agent, which takes about half a second. If the owner or a halt
+pauses the run during that time, the run can only be cancelled, because the host has
+already recorded the agent's report.
 
 When the configured base moved, the coordinator submits a structured
 `delivery-reconciliation` report naming the reviewed head, repository, branch,
@@ -3768,6 +3773,22 @@ way; a replaced steer's direction stays in the goal's steering and does not
 reach the run. A mission's pause or cancel is not held by such a request: the
 request waits while the mission is paused, and a cancel drops it.
 
+The preparation of an agent, which is the copy of the repository and the
+configured setup, has one more rule. When a pause or a halt stops it, or the
+host restarts while the run is paused and the preparation still runs, the host
+holds the run as above, also when the operation ended with
+`workspace-operation-failed` or `team-setup-failed`. It clears the operation as
+soon as a look finds none of its processes, or at the owner's statement, and the
+run stays paused. A restarted host stops what still runs of the preparation, as
+it does for other interrupted operations. It records the failure code
+`preparation-interrupted`, and a further restart before the operation is cleared
+sends the stop again. While the look cannot tell, the paused run's reason names
+the owner's statement. Resume then starts a fresh plan from the recorded commit.
+A Resume that arrives while the command still stops is answered
+`members-stopping`, and a goal or a mission retries it. A further turn of a
+permission reviewer is not covered. The stopped agent's directory under
+`members` stays until the run's workspaces are removed.
+
 The look supports no prefix, a `sudo` prefix whose launcher has the
 `process-census` wrapper beside it, and the instance skeleton's direct
 `/usr/local/libexec/infinite[-NAME]/team-command` launcher with no arguments:
@@ -5171,9 +5192,8 @@ message names what is in the way:
   handoff or another start is active.
 
 The request may repeat the other settings unchanged. If it changes another
-setting, the message names that setting. `infinite repo init` sends all settings,
-so give `--handoff off` again when the project uses it, and give `--setup-json`
-when the setup differs from the one that the command infers.
+setting, the message names that setting. `infinite repo init` keeps the settings
+that you do not name, so `--check-json` or `--setup-json` is enough.
 
 Each unfinished run records the change as an event. A handoff run, and a run that
 established its own checks, keeps the commands that it recorded when it started.
@@ -5191,8 +5211,9 @@ differ from the present list. The attempt counts as the next round, so a run tha
 fails again at its last correction round stays blocked. In every other case use
 `infinite team continue TEAM_ID`, which starts a fresh plan.
 
-A run blocked by a failed member setup is continuable when the host has confirmed
-that no process of the setup is left. If the host cannot tell, check the host and
+The host accepts a correction while processes of a failed member setup may still
+run, but `infinite team continue` still waits until they have ended. The run is
+continuable when the host has confirmed that no process of the setup is left. If the host cannot tell, check the host and
 state it with `infinite team processes-ended TEAM_ID`.
 
 ## Reports and recovery

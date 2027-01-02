@@ -135,6 +135,52 @@ test(`a ${kind} goal keeps the pull request whose report the host ${at} while it
   } finally { await h.close(); }
 });
 
+for (const kind of KINDS)
+test(`a ${kind} goal whose delivery agent asks for a repair after the limit ends its run and starts no repair round`, { timeout: 120_000 }, async () => {
+  const h = await record(kind), events: string[] = [];
+  Object.assign(h.teams, { emitWith: (_stored: unknown, event: string) => { events.push(event); } });
+  const repairState = () => structuredClone({ round: h.run.round, review: h.run.review, checked: h.stored.checkHead, members: h.run.members.length });
+  try {
+    const before = repairState();
+    assert.equal(before.review?.verdict, "approved");
+    Object.assign(h.member, { status: "stopped", report: { kind: "delivery-repair", headCommit: h.headCommit, summary: "A required check failed on GitHub." } });
+    h.inside.consume(h.stored, h.member);
+    assert.equal(h.stored.pending?.kind, "result");
+    expire(h);
+    await prepared(h);
+    assert.deepEqual([h.run.status, h.run.blockCode, h.run.stopReason, h.stored.pending, h.stored.deliveryAttempt], ["blocked", "goal-deadline", "deadline", undefined, undefined], h.run.reason);
+    assert.deepEqual(repairState(), before);
+    assert.equal(events.includes("repair.started"), false, events.join(" "));
+    await settle(h);
+    await settle(h);
+    assertNextCycle(h, kind);
+    assert.deepEqual([h.goal().status, h.goal().stopReason], kind === "finite" ? ["limit-reached", "deadline"] : ["running", undefined], h.goal().reason);
+    if (kind === "standing") return;
+    await h.goals.extend(h.id, h.act({ minutes: 30 }));
+    assert.deepEqual([h.goal().status, h.goal().stopReason, Date.parse(h.goal().deadlineAt) > Date.now()], ["running", undefined, true], h.goal().reason);
+  } finally { await h.close(); }
+});
+
+for (const kind of KINDS)
+test(`a ${kind} goal keeps its run when the limit passes between any two looks at the clock in one step`, { timeout: 120_000 }, async t => {
+  const h = await record(kind);
+  let passes = 0, looks = 0;
+  try {
+    do {
+      passes++;
+      looks = 0;
+      const limit = Date.now();
+      h.goal().deadlineAt = h.run.goal!.deadlineAt = new Date(limit).toISOString();
+      h.save();
+      const clock = t.mock.method(Date, "now", () => ++looks < passes ? limit - 1 : limit);
+      try { await h.step(); } finally { clock.mock.restore(); }
+      assert.deepEqual([h.goal().status, h.goal().stopReason, h.held().control, h.goal().cycles[0]!.deadlineStop, h.goal().activeTeamId, h.run.status], ["running", undefined, undefined, undefined, h.run.id, "delivering"],
+        `the limit passed at look ${passes} of ${looks}: ${h.goal().reason}`);
+    } while (looks >= passes);
+    assert.ok(passes > 2, `one step looked at the clock ${looks} times`);
+  } finally { await h.close(); }
+});
+
 for (const kind of KINDS) for (const how of ["pause", "halt"] as const)
 test(`a ${kind} goal that a ${how} stopped during its delivery keeps its run when the limit passes, and goes on after an extension and the owner's text`, { timeout: 120_000 }, async () => {
   const h = await record(kind), haltId = randomUUID();

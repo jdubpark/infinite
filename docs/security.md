@@ -1121,7 +1121,9 @@ Limits that remain:
   a command twice when two directories are possible for it, which is the case
   after a `cd` in parentheses or in the background, and when `time` stands before
   it. Nested shells, document lines and words that are read as commands share
-  this limit. A request past it ends like one past the path limit: it stays with
+  this limit. The second reading without another reserved word, such as `if` or
+  `then`, does not count, because it reads no nested shell twice. A request past
+  the limit ends like one past the path limit: it stays with
   the owner without a class name, and a headless call is denied. The host does
   not skip the second reading and raise the request instead, because only the
   second reading can show that a command belongs to the owner.

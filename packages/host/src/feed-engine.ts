@@ -10,7 +10,7 @@ import {
   type FeedReadNotificationsRequest, type FeedReadNotificationsResponse, type FeedStance,
   type FeedSpaceRequest,
 } from "@infinite/attention/feed";
-import { authorize, checkDecision, currentActor, opposing, recorded, rotate } from "./feed-engine-helpers.js";
+import { authorize, checkDecision, currentActor, debateWithheld, opposing, recorded, rethrowDebateWithheld, rotate } from "./feed-engine-helpers.js";
 import { DEFAULT_FEED_TURNS_PER_HOUR } from "./config.js";
 import { deriveOpportunities } from "./feed-opportunities.js";
 import { readDecisionQueue } from "./decision-queue-read.js";
@@ -529,7 +529,7 @@ export class FeedEngine {
     if (lead && !postId && (burst || (updateKey && !this.store.postBySourceKey(updateKey)))) {
       const context = topic ? undefined : material ?? target;
       const top = await this.turn(lead, context ? [this.store.getPost(context.id)] : [], undefined, "support", topic, slot(0) ?? updateKey, updateKey ? material : undefined)
-        .catch(() => undefined);
+        .catch(rethrowDebateWithheld);
       if (!top || revision !== this.store.retentionRevision) return [];
       generated.push(top);
       target = top;
@@ -597,7 +597,10 @@ export class FeedEngine {
     const modelEffect = this.deps.projector.acquireModelEffect
       ? await this.deps.projector.acquireModelEffect(contributingEntities, { extraProjectIds: projectIds })
       : { ok: true as const, revalidate: () => true };
-    if (!modelEffect.ok) return;
+    if (!modelEffect.ok) {
+      if (manual && contributingEntities.some(entity => this.deps.projector.provenanceAllows?.(entity, { allowHalted: true }).ok === false)) throw debateWithheld();
+      return;
+    }
     try {
       if (!this.allowed(manual) || !currentActor(this.store.getProfile(actor.id)) || !modelEffect.revalidate()) return;
       const signal = modelEffect.permit
@@ -971,12 +974,12 @@ export class FeedEngine {
   async updateArenaConfig(role: Role, input: FeedArenaConfigRequest): Promise<FeedArenaConfigResponse> {
     authorize(role, true);
     return this.store.runIdempotent(input.requestId, { action: "arena", role, input }, async () => {
+      const burstPosts = input.triggerBurst ? await this.enqueue(true, input.topic, undefined, input.requestId) : [];
       if (input.speed) {
         this.store.setSpeed(input.speed);
         this.speed = input.speed;
         this.schedule();
       }
-      const burstPosts = input.triggerBurst ? await this.enqueue(true, input.topic, undefined, input.requestId) : [];
       return { engine: this.state(), burstPosts };
     });
   }

@@ -3,7 +3,8 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
-import type { FeedArenaConfigResponse, FeedTimelineResponse } from "@infinite/attention/feed";
+import type { FeedArenaConfigRequest, FeedArenaConfigResponse, FeedStatusResponse, FeedTimelineResponse } from "@infinite/attention/feed";
+import { classifyOperationFailure } from "@infinite/remote";
 import { ProvenanceFlowState } from "../packages/host/src/authority/provenance.js";
 import { evidenceDatabasePath, EvidenceStore } from "../packages/host/src/evidence/store.js";
 import { openAuthorityLedger } from "../packages/host/src/authority/ledger.js";
@@ -22,6 +23,8 @@ type Seed = { name: string; id: string; answer: string; open: string; projects: 
 const seed = (name: string, earlier: Earlier[] = [], projects = ["rehearsal"]): Seed =>
   ({ name, id: randomUUID(), answer: randomUUID(), open: randomUUID(), projects, earlier });
 const question = (item: Seed) => `Which page size fits ${item.name}?`;
+const gone = "No longer in host decision queue", askedAgain = "The host asks this again in a newer post.";
+const withheld = "The host withholds this question because it cannot confirm where its content came from.";
 
 function saveUnknownProvenance(config: Config, sessionId: string) {
   const evidence = new EvidenceStore({ databasePath: evidenceDatabasePath(config.stateDir), vaultKey: readFileSync(config.keyFile) });
@@ -100,9 +103,19 @@ async function openHost(t: TestContext, seeds: Seed[], coordinator: "waits" | "c
   } });
   t.after(() => host.stop());
   const mission = (item: Seed) => host.missions.peek(item.id)!;
+  const arena = (body: FeedArenaConfigRequest) => host.fetchApi("/feed/arena/config", "owner", body);
   return {
-    host, mission,
+    host, mission, arena,
     answer: (item: Seed) => host.missions.answer(item.id, item.answer, { requestId: randomUUID(), revision: mission(item).revision, text: "Yes" }),
+    async openPosts(item: Seed, decisionId = item.open) {
+      await host.feed!.sync();
+      return host.feed!.store.openDecisions().filter(post => post.decision?.targetId === item.id && post.decision.decisionId === decisionId);
+    },
+    withhold(item: Seed) {
+      const ledger = host.authority.ledger!, known = ledger.readProvenanceState("mission", item.id)!;
+      assert.ok(ledger.saveProvenance("mission", item.id, new ProvenanceFlowState({ unresolvedInput: true }).toPersisted()));
+      return () => assert.ok(ledger.saveProvenance("mission", item.id, known));
+    },
     waits: (item: Seed) => waitFor(async () => mission(item), found => found.reason?.startsWith(HOST_LOAD_REASON_PREFIX) === true),
     async asks(item: Seed) {
       await host.feed!.sync();
@@ -111,7 +124,7 @@ async function openHost(t: TestContext, seeds: Seed[], coordinator: "waits" | "c
       return (body as FeedTimelineResponse).items.some(post => post.decision?.question === question(item) && !post.decision.resolved);
     },
     async debate() {
-      const { status, body } = await host.fetchApi("/feed/arena/config", "owner", { requestId: randomUUID(), triggerBurst: true });
+      const { status, body } = await arena({ requestId: randomUUID(), triggerBurst: true });
       assert.equal(status, 200);
       return (body as FeedArenaConfigResponse).burstPosts.map(post => post.linkedEntity?.id);
     },
@@ -195,11 +208,98 @@ test("The Feed refuses a mission whose subteam has no record, before and during 
   assert.deepEqual([await shown(recorded), await shown(missing)], [all, none], "during the wait");
 });
 
-test("The Feed still debates a mission whose coordinator cannot start",{ timeout: 60_000 }, async t => {
+test("The Feed still debates a mission whose coordinator cannot start", { timeout: 60_000 }, async t => {
   const item = seed("the blocked list");
   const { mission, answer, debate } = await openHost(t, [item], "cannot start");
   await answer(item);
   await waitFor(async () => mission(item), found => found.status === "blocked" && found.coordinator?.status === "stopped");
   const posts = await debate();
   assert.ok(posts.length > 0 && posts.every(id => id === item.id), `The debate has posts about the mission, got ${posts.length}`);
+});
+
+test("A decision that the host starts to withhold stays open without its content until its origin is known again", { timeout: 60_000 }, async t => {
+  const item = seed("the withheld list");
+  const { host, mission, answer, waits, openPosts, withhold } = await openHost(t, [item], "waits");
+  const [asked] = await openPosts(item);
+  assert.equal(asked?.decision?.question, question(item));
+  const restore = withhold(item);
+  const staysWithheld = async (when: string) => {
+    const open = await openPosts(item);
+    assert.deepEqual(open.map(post => post.id), [asked.id], when);
+    const { question: text, options, needsControl, resolved, resolvedSummary } = open[0]!.decision!;
+    assert.deepEqual({ text, options, needsControl, resolved, resolvedSummary },
+      { text: `${withheld} Answer it in Decisions.`, options: [], needsControl: true, resolved: false, resolvedSummary: undefined }, when);
+    const { status, body } = await host.fetchApi("/feed/timeline?tab=decisions", "viewer");
+    assert.equal(status, 200);
+    assert.ok((body as FeedTimelineResponse).items.some(post => post.id === asked.id), when);
+    for (const content of [question(item), '"Ten"', '"Twenty"']) assert.ok(!JSON.stringify(body).includes(content), `${when}: the Feed shows ${content}`);
+  };
+  await staysWithheld("after the origin is lost");
+  const sent = await host.fetchApi(`/feed/decisions/${asked.id}/answer`, "owner", { requestId: randomUUID(), text: "Ten" });
+  assert.deepEqual([sent.status, sent.body.code], [409, "stale-decision"]);
+  assert.equal(mission(item).decisions.find(decision => decision.id === item.open)?.answer, undefined);
+  await answer(item);
+  await waits(item);
+  await staysWithheld("after the mission changed");
+
+  restore();
+  const open = await openPosts(item);
+  assert.deepEqual(open.map(post => post.decision?.question), [question(item)]);
+  assert.notEqual(open[0]!.id, asked.id);
+  const closed = host.feed!.store.getPost(asked.id).decision!;
+  assert.deepEqual([closed.resolved, closed.question, closed.resolvedSummary], [true, withheld, askedAgain]);
+});
+
+test("A withheld decision that is answered in Decisions closes its post", { timeout: 60_000 }, async t => {
+  const item = seed("the list answered elsewhere");
+  const { host, mission, openPosts, withhold } = await openHost(t, [item], "waits");
+  const [asked] = await openPosts(item);
+  withhold(item);
+  assert.deepEqual((await openPosts(item)).map(post => post.id), [asked!.id]);
+  await host.missions.answer(item.id, item.open, { requestId: randomUUID(), revision: mission(item).revision, text: "Ten" });
+  assert.deepEqual(await openPosts(item), []);
+  const closed = host.feed!.store.getPost(asked!.id).decision!;
+  assert.deepEqual([closed.resolved, closed.question, closed.options, closed.resolvedSummary], [true, withheld, [], gone]);
+});
+
+test("An old post names the newer post only while the host still asks its question", { timeout: 60_000 }, async t => {
+  const item = seed("the split list");
+  const { host, answer, waits, openPosts } = await openHost(t, [item], "waits");
+  const [asked] = await openPosts(item), [settled] = await openPosts(item, item.answer);
+  await answer(item);
+  await waits(item);
+  const open = await openPosts(item);
+  assert.deepEqual(open.map(post => post.decision?.question), [question(item)]);
+  assert.notEqual(open[0]!.id, asked!.id);
+  assert.deepEqual(await openPosts(item, item.answer), []);
+  for (const [post, summary] of [[asked, askedAgain], [settled, gone]] as const) {
+    const closed = host.feed!.store.getPost(post!.id).decision!;
+    assert.deepEqual([closed.resolved, closed.question, closed.resolvedSummary], [true, post!.decision!.question, summary]);
+  }
+});
+
+test("The debate button says why no debate started, and only an accepted request changes the speed", { timeout: 60_000 }, async t => {
+  const item = seed("the debated list");
+  const { host, arena, openPosts, withhold } = await openHost(t, [item], "waits");
+  const speed = async () => ((await host.fetchApi("/feed/status", "viewer")).body as FeedStatusResponse).engine.speed;
+  const debated = () => host.feed!.store.recentPosts(50).filter(post => post.authority === "swarm-debate").map(post => post.id).sort();
+  await openPosts(item);
+  const restore = withhold(item);
+  const request = { requestId: randomUUID(), triggerBurst: true, speed: "fast" } as const;
+  const refused = await arena(request);
+  const message = "No debate started. The host cannot confirm where the content of this work came from.";
+  assert.deepEqual([refused.status, refused.body.code, refused.body.error], [409, "invalid-state", message]);
+  assert.equal(classifyOperationFailure(refused.status, refused.body.code, message).status, "failed");
+  assert.deepEqual([await speed(), debated()], ["paused", []]);
+
+  restore();
+  t.mock.method(host.feed!.store, "setSpeed", () => { throw new Error("The disk is full"); }, { times: 1 });
+  const unsaved = await arena(request), posts = debated();
+  assert.deepEqual([unsaved.status, unsaved.body.code], [502, "delivery-unknown"]);
+  assert.ok(posts.length > 0);
+  assert.equal(await speed(), "paused");
+  const retried = await arena(request);
+  assert.equal(retried.status, 200);
+  assert.deepEqual((retried.body as FeedArenaConfigResponse).burstPosts.map(post => post.id).sort(), posts);
+  assert.equal(await speed(), "fast");
 });

@@ -24,6 +24,14 @@ export function checkDecision(attachment: FeedDecisionAttachment, decision: Feed
     throw new FeedError("stale-decision", "The host changed this decision.", 409);
 }
 
+export const debateWithheld = () =>
+  new FeedError("invalid-state", "No debate started. The host cannot confirm where the content of this work came from.", 409);
+
+export function rethrowDebateWithheld(error: unknown): undefined {
+  if (error instanceof FeedError && error.code === "invalid-state") throw error;
+  return undefined;
+}
+
 export function currentActor(profile: FeedProfile): boolean {
   return profile.origin === "swarm-persona" && !profile.paused && profile.status !== "stopped";
 }

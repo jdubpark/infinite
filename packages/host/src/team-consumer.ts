@@ -668,6 +668,7 @@ export class TeamConsumer {
           if (recovery && recovery.attempts > 0 && recovery.status !== "complete" && !inspected)
             throw new TeamError(409, "delivery-reconciliation-required", "An automatic recovery requires structured remote evidence before a delivery repair can change the reviewed head.");
           stored.deliveryAttempt = undefined;
+          this.host.assertBudget(run);
           this.repair(stored, `Delivery requires a scoped repair before checks and independent review run again. No merge was reported.\n${report.summary}`, "delivery");
           if (runTracer.enabled) return () => {
             if (runTracer.enabled) runTracer.record("git-delivery", run.id, "git.attempt-cleared", { cause: "repair" });

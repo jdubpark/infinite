@@ -529,10 +529,20 @@ for (const mutation of STOPPED_MUTATIONS) {
   });
 }
 
+const LIMITED_FLOORS: Readonly<Record<string, number>> = {
+  "limit:running": 25, "limit:paused": 32, "limit:run-paused": 13, "limit:resume-refused": 19, "limit:report-recorded": 4, "limit:halt-released": 2, "limit:not-seen-by-the-run": 2,
+  "limit:cancelled-while-paused": 9, "limit:cancelled-while-working": 4, "pause:at-the-limit": 1, "halt:at-the-limit": 1, "extend:paused": 34, "extend:ended": 2, "resume:confirmed": 18,
+  "host:crashed-in-step": 91, "host:restarted": 121,
+};
+
 test("a goal whose limit passes during a delivery keeps its run, pauses, and goes on only after an extension and the owner's text", async t => {
   const counts: Counts = {}, started = performance.now(), violation = await simulateLimitedDelivery(t, DELIVERY_SEEDS, counts);
   if (violation) throw violation;
   t.diagnostic(`goal limited delivery sim: ${DELIVERY_SEEDS.length} seeds from ${DELIVERY_SEEDS[0]} in ${((performance.now() - started) / 1000).toFixed(1)} s, ${JSON.stringify(Object.fromEntries(sortedCounts(counts)))}`);
+  if (!DEFAULT_CORPUS) return;
+  for (const [name, floor] of Object.entries(LIMITED_FLOORS)) {
+    assert.ok((counts[name] ?? 0) >= floor, `${name} ran ${counts[name] ?? 0} times, under its floor of ${floor}: the generator stopped producing it`);
+  }
 });
 
 const LIMITED_MUTATIONS: readonly { name: string; invariant: string; mutate: SurvivalMutation }[] = [

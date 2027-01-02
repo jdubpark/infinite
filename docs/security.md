@@ -1117,16 +1117,27 @@ Limits that remain:
   with that class. The limit does not count how long the file system takes. One reading of a request
   that names directories of 2,000 levels, made by an earlier command, can take
   about four seconds.
-- The host reads at most 50,000 characters of one request a second time. It reads
-  a command twice when two directories are possible for it, which is the case
-  after a `cd` in parentheses or in the background, and when `time` stands before
-  it. Nested shells, document lines and words that are read as commands share
-  this limit. The second reading without another reserved word, such as `if` or
-  `then`, does not count, because it reads no nested shell twice. A request past
+- Two kinds of second readings share a limit of 50,000 characters in one reading
+  of a request. The host reads a command again when a second directory is
+  possible for it, which is the case after a `cd` in parentheses or in the
+  background. It also reads a command that starts with `time` again without that
+  word. Both kinds count wherever they occur: in nested shells, in document lines
+  and in words that are read as commands. A command that is read only once, such
+  as `time -p npm test`, does not count. A request past
   the limit ends like one past the path limit: it stays with
   the owner without a class name, and a headless call is denied. The host does
   not skip the second reading and raise the request instead, because only the
   second reading can show that a command belongs to the owner.
+- Other second readings do not count against those 50,000 characters. The host
+  reads a command behind another reserved word, such as `if` or `then`, again
+  without that word. That reads no nested shell twice. The lines of a raw text
+  and the parts of a text with a substitution, both described below, are read at
+  most about 8,000 times, and none is longer than 2,000 characters. The words
+  behind a program can be read as a command from each word on. The host does this
+  for commands of at most 64 words, with at most 4,000 characters for each
+  reading and at most 256 readings for one request. In all of these readings
+  together, it reads at most about 8,000 more lines and parts. A request past one
+  of these limits is raised.
 - The host does not work out where a here-document ends. When the text of a
   command holds `<<`, also inside quotes, or a redirection operator with no word
   after it, the command is raised, and the host also reads each line of the raw
